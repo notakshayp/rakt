@@ -17,7 +17,7 @@ Planned means untried. Blocked means an observed obstacle. Compiles means a succ
 
 ## Headless target
 
-On the M0 host `blood build rakt.headless --target x86_64-unknown-linux-gnu --emit ir -o out/linux-headless` produced LLVM IR without Objective-C calls. The alternate entry restricts discovery to commands that work without a window. Linux execution needs a native runner. The CI matrix pins the Linux x86-64 archive to SHA-256 `1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8`.
+On the M0 host `blood build rakt.headless --target x86_64-unknown-linux-gnu --emit ir -o out/linux-headless` produced LLVM IR without Objective-C calls. The alternate entry restricts discovery to commands that work without a window. A [native x86-64 runner](https://github.com/notakshayp/rakt/actions/runs/51355302836/job/158661156219) tested simulation, PNG, MCP and CLI parity at 1b7caf8. Linux windowing is unimplemented. The CI matrix pins the Linux x86-64 archive to SHA-256 `1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8`.
 
 ## Native first light · 2026-12-23
 

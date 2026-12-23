@@ -1,0 +1,118 @@
+namespace rakt.host
+
+/// Session-local feedback never becomes part of a replay or game state.
+@derive(std.Json)
+pub struct Note {
+    pub id: u64
+    pub origin: str
+    pub session_id: str
+    pub revision: u64
+    pub scene: str
+    pub seed: u64
+    pub build: str
+    pub tick: u64
+    pub frame: Mark
+    pub text: str
+}
+
+pub fn printable(c: u32) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) ||
+        c == 32 || c == 63 || c == 33 || c == 46 || c == 44 || c == 47 || c == 45
+}
+
+pub fn note(mut s: Session, text: str, human: bool) -> bool {
+    if !s.live || text.trim().is_empty() || text.len() > 48 { return false }
+    for i in 0..text.len() { if !printable(text.byte(i).to_u32()) { return false } }
+    if s.notes.len() == 12 { s.notes = s.notes.slice(1,12) }
+    s.serial += 1
+    s.notes.push(Note {
+        id:s.serial, origin:if human { "human" } else { "agent" },
+        session_id:"local-${s.generation}", revision:s.revision,
+        scene:scene(s.world), seed:s.world.seed, build:s.tape.build.clone(),
+        tick:s.world.tick, frame:mark(s.world), text:text.trim()
+    })
+    s.revision += 1
+    true
+}
+
+/// Reconstruct the prefix with real inputs. A takeover only appends to that prefix.
+pub fn seek(mut s: Session, source: Tape, tick: u64) {
+    s.world = fresh(source.scene,source.seed)
+    s.live = true
+    s.human = false
+    s.saved = .None
+    s.undo = .None
+    s.generation += 1
+    s.revision += 1
+    s.tape = record(s.world)
+    playback(mut s,source,tick)
+}
+
+pub fn playback(mut s: Session, source: Tape, count: u64) {
+    if s.human || count == 0 || s.world.tick >= source.frames.len() { return }
+    let n = std.num.min(count,source.frames.len()-s.world.tick)
+    for _ in 0..n {
+        let keys = source.frames[s.world.tick].keys
+        step(mut s.world,mut s.tape,keys,1)
+    }
+    s.revision += 1
+}
+
+test "a replay can be interrupted, forked and rewound without changing its source" {
+    let w = fresh("gate",9)
+    let t = record(w)
+    step(mut w,mut t,.{right:true},40)
+    let s = session()
+    seek(mut s,t,29)
+    assert s.world.tick == 29 && !s.world.yard.open
+    assert note(mut s,"Why is it shut?",true)
+    transfer(mut s)
+    playback(mut s,t,40)
+    assert s.world.tick == 29 && !s.world.keys.right
+    human_step(mut s,.{left:true},5)
+    assert !s.world.yard.open && s.tape.frames.len() == 34
+    assert verify(s.tape).contains("verified_ticks")
+    seek(mut s,t,30)
+    assert s.world.yard.open && s.notes[0].tick == 29 && !s.notes[0].frame.open
+    assert s.notes[0].seed == 9 && s.notes[0].session_id == "local-1"
+    playback(mut s,t,500)
+    assert s.world.tick == 40 && verify(t) == verify(s.tape)
+}
+
+test "feedback has bounded history, retry protection and no simulation authority" {
+    let s = session()
+    s.live = true
+    s.human = true
+    let ask = std.json.Value.parse(r#"{"request_id":"reply","expected_revision":0,"text":"Mask excludes player."}"#) ?? .Null
+    let answer = call(mut s,"chat_post",ask)
+    assert answer == call(mut s,"chat_post",ask)
+    assert s.notes.len() == 1 && s.notes[0].origin == "agent"
+    assert !note(mut s,"bad\nline",true)
+    for i in 0u64..14 { assert note(mut s,"Pin $i",true) }
+    assert s.notes.len() == 12 && s.notes[0].id == 4 && s.world.tick == 0
+    let empty = std.json.Value.parse("{}") ?? .Null
+    assert call(mut s,"feedback_read",empty).contains("Pin 13")
+    assert call(mut s,"sim_step",ask).contains("human_control")
+}
+
+test "MCP reads a human pin and can reply while movement stays locked" {
+    let s = session()
+    let p = protocol()
+    p.stage = 2
+    s.live = true
+    s.generation = 1
+    step(mut s.world,mut s.tape,.{right:true},30)
+    transfer(mut s)
+    assert note(mut s,"Why here?",true)
+    let poll = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"feedback_read","arguments":{}}}"#
+    let answer = rpc(mut p,mut s,poll)
+    assert answer.contains("Why here?") && answer.contains("\"opened_at\":30")
+    let post = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"chat_post","arguments":{"expected_revision":2,"request_id":"chat","text":"You reached the plate."}}}"#
+    assert rpc(mut p,mut s,post).contains("\"posted\":2")
+    assert rpc(mut p,mut s,poll).contains("You reached the plate.")
+    assert s.human && s.world.tick == 30
+    transfer(mut s)
+    let stop = std.json.Value.parse(r#"{"expected_revision":4,"request_id":"stop"}"#) ?? .Null
+    let _ = call(mut s,"session_stop",stop)
+    assert !s.live && s.notes.is_empty()
+}
