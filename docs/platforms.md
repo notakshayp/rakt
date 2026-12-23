@@ -27,7 +27,7 @@ The standalone application was launched outside the repository. Manual input col
 
 ## Courtyard
 
-The 3D path is portable CPU code. Both presentation sizes use the same camera, simulation and geometry. H toggles a 640 × 360 view in a standalone game or Watch. MCP keeps a 320 × 180 frame for reproducible pixel queries. The macOS binding adds the NSSound `setVolume:` selector through `objc_msgSend`. The bell uses mono attenuation and one fixed shelter region. It has no stereo positioning or geometric audio ray tracing. The 1280 × 720 movie uses offline replay capture with the 24 kHz mono WAV. Live speaker output was not independently recorded.
+The CPU reference path is portable. On Apple Silicon the courtyard also supports Metal. H changes the internal resolution of the active backend. M switches backends where available. MCP keeps a 320 × 180 frame for reproducible pixel queries. The macOS binding adds the NSSound `setVolume:` selector through `objc_msgSend`. The bell uses mono attenuation and one fixed shelter region. It has no stereo positioning or geometric audio ray tracing. The 1280 × 720 movie uses offline replay capture with the 24 kHz mono WAV. Live speaker output was not independently recorded.
 
 ## Apple Silicon Metal readback
 
@@ -42,7 +42,7 @@ The same app submitted 50,787 triangles from the courtyard at spawn. The binding
 
 The pass also requires at least 30,000 reference pixels and bell ID 3 at (124, 65). Pixels with CPU ID zero are excluded. This checks one camera before weather, glow and reflections. It does not measure frame rate.
 
-`./rakt doctor --json` reports device availability in this process. `./rakt metal --json` additionally compiles the local probe and checks GPU output. Run it at the root of a trusted checkout. A missing device or failed draw returns 1. In the restricted terminal the framework returned no device. The separately launched native app completed all draws. The game stays on the CPU in both cases. Hosted builds check compilation and packaging only. No Metal window presentation, sustained performance or Intel Mac support has been verified.
+`./rakt doctor --json` reports device availability in this process. `./rakt metal --json` additionally compiles the local probe and checks GPU output. Run it at the root of a trusted checkout. A missing device or failed draw returns 1. In the restricted terminal the framework returned no device. The separately launched native app completed all draws. The game decides separately at launch. Hosted builds check Metal compilation bindings and packaging only. Sustained performance and Intel Mac support remain unverified.
 
 To reproduce the native check after creating `out/rakt.icns` with the [packaging steps](status.md), run the following.
 
@@ -57,3 +57,47 @@ open out/MetalCheck.app
 ```
 
 The [binding](../platform/metal.blood) uses Metal and the Objective-C runtime directly. On Darwin arm64 the 48-byte MTLRegion crosses the ABI indirectly. The one-pixel read uses a 4-byte buffer, a stride of 4 and a 1 × 1 × 1 region. The probe is an explicit local operation. It is absent from the MCP tools.
+
+## Live Metal courtyard
+
+From a trusted checkout, run `blood build -o rakt` and `./rakt play bell`. On macOS, play and watch load the courtyard shader from the checkout. Packaged games read a bundled resource. MCP never compiles a project shader. The window title reports the active renderer. M switches between CPU at 320 × 180 and Metal at 1280 × 720. H switches their detail modes to 640 × 360 and 1920 × 1080 respectively. The drawable matches the Metal scene resolution and the view scales with the window. F pauses for a CPU lens capture. Use `--cpu` with play or watch for the software path.
+
+The native test switched from Metal to CPU and back, selected 1080p, entered and exited lens mode, restored 720p and quit. The paused HUD showed tick 69 before and after. The [matched captures](evidence/renderer.html) use seed 7, tick zero, 1280 × 720 and the same starting camera. A [separate camera sweep](detail.md) tests level selection. The scene still uses fixed mesh detail.
+
+### Reproduce the indexed draw
+
+```sh
+mkdir -p out
+blood build rakt.measure_indices -o out/index-test
+./out/index-test
+```
+
+The 45,532 static triangles expand to 136,596 vertices. The indexed draw uses 90,484 unique 16-byte vertices and 136,596 four-byte indices. Combined size fell from 2,185,536 to 1,994,128 bytes. The command reconstructs every original vertex in order. Before and after indexing, the six Metal PNGs matched byte for byte at ticks 0, 105, 295, 324, 386 and 516. This comparison concerns the two Metal submissions. CPU and Metal use different shading.
+
+### Reproduce the offscreen capture
+
+Build the CLI and icon as in [the package steps](status.md#package-a-local-game-and-viewer). Use a writable checkout on an Apple Silicon Mac with an available Metal device.
+
+```sh
+./rakt scenario run panorama --json --record
+./rakt audio out/panorama.rkt
+mkdir -p out/RidgeCheck.app/Contents/MacOS out/RidgeCheck.app/Contents/Resources
+cp platform/RidgeCheck.plist out/RidgeCheck.app/Contents/Info.plist
+cp games/ridge.metal out/panorama.rkt out/rakt.icns out/RidgeCheck.app/Contents/Resources/
+blood build rakt.mac.inspect_walk -o out/RidgeCheck.app/Contents/MacOS/ridgecheck
+echo yes > out/RidgeCheck.app/Contents/Resources/film.txt
+codesign --force --sign - out/RidgeCheck.app
+codesign --verify --strict out/RidgeCheck.app
+open -W out/RidgeCheck.app
+cat out/metal-frames/report.json
+```
+
+RidgeCheck writes six stills and, with the optional film flag above, 271 PNGs from ticks 0 to 540 in steps of two. Remove the flag file before signing for a stills-only run. Wait for `ok:true` and a fresh report. Encode the fixed-step [walk with sound](evidence/metal.mp4) with FFmpeg after a successful run.
+
+```sh
+ffmpeg -hide_banner -loglevel error -y -framerate 30 -i out/metal-frames/frame-%d.png -i out/bell.wav -vf 'tpad=stop_mode=clone:stop_duration=0.5' -shortest -pix_fmt yuv420p -c:v libx264 -threads 4 -crf 21 -maxrate 4800k -bufsize 4800k -preset medium -c:a aac -b:a 96k -movflags +faststart -t 9.5 out/metal.mp4
+```
+
+The [sample log](evidence/gpu.json) covers 30 offscreen submissions after four warmups, one every 18 ticks from tick 1. Nearest-rank p50, p95 and p99 were **5.174, 7.076 and 7.359 ms**. Timing includes dynamic geometry, command encoding and waiting for completion. It excludes simulation, readback, PNG encoding, presentation and display scheduling. The film run also renders intervening even ticks. These samples cannot establish a live frame-rate budget. The [longer benchmark](https://github.com/notakshayp/rakt/issues/3) still needs sustained wall time, memory, per-pass costs and a character route.
+
+The readback binding passes a one-row slice to `getBytes:bytesPerRow:fromRegion:mipmapLevel:`. Its byte count becomes the stride. At 1280 pixels that is 5,120 bytes. A regression test rejects a whole-image stride. The capture entry point needs no window. A missing device produces `no_metal_device` and exits with code 1.
