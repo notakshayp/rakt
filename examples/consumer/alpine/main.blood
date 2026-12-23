@@ -51,7 +51,7 @@ priv fn fly(mut c:rakt.spatial.Camera,h:Hands,land:Land) {
 }
 
 /// Select, copy indices and upload only when the view or mode needs it.
-/// The upload API replaces both buffers, so it also copies the vertices.
+/// All tiers index the same vertex table. Only the first upload includes it.
 @derive(Copy)
 priv struct Cost { select_us:u64 = 0, indices_us:u64 = 0, upload_us:u64 = 0, updated:bool = false }
 
@@ -61,12 +61,15 @@ priv fn refresh(mut g:rakt.mac.Renderer,mut w:World,mut s:Picker,cam:rakt.spatia
     select(mut s,w,cam,WIDTH,HEIGHT)
     let b = std.perf.now_ns()
     // A turn can reselect without changing a tier. Skip the upload then.
-    if !force && s.hill_counts.changed == 0 && s.prop_counts.changed == 0 {
+    let changes = if mode is .Culled { s.hill_counts.visibility_changed+s.prop_counts.visibility_changed }
+                  else { s.hill_counts.changed+s.prop_counts.changed }
+    if !force && changes == 0 {
         return .Ok(.{select_us:(b-a)/1000})
     }
     assemble(mut w,s,mode)
     let c = std.perf.now_ns()
-    let issue = rakt.mac.upload_mesh(mut g,w.stream)
+    let issue = if g.fixed_count == 0 { rakt.mac.upload_mesh(mut g,w.stream) }
+                else { rakt.mac.upload_indices(mut g,w.stream.indices) }
     if !issue.is_empty() { return .Err(issue) }
     .Ok(.{select_us:(b-a)/1000,indices_us:(c-b)/1000,upload_us:(std.perf.now_ns()-c)/1000,updated:true})
 }
@@ -106,7 +109,14 @@ priv fn play(mut g:rakt.mac.Renderer,mut w:World,win:u64,limit:u64) -> str needs
                 if kind == 10 && rakt.mac.Cocoa.flag(ev,rakt.mac.Cocoa.sel(c"isARepeat")) != 0 { continue }
                 if kind == 10 && key == 53 { return "" }
                 if kind == 10 && key == 37 { mode = if mode is .Adaptive { .Culled } else { .Adaptive }; force = true }
-                if kind == 10 && key == 35 { auto = !auto }
+                if kind == 10 && key == 35 {
+                    auto = !auto
+                    if auto {
+                        rakt.spatial.detail_cut(mut s.hills)
+                        rakt.spatial.detail_cut(mut s.props)
+                        force = true
+                    }
+                }
                 if kind == 10 && key == 15 {
                     ticks = 0
                     auto = true
@@ -122,6 +132,7 @@ priv fn play(mut g:rakt.mac.Renderer,mut w:World,win:u64,limit:u64) -> str needs
         }
         let _ = rakt.mac.Cocoa.send(app,rakt.mac.Cocoa.sel(c"updateWindows"))
         if rakt.mac.Cocoa.flag(win,rakt.mac.Cocoa.sel(c"isVisible")) == 0 { return "" }
+        if rakt.mac.Cocoa.flag(win,rakt.mac.Cocoa.sel(c"isKeyWindow")) == 0 { hands = Hands {} }
         let now = std.sys.Clock.now()
         if now < due_at { std.sys.Clock.sleep(.{ns:(due_at-now).to_i64()}) }
         // Up to four simulation ticks per frame, then drop the backlog.
@@ -168,6 +179,7 @@ priv struct Trial {
     updates:u64
     missing_gpu_samples:u64
     mean_triangles:u64
+    index_bytes_uploaded:u64
     frame_us:Spread
     gpu_us:Spread
     submit_wait_us:Spread
@@ -189,6 +201,7 @@ priv fn trial(mut g:rakt.mac.Renderer,mut w:World,win:u64,mode:Mode,order:u64) -
     let indices:Vec<u64> = []
     let uploads:Vec<u64> = []
     let drawn:u64 = 0
+    let sent:u64 = 0
     let missing:u64 = 0
     let changes:u64 = 0
     for stretch in 0u64..4 {
@@ -213,6 +226,7 @@ priv fn trial(mut g:rakt.mac.Renderer,mut w:World,win:u64,mode:Mode,order:u64) -
             drawn += triangles(w)
             if cost.select_us > 0 { selects.push(cost.select_us) }
             if cost.updated {
+                sent += w.stream.indices.len()
                 indices.push(cost.indices_us)
                 uploads.push(cost.upload_us)
                 changes += s.hill_counts.changed+s.prop_counts.changed
@@ -220,7 +234,7 @@ priv fn trial(mut g:rakt.mac.Renderer,mut w:World,win:u64,mode:Mode,order:u64) -
         }
     }
     .Ok(.{mode:mode_name(mode),order:order,frames:frame.len(),updates:uploads.len(),missing_gpu_samples:missing,mean_triangles:drawn/frame.len(),
-          frame_us:spread(frame),gpu_us:spread(gpu),submit_wait_us:spread(wait),select_us:spread(selects),
+          index_bytes_uploaded:sent,frame_us:spread(frame),gpu_us:spread(gpu),submit_wait_us:spread(wait),select_us:spread(selects),
           indices_us:spread(indices),upload_us:spread(uploads),tier_changes:changes})
 }
 
@@ -228,7 +242,7 @@ priv fn size(w:World) -> str {
     "\"width\":$WIDTH,\"height\":$HEIGHT,\"trees\":${w.trees},\"rocks\":${w.rocks},\"chunks\":${w.chunks},\"vertex_bytes\":${w.stream.vertices.len()},\"index_pool_bytes\":${w.pool.len()}"
 }
 
-/// Mirrored order cancels slow drift such as temperature.
+/// Reverse the order for a second pass to reduce sensitivity to thermal drift.
 priv fn compare(mut g:rakt.mac.Renderer,mut w:World,win:u64) -> str needs { rakt.mac.Cocoa } {
     if !rakt.mac.display_sync(g,false) { return "display_sync" }
     let out:Vec<Trial> = []
@@ -247,7 +261,7 @@ priv fn pairs(mut g:rakt.mac.Renderer,mut w:World,dir:str,film:bool) -> str need
     let sum = std.hash.crc32(w.stream.vertices.view_of())
     for shot in 0u64..4 {
         let t = 0.05+shot.to_f64()*0.24
-        for mode in [Mode.Culled,Mode.Adaptive] {
+        for mode in [Mode.Resident,Mode.Culled,Mode.Adaptive] {
             let pool = rakt.mac.Cocoa.pool()
             defer rakt.mac.Cocoa.drain(pool)
             let s = picker(w)
@@ -257,7 +271,7 @@ priv fn pairs(mut g:rakt.mac.Renderer,mut w:World,dir:str,film:bool) -> str need
             let png = std.bytes.Bytes.new()
             for _ in 0u64..3 { png = rakt.mac.capture_indexed(mut g,cam,t*30.0,WIDTH,HEIGHT) }
             if png.len() == 0 { return "capture_failed" }
-            let name = if mode is .Adaptive { "adaptive" } else { "full" }
+            let name = if mode is .Adaptive { "adaptive" } else if mode is .Resident { "resident" } else { "full" }
             std.sys.Fs.write_atomic("$dir/$name-$shot.png",png) ?? return "capture_write"
             if !rows.is_empty() { rows.push(",") }
             rows.push("{\"shot\":$shot,\"mode\":\"$name\",\"route\":$t,\"triangles\":${triangles(w)},\"gpu_us\":${g.last_gpu_us},\"hills\":${std.json.encode(s.hill_counts)},\"props\":${std.json.encode(s.prop_counts)}}")
@@ -300,14 +314,14 @@ priv fn run(shader:str,dir:str,task:str) -> str needs { rakt.mac.Cocoa,std.sys.F
 /// play, smoke, capture, film or bench. All but play exit without input.
 pub fn main() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
     let args = std.os.args()
-    let task = if args.len() == 0 { "play" } else { args[0].clone() }
+    let .Some(bytes) = std.os.argv0_bytes() else { return 2 }
+    let bin = std.path.parent(bytes.to_str() ?? return 2) ?? return 2
+    let contents = std.path.parent(bin) ?? return 2
+    let task = if args.len() == 0 { (std.sys.Fs.read_text("$contents/Resources/task.txt") ?? "play").trim().clone() } else { args[0].clone() }
     if task != "play" && task != "smoke" && task != "capture" && task != "film" && task != "bench" {
         std.sys.Stdio.eprintln("usage: alpine [play|smoke|capture|film|bench]")
         return 2
     }
-    let .Some(bytes) = std.os.argv0_bytes() else { return 2 }
-    let bin = std.path.parent(bytes.to_str() ?? return 2) ?? return 2
-    let contents = std.path.parent(bin) ?? return 2
     let app = std.path.parent(contents) ?? return 2
     let base = std.path.parent(app) ?? return 2
     let dir = "$base/alpine-results"
