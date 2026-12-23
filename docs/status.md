@@ -12,6 +12,10 @@ The [first Actions run](https://github.com/notakshayp/rakt/actions/runs/51350738
 
 [Linux x86-64 on 1b7caf8](https://github.com/notakshayp/rakt/actions/runs/51355302836/job/158661156219) passed the portable checks. On macOS, the first Watch build ran 16 tests and both client scripts. In the packaged viewer I paused at tick 45, pinned a note, resized, rewound to 44, took control, flew left to tick 73, reset and watched the original win. The [Watch capture](evidence/watch-44.png) repeats those inputs through the same overlay renderer.
 
+## Live Metal and agent diagnostics
+
+A clean Apple Silicon checkout passed 49 tests without cache, the Blood policy, all three external client transcripts and the local macOS packaging checks. The [GPU report](evidence/gpu.json) records the same bell, gate and shelter ticks as the panorama replay. See [reproduction and timing limits](platforms.md#live-metal-courtyard). The client checks all five inspection views including [triangle normals](evidence/normals-bell-0.png) and [sun visibility](evidence/shadow-bell-0.png).
+
 ## Gallery checks
 
 Watch and feedback landed in [7ad4224](https://github.com/notakshayp/rakt/commit/7ad4224). The gallery revision adds floor contacts and audio. Twenty Blood tests cover the two drops, hit timing, silence with a broken trigger, mixing and saturation alongside the earlier checks. The complete 60-call client comparison uses 19 gate requests and 41 flight requests. The final image payload is compared to the reference and replaced by a filename in the flight transcript.
@@ -28,7 +32,7 @@ Both drops start at a 100 pixel clearance with gravity of 600 pixels per second 
 
 ## Hardware check
 
-The [mesh comparison revision](https://github.com/notakshayp/rakt/commit/4660fc8) passed 35 tests locally and [Linux CI](https://github.com/notakshayp/rakt/actions/runs/51371698283/job/158717987789). The local MetalCheck app [checked three triangle draws and one courtyard view](platforms.md#apple-silicon-metal-readback). At spawn, 11 of 53,706 CPU-covered pixels differed in surface ID and 39 differed in ID or base color. The live game and all gallery images use the CPU. Next, compare moving views and add wet stone and brass shading on the GPU.
+The [mesh comparison revision](https://github.com/notakshayp/rakt/commit/4660fc8) passed 35 tests locally and [Linux CI](https://github.com/notakshayp/rakt/actions/runs/51371698283/job/158717987789). The local MetalCheck app [checked three triangle draws and one courtyard view](platforms.md#apple-silicon-metal-readback). At spawn, 11 of 53,706 CPU-covered pixels differed in surface ID and 39 differed in ID or base color. That revision used CPU presentation. The [live Metal courtyard](platforms.md#live-metal-courtyard) adds moving views with wet stone and brass shading.
 
 ## Photo mode
 
@@ -50,7 +54,7 @@ The preview uses 12 samples. Small high-contrast details can show repeated edges
 
 The 2D gallery landed in [4b18502](https://github.com/notakshayp/rakt/commit/4b18502). [e1b8995](https://github.com/notakshayp/rakt/commit/e1b8995) passed [both CI jobs](https://github.com/notakshayp/rakt/actions/runs/51367023551) and adds the [walk with sound](evidence/lookout.mp4), [gate comparison](evidence/bell.html) and [first capture comparison](evidence/lighting.html). A packaged Lookout.app displayed the human shelter finish. The game and Watch smoke runs each presented 60 frames. Shell-driven windows reported no keyboard focus. The packaged game's keyboard focus is separate. The clean-build Lookout app accepted R, H and Up, showed the Space prompt, paused on focus loss and reached shelter after restart, movement and a bell strike. Escape closed it. The smoke path also switches detail midway. Inspect the controls in [the README](../README.md).
 
-The tests cover depth order, near clipping, shadows, frustum bounds, the gate timeline, the bell, audio falloff, picking, undo and restart alongside the earlier tests. The separate client runs 98 calls over each transport (19 gate, 41 flight and 38 courtyard). The [courtyard transcript](evidence/lookout.jsonl) checks a blocked walk, the repair, two exact replay checks, and matching PNG and WAV payloads. The standard route rings at tick 120, opens at 156 and finishes at 336. The panorama adds a look across the gorge. Its corresponding ticks are 300, 336 and 516. The disconnected control must fail at 360.
+The tests cover depth order, near clipping, shadows, frustum bounds, the gate timeline, the bell, audio falloff, picking, undo and restart alongside the earlier tests. The separate client runs 100 calls over each transport (19 gate, 41 flight and 40 courtyard). The [courtyard transcript](evidence/lookout.jsonl) checks a blocked walk, the repair, two exact replay checks, and matching PNG and WAV payloads. The standard route rings at tick 120, opens at 156 and finishes at 336. The panorama adds a look across the gorge. Its corresponding ticks are 300, 336 and 516. The disconnected control must fail at 360.
 
 ```sh
 ./rakt scenario run bell --json --record
@@ -83,7 +87,7 @@ For the [local gallery](evidence/index.html), the CPU renderer saved 541 frames 
 ffmpeg -hide_banner -loglevel error -y -framerate 60 -i out/hd-bell-%d.png -i out/bell.wav -vf 'fps=30,tpad=stop_mode=clone:stop_duration=0.5' -shortest -pix_fmt yuv420p -c:v libx264 -threads 4 -crf 26 -maxrate 3400k -bufsize 3400k -preset medium -c:a aac -b:a 96k -movflags +faststart out/lookout.mp4
 ```
 
-The bridge remains scenery. Next, make it traversable, drive delayed footsteps from recorded movement and test a mid-route save. High-resolution real-time rendering still needs a GPU backend. The human session is limited to 3,600 ticks before restart. Longer walks need a larger or streamed tape.
+The bridge remains scenery. Next, make it traversable, drive delayed footsteps from recorded movement and test a mid-route save. The live Metal path still needs a sustained performance test. The human session is limited to 3,600 ticks before restart. Longer walks need a larger or streamed tape.
 
 ## Reproduce from a clean tree
 
@@ -133,14 +137,14 @@ blood build rakt.viewer -o out/Watch.app/Contents/MacOS/watch
 blood build rakt.brand.mac_icon -o out/pack-icon
 ./out/pack-icon
 cp out/rakt.icns out/Ember.app/Contents/Resources/
-cp out/rakt.icns out/Watch.app/Contents/Resources/
+cp games/ridge.metal out/rakt.icns out/Watch.app/Contents/Resources/
 codesign --force --sign - out/Ember.app
 codesign --force --sign - out/Watch.app
 codesign --verify --strict out/Ember.app
 codesign --verify --strict out/Watch.app
 mkdir -p out/Lookout.app/Contents/MacOS out/Lookout.app/Contents/Resources
 cp platform/Lookout.plist out/Lookout.app/Contents/Info.plist
-cp out/rakt.icns out/Lookout.app/Contents/Resources/
+cp games/ridge.metal out/rakt.icns out/Lookout.app/Contents/Resources/
 blood build rakt.lookout_game -o out/Lookout.app/Contents/MacOS/lookout
 codesign --force --sign - out/Lookout.app
 codesign --verify --strict out/Lookout.app

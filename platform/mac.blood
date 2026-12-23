@@ -2,6 +2,8 @@ namespace rakt.mac
 
 
 pub extern service Cocoa {
+    fn indexed_draw(obj:u64, selector:u64, primitive:u64, count:u64, format:u64, buffer:u64, offset:u64) = "objc_msgSend"
+    fn frame_view(obj:u64, selector:u64, x:f64, y:f64, w:f64, h:f64) -> u64 = "objc_msgSend"
     fn upload(obj:u64, selector:u64, vertices:[u8], options:u64) -> u64 = "objc_msgSend"
     fn read_row(obj:u64, selector:u64, mut bytes:[u8], mut area:MetalRegion, level:u64) = "objc_msgSend"
     fn depth_value(obj:u64, selector:u64, value:f64) = "objc_msgSend"
@@ -86,7 +88,7 @@ priv fn begin(mut s: rakt.host.Session, scene: str) {
     s.revision += 1
 }
 
-priv fn run(app: u64, win: u64, view: u64, scene: str, server: bool, smoke: bool, source: rakt.host.Tape, dev: bool) -> u8
+priv fn run(app: u64, win: u64, view: u64, scene: str, server: bool, smoke: bool, source: rakt.host.Tape, dev: bool, shader: str) -> u8
     needs { Cocoa, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let mode = string(c"kCFRunLoopDefaultMode")
     let proto = rakt.host.protocol()
@@ -95,6 +97,16 @@ priv fn run(app: u64, win: u64, view: u64, scene: str, server: bool, smoke: bool
     if watching { rakt.host.seek(mut s,source,0) }
     else if !server { begin(mut s,scene) }
     let paused = watching && !smoke
+    let gpu = Renderer {}
+    defer shutdown(mut gpu)
+    let ready = false
+    if !shader.is_empty() && !server && s.world.game is .Lookout {
+        let error = prepare(mut gpu,shader)
+        ready = error.is_empty() && install(mut gpu,view)
+        if !ready { std.sys.Stdio.eprintln("Metal unavailable ($error), using CPU") }
+    }
+    let use_gpu = ready
+    let showing = false
     let last = std.sys.Clock.now()
     let debt: u64 = 0
     let keys = rakt.core.Input {}
@@ -171,6 +183,7 @@ priv fn run(app: u64, win: u64, view: u64, scene: str, server: bool, smoke: bool
                     draft = ""
                     continue
                 }
+                if kind == 10 && code == 46 && ready { use_gpu = !use_gpu }
                 if kind == 10 && code == 4 && !server && s.world.game is .Lookout { detail = !detail }
                 if watching && kind == 10 {
                     if code == 15 {
@@ -255,7 +268,9 @@ priv fn run(app: u64, win: u64, view: u64, scene: str, server: bool, smoke: bool
         previous_pause = paused
         previous_revision = s.revision
         let large = hill && !server && (detail || (smoke && frames >= 30))
-        let frame = if large || photo { rakt.pixels.blank() } else { rakt.host.draw(s.world) }
+        let focus = photo || (smoke && hill && frames == 12)
+        let gpu_frame = hill && use_gpu && !focus
+        let frame = if large || focus || gpu_frame { rakt.pixels.blank() } else { rakt.host.draw(s.world) }
         if hill {
             let h = s.world.hill
             let phase = rakt.lookout.foot(h)
@@ -281,14 +296,46 @@ priv fn run(app: u64, win: u64, view: u64, scene: str, server: bool, smoke: bool
         last_score = score
         was_open = s.world.yard.open
         strip(mut frame,s,paused,editing,draft,source.frames.len(),server,dev)
-        if photo || (smoke && hill && frames == 12) {
+        if gpu_frame {
+            if !showing {
+                let _ = Cocoa.one(gpu.view,Cocoa.sel(c"setHidden:"),0)
+                showing = true
+            }
+            let error = present(mut gpu,s.world.hill,s.world.tick,frame,large)
+            if !error.is_empty() {
+                std.sys.Stdio.eprintln("Metal frame failed ($error), using CPU")
+                ready = false
+                use_gpu = false
+            }
+        }
+        if showing && (!gpu_frame || !use_gpu) {
+            let _ = Cocoa.one(gpu.view,Cocoa.sel(c"setHidden:"),1)
+            showing = false
+        }
+        if hill && !server && (frames == 0 || redraw || smoke || (gpu_frame && !use_gpu)) {
+            let backend = if focus { "CPU lens" } else if showing {
+                if large { "Metal 1080p" } else { "Metal 720p" }
+            } else if large { "CPU 360p" } else { "CPU 180p" }
+            let mode_key = if ready { "M switch    " } else { "" }
+            let help = if watching && !s.human { "Space play    T take over    Arrows step" }
+                else { "Arrows move    Space ring    P pause" }
+            let title = native_text("The Fourth Bell    /    $backend    /    $mode_key$help    F focus    H detail    Esc quit")
+            let _ = Cocoa.one(win,Cocoa.sel(c"setTitle:"),title)
+            drop_object(title)
+        }
+        if focus {
             let print = rakt.lookout.portrait(s.world.hill,s.world.tick)
             if print.rgb.len() != 230400 || !display(view,print,true) { return 4 }
-        } else if large {
+        } else if !showing && large {
             let full = rakt.lookout.picture(s.world.hill,s.world.tick,2)
             overlay(mut full.canvas,frame)
             if !display(view,full.canvas,true) { return 4 }
-        } else if !display(view,frame,false) { return 4 }
+        } else if gpu_frame && !showing {
+            // Present the same tick and HUD if the drawable was lost.
+            let fallback = rakt.host.draw(s.world)
+            for i in 0u64..57600 { if frame.rgb[i] != 0 { fallback.rgb[i] = frame.rgb[i] } }
+            if !display(view,fallback,false) { return 4 }
+        } else if !showing && !display(view,frame,false) { return 4 }
         let _ = Cocoa.send(app,Cocoa.sel(c"updateWindows"))
         frames += 1
         if smoke {
@@ -308,7 +355,7 @@ priv fn run(app: u64, win: u64, view: u64, scene: str, server: bool, smoke: bool
 }
 
 /// NSRect is a homogeneous four-double aggregate in Darwin arm64 registers.
-pub fn launch(scene: str, server: bool, smoke: bool, source: rakt.host.Tape, dev: bool) -> u8
+pub fn launch(scene: str, server: bool, smoke: bool, source: rakt.host.Tape, dev: bool, shader: str) -> u8
     needs { Cocoa, std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
     let pool = Cocoa.pool()
     defer Cocoa.drain(pool)
@@ -331,7 +378,7 @@ pub fn launch(scene: str, server: bool, smoke: bool, source: rakt.host.Tape, dev
     let _ = Cocoa.send(win,Cocoa.sel(c"center"))
     let _ = Cocoa.one(win,Cocoa.sel(c"makeKeyAndOrderFront:"),0)
     let _ = Cocoa.one(app,Cocoa.sel(c"activateIgnoringOtherApps:"),1)
-    let result = run(app,win,view,scene,server,smoke,source,dev)
+    let result = run(app,win,view,scene,server,smoke,source,dev,shader)
     let _ = Cocoa.send(win,Cocoa.sel(c"close"))
     let _ = Cocoa.send(win,Cocoa.sel(c"release"))
     result

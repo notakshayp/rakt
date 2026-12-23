@@ -1,0 +1,101 @@
+namespace rakt.mac
+
+/// Local QA only. Read exactly one offscreen BGRA texture after command completion.
+priv fn readback(target:u64) -> std.bytes.Bytes needs { Cocoa } {
+    let row = std.bytes.Bytes.new()
+    row.resize(1280*4,0)
+    let out = std.bytes.Bytes.with_capacity(720*(1+1280*3))
+    for y in 0u64..720 {
+        if !scanline(target,mut row,y) { return std.bytes.Bytes.new() }
+        let data = row.view_of()
+        out.push_byte(0)
+        for x in 0u64..1280 { out.push_u24_be(std.bytes.load_u32_le(data,x*4)&0xffffff) }
+    }
+    rakt.pixels.png_rgb(1280,720,out)
+}
+
+priv fn evaluate(shader:str, tape:rakt.host.Tape, dir:str, film:bool) -> str needs { Cocoa,std.sys.Clock,std.sys.Fs } {
+    let g = Renderer {}
+    defer shutdown(mut g)
+    let error = prepare(mut g,shader)
+    if !error.is_empty() { return error }
+    let target = texture(g.device,80,1280,720,true)
+    defer drop_object(target)
+    if target == 0 { return "no_target" }
+    let empty = rakt.pixels.blank()
+    // Finish pipeline creation and first-use allocations before sampling.
+    for _ in 0u64..4 {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let warm = render_to(mut g,.{},0,empty,target,0)
+        if !warm.is_empty() { return warm }
+    }
+    let total:u64 = 0
+    let peak:u64 = 0
+    let count:u64 = 0
+    let first:u32 = 0
+    let distinct = false
+    let w = rakt.host.fresh(tape.scene,tape.seed)
+    let timings:Vec<u64> = []
+    for tick in 0u64..541 {
+        if tick > 0 { rakt.host.advance(mut w,tape.frames[tick-1].keys) }
+        let key = tick == 0 || tick == 105 || tick == 295 || tick == 324 || tick == 386 || tick == 516
+        let measure = tick%18 == 1
+        let movie = film && tick%2 == 0
+        if !key && !measure && !movie { continue }
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let start = std.sys.Clock.now()
+        let issue = render_to(mut g,w.hill,tick,empty,target,0)
+        let duration = std.sys.Clock.now()-start
+        if !issue.is_empty() { return issue }
+        if measure {
+            total += duration
+            peak = std.num.max<u64>(peak,duration)
+            timings.push(duration/1000)
+            count += 1
+        }
+        if key || movie {
+            let pixel = sample(target,640,360)
+            if tick == 0 { first = pixel }
+            if pixel != first { distinct = true }
+            if pixel>>24 != 255 { return "alpha_mismatch" }
+            let bytes = readback(target)
+            if bytes.len() == 0 { return "invalid_row" }
+            if key { std.sys.Fs.write_atomic("$dir/metal-$tick.png",bytes) ?? return "cannot_save" }
+            if movie { std.sys.Fs.write_atomic("$dir/frame-${tick/2}.png",bytes) ?? return "film_write" }
+        }
+    }
+    if !distinct || count != 30 || w.hill.finish != 516 || w.hill.opened != 336 || w.hill.rung != 300 { return "unexpected_walk" }
+    let raw = std.json.encode(timings)
+    timings.sort()
+    // Nearest-rank percentiles for exactly 30 samples.
+    "{\"ok\":true,\"backend\":\"metal\",\"width\":1280,\"height\":720,\"static_triangles\":${g.fixed_count/3},\"frames\":$count,\"mean_us\":${total/(1000*count)},\"peak_us\":${peak/1000},\"p50_us\":${timings[14]},\"p95_us\":${timings[28]},\"p99_us\":${timings[29]},\"samples_us\":$raw,\"rung\":300,\"opened\":336,\"sheltered\":516,\"film\":$film}"
+}
+
+/// Run from a locally packaged QA bundle. Never reached from the game or MCP.
+pub fn inspect_walk() -> u8 needs { Cocoa,std.sys.Env,std.sys.Fs,std.sys.Clock } {
+    provide { Cocoa,std.sys.SystemEnv,std.sys.SystemFs,std.sys.Clock.Live } {
+        let .Some(bytes) = std.os.argv0_bytes() else { return 2 }
+        let dir = std.path.parent(bytes.to_str() ?? return 2) ?? return 2
+        let root = "$dir/../Resources"
+        let shader = std.sys.Fs.read_text("$root/ridge.metal") ?? ""
+        let film = std.sys.Fs.read_text("$root/film.txt") ?? ""
+        let payload = std.sys.Fs.read_text("$root/panorama.rkt") ?? return 2
+        let tape = std.json.decode<rakt.host.Tape>(payload) ?? return 2
+        if tape.scene != "bell" || tape.frames.len() != 540 || !rakt.host.verify(tape).contains("verified_ticks") { return 2 }
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let contents = std.path.parent(dir) ?? return 2
+        let bundle = std.path.parent(contents) ?? return 2
+        let base = std.path.parent(bundle) ?? return 2
+        let out = "$base/metal-frames"
+        std.sys.Fs.make_dir_all(out) ?? return 3
+        std.sys.Fs.write_atomic("$out/report.json",r#"{"ok":false,"error":"in_progress"}"#) ?? return 3
+        let r = evaluate(shader,tape,out,film.trim()=="yes")
+        let ok = r.starts_with("{")
+        let result = if ok { r.clone() } else { "{\"ok\":false,\"error\":\"$r\"}" }
+        std.sys.Fs.write_atomic("$out/report.json",result) ?? return 3
+        if ok { 0 } else { 1 }
+    }
+}

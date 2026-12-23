@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* Added live Metal rendering and a CPU switch to The Fourth Bell. Static scenery uses indexed buffers. The [camera sweep](docs/detail.md) demonstrates detail selection independently.
+* Fixed GPU texture row stride and removed window setup from the replay capture utility. Added world normals and sun visibility to agent captures.
+* Ember replay failures identify the exact progress field and scalar values. Framebuffer tests now check all four corners, empty draws and offscreen rectangles.
+* Every pull request now includes a reproducible demo.
+
 * Added photo mode to the Mac courtyard, Watch, replay CLI and MCP. It uses the same simulation tick for every lens sample.
 * Added depth, surface ID and base color views to MCP and replay capture. The independent client checks each image across both transports.
 * Added direct Metal device discovery, triangle readback and an offscreen comparison with the CPU courtyard on Apple Silicon.

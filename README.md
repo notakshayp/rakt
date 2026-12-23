@@ -9,8 +9,8 @@ A game engine written in Blood where a person and an agent can play the same sce
 **Pre-alpha** · Apple Silicon macOS · Headless Linux x86-64 · [MIT](LICENSE) · [Engine checklist](ROADMAP.md#engine-checklist) · [Test results](docs/status.md)
 
 <p align="center">
-  <a href="https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/lookout.mp4"><img src="docs/evidence/lookout.png" width="960" alt="A brass bell hangs above a rain-soaked stone path in the Western Ghats. Beyond it, a wooden gate guards a shelter."></a><br>
-  <strong>The Fourth Bell</strong> · Playable courtyard · <a href="https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/lookout.mp4">Watch the 9.5-second walk with sound ↗</a> · <a href="docs/evidence/lookout.jsonl">Read the agent run</a>
+  <a href="https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/metal.mp4"><img src="docs/evidence/metal-0.png" width="960" alt="A brass bell hangs above a rain-soaked stone path in the Western Ghats. Beyond it, a wooden gate guards a shelter."></a><br>
+  <strong>The Fourth Bell</strong> · Live Metal courtyard · <a href="https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/metal.mp4">Watch the 9.5-second walk with sound ↗</a> · <a href="docs/evidence/lookout.jsonl">Read the agent run</a>
 </p>
 
 Look left over the gorge. Walk to the brass bell, ring it and slip under the rising gate. The shelter is marked by a brass sun. RAKT builds the scene from triangles and synthesizes the sound in Blood. This is the first courtyard of a longer game.
@@ -32,7 +32,7 @@ blood build -o rakt
 | `./rakt watch fixtures/bell.rkt` | `./rakt mcp --project . --visible` (Mac) |
 | [Courtyard rules](games/lookout.blood) | [Setup, tools and CLI fallback](docs/agent.md) |
 
-**W/S** walk forward and back. **A/D** turn. The arrows also work. Press **Space** near the bell and **H** for higher detail. **F** toggles a focused still. **P** pauses, **N** steps, **R** restarts and **Esc** quits.
+**W/S** walk forward and back. **A/D** turn. The arrows also work. Press **Space** near the bell, **H** for higher detail and **M** to switch between Metal and CPU. The window title shows the active backend. Start with `./rakt play bell --cpu` to force software rendering. **F** toggles a focused still. **P** pauses, **N** steps, **R** restarts and **Esc** quits.
 
 ## Engine demos
 
@@ -44,7 +44,7 @@ Each preview below came from the engine. Open [the local gallery](docs/evidence/
 | --- | --- | --- |
 | ![Falls behind a suspension bridge](docs/evidence/gorge.png) | ![Tarnish and rings on the bell](docs/evidence/brass.png) | ![A brass sun between two lamps](docs/evidence/shelter.png) |
 
-A second camera below the path renders reflections. Raindrops disturb them. A light-space depth map casts shadows through the canopy. The bell sings with nine decaying partials. Walk away and the sound fades, then drops again under the roof. The [720p clip](https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/lookout.mp4) is an offline CPU render of a real input tape. The live CPU view runs at 320 × 180 or 640 × 360.
+A second camera below the path renders reflections. Raindrops disturb them. A light-space depth map casts shadows through the canopy. The bell sings with nine decaying partials. Walk away and the sound fades, then drops again under the roof. The [hero clip](https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/metal.mp4) replays 540 ticks at a fixed step with the engine’s own audio. The Mac window renders at 720p or 1080p on Metal. The [CPU clip](https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/lookout.mp4) is an offline CPU render of a real input tape. The live CPU view runs at 320 × 180 or 640 × 360.
 
 ```sh
 ./rakt scenario run panorama --json --record
@@ -65,11 +65,25 @@ Press **F** at the start. Look at the water on the bell and the twisted cord abo
 ./rakt photo fixtures/bell.rkt 0 124 65 --hd  # 48 samples, 1280 × 720
 ```
 
+### How much geometry does this take?
+
+The renderer shares 90,484 static vertices across 45,532 triangles. Three passes reuse those buffers for the sun, the reflection and the player. Indexing saved 191,408 bytes and left six different views pixel-identical to the original Metal draw. [Run the comparison](docs/platforms.md#live-metal-courtyard) · [Inspect the camera sweep](docs/detail.md)
+
+| CPU reference at tick 0 | Metal at tick 0 |
+| --- | --- |
+| ![Reference rendering](docs/evidence/hd-bell-0.png) | ![Metal rendering](docs/evidence/metal-0.png) |
+
+[Drag the divider locally](docs/evidence/renderer.html) · [30 offscreen samples](docs/evidence/gpu.json) · [Open rendering work](https://github.com/notakshayp/rakt/issues/3)
+
 ### What can the agent see?
 
 | Base color | Depth · warm is near | Surface groups · bell in gold |
 | --- | --- | --- |
 | ![Courtyard before atmospheric effects](docs/evidence/albedo-bell-0.png) | ![Path receding from pale gold to blue](docs/evidence/depth-bell-0.png) | ![Gold bell frame and pink gate](docs/evidence/ids-bell-0.png) |
+
+| World-space face normals | Sun visibility · dark means occluded |
+| --- | --- |
+| ![Upward faces in green](docs/evidence/normals-bell-0.png) | ![Cast shadows under the canopy](docs/evidence/shadow-bell-0.png) |
 
 These CPU views share a camera and a tick. Ask MCP for `pass_capture` with `{"pass":"ids"}` or run `./rakt capture fixtures/bell.rkt 0 --pass ids`. Pick pixel (124, 65) to find the bell. Use the same pixel with `photo_capture` to take a close-up.
 
@@ -81,7 +95,7 @@ These CPU views share a camera and a tick. Ask MCP for `pass_capture` with `{"pa
 | --- | --- |
 | ![Bell swings beside closed bars](docs/evidence/locked.png) | ![Same camera and swing, clear passage to the sun](docs/evidence/lift.png) |
 
-The [client](qa/client.blood) identified the bell from one pixel. It rang it, observed the player blocked at 7.6 m, restored spawn, changed only the connection and repeated the same actions. The player reached 12 m. Both replays verified. [38 calls and responses](docs/evidence/lookout.jsonl) · [Matched views](docs/evidence/bell.html) · [First render vs today](docs/evidence/lighting.html)
+The [client](qa/client.blood) identified the bell from one pixel. It rang it, observed the player blocked at 7.6 m, restored spawn, changed only the connection and repeated the same actions. The player reached 12 m. Both replays verified. [40 calls and responses](docs/evidence/lookout.jsonl) · [Matched views](docs/evidence/bell.html) · [First render vs today](docs/evidence/lighting.html)
 
 ```sh
 ./rakt session --json < fixtures/lookout.jsonl
@@ -146,6 +160,6 @@ Try the negative control with `./rakt scenario run broken --json`. It deliberate
 
 ## What comes next
 
-The bridge is scenery today. The [roadmap](ROADMAP.md) covers the longer three-bell walk, delayed footsteps, GPU rendering, spatial audio, general rigid bodies, agent reattachment and an editor.
+The bridge is scenery today. The [roadmap](ROADMAP.md) covers the longer three-bell walk, delayed footsteps, skinned meshes, spatial audio, general rigid bodies, agent reattachment and an editor.
 
 [Architecture](docs/architecture.md) · [Platforms](docs/platforms.md) · [Blood policy](docs/blood-policy.md) · [Contribute](CONTRIBUTING.md) · [Starter issues](https://github.com/notakshayp/rakt/labels/good%20first%20issue)
