@@ -26,7 +26,7 @@ blood run prism.visibility
 Expected output
 
 ```json
-{"camera":[1,3,5],"reflection_y0":[1,2],"reflection_y1":[2],"light":[1,2,3,4,5],"reverse_winding":true}
+{"ok":true,"camera":[1,3,5],"reflection_y0":[1,2],"reflection_y1":[2],"light":[1,2,3,4,5],"reverse_winding":true}
 ```
 
 ## Build the lists
