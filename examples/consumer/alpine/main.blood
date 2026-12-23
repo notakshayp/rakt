@@ -2,6 +2,7 @@ namespace alpine
 
 const WIDTH:u64 = 1920
 const HEIGHT:u64 = 1080
+const ROUTE_TICKS:u64 = 3000
 
 /// Keys held this tick. Distances are metres and angles are radians.
 @derive(Copy)
@@ -50,43 +51,80 @@ priv fn fly(mut c:rakt.spatial.Camera,h:Hands,land:Land) {
     c.eye.y = std.f64.clamp(c.eye.y+go*std.f64.sin(c.pitch)+(h.rise-h.sink)*0.6,floor,900.0)
 }
 
-/// Select, copy indices and upload only when the view or mode needs it.
-/// The upload API replaces both buffers, so it also copies the vertices.
+/// Per-update costs. Selection covers the main and mirrored views.
 @derive(Copy)
-priv struct Cost { select_us:u64 = 0, indices_us:u64 = 0, upload_us:u64 = 0, updated:bool = false }
+priv struct Cost { select_us:u64 = 0, lists_us:u64 = 0, upload_us:u64 = 0, updated:bool = false }
 
-priv fn refresh(mut g:rakt.mac.Renderer,mut w:World,mut s:Picker,cam:rakt.spatial.Camera,mode:Mode,force:bool) -> Result<Cost,str> needs { rakt.mac.Cocoa } {
-    if !force && ((mode is .Resident) || !due(s,cam)) { return .Ok(.{}) }
-    let a = std.perf.now_ns()
-    select(mut s,w,cam,WIDTH,HEIGHT)
-    let b = std.perf.now_ns()
-    // A turn can reselect without changing a tier. Skip the upload then.
-    if !force && s.hill_counts.changed == 0 && s.prop_counts.changed == 0 {
-        return .Ok(.{select_us:(b-a)/1000})
-    }
-    assemble(mut w,s,mode)
-    let c = std.perf.now_ns()
-    let issue = rakt.mac.upload_mesh(mut g,w.stream)
-    if !issue.is_empty() { return .Err(issue) }
-    .Ok(.{select_us:(b-a)/1000,indices_us:(c-b)/1000,upload_us:(std.perf.now_ns()-c)/1000,updated:true})
+/// Two cameras and one light each keep their own choice of meshes.
+priv struct Show {
+    world:World
+    stage:Stage
+    view:Picker
+    mirror:Picker
+    casters:Groups
+    loads:Loads
+    center:rakt.spatial.Point
+    mirror_ground:std.bytes.Bytes
 }
 
-priv fn label(w:World,s:Picker,mode:Mode,auto:bool,gpu:u64) -> str {
-    let p = s.prop_counts
-    let h = s.hill_counts
+priv fn refresh(mut s:Show,pose:Pose,mode:Mode,now:f64,force:bool) -> Result<Cost,str> needs { rakt.mac.Cocoa } {
+    let cam = pose.camera
+    if !force && !due(s.view,cam,now) { return .Ok(.{}) }
+    let a = std.perf.now_ns()
+    select(mut s.view,s.world,rolled(guard(cam,SCENE_W,SCENE_H),pose.roll),cam,now)
+    select(mut s.mirror,s.world,mirrored(rolled(guard(cam,1280,720),pose.roll)),cam,now)
+    let b = std.perf.now_ns()
+    let ahead = rakt.spatial.v(cam.eye.x+230.0*std.f64.sin(cam.yaw),0.0,cam.eye.z+230.0*std.f64.cos(cam.yaw))
+    ahead.y = std.f64.max(s.world.land.at(ahead.x,ahead.z),0.0)
+    s.center = ahead
+    // Take the stream out so the terrain copy can borrow the world.
+    let ids = std.mem.take(mut s.world.stream.indices)
+    assemble(mut ids,s.world,s.view,mode)
+    s.world.stream.indices = move ids
+    assemble(mut s.mirror_ground,s.world,s.mirror,mode)
+    group_view(mut s.view,s.world,mode,now)
+    group_view(mut s.mirror,s.world,mode,now)
+    group_casters(mut s.casters,s.world,s.center,340.0)
+    let c = std.perf.now_ns()
+    let issue = rakt.mac.upload_mesh(mut s.stage.land,s.world.stream)
+    if !issue.is_empty() { return .Err(issue) }
+    load_views(mut s.loads,s.stage,s.view.groups,s.mirror.groups,s.casters,s.mirror_ground)
+    .Ok(.{select_us:(b-a)/1000,lists_us:(c-b)/1000,upload_us:(std.perf.now_ns()-c)/1000,updated:true})
+}
+
+priv fn main_triangles(s:Show) -> u64 { s.world.stream.indices.len()/12+s.view.groups.triangles }
+priv fn mirror_triangles(s:Show) -> u64 { s.mirror_ground.len()/12+s.mirror.groups.triangles }
+
+priv fn render(mut s:Show,m:Moment,output:u64,depth:u64,drawable:u64) -> str needs { rakt.mac.Cocoa,Batch } {
+    draw_stage(mut s.stage,s.world,s.loads,s.view.groups,s.mirror.groups,s.casters,m,output,depth,drawable)
+}
+
+priv fn present(mut s:Show,m:Moment,depth:u64) -> str needs { rakt.mac.Cocoa,Batch } {
+    let drawable = rakt.mac.Cocoa.send(s.stage.land.layer,rakt.mac.Cocoa.sel(c"nextDrawable"))
+    if drawable == 0 { return "drawable" }
+    render(mut s,m,rakt.mac.Cocoa.send(drawable,rakt.mac.Cocoa.sel(c"texture")),depth,drawable)
+}
+
+priv fn label(s:Show,mode:Mode,auto:bool,hour:f64) -> str {
+    let p = s.view.prop_counts
+    let h = s.view.hill_counts
     let name = if mode is .Adaptive { "ADAPTIVE" } else { "FULL DETAIL" }
     let tiers = if mode is .Adaptive { "near ${p.fine+h.fine} · mid ${p.medium+h.medium} · far ${p.coarse+h.coarse}" }
         else { "${p.total-p.hidden+h.total-h.hidden} objects at full detail" }
     let trip = if auto { "P fly" } else { "P route" }
-    "Alpine Pass  /  $name  /  ${triangles(w)/1000}k triangles · $tiers  /  GPU ${gpu/1000}.${gpu%1000/100} ms  /  L detail · $trip · WASD QE · drag or arrows look · R reset · Esc"
+    let gpu = s.stage.gpu_us
+    "Alpine Pass  /  ${clock(hour)}  /  $name  /  ${main_triangles(s)/1000}k triangles · $tiers  /  GPU ${gpu/1000}.${gpu%1000/100} ms  /  L detail · T +1 hour · Y hold time · $trip · WASD QE · drag or arrows look · R reset · Esc"
 }
 
-priv fn play(mut g:rakt.mac.Renderer,mut w:World,win:u64,limit:u64) -> str needs { rakt.mac.Cocoa,std.sys.Clock } {
+/// A full day passes every four minutes of play unless it is held.
+priv fn play(mut s:Show,win:u64,depth:u64,limit:u64) -> str needs { rakt.mac.Cocoa,Batch,std.sys.Clock } {
     let app = rakt.mac.Cocoa.send(rakt.mac.Cocoa.cls(c"NSApplication"),rakt.mac.Cocoa.sel(c"sharedApplication"))
     let _ = rakt.mac.Cocoa.one(app,rakt.mac.Cocoa.sel(c"activateIgnoringOtherApps:"),1)
     let loop_mode = rakt.mac.string(c"kCFRunLoopDefaultMode")
-    let s = picker(w)
-    let cam = route(w.land,0.0)
+    let pose = route(s.world,0.0)
+    let hour:f64 = 9.0
+    let running = true
+    let seconds:f64 = 0.0
     let hands = Hands {}
     let mode = Mode.Adaptive
     let auto = true
@@ -110,14 +148,17 @@ priv fn play(mut g:rakt.mac.Renderer,mut w:World,win:u64,limit:u64) -> str needs
                 if kind == 10 && key == 15 {
                     ticks = 0
                     auto = true
-                    rakt.spatial.detail_cut(mut s.hills)
-                    rakt.spatial.detail_cut(mut s.props)
+                    hour = 9.0
+                    cut(mut s.view)
+                    cut(mut s.mirror)
                     force = true
                 }
+                if kind == 10 && key == 17 { hour += 1.0 }
+                if kind == 10 && key == 16 { running = !running }
                 hold(mut hands,key,kind==10)
             } else if kind == 6 && rakt.mac.Cocoa.flag(win,rakt.mac.Cocoa.sel(c"isKeyWindow")) != 0 {
                 auto = false
-                look(mut cam,rakt.mac.Cocoa.seconds(ev,rakt.mac.Cocoa.sel(c"deltaX"))*0.0035,-rakt.mac.Cocoa.seconds(ev,rakt.mac.Cocoa.sel(c"deltaY"))*0.0035)
+                look(mut pose.camera,rakt.mac.Cocoa.seconds(ev,rakt.mac.Cocoa.sel(c"deltaX"))*0.0035,-rakt.mac.Cocoa.seconds(ev,rakt.mac.Cocoa.sel(c"deltaY"))*0.0035)
             } else { let _ = rakt.mac.Cocoa.one(app,rakt.mac.Cocoa.sel(c"sendEvent:"),ev) }
         }
         let _ = rakt.mac.Cocoa.send(app,rakt.mac.Cocoa.sel(c"updateWindows"))
@@ -130,17 +171,28 @@ priv fn play(mut g:rakt.mac.Renderer,mut w:World,win:u64,limit:u64) -> str needs
             due_at += 16666667
             steps += 1
             if auto {
-                ticks = std.num.min<u64>(ticks+1,1800)
-                cam = route(w.land,ticks.to_f64()/1800.0)
-            } else { fly(mut cam,hands,w.land) }
+                // Fly up the valley, then start again from the lower lake.
+                ticks += 1
+                if ticks > ROUTE_TICKS {
+                    ticks = 0
+                    cut(mut s.view)
+                    cut(mut s.mirror)
+                }
+                pose = route(s.world,ticks.to_f64()/ROUTE_TICKS.to_f64())
+            } else {
+                fly(mut pose.camera,hands,s.world.land)
+                pose.roll *= 0.92
+            }
+            seconds += 1.0/60.0
+            if running { hour += 24.0/14400.0 }
         }
         if steps == 4 { due_at = std.sys.Clock.now() }
-        if refresh(mut g,mut w,mut s,cam,mode,force) is .Err(issue) { return issue }
+        if refresh(mut s,pose,mode,seconds,force) is .Err(issue) { return issue }
         force = false
-        let draw = rakt.mac.present_indexed(mut g,cam,ticks.to_f64()/60.0)
+        let draw = present(mut s,.{camera:pose.camera,roll:pose.roll,seconds:seconds,hour:hour,center:s.center},depth)
         if !draw.is_empty() { return draw }
         if frames%12 == 0 {
-            let text = rakt.mac.native_text(label(w,s,mode,auto,g.last_gpu_us))
+            let text = rakt.mac.native_text(label(s,mode,auto,hour))
             let _ = rakt.mac.Cocoa.one(win,rakt.mac.Cocoa.sel(c"setTitle:"),text)
             rakt.mac.drop_object(text)
         }
@@ -168,133 +220,168 @@ priv struct Trial {
     updates:u64
     missing_gpu_samples:u64
     mean_triangles:u64
+    mean_mirror_triangles:u64
+    mean_shadow_triangles:u64
     frame_us:Spread
     gpu_us:Spread
     submit_wait_us:Spread
     select_us:Spread
-    indices_us:Spread
+    lists_us:Spread
     upload_us:Spread
     tier_changes:u64
 }
 
-/// Four 75-frame stretches of the route at play speed, each after 20 warm
-/// frames. Synchronization is off and nothing sleeps, so frame_us is work plus
-/// waiting for the GPU. Update costs cover only the frames that updated.
-priv fn trial(mut g:rakt.mac.Renderer,mut w:World,win:u64,mode:Mode,order:u64) -> Result<Trial,str> needs { rakt.mac.Cocoa } {
-    let s = picker(w)
+/// Four 50-frame stretches of the route at play speed, morning to night, each
+/// after 15 warm frames. Synchronization is off and nothing sleeps, so frame_us
+/// is work plus waiting. Update costs cover only the frames that updated.
+priv fn trial(mut s:Show,win:u64,depth:u64,mode:Mode,order:u64) -> Result<Trial,str> needs { rakt.mac.Cocoa,Batch } {
     let frame:Vec<u64> = []
     let gpu:Vec<u64> = []
     let wait:Vec<u64> = []
     let selects:Vec<u64> = []
-    let indices:Vec<u64> = []
+    let lists:Vec<u64> = []
     let uploads:Vec<u64> = []
     let drawn:u64 = 0
+    let reflected:u64 = 0
+    let cast_sum:u64 = 0
     let missing:u64 = 0
     let changes:u64 = 0
     for stretch in 0u64..4 {
-        rakt.spatial.detail_cut(mut s.hills)
-        rakt.spatial.detail_cut(mut s.props)
-        for i in 0u64..95 {
+        cut(mut s.view)
+        cut(mut s.mirror)
+        for i in 0u64..65 {
             let pool = rakt.mac.Cocoa.pool()
             defer rakt.mac.Cocoa.drain(pool)
             if !rakt.mac.poll_window(win) { return .Err("cancelled") }
-            let tick = 80+stretch*430+i
-            let cam = route(w.land,tick.to_f64()/1800.0)
+            let tick = STARTS[stretch]+i
+            let pose = route(s.world,tick.to_f64()/ROUTE_TICKS.to_f64())
             let begin = std.perf.now_ns()
-            let cost = match refresh(mut g,mut w,mut s,cam,mode,i == 0) { .Ok(c) => c, .Err(e) => { return .Err(e.clone()) } }
+            let cost = match refresh(mut s,pose,mode,tick.to_f64()/60.0,i == 0) { .Ok(c) => c, .Err(e) => { return .Err(e.clone()) } }
             let ready = std.perf.now_ns()
-            let issue = rakt.mac.present_indexed(mut g,cam,tick.to_f64()/60.0)
+            let issue = present(mut s,.{camera:pose.camera,roll:pose.roll,seconds:tick.to_f64()/60.0,hour:HOURS[stretch],center:s.center},depth)
             let end = std.perf.now_ns()
             if !issue.is_empty() { return .Err(issue) }
-            if i < 20 { continue }
+            if i < 15 { continue }
             frame.push((end-begin)/1000)
             wait.push((end-ready)/1000)
-            if g.last_gpu_us == 0 { missing += 1 } else { gpu.push(g.last_gpu_us) }
-            drawn += triangles(w)
-            if cost.select_us > 0 { selects.push(cost.select_us) }
+            if s.stage.gpu_us == 0 { missing += 1 } else { gpu.push(s.stage.gpu_us) }
+            drawn += main_triangles(s)
+            reflected += mirror_triangles(s)
+            cast_sum += s.casters.triangles
             if cost.updated {
-                indices.push(cost.indices_us)
+                selects.push(cost.select_us)
+                lists.push(cost.lists_us)
                 uploads.push(cost.upload_us)
-                changes += s.hill_counts.changed+s.prop_counts.changed
+                changes += s.view.hill_counts.changed+s.view.prop_counts.changed
             }
         }
     }
-    .Ok(.{mode:mode_name(mode),order:order,frames:frame.len(),updates:uploads.len(),missing_gpu_samples:missing,mean_triangles:drawn/frame.len(),
+    let n = frame.len()
+    .Ok(.{mode:mode_name(mode),order:order,frames:n,updates:uploads.len(),missing_gpu_samples:missing,mean_triangles:drawn/n,
+          mean_mirror_triangles:reflected/n,mean_shadow_triangles:cast_sum/n,
           frame_us:spread(frame),gpu_us:spread(gpu),submit_wait_us:spread(wait),select_us:spread(selects),
-          indices_us:spread(indices),upload_us:spread(uploads),tier_changes:changes})
+          lists_us:spread(lists),upload_us:spread(uploads),tier_changes:changes})
 }
 
+/// Lake, forest, burst and climb. The same poses serve stills and timing.
+const SHOTS:[f64; 4] = [0.135,0.40,0.565,0.93]
+const STARTS:[u64; 4] = [400,1140,1660,2760]
+
+/// Morning, afternoon, sunset and night.
+const HOURS:[f64; 4] = [9.5,15.2,16.8,22.4]
+
 priv fn size(w:World) -> str {
-    "\"width\":$WIDTH,\"height\":$HEIGHT,\"trees\":${w.trees},\"rocks\":${w.rocks},\"chunks\":${w.chunks},\"vertex_bytes\":${w.stream.vertices.len()},\"index_pool_bytes\":${w.pool.len()}"
+    "\"output\":[$WIDTH,$HEIGHT],\"scene\":[$SCENE_W,$SCENE_H],\"trees\":${w.trees},\"shrubs\":${w.shrubs},\"rocks\":${w.rocks},\"chunks\":${w.hills.len()},\"terrain_vertex_bytes\":${w.stream.vertices.len()},\"scan_vertex_bytes\":${w.scans.data.vertices.len()}"
 }
 
 /// Mirrored order cancels slow drift such as temperature.
-priv fn compare(mut g:rakt.mac.Renderer,mut w:World,win:u64) -> str needs { rakt.mac.Cocoa } {
-    if !rakt.mac.display_sync(g,false) { return "display_sync" }
+priv fn compare(mut s:Show,win:u64,depth:u64) -> str needs { rakt.mac.Cocoa,Batch } {
+    if !rakt.mac.display_sync(s.stage.land,false) { return "display_sync" }
     let out:Vec<Trial> = []
-    for mode in [Mode.Resident,Mode.Culled,Mode.Adaptive,Mode.Adaptive,Mode.Culled,Mode.Resident] {
-        match move trial(mut g,mut w,win,mode,out.len()) {
+    for mode in [Mode.Culled,Mode.Adaptive,Mode.Adaptive,Mode.Culled] {
+        match move trial(mut s,win,depth,mode,out.len()) {
             .Ok(t) => out.push(t)
             .Err(e) => { return e.clone() }
         }
     }
-    "{\"ok\":true,\"backend\":\"metal\",\"display_sync\":false,${size(w)},\"trials\":${std.json.encode(out)}}"
+    "{\"ok\":true,\"backend\":\"metal\",\"display_sync\":false,${size(s.world)},\"trials\":${std.json.encode(out)}}"
 }
 
-/// The same pose twice. Only the index stream differs between the files.
-priv fn pairs(mut g:rakt.mac.Renderer,mut w:World,dir:str,film:bool) -> str needs { rakt.mac.Cocoa,std.sys.Fs } {
+/// The same pose and hour twice. Only the selected meshes differ.
+priv fn pairs(mut s:Show,dir:str,film:bool) -> str needs { rakt.mac.Cocoa,Batch,std.sys.Fs } {
+    let image = rakt.mac.texture(s.stage.land.device,80,WIDTH,HEIGHT,true)
+    let depth = rakt.mac.texture(s.stage.land.device,252,WIDTH,HEIGHT,false)
+    defer rakt.mac.drop_object(image)
+    defer rakt.mac.drop_object(depth)
     let rows = ""
-    let sum = std.hash.crc32(w.stream.vertices.view_of())
+    let sum = std.hash.crc32(s.world.stream.vertices.view_of())
     for shot in 0u64..4 {
-        let t = 0.05+shot.to_f64()*0.24
+        let t = SHOTS[shot]
         for mode in [Mode.Culled,Mode.Adaptive] {
             let pool = rakt.mac.Cocoa.pool()
             defer rakt.mac.Cocoa.drain(pool)
-            let s = picker(w)
-            let cam = route(w.land,t)
-            if refresh(mut g,mut w,mut s,cam,mode,true) is .Err(issue) { return issue }
+            cut(mut s.view)
+            cut(mut s.mirror)
+            let pose = route(s.world,t)
+            if refresh(mut s,pose,mode,t*60.0,true) is .Err(issue) { return issue }
             // Leave first-use costs out of the reported GPU time.
-            let png = std.bytes.Bytes.new()
-            for _ in 0u64..3 { png = rakt.mac.capture_indexed(mut g,cam,t*30.0,WIDTH,HEIGHT) }
+            for _ in 0u64..3 {
+                let issue = render(mut s,.{camera:pose.camera,roll:pose.roll,seconds:t*60.0,hour:HOURS[shot],center:s.center},image,depth,0)
+                if !issue.is_empty() { return issue }
+            }
+            let png = photograph(image,WIDTH,HEIGHT)
             if png.len() == 0 { return "capture_failed" }
             let name = if mode is .Adaptive { "adaptive" } else { "full" }
             std.sys.Fs.write_atomic("$dir/$name-$shot.png",png) ?? return "capture_write"
             if !rows.is_empty() { rows.push(",") }
-            rows.push("{\"shot\":$shot,\"mode\":\"$name\",\"route\":$t,\"triangles\":${triangles(w)},\"gpu_us\":${g.last_gpu_us},\"hills\":${std.json.encode(s.hill_counts)},\"props\":${std.json.encode(s.prop_counts)}}")
+            rows.push("{\"shot\":$shot,\"mode\":\"$name\",\"route\":$t,\"clock\":\"${clock(HOURS[shot])}\",\"triangles\":${main_triangles(s)},\"mirror_triangles\":${mirror_triangles(s)},\"shadow_triangles\":${s.casters.triangles},\"gpu_us\":${s.stage.gpu_us},\"hills\":${std.json.encode(s.view.hill_counts)},\"props\":${std.json.encode(s.view.prop_counts)}}")
         }
     }
-    if std.hash.crc32(w.stream.vertices.view_of()) != sum { return "vertices_changed" }
-    let frames:u64 = if film { 240 } else { 0 }
-    let s = picker(w)
+    if std.hash.crc32(s.world.stream.vertices.view_of()) != sum { return "vertices_changed" }
+    // One flight up the valley from morning to the next night.
+    let frames:u64 = if film { 1080 } else { 0 }
+    cut(mut s.view)
+    cut(mut s.mirror)
     for i in 0..frames {
         let pool = rakt.mac.Cocoa.pool()
         defer rakt.mac.Cocoa.drain(pool)
-        let t = i.to_f64()/240.0
-        let cam = route(w.land,t)
-        if refresh(mut g,mut w,mut s,cam,.Adaptive,i == 0) is .Err(issue) { return issue }
-        let png = rakt.mac.capture_indexed(mut g,cam,t*30.0,1280,720)
+        let t = i.to_f64()/frames.to_f64()
+        let pose = route(s.world,t)
+        if refresh(mut s,pose,.Adaptive,i.to_f64()/30.0,i == 0) is .Err(issue) { return issue }
+        let issue = render(mut s,.{camera:pose.camera,roll:pose.roll,seconds:i.to_f64()/30.0,hour:8.0+15.5*t,center:s.center},image,depth,0)
+        if !issue.is_empty() { return issue }
+        let png = photograph(image,WIDTH,HEIGHT)
         if png.len() == 0 { return "film_capture" }
         std.sys.Fs.write_atomic("$dir/film-$i.png",png) ?? return "film_write"
     }
-    "{\"ok\":true,\"backend\":\"metal\",${size(w)},\"film_frames\":$frames,\"captures\":[$rows]}"
+    "{\"ok\":true,\"backend\":\"metal\",${size(s.world)},\"film_frames\":$frames,\"captures\":[$rows]}"
 }
 
-priv fn run(shader:str,dir:str,task:str) -> str needs { rakt.mac.Cocoa,std.sys.Fs,std.sys.Clock } {
+priv fn run(shader:str,assets:str,dir:str,task:str) -> str needs { rakt.mac.Cocoa,Batch,std.sys.Fs,std.sys.Clock } {
     let pool = rakt.mac.Cocoa.pool()
     defer rakt.mac.Cocoa.drain(pool)
-    let g = rakt.mac.Renderer {profile:true}
-    defer rakt.mac.shutdown(mut g)
-    let error = rakt.mac.open_indexed(mut g,shader)
+    let file = std.sys.Fs.read_regular_bounded("$assets/scans.bin",64000000) ?? return "missing_assets"
+    let .Some(scans) = load_scans(file) else { return "invalid_scans" }
+    let world = build(9.0,scans)
+    let view = picker(world)
+    let mirror = picker(world)
+    let s = Show {world:move world,stage:new_stage(),view:move view,mirror:move mirror,
+        casters:.{ids:std.bytes.Bytes.new(),at:[],triangles:0},loads:.{},center:rakt.spatial.v(0.0,0.0,0.0),mirror_ground:std.bytes.Bytes.new()}
+    defer close_stage(mut s.stage)
+    defer close_loads(mut s.loads)
+    let error = open_stage(mut s.stage,s.world,shader,assets)
     if !error.is_empty() { return error }
-    let w = build(8.5)
-    if task == "capture" || task == "film" { return pairs(mut g,mut w,dir,task == "film") }
+    if task == "capture" || task == "film" { return pairs(mut s,dir,task == "film") }
     let win = rakt.mac.make_window("Alpine Pass  /  RAKT  /  Metal")
     if win == 0 { return "no_window" }
     defer rakt.mac.close_window(win)
-    if !rakt.mac.install(mut g,rakt.mac.window_view(win)) { return "no_layer" }
-    if !rakt.mac.resize(mut g,WIDTH,HEIGHT) { return "resize_failed" }
-    if task == "bench" { return compare(mut g,mut w,win) }
-    play(mut g,mut w,win,if task == "smoke" { 180 } else { 0 })
+    if !rakt.mac.install(mut s.stage.land,rakt.mac.window_view(win)) { return "no_layer" }
+    if !rakt.mac.resize(mut s.stage.land,WIDTH,HEIGHT) { return "resize_failed" }
+    let _ = rakt.mac.Cocoa.one(s.stage.land.view,rakt.mac.Cocoa.sel(c"setHidden:"),0)
+    let depth = rakt.mac.texture(s.stage.land.device,252,WIDTH,HEIGHT,false)
+    defer rakt.mac.drop_object(depth)
+    if task == "bench" { return compare(mut s,win,depth) }
+    play(mut s,win,depth,if task == "smoke" { 180 } else { 0 })
 }
 
 /// play, smoke, capture, film or bench. All but play exit without input.
@@ -315,7 +402,7 @@ pub fn main() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio }
     let log = "$dir/$task.json"
     std.sys.Fs.write_atomic(log,r#"{"ok":false,"error":"in_progress"}"#) ?? return 3
     let source = std.sys.Fs.read_text("$contents/Resources/alpine.metal") ?? ""
-    let reason = provide { rakt.mac.Cocoa } { run(source,dir,task) }
+    let reason = provide { rakt.mac.Cocoa,Batch } { run(source,"$contents/Resources",dir,task) }
     let good = reason.is_empty() || reason.starts_with("{")
     let report = if reason.is_empty() { "{\"ok\":true,\"task\":\"$task\"}" } else if good { reason } else { "{\"ok\":false,\"error\":\"$reason\"}" }
     std.sys.Fs.write_atomic(log,report) ?? return 3
