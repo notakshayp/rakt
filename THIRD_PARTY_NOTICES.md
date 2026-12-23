@@ -11,3 +11,5 @@ The native adapter in platform/mac.blood uses Apple AppKit (including NSSound), 
 Metal and QuartzCore are supplied by macOS. The original shaders in platform/probe.metal, games/ridge.metal, games/signal/signal.metal and examples/consumer/prism/prism.metal use Metal Shading Language and are covered by the project MIT license. Device selection, resource lifetime, compilation, submission and readback checks are in Blood. The shaders include Apple's system metal_stdlib header at runtime. No driver, system headers or compiler are redistributed.
 
 The image in docs/reference/monsoon.jpg is original AI-generated concept art for discussion. No game loads it. Last Light uses procedural shading and original Blood-synthesized audio.
+
+The optional [Alpine Scans demo](docs/alpine-scans.md) uses [Poly Haven assets](https://polyhaven.com/license) under CC0 1.0. The repository includes the [download manifest](docs/evidence/alpine-scans-assets.json) and rendered sample images. The source textures and models are downloaded separately.

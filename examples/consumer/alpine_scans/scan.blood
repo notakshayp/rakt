@@ -1,0 +1,671 @@
+namespace alpine_scans
+
+/// One scanned model. Its three tiers are ranges in one shared index buffer,
+/// in detail_asset order, and all of them address one shared vertex buffer.
+@derive(Copy)
+pub struct Model {
+    pub center:rakt.spatial.Point
+    pub radius:f64
+    pub start:[u64; 3]
+    pub count:[u64; 3]
+}
+
+/// Vertices are two 16-byte records: position and material word, then packed
+/// normal, UV and occlusion. Materials select a texture array slice.
+pub struct Scans {
+    pub models:Vec<Model>
+    pub data:rakt.spatial.Indexed
+}
+
+/// Three firs, a shrub, forest-floor pieces, then eight rocks.
+pub const FIRS:u64 = 3
+pub const SHRUB:u64 = 3
+pub const LOG:u64 = 4
+pub const GRASS:u64 = 5
+pub const ROCKS:u64 = 6
+
+@derive(Copy)
+priv struct Corner { p:rakt.spatial.Point, n:rakt.spatial.Point, u:f64, w:f64 }
+
+priv struct Soup { corners:Vec<Corner>, faces:Vec<u32> }
+
+priv fn float_at(data:[u8],at:u64) -> f64 { std.f32.from_bits(std.bytes.load_u32_le(data,at)).to_f64() }
+
+priv fn number(v:std.json.Value,key:str) -> u64 {
+    let .Some(x) = v.get_view(key) else { return 0 }
+    x.as_u64() ?? 0
+}
+
+/// Read one triangle primitive with float attributes and 16 or 32-bit indices.
+priv fn primitive(doc:std.json.Value,bin:[u8],mesh:u64,part:u64) -> Soup fails { NotFound } {
+    let p = doc.get("meshes")?.at(mesh)?.get("primitives")?.at(part)?
+    let views = doc.get("bufferViews")?
+    let accessors = doc.get("accessors")?
+    let names = p.get("attributes")?
+    let a = accessors.at(number(names,"POSITION"))?
+    let b = accessors.at(number(names,"NORMAL"))?
+    let c = accessors.at(number(names,"TEXCOORD_0"))?
+    let i = accessors.at(number(p,"indices"))?
+    let pa = number(views.at(number(a,"bufferView"))?,"byteOffset")+number(a,"byteOffset")
+    let pb = number(views.at(number(b,"bufferView"))?,"byteOffset")+number(b,"byteOffset")
+    let pc = number(views.at(number(c,"bufferView"))?,"byteOffset")+number(c,"byteOffset")
+    let pi = number(views.at(number(i,"bufferView"))?,"byteOffset")+number(i,"byteOffset")
+    let n = number(a,"count")
+    let m = number(i,"count")
+    let out = Soup {corners:Vec.with_capacity<Corner>(n),faces:Vec.with_capacity<u32>(m)}
+    for k in 0..n {
+        out.corners.push(.{p:rakt.spatial.v(float_at(bin,pa+k*12),float_at(bin,pa+k*12+4),float_at(bin,pa+k*12+8)),
+            n:rakt.spatial.v(float_at(bin,pb+k*12),float_at(bin,pb+k*12+4),float_at(bin,pb+k*12+8)),
+            u:float_at(bin,pc+k*8),w:float_at(bin,pc+k*8+4)})
+    }
+    let wide = number(i,"componentType") == 5125
+    for k in 0..m {
+        out.faces.push(if wide { std.bytes.load_u32_le(bin,pi+k*4) } else { bin[pi+k*2].to_u32()|(bin[pi+k*2+1].to_u32()<<8) })
+    }
+    out
+}
+
+priv fn signed(x:f64) -> u32 { std.f64.clamp(x*127.0+128.0,1.0,255.0).to_u32() }
+
+priv fn emit(mut out:rakt.spatial.Indexed,c:Corner,material:u32,open:f64) {
+    let n = unit(c.n)
+    rakt.spatial.append_world(mut out.vertices,c.p,(material<<24)|std.f64.clamp(open*255.0,0.0,255.0).to_u32())
+    out.vertices.push_u32_le(signed(n.x)|(signed(n.y)<<8)|(signed(n.z)<<16))
+    out.vertices.push_u32_le(std.f32.to_bits(c.u.to_f32()))
+    out.vertices.push_u32_le(std.f32.to_bits(c.w.to_f32()))
+    out.vertices.push_u32_le(0)
+}
+
+priv fn root(mut parent:Vec<u32>,i:u32) -> u32 {
+    let k = i
+    while parent[k.to_u64()] != k {
+        parent[k.to_u64()] = parent[parent[k.to_u64()].to_u64()]
+        k = parent[k.to_u64()]
+    }
+    k
+}
+
+/// Merge vertices that share a grid cell. Texture islands keep their own
+/// corners but take the cell's position, so islands cannot tear apart.
+priv fn simplify(mut out:rakt.spatial.Indexed,s:Soup,cell:f64,material:u32) {
+    let parent:Vec<u32> = Vec.with_capacity<u32>(s.corners.len())
+    for i in 0..s.corners.len() { parent.push(i.to_u32()) }
+    for f in 0..s.faces.len()/3 {
+        let a = root(mut parent,s.faces[f*3])
+        for k in 1u64..3 {
+            let b = root(mut parent,s.faces[f*3+k])
+            parent[b.to_u64()] = a
+        }
+    }
+    let homes:Map<u64,u32> = Map.new()
+    let corners:Map<u64,u32> = Map.new()
+    let ids:Vec<u32> = Vec.with_capacity<u32>(s.corners.len())
+    let cells:Vec<u64> = Vec.with_capacity<u64>(s.corners.len())
+    for i in 0..s.corners.len() {
+        let c = s.corners[i]
+        let x = std.f64.floor(c.p.x/cell+0.5).to_i64()+4096
+        let y = std.f64.floor(c.p.y/cell+0.5).to_i64()+4096
+        let z = std.f64.floor(c.p.z/cell+0.5).to_i64()+4096
+        let key = (x.to_u64()<<26)|(y.to_u64()<<13)|z.to_u64()
+        cells.push(key)
+        let home = homes.lookup(key) ?? i.to_u32()
+        if home == i.to_u32() { homes.insert(key,home) }
+        // Twenty-one bits of island above a hash-free cell key would overflow.
+        let mine = key*65537+(root(mut parent,i.to_u32())%65521).to_u64()
+        let .Some(id) = corners.lookup(mine) else {
+            let next = (out.vertices.len()/32).to_u32()
+            let merged = c
+            merged.p = s.corners[home.to_u64()].p
+            emit(mut out,merged,material,1.0)
+            corners.insert(mine,next)
+            ids.push(next)
+            continue
+        }
+        ids.push(id)
+    }
+    for f in 0..s.faces.len()/3 {
+        let a = s.faces[f*3].to_u64()
+        let b = s.faces[f*3+1].to_u64()
+        let c = s.faces[f*3+2].to_u64()
+        if cells[a] == cells[b] || cells[b] == cells[c] || cells[a] == cells[c] { continue }
+        out.indices.push_u32_le(ids[a])
+        out.indices.push_u32_le(ids[b])
+        out.indices.push_u32_le(ids[c])
+    }
+}
+
+/// A scanned shoot, from the wood end to its growing tip.
+@derive(Copy)
+priv struct Shoot { base:rakt.spatial.Point, tip:rakt.spatial.Point }
+
+/// Needles are eight-triangle islands and shoots are larger ones. The source
+/// stores each island's vertices together, so index order separates them.
+priv fn shoots(s:Soup) -> Vec<Shoot> {
+    let out:Vec<Shoot> = []
+    let faces = s.faces.len()/3
+    let from:u64 = 0
+    let first:u32 = 0
+    let last:u32 = 0
+    for f in 0..faces+1 {
+        let low = std.u32.MAX
+        let high:u32 = 0
+        if f < faces {
+            for k in 0u64..3 {
+                low = std.num.min(low,s.faces[f*3+k])
+                high = std.num.max(high,s.faces[f*3+k])
+            }
+        }
+        if f == 0 { first = low; last = high; continue }
+        if f < faces && low <= last { last = std.num.max(last,high); first = std.num.min(first,low); continue }
+        if f-from >= 40 {
+            let a = s.corners[first.to_u64()].p
+            for _ in 0u64..2 {
+                let far = 0.0
+                let next = a
+                for i in first..last+1 {
+                    let d = rakt.spatial.minus(s.corners[i.to_u64()].p,a)
+                    let k = rakt.spatial.dot(d,d)
+                    if k > far { far = k; next = s.corners[i.to_u64()].p }
+                }
+                a = next
+            }
+            let b = a
+            let far = 0.0
+            for i in first..last+1 {
+                let d = rakt.spatial.minus(s.corners[i.to_u64()].p,a)
+                let k = rakt.spatial.dot(d,d)
+                if k > far { far = k; b = s.corners[i.to_u64()].p }
+            }
+            let inside = std.f64.hypot(a.x,a.z) < std.f64.hypot(b.x,b.z)
+            out.push(if inside { .{base:a,tip:b} } else { .{base:b,tip:a} })
+        }
+        from = f
+        first = low
+        last = high
+    }
+    out
+}
+
+priv fn along(a:rakt.spatial.Point,d:rakt.spatial.Point,k:f64) -> rakt.spatial.Point {
+    rakt.spatial.v(a.x+d.x*k,a.y+d.y*k,a.z+d.z*k)
+}
+
+/// Lay one photographed sprig along a shoot. Four atlas sprigs alternate.
+priv fn sprig(mut out:rakt.spatial.Indexed,s:Shoot,which:i64,size:f64,roll:f64,top:f64) {
+    let axis = rakt.spatial.minus(s.tip,s.base)
+    let length = std.f64.max(std.f64.sqrt(rakt.spatial.dot(axis,axis)),0.12)
+    let d = unit(axis)
+    let side = unit(rakt.spatial.cross(d,rakt.spatial.v(0.0,1.0,0.001)))
+    let lift = rakt.spatial.cross(side,d)
+    let across = along(rakt.spatial.v(side.x*std.f64.cos(roll),side.y*std.f64.cos(roll),side.z*std.f64.cos(roll)),lift,std.f64.sin(roll))
+    // left, right, top and bottom of each sprig in the 2,048-pixel sheet.
+    let k = which%4
+    let l = if k == 0 { 628.0 } else if k == 1 { 1300.0 } else if k == 2 { 1332.0 } else { 384.0 }
+    let r = if k == 0 { 1320.0 } else if k == 1 { 1968.0 } else if k == 2 { 1928.0 } else { 884.0 }
+    let t = if k == 0 { 812.0 } else if k == 1 { 924.0 } else if k == 2 { 76.0 } else { 92.0 }
+    let b = if k == 0 { 1592.0 } else if k == 1 { 1704.0 } else if k == 2 { 756.0 } else { 640.0 }
+    let long = std.f64.max(length*1.30,0.42)*size
+    let half = long*(r-l)/(b-t)*0.5
+    let start = along(s.base,d,-0.10*long)
+    let end = along(start,d,long)
+    let first = (out.vertices.len()/32).to_u32()
+    for i in 0u64..4 {
+        let right = i%2 == 1
+        let tip = i >= 2
+        let p = along(if tip { end } else { start },across,if right { half } else { -half })
+        if tip { p.y -= 0.05*long }
+        // Shade the crown as a volume. Cards alone would flicker as they turn.
+        let out_y = 0.55+0.5*(p.y/top-0.4)
+        let n = unit(rakt.spatial.v(p.x*0.55,out_y,p.z*0.55))
+        let rim = std.f64.hypot(p.x,p.z)/(0.25+2.35*(1.0-0.9*std.f64.clamp(p.y/top,0.0,1.0)))
+        let open = std.f64.clamp(0.16+0.72*rim+0.25*p.y/top,0.0,1.0)
+        emit(mut out,.{p:p,n:n,u:(if right { r } else { l })/2048.0,w:(if tip { t } else { b })/2048.0},0,open)
+    }
+    for i in [0u32,1,2,1,3,2] { out.indices.push_u32_le(first+i) }
+}
+
+priv fn measure_model(data:rakt.spatial.Indexed,first:u64,start:[u64; 3],count_of:[u64; 3]) -> Model {
+    let v = data.vertices.view_of()
+    let low = rakt.spatial.v(1000.0,1000.0,1000.0)
+    let high = rakt.spatial.v(-1000.0,-1000.0,-1000.0)
+    let n = data.vertices.len()/32
+    for i in first..n {
+        let x = float_at(v,i*32)
+        let y = float_at(v,i*32+4)
+        let z = float_at(v,i*32+8)
+        low = rakt.spatial.v(std.f64.min(low.x,x),std.f64.min(low.y,y),std.f64.min(low.z,z))
+        high = rakt.spatial.v(std.f64.max(high.x,x),std.f64.max(high.y,y),std.f64.max(high.z,z))
+    }
+    let c = rakt.spatial.v((low.x+high.x)*0.5,(low.y+high.y)*0.5,(low.z+high.z)*0.5)
+    let far = 0.0
+    for i in first..n {
+        let d = rakt.spatial.minus(rakt.spatial.v(float_at(v,i*32),float_at(v,i*32+4),float_at(v,i*32+8)),c)
+        far = std.f64.max(far,rakt.spatial.dot(d,d))
+    }
+    .{center:c,radius:std.f64.sqrt(far),start:start,count:count_of}
+}
+
+/// One scanned needle in its shoot's own frame: along, across and above.
+@derive(Copy)
+priv struct Needle { base:rakt.spatial.Point, tip:rakt.spatial.Point }
+
+/// Collect real needles around a few well-covered scanned shoots. Each source
+/// needle is an eight-triangle island. Its two far ends are kept.
+priv fn brushes(s:Soup,grown:Vec<Shoot>) -> Vec<Vec<Needle>> {
+    let out:Vec<Vec<Needle>> = []
+    let skip:u64 = 0
+    for shoot in grown {
+        if out.len() == 5 { break }
+        let axis = rakt.spatial.minus(shoot.tip,shoot.base)
+        let length = std.f64.sqrt(rakt.spatial.dot(axis,axis))
+        skip += 1
+        if length < 0.28 || length > 0.75 || skip%7 != 0 { continue }
+        let d = unit(axis)
+        let side = unit(rakt.spatial.cross(d,rakt.spatial.v(0.0,1.0,0.001)))
+        let lift = rakt.spatial.cross(side,d)
+        let found:Vec<Needle> = []
+        for f in 0..s.faces.len()/24 {
+            // Island boundaries drift past the few longer shoots, so reject
+            // groups whose first and last faces do not belong together.
+            let p = s.corners[s.faces[f*24].to_u64()].p
+            let q = s.corners[s.faces[f*24+23].to_u64()].p
+            let o = rakt.spatial.minus(p,shoot.base)
+            let e = rakt.spatial.minus(q,shoot.base)
+            let span = rakt.spatial.minus(q,p)
+            let n = rakt.spatial.dot(span,span)
+            if n < 0.000025 || n > 0.0025 { continue }
+            let t = rakt.spatial.dot(o,d)
+            if t < 0.0 || t > length { continue }
+            let off = rakt.spatial.minus(o,along(rakt.spatial.v(0.0,0.0,0.0),d,t))
+            if rakt.spatial.dot(off,off) > 0.0009 { continue }
+            found.push(.{base:rakt.spatial.v(t/length,rakt.spatial.dot(o,side)/length,rakt.spatial.dot(o,lift)/length),
+                tip:rakt.spatial.v(rakt.spatial.dot(e,d)/length,rakt.spatial.dot(e,side)/length,rakt.spatial.dot(e,lift)/length)})
+        }
+        if found.len() >= 24 { out.push(move found) }
+    }
+    out
+}
+
+priv fn face3(mut out:rakt.spatial.Indexed,a:u32,b:u32,c:u32) {
+    out.indices.push_u32_le(a)
+    out.indices.push_u32_le(b)
+    out.indices.push_u32_le(c)
+}
+
+/// A photographed sprig folded along its rib, so it has depth from any side.
+priv fn spray(mut out:rakt.spatial.Indexed,base:rakt.spatial.Point,d:rakt.spatial.Point,long:f64,roll:f64,which:i64,glow:rakt.spatial.Point,open:f64) {
+    let side0 = unit(rakt.spatial.cross(d,rakt.spatial.v(0.0,1.0,0.001)))
+    let up0 = rakt.spatial.cross(side0,d)
+    let c = std.f64.cos(roll)
+    let s = std.f64.sin(roll)
+    let side = rakt.spatial.v(side0.x*c+up0.x*s,side0.y*c+up0.y*s,side0.z*c+up0.z*s)
+    let up = rakt.spatial.cross(side,d)
+    let k = which%4
+    let l = if k == 0 { 628.0 } else if k == 1 { 1300.0 } else if k == 2 { 1332.0 } else { 384.0 }
+    let r = if k == 0 { 1320.0 } else if k == 1 { 1968.0 } else if k == 2 { 1928.0 } else { 884.0 }
+    let t = if k == 0 { 812.0 } else if k == 1 { 924.0 } else if k == 2 { 76.0 } else { 92.0 }
+    let b = if k == 0 { 1592.0 } else if k == 1 { 1704.0 } else if k == 2 { 756.0 } else { 640.0 }
+    let half = long*(r-l)/(b-t)*0.58
+    let first = (out.vertices.len()/32).to_u32()
+    for i in 0u64..6 {
+        let tip = i >= 3
+        let across = (i%3).to_f64()-1.0
+        let p = along(along(along(base,d,if tip { long } else { -0.06*long }),side,across*half),up,-std.f64.abs(across)*half*0.42)
+        if tip { p.y -= 0.10*long }
+        let n = unit(rakt.spatial.v(glow.x+0.35*across*side.x+0.30*up.x,glow.y+0.35*across*side.y+0.30*up.y,glow.z+0.35*across*side.z+0.30*up.z))
+        emit(mut out,.{p:p,n:n,u:((l+r)*0.5+across*(r-l)*0.5)/2048.0,w:(if tip { t } else { b })/2048.0},0,open*(if tip { 1.0 } else { 0.78 }))
+    }
+    face3(mut out,first,first+1,first+3)
+    face3(mut out,first+1,first+4,first+3)
+    face3(mut out,first+1,first+2,first+4)
+    face3(mut out,first+2,first+5,first+4)
+}
+
+/// Real needles as slim blades around a shoot.
+priv fn brush(mut out:rakt.spatial.Indexed,needles:Vec<Needle>,base:rakt.spatial.Point,d:rakt.spatial.Point,long:f64,glow:rakt.spatial.Point,open:f64) {
+    let side = unit(rakt.spatial.cross(d,rakt.spatial.v(0.0,1.0,0.001)))
+    let lift = rakt.spatial.cross(side,d)
+    for q in needles {
+        let a = along(along(along(base,d,q.base.x*long),side,q.base.y*long),lift,q.base.z*long)
+        let b = along(along(along(base,d,q.tip.x*long),side,q.tip.y*long*1.25),lift,q.tip.z*long*1.25)
+        let wide = unit(rakt.spatial.cross(rakt.spatial.minus(b,a),rakt.spatial.v(0.3,1.0,0.2)))
+        let n = unit(rakt.spatial.v(glow.x+0.5*(b.x-a.x)/long*8.0,glow.y+0.4,glow.z+0.5*(b.z-a.z)/long*8.0))
+        let first = (out.vertices.len()/32).to_u32()
+        emit(mut out,.{p:along(a,wide,-0.0042*long),n:n,u:0.0,w:0.0},5,open*0.7)
+        emit(mut out,.{p:along(a,wide,0.0042*long),n:n,u:1.0,w:0.0},5,open*0.7)
+        emit(mut out,.{p:b,n:n,u:0.5,w:1.0},5,open)
+        face3(mut out,first,first+1,first+2)
+    }
+}
+
+/// A tapered tube of rings from a to b, bark side out.
+priv fn limb(mut out:rakt.spatial.Indexed,points:Vec<rakt.spatial.Point>,radii:Vec<f64>,sides:u64,open:f64) {
+    let first = (out.vertices.len()/32).to_u32()
+    let run = 0.0
+    for i in 0..points.len() {
+        let next = if i+1 < points.len() { points[i+1] } else { points[i] }
+        let past = if i > 0 { points[i-1] } else { points[i] }
+        let d = unit(rakt.spatial.minus(next,past))
+        let guide = if std.f64.abs(d.y) > 0.8 { rakt.spatial.v(1.0,0.0,0.0) } else { rakt.spatial.v(0.0,1.0,0.0) }
+        let x = unit(rakt.spatial.cross(d,guide))
+        let y = rakt.spatial.cross(x,d)
+        if i > 0 { let step = rakt.spatial.minus(points[i],past); run += std.f64.sqrt(rakt.spatial.dot(step,step)) }
+        for j in 0..sides+1 {
+            let a = 6.28318530718*j.to_f64()/sides.to_f64()
+            let n = along(rakt.spatial.v(x.x*std.f64.cos(a),x.y*std.f64.cos(a),x.z*std.f64.cos(a)),y,std.f64.sin(a))
+            emit(mut out,.{p:along(points[i],n,radii[i]),n:n,u:j.to_f64()/sides.to_f64()*(if radii[0] > 0.2 { 2.0 } else { 1.0 }),w:run/2.2},1,open)
+        }
+    }
+    let ring = (sides+1).to_u32()
+    for i in 0..(points.len()-1).to_u32() { for j in 0..sides.to_u32() {
+        let a = first+i*ring+j
+        face3(mut out,a,a+1,a+ring)
+        face3(mut out,a+1,a+ring+1,a+ring)
+    } }
+}
+
+/// A mature fir about 27 m tall. base is the height share of bare trunk.
+/// Every tier grows the same limbs. Sparser tiers keep an even subset of the
+/// sprays and enlarge them to hold the crown's cover.
+priv fn fir(mut out:Scans,needles:Vec<Vec<Needle>>,variant:i64,base:f64) {
+    let first = out.data.vertices.len()/32
+    let tall = 27.0
+    let start = [0u64,0,0]
+    let count_of = [0u64,0,0]
+    for tier in 0u64..3 {
+        start[tier] = out.data.indices.len()/4
+        let trunk:Vec<rakt.spatial.Point> = []
+        let girth:Vec<f64> = []
+        let rings:u64 = if tier == 0 { 2 } else if tier == 1 { 5 } else { 12 }
+        for i in 0..rings+1 {
+            let u = i.to_f64()/rings.to_f64()
+            trunk.push(rakt.spatial.v(0.10*std.f64.sin(u*5.0+variant.to_f64()),tall*u-0.9,0.10*std.f64.cos(u*4.0)-0.10))
+            girth.push(0.40*std.f64.pow(1.0-u,0.85)+0.02+0.16*std.f64.exp(-u*30.0))
+        }
+        limb(mut out.data,trunk,girth,if tier == 0 { 4 } else if tier == 1 { 7 } else { 24 },0.85)
+        let serial:i64 = 0
+        let branches:i64 = 104
+        for i in 0i64..branches {
+            let key = variant*1000+i
+            // Closer whorls near the top.
+            let u = std.f64.pow((i.to_f64()+0.5)/branches.to_f64(),0.86)
+            let y = tall*(base+(0.985-base)*u)-0.5
+            let a = i.to_f64()*2.39996323+0.5*chance(key,41)
+            let reach = (0.35+4.3*std.f64.pow(1.0-u,0.72)*std.f64.min(1.0,0.62+3.2*u))*(0.80+0.36*chance(key,42))
+            let rise = -0.34+0.95*u
+            let dir = rakt.spatial.v(std.f64.cos(a),0.0,std.f64.sin(a))
+            let spine:Vec<rakt.spatial.Point> = []
+            let bark:Vec<f64> = []
+            for k in 0u64..4 {
+                let s = k.to_f64()/3.0
+                spine.push(rakt.spatial.v(dir.x*reach*s,y+reach*(rise*s+0.20*s*s-0.10*std.f64.sin(s*3.14159)),dir.z*reach*s))
+                bark.push((0.018+0.016*reach)*(1.0-0.86*s))
+            }
+            if tier == 2 { limb(mut out.data,spine,bark,5,0.45) }
+            if tier == 1 && i%2 == 0 { limb(mut out.data,[spine[0],spine[2]],[bark[0],bark[2]],3,0.4) }
+            // Sprays leave both sides of the outer limb and one ends it.
+            let n = 3+(reach*3.6).to_i64()
+            for k in 0..n {
+                serial += 1
+                let keep:i64 = if tier == 0 { 38 } else if tier == 1 { 3 } else { 1 }
+                if serial%keep != 0 { continue }
+                let s = 0.16+0.84*(k.to_f64()+0.5)/n.to_f64()
+                let j = std.num.min<u64>((s*3.0).to_u64(),2)
+                let f = s*3.0-j.to_f64()
+                let from = along(spine[j],rakt.spatial.minus(spine[j+1],spine[j]),f)
+                let hand = if k%2 == 0 { 1.0 } else { -1.0 }
+                let open_angle = a+hand*(0.95-0.75*s)
+                let jitter = chance(key*31+k,43)
+                let d = unit(rakt.spatial.v(std.f64.cos(open_angle),rise*0.55-0.20+0.30*jitter,std.f64.sin(open_angle)))
+                let long = (0.62+0.62*std.f64.min(1.0,reach*0.4)*(1.15-0.55*s))*(0.85+0.35*jitter)
+                let size = if tier == 0 { 4.1*(1.0-0.42*u) } else if tier == 1 { 1.65 } else { 1.0 }
+                let shell = s*0.80+0.20*u
+                let open = std.f64.clamp(0.10+0.95*shell*shell,0.0,1.0)
+                let glow = rakt.spatial.v(dir.x*0.72,0.52+0.25*u,dir.z*0.72)
+                let roll = (jitter-0.5)*0.9
+                spray(mut out.data,from,d,long*size,roll,serial,glow,open)
+                if tier == 2 {
+                    // A second folded sprig across the first fills the brush.
+                    spray(mut out.data,from,d,long*0.9,roll+1.45,serial+1,glow,open*0.92)
+                    if s > 0.40 && needles.len() > 0 { brush(mut out.data,needles[(serial.to_u64())%needles.len()],from,d,long*0.95,glow,open) }
+                }
+            }
+        }
+        // The leader ends in a sprig instead of a cut pole.
+        spray(mut out.data,rakt.spatial.v(0.0,tall*0.955,0.0),rakt.spatial.v(0.02,1.0,0.02),1.7,0.0,0,rakt.spatial.v(0.0,1.0,0.0),1.0)
+        spray(mut out.data,rakt.spatial.v(0.0,tall*0.955,0.0),rakt.spatial.v(0.02,1.0,0.02),1.7,1.57,1,rakt.spatial.v(0.0,1.0,0.0),1.0)
+        count_of[tier] = out.data.indices.len()/4-start[tier]
+    }
+    out.models.push(measure_model(out.data,first,start,count_of))
+}
+
+/// Dwarf growth for high slopes: the scanned sprigs fanned into a low dome.
+priv fn shrub(mut out:Scans) {
+    let first = out.data.vertices.len()/32
+    let start = [0u64,0,0]
+    let count_of = [0u64,0,0]
+    for tier in 0u64..3 {
+        start[tier] = out.data.indices.len()/4
+        let n:i64 = if tier == 0 { 9 } else if tier == 1 { 30 } else { 110 }
+        let size = if tier == 0 { 2.5 } else if tier == 1 { 1.5 } else { 0.9 }
+        for i in 0i64..n {
+            let a = i.to_f64()*2.39996323
+            let lift = 0.15+0.80*chance(i,31)
+            let r = 0.12+0.55*std.f64.sqrt((i.to_f64()+0.5)/n.to_f64())
+            let base = rakt.spatial.v(r*std.f64.cos(a),0.02+0.30*(1.0-r),r*std.f64.sin(a))
+            let tip = rakt.spatial.v(base.x+0.42*std.f64.cos(a+0.5*chance(i,32)),base.y+0.5*lift,base.z+0.42*std.f64.sin(a+0.5*chance(i,32)))
+            sprig(mut out.data,.{base:base,tip:tip},i,size,(chance(i,33)-0.5)*1.4,1.2)
+        }
+        count_of[tier] = out.data.indices.len()/4-start[tier]
+    }
+    out.models.push(measure_model(out.data,first,start,count_of))
+}
+
+/// A fallen trunk with broken limbs, lying along x.
+priv fn log(mut out:Scans) {
+    let first = out.data.vertices.len()/32
+    let start = [0u64,0,0]
+    let count_of = [0u64,0,0]
+    for tier in 0u64..3 {
+        start[tier] = out.data.indices.len()/4
+        let line:Vec<rakt.spatial.Point> = []
+        let girth:Vec<f64> = []
+        let n:u64 = if tier == 0 { 2 } else if tier == 1 { 4 } else { 12 }
+        for i in 0..n+1 {
+            let u = i.to_f64()/n.to_f64()
+            line.push(rakt.spatial.v(-3.6+7.2*u,0.20-0.10*u+0.07*std.f64.sin(u*6.0),0.18*std.f64.sin(u*3.4)))
+            girth.push(if i == 0 { 0.02 } else { 0.33-0.17*u })
+        }
+        limb(mut out.data,line,girth,if tier == 0 { 4 } else if tier == 1 { 7 } else { 18 },0.75)
+        for i in 0i64..(if tier == 0 { 0 } else { 9 }) {
+            let u = 0.15+0.8*chance(i,61)
+            let a = 0.4+2.3*chance(i,62)
+            let long = 0.3+0.9*chance(i,63)
+            let p = rakt.spatial.v(-3.6+7.2*u,0.18,0.0)
+            limb(mut out.data,[p,rakt.spatial.v(p.x+0.4*long,p.y+std.f64.sin(a)*long,std.f64.cos(a)*long)],[0.05,0.012],4,0.6)
+        }
+        count_of[tier] = out.data.indices.len()/4-start[tier]
+    }
+    out.models.push(measure_model(out.data,first,start,count_of))
+}
+
+/// A soft patch of thin grass two metres across. Blades share one lean, stand
+/// tallest in the middle and thin out to nothing, so patches run together.
+priv fn grass(mut out:Scans) {
+    let first = out.data.vertices.len()/32
+    let start = [0u64,0,0]
+    let count_of = [0u64,0,0]
+    for tier in 0u64..3 {
+        start[tier] = out.data.indices.len()/4
+        let n:i64 = if tier == 0 { 60 } else if tier == 1 { 230 } else { 760 }
+        let wide = if tier == 0 { 0.0130 } else if tier == 1 { 0.0068 } else { 0.0036 }
+        for i in 0i64..n {
+            let a = i.to_f64()*2.39996323
+            let r = std.f64.pow((i.to_f64()+0.5)/n.to_f64(),0.72)
+            let p = rakt.spatial.v(r*std.f64.cos(a)+0.05*(chance(i,68)-0.5),0.0,r*std.f64.sin(a)+0.05*(chance(i,69)-0.5))
+            let tall = (0.09+0.20*chance(i,65)*chance(i,64))*(1.25-0.85*r)
+            // Most of the bend is common. Each blade strays only a little.
+            let b = 0.6+1.1*(chance(i,66)-0.5)
+            let lean = tall*(0.30+0.45*chance(i,67))
+            let c = std.f64.cos(b)
+            let s = std.f64.sin(b)
+            let face = a*1.7
+            let side = rakt.spatial.v(std.f64.cos(face),0.0,std.f64.sin(face))
+            let root_at = rakt.spatial.v(p.x,-0.03,p.z)
+            let mid = rakt.spatial.v(p.x+c*lean*0.30,tall*0.58,p.z+s*lean*0.30)
+            let tip = rakt.spatial.v(p.x+c*lean,tall*0.94,p.z+s*lean)
+            let up = unit(rakt.spatial.v(0.25*c,1.0,0.25*s))
+            let at = (out.data.vertices.len()/32).to_u32()
+            emit(mut out.data,.{p:along(root_at,side,-wide),n:up,u:p.x,w:p.z},7,0.0)
+            emit(mut out.data,.{p:along(root_at,side,wide),n:up,u:p.x,w:p.z},7,0.0)
+            emit(mut out.data,.{p:along(mid,side,-wide*0.75),n:up,u:p.x,w:p.z},7,0.58)
+            emit(mut out.data,.{p:along(mid,side,wide*0.75),n:up,u:p.x,w:p.z},7,0.58)
+            emit(mut out.data,.{p:tip,n:up,u:p.x,w:p.z},7,1.0)
+            face3(mut out.data,at,at+1,at+2)
+            face3(mut out.data,at+1,at+3,at+2)
+            face3(mut out.data,at+2,at+3,at+4)
+        }
+        count_of[tier] = out.data.indices.len()/4-start[tier]
+    }
+    out.models.push(measure_model(out.data,first,start,count_of))
+}
+
+priv fn stone(mut out:Scans,s:Soup,material:u32) {
+    let first = out.data.vertices.len()/32
+    let reach = 0.0
+    for c in s.corners { reach = std.f64.max(reach,std.f64.max(std.f64.abs(c.p.x),std.f64.abs(c.p.z))) }
+    let start = [0u64,0,0]
+    let count_of = [0u64,0,0]
+    for tier in 0u64..3 {
+        start[tier] = out.data.indices.len()/4
+        simplify(mut out.data,s,reach/(if tier == 0 { 3.2 } else if tier == 1 { 8.0 } else { 21.0 }),material)
+        count_of[tier] = out.data.indices.len()/4-start[tier]
+    }
+    out.models.push(measure_model(out.data,first,start,count_of))
+}
+
+priv fn import(dir:str) -> Scans needs { std.sys.Fs } fails { NotFound,std.sys.IoError,std.Malformed,std.json.Bad } {
+    let out = Scans {models:[],data:.{vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}}
+    for name in ["fir_sapling_medium","rock_moss_set_01","boulder_01","namaqualand_boulder_02"] {
+        let doc = std.json.Value.parse(std.sys.Fs.read_text("$dir/${name}_1k.gltf")?)?
+        let file = std.sys.Fs.read_regular_bounded("$dir/$name.bin",200000000)?
+        let bin = file.view_of()
+        let meshes = doc.get("meshes")?.len()
+        if name == "rock_moss_set_01" { shrub(mut out); log(mut out); grass(mut out) }
+        for m in 0..meshes {
+            if name == "fir_sapling_medium" {
+                let twigs = primitive(doc,bin,m,1)?
+                fir(mut out,brushes(twigs,shoots(twigs)),m.to_i64(),if m == 0 { 0.10 } else if m == 1 { 0.27 } else { 0.33 })
+            }
+            else { stone(mut out,primitive(doc,bin,m,0)?,if name == "rock_moss_set_01" { 2 } else if name == "boulder_01" { 3 } else { 4 }) }
+        }
+    }
+    out
+}
+
+priv const MAGIC:u32 = 0x31534c41
+
+priv fn save(s:Scans) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(MAGIC)
+    b.push_u32_le(s.models.len().to_u32())
+    b.push_u32_le(s.data.vertices.len().to_u32())
+    b.push_u32_le(s.data.indices.len().to_u32())
+    for m in s.models {
+        for x in [m.center.x,m.center.y,m.center.z,m.radius] { b.push_u32_le(std.f32.to_bits(x.to_f32())) }
+        for i in 0u64..3 {
+            b.push_u32_le(m.start[i].to_u32())
+            b.push_u32_le(m.count[i].to_u32())
+        }
+    }
+    b.push_bytes(s.data.vertices.view_of())
+    b.push_bytes(s.data.indices.view_of())
+    b
+}
+
+/// None rejects a wrong header, size, index or empty tier.
+pub fn load_scans(file:std.bytes.Bytes) -> Option<Scans> {
+    let d = file.view_of()
+    if d.len() < 16 || std.bytes.load_u32_le(d,0) != MAGIC { return .None }
+    let n = std.bytes.load_u32_le(d,4).to_u64()
+    let v = std.bytes.load_u32_le(d,8).to_u64()
+    let i = std.bytes.load_u32_le(d,12).to_u64()
+    if n != ROCKS+8 || d.len() != 16+n*40+v+i { return .None }
+    let out = Scans {models:[],data:.{vertices:std.bytes.Bytes.with_capacity(v),indices:std.bytes.Bytes.with_capacity(i)}}
+    for m in 0..n {
+        let at = 16+m*40
+        let start = [0u64,0,0]
+        let count_of = [0u64,0,0]
+        for t in 0u64..3 {
+            start[t] = std.bytes.load_u32_le(d,at+16+t*8).to_u64()
+            count_of[t] = std.bytes.load_u32_le(d,at+20+t*8).to_u64()
+            if count_of[t] == 0 || count_of[t]%3 != 0 || (start[t]+count_of[t])*4 > i { return .None }
+        }
+        out.models.push(.{center:rakt.spatial.v(float_at(d,at),float_at(d,at+4),float_at(d,at+8)),radius:float_at(d,at+12),start:start,count:count_of})
+    }
+    let body = 16+n*40
+    out.data.vertices.push_bytes(d[body..body+v])
+    out.data.indices.push_bytes(d[body+v..body+v+i])
+    if v%32 != 0 { return .None }
+    for k in 0..i/4 { if std.bytes.load_u32_le(out.data.indices.view_of(),k*4).to_u64() >= v/32 { return .None } }
+    .Some(out)
+}
+
+/// pack IN OUT reads the downloaded glTF files and writes one binary.
+pub fn pack() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } {
+    provide { std.sys.SystemEnv,std.sys.SystemFs,std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 2 { std.sys.Stdio.eprintln("usage: pack ASSETS OUTPUT"); return 2 }
+        let scans = import(args[0]) ?? {
+            std.sys.Stdio.eprintln("cannot read the downloaded models")
+            return 1
+        }
+        for m in scans.models {
+            std.sys.Stdio.write_out("{\"radius\":${m.radius},\"triangles\":[${m.count[0]/3},${m.count[1]/3},${m.count[2]/3}]}\n") ?? return 3
+        }
+        let file = save(scans)
+        if load_scans(file) is .None { std.sys.Stdio.eprintln("invalid output"); return 1 }
+        std.sys.Fs.write_atomic(args[1],file) ?? return 3
+        std.sys.Stdio.write_out("{\"ok\":true,\"bytes\":${file.len()}}\n") ?? return 3
+        0
+    }
+}
+
+/// A small bumpy ball stands in for a scan in tests.
+priv fn sample(material:u32) -> Soup {
+    let out = Soup {corners:[],faces:[]}
+    for j in 0u64..65 { for i in 0u64..129 {
+        let a = i.to_f64()*0.0490873852
+        let b = (j.to_f64()-32.0)*0.0490873852
+        let r = 1.0+0.08*std.f64.sin(a*5.0+material.to_f64())*std.f64.cos(b*3.0)
+        let p = rakt.spatial.v(r*std.f64.cos(a)*std.f64.cos(b),r*std.f64.sin(b),r*std.f64.sin(a)*std.f64.cos(b))
+        out.corners.push(.{p:p,n:p,u:i.to_f64()/128.0,w:j.to_f64()/64.0})
+    } }
+    for j in 0u32..64 { for i in 0u32..128 {
+        let a = j*129+i
+        for k in [a,a+129,a+1,a+1,a+129,a+130] { out.faces.push(k) }
+    } }
+    out
+}
+
+/// Stand-ins with the same layout as a packed file.
+pub fn sample_scans() -> Scans {
+    let out = Scans {models:[],data:.{vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}}
+    for i in 0u32..14 { stone(mut out,sample(i),2) }
+    out
+}
+
+test "clustered tiers shrink, stay inside their sphere and survive a round trip" {
+    let s = sample_scans()
+    let file = save(s)
+    let .Some(back) = load_scans(file) else { assert false; return }
+    assert back.models.len() == 14
+    for i in 0u64..14 {
+        let m = back.models[i]
+        assert m.count == s.models[i].count && m.count[0]*2 < m.count[1] && m.count[1]*2 < m.count[2]
+        assert std.f64.abs(m.radius-s.models[i].radius) < 0.0001
+    }
+    assert std.hash.crc32(back.data.vertices.view_of()) == std.hash.crc32(s.data.vertices.view_of())
+    file.truncate(file.len()-4)
+    assert load_scans(file) is .None
+}

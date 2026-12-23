@@ -1,0 +1,416 @@
+namespace alpine_scans
+
+/// Two selectors need signatures the kit does not declare. Both pass eight
+/// integer or pointer arguments, which arm64 carries in registers.
+pub extern service Batch {
+    fn instanced(obj:u64,selector:u64,primitive:u64,count:u64,format:u64,buffer:u64,offset:u64,instances:u64) = "objc_msgSend"
+    fn row(obj:u64,selector:u64,mut area:rakt.mac.MetalRegion,level:u64,slice:u64,texels:[u8],image:u64) = "objc_msgSend"
+}
+
+/// Offscreen scene size. The resolve pass filters it down to the display size.
+pub const SCENE_W:u64 = 2240
+pub const SCENE_H:u64 = 1260
+const MIRROR_W:u64 = 1280
+const MIRROR_H:u64 = 720
+const CAST_SIZE:u64 = 3072
+const CAST_REACH:f64 = 340.0
+
+/// Each material is one kit renderer, used for its pipeline and depth state.
+/// land also owns the queue, the window layer and the uploaded terrain.
+pub struct Stage {
+    pub land:rakt.mac.Renderer
+    pub scan:rakt.mac.Renderer
+    pub cast:rakt.mac.Renderer
+    pub water:rakt.mac.Renderer
+    pub near:rakt.mac.Renderer
+    pub sky:rakt.mac.Renderer
+    pub ridge:rakt.mac.Renderer
+    pub resolve:rakt.mac.Renderer
+    /// Owned Metal objects, released together by close_stage.
+    pub owned:Vec<u64>
+    pub mesh:u64 = 0
+    pub mesh_ids:u64 = 0
+    pub items:u64 = 0
+    pub ground:u64 = 0
+    pub ground_bumps:u64 = 0
+    pub skin:u64 = 0
+    pub skin_bumps:u64 = 0
+    pub tall:u64 = 0
+    pub bed:u64 = 0
+    pub slopes:u64 = 0
+    /// Openness of the sky below the crowns, one byte per terrain sample.
+    pub shelter:u64 = 0
+    pub scene:rakt.mac.Surface = .{}
+    pub mirror:rakt.mac.Surface = .{}
+    pub shade:rakt.mac.Surface = .{}
+    pub relief_shade:rakt.mac.Surface = .{}
+    /// Triangles for the ground close to the camera. The shader places them.
+    pub patch:u64 = 0
+    pub gpu_us:u64 = 0
+}
+
+/// Buffers that change when the view is reselected.
+pub struct Loads {
+    pub main_ids:u64 = 0
+    pub mirror_ids:u64 = 0
+    pub cast_ids:u64 = 0
+    pub mirror_ground:u64 = 0
+    pub mirror_count:u64 = 0
+}
+
+/// Everything one frame needs besides the stage.
+@derive(Copy)
+pub struct Moment { pub camera:rakt.spatial.Camera, pub roll:f64, pub seconds:f64, pub hour:f64, pub canopy:f64, pub center:rakt.spatial.Point }
+
+pub fn new_stage() -> Stage {
+    .{land:.{},scan:.{},cast:.{},water:.{},near:.{},sky:.{},ridge:.{},resolve:.{},owned:[]}
+}
+
+pub fn close_stage(mut s:Stage) needs { rakt.mac.Cocoa } {
+    for o in s.owned { rakt.mac.drop_object(o) }
+    s.owned = []
+    rakt.mac.shutdown(mut s.resolve)
+    rakt.mac.shutdown(mut s.near)
+    rakt.mac.shutdown(mut s.ridge)
+    rakt.mac.shutdown(mut s.sky)
+    rakt.mac.shutdown(mut s.water)
+    rakt.mac.shutdown(mut s.cast)
+    rakt.mac.shutdown(mut s.scan)
+    rakt.mac.shutdown(mut s.land)
+}
+
+pub fn close_loads(mut l:Loads) needs { rakt.mac.Cocoa } {
+    rakt.mac.drop_object(l.main_ids)
+    rakt.mac.drop_object(l.mirror_ids)
+    rakt.mac.drop_object(l.cast_ids)
+    rakt.mac.drop_object(l.mirror_ground)
+    l = .{}
+}
+
+priv fn upload(device:u64,bytes:std.bytes.Bytes) -> u64 needs { rakt.mac.Cocoa } {
+    if bytes.len() == 0 { return 0 }
+    rakt.mac.Cocoa.upload(device,rakt.mac.Cocoa.sel(c"newBufferWithBytes:length:options:"),bytes.view_of(),0)
+}
+
+priv fn own(mut s:Stage,object:u64) -> u64 { s.owned.push(object); object }
+
+/// layers == 0 makes an ordinary 2D texture. Texel rows are tightly packed.
+priv fn picture(mut s:Stage,format:u64,w:u64,h:u64,layers:u64,mips:bool,bytes:std.bytes.Bytes) -> u64 needs { rakt.mac.Cocoa,Batch } {
+    let slices = std.num.max<u64>(layers,1)
+    if bytes.len() != w*h*4*slices { return 0 }
+    let info = rakt.mac.Cocoa.texture_desc(rakt.mac.Cocoa.cls(c"MTLTextureDescriptor"),rakt.mac.Cocoa.sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),format,w,h,if mips { 1 } else { 0 })
+    if layers > 0 {
+        let _ = rakt.mac.Cocoa.one(info,rakt.mac.Cocoa.sel(c"setTextureType:"),3)
+        let _ = rakt.mac.Cocoa.one(info,rakt.mac.Cocoa.sel(c"setArrayLength:"),layers)
+    }
+    let _ = rakt.mac.Cocoa.one(info,rakt.mac.Cocoa.sel(c"setStorageMode:"),0)
+    let _ = rakt.mac.Cocoa.one(info,rakt.mac.Cocoa.sel(c"setUsage:"),1)
+    let t = rakt.mac.Cocoa.one(s.land.device,rakt.mac.Cocoa.sel(c"newTextureWithDescriptor:"),info)
+    if t == 0 { return 0 }
+    let data = bytes.view_of()
+    let put_row = rakt.mac.Cocoa.sel(c"replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:")
+    // Blood expands the row slice to pointer and length. The length lands in
+    // bytesPerRow, so every call must pass exactly one row.
+    for layer in 0..slices {
+        for y in 0..h {
+            let at = (layer*h+y)*w*4
+            let area = rakt.mac.MetalRegion {x:0,y:y,z:0,w:w,h:1,d:1}
+            Batch.row(t,put_row,mut area,0,layer,data[at..at+w*4],0)
+        }
+    }
+    if mips {
+        let cmd = rakt.mac.Cocoa.send(s.land.queue,rakt.mac.Cocoa.sel(c"commandBuffer"))
+        let e = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"blitCommandEncoder"))
+        let _ = rakt.mac.Cocoa.one(e,rakt.mac.Cocoa.sel(c"generateMipmapsForTexture:"),t)
+        let _ = rakt.mac.Cocoa.send(e,rakt.mac.Cocoa.sel(c"endEncoding"))
+        let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"commit"))
+        let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"waitUntilCompleted"))
+    }
+    own(mut s,t)
+}
+
+priv fn target(mut s:Stage,w:u64,h:u64) -> rakt.mac.Surface needs { rakt.mac.Cocoa } {
+    let c = rakt.mac.texture(s.land.device,80,w,h,false)
+    let d = rakt.mac.texture(s.land.device,252,w,h,false)
+    let _ = own(mut s,c)
+    let _ = own(mut s,d)
+    .{color:c,depth:d,width:w,height:h}
+}
+
+/// A 128 m square of 40 cm cells that follows the camera. Its shape comes from
+/// the surveyed heights plus noise in the shader, so it needs no vertices.
+pub const PATCH_CELLS:u64 = 320
+
+priv fn patch_indices() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(PATCH_CELLS*PATCH_CELLS*24)
+    let row = PATCH_CELLS+1
+    for j in 0..PATCH_CELLS { for i in 0..PATCH_CELLS {
+        let a = j*row+i
+        for k in [a,a+row,a+1,a+1,a+row,a+row+1] { b.push_u32_le(k.to_u32()) }
+    } }
+    b
+}
+
+/// The far height field at 12.5 m, plus its normals for lighting.
+priv fn far_field() -> (std.bytes.Bytes,std.bytes.Bytes) {
+    let n:u64 = 1024
+    let heights:Vec<f64> = Vec.with_capacity<f64>(n*n)
+    for j in 0..n { for i in 0..n { heights.push(relief(i.to_f64()*12.5-6400.0,j.to_f64()*12.5-6400.0)) } }
+    let tall = std.bytes.Bytes.with_capacity(n*n*4)
+    let normals = std.bytes.Bytes.with_capacity(n*n*4)
+    for j in 0..n {
+        for i in 0..n {
+            let l = heights[j*n+std.num.max<u64>(i,1)-1]
+            let r = heights[j*n+std.num.min<u64>(i+1,n-1)]
+            let u = heights[(std.num.max<u64>(j,1)-1)*n+i]
+            let d = heights[std.num.min<u64>(j+1,n-1)*n+i]
+            tall.push_u32_le(std.f32.to_bits(heights[j*n+i].to_f32()))
+            let v = unit(rakt.spatial.v(l-r,25.0,u-d))
+            normals.push_u32_le(channel(v.x)|(channel(v.y)<<8)|(channel(v.z)<<16)|0xff000000)
+        }
+    }
+    (tall,normals)
+}
+
+/// Compile the eight materials and move all static data to the GPU.
+pub fn open_stage(mut s:Stage,w:World,shader:str,assets:str) -> str needs { rakt.mac.Cocoa,Batch,std.sys.Fs } {
+    if shader.is_empty() { return "missing_shader" }
+    let error = rakt.mac.open_indexed(mut s.land,"#define PASS_LAND 1\n$shader")
+    if error.is_empty() { error = rakt.mac.open_indexed(mut s.scan,"#define PASS_SCAN 1\n$shader") }
+    if error.is_empty() { error = rakt.mac.open_indexed(mut s.cast,"#define PASS_CAST 1\n$shader") }
+    if error.is_empty() { error = rakt.mac.open_indexed(mut s.water,"#define PASS_WATER 1\n$shader") }
+    if error.is_empty() { error = rakt.mac.open_indexed(mut s.sky,"#define PASS_SKY 1\n$shader") }
+    if error.is_empty() { error = rakt.mac.open_indexed(mut s.near,"#define PASS_NEAR 1\n$shader") }
+    if error.is_empty() { error = rakt.mac.open_indexed(mut s.ridge,"#define PASS_RIDGE 1\n$shader") }
+    if error.is_empty() { error = rakt.mac.open_indexed(mut s.resolve,"#define PASS_RESOLVE 1\n$shader") }
+    if !error.is_empty() { return error }
+    let files:Vec<std.bytes.Bytes> = []
+    for name in ["ground","ground-bumps","skin","skin-bumps"] {
+        files.push(std.sys.Fs.read_regular_bounded("$assets/$name.rgba",200000000) ?? return "missing_assets")
+    }
+    let device = s.land.device
+    s.ground = picture(mut s,71,2048,2048,9,true,files[0])
+    s.ground_bumps = picture(mut s,70,2048,2048,9,true,files[1])
+    s.skin = picture(mut s,71,1024,1024,5,true,files[2])
+    s.skin_bumps = picture(mut s,70,1024,1024,5,true,files[3])
+    let (tall,normals) = far_field()
+    s.tall = picture(mut s,55,1024,1024,0,false,tall)
+    s.slopes = picture(mut s,70,1024,1024,0,true,normals)
+    let near = std.bytes.Bytes.with_capacity(SIDE*SIDE*4)
+    for h in w.land.height { near.push_u32_le(std.f32.to_bits(h.to_f32())) }
+    s.bed = picture(mut s,55,SIDE,SIDE,0,false,near)
+    s.patch = own(mut s,upload(device,patch_indices()))
+    let shelter = std.bytes.Bytes.with_capacity(SIDE*SIDE*4)
+    for h in w.land.light { shelter.push_u32_le(std.f64.clamp(h*255.0,0.0,255.0).to_u32()|0xff000000) }
+    s.shelter = picture(mut s,70,SIDE,SIDE,0,false,shelter)
+    s.mesh = own(mut s,upload(device,w.scans.data.vertices))
+    s.mesh_ids = own(mut s,upload(device,w.scans.data.indices))
+    s.items = own(mut s,upload(device,w.instances))
+    s.scene = target(mut s,SCENE_W,SCENE_H)
+    s.mirror = target(mut s,MIRROR_W,MIRROR_H)
+    s.relief_shade = target(mut s,640,640)
+    s.shade = target(mut s,CAST_SIZE,CAST_SIZE)
+    for o in s.owned { if o == 0 { return "stage_resource" } }
+    ""
+}
+
+/// The mirror references the uploaded terrain vertices and swaps indices only.
+pub fn load_views(mut l:Loads,s:Stage,main:Groups,mirror:Groups,casters:Groups,ground:std.bytes.Bytes) needs { rakt.mac.Cocoa } {
+    close_loads(mut l)
+    let device = s.land.device
+    l = .{main_ids:upload(device,main.ids),mirror_ids:upload(device,mirror.ids),cast_ids:upload(device,casters.ids),
+          mirror_ground:upload(device,ground),mirror_count:ground.len()/4}
+}
+
+priv fn four(mut b:std.bytes.Bytes,p:rakt.spatial.Point,w:f64) { rakt.spatial.append_world(mut b,p,std.f32.to_bits(w.to_f32())) }
+
+/// Snap the shadow square to whole texels so still trees keep still shadows.
+priv fn frame_record(p:rakt.spatial.Projection,m:Moment,mirror:bool) -> std.bytes.Bytes {
+    let d = daylight(m.hour)
+    let key = if d.key.y < 0.04 { unit(rakt.spatial.v(d.key.x,0.04,d.key.z)) } else { d.key }
+    let side = unit(rakt.spatial.cross(rakt.spatial.v(0.0,0.01,1.0),key))
+    let up = rakt.spatial.cross(key,side)
+    let texel = 2.0*CAST_REACH/CAST_SIZE.to_f64()
+    let sx = std.f64.floor(rakt.spatial.dot(m.center,side)/texel)*texel
+    let sy = std.f64.floor(rakt.spatial.dot(m.center,up)/texel)*texel
+    let b = std.bytes.Bytes.with_capacity(224)
+    four(mut b,p.camera.eye,m.seconds)
+    four(mut b,p.side,p.camera.focal_px)
+    four(mut b,p.up,p.width.to_f64())
+    four(mut b,p.forward,p.camera.near_m)
+    // Eyes open up below a dark canopy.
+    // The lamp lights the scene itself, so the eye stops straining.
+    let beam = lamp(m.hour,m.canopy)
+    four(mut b,key,d.exposure*(1.0+0.70*m.canopy*(1.0-beam))*(1.0-0.38*beam))
+    four(mut b,d.color,d.stars)
+    four(mut b,d.sun,m.hour)
+    four(mut b,d.moon,if mirror { 1.0 } else { 0.0 })
+    four(mut b,d.zenith,p.height.to_f64())
+    four(mut b,d.horizon,beam)
+    four(mut b,d.glow,0.0)
+    four(mut b,side,-sx)
+    four(mut b,up,-sy)
+    four(mut b,key,-rakt.spatial.dot(m.center,key))
+    b
+}
+
+priv fn begin_pass(cmd:u64,color:u64,depth:u64,r:rakt.mac.Renderer,frame:u64) -> u64 needs { rakt.mac.Cocoa } {
+    let pass = rakt.mac.Cocoa.send(rakt.mac.Cocoa.cls(c"MTLRenderPassDescriptor"),rakt.mac.Cocoa.sel(c"renderPassDescriptor"))
+    let output = rakt.mac.attachment(pass)
+    let z = rakt.mac.Cocoa.send(pass,rakt.mac.Cocoa.sel(c"depthAttachment"))
+    for (a,t) in [(output,color),(z,depth)] {
+        let _ = rakt.mac.Cocoa.one(a,rakt.mac.Cocoa.sel(c"setTexture:"),t)
+        let _ = rakt.mac.Cocoa.one(a,rakt.mac.Cocoa.sel(c"setLoadAction:"),2)
+        let _ = rakt.mac.Cocoa.one(a,rakt.mac.Cocoa.sel(c"setStoreAction:"),1)
+    }
+    rakt.mac.Cocoa.depth_value(z,rakt.mac.Cocoa.sel(c"setClearDepth:"),0.0)
+    let e = rakt.mac.Cocoa.one(cmd,rakt.mac.Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),pass)
+    if e != 0 {
+        material(e,r)
+        buffer_at(e,frame,0,1)
+        let _ = rakt.mac.Cocoa.three(e,rakt.mac.Cocoa.sel(c"setFragmentBuffer:offset:atIndex:"),frame,0,1)
+    }
+    e
+}
+
+priv fn material(e:u64,r:rakt.mac.Renderer) needs { rakt.mac.Cocoa } {
+    let _ = rakt.mac.Cocoa.one(e,rakt.mac.Cocoa.sel(c"setRenderPipelineState:"),r.mesh)
+    let _ = rakt.mac.Cocoa.one(e,rakt.mac.Cocoa.sel(c"setDepthStencilState:"),r.compare)
+}
+
+priv fn buffer_at(e:u64,b:u64,offset:u64,index:u64) needs { rakt.mac.Cocoa } {
+    let _ = rakt.mac.Cocoa.three(e,rakt.mac.Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),b,offset,index)
+}
+
+priv fn image_at(e:u64,t:u64,index:u64) needs { rakt.mac.Cocoa } {
+    let _ = rakt.mac.Cocoa.two(e,rakt.mac.Cocoa.sel(c"setFragmentTexture:atIndex:"),t,index)
+}
+
+priv fn cover(e:u64,vertices:u64) needs { rakt.mac.Cocoa } {
+    let _ = rakt.mac.Cocoa.three(e,rakt.mac.Cocoa.sel(c"drawPrimitives:vertexStart:vertexCount:"),3,0,vertices)
+}
+
+/// One instanced draw for each model and tier that has members.
+priv fn draw_scans(e:u64,s:Stage,w:World,g:Groups,ids:u64) needs { rakt.mac.Cocoa,Batch } {
+    if ids == 0 { return }
+    buffer_at(e,s.mesh,0,0)
+    buffer_at(e,s.items,0,2)
+    buffer_at(e,ids,0,3)
+    let call = rakt.mac.Cocoa.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:")
+    let shift = rakt.mac.Cocoa.sel(c"setVertexBuffer:offset:atIndex:")
+    for k in 0..g.at.len()-1 {
+        let n = g.at[k+1]-g.at[k]
+        if n == 0 { continue }
+        let m = w.scans.models[k/3]
+        let _ = rakt.mac.Cocoa.three(e,shift,ids,g.at[k]*4,3)
+        Batch.instanced(e,call,3,m.count[k%3],1,s.mesh_ids,m.start[k%3]*4,n)
+    }
+}
+
+/// Terrain, scans, optional water, then sky into one target.
+priv fn draw_world(e:u64,s:Stage,w:World,ground:u64,count_of:u64,g:Groups,ids:u64,lake:bool) needs { rakt.mac.Cocoa,Batch } {
+    let vertex_image = rakt.mac.Cocoa.sel(c"setVertexTexture:atIndex:")
+    let _ = rakt.mac.Cocoa.two(e,vertex_image,s.relief_shade.color,0)
+    image_at(e,s.ground,0)
+    image_at(e,s.ground_bumps,1)
+    image_at(e,s.slopes,2)
+    image_at(e,s.shade.depth,3)
+    buffer_at(e,s.land.fixed,0,0)
+    rakt.mac.Cocoa.indexed_draw(e,rakt.mac.Cocoa.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),3,count_of,1,ground,0)
+    let _ = rakt.mac.Cocoa.two(e,vertex_image,s.bed,1)
+    if lake {
+        material(e,s.near)
+        let _ = rakt.mac.Cocoa.two(e,vertex_image,s.shelter,2)
+        rakt.mac.Cocoa.indexed_draw(e,rakt.mac.Cocoa.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),3,PATCH_CELLS*PATCH_CELLS*6,1,s.patch,0)
+    }
+    material(e,s.scan)
+    image_at(e,s.skin,0)
+    image_at(e,s.skin_bumps,1)
+    image_at(e,s.ground,2)
+    image_at(e,s.ground_bumps,4)
+    draw_scans(e,s,w,g,ids)
+    if lake {
+        material(e,s.water)
+        image_at(e,s.ground,0)
+        image_at(e,s.mirror.color,1)
+        image_at(e,s.bed,2)
+        image_at(e,s.tall,4)
+        image_at(e,s.relief_shade.color,5)
+        cover(e,6)
+    }
+    material(e,s.sky)
+    cover(e,3)
+    let _ = rakt.mac.Cocoa.send(e,rakt.mac.Cocoa.sel(c"endEncoding"))
+}
+
+/// Mountain shade, crown shadows, the lake's mirror, the scene, then a filtered resolve. Waits for
+/// completion and records the command buffer's own GPU time.
+pub fn draw_stage(mut s:Stage,w:World,l:Loads,main:Groups,mirror:Groups,casters:Groups,m:Moment,output:u64,depth:u64,drawable:u64) -> str needs { rakt.mac.Cocoa,Batch } {
+    if output == 0 || depth == 0 || s.land.fixed_count == 0 { return "not_ready" }
+    let device = s.land.device
+    let p = rolled(rakt.spatial.projection(m.camera,SCENE_W,SCENE_H),m.roll)
+    let q = mirrored(rolled(rakt.spatial.projection(m.camera,MIRROR_W,MIRROR_H),m.roll))
+    let eye = upload(device,frame_record(p,m,false))
+    let glass = upload(device,frame_record(q,m,true))
+    defer rakt.mac.drop_object(eye)
+    defer rakt.mac.drop_object(glass)
+    if eye == 0 || glass == 0 { return "frame_buffer" }
+    let cmd = rakt.mac.Cocoa.send(s.land.queue,rakt.mac.Cocoa.sel(c"commandBuffer"))
+    let hills = begin_pass(cmd,s.relief_shade.color,s.relief_shade.depth,s.ridge,eye)
+    if hills == 0 { return "ridge_encoder" }
+    image_at(hills,s.tall,0)
+    cover(hills,3)
+    let _ = rakt.mac.Cocoa.send(hills,rakt.mac.Cocoa.sel(c"endEncoding"))
+    let shade = begin_pass(cmd,s.shade.color,s.shade.depth,s.cast,eye)
+    if shade == 0 { return "shadow_encoder" }
+    let _ = rakt.mac.Cocoa.two(shade,rakt.mac.Cocoa.sel(c"setVertexTexture:atIndex:"),s.relief_shade.color,0)
+    let _ = rakt.mac.Cocoa.two(shade,rakt.mac.Cocoa.sel(c"setVertexTexture:atIndex:"),s.bed,1)
+    image_at(shade,s.skin,0)
+    draw_scans(shade,s,w,casters,l.cast_ids)
+    let _ = rakt.mac.Cocoa.send(shade,rakt.mac.Cocoa.sel(c"endEncoding"))
+    let back = begin_pass(cmd,s.mirror.color,s.mirror.depth,s.land,glass)
+    if back == 0 { return "mirror_encoder" }
+    draw_world(back,s,w,l.mirror_ground,l.mirror_count,mirror,l.mirror_ids,false)
+    let front = begin_pass(cmd,s.scene.color,s.scene.depth,s.land,eye)
+    if front == 0 { return "scene_encoder" }
+    draw_world(front,s,w,s.land.indices,s.land.fixed_count,main,l.main_ids,true)
+    let last = begin_pass(cmd,output,depth,s.resolve,eye)
+    if last == 0 { return "resolve_encoder" }
+    image_at(last,s.scene.color,0)
+    cover(last,3)
+    let _ = rakt.mac.Cocoa.send(last,rakt.mac.Cocoa.sel(c"endEncoding"))
+    if drawable != 0 { let _ = rakt.mac.Cocoa.one(cmd,rakt.mac.Cocoa.sel(c"presentDrawable:"),drawable) }
+    let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"commit"))
+    let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"waitUntilCompleted"))
+    if rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"status")) != 4 { return "command_failed" }
+    let a = rakt.mac.Cocoa.seconds(cmd,rakt.mac.Cocoa.sel(c"GPUStartTime"))
+    let b = rakt.mac.Cocoa.seconds(cmd,rakt.mac.Cocoa.sel(c"GPUEndTime"))
+    s.gpu_us = if a > 0.0 && b > a { ((b-a)*1000000.0+0.5).to_u64() } else { 0 }
+    ""
+}
+
+/// Read a shared BGRA8 target into a PNG.
+pub fn photograph(image:u64,w:u64,h:u64) -> std.bytes.Bytes needs { rakt.mac.Cocoa } {
+    let row = std.bytes.Bytes.new()
+    row.resize(w*4,0)
+    let out = std.bytes.Bytes.with_capacity(h*(1+w*3))
+    for y in 0..h {
+        if !rakt.mac.scanline(image,mut row,y) { return std.bytes.Bytes.new() }
+        let data = row.view_of()
+        out.push_byte(0)
+        for x in 0..w { out.push_u24_be(std.bytes.load_u32_le(data,x*4)&0xffffff) }
+    }
+    rakt.pixels.png_rgb(w.to_u32(),h.to_u32(),out)
+}
+
+test "the frame record is fourteen vectors and snaps shadows to texels" {
+    let cam = rakt.spatial.Camera {eye:rakt.spatial.v(1.0,20.0,3.0),focal_px:190.0,near_m:0.4}
+    let p = rakt.spatial.projection(cam,SCENE_W,SCENE_H)
+    let m = Moment {camera:cam,roll:0.0,seconds:2.0,hour:9.0,canopy:0.0,center:rakt.spatial.v(10.0,0.0,40.0)}
+    let a = frame_record(p,m,false)
+    assert a.len() == 224 && float_at(a.view_of(),12) == 2.0
+    m.center.x += 0.001
+    let b = frame_record(p,m,false)
+    assert float_at(a.view_of(),188) == float_at(b.view_of(),188) && float_at(a.view_of(),204) == float_at(b.view_of(),204)
+    assert float_at(frame_record(p,m,true).view_of(),124) == 1.0
+}

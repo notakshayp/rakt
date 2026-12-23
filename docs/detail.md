@@ -52,3 +52,7 @@ For one object, call `sphere_detail(projection,center,radius_m,previous,.{})` in
 Use `detail_asset(tier)` to map coarse, medium and fine to 0, 1 and 2 respectively. Hidden returns no index. `changed` counts all transitions and `visibility_changed` counts entries and exits. A full-detail pass only needs new indices on a visibility change. Changing the source geometry or camera mode requires a fresh submission.
 
 [Inspect a single instance over MCP](agent.md#inspect-mesh-detail) · [Run the shared benchmarks](benchmarks.md) · [Change Metal indices](metal-consumer.md#switch-detail-while-keeping-vertices-on-the-gpu)
+
+## Experimental forest flight
+
+[Alpine Scans](alpine-scans.md) uses separate histories for terrain and props in the camera and lake reflection. It adds instancing and multiple passes in the sample. [Issue #17](https://github.com/notakshayp/rakt/issues/17) tracks the shared renderer work needed to replace those direct Metal calls.
