@@ -38,6 +38,14 @@ blood build -o rakt
 
 Each preview below came from the engine. Open [the local gallery](docs/evidence/index.html) after cloning for playback with sound and a draggable gate comparison. The commands write their results into `out/`.
 
+### Prism · Bring your own game to Metal
+
+[![Amber crystals above an island at twilight](docs/evidence/prism-0.png)](https://github.com/notakshayp/rakt/raw/main/docs/evidence/orbit.mp4)
+
+[Watch the camera orbit](https://github.com/notakshayp/rakt/raw/main/docs/evidence/orbit.mp4) · [Build a separate Blood package](docs/metal-consumer.md) · [GPU result](docs/evidence/prism.json)
+
+Prism owns its window, camera, indexed mesh and shader. The sample changes the crystal, resizes the drawable, then makes 240 live draws without another mesh upload. The four-second clip uses a separate fixed-step capture. The build includes no courtyard code.
+
 ### The Fourth Bell · 3D rendering and audio
 
 | Across the gorge | Under the bell | Inside the shelter |
@@ -95,7 +103,7 @@ These CPU views share a camera and a tick. Ask MCP for `pass_capture` with `{"pa
 | --- | --- |
 | ![Bell swings beside closed bars](docs/evidence/locked.png) | ![Same camera and swing, clear passage to the sun](docs/evidence/lift.png) |
 
-The [client](qa/client.blood) identified the bell from one pixel. It rang it, observed the player blocked at 7.6 m, restored spawn, changed only the connection and repeated the same actions. The player reached 12 m. Both replays verified. [40 calls and responses](docs/evidence/lookout.jsonl) · [Matched views](docs/evidence/bell.html) · [First render vs today](docs/evidence/lighting.html)
+The [client](qa/client.blood) identified the bell from one pixel. It rang it, observed the player blocked at 7.6 m, restored spawn, changed only the connection and repeated the same actions. The player reached 12 m. Both replays verified. [40 calls and responses](docs/evidence/lookout.jsonl) · [Matched views](docs/evidence/bell.html) · [Take over a replay](docs/evidence/takeover.md) · [First render vs today](docs/evidence/lighting.html)
 
 ```sh
 ./rakt session --json < fixtures/lookout.jsonl

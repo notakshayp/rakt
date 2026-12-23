@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* Exposed game-owned indexed mesh submission, camera updates, window presentation and diagnostic capture in a separate [Metal example](docs/metal-consumer.md).
+* Corrected Watch pause and resume hints after a human takes control.
+
 * Added live Metal rendering and a CPU switch to The Fourth Bell. Static scenery uses indexed buffers. The [camera sweep](docs/detail.md) demonstrates detail selection independently.
 * Fixed GPU texture row stride and removed window setup from the replay capture utility. Added world normals and sun visibility to agent captures.
 * Ember replay failures identify the exact progress field and scalar values. Framebuffer tests now check all four corners, empty draws and offscreen rectangles.

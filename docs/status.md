@@ -12,6 +12,10 @@ The [first Actions run](https://github.com/notakshayp/rakt/actions/runs/51350738
 
 [Linux x86-64 on 1b7caf8](https://github.com/notakshayp/rakt/actions/runs/51355302836/job/158661156219) passed the portable checks. On macOS, the first Watch build ran 16 tests and both client scripts. In the packaged viewer I paused at tick 45, pinned a note, resized, rewound to 44, took control, flew left to tick 73, reset and watched the original win. The [Watch capture](evidence/watch-44.png) repeats those inputs through the same overlay renderer.
 
+## Separate game package
+
+The [pinned Prism build](metal-consumer.md) passed 25 tests in a fresh workspace with no bundled games. It presented two poses, resized its window and made 240 additional draws on Apple Silicon. Both PNGs and the JSON result matched an independent build. A restricted launch returned `no_metal_device` before window creation. The root now has 52 tests, including the [takeover legend](evidence/takeover.md) and bounds checks for indexed submissions.
+
 ## Live Metal and agent diagnostics
 
 A clean Apple Silicon checkout passed 49 tests without cache, the Blood policy, all three external client transcripts and the local macOS packaging checks. The [GPU report](evidence/gpu.json) records the same bell, gate and shelter ticks as the panorama replay. See [reproduction and timing limits](platforms.md#live-metal-courtyard). The client checks all five inspection views including [triangle normals](evidence/normals-bell-0.png) and [sun visibility](evidence/shadow-bell-0.png).
