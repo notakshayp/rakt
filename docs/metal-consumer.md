@@ -39,6 +39,31 @@ The [workspace](../examples/consumer/workspace.blood) pins the compiler. [Prism�
 
 For masked foliage, see the [geometry pass binding and sample](cutout.md#metal-geometry-pass). Use the current revision for both the SDK and the consumer when running this newer check.
 
+## Check assets before opening Metal
+
+For [#17](https://github.com/notakshayp/rakt/issues/17), run `blood run rakt.bench` from the checkout with Blood 0.0.19. To see the standalone consumer's response on Linux or macOS, export **this revision** from the repository root (the earlier pinned image example predates this API).
+
+```sh
+stage=$(mktemp -d)
+git archive HEAD examples/consumer | tar -xf - -C "$stage"
+root="$stage/examples/consumer"
+git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood | tar -xf - -C "$root/kit"
+(cd "$root" && blood run prism.preflight)
+```
+
+[Prism](../examples/consumer/prism/preflight.blood) submits one `IndexedRequest` per asset to [`rakt.spatial.indexed_gaps`](../engine/indexed_contract.blood). The command succeeds when it prints the report. The sample deliberately requests unsupported features, so the report should contain `"ok":false`. The benchmark checks every ID and code in order.
+
+| Asset | Expected gaps in order |
+| --- | --- |
+| 10 · 1280 × 720 with an 8 × 8 opacity mask | None |
+| 20 · 4097 pixels wide with a 3 × 3 mask | `target_extent`, `opacity_side` |
+| 30 · mapped material with shadows | `albedo_map`, `roughness_map`, `shadow_pass` |
+| 40 · reflecting surface with a separate resolve | `planar_reflection`, `material_resolve` |
+
+Use an empty gap list to proceed. Otherwise report each `asset_id` and `feature` and revise the import or explicitly select a fallback. Target dimensions must each be 1–4096 pixels. Omit `opacity_side` for an unmasked asset or request a power of two from 1 through 4096. Flags request engine bindings or passes on the public indexed path. A shader can still implement its own lighting math.
+
+This portable check inspects declarations only. It cannot establish device availability, shader compilation, valid mesh bytes or a complete mip chain. Keep handling errors from the renderer.
+
 ## Integrate a scene
 
 1. Keep your package and shader separate from the kit. From `main`, wire `provide { rakt.mac.Cocoa }`. Run window calls on the main thread. Use a pool per frame or event batch.
