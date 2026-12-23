@@ -29,6 +29,8 @@ The route carries its own day. In free flight a day lasts four minutes. The titl
 
 ## Measured comparison
 
+This table and the stills above predate the fixed ground described [below](#ground-that-stays-put). That section has its own before and after timings.
+
 Apple M5, 1920 × 1080 output resolved from a 2240 × 1260 scene. Each trial covers four 30-frame stretches of the route after 10 warm frames each, 120 measured frames in all. Trials ran fixed, adaptive, adaptive, fixed. Frames render offscreen with no window.
 
 | Measure | Fixed 1 | Adaptive 1 | Adaptive 2 | Fixed 2 |
@@ -53,21 +55,55 @@ Apple M5, 1920 × 1080 output resolved from a 2240 × 1260 scene. Each trial cov
 
 ## What the detail system drives
 
-| Part | Tiers | How the choice reaches the GPU |
+| Part | Detail | How the choice reaches the GPU |
 | --- | --- | --- |
-| 256 hillside chunks | 32², 16² and 8² cells with skirts | One vertex buffer for all tiers. Only the index stream changes, through `upload_mesh`. |
-| Trees, shrubs, stones, grass, ferns and logs | Three meshes for each of 14 models | One static vertex and index buffer. A list of instance IDs per model and tier changes. |
+| Ground within 256 m | Three nested grids with 0.4, 0.8 and 1.6 m cells | One fixed index list. The shader places the vertices with [`ring_vertex`](../engine/ground_rings.blood) arithmetic. |
+| 256 hillside chunks | One 5 m mesh, culled per view | The index stream changes through `upload_mesh`. |
+| Trees, shrubs, stones, grass, ferns and logs | Three meshes for each of 14 models. The coarse fir is a card. | Instance ID lists per model and level. |
 | The lake's mirror | The same meshes | A reflected projection with its own histories and lists |
 
-A tree near the camera has about 60,000 triangles and cannot be copied into world space 28,000 times. The stable-vertex, changing-index scheme therefore covers terrain, and instancing covers the rest. Ground plants use their own history and pixel boundaries because they are small and close.
+Selection uses a guard projection. It widens the view by a third in each direction at the same pixels per metre, so objects are ready before they enter the frame. It runs after three metres of travel or 0.05 radians of turn or bank.
 
-Selection uses a guard projection. It widens the view by a third in each direction at the same pixels per metre, so objects are ready before they enter the frame. It runs after three metres of travel or 0.05 radians of turn. An object that changes tier dissolves over 0.8 seconds with complementary pixel patterns. Hillside chunks switch at once.
+## Ground that stays put
+
+The first film had ground that swelled near the drone and trees that filled in late. Four causes were found in its frames and shaders.
+
+| What the film showed | Cause | Now |
+| --- | --- | --- |
+| Ground rises ahead of the drone | Bumps were scaled by distance from the camera, 46 to 60 m out | [`ReliefTile`](../engine/ground_rings.blood) bumps are part of the world. Distance only changes how finely they are sampled. |
+| Trees, stones and the lake bed drift | Each added the same camera-scaled offset | They are planted once on `Land.surface`. The shader reads the same data. |
+| Bare trees turn bushy on approach | The far mesh kept 1 in 38 sprays and swapped on a 0.8 s timer | Cards photographed from the middle mesh keep its crown. [`detail_mix`](../engine/detail.blood) blends by size alone, over 20% either side of each boundary. |
+| Shadows change ahead of the drone | Shadow meshes depended on distance from a moving centre | One shadow shape per model |
+
+At startup each of the three firs is photographed from 16 sides and five heights. A distant fir is two triangles that blend the nearest views. Shadow cards have fixed gaps so light still reaches the forest floor.
+
+[The standalone ground example](../examples/consumer/ground/main.blood) flies past 48 fixed places and counts only height changes. The old approach moved ground by up to 1.08 pixels in a frame and 16.8 pixels in total. The rings move it by up to 0.26 and 5.1.
+
+```sh
+blood test ground
+blood build ground.main -o ground-run && ./ground-run
+```
+
+To look for pops in the valley, two stretches were rendered in steps of a tenth of a frame. A pop would stand out because real motion almost vanishes. The largest change between images was 1.08 times the median in the forest (90 images) and 1.05 times on the shore approach (80). Other stretches have not been checked this way.
+
+| Adaptive, two trials each | Before | After |
+| --- | ---: | ---: |
+| Whole frame, median | 29.5, 32.3 ms | 30.3, 31.6 ms |
+| GPU time, median | 28.8, 29.1 ms | 27.7, 30.2 ms |
+| Whole frame, p95 | 38.5, 38.6 ms | 38.7, 39.2 ms |
+| Selection, median | 0.59, 0.60 ms | 1.09, 1.22 ms |
+| Main view triangles, mean | 8.7 M | 9.0 M |
+| Shadow triangles, mean | 3.2 M | 1.6 M |
+
+Both builds ran back to back on one Apple M5. [Raw results](evidence/alpine-scans-surface.json)
+
+`clip FROM TO` renders part of the 2,700-frame film for a matched comparison. Add a third number to split each frame into that many steps.
 
 ## Ground, light and water
 
-Layered noise shapes the hills, gullies and hollows. Within 64 m of the camera, a grid of 40 cm cells adds knolls, hummocks and ruts that are too small for the 5 m terrain samples. Trees and stones stand on that ground, and grass follows it blade by blade. The grid has a fixed 204,800 triangles in every mode.
+Layered noise shapes the hills, gullies and hollows. Finer knolls, hummocks and ruts repeat every 409.6 m and fade out at the shore. The rings have a fixed 512,000 triangles in every mode.
 
-The clock moves the sun, moon, sky, haze, stars, exposure and clouds. Mountains shade the valley through a map marched from the height field every frame. Trees and stones within 340 m cast a second shadow map. After dark the drone carries a headlamp, alternating red and green wing lights. The lamp sits at the camera, so the shadows it would cast are hidden from view and are not drawn.
+The clock moves the sun, moon, sky, haze, stars, exposure and clouds. Mountains shade the valley through a map marched from the height field every frame. Trees and stones within 340 m cast a second shadow map. After dark the drone carries a headlamp and alternating red and green wing lights. The lamp sits at the camera, so the shadows it would cast are hidden from view and are not drawn.
 
 The lake samples a real mirrored render, refracts a pebble bed and absorbs red light first with depth. Small waves turn toward the shore and leave thin foam. The last centimetres of water fade to the wet stones below. This is not a fluid simulation, and reflections assume a flat lake.
 
@@ -110,7 +146,7 @@ blood build alpine_scans.pack -o pack
 app=AlpineScans.app/Contents
 mkdir -p $app/MacOS $app/Resources
 cp alpine_scans/Info.plist $app/
-cp kit/engine/tiling.metal kit/engine/wash.metal alpine_scans/valley.metal ../assets/*.rgba ../assets/scans.bin $app/Resources/
+cp kit/engine/tiling.metal kit/engine/wash.metal alpine_scans/*.metal ../assets/*.rgba ../assets/scans.bin $app/Resources/
 blood build alpine_scans.main -o $app/MacOS/alpine_scans
 codesign --force --sign - AlpineScans.app
 codesign --verify --strict AlpineScans.app
@@ -136,15 +172,15 @@ ffmpeg -framerate 30 -i alpine-scans-results/film-%d.png -map_metadata -1 -c:v l
 - Several passes and materials per frame, with depth textures that later passes can sample. The water also reads the pixel below it through framebuffer fetch, which is specific to Apple GPUs.
 - Use the existing index-only update API in this example. The sample still calls `upload_mesh`, which copies 6.6 MB of unchanged vertices each time.
 
-The package adds two typed `objc_msgSend` calls: `drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:` and `replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:`. Its [manifest](../examples/consumer/alpine_scans/package.blood) names every added selector. The shared platform files are unchanged.
+The package adds three typed `objc_msgSend` calls: `drawPrimitives:vertexStart:vertexCount:instanceCount:`, `drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:` and `replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:`. Its [manifest](../examples/consumer/alpine_scans/package.blood) names every added selector. The shared platform files are unchanged.
 
 ## Limits
 
-- Adaptive and full detail are easiest to tell apart from high above. Structural similarity was 0.69 at the overlook and 0.93 to 0.96 at the other three stills.
-- Distant crowns use a few enlarged sprigs. From above they can look ragged beside nearer trees.
+- In the first build, adaptive and full detail were easiest to tell apart from high above. Structural similarity was 0.69 at the overlook and 0.93 to 0.96 at the other three stills.
+- Distant firs are flat cards. Views between two photographs mix both, which softens fine boughs.
 - There is no occlusion culling. Trees behind a ridge are still drawn.
-- Terrain tiers are not blended.
-- Shadow detail follows distance from the shadow centre and can change in view.
+- Fine bumps in the ground flatten gradually between 35 and 256 m. The lake's mirror uses the 5 m ground throughout.
+- Grass casts no sun shadow.
 - Tested on one Apple M5. Other GPUs and long sessions are untested.
 
 ## Pebble mapping
