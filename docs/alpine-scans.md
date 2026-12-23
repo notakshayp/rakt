@@ -14,6 +14,20 @@ A drone makes one unbroken 90-second flight. It starts high over a mountain lake
 
 These are 1920 × 1080 GPU captures reduced to 1600 pixels and re-encoded as JPEG. [Capture report](evidence/alpine-scans-captures.json) · [Timing report](evidence/alpine-scans-bench.json) · [Asset list](evidence/alpine-scans-assets.json)
 
+## Full flight at f1f28ce
+
+The M5 produced 2,700 PNGs at 1920 × 1080 in about 452 seconds between first and last file creation. The 30 fps shot clock sets playback speed. A separate cold launch of `clip 730 739` reproduced all nine corresponding film PNGs byte for byte. This checks one seek in a procedural scene. It leaves dynamic histories, other hardware and perceptual motion review as separate checks. [Export manifest](evidence/alpine-flight.json)
+
+Each pair shows the previous flight on the left and the new flight on the right. Compare the shoreline profile and distant tree line, the planted roots, the illuminated bank and the disturbed reflection. The changed relief also changes where some plants can grow.
+
+| 15.00 s · lake descent | 24.57 s · entering the firs |
+|---|---|
+| [![Lake descent](reference/flight-450.jpg)](reference/flight-450.jpg) | [![Forest](reference/flight-737.jpg)](reference/flight-737.jpg) |
+| 58.83 s · dusk shoreline | 77.00 s · night pass |
+| [![Shore](reference/flight-1765.jpg)](reference/flight-1765.jpg) | [![Wake](reference/flight-2310.jpg)](reference/flight-2310.jpg) |
+
+[Combined benchmark](evidence/alpine-flight-bench.json) ran after the full export. The two offscreen adaptive trials at the live detail setting gave whole-frame medians of 41.00 and 38.83 ms, p95 of 54.59 and 51.69 ms, and GPU medians of 37.86 and 34.66 ms. No GPU samples were missing. This misses 33.33 ms at this resolution. The fixed trials had p95 of 137.17 and 134.60 ms. The earlier terrain-only trials and this post-export session differ in load and conditions. Do not assign the difference to an individual shader. Peak process memory and displayed input latency were unavailable. The live 720p sustained test is tracked in [#76](https://github.com/notakshayp/rakt/issues/76).
+
 ## Controls
 
 | Action | Control |
