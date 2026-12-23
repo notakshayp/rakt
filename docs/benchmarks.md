@@ -31,6 +31,7 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | Courtyard CPU and geometry | 30 frames at each software render size, exact indexed reconstruction and 30 upload samples. Resident and per-frame bytes are separate. |
 | [Prism opacity](cutout.md) | Preserve nearest-sample opacity coverage and compare IDs, color and depth on two masked planes in front of a cube in both draw orders. |
 | [Prism](metal-consumer.md#switch-detail-while-keeping-vertices-on-the-gpu) | Swap indices while keeping vertices, draw only the sky, reject invalid indices and restore the original image byte for byte. |
+| [Prism opacity on Metal](cutout.md#metal-geometry-pass) | Check 80 images across views, mips, draw orders and sizes, then collect 120 moving camera GPU times and verify atlas reuse and replacement. |
 | [Alpine Pass](#alpine-pass) | Compare three geometry modes in both orders and check the images at four poses. |
 | Last Light on Metal | Paired rescue captures and 192 GPU timestamps per lighting condition at 720p. |
 | [Courtyard on Metal](platforms.md#courtyard-frame-pacing) | 30 offscreen submissions and 2,160 live frames per sync setting. Inspect p95 frame interval, counts above 33.3 ms and how often the window had focus. |

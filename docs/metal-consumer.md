@@ -37,6 +37,8 @@ cat "$root/prism-results/report.json"
 
 The [workspace](../examples/consumer/workspace.blood) pins the compiler. [Prism’s manifest](../examples/consumer/prism/package.blood) declares a local `.Path` dependency on the exported [kit](../examples/consumer/kit/package.blood) with native bindings enabled. The referenced revision supplies both the manifest and code. Export them together. The root project is an executable with a root-only toolchain setting. It cannot be used as an ordinary workspace member in this compiler. Blood uses fully qualified names such as `rakt.spatial.Indexed` and `rakt.mac.Renderer`.
 
+For masked foliage, see the [geometry pass binding and sample](cutout.md#metal-geometry-pass). Use the current revision for both the SDK and the consumer when running this newer check.
+
 ## Integrate a scene
 
 1. Keep your package and shader separate from the kit. From `main`, wire `provide { rakt.mac.Cocoa }`. Run window calls on the main thread. Use a pool per frame or event batch.

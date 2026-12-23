@@ -1,0 +1,173 @@
+namespace prism
+
+/// The top two quadrants store a checker and a stripe. Repeat on the
+/// bottom row so both halves of the mip chain contain data.
+priv fn opacity_atlas() -> std.bytes.Bytes {
+    let source = std.bytes.Bytes.new()
+    for y in 0u64..16 {
+        for x in 0u64..16 {
+            let even = if x < 8 { (x+y)%2 == 0 } else { x%2 == 0 }
+            source.push_byte(if even { 255 } else { 0 })
+        }
+    }
+    source
+}
+
+priv fn card(mut m:rakt.spatial.Indexed, z:f64, id:u32) {
+    let a = (m.vertices.len()/16).to_u32()
+    let tag = (id << 24) | 0x00800000
+    rakt.spatial.append_world(mut m.vertices,rakt.spatial.v(-1.0,1.0,z),tag)
+    rakt.spatial.append_world(mut m.vertices,rakt.spatial.v(1.0,1.0,z),tag | 0xff00)
+    rakt.spatial.append_world(mut m.vertices,rakt.spatial.v(1.0,-1.0,z),tag | 0xffff)
+    rakt.spatial.append_world(mut m.vertices,rakt.spatial.v(-1.0,-1.0,z),tag | 0xff)
+    face(mut m,a,a+1,a+2)
+    face(mut m,a,a+2,a+3)
+}
+
+priv fn cube(mut m:rakt.spatial.Indexed) {
+    let a = (m.vertices.len()/16).to_u32()
+    card(mut m,4.0,4)
+    card(mut m,6.0,4)
+    for i in 0u32..4 {
+        let b = a+i
+        let c = a+(i+1)%4
+        face(mut m,b,c,c+4)
+        face(mut m,b,c+4,b+4)
+    }
+}
+
+priv fn panels(reverse:bool) -> rakt.spatial.Indexed {
+    let m = rakt.spatial.Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+    if reverse { cube(mut m); card(mut m,2.0,2); card(mut m,1.0,1) }
+    else { card(mut m,1.0,1); card(mut m,2.0,2); cube(mut m) }
+    m
+}
+
+priv fn inspection_camera(view:u64) -> rakt.spatial.Camera {
+    let cam = rakt.spatial.Camera {eye:rakt.spatial.v(0.0,0.0,0.0)}
+    if view == 1 { cam.eye.z = 3.0; cam.yaw = 3.141592653589793 }
+    if view == 2 { cam.eye.y = -0.25 }
+    if view == 3 { cam.eye.x = 0.25 }
+    cam
+}
+
+/// Independent ray order for the four orthographic probes. The camera
+/// behind the two cards looks toward -Z, with the cube behind its eye.
+priv fn expected_at(mask:rakt.spatial.OpacityMask,mip:u64,view:u64,u:f64,v:f64) -> u32 {
+    if u < 0.0 || v < 0.0 || u >= 1.0 || v >= 1.0 { return 0 }
+    let tile = mask.levels[mip].side.to_f64()*0.5
+    let y = (v*tile).to_u64()
+    let first = rakt.spatial.cutout_sample(mask,mip,(u*tile).to_u64(),y)
+    let second = rakt.spatial.cutout_sample(mask,mip,((1.0+u)*tile).to_u64(),y)
+    if view == 1 {
+        if second { return 0x2370aa }
+        if first { return 0xf06032 }
+        return 0
+    }
+    if first { return 0xf07032 }
+    if second { return 0x2360aa }
+    0x1b40e1
+}
+
+priv fn reference(mask:rakt.spatial.OpacityMask,mip:u64,view:u64,side:u64) -> std.bytes.Bytes {
+    let pixels = std.bytes.Bytes.with_capacity(side*(side*3+1))
+    for row in 0..side {
+        pixels.push_byte(0)
+        let y = (row.to_f64()+0.5)/side.to_f64()
+        let v = if view == 2 { 1.0-y+0.125 } else { y }
+        for col in 0..side {
+            let x = (col.to_f64()+0.5)/side.to_f64()
+            let u = if view == 1 { 1.0-x } else if view == 3 { x+0.125 } else { x }
+            pixels.push_u24_be(expected_at(mask,mip,view,u,v))
+        }
+    }
+    rakt.pixels.png_rgb(side.to_u32(),side.to_u32(),pixels)
+}
+
+priv fn opacity_probe(shader:str,dir:str) -> str needs { rakt.mac.Cocoa,std.sys.Fs } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let g = rakt.mac.Renderer {profile:true}
+    defer rakt.mac.shutdown(mut g)
+    let reason = rakt.mac.open_indexed(mut g,shader)
+    if !reason.is_empty() { return reason }
+    let .Some(mask) = rakt.spatial.cutout_mips(16,128,opacity_atlas()) else { return "atlas" }
+    let upload = rakt.mac.upload_opacity(mut g,mask)
+    if !upload.is_empty() { return upload }
+    let handle = g.opacity
+    let empty = rakt.spatial.OpacityMask {cutoff:128,levels:[],data:std.bytes.Bytes.new()}
+    if rakt.mac.upload_opacity(mut g,empty) != "invalid_opacity_mask" || g.opacity != handle { return "bad_replacement" }
+    let checked:u64 = 0
+    let pixels:u64 = 0
+    let times:Vec<u64> = []
+    for order in 0u64..2 {
+        if !rakt.mac.upload_mesh(mut g,panels(order == 1)).is_empty() { return "panels" }
+        for side in [64u64,128u64] {
+            for view in 0u64..4 {
+                for mip in 0u64..5 {
+                    let scope = rakt.mac.Cocoa.pool()
+                    defer rakt.mac.Cocoa.drain(scope)
+                    let png = rakt.mac.capture_indexed(mut g,inspection_camera(view),mip.to_f64(),side,side)
+                    if png.len() == 0 || g.opacity != handle { return "lost_atlas" }
+                    if order == 0 && side == 128 && mip == 0 {
+                        std.sys.Fs.write_atomic("$dir/opacity-$view.png",png) ?? return "capture_write"
+                    }
+                    let expected = reference(mask,mip,view,side)
+                    if png.view_of() != expected.view_of() {
+                        std.sys.Fs.write_atomic("$dir/actual.png",png) ?? return "actual_write"
+                        std.sys.Fs.write_atomic("$dir/expected.png",expected) ?? return "expected_write"
+                        return "mismatch_${order}_${side}_${view}_$mip"
+                    }
+                    checked += 1
+                    pixels += side*side
+                    times.push(g.last_gpu_us)
+                }
+            }
+        }
+    }
+    // Dolly away from the cards, with automatic mip choice in the fragment
+    // shader. Only change the camera. Time completed GPU work separately.
+    let vertices = g.fixed
+    let indices = g.indices
+    let motion:Vec<u64> = []
+    let first:u32 = 0
+    for i in 0u64..132 {
+        let scope = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(scope)
+        let frame = if i < 12 { 0u64 } else { i-12 }
+        let t = frame.to_f64()/119.0
+        let cam = rakt.spatial.Camera {eye:rakt.spatial.v(0.2*std.f64.sin(t*6.28),0.0,-160.0*t*t),focal_px:90.0}
+        let png = rakt.mac.capture_indexed(mut g,cam,-1.0,320,180)
+        if png.len() == 0 || g.fixed != vertices || g.indices != indices || g.opacity != handle { return "motion_resources" }
+        if i < 12 { continue }
+        if g.last_gpu_us == 0 { return "missing_gpu_time" }
+        motion.push(g.last_gpu_us)
+        if frame == 0 { first = std.hash.crc32(png.view_of()) }
+        if frame == 119 && first == std.hash.crc32(png.view_of()) { return "stationary_view" }
+        if frame == 0 || frame == 16 || frame == 119 {
+            std.sys.Fs.write_atomic("$dir/opacity-move-$frame.png",png) ?? return "motion_write"
+        }
+    }
+    let clear = std.bytes.Bytes.new()
+    clear.push_byte(0)
+    let .Some(blank) = rakt.spatial.cutout_mips(1,128,clear) else { return "clear" }
+    if !rakt.mac.upload_opacity(mut g,blank).is_empty() || g.opacity == handle { return "swap" }
+    let only_cube = rakt.mac.capture_indexed(mut g,inspection_camera(0),0.0,128,128)
+    let control = reference(blank,0,0,128)
+    if only_cube.view_of() != control.view_of() { return "stale_mask" }
+    std.sys.Fs.write_atomic("$dir/opacity-cube.png",only_cube) ?? return "control_write"
+    rakt.mac.shutdown(mut g)
+    if g.opacity != 0 { return "leaked_mask" }
+    "{\"ok\":true,\"dolly_gpu_us\":${std.json.encode(motion)},\"frames\":$checked,\"pixels\":$pixels,\"atlas_bytes\":${mask.data.len()},\"levels\":${mask.levels.len()},\"reused\":true,\"replaced\":true,\"gpu_us\":${std.json.encode(times)}}"
+}
+
+test "orthographic material reference distinguishes holes, mirror rows and nearest depth" {
+    let .Some(mask) = rakt.spatial.cutout_mips(16,128,opacity_atlas()) else { assert false; return }
+    assert mask.data.len() == 341 && mask.levels.len() == 5
+    assert rakt.mac.valid_mesh(panels(false)) && rakt.mac.valid_mesh(panels(true))
+    assert expected_at(mask,0,0,0.05,0.05) == 0xf07032
+    assert expected_at(mask,0,0,0.05,0.15) == 0x2360aa
+    assert expected_at(mask,0,0,0.15,0.05) == 0x1b40e1
+    assert expected_at(mask,0,1,0.05,0.05) == 0x2370aa
+    assert expected_at(mask,0,1,0.15,0.05) == 0
+}
