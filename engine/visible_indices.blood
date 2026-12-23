@@ -1,0 +1,104 @@
+namespace rakt.spatial
+
+/// Half-open byte offsets into a shared pool of little-endian UInt32 indices.
+@derive(Copy)
+pub struct IndexSpan { pub start:u64, pub end:u64 }
+
+/// Resident is the unculled reference, Culled keeps visible fine meshes,
+/// and Adaptive uses the tier selected for this view.
+@derive(Copy, Eq)
+pub enum IndexMode { Resident, Culled, Adaptive }
+
+@derive(Copy, std.Json)
+pub struct IndexCounts {
+    pub submitted:u64 = 0
+    pub skipped:u64 = 0
+    pub triangles:u64 = 0
+}
+
+/// Append one group in stable instance order. The caller can combine groups
+/// with different LOD policies. Each instance has coarse, medium, fine spans.
+/// Only selected spans are read. The upload API checks the actual vertex IDs.
+pub fn append_visible_indices(mut out:std.bytes.Bytes,pool:[u8],spans:[IndexSpan],
+                              tiers:[DetailTier],mode:IndexMode) -> Result<IndexCounts,str> {
+    let base = out.len()
+    if spans.len()%3 != 0 || spans.len()/3 != tiers.len() { return .Err("span_count") }
+    if base%12 != 0 || base/4 > 0xffffffff { return .Err("index_prefix") }
+    let stats = IndexCounts {}
+    for i in 0..tiers.len() {
+        let asset:u64 = 2
+        if !(mode is .Resident) {
+            let .Some(choice) = detail_asset(tiers[i]) else {
+                stats.skipped += 1
+                continue
+            }
+            if mode is .Adaptive { asset = choice }
+        }
+        let s = spans[i*3+asset]
+        if s.start >= s.end || s.end > pool.len() || s.start%4 != 0 ||
+           (s.end-s.start)%12 != 0 || (s.end-s.start)/4 > 0xffffffff-out.len()/4 {
+            out.resize(base,0)
+            return .Err("index_span")
+        }
+        out.push_bytes(pool[s.start..s.end])
+        stats.submitted += 1
+    }
+    stats.triangles = (out.len()-base)/12
+    .Ok(stats)
+}
+
+test "visible indices follow a turn without invalidating a second view" {
+    let bounds:Vec<DetailBounds> = [
+        .{center:v(0.0,0.0,10.0),radius_m:1.0},
+        .{center:v(0.0,0.0,-8.0),radius_m:1.0},
+        .{center:v(10.4,0.0,10.0),radius_m:1.0}
+    ]
+    let p = projection(.{eye:v(0.0,0.0,0.0),focal_px:160.0},320,180)
+    let front = detail_history(3)
+    let back = detail_history(3)
+    let near = select_detail(mut front,p,bounds.view_of(),.{})
+    assert near.hidden == 1 && near.medium == 2
+    let c = p.camera
+    c.yaw = 3.141592653589793
+    let away = select_detail(mut back,projection(c,320,180),bounds.view_of(),.{})
+    assert away.hidden == 2 && away.medium == 1
+
+    let pool = std.bytes.Bytes.new()
+    let spans:Vec<IndexSpan> = []
+    for i in 0u64..9 {
+        spans.push(.{start:i*12,end:i*12+12})
+        for j in 0u64..3 { pool.push_u32_le((3*i+j).to_u32()) }
+    }
+    let out = std.bytes.Bytes.with_capacity(36)
+    let a = append_visible_indices(mut out,pool.view_of(),spans.view_of(),front.tiers.view_of(),.Adaptive)
+    assert a is .Ok(_) && out.len() == 24
+    assert std.bytes.load_u32_le(out.view_of(),0) == 3 && std.bytes.load_u32_le(out.view_of(),12) == 21
+    out.clear()
+    assert append_visible_indices(mut out,pool.view_of(),spans.view_of(),back.tiers.view_of(),.Culled) is .Ok(_)
+    assert out.len() == 12 && std.bytes.load_u32_le(out.view_of(),0) == 15
+    out.clear()
+    assert append_visible_indices(mut out,pool.view_of(),spans.view_of(),front.tiers.view_of(),.Resident) is .Ok(_)
+    assert out.len() == 36 && std.bytes.load_u32_le(out.view_of(),0) == 6
+    out.clear()
+    detail_cut(mut back)
+    assert append_visible_indices(mut out,pool.view_of(),spans.view_of(),back.tiers.view_of(),.Adaptive) is .Ok(_)
+    assert out.len() == 0 && front.tiers[0] is .Medium
+}
+
+test "visible indices reject invalid input without leaving a partial batch" {
+    let tiers:Vec<DetailTier> = [.Coarse,.Fine]
+    let pool = std.bytes.Bytes.new()
+    pool.resize(24,0)
+    let spans = Vec.filled<IndexSpan>(6,.{start:0,end:12})
+    let out = std.bytes.Bytes.new()
+    out.resize(12,17)
+    assert append_visible_indices(mut out,pool.view_of(),spans.view_of()[0..5],tiers.view_of(),.Adaptive) is .Err(_)
+    for bad in [IndexSpan {start:12,end:0},IndexSpan {start:0,end:36},IndexSpan {start:1,end:13},IndexSpan {start:0,end:8}] {
+        spans[5] = bad
+        assert append_visible_indices(mut out,pool.view_of(),spans.view_of(),tiers.view_of(),.Adaptive) is .Err(_)
+        assert out.len() == 12 && out.view_of()[11] == 17
+    }
+    spans[5] = .{start:12,end:24}
+    assert append_visible_indices(mut out,pool.view_of(),spans.view_of(),tiers.view_of(),.Adaptive) is .Ok(_)
+    assert out.len() == 36
+}

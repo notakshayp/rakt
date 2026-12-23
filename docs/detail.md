@@ -56,3 +56,27 @@ Use `detail_asset(tier)` to map coarse, medium and fine to 0, 1 and 2 respective
 ## Experimental forest flight
 
 [Alpine Scans](alpine-scans.md) uses separate histories for terrain and props in the camera and lake reflection. It adds instancing and multiple passes in the sample. [Issue #17](https://github.com/notakshayp/rakt/issues/17) tracks the shared renderer work needed to replace those direct Metal calls.
+
+## Submit visible triangles
+
+Use [append_visible_indices](../engine/visible_indices.blood) after selecting detail for a view. Keep vertex data resident and store absolute little-endian UInt32 indices in a separate pool. Each object has three `IndexSpan` entries in coarse, medium, fine order. Each span holds a start byte offset and an exclusive end byte offset. Point all three at the same range for an object with one mesh.
+
+```blood
+let counts = rakt.spatial.select_detail(mut history,view,bounds.view_of(),.{})
+indices.clear()
+let .Ok(batch) = rakt.spatial.append_visible_indices(mut indices,pool.view_of(),
+    spans.view_of(),history.tiers.view_of(),.Adaptive) else { return "invalid_spans" }
+assert batch.skipped == counts.hidden
+```
+
+The output owns the copied bytes. Reuse it across frames, clearing once per view. Append more groups for other materials or detail policies that address the same vertex buffer. Keep each view’s history separate. See [Alpine Pass](../examples/consumer/alpine/detail.blood) for terrain, props and an always-visible horizon.
+
+| Mode | Submitted geometry |
+| --- | --- |
+| `.Resident` | Fine meshes for every slot, including hidden ones, for comparison |
+| `.Culled` | Fine meshes for visible slots only |
+| `.Adaptive` | The chosen mesh for each visible slot |
+
+The engine checks the table length and each selected span before copying. A span must start on a four-byte boundary, contain whole triangles and fit in the pool. A failed group leaves previously appended bytes intact. The renderer still validates vertex references at upload. Skip the draw entirely when the final output is empty, since the Metal upload requires nonempty data. Never reuse the previous draw for an empty view.
+
+Run `blood run rakt.measure_visibility` to inspect both directions in a fixed field. The front and back views have different visible sets. A ridge inside the frame can still hide submitted objects. [Occlusion culling](https://github.com/notakshayp/rakt/issues/21) tracks that separate optimization.
