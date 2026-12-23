@@ -12,6 +12,20 @@ The [first Actions run](https://github.com/notakshayp/rakt/actions/runs/51350738
 
 [Linux x86-64 on 1b7caf8](https://github.com/notakshayp/rakt/actions/runs/51355302836/job/158661156219) passed the portable checks. On macOS, the first Watch build ran 16 tests and both client scripts. In the packaged viewer I paused at tick 45, pinned a note, resized, rewound to 44, took control, flew left to tick 73, reset and watched the original win. The [Watch capture](evidence/watch-44.png) repeats those inputs through the same overlay renderer.
 
+## Gallery checks
+
+Watch and feedback landed in [7ad4224](https://github.com/notakshayp/rakt/commit/7ad4224). The gallery revision adds floor contacts and audio. Twenty Blood tests cover the two drops, hit timing, silence with a broken trigger, mixing and saturation alongside the earlier checks. The complete 60-call client comparison uses 19 gate requests and 41 flight requests. The final image payload is compared to the reference and replaced by a filename in the flight transcript.
+
+```sh
+./rakt demo bounce
+./rakt demo contacts
+./rakt audio fixtures/ember.rkt
+./rakt audio fixtures/gate.rkt
+./rakt capture fixtures/ember.rkt 145 --film
+```
+
+Both drops start at a 100 pixel clearance with gravity of 600 pixels per second squared. Both hit at tick 35 and settle within 312 ticks. The contact lab holds Right for 120 ticks. The player stops at 220 with the broken mask and reaches 272 with the fix. The pressure plate first activates at 30. Each demo exports every third tick. The bounce GIF plays at 20 fps and the contact GIF slows to 10 fps. The media are local Blood outputs encoded with FFmpeg for the README. Sound is an offline reconstruction from the recorded events, with a half-second tail. It contains no microphone or desktop recording.
+
 ## Reproduce from a clean tree
 
 ```sh

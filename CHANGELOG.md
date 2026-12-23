@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Added the demo gallery, gravity and floor response, collision views, offline PCM mixing and MCP audio capture.
+
 * Added the Watch viewer, replay takeover, frame notes, agent replies and a Linux headless target.
 
 * Added the CPU framebuffer, PNG capture, AppKit playback and synthesized pickup sounds. The Devanagari-inspired headline is now the primary mark.
