@@ -1,0 +1,68 @@
+# Render your own game on Metal
+
+[Prism](../examples/consumer/prism/main.blood) is a separate Blood package. It creates a Mac window, submits a crystal island, changes the geometry and camera, resizes the drawable, then orbits the uploaded island. The same [indexed draw](../platform/device.blood) runs the courtyard geometry passes. The export below deliberately leaves out the games, CLI and agent server.
+
+| First camera | Raised crystal and second camera |
+| --- | --- |
+| ![Floating island, staircase on the right](evidence/prism-0.png) | ![A taller central crystal and stairs to the left](evidence/prism-1.png) |
+
+[Orbit clip](https://github.com/notakshayp/rakt/raw/main/docs/evidence/orbit.mp4) · [Native result](evidence/prism.json) · [Game mesh](../examples/consumer/prism/art.blood) · [Shader](../examples/consumer/prism/prism.metal)
+
+## Build without editing the engine
+
+Use Apple Silicon macOS, the command line developer tools, Git and Blood 0.0.19. Start from a directory where a new clone can be created. If you already have the commit, start at the `rev` line from your checkout. The staging directory is independent and writable. The example is ad-hoc signed for local testing.
+
+```sh
+set -e
+git clone https://github.com/notakshayp/rakt.git
+cd rakt
+rev=a55f76f12baeb31599f9cee95d454b832001230a
+stage=$(mktemp -d)
+git archive "$rev" examples/consumer | tar -xf - -C "$stage"
+root="$stage/examples/consumer"
+git archive "$rev" LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood | tar -xf - -C "$root/kit"
+cd "$root"
+blood check
+blood test
+mkdir -p Prism.app/Contents/MacOS Prism.app/Contents/Resources
+cp prism/Info.plist Prism.app/Contents/
+cp prism/prism.metal Prism.app/Contents/Resources/
+blood build prism.main -o Prism.app/Contents/MacOS/prism
+codesign --force --sign - Prism.app
+codesign --verify --strict Prism.app
+cd "$stage"
+open -W "$root/Prism.app"
+cat "$root/prism-results/report.json"
+```
+
+The [workspace](../examples/consumer/workspace.blood) pins the compiler. [Prism’s manifest](../examples/consumer/prism/package.blood) declares a local `.Path` dependency on the exported [kit](../examples/consumer/kit/package.blood) with native bindings enabled. The referenced revision supplies both the manifest and code. Export them together. The root project is an executable with a root-only toolchain setting. It cannot be used as an ordinary workspace member in this compiler. Blood uses fully qualified names such as `rakt.spatial.Indexed` and `rakt.mac.Renderer`.
+
+## Integrate a scene
+
+1. Keep your package and shader separate from the kit. From `main`, wire `provide { rakt.mac.Cocoa }`. Run window calls on the main thread. Use a pool per frame or event batch.
+2. Read the shader relative to the executable in `Contents/MacOS`. Call `open_indexed` once. A missing shader reports `missing_shader`. When the process cannot get a device it reports `no_metal_device` and returns 1 before window setup. Errors in this example are also saved beside the app. Use a writable parent directory.
+3. Create a game window or provide an existing NSView. Call `install` once. Prism starts at 960 × 540 points and later calls `window_size` for 800 × 450. Independently, `resize` sets drawable pixels to 960 × 540 and then 1280 × 720. Depth storage follows the actual target.
+4. Call `upload_mesh` for new geometry. The application owns its byte arrays. RAKT copies them into Metal buffers. Invalid lengths and out-of-range indices are rejected before upload. Failed replacements retain the previous buffers.
+5. Pass a camera and time in seconds to `present_indexed`. A camera change does not require a mesh upload. `poll_window` handles close and Escape. `capture_indexed` makes a separate diagnostic draw to a readable texture when requested. It is absent from live draws.
+6. Treat the renderer as a single owner. Never copy or release its native handles yourself. Use `defer` for `close_window` and `shutdown`, including initialization failures. Shutdown removes the rendering view and releases native resources. Draw calls wait for command completion.
+
+## GPU layout
+
+| Data | Contract |
+| --- | --- |
+| Vertices, slot 0 | Little-endian 16-byte records. Three float32 coordinates in metres followed by a uint32 surface word. Prism packs a material byte and RGB as `0xIIRRGGBB`. |
+| Index buffer | Little-endian uint32 triples. Each index addresses one vertex. Triangle order is preserved. |
+| Camera, slot 1 | Four float4 records. XYZ holds eye, right, up and forward respectively. The fourth components hold seconds, focal length on a 320 × 180 reference image, zero and near distance in metres. |
+| Shader functions | `drawWorld` and `recordSurface`. BGRA8Unorm, Depth32Float, clear depth 0 and greater comparison. Positive Z points forward. |
+
+## What was checked
+
+Prism submitted 2,807 vertices and 2,873 triangles per pose. Both 960 × 540 diagnostic captures differed, while each matched its counterpart from a separate clean build on the same Mac. The report counts 240 additional live draws with the second mesh resident. That count is independent of display rate. CI builds and tests the isolated workspace and verifies the signed package. Native presentation needs a graphical Mac session.
+
+To reproduce the four-second clip, add `echo yes > Prism.app/Contents/Resources/film.txt` before signing. After live presentation, this requests 120 additional fixed-step captures. From `$root` run the command below. The sample has no audio.
+
+```sh
+ffmpeg -hide_banner -loglevel error -y -framerate 30 -i prism-results/orbit-%d.png -c:v libx264 -threads 4 -crf 17 -pix_fmt yuv420p -movflags +faststart -an orbit.mp4
+```
+
+This initial interface supports one resident indexed mesh per renderer and a caller-supplied shader. For multiple materials, pass a material ID per vertex. Streaming scene chunks, skinned characters and a sustained live benchmark remain in [#3](https://github.com/notakshayp/rakt/issues/3).
