@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Kept stationary courtyard geometry on Metal between frames, reducing sampled per-frame mesh uploads by 78.7%. [Measurements and costs](docs/platforms.md#measure-per-frame-mesh-uploads).
+
 * Exposed game-owned indexed mesh submission, camera updates, window presentation and diagnostic capture in a separate [Metal example](docs/metal-consumer.md).
 * Corrected Watch pause and resume hints after a human takes control.
 

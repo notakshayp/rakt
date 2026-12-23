@@ -72,7 +72,29 @@ blood build rakt.measure_indices -o out/index-test
 ./out/index-test
 ```
 
-The 45,532 static triangles expand to 136,596 vertices. The indexed draw uses 90,484 unique 16-byte vertices and 136,596 four-byte indices. Combined size fell from 2,185,536 to 1,994,128 bytes. The command reconstructs every original vertex in order. Before and after indexing, the six Metal PNGs matched byte for byte at ticks 0, 105, 295, 324, 386 and 516. This comparison concerns the two Metal submissions. CPU and Metal use different shading.
+The 62,621 static triangles expand to 187,863 corners. The indexed draw uses 126,037 unique 16-byte vertices and 187,863 four-byte indices. Combined size falls from 3,005,808 to 2,768,044 bytes. The command reconstructs every original vertex in order.
+
+### Measure per-frame mesh uploads
+
+The bridge, waterfall surface, cliffs, two roofs, bell frame and garlands now stay in the static buffers. The material animates the cascade. The birds, gate panels, sun emblem, bell and ribbons use the changing stream.
+
+```sh
+./rakt scenario run panorama --json --record
+blood build rakt.measure_stream -o out/stream
+./out/stream
+```
+
+[Three CPU runs per revision and paired offscreen samples](evidence/stream.json) use the same seed and camera path, 30 steps per run from tick 1 at 18-tick intervals. To reproduce the baseline, copy just [qa_stream.blood](../qa_stream.blood) to an isolated checkout of [bb581c0](https://github.com/notakshayp/rakt/commit/bb581c0) and run the same commands there.
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| GPU geometry kept between frames | 1,994,128 B | 2,768,044 B |
+| Mean per-frame geometry upload | 1,042,569 B | 222,297 B |
+| CPU mesh generation p50, three runs | 328, 320, 318 µs | 188, 97, 103 µs |
+| Offscreen render p50 | 3.816 ms | 2.947 ms |
+| Offscreen render p95 | 6.525 ms | 7.429 ms |
+
+The change trades 773,916 extra resident bytes for 820,272 fewer bytes uploaded per sampled frame. The byte count covers the mesh alone. Timing varied and p95 rose in this pair. Live performance requires a longer trial. The six PNGs matched byte for byte at ticks 0, 105, 295, 324, 386 and 516. A test also compares triangle fingerprints at three gate states. CPU and Metal use different shading.
 
 ### Reproduce the offscreen capture
 
@@ -98,6 +120,6 @@ RidgeCheck writes six stills and, with the optional film flag above, 271 PNGs fr
 ffmpeg -hide_banner -loglevel error -y -framerate 30 -i out/metal-frames/frame-%d.png -i out/bell.wav -vf 'tpad=stop_mode=clone:stop_duration=0.5' -shortest -pix_fmt yuv420p -c:v libx264 -threads 4 -crf 21 -maxrate 4800k -bufsize 4800k -preset medium -c:a aac -b:a 96k -movflags +faststart -t 9.5 out/metal.mp4
 ```
 
-The [sample log](evidence/gpu.json) covers 30 offscreen submissions after four warmups, one every 18 ticks from tick 1. Nearest-rank p50, p95 and p99 were **5.174, 7.076 and 7.359 ms**. Timing includes dynamic geometry, command encoding and waiting for completion. It excludes simulation, readback, PNG encoding, presentation and display scheduling. The film run also renders intervening even ticks. These samples cannot establish a live frame-rate budget. The [longer benchmark](https://github.com/notakshayp/rakt/issues/3) still needs sustained wall time, memory, per-pass costs and a character route.
+The [original capture log](evidence/gpu.json), recorded before the scenery optimization, covers 30 offscreen submissions after four warmups, one every 18 ticks from tick 1. Nearest-rank p50, p95 and p99 were **5.174, 7.076 and 7.359 ms**. Timing includes dynamic geometry, command encoding and waiting for completion. It excludes simulation, readback, PNG encoding, presentation and display scheduling. The film run also renders intervening even ticks. These samples cannot establish a live frame-rate budget. The [longer benchmark](https://github.com/notakshayp/rakt/issues/3) still needs sustained wall time, memory, per-pass costs and a character route.
 
 The readback binding passes a one-row slice to `getBytes:bytesPerRow:fromRegion:mipmapLevel:`. Its byte count becomes the stride. At 1280 pixels that is 5,120 bytes. A regression test rejects a whole-image stride. The capture entry point needs no window. A missing device produces `no_metal_device` and exits with code 1.
