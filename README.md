@@ -6,7 +6,7 @@
 
 An agent-first game engine in Blood that lets you play a bug back, inspect the cause and test a fix with the same inputs.
 
-**Pre-alpha** · Apple Silicon macOS · [MIT](LICENSE) · [Verification journal](docs/status.md)
+**Pre-alpha** · Apple Silicon macOS · [MIT](LICENSE) · [Engine checklist](ROADMAP.md#engine-checklist) · [Verification journal](docs/status.md)
 
 <p align="center">
   <img src="docs/evidence/ember.gif" width="720" alt="Ember replay. A spark flies between five drifting lights over a rainy mountain valley and wins."><br>
