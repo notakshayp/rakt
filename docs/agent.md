@@ -20,6 +20,17 @@ Each mutation takes the current expected_revision and a unique request_id of 1�
 
 For shell clients run `./rakt session --json < fixtures/investigate.jsonl`. Output is one object per line. [Recorded responses](evidence/investigation.jsonl) pair the actual MCP results with their inputs. Agent errors in a session are per-request. The CLI exits 0 for completion, 1 for a failed scenario or replay, 2 for invalid use and 3 for I/O failure.
 
+## Inspect mesh detail
+
+Call `detail_inspect` with `{"sample":{"pose":0,"instance":5400}}`. It replays the [10,000-sphere benchmark](detail.md) from its initial camera through the requested pose so the result includes the same history as the benchmark. It leaves any running session untouched. The pose range is 0–299 and the instance range is 0–9999.
+
+| Pose | Instance 5400 | Asset index | Hidden | Coarse | Medium | Fine |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | Fine, 252.95 px | 2 | 5582 | 3362 | 1024 | 32 |
+| 299 | Hidden | null | 9645 | 61 | 244 | 50 |
+
+The object is still in the field at pose 299. Its sphere is outside the current frustum. A visible tier with a missing mesh instead points to the consumer's asset selection or submission. The tool reports the fixed benchmark only. For another game, expose its own per-camera `DetailCounts` and history from `select_detail`.
+
 ## Investigate the 3D gate
 
 Run `./rakt session --json < fixtures/lookout.jsonl` or build the separate QA client and run `./out/client bell`. The CLI stream includes media as base64. The [38-call transcript](evidence/lookout.jsonl) replaces each payload with the name of the field that matched across transports.
