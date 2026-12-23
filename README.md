@@ -75,7 +75,7 @@ Press **F** at the start. Look at the water on the bell and the twisted cord abo
 
 ### How much geometry does this take?
 
-The renderer shares 90,484 static vertices across 45,532 triangles. Three passes reuse those buffers for the sun, the reflection and the player. Indexing saved 191,408 bytes and left six different views pixel-identical to the original Metal draw. [Run the comparison](docs/platforms.md#live-metal-courtyard) · [Inspect the camera sweep](docs/detail.md)
+The renderer shares 126,037 static vertices across 62,621 triangles. The sun, reflection and player views reuse the buffers. Keeping the cliffs, bridge and buildings on the GPU reduced the average mesh upload from 1,042,569 to 222,297 bytes per sampled frame. All six Metal captures matched byte for byte. [See the measurements](docs/evidence/stream.json). [Run the comparison](docs/platforms.md#live-metal-courtyard) · [Inspect the camera sweep](docs/detail.md)
 
 | CPU reference at tick 0 | Metal at tick 0 |
 | --- | --- |
