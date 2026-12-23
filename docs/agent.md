@@ -48,6 +48,27 @@ The CLI accepts a regular file up to 1 MiB from the four-lap Metal probe with 12
 
 Other games can call [`rakt.timing.correlate`](../engine/timing.blood) with their own equal-length slices of completion intervals, work, preparation, drawable wait and GPU microseconds. Pass `.None` for the worst frame or `.Some(frame)` for a specific row. The [independent Prism test](../examples/consumer/prism/timing.blood) covers tied intervals and absent GPU timing.
 
+## Test a frame budget
+
+For [#67](https://github.com/notakshayp/rakt/issues/67), use `./rakt pace FILE HZ MAX_MISSES` with the same recorded courtyard probe as [trace](#inspect-a-slow-frame). The allowance is an inclusive count of late intervals. Set it explicitly for each route. The example uses the observed count to demonstrate the pass boundary.
+
+```sh
+./rakt pace docs/evidence/courtyard-paced.json 30 8
+./rakt pace docs/evidence/courtyard-paced.json 30 7
+./rakt trace docs/evidence/courtyard-paced.json 794
+```
+
+Expect exit 0 and then exit 1 for the two checks. Both report eight late intervals in 2,160 completions. The third command inspects the worst frame at lap 2, tick 254. The pacing report includes its immediate neighbours in recording order, starting at frame 793. The window can span a lap reset. The reported lap and tick always refer to the peak. Use exit 2 for invalid input or missing evidence and 3 for an output error.
+
+| Stored completion intervals | p50 / p95 / p99 in µs | Peak in µs | Late at 30 Hz | Late at 60 Hz |
+| --- | --- | ---: | ---: | ---: |
+| [Game paced](evidence/courtyard-paced.json) | 16778 / 20775 / 28603 | 122698 | 8 | 1163 |
+| [Sync on](evidence/courtyard-sync.json) | 32928 / 49421 / 63829 | 81569 | 873 | 2131 |
+
+These historical timings include waits and pacing. They cannot measure input latency or displayed FPS. The tool counts each interval strictly longer than one period once, even if it spans several periods. At 30 Hz, 33,333 µs fits and 33,334 µs is late. The historical `over_33300` field uses a different threshold and counts 922 in the sync recording. The original reports are unchanged. Percentiles use nearest ranks.
+
+For a different game, call [`rakt.timing.pacing`](../engine/pacing.blood) offline with a slice of positive microsecond intervals, integer Hz from 1 to 1,000,000 and an allowance from zero to the sample count. Separate discontinuous segments first. The function returns `.None` for missing or invalid evidence. It sorts a copy and returns one-based positions in the original sequence. See the [Prism regression](../examples/consumer/prism/pacing.blood) for a one-frame hitch that leaves p99 unchanged.
+
 ## Inspect mesh detail
 
 Call `detail_inspect` with `{"sample":{"pose":0,"instance":5400}}`. It replays the [10,000-sphere benchmark](detail.md) from its initial camera through the requested pose so the result includes the same history as the benchmark. It leaves any running session untouched. The pose range is 0–299 and the instance range is 0–9999.
