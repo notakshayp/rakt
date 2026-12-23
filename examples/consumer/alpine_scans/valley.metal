@@ -498,22 +498,26 @@ vertex Leaf drawWorld(uint id [[vertex_id]], uint slot [[instance_id]],
     uint word = ids[slot];
     Item it = items[word&0xfffffu];
     Point3 v = mesh[id];
+    uint material = v.word>>24;
     float3 q = float3(v.place)*float3(it.scale,it.scale*it.stretch,it.scale);
     float3 n = (float3(v.normal&255u,(v.normal>>8)&255u,(v.normal>>16)&255u)-128.f)/127.f;
-    float c = cos(it.yaw), s = sin(it.yaw);
+    // Grass keeps one wind direction. Only a slight turn varies it.
+    float yaw = material == 7u ? (it.yaw-3.14159f)*.16f : it.yaw;
+    float c = cos(yaw), s = sin(yaw);
     q = float3(q.x*c+q.z*s,q.y,q.z*c-q.x*s);
     n = float3(n.x*c+n.z*s,n.y,n.z*c-n.x*s);
     float3 base = float3(it.place);
-    uint material = v.word>>24;
     bool leafy = material == 0u || material == 5u || material == 7u;
     if (material < 2u || leafy) {
         float sway = sin(f.eye.w*1.1f+base.x*.05f+base.z*.04f)+.4f*sin(f.eye.w*2.7f+base.x*.3f);
         q.xz += float2(.00016f,.00010f)*q.y*q.y*sway;
-        if (material == 7u) q.xz += .06f*v.uv[1]*float2(sin(f.eye.w*1.9f+base.x*.8f+base.z),cos(f.eye.w*1.6f+base.z*.7f));
+        if (material == 7u) q.xz += .035f*float(v.word&255u)/255.f*float2(1.f,.7f)*(sin(f.eye.w*1.7f+base.x*.35f+base.z*.3f)+.5f*sin(f.eye.w*3.9f+base.x*1.3f));
         else if (leafy) q.y += .030f*sin(f.eye.w*2.1f+q.x*1.7f+q.z*1.3f+base.x);
     }
     // Stand on the noise-displaced ground wherever the close patch is drawn.
-    if (patchFade(base.xz,f) > 0.f) base.y += groundAt(bed,base.xz,f)-bedAt(bed,base.xz);
+    // Grass follows it blade by blade.
+    float2 foothold = material == 7u ? base.xz+q.xz : base.xz;
+    if (patchFade(base.xz,f) > 0.f) base.y += groundAt(bed,foothold,f)-bedAt(bed,base.xz);
     float3 p = base+q;
     Leaf out;
 #if defined(PASS_CAST)
@@ -526,7 +530,7 @@ vertex Leaf drawWorld(uint id [[vertex_id]], uint slot [[instance_id]],
     out.point = p;
     out.normal = n;
     out.uv = float2(v.uv);
-    out.open = float(v.word&255u)/255.f*(material < 2u || leafy ? it.open*.4f+.6f : 1.f);
+    out.open = float(v.word&255u)/255.f*(material < 2u || material == 0u || material == 5u ? it.open*.4f+.6f : 1.f);
     out.tint = it.tint;
     out.lift = q.y;
     out.material = material;
@@ -564,20 +568,25 @@ fragment float4 recordSurface(Leaf in [[stage_in]], constant Frame &f [[buffer(1
     if (in.material == 0u || in.material == 5u || in.material == 7u) {
         float4 c = float4(.060f,.092f,.034f,1.f)*(.75f+.5f*in.uv.y);
         c.a = 1.f;
-        if (in.material == 7u) c.rgb = mix(float3(.040f,.060f,.018f),float3(.150f,.158f,.052f),in.uv.y*in.uv.y)*2.1f;
+        if (in.material == 7u) {
+            // Roots carry the soil's own colour, so blades grow out of it.
+            float3 root = scan.sample(wrap,p.xz/2.6f,3).rgb*float3(.62f,.66f,.40f);
+            float3 blade = mix(float3(.085f,.115f,.030f),float3(.165f,.155f,.060f),noise(p.xz*.33f)*.8f+.4f*noise(p.xz*9.f));
+            c.rgb = mix(root,blade,smoothstep(.05f,.75f,in.open))*1.5f;
+        }
         if (in.material == 0u && coverage(skin,in.uv,c) < .45f) discard_fragment();
         base = c.rgb/max(c.a,.12f);
         base = min(base,.42f)*.62f;
         base = mix(float3(grey(base)),base,.66f);
         // Individual trees range from blue spruce to dry olive.
-        if (in.material == 7u) base *= float3(1.18f,1.02f,.62f)*(.75f+.5f*in.tint);
+        if (in.material == 7u) base *= .88f+.24f*in.tint;
         else base *= mix(float3(.66f,.80f,.82f),float3(1.10f,.98f,.70f),in.tint)*(.78f+.40f*fract(in.tint*7.3f));
         float2 t = in.material == 0u ? bumps.sample(wrap,in.uv,0u).xy*2.f-1.f : float2(0.f);
         n = normalize(n+.55f*(t.x*f.side.xyz+t.y*f.up.xyz));
         float light = in.ridge*crownLight(cast,p+f.key.xyz*.5f,.9f,f,in.clip.xy);
         float front = saturate(dot(n,f.key.xyz)*.62f+.38f);
         float through = .55f*pow(saturate(dot(-view,f.key.xyz)),3.f);
-        float inner = in.open*in.open;
+        float inner = in.material == 7u ? .38f+.62f*in.open : in.open*in.open;
         color = base*(f.color.xyz*light*(front*front*(.25f+.75f*inner)+through*in.open)*.95f+ambient(n,f)*(.48f+.80f*inner));
         color += base*headlight(p,n,.8f,f)*(.35f+.65f*inner)*2.3f;
         color += f.color.xyz*light*inner*.012f*pow(saturate(dot(n,normalize(view+f.key.xyz))),12.f);
