@@ -1,0 +1,44 @@
+# Mesh detail during a camera sweep
+
+At 4.90 m a sphere spans 131.3 pixels. Approaching it keeps the medium mesh selected. Retreating from a close view keeps the fine mesh selected. Small movements across 128 pixels therefore leave the current choice stable.
+
+Run the sweep with Blood 0.0.19 from the repository root.
+
+```sh
+mkdir -p out
+blood build rakt.spatial.detail_sweep -o out/detail
+./out/detail
+```
+
+The camera travels along the Z axis toward a stationary sphere of radius 0.5 m, then backs away. The lens has a 160 px focal length at 320 × 180. The view renders at 1280 × 720, so the effective focal length is 640 px. The [Blood demo](../engine/detail.blood) prints the following CSV, rounding only for display.
+
+```csv
+distance_cm,diameter_px,tier
+2500,25.6,coarse
+2000,32.0,coarse
+1900,33.7,coarse
+1750,36.6,medium
+2000,32.0,medium
+510,126.1,medium
+490,131.3,medium
+460,140.0,medium
+440,146.4,fine
+490,131.3,fine
+510,126.1,fine
+580,110.8,medium
+2000,32.0,medium
+2300,27.8,coarse
+```
+
+## Using the selector
+
+Call `rakt.spatial.mesh_detail(view, center, radius_m, previous)` with a camera view, world coordinates in metres and the last selected tier for this mesh in this view. Begin with `.Hidden` and reset to it on a camera cut. Keep each instance and each camera’s history separate. The returned `Detail` contains `tier`, `diameter_px` and `near_clipped`.
+
+| Boundary | First visible frame | Upgrade at | Downgrade below |
+| --- | ---: | ---: | ---: |
+| Coarse to medium | 32 px | 36 px | 28 px |
+| Medium to fine | 128 px | 144 px | 112 px |
+
+The selector uses the major axis of the projected sphere, capped at the viewport diagonal. An object partly outside the frame retains its full projected estimate. A near-plane intersection selects fine detail and reports the diagonal as a conservative upper bound. A sphere fully behind the near plane or outside a frustum plane returns hidden. This test cannot detect occlusion by other meshes.
+
+The sweep demonstrates the selection policy in [issue #5](https://github.com/notakshayp/rakt/issues/5). Live mesh variants, instance submission and visual transition checks remain in [issue #3](https://github.com/notakshayp/rakt/issues/3).
