@@ -91,7 +91,7 @@ float3 clouds(float3 d, float3 color, constant Frame &f) {
     float s = saturate(dot(d,f.key.xyz));
     float3 shade = mix(f.horizon.xyz,f.zenith.xyz,.45f)*1.05f;
     float3 bright = f.color.xyz*(.115f+.16f*pow(s,8.f))+shade*.9f+f.glow.xyz*.30f*pow(saturate(dot(d,f.sun.xyz)),3.f);
-    return mix(color,mix(shade,bright,lit),thick*.86f*smoothstep(.012f,.20f,d.y));
+    return mix(color,mix(shade,bright,lit),thick*.86f*smoothstep(.012f,.20f,d.y)*(1.f-.80f*smoothstep(.34f,.62f,d.y)));
 }
 
 // Aerial perspective. Denser in the valley, tinted by the current sky.
@@ -228,7 +228,7 @@ fragment float4 recordSurface(Face in [[stage_in]], constant Frame &f [[buffer(1
         texture2d_array<float> scan [[texture(0)]], texture2d_array<float> relief [[texture(1)]],
         texture2d<float> slopes [[texture(2)]], depth2d<float> cast [[texture(3)]]) {
     float3 p = in.point;
-    if (f.moon.w > 0.f && p.y < -.05f) discard_fragment();
+    if (f.moon.w > 0.f && p.y < -.8f) discard_fragment();
     float far = length(p-f.eye.xyz);
     float3 n = normalize(in.normal);
     // Normals from the height field show gullies finer than any mesh tier.
@@ -330,7 +330,7 @@ fragment float4 recordSurface(Face in [[stage_in]], constant Frame &f [[buffer(1
 
     float direct = saturate(dot(n,f.key.xyz))*smoothstep(-.10f,.12f,dot(flat,f.key.xyz));
     direct *= in.ridge*crownLight(cast,p+flat*.35f,.7f,f,in.clip.xy);
-    float open = .30f+.70f*in.open;
+    float open = .42f+.58f*in.open;
     float3 color = base*(f.color.xyz*direct*.62f+ambient(n,f)*open);
     float3 h = normalize(normalize(f.eye.xyz-p)+f.key.xyz);
     color += f.color.xyz*direct*(wet*.10f*pow(saturate(dot(n,h)),70.f)+snow*.05f*pow(saturate(dot(n,h)),24.f));
@@ -376,10 +376,11 @@ vertex Leaf drawWorld(uint id [[vertex_id]], uint slot [[instance_id]],
     n = float3(n.x*c+n.z*s,n.y,n.z*c-n.x*s);
     float3 base = float3(it.place);
     uint material = v.word>>24;
-    if (material < 2u) {
+    bool leafy = material == 0u || material == 5u;
+    if (material < 2u || leafy) {
         float sway = sin(f.eye.w*1.1f+base.x*.05f+base.z*.04f)+.4f*sin(f.eye.w*2.7f+base.x*.3f);
-        q.xz += float2(.0011f,.0007f)*q.y*q.y*sway;
-        if (material == 0u) q.y += .035f*sin(f.eye.w*2.1f+q.x*1.7f+q.z*1.3f+base.x);
+        q.xz += float2(.00016f,.00010f)*q.y*q.y*sway;
+        if (leafy) q.y += .030f*sin(f.eye.w*2.1f+q.x*1.7f+q.z*1.3f+base.x);
     }
     float3 p = base+q;
     Leaf out;
@@ -393,7 +394,7 @@ vertex Leaf drawWorld(uint id [[vertex_id]], uint slot [[instance_id]],
     out.point = p;
     out.normal = n;
     out.uv = float2(v.uv);
-    out.open = float(v.word&255u)/255.f*(material < 2u ? it.open*.5f+.5f : 1.f);
+    out.open = float(v.word&255u)/255.f*(material < 2u || leafy ? it.open*.4f+.6f : 1.f);
     out.tint = it.tint;
     out.lift = q.y;
     out.material = material;
@@ -423,32 +424,33 @@ fragment float4 recordSurface(Leaf in [[stage_in]], constant Frame &f [[buffer(1
         texture2d_array<float> skin [[texture(0)]], texture2d_array<float> bumps [[texture(1)]],
         depth2d<float> cast [[texture(3)]]) {
     float3 p = in.point;
-    if ((f.moon.w > 0.f && p.y < -.05f) || dissolved(in.fade,in.clip.xy)) discard_fragment();
+    if ((f.moon.w > 0.f && p.y < -.8f) || dissolved(in.fade,in.clip.xy)) discard_fragment();
     float3 view = normalize(f.eye.xyz-p);
     float3 n = normalize(in.normal);
     float3 base, color;
-    if (in.material == 0u) {
-        float4 c;
-        if (coverage(skin,in.uv,c) < .45f) discard_fragment();
+    if (in.material == 0u || in.material == 5u) {
+        float4 c = float4(.060f,.092f,.034f,1.f)*(.75f+.5f*in.uv.y);
+        c.a = 1.f;
+        if (in.material == 0u && coverage(skin,in.uv,c) < .45f) discard_fragment();
         base = c.rgb/max(c.a,.12f);
         base = min(base,.32f)*.62f;
         base = mix(float3(grey(base)),base,.66f);
         // Individual trees range from blue spruce to dry olive.
         base *= mix(float3(.62f,.80f,.92f),float3(1.10f,.98f,.70f),in.tint)*(.78f+.40f*fract(in.tint*7.3f));
-        float2 t = bumps.sample(wrap,in.uv,0u).xy*2.f-1.f;
+        float2 t = in.material == 0u ? bumps.sample(wrap,in.uv,0u).xy*2.f-1.f : float2(0.f);
         n = normalize(n+.55f*(t.x*f.side.xyz+t.y*f.up.xyz));
         float light = in.ridge*crownLight(cast,p+f.key.xyz*.5f,.9f,f,in.clip.xy);
         float front = saturate(dot(n,f.key.xyz)*.62f+.38f);
         float through = .55f*pow(saturate(dot(-view,f.key.xyz)),3.f);
         float inner = in.open*in.open;
-        color = base*(f.color.xyz*light*(front*front*(.25f+.75f*inner)+through*in.open)*.95f+ambient(n,f)*(.10f+.95f*inner));
+        color = base*(f.color.xyz*light*(front*front*(.25f+.75f*inner)+through*in.open)*.95f+ambient(n,f)*(.24f+.90f*inner));
         color += f.color.xyz*light*inner*.012f*pow(saturate(dot(n,normalize(view+f.key.xyz))),12.f);
     } else {
         float2 dx = dfdx(in.uv), dy = dfdy(in.uv);
         float3 px = dfdx(p), py = dfdy(p);
         base = skin.sample(wrap,in.uv,in.material).rgb;
         float rock = step(1.5f,float(in.material));
-        base = mix(float3(grey(base)),base,mix(.8f,.45f,rock));
+        base = mix(float3(grey(base)),base,mix(.8f,.45f,rock))*mix(1.5f*in.open,1.f,rock);
         float det = dx.x*dy.y-dy.x*dx.y;
         if (abs(det) > 1e-12f) {
             float3 t = normalize((px*dy.y-py*dx.y)*sign(det)), b = normalize((py*dx.x-px*dy.x)*sign(det));
@@ -461,7 +463,7 @@ fragment float4 recordSurface(Leaf in [[stage_in]], constant Frame &f [[buffer(1
             base *= 1.f-.5f*wet;
         }
         float light = in.ridge*crownLight(cast,p+n*.12f,.45f,f,in.clip.xy);
-        float open = mix(.35f,.35f+.65f*saturate(in.lift*1.6f+.25f),rock);
+        float open = mix(.80f,.35f+.65f*saturate(in.lift*1.6f+.25f),rock);
         color = base*(f.color.xyz*saturate(dot(n,f.key.xyz))*light*.62f+ambient(n,f)*open);
     }
     return develop(haze(color,p,f),f,in.clip.xy);
@@ -536,12 +538,17 @@ fragment float4 recordSurface(Sheet in [[stage_in]], constant Frame &f [[buffer(
 
     // The mirrored pass is a real second view with its own detail history.
     float2 screen = in.clip.xy/float2(f.up.w,f.zenith.w);
-    float2 bend = float2(dot(n,f.side.xyz),n.y-1.f)*float2(.55f,1.1f);
-    bend.y -= dot(n.xz,normalize(f.forward.xz))*.65f;
+    // Ripples average to nothing, so the image stays put along the shore. The
+    // camera's own axes keep the stretch vertical when it banks.
+    float3 push = float3(n.x,0.f,n.z);
+    float2 bend = float2(dot(push,f.side.xyz)*.55f,-dot(push,f.forward.xyz)*1.25f);
+    float2 plumb = normalize(float2(f.side.y,-f.up.y));
+    bend = float2(-plumb.y,plumb.x)*bend.x+plumb*bend.y;
+    bend *= smoothstep(0.f,1.2f,depth);
     float3 image = 0.f;
     float rough = (.0015f+.012f*gust)*saturate(far*.004f);
     for (int i=-2; i<=2; ++i) {
-        float2 uv = clamp(screen+bend*.30f+float2(0.f,float(i)*rough),.002f,.998f);
+        float2 uv = clamp(screen+bend*.30f+plumb*float(i)*rough*smoothstep(0.f,2.5f,depth),.002f,.998f);
         float3 c = mirror.sample(hold,uv).rgb;
         image += c*c*4.f/5.f;
     }
