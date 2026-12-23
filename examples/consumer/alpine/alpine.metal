@@ -1,23 +1,43 @@
-// The host prepends one #define: PASS_LAND, PASS_SCAN, PASS_CAST, PASS_WATER,
-// PASS_RIDGE, PASS_SKY or PASS_RESOLVE. Every pass uses the kit's two function names.
 #include <metal_stdlib>
 using namespace metal;
 
-struct Frame {
-    float4 eye, side, up, forward;      // w: seconds, focal, width, near
-    float4 key, color, sun, moon;       // w: exposure, stars, hour, mirrored
-    float4 zenith, horizon, glow;       // w: height, unused, unused
-    float4 castSide, castUp, castDir;   // w: minus the shadow centre
+// Sixteen-byte vertices: position, then material, octahedral normal, extra.
+// Normals and light are baked per vertex, so tiers share shading as well as
+// positions. Nothing here knows which tier is being drawn.
+struct Camera { float4 eye, side, up, forward; };
+struct Face {
+    float4 clip [[position]];
+    float3 point;
+    float3 normal;
+    float tint;
+    float light;
+    float4 eye [[flat]];
+    uint kind [[flat]];
 };
 
-constant float EDGE = 1280.f, CAST = 340.f, CAST_DEPTH = 700.f;
-constexpr sampler wrap(filter::linear,mip_filter::linear,address::repeat,max_anisotropy(4));
-constexpr sampler hold(filter::linear,address::clamp_to_edge);
-constexpr sampler shadowTap(filter::linear,address::clamp_to_edge,compare_func::less_equal);
+constant float3 SUN = float3(-.7651f,.5203f,-.3795f);
+constant float3 WARM = float3(1.f,.88f,.72f);
 
-float4 project(float3 p, constant Frame &f) {
-    float3 q = p-f.eye.xyz;
-    return float4(dot(q,f.side.xyz)*f.side.w/160.f,dot(q,f.up.xyz)*f.side.w/90.f,f.forward.w,dot(q,f.forward.xyz));
+vertex Face drawWorld(uint id [[vertex_id]], device const uint4 *vertices [[buffer(0)]],
+                      constant Camera &c [[buffer(1)]]) {
+    uint4 entry = vertices[id];
+    float3 p = as_type<float3>(entry.xyz);
+    float3 q = p-c.eye.xyz;
+    uint kind = entry.w>>24;
+    float4 clip = float4(dot(q,c.side.xyz)*c.side.w/160.f,dot(q,c.up.xyz)*c.side.w/90.f,
+                         c.forward.w,dot(q,c.forward.xyz));
+    if (kind == 255u) {
+        // The sky triangle carries its view ray in place of a position.
+        clip = float4(p.xy,1e-7f,1.f);
+        p = c.forward.xyz+c.side.xyz*p.x*160.f/c.side.w+c.up.xyz*p.y*90.f/c.side.w;
+    }
+    float2 o = (float2((entry.w>>16)&255u,(entry.w>>8)&255u)-128.f)/127.f;
+    float3 n = float3(o.x,1.f-abs(o.x)-abs(o.y),o.y);
+    if (n.y < 0.f) n.xz = (1.f-abs(n.zx))*select(float2(-1.f),float2(1.f),n.xz >= 0.f);
+    uint extra = entry.w&255u;
+    bool ground = kind == 1u;
+    return {clip,p,normalize(n),ground ? 0.f : float(extra>>4)/15.f,
+            ground ? float(extra)/255.f : float(extra&15u)/15.f,c.eye,kind};
 }
 
 float hash21(float2 p) {
@@ -29,7 +49,8 @@ float hash21(float2 p) {
 float noise(float2 p) {
     float2 i = floor(p), f = fract(p);
     f = f*f*(3.f-2.f*f);
-    return mix(mix(hash21(i),hash21(i+float2(1,0)),f.x),mix(hash21(i+float2(0,1)),hash21(i+float2(1,1)),f.x),f.y);
+    return mix(mix(hash21(i),hash21(i+float2(1,0)),f.x),
+               mix(hash21(i+float2(0,1)),hash21(i+float2(1,1)),f.x),f.y);
 }
 
 float fbm(float2 p, int octaves) {
@@ -42,574 +63,239 @@ float fbm(float2 p, int octaves) {
     return sum;
 }
 
-// Breaks up the five-metre mesh edge where terrain, stones and water meet.
-float shoreNoise(float2 p) { return .55f*(noise(p*.35f)-.5f)+.30f*(noise(p*1.3f)-.5f); }
+// The land's own lattice hash and height field, with fewer octaves. Lake
+// reflections march through it because the draw path has no second view.
+float lattice(int2 q) {
+    ulong h = ulong(q.x+1000000)*0x9e3779b97f4a7c15ul+ulong(q.y+1000000)*0xc2b2ae3d27d4eb4ful;
+    h = (h^(h>>29))*0xbf58476d1ce4e5b9ul;
+    h ^= h>>32;
+    return float(uint(h&0xfffffful))/16777216.f;
+}
 
-float grey(float3 c) { return dot(c,float3(.2126f,.7152f,.0722f)); }
+float worldNoise(float2 p) {
+    int2 i = int2(floor(p));
+    float2 f = p-floor(p);
+    f = f*f*f*(f*(f*6.f-15.f)+10.f);
+    return mix(mix(lattice(i),lattice(i+int2(1,0)),f.x),mix(lattice(i+int2(0,1)),lattice(i+int2(1,1)),f.x),f.y);
+}
 
-// ---------------------------------------------------------------- atmosphere
+float relief(float2 p) {
+    float d = abs(p.x-170.f*sin(p.y/610.f)-55.f*sin(p.y/233.f+1.f));
+    float wall = max(smoothstep(90.f,1250.f,d),smoothstep(1700.f,4300.f,p.y));
+    float2 q = p/1150.f+float2(3.7f,1.9f);
+    float r = 0.f, gain = .54f, weight = 1.f;
+    for (int i=0; i<4; ++i) {
+        float n = 1.f-abs(worldNoise(q)*2.f-1.f);
+        n *= n*weight;
+        r += n*gain;
+        weight = saturate(n*1.9f);
+        q = float2(1.66f*q.x+1.21f*q.y+31.7f,1.66f*q.y-1.21f*q.x+11.9f);
+        gain *= .47f;
+    }
+    float hero = length(float2(p.x+240.f,(p.y-4700.f)*.8f))/1500.f;
+    float peak = 1750.f*exp(-hero*1.35f)*(.62f+.55f*r)*smoothstep(1250.f,2700.f,p.y);
+    return -13.f+31.f*smoothstep(18.f,175.f,d)+wall*(70.f+980.f*r)+peak;
+}
 
-float3 heaven(float3 d, constant Frame &f) {
+float3 heaven(float3 d) {
     float h = max(d.y,0.f);
-    float toward = saturate(dot(normalize(d.xz+1e-4f),normalize(f.sun.xz))*.5f+.5f);
-    float3 color = mix(f.horizon.xyz,f.zenith.xyz,1.f-exp(-4.6f*h));
-    color += f.glow.xyz*exp(-6.5f*h)*(.10f+.90f*pow(toward,5.f));
-    float s = saturate(dot(d,f.sun.xyz));
-    float up = smoothstep(-.06f,.05f,f.sun.y);
-    float3 beam = f.color.xyz*step(-.02f,f.sun.y);
-    color += beam*(.018f*pow(s,10.f)+.05f*pow(s,140.f)+7.f*up*smoothstep(.99985f,.99993f,s));
+    float3 color = mix(float3(.50f,.60f,.72f),float3(.075f,.165f,.36f),1.f-exp(-3.4f*h));
+    float s = saturate(dot(d,SUN));
+    color += WARM*(.16f*pow(s,5.f)+.30f*pow(s,60.f)+9.f*smoothstep(.99965f,.99985f,s));
     return color;
 }
 
-float3 firmament(float3 d, float3 color, constant Frame &f) {
-    float stars = f.color.w*smoothstep(.0f,.25f,d.y);
-    if (stars > 0.f) {
-        float2 p = d.xz/(1.f+d.y)*330.f;
-        float2 cell = floor(p);
-        float k = hash21(cell);
-        float r = length(fract(p)-.5f-.3f*(float2(hash21(cell+3.f),hash21(cell+7.f))-.5f));
-        color += stars*step(.90f,k)*pow(hash21(cell+11.f),6.f)*.50f*exp(-r*r*70.f)*mix(float3(1.f,.8f,.62f),float3(.7f,.84f,1.f),hash21(cell+5.f));
-        float band = exp(-pow(dot(d,normalize(float3(.62f,.35f,-.70f)))*4.2f,2.f));
-        color += stars*band*float3(.010f,.011f,.016f)*smoothstep(.25f,.8f,fbm(p*.05f,5));
-    }
-    float m = dot(d,f.moon.xyz);
-    if (m > .99f) {
-        float r = acos(min(m,1.f))/.013f;
-        float3 face = float3(.85f,.88f,.95f)*(.55f+.45f*fbm((d.xy-f.moon.xy)*230.f,4))*1.5f;
-        color += f.color.w*(face*(1.f-smoothstep(.93f,1.f,r))+.030f*exp(-r*.55f));
-    }
-    return color;
+float3 clouds(float3 d, float3 color, float t) {
+    if (d.y < .015f) return color;
+    float2 p = d.xz/(d.y+.10f)*1.35f+float2(t*.004f,0.f);
+    p += .35f*(float2(fbm(p*1.7f,4),fbm(p*1.7f+9.f,4))-.5f);
+    float body = fbm(p*float2(1.f,1.7f)+4.f,7);
+    float thick = smoothstep(.47f,.76f,body);
+    float lit = saturate(.55f+2.1f*(body-fbm((p+SUN.xz*.12f)*float2(1.f,1.7f)+4.f,5)));
+    return mix(color,mix(float3(.42f,.47f,.56f),float3(.98f,.94f,.89f),lit),
+               thick*.88f*smoothstep(.015f,.20f,d.y));
 }
 
-float3 clouds(float3 d, float3 color, constant Frame &f) {
-    if (d.y < .012f) return color;
-    float2 p = d.xz/(d.y+.10f)*1.30f+float2(f.sun.w*.42f,f.sun.w*.06f);
-    p += .38f*(float2(fbm(p*1.6f,4),fbm(p*1.6f+9.f,4))-.5f);
-    float body = fbm(p*float2(1.f,1.6f)+4.f,7);
-    float thick = smoothstep(.49f,.80f,body);
-    float lit = saturate(.40f+2.6f*(body-fbm((p+f.key.xz*.14f)*float2(1.f,1.6f)+4.f,5)));
-    float s = saturate(dot(d,f.key.xyz));
-    float3 shade = mix(f.horizon.xyz,f.zenith.xyz,.45f)*1.05f;
-    float3 bright = f.color.xyz*(.115f+.16f*pow(s,8.f))+shade*.9f+f.glow.xyz*.30f*pow(saturate(dot(d,f.sun.xyz)),3.f);
-    return mix(color,mix(shade,bright,lit),thick*.86f*smoothstep(.012f,.20f,d.y)*(1.f-.80f*smoothstep(.34f,.62f,d.y)));
-}
-
-// Aerial perspective. Denser in the valley, tinted by the current sky.
-float3 haze(float3 color, float3 p, constant Frame &f) {
-    float3 ray = p-f.eye.xyz;
+// Aerial perspective. Denser low in the valley and warmer toward the sun.
+float3 haze(float3 color, float3 eye, float3 p) {
+    float3 ray = p-eye;
     float far = length(ray);
-    float3 d = ray/max(far,.001f);
-    float drop = d.y*far/340.f;
+    float3 d = ray/far;
+    float drop = d.y*far/380.f;
     float column = abs(drop) < .001f ? 1.f : (1.f-exp(-drop))/drop;
-    float amount = far*(.00005f+.00016f*exp(-max(abs(f.eye.y),0.f)/340.f)*column);
-    float3 through = exp(-amount*float3(.72f,1.f,1.40f));
-    float s = saturate(dot(d,f.sun.xyz)*.5f+.5f);
-    float3 air = mix(f.horizon.xyz,f.zenith.xyz,.42f)*.80f+f.glow.xyz*.36f*pow(s,4.f)+f.color.xyz*.030f*pow(s,8.f);
+    float amount = far*(.00005f+.00017f*exp(-max(eye.y,0.f)/380.f)*column);
+    float3 through = exp(-amount*float3(.74f,1.f,1.38f));
+    float3 air = mix(float3(.23f,.32f,.45f),float3(.60f,.50f,.39f),.7f*pow(saturate(dot(d,SUN)*.5f+.5f),4.f));
     return color*through+air*(1.f-through);
 }
 
-float3 ambient(float3 n, constant Frame &f) {
-    float3 sky = mix(f.horizon.xyz,f.zenith.xyz,.45f)*1.15f+f.glow.xyz*.12f;
-    float3 ground = f.color.xyz*max(f.key.y,0.f)*float3(.040f,.040f,.026f)+sky*.18f;
-    return mix(ground,sky,n.y*.5f+.5f);
+// Bend a normal by a scalar height without tangents. Uses screen derivatives.
+float3 bump(float3 n, float3 p, float h) {
+    float3 px = dfdx(p), py = dfdy(p);
+    float3 a = cross(py,n), b = cross(n,px);
+    float det = dot(px,a);
+    float3 grad = sign(det)*(dfdx(h)*a+dfdy(h)*b);
+    return normalize(max(abs(det),1e-6f)*n-grad);
 }
 
-float4 develop(float3 color, constant Frame &f, float2 pixel) {
-    // The mirror keeps linear light. Two bits of headroom are enough here.
-    if (f.moon.w > 0.f) return float4(sqrt(saturate(color*.25f)),1.f);
-    color *= f.key.w;
-    float2 q = pixel/float2(f.up.w,f.zenith.w)-.5f;
-    color *= 1.f-.42f*dot(q,q);
-    color = mix(color,grey(color)*float3(.78f,.94f,1.22f),.62f*f.color.w);
+// Octaves whose period falls under a few pixels only alias, so fade them out.
+float keep(float period, float footprint) { return saturate(period/(footprint*2.5f)-1.f); }
+
+float3 land(float3 p, thread float3 &n, float light, thread float &gloss) {
+    float foot = max(length(dfdx(p)),length(dfdy(p)));
+    float2 q = p.xz+p.y*float2(.55f,-.38f);
+    float broad = fbm(p.xz*.0085f,4);
+    float patchy = fbm(p.xz*.047f+7.f,5);
+    float tuft = mix(.5f,fbm(p.xz*.62f,4),keep(1.6f,foot));
+    float blade = mix(.5f,fbm(p.xz*float2(6.3f,5.1f),3),keep(.16f,foot));
+    float3 grass = mix(float3(.040f,.052f,.020f),float3(.098f,.088f,.042f),smoothstep(.30f,.68f,patchy));
+    grass = mix(grass,float3(.120f,.092f,.050f),.55f*smoothstep(.45f,.72f,broad));
+    grass *= .50f+.62f*tuft+.45f*blade;
+    float steep = 1.f-n.y;
+    float strata = fbm(float2(dot(p,float3(.11f,.92f,.21f))*.055f,dot(p.xz,float2(.8f,.6f))*.006f),5);
+    float cracks = mix(.5f,fbm(q*.31f,5),keep(3.f,foot));
+    float grit = mix(.5f,fbm(q*2.9f,4),keep(.35f,foot));
+    float3 rock = mix(float3(.028f,.028f,.030f),float3(.108f,.099f,.089f),saturate(strata*1.5f+.6f*cracks-.55f));
+    rock *= .55f+.55f*cracks+.35f*grit;
+    float scree = smoothstep(.10f,.25f,steep+.22f*(patchy-.5f))*smoothstep(110.f,260.f,p.y+90.f*(broad-.5f));
+    float bare = max(smoothstep(.20f,.36f,steep+.20f*(tuft-.5f)+.24f*(patchy-.5f)),
+                     smoothstep(280.f,430.f,p.y+190.f*(broad-.5f)));
+    bare = max(bare,scree);
+    // Isolated outcrops break up the meadows.
+    bare = max(bare,smoothstep(.62f,.74f,patchy+.22f*(tuft-.5f))*.8f);
+    float needles = smoothstep(.62f,.30f,light)*smoothstep(.30f,.16f,steep)*step(1.f,p.y);
+    float3 base = mix(grass,float3(.052f,.038f,.024f)*(.6f+.7f*tuft),needles*.75f);
+    base = mix(base,rock,bare);
+    float cobble = mix(.5f,noise(p.xz*3.1f)*.6f+noise(p.xz*7.7f)*.4f,keep(.3f,foot));
+    float shore = smoothstep(4.2f,1.0f,p.y+3.2f*(patchy-.5f)+1.2f*(tuft-.5f));
+    base = mix(base,mix(float3(.034f,.032f,.029f),float3(.125f,.115f,.102f),cobble),shore);
+    gloss = smoothstep(1.1f,.1f,p.y+.4f*(tuft-.5f));
+    base *= 1.f-.55f*gloss;
+    float snow = smoothstep(400.f,600.f,p.y+260.f*(broad-.5f)+110.f*(cracks-.5f)+160.f*(strata-.5f))
+               * smoothstep(.50f,.34f,steep+.30f*(cracks-.5f)+.34f*(strata-.5f)+.30f*(patchy-.5f));
+    float rough = (38.f*fbm(q*.013f,7)*smoothstep(110.f,330.f,p.y)+12.f*fbm(q*.055f,6))*max(bare,.18f);
+    rough += 1.1f*cracks*bare+.16f*grit*bare+.16f*tuft*(1.f-bare)+.035f*blade+.09f*cobble*shore;
+    n = bump(n,p,rough*(1.f-.55f*snow));
+    return mix(base,float3(.40f,.43f,.48f),snow);
+}
+
+float3 mirrored(float3 p, float3 r) {
+    float3 sky = clouds(r,heaven(r),0.f);
+    float t = 14.f, last = 0.f;
+    for (int i=0; i<22; ++i) {
+        float3 q = p+r*t;
+        float gap = q.y-relief(q.xz)-9.f*smoothstep(3.f,14.f,q.y)*(1.f-smoothstep(170.f,230.f,q.y));
+        if (gap < 0.f) {
+            t = mix(last,t,.5f);
+            q = p+r*t;
+            float h = q.y;
+            float patches = fbm(q.xz*.03f,3);
+            float3 c = mix(float3(.020f,.030f,.018f),float3(.105f,.098f,.048f),smoothstep(.56f,.74f,patches)*.55f);
+            c = mix(c,float3(.075f,.070f,.064f),smoothstep(150.f,320.f,h));
+            c = mix(c,float3(.34f,.37f,.42f),smoothstep(390.f,560.f,h+160.f*(patches-.5f)));
+            return haze(c*(WARM*1.7f+float3(.30f,.36f,.46f)),p,q);
+        }
+        last = t;
+        t += max(gap*.55f,t*.17f);
+        if (t > 6500.f) break;
+    }
+    return sky;
+}
+
+float3 water(float3 p, float3 eye, float t) {
+    float3 v = normalize(eye-p);
+    float far = length(eye-p);
+    float foot = max(length(dfdx(p.xz)),length(dfdy(p.xz)));
+    float2 slope = float2(0);
+    float freq = .21f, amp = .020f;
+    float2 dir = float2(.8f,.6f);
+    for (int i=0; i<7; ++i) {
+        float2 q = p.xz*freq+dir*t*.30f*sqrt(freq)+float(i)*17.f;
+        float e = .12f, c = noise(q);
+        slope += float2(noise(q+float2(e,0))-c,noise(q+float2(0,e))-c)/e*amp*keep(1.f/freq,foot);
+        dir = float2(dir.x*.29f-dir.y*.957f,dir.x*.957f+dir.y*.29f);
+        freq *= 1.93f;
+        amp *= .86f;
+    }
+    // Cat's paws. Wind roughens the lake in drifting bands.
+    float gust = smoothstep(.38f,.66f,fbm(p.xz*float2(.0042f,.0105f)+t*.004f,4));
+    slope *= .30f+1.25f*gust;
+    float3 n = normalize(float3(-slope.x,1.f,-slope.y));
+    float3 r = reflect(-v,n);
+    r.y = max(abs(r.y),.004f);
+    r = normalize(r);
+    float3 mirror = mirrored(p,r);
+    mirror = mix(mirror,heaven(normalize(r+float3(0,.35f,0))),.30f*gust*saturate(far*.002f));
+    float f = .02f+.98f*pow(1.f-saturate(dot(v,n)),5.f);
+    float d = abs(p.x-170.f*sin(p.z/610.f)-55.f*sin(p.z/233.f+1.f));
+    float shallow = smoothstep(45.f,95.f,d);
+    float3 deep = mix(float3(.006f,.026f,.031f),float3(.045f,.070f,.056f),shallow);
+    return mix(deep,mirror,f)+WARM*1.6f*pow(saturate(dot(r,SUN)),500.f);
+}
+
+fragment float4 recordSurface(Face in [[stage_in]]) {
+    float3 eye = in.eye.xyz, p = in.point;
+    float3 color;
+    if (in.kind == 255u) {
+        float3 d = normalize(p);
+        color = clouds(d,heaven(d),in.eye.w);
+        color = mix(color,float3(.40f,.49f,.61f),smoothstep(.10f,-.02f,d.y)*.7f);
+    } else if (in.kind == 5u) {
+        color = haze(water(p,eye,in.eye.w),eye,p);
+    } else {
+        float3 n = normalize(in.normal);
+        float3 view = normalize(eye-p);
+        float foot = max(length(dfdx(p)),length(dfdy(p)));
+        float3 base, shine = float3(0);
+        float direct, open = 1.f;
+        if (in.kind == 1u) {
+            float gloss;
+            base = land(p,n,in.light,gloss);
+            direct = saturate(dot(n,SUN))*in.light;
+            open = .42f+.58f*in.light;
+            shine = WARM*gloss*.35f*pow(saturate(dot(normalize(view+SUN),n)),60.f)*in.light;
+        } else if (in.kind == 2u) {
+            // Break the solid boughs into sprays of needles while they are
+            // resolved. Small footprints of the pattern would only shimmer.
+            float near = keep(.20f,foot), mid = keep(.62f,foot);
+            float3 q = p*float3(6.5f,8.f,6.5f);
+            float spray = .55f*noise(q.xz+q.y*.7f)+.45f*noise(q.xy*1.9f+q.z*1.3f);
+            float3 w = p*float3(2.3f,3.6f,2.3f);
+            float clump = .5f*noise(w.xz+w.y*.8f)+.5f*noise(w.zy*1.6f+w.x);
+            spray = mix(mix(.5f,clump,mid),.5f*(spray+clump),near);
+            // Tips are lit more than the inner bough, so they thin out most.
+            if (spray < mid*(.30f+.17f*in.light)) discard_fragment();
+            float gold = step(.8f,in.tint);
+            base = mix(float3(.011f,.021f,.013f),float3(.034f,.044f,.018f),in.tint*1.4f);
+            base = mix(base,mix(float3(.120f,.066f,.014f),float3(.165f,.105f,.022f),in.tint*5.f-4.f),gold);
+            base *= mix(1.f,.02f+1.8f*spray,mid);
+            n = normalize(n+mid*1.7f*(float3(noise(q.xz*1.7f),noise(q.xy*1.7f+5.f),noise(q.zy*1.7f+9.f))-.5f));
+            direct = (saturate(dot(n,SUN)*.75f+.25f)+.45f*pow(saturate(dot(-view,SUN)),4.f))*in.light*1.35f;
+            open = .14f+.80f*in.light;
+        } else if (in.kind == 3u) {
+            base = float3(.070f,.052f,.040f)*(.5f+noise(float2(atan2(n.x,n.z)*6.f,p.y*2.5f)));
+            direct = saturate(dot(n,SUN))*in.light;
+            open = .5f;
+        } else {
+            float2 q = p.xz*1.1f+p.y*float2(.7f,-.9f);
+            float broad = fbm(q,5), grit = mix(.5f,fbm(q*7.f,4),keep(.15f,foot));
+            float3 facet = normalize(cross(dfdx(p),dfdy(p)));
+            facet *= dot(facet,view) < 0.f ? -1.f : 1.f;
+            n = normalize(mix(n,facet,.65f));
+            base = mix(float3(.062f,.060f,.057f),float3(.185f,.172f,.155f),saturate(broad*1.2f-.2f+.25f*in.tint))*(.55f+.85f*grit);
+            base = mix(base,float3(.085f,.088f,.045f),smoothstep(.55f,.9f,n.y)*smoothstep(.48f,.62f,broad)*.7f);
+            n = bump(n,p,.22f*broad+.035f*grit);
+            direct = saturate(dot(n,SUN))*in.light;
+            open = .35f+.60f*in.light;
+        }
+        float3 ambient = mix(float3(.13f,.125f,.105f),float3(.30f,.38f,.50f),n.y*.5f+.5f);
+        color = base*(WARM*5.0f*direct+ambient*1.15f*open)+shine;
+        color = haze(color,eye,p);
+    }
+    color *= 1.05f;
     color = saturate((color*(2.51f*color+.03f))/(color*(2.43f*color+.59f)+.14f));
     color = pow(color,float3(1.f/2.2f));
-    return float4(color+(hash21(pixel)-.5f)/255.f,1.f);
+    color = mix(float3(dot(color,float3(.2126f,.7152f,.0722f))),color,.94f);
+    color += (hash21(in.clip.xy)-.5f)/255.f;
+    return float4(color,1.f);
 }
-
-// ---------------------------------------------------------------- shadows
-
-float heightAt(texture2d<float> tall, float2 p) {
-    float2 g = clamp((p+6400.f)/12.5f,0.f,1022.99f);
-    uint2 i = uint2(g);
-    float2 u = fract(g);
-    return mix(mix(tall.read(i).x,tall.read(i+uint2(1,0)).x,u.x),mix(tall.read(i+uint2(0,1)).x,tall.read(i+uint2(1,1)).x,u.x),u.y);
-}
-
-// One lookup replaces a march per vertex. PASS_RIDGE refreshes the map.
-float ridgeAt(texture2d<float> ridge, float2 p) { return ridge.sample(hold,(p+6400.f)/12800.f,level(0.f)).x; }
-
-// Mountains shade the valley from any sun angle.
-float ridgeLight(texture2d<float> tall, float3 p, constant Frame &f) {
-    float open = 1.f, t = 26.f;
-    for (int i=0; i<22; ++i) {
-        float3 q = p+f.key.xyz*t;
-        open = min(open,.5f+(q.y+2.f-heightAt(tall,q.xz))/(t*.055f+2.f));
-        if (open <= 0.f || q.y > 1900.f) break;
-        t *= 1.27f;
-    }
-    return saturate(open);
-}
-
-float4 castPosition(float3 p, constant Frame &f) {
-    float3 q = float3(dot(p,f.castSide.xyz)+f.castSide.w,dot(p,f.castUp.xyz)+f.castUp.w,dot(p,f.castDir.xyz)+f.castDir.w);
-    return float4(q.xy/CAST,.5f+.5f*q.z/CAST_DEPTH,1.f);
-}
-
-float crownLight(depth2d<float> cast, float3 p, float bias, constant Frame &f, float2 pixel) {
-    float3 q = castPosition(p,f).xyz;
-    float rim = smoothstep(1.f,.88f,max(abs(q.x),abs(q.y)));
-    if (rim <= 0.f) return 1.f;
-    float2 uv = float2(q.x,-q.y)*.5f+.5f;
-    float turn = 6.2831853f*hash21(pixel), sum = 0.f;
-    float2 a = float2(cos(turn),sin(turn));
-    // The map stores the depth nearest the light, so lit points compare greater.
-    for (int i=0; i<8; ++i) {
-        float r = sqrt((float(i)+.5f)/8.f)*.00095f;
-        float t = float(i)*2.39996f;
-        float2 o = float2(cos(t),sin(t))*r;
-        sum += 1.f-cast.sample_compare(shadowTap,uv+float2(o.x*a.x-o.y*a.y,o.x*a.y+o.y*a.x),q.z+bias/CAST_DEPTH);
-    }
-    return mix(1.f,sum/8.f,rim);
-}
-
-// ---------------------------------------------------------------- terrain
-#if defined(PASS_LAND) || defined(PASS_WATER)
-
-// Planar coordinates with their screen derivatives. Explicit gradients keep
-// mip choice correct inside branches that skip absent materials.
-struct Plane { float2 p, x, y; };
-
-float3 tile(texture2d_array<float> t, Plane q, float metres, uint layer) {
-    return t.sample(wrap,q.p/metres,layer,gradient2d(q.x/metres,q.y/metres)).rgb;
-}
-
-// Two rotated scales hide the repeat of a square scan. One is enough where
-// the blend weight is settled.
-float3 scatter(texture2d_array<float> t, Plane q, float metres, uint layer, float pick) {
-    float k = smoothstep(.38f,.62f,pick);
-    float3 c = 0.f;
-    if (k < .98f) c += (k > .02f ? 1.f-k : 1.f)*tile(t,q,metres,layer);
-    if (k > .02f) {
-        float2x2 turn = float2x2(float2(.83f,-.56f),float2(.56f,.83f));
-        Plane o = {turn*q.p+metres*.64f,turn*q.x,turn*q.y};
-        c += (k < .98f ? k : 1.f)*tile(t,o,metres*1.73f,layer);
-    }
-    return c;
-}
-
-float2 tangent(texture2d_array<float> t, Plane q, float metres, uint layer) { return tile(t,q,metres,layer).xy*2.f-1.f; }
-
-float3 pebbles(texture2d_array<float> scan, Plane q, float pick) {
-    float3 c = scatter(scan,q,2.4f,5,pick);
-    return mix(float3(grey(c)),c,.72f)*.72f;
-}
-#endif
-
-#if defined(PASS_LAND)
-struct Face {
-    float4 clip [[position]];
-    float3 point;
-    float3 normal;
-    float open;
-    float ridge;
-};
-
-vertex Face drawWorld(uint id [[vertex_id]], device const uint4 *vertices [[buffer(0)]],
-                      constant Frame &f [[buffer(1)]], texture2d<float> ridge [[texture(0)]]) {
-    uint4 entry = vertices[id];
-    float3 p = as_type<float3>(entry.xyz);
-    float2 o = (float2((entry.w>>16)&255u,(entry.w>>8)&255u)-128.f)/127.f;
-    float3 n = float3(o.x,1.f-abs(o.x)-abs(o.y),o.y);
-    if (n.y < 0.f) n.xz = (1.f-abs(n.zx))*select(float2(-1.f),float2(1.f),n.xz >= 0.f);
-    return {project(p,f),p,normalize(n),float(entry.w&255u)/255.f,ridgeAt(ridge,p.xz)};
-}
-
-fragment float4 recordSurface(Face in [[stage_in]], constant Frame &f [[buffer(1)]],
-        texture2d_array<float> scan [[texture(0)]], texture2d_array<float> relief [[texture(1)]],
-        texture2d<float> slopes [[texture(2)]], depth2d<float> cast [[texture(3)]]) {
-    float3 p = in.point;
-    if (f.moon.w > 0.f && p.y < -.8f) discard_fragment();
-    float far = length(p-f.eye.xyz);
-    float3 n = normalize(in.normal);
-    // Normals from the height field show gullies finer than any mesh tier.
-    float2 st = (p.xz+6400.f)/12800.f;
-    float3 fine = normalize(slopes.sample(hold,st).xyz*2.f-1.f);
-    float outside = smoothstep(EDGE-60.f,EDGE+10.f,max(abs(p.x),abs(p.z)));
-    n = normalize(mix(n,fine,max(outside,.35f)));
-    float3 flat = n;
-
-    float3 px = dfdx(p), py = dfdy(p);
-    Plane flatland = {p.xz,px.xz,py.xz};
-    bool glass = f.moon.w > 0.f;
-    float broad = fbm(p.xz*.0085f,3), patchy = fbm(p.xz*.045f+7.f,4), pick = noise(p.xz*.071f+3.f);
-    float steep = 1.f-n.y;
-    float near = glass ? 0.f : exp(-far*.010f), mid = glass ? 0.f : exp(-far*.0016f);
-
-    float y = p.y+shoreNoise(p.xz);
-    float beach = smoothstep(2.9f,1.3f,y+1.6f*(patchy-.5f));
-    // Repeats of the 34 m rock would show as a grid far away. Fade them.
-    float middle = exp(-far*.00075f);
-    float lift = mix(.5f,grey(tile(scan,flatland,34.f,2))*4.f-.5f,middle);
-    float bare = smoothstep(.24f,.42f,steep+.34f*(patchy-.5f)+.14f*(lift-.5f));
-    bare = max(bare,smoothstep(360.f,560.f,p.y+260.f*(broad-.5f)+240.f*(patchy-.5f)+60.f*(lift-.5f)));
-    float crumbs = smoothstep(.60f,.72f,patchy+.18f*(lift-.5f));
-    float litter = smoothstep(.92f,.45f,in.open);
-    float rocky = max(bare,crumbs*.8f*(1.f-litter));
-    float snow = smoothstep(400.f,610.f,p.y+250.f*(broad-.5f)+150.f*(lift-.5f))*smoothstep(.47f,.30f,steep+.26f*(patchy-.5f)+.15f*(lift-.5f));
-
-    float3 base = 0.f;
-    if (rocky < .99f && beach < .99f && snow < .99f) {
-        // Meadow: aerial scans for colour, a ground scan for close texture.
-        float3 field = scatter(scan,flatland,62.f,0,pick);
-        float blend = smoothstep(.36f,.62f,patchy)*.60f;
-        float3 meadow = field*1.45f;
-        if (blend > .02f) meadow = mix(meadow,scatter(scan,flatland,19.f,1,pick)*.72f,blend);
-        meadow = mix(float3(grey(meadow)),meadow,.62f)*float3(1.02f,1.f,.84f);
-        meadow = mix(meadow,float3(grey(meadow))*float3(1.35f,1.12f,.70f),.50f*smoothstep(.42f,.66f,broad));
-        float3 turf = float3(.150f,.135f,.075f);
-        if (near > .03f) {
-            turf = scatter(scan,flatland,2.6f,3,noise(p.xz*.31f));
-            float3 grain = turf/.135f;
-            meadow *= mix(float3(1.f),mix(float3(grey(grain)),grain,.45f),near*.85f);
-            float2 blades = tangent(relief,flatland,2.6f,3);
-            n = normalize(n+float3(blades.x,0.f,-blades.y)*(1.f-bare)*near*.75f);
-        }
-        float3 floor3 = mix(float3(grey(turf)),turf,.6f)*float3(.62f,.48f,.34f);
-        base = mix(meadow,floor3,litter*.85f);
-        if (!glass) {
-            float2 knolls = tangent(relief,flatland,62.f,0);
-            n = normalize(n+float3(knolls.x,0.f,-knolls.y)*(1.f-bare)*.55f);
-        }
-    }
-    if (rocky > .01f && beach < .99f) {
-        // The same rock at three scales, projected along each facing axis.
-        float3 w = max(pow(abs(flat),4.f)-.02f,0.f);
-        w /= w.x+w.y+w.z;
-        Plane sides[3] = {{-p.zy,-px.zy,-py.zy},flatland,{-p.xy,-px.xy,-py.xy}};
-        float3 stone = 0.f, pushed = 0.f;
-        float whole = 0.f;
-        for (int i=0; i<3; ++i) {
-            float size = i == 0 ? 6.f : i == 1 ? 34.f : 210.f;
-            float part = i == 0 ? .30f*mid : i == 1 ? .38f*middle : .42f;
-            if (part < .02f) continue;
-            whole += part;
-            float k = i == 0 ? .8f*mid : i == 1 ? 1.1f*middle : 1.25f;
-            for (int a=0; a<3; ++a) {
-                if (w[a] <= .01f) continue;
-                stone += part*w[a]*tile(scan,sides[a],size,2);
-                if (glass) continue;
-                float2 g = k*w[a]*tangent(relief,sides[a],size,2);
-                pushed += a == 0 ? float3(0.f,g.y,-g.x) : a == 1 ? float3(g.x,0.f,-g.y) : float3(-g.x,g.y,0.f);
-            }
-        }
-        // The scan is ochre. Keep its structure and shift it to alpine granite.
-        stone /= whole;
-        stone = mix(float3(grey(stone)),stone,.20f)*float3(.98f,1.f,1.05f);
-        stone = pow(max(stone*5.2f,0.f),float3(1.55f))*.155f;
-        stone *= .72f+.56f*fbm(float2(p.y*.032f+broad*3.f,dot(p.xz,float2(.004f))),3);
-        base = mix(base,stone*1.05f,rocky);
-        n = normalize(n+pushed*max(bare,crumbs*.5f)*.62f);
-    }
-    // Shore: dry pebbles, then a dark wet band that matches the water's bed.
-    float wet = 0.f;
-    if (beach > .01f) {
-        base = mix(base,pebbles(scan,flatland,pick),beach);
-        if (!glass) {
-            float2 stones = tangent(relief,flatland,2.4f,5);
-            n = normalize(mix(n,normalize(flat+float3(stones.x,0.f,-stones.y)*.8f*mid),beach));
-        }
-        float wash = .16f*sin(f.eye.w*.75f+noise(p.xz*.06f)*9.f);
-        wet = smoothstep(.50f,.12f,y-wash);
-        base *= 1.f-.52f*wet;
-    }
-    if (snow > .01f) {
-        base = mix(base,.30f+.62f*tile(scan,flatland,9.f,4),snow);
-        float2 drift = glass ? float2(0.f) : tangent(relief,flatland,9.f,4);
-        n = normalize(mix(n,normalize(flat+float3(drift.x,0.f,-drift.y)*.35f),snow*.72f));
-    }
-
-    float direct = saturate(dot(n,f.key.xyz))*smoothstep(-.10f,.12f,dot(flat,f.key.xyz));
-    direct *= in.ridge*crownLight(cast,p+flat*.35f,.7f,f,in.clip.xy);
-    float open = .42f+.58f*in.open;
-    float3 color = base*(f.color.xyz*direct*.62f+ambient(n,f)*open);
-    float3 h = normalize(normalize(f.eye.xyz-p)+f.key.xyz);
-    color += f.color.xyz*direct*(wet*.10f*pow(saturate(dot(n,h)),70.f)+snow*.05f*pow(saturate(dot(n,h)),24.f));
-    return develop(haze(color,p,f),f,in.clip.xy);
-}
-#endif
-
-// ---------------------------------------------------------------- scans
-#if defined(PASS_SCAN) || defined(PASS_CAST)
-struct Item { packed_float3 place; float scale, yaw, stretch, tint, open; };
-struct Point3 { packed_float3 place; uint word; uint normal; packed_float2 uv; uint spare; };
-struct Leaf {
-    float4 clip [[position]];
-    float3 point;
-    float3 normal;
-    float2 uv;
-    float open;
-    float ridge;
-    float tint [[flat]];
-    float lift;
-    uint material [[flat]];
-    float fade [[flat]];
-};
-
-// Complementary thresholds: a pixel shows the old mesh or the new, never both.
-bool dissolved(float fade, float2 pixel) {
-    if (fade == 0.f) return false;
-    float k = fract(52.9829189f*fract(dot(floor(pixel),float2(.06711056f,.00583715f))));
-    return fade > 0.f ? k > fade : k <= -fade;
-}
-
-vertex Leaf drawWorld(uint id [[vertex_id]], uint slot [[instance_id]],
-        device const Point3 *mesh [[buffer(0)]], constant Frame &f [[buffer(1)]],
-        device const Item *items [[buffer(2)]], device const uint *ids [[buffer(3)]],
-        texture2d<float> ridge [[texture(0)]]) {
-    uint word = ids[slot];
-    Item it = items[word&0xfffffu];
-    Point3 v = mesh[id];
-    float3 q = float3(v.place)*float3(it.scale,it.scale*it.stretch,it.scale);
-    float3 n = (float3(v.normal&255u,(v.normal>>8)&255u,(v.normal>>16)&255u)-128.f)/127.f;
-    float c = cos(it.yaw), s = sin(it.yaw);
-    q = float3(q.x*c+q.z*s,q.y,q.z*c-q.x*s);
-    n = float3(n.x*c+n.z*s,n.y,n.z*c-n.x*s);
-    float3 base = float3(it.place);
-    uint material = v.word>>24;
-    bool leafy = material == 0u || material == 5u;
-    if (material < 2u || leafy) {
-        float sway = sin(f.eye.w*1.1f+base.x*.05f+base.z*.04f)+.4f*sin(f.eye.w*2.7f+base.x*.3f);
-        q.xz += float2(.00016f,.00010f)*q.y*q.y*sway;
-        if (leafy) q.y += .030f*sin(f.eye.w*2.1f+q.x*1.7f+q.z*1.3f+base.x);
-    }
-    float3 p = base+q;
-    Leaf out;
-#if defined(PASS_CAST)
-    out.clip = castPosition(p,f);
-    out.ridge = 1.f;
-#else
-    out.clip = project(p,f);
-    out.ridge = ridgeAt(ridge,base.xz);
-#endif
-    out.point = p;
-    out.normal = n;
-    out.uv = float2(v.uv);
-    out.open = float(v.word&255u)/255.f*(material < 2u || leafy ? it.open*.4f+.6f : 1.f);
-    out.tint = it.tint;
-    out.lift = q.y;
-    out.material = material;
-    out.fade = 0.f;
-    if (word&0x40000000u) {
-        float age = fmod(floor(f.eye.w*30.f)-float((word>>20)&1023u)+2048.f,1024.f)/24.f;
-        out.fade = clamp(age,.001f,1.f)*(word&0x80000000u ? -1.f : 1.f);
-    }
-    return out;
-}
-
-// Keep the same share of texels at every mip so distant crowns stay full.
-float coverage(texture2d_array<float> skin, float2 uv, thread float4 &c) {
-    c = skin.sample(wrap,uv,0u);
-    float level = max(0.f,skin.calculate_clamped_lod(wrap,uv));
-    return c.a*(1.f+.42f*level);
-}
-
-#if defined(PASS_CAST)
-fragment float4 recordSurface(Leaf in [[stage_in]], texture2d_array<float> skin [[texture(0)]]) {
-    float4 c;
-    if (in.material == 0u && coverage(skin,in.uv,c) < .45f) discard_fragment();
-    return float4(1.f);
-}
-#else
-fragment float4 recordSurface(Leaf in [[stage_in]], constant Frame &f [[buffer(1)]],
-        texture2d_array<float> skin [[texture(0)]], texture2d_array<float> bumps [[texture(1)]],
-        depth2d<float> cast [[texture(3)]]) {
-    float3 p = in.point;
-    if ((f.moon.w > 0.f && p.y < -.8f) || dissolved(in.fade,in.clip.xy)) discard_fragment();
-    float3 view = normalize(f.eye.xyz-p);
-    float3 n = normalize(in.normal);
-    float3 base, color;
-    if (in.material == 0u || in.material == 5u) {
-        float4 c = float4(.060f,.092f,.034f,1.f)*(.75f+.5f*in.uv.y);
-        c.a = 1.f;
-        if (in.material == 0u && coverage(skin,in.uv,c) < .45f) discard_fragment();
-        base = c.rgb/max(c.a,.12f);
-        base = min(base,.32f)*.62f;
-        base = mix(float3(grey(base)),base,.66f);
-        // Individual trees range from blue spruce to dry olive.
-        base *= mix(float3(.62f,.80f,.92f),float3(1.10f,.98f,.70f),in.tint)*(.78f+.40f*fract(in.tint*7.3f));
-        float2 t = in.material == 0u ? bumps.sample(wrap,in.uv,0u).xy*2.f-1.f : float2(0.f);
-        n = normalize(n+.55f*(t.x*f.side.xyz+t.y*f.up.xyz));
-        float light = in.ridge*crownLight(cast,p+f.key.xyz*.5f,.9f,f,in.clip.xy);
-        float front = saturate(dot(n,f.key.xyz)*.62f+.38f);
-        float through = .55f*pow(saturate(dot(-view,f.key.xyz)),3.f);
-        float inner = in.open*in.open;
-        color = base*(f.color.xyz*light*(front*front*(.25f+.75f*inner)+through*in.open)*.95f+ambient(n,f)*(.24f+.90f*inner));
-        color += f.color.xyz*light*inner*.012f*pow(saturate(dot(n,normalize(view+f.key.xyz))),12.f);
-    } else {
-        float2 dx = dfdx(in.uv), dy = dfdy(in.uv);
-        float3 px = dfdx(p), py = dfdy(p);
-        base = skin.sample(wrap,in.uv,in.material).rgb;
-        float rock = step(1.5f,float(in.material));
-        base = mix(float3(grey(base)),base,mix(.8f,.45f,rock))*mix(1.5f*in.open,1.f,rock);
-        float det = dx.x*dy.y-dy.x*dx.y;
-        if (abs(det) > 1e-12f) {
-            float3 t = normalize((px*dy.y-py*dx.y)*sign(det)), b = normalize((py*dx.x-px*dy.x)*sign(det));
-            float2 k = bumps.sample(wrap,in.uv,in.material).xy*2.f-1.f;
-            n = normalize(n+1.1f*rock*(t*k.x+b*k.y));
-        }
-        if (rock > 0.f) {
-            base = pow(base,float3(.80f))*(1.05f+.35f*in.tint);
-            float wet = smoothstep(.55f,.10f,p.y+shoreNoise(p.xz));
-            base *= 1.f-.5f*wet;
-        }
-        float light = in.ridge*crownLight(cast,p+n*.12f,.45f,f,in.clip.xy);
-        float open = mix(.80f,.35f+.65f*saturate(in.lift*1.6f+.25f),rock);
-        color = base*(f.color.xyz*saturate(dot(n,f.key.xyz))*light*.62f+ambient(n,f)*open);
-    }
-    return develop(haze(color,p,f),f,in.clip.xy);
-}
-#endif
-#endif
-
-// ---------------------------------------------------------------- water
-#if defined(PASS_WATER)
-struct Sheet { float4 clip [[position]]; float3 point; };
-
-vertex Sheet drawWorld(uint id [[vertex_id]], constant Frame &f [[buffer(1)]]) {
-    constexpr float2 corner[6] = {float2(-1,-1),float2(1,-1),float2(-1,1),float2(1,-1),float2(1,1),float2(-1,1)};
-    float3 p = float3(corner[id].x*6300.f,0.f,corner[id].y*6300.f);
-    return {project(p,f),p};
-}
-
-float bedAt(texture2d<float> bed, float2 p) {
-    float2 g = clamp((p+EDGE)/5.f,0.f,511.99f);
-    uint2 i = uint2(g);
-    float2 u = fract(g);
-    return mix(mix(bed.read(i).x,bed.read(i+uint2(1,0)).x,u.x),mix(bed.read(i+uint2(0,1)).x,bed.read(i+uint2(1,1)).x,u.x),u.y);
-}
-
-// Six wind waves of falling length. Each fades before it can alias.
-float3 ripple(float2 p, float t, float foot, float gust) {
-    float2 slope = 0.f;
-    float length = 7.5f, steep = .022f, angle = .5f;
-    for (int i=0; i<9; ++i) {
-        float2 d = float2(cos(angle),sin(angle));
-        float k = 6.2831853f/length;
-        float warp = noise(p/length*.35f+float(i)*7.f)*6.f;
-        float phase = dot(d,p)*k-sqrt(9.81f*k)*t+warp;
-        slope += d*cos(phase)*steep*saturate(length/(foot*3.f)-1.f)*(.35f+1.1f*gust);
-        length *= .66f;
-        angle += 2.1f+.7f*float(i&1);
-        steep *= .97f;
-    }
-    return normalize(float3(-slope.x,1.f,-slope.y));
-}
-
-fragment float4 recordSurface(Sheet in [[stage_in]], constant Frame &f [[buffer(1)]],
-        texture2d_array<float> scan [[texture(0)]], texture2d<float> mirror [[texture(1)]],
-        texture2d<float> bed [[texture(2)]], depth2d<float> cast [[texture(3)]], texture2d<float> tall [[texture(4)]], texture2d<float> ridge [[texture(5)]]) {
-    float3 p = in.point;
-    float t = f.eye.w;
-    float3 v = normalize(f.eye.xyz-p);
-    float far = length(f.eye.xyz-p);
-    float foot = max(length(dfdx(p.xz)),length(dfdy(p.xz)));
-    float gust = smoothstep(.36f,.68f,fbm(p.xz*float2(.0045f,.0105f)+t*.006f,4));
-    float inside = 1.f-smoothstep(EDGE-80.f,EDGE-10.f,max(abs(p.x),abs(p.z)));
-    float ground = mix(heightAt(tall,p.xz),bedAt(bed,p.xz),inside);
-    float wash = .16f*sin(t*.75f+noise(p.xz*.06f)*9.f);
-    float depth = max(0.f,-ground-shoreNoise(p.xz)*inside+wash);
-    float calm = smoothstep(0.f,1.6f,depth);
-    float3 n = ripple(p.xz,t,foot,gust);
-    n = normalize(float3(n.x*(.35f+.65f*calm),n.y,n.z*(.35f+.65f*calm)));
-
-    float sun = ridgeAt(ridge,p.xz)*crownLight(cast,p,.8f,f,in.clip.xy);
-    float3 light = f.color.xyz*sun;
-
-    // Refract to the bed. Red goes first, so shallows turn green then blue.
-    float3 down = refract(-v,n,.75f);
-    float run = depth/max(-down.y,.25f);
-    float2 q = p.xz+down.xz*run;
-    float web = pow(1.f-abs(2.f*noise(q*.9f+t*.35f)-1.f),3.f)*pow(1.f-abs(2.f*noise(q*1.15f-t*.28f+5.f)-1.f),2.f);
-    float3 stones = depth > 14.f ? float3(0.f) : pebbles(scan,Plane{q,dfdx(p.xz),dfdy(p.xz)},noise(q*.071f+3.f))*.55f;
-    float3 floorLit = stones*(light*max(f.key.y,0.f)*(.42f+2.1f*web*exp(-depth*.35f))+ambient(float3(0,1,0),f)*.8f);
-    float3 loss = exp(-(run+depth*.6f)*float3(.60f,.215f,.205f));
-    float3 murk = float3(.0045f,.0205f,.0250f)*(light*max(f.key.y,0.f)*.55f+ambient(float3(0,1,0),f)*1.1f);
-    float3 body = floorLit*loss+murk*(1.f-loss);
-
-    // The mirrored pass is a real second view with its own detail history.
-    float2 screen = in.clip.xy/float2(f.up.w,f.zenith.w);
-    // Ripples average to nothing, so the image stays put along the shore. The
-    // camera's own axes keep the stretch vertical when it banks.
-    float3 push = float3(n.x,0.f,n.z);
-    float2 bend = float2(dot(push,f.side.xyz)*.55f,-dot(push,f.forward.xyz)*1.25f);
-    float2 plumb = normalize(float2(f.side.y,-f.up.y));
-    bend = float2(-plumb.y,plumb.x)*bend.x+plumb*bend.y;
-    bend *= smoothstep(0.f,1.2f,depth);
-    float3 image = 0.f;
-    float rough = (.0015f+.012f*gust)*saturate(far*.004f);
-    for (int i=-2; i<=2; ++i) {
-        float2 uv = clamp(screen+bend*.30f+plumb*float(i)*rough*smoothstep(0.f,2.5f,depth),.002f,.998f);
-        float3 c = mirror.sample(hold,uv).rgb;
-        image += c*c*4.f/5.f;
-    }
-    float facing = saturate(dot(v,n));
-    float fresnel = .02f+.98f*pow(1.f-facing,5.f);
-    fresnel = mix(fresnel,min(fresnel,.62f),gust*.6f);
-    float3 color = mix(body,image,fresnel);
-    float3 h = normalize(v+f.key.xyz);
-    float tight = mix(900.f,160.f,saturate(foot*2.f+gust*.4f));
-    color += light*.055f*sqrt(tight)*pow(saturate(dot(n,h)),tight)*(fresnel*6.f+.10f);
-
-    // Foam: a lapping edge, rolling lines behind it and rare close whitecaps.
-    float2 fp = p.xz+.25f*wash;
-    float lace = 1.f-abs(2.f*noise(fp*2.1f+float2(t*.10f,0.f))-1.f);
-    lace *= 1.f-abs(2.f*noise(fp*4.7f-float2(0.f,t*.13f)+9.f)-1.f);
-    float bubbles = smoothstep(.22f,.62f,lace+.25f*noise(fp*13.f)*saturate(.12f/foot));
-    float edge = smoothstep(.42f,.02f,depth)*smoothstep(0.f,.035f,depth);
-    float roll = fract(depth*.62f+t*.115f+.55f*noise(p.xz*.10f));
-    float line = smoothstep(.80f,.97f,roll)*smoothstep(1.f,.975f,roll)*smoothstep(2.9f,.3f,depth);
-    float foam = saturate(edge*(.50f+.65f*bubbles)+line*(.30f+.9f*bubbles)*smoothstep(.36f,.60f,noise(p.xz*.055f+t*.02f)));
-    foam += smoothstep(.90f,1.0f,noise(p.xz*.42f+t*.22f)*(.55f+.5f*gust))*bubbles*gust*calm*.35f*saturate(.25f/foot);
-    foam = saturate(foam)*inside;
-    float3 white = float3(.74f,.77f,.78f)*(light*(.20f+.42f*max(f.key.y,0.f))+ambient(float3(0,1,0),f)*.95f);
-    color = mix(color,white,foam*.88f);
-    // At zero depth the surface becomes the wet stones the terrain draws.
-    return develop(haze(color,p,f),f,in.clip.xy);
-}
-#endif
-
-// ---------------------------------------------------------------- sky and resolve
-#if defined(PASS_SKY) || defined(PASS_RESOLVE) || defined(PASS_RIDGE)
-struct Cover { float4 clip [[position]]; float3 ray; float2 uv; };
-
-vertex Cover drawWorld(uint id [[vertex_id]], constant Frame &f [[buffer(1)]]) {
-    float2 p = float2(id == 1u ? 3.f : -1.f,id == 2u ? 3.f : -1.f);
-    float3 ray = f.forward.xyz+f.side.xyz*p.x*160.f/f.side.w+f.up.xyz*p.y*90.f/f.side.w;
-    return {float4(p,1e-7f,1.f),ray,float2(p.x,-p.y)*.5f+.5f};
-}
-#endif
-
-#if defined(PASS_SKY)
-fragment float4 recordSurface(Cover in [[stage_in]], constant Frame &f [[buffer(1)]]) {
-    float3 d = normalize(in.ray);
-    float3 color = clouds(d,firmament(d,heaven(d,f),f),f);
-    float3 low = mix(f.horizon.xyz,f.zenith.xyz,.42f)*.80f;
-    return develop(mix(color,low,smoothstep(.05f,-.03f,d.y)*.8f),f,in.clip.xy);
-}
-#endif
-
-#if defined(PASS_RIDGE)
-fragment float4 recordSurface(Cover in [[stage_in]], constant Frame &f [[buffer(1)]], texture2d<float> tall [[texture(0)]]) {
-    float2 p = in.uv*12800.f-6400.f;
-    return float4(ridgeLight(tall,float3(p.x,max(heightAt(tall,p),0.f)+3.f,p.y),f));
-}
-#endif
-
-#if defined(PASS_RESOLVE)
-fragment float4 recordSurface(Cover in [[stage_in]], texture2d<float> scene [[texture(0)]]) {
-    float2 px = 1.f/float2(scene.get_width(),scene.get_height());
-    float3 c = scene.sample(hold,in.uv).rgb*.4f;
-    for (int i=0; i<4; ++i) c += scene.sample(hold,in.uv+px*float2(i&1 ? .75f : -.75f,i&2 ? .75f : -.75f)).rgb*.15f;
-    return float4(c,1.f);
-}
-#endif
