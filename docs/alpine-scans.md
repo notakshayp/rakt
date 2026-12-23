@@ -14,6 +14,32 @@ A drone makes one unbroken 90-second flight. It starts high over a mountain lake
 
 These are 1920 × 1080 GPU captures reduced to 1600 pixels and re-encoded as JPEG. [Capture report](evidence/alpine-scans-captures.json) · [Timing report](evidence/alpine-scans-bench.json) · [Asset list](evidence/alpine-scans-assets.json)
 
+## M5 pixel budget experiment
+
+The [engine raster helper](../engine/raster.blood) finds the largest integral resolution that preserves the exact aspect ratio under a pixel count and a device side limit. It uses integer division to prevent overflow. An impossible budget returns `None`. Both camera selection and the actual render pass use the resulting extent. A game can request a different budget for each view. No platform-specific classes enter the calculation.
+
+After the [normal build](#reproduce), run the following modes one at a time. The 720 modes keep the same 1920 × 1080 output and 1280 × 720 reflection. The original `play` defaults and the 2240 × 1260 film settings are unchanged.
+
+```sh
+./AlpineScans.app/Contents/MacOS/alpine_scans bench720
+./AlpineScans.app/Contents/MacOS/alpine_scans bench
+./AlpineScans.app/Contents/MacOS/alpine_scans smoke720
+./AlpineScans.app/Contents/MacOS/alpine_scans play720
+```
+
+Revision [04ffa12](https://github.com/notakshayp/rakt/commit/04ffa120935acff478cb2aadc5e486f9e5d5533f), 16 GB Apple M5 MacBook Air on AC, macOS 27.2.1, Metal. One app build with a different default task per launch. The 720p run preceded the higher-resolution run. Each measured fixed, adaptive, adaptive, fixed across the same four stretches. Each row below contains 120 adaptive frames after ten warmup frames per stretch. Percentiles use nearest rank. The 30 Hz and 60 Hz columns count CPU plus GPU wall times exceeding a period, measured before rounding. No GPU samples were missing.
+
+| Main scene | Whole frame p50 / p95 / p99, ms | GPU p95, ms | Over 30 Hz budget | Over 60 Hz budget | Mean main triangles |
+|---|---|---:|---:|---:|---:|
+| [1280 × 720](evidence/alpine-scans-720.json) A | 18.15 / 22.97 / 25.26 | 21.62 | 0 | 90 | 6,781,733 |
+| 1280 × 720 B | 18.28 / 23.31 / 25.50 | 21.95 | 0 | 88 | 6,781,733 |
+| [2240 × 1260](evidence/alpine-scans-1260.json) A | 30.44 / 37.98 / 39.40 | 36.75 | 38 | 120 | 8,990,230 |
+| 2240 × 1260 B | 31.32 / 38.86 / 39.93 | 37.76 | 44 | 120 | 8,990,230 |
+
+The lower pixel budget also selects coarser meshes. Mirror triangles stayed at 5,422,543 in all four adaptive trials. Expect less fine detail at 720p. This experiment cannot isolate pixel shading from geometry. The fixed mode still exceeded 33.33 ms on every measured frame at both resolutions. A small render target alone did not solve the geometry bottleneck.
+
+A separate 180-frame windowed `smoke720` launch returned `{"ok":true,"task":"smoke720"}`. It checks startup, presentation and clean exit. These offscreen timings cannot establish displayed frame pacing or sustained power behavior. [#76](https://github.com/notakshayp/rakt/issues/76) still needs repeated reversed resolution order, cold costs, a 20-minute presented run, working set and thermal measurements. Keep the [shared suite](benchmarks.md) separate from this external scene.
+
 ## Full flight at f1f28ce
 
 The M5 produced 2,700 PNGs at 1920 × 1080 in about 452 seconds between first and last file creation. The 30 fps shot clock sets playback speed. A separate cold launch of `clip 730 739` reproduced all nine corresponding film PNGs byte for byte. This checks one seek in a procedural scene. It leaves dynamic histories, other hardware and perceptual motion review as separate checks. [Export manifest](evidence/alpine-flight.json)
