@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* Made [Last Light](docs/last-light.md) the Mac default. Drag or use arrows for free look, press C to recenter and N to change lighting. Added buoy contact foam, a volumetric lighthouse beam, rescue audio, paired films and read-only MCP inspection. Ember remains available with `./rakt play ember`.
+* Updated courtyard materials, added [windowed GPU timing](docs/platforms.md#courtyard-frame-pacing), skipped redundant drawable resizing and made display sync optional.
+
 * Kept stationary courtyard geometry on Metal between frames, reducing sampled per-frame mesh uploads by 78.7%. [Measurements and costs](docs/platforms.md#measure-per-frame-mesh-uploads).
 
 * Exposed game-owned indexed mesh submission, camera updates, window presentation and diagnostic capture in a separate [Metal example](docs/metal-consumer.md).

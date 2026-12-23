@@ -120,6 +120,23 @@ RidgeCheck writes six stills and, with the optional film flag above, 271 PNGs fr
 ffmpeg -hide_banner -loglevel error -y -framerate 30 -i out/metal-frames/frame-%d.png -i out/bell.wav -vf 'tpad=stop_mode=clone:stop_duration=0.5' -shortest -pix_fmt yuv420p -c:v libx264 -threads 4 -crf 21 -maxrate 4800k -bufsize 4800k -preset medium -c:a aac -b:a 96k -movflags +faststart -t 9.5 out/metal.mp4
 ```
 
-The [original capture log](evidence/gpu.json), recorded before the scenery optimization, covers 30 offscreen submissions after four warmups, one every 18 ticks from tick 1. Nearest-rank p50, p95 and p99 were **5.174, 7.076 and 7.359 ms**. Timing includes dynamic geometry, command encoding and waiting for completion. It excludes simulation, readback, PNG encoding, presentation and display scheduling. The film run also renders intervening even ticks. These samples cannot establish a live frame-rate budget. The [longer benchmark](https://github.com/notakshayp/rakt/issues/3) still needs sustained wall time, memory, per-pass costs and a character route.
+The [original capture log](evidence/gpu.json), recorded before the scenery optimization, covers 30 offscreen submissions after four warmups, one every 18 ticks from tick 1. Nearest-rank p50, p95 and p99 were **5.174, 7.076 and 7.359 ms**. Timing includes dynamic geometry, command encoding and waiting for completion. It excludes simulation, readback, PNG encoding, presentation and display scheduling. The film run also renders intervening even ticks. These samples cannot establish a live frame-rate budget. The [longer benchmark](https://github.com/notakshayp/rakt/issues/3) still needs per-pass costs, a focused-window trace and a character route.
 
 The readback binding passes a one-row slice to `getBytes:bytesPerRow:fromRegion:mipmapLevel:`. Its byte count becomes the stride. At 1280 pixels that is 5,120 bytes. A regression test rejects a whole-image stride. The capture entry point needs no window. A missing device produces `no_metal_device` and exits with code 1.
+
+## Courtyard frame pacing
+
+In the Metal courtyard press V to toggle display synchronization. The default is on. Turning it off permits tearing. The live loop now sleeps according to the next tick and skips redundant drawable size changes.
+
+The [probe](../platform/pace.blood) warms up for 120 frames, then drives four 540-tick walks at 1280 × 720, targeting 60 submissions per second. It times completion intervals, including pacing and waiting for a drawable. It does no audio, capture or readback. The end of every walk checks the bell, gate and shelter ticks.
+
+| Run | Elapsed | Interval p95 | Drawable wait p95 | GPU p95 | Intervals over 33.3 ms | Focused frames |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Sync on](evidence/courtyard-sync.json) | 67.900 s | 49.421 ms | 43.050 ms | 5.905 ms | 922 | 327 / 2,160 |
+| [Game paced, sync off](evidence/courtyard-paced.json) | 36.219 s | 20.775 ms | 0.918 ms | 7.806 ms | 8 | 61 / 2,160 |
+
+The longest game-paced interval was 122.698 ms. Both windows spent most of the run unfocused. These measurements describe command completion under different desktop conditions. They cannot establish display FPS, input latency or causality. Peak sampled Metal allocations were 29,999,104 and 30,474,240 bytes respectively. The JSON preserves raw microseconds in submission order and uses nearest ranks for positive samples.
+
+Use the RidgeCheck bundle above. Before signing, write `yes` or `paced` into `out/RidgeCheck.app/Contents/Resources/live.txt`. Sign the bundle again, launch it and save `out/metal-frames/live.json` before repeating with the other mode. Removing the file and re-signing restores the capture mode.
+
+The Blood adapter calls `objc_msgSend` for `setDisplaySyncEnabled:`, `displaySyncEnabled`, `GPUStartTime`, `GPUEndTime`, `currentAllocatedSize` and the pointer deltas `deltaX` and `deltaY`. The [Last Light](last-light.md) clips use the same command timestamps offscreen.

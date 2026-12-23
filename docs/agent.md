@@ -50,3 +50,7 @@ Notes carry the session, tick, build, seed, scene, revision and a snapshot. The 
 ## Hear a run
 
 Call `audio_capture` with an empty object after 1 to 600 ticks. MCP returns a WAV audio block and sample count. The JSON transport includes wav_base64. The offline mixer renders mono 16-bit PCM at 24 kHz with 400 samples per tick plus a 12,000-sample release tail. For a longer run use `./rakt audio fixtures/ember.rkt` or substitute your own verified tape. No system audio is recorded. The CLI also exposes two fixed demonstration exports through `./rakt demo bounce` and `./rakt demo contacts`.
+
+## Last Light
+
+Call `signal_inspect` with `{}` with or without a session. It replays the fixed rescue course in memory, leaves the revision untouched and returns six boat positions in centimetres. The CLI equivalent is `./rakt scenario run signal --json`. Expect rescue at tick 390 and a final range of 450 cm. The [course](last-light.md) has no interactive MCP session or tape support yet.

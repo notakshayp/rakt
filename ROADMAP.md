@@ -10,7 +10,7 @@
 | M2 | Play Ember, replay, catch altered input, take control and pin a comment | Tested in the packaged Mac viewer and external client |
 | M3 | A 3D courtyard, camera, collision, bell and gate repair | [Playable](docs/evidence/lookout.mp4). Mono distance gain and roof attenuation only |
 | M4 | The Fourth Bell, a monsoon walk with delayed footsteps and an unseen reply | Planned |
-| M5 | Independent package consumer and shipping tools | Planned |
+| M5 | Independent package consumer and shipping tools | [Prism](docs/metal-consumer.md) builds separately. Shipping tools pending |
 | M6 | Linux, then Windows, web and mobile probes | Linux headless passed. Web linker blocked |
 | M7 | Create, edit, reopen and ship a level | Planned |
 
@@ -22,12 +22,12 @@ A checked item names a specific working path. Open items describe the next missi
 
 | Subsystem | ✓ Working today | ☐ Still to build or verify |
 | --- | --- | --- |
-| Clock and app | Fixed 60 Hz ticks, bounded catch-up, pause, step, restart, resize and exit | Sleep recovery, interpolation, pacing measurements |
-| Platform and input | Apple Silicon window, keyboard actions, release on blur | Pointer picking, gamepads, remapping, touch and haptics |
+| Clock and app | Fixed 60 Hz ticks, bounded catch-up, pause, step, restart, resize and exit | Sleep recovery, interpolation, focused-window pacing follow-up |
+| Platform and input | Apple Silicon window, keyboard actions, drag and arrow free look, release on blur | Pointer picking, gamepads, remapping, touch and haptics |
 | Math and memory | 2D boxes, 3D vectors, camera transforms and bounded recordings | General transforms, rays, lifetime counters, jobs and cancellation |
 | Scenes and entities | Compiled games, surface IDs, events and reversible mask and gate edits | Dynamic entities, hierarchy, prefabs, scene serialization and persistent edits |
 | 2D graphics | CPU pixels, shapes, rain, particles, text, PNG capture | Texture atlas, spritesheets, tilemaps, layers and batching |
-| GPU and 3D | CPU mesh rasterization, depth, clipping, procedural materials, shadows, reflections, fog and [multi-sample photo mode](docs/evidence/focus.png). [Offscreen Metal mesh and surface comparison](docs/evidence/metal.json), [live indexed Metal courtyard](docs/platforms.md#live-metal-courtyard), [detail selector](docs/detail.md) | Imported meshes, skinning, per-instance LOD, textures, PBR and live antialiasing |
+| GPU and 3D | CPU mesh rasterization, depth, clipping, procedural materials, shadows, reflections, fog and [multi-sample photo mode](docs/evidence/focus.png). [Offscreen Metal mesh and surface comparison](docs/evidence/metal.json), [live indexed Metal courtyard](docs/platforms.md#live-metal-courtyard), [detail selector](docs/detail.md), [Last Light sunset and night](docs/last-light.md), [pacing traces](docs/platforms.md#courtyard-frame-pacing) | Imported meshes, skinning, per-instance LOD, textures, PBR and live antialiasing |
 | Physics | Gravity and floor bounce, axis-aligned overlaps, layers, trigger masks and courtyard blocking | Casts, broad phase, rigid bodies, constraints, slopes and continuous collision |
 | Characters and animation | Keyboard movement and procedural spark and bell motion | General 3D controller, skeletons, clips, blending, IK and ragdolls |
 | Sound | Offline mono mixing, WAV capture and five audible pickup chimes. Bell distance gain and roof attenuation | Verify device output, add streaming, buses, panning and spatial occlusion |
