@@ -41,4 +41,14 @@ Call `rakt.spatial.mesh_detail(view, center, radius_m, previous)` with a camera 
 
 The selector uses the major axis of the projected sphere, capped at the viewport diagonal. An object partly outside the frame retains its full projected estimate. A near-plane intersection selects fine detail and reports the diagonal as a conservative upper bound. A sphere fully behind the near plane or outside a frustum plane returns hidden. This test cannot detect occlusion by other meshes.
 
-The sweep demonstrates the selection policy in [issue #5](https://github.com/notakshayp/rakt/issues/5). Live mesh variants, instance submission and visual transition checks remain in [issue #3](https://github.com/notakshayp/rakt/issues/3).
+The sweep demonstrates the selection policy in [issue #5](https://github.com/notakshayp/rakt/issues/5). [Alpine Pass](benchmarks.md#alpine-pass) exercises mesh variants. Further renderer work is tracked in [issue #3](https://github.com/notakshayp/rakt/issues/3).
+
+## Query detail without allocating pixels
+
+Create a projection once per view with `rakt.spatial.projection(camera,width,height)`. Supply actual output pixels. Height converts the 180-line reference lens to pixels, so ultrawide displays expand the horizontal field. Set `far_m` to an optional positive axial distance. Keep the basis orthonormal. A reflected basis is valid. Recreate the projection after rotating the camera, or provide all three axes explicitly.
+
+For one object, call `sphere_detail(projection,center,radius_m,previous,.{})` in `rakt.spatial`. The CPU wrapper uses the same selector. For a batch, retain one `detail_history(bounds.len())` per camera and call `select_detail(mut history,projection,bounds.view_of(),.{})`. Keep slot order stable. Reset a reused slot to `.Hidden` or call `detail_cut(mut history)` when reordering or jumping cameras. A pre-sized history avoids allocations during selection.
+
+Use `detail_asset(tier)` to map coarse, medium and fine to 0, 1 and 2 respectively. Hidden returns no index. `changed` counts all transitions and `visibility_changed` counts entries and exits. A full-detail pass only needs new indices on a visibility change. Changing the source geometry or camera mode requires a fresh submission.
+
+[Inspect a single instance over MCP](agent.md#inspect-mesh-detail) · [Run the shared benchmarks](benchmarks.md) · [Change Metal indices](metal-consumer.md#switch-detail-while-keeping-vertices-on-the-gpu)

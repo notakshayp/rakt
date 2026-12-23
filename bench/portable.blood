@@ -1,0 +1,91 @@
+namespace rakt.checks
+
+priv fn num(v:std.json.Value,k:str) -> u64 { (v.get(k) ?? .Null).as_u64() ?? 0 }
+priv fn yes(v:std.json.Value,k:str) -> bool { (v.get(k) ?? .Null).as_bool() ?? false }
+priv fn obj(v:std.json.Value,k:str) -> std.json.Value { v.get(k) ?? .Null }
+priv fn parse(text:str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn checked(mut r:Run,name:str,ok:bool,note:str) needs { std.sys.Stdio } {
+    if ok { report(mut r,name,"pass",note,"null") }
+    else { report(mut r,name,"fail","See command output","null") }
+}
+
+priv fn build(root:str,entry:str,dest:str) -> bool needs { std.sys.Process,std.sys.Stdio } {
+    output(root,"blood",["build",entry.clone(),"-o",dest.clone()]) is .Some(_)
+}
+
+priv fn tests(mut r:Run,root:str,name:str) needs { std.sys.Process,std.sys.Stdio } {
+    if output(root,"blood",["check"]) is .None || output(root,"blood",["test"]) is .None {
+        report(mut r,name,"fail","Blood check or test failed","null")
+    } else { report(mut r,name,"pass","Blood check and test","null") }
+}
+
+priv fn selection_ok(v:std.json.Value) -> bool {
+    let tiers = obj(v,"tier_sums")
+    let expected:u64 = 12000000
+    if num(v,"bounds") != 10000 || num(v,"measured_calls") != 1200 || num(tiers,"total") != expected ||
+       rakt.host.number(v,"selection_allocs") != 0 || rakt.host.number(v,"selection_heap_bytes") != 0 ||
+       num(v,"p50_ns") == 0 || num(v,"p95_ns") < num(v,"p50_ns") { return false }
+    let remaining = expected
+    for k in ["hidden","coarse","medium","fine"] {
+        let count = num(tiers,k)
+        if count == 0 || count > remaining { return false }
+        remaining -= count
+    }
+    remaining == 0
+}
+
+priv fn portable(mut r:Run) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let root = r.src.clone()
+    tests(mut r,root,"Engine")
+    let entry = if r.platform == "Darwin arm64" { "rakt.main" } else { "rakt.headless" }
+    let built = build(root,entry,"rakt")
+    checked(mut r,"Build and policy",built && output(root,"./rakt",["policy"]) is .Some(_),entry)
+    if !built {
+        report(mut r,"Game fixtures","skip","Requires the engine executable","null")
+        return
+    }
+    let route = expect(root,"./rakt",["scenario","run","signal","--json"],0) ?? ""
+    let expected = std.sys.Fs.read_text("$root/docs/evidence/signal-route.json") ?? ""
+    let signal = parse(route)
+    if route == expected && num(signal,"rescue_tick") == 390 {
+        report(mut r,"Last Light","pass","Six poses, rescue at tick 390",route.trim())
+    } else { report(mut r,"Last Light","fail","Route differs from the fixture","null") }
+    for scene in ["gate","ember","bell","panorama"] {
+        let play = output(root,"./rakt",["scenario","run",scene.clone(),"--json","--record"])
+        let tape = "out/$scene.rkt"
+        let replay = output(root,"./rakt",["replay",tape.clone(),"--verify"]) ?? ""
+        let result = parse(replay)
+        let ticks = num(result,"verified_ticks")
+        checked(mut r,"Replay · $scene",play is .Some(_) && yes(result,"ok") && ticks > 0,"$ticks ticks verified")
+    }
+    let client = output("$root/qa","blood",["build","-o","../out/client"]) is .Some(_)
+    for scenario in ["investigation","flight","lookout"] {
+        let args:Vec<str> = []
+        if scenario == "flight" { args.push("ember") }
+        if scenario == "lookout" { args.push("bell") }
+        let actual = if client { expect(root,"./out/client",args,0) ?? "" } else { "" }
+        let reference = std.sys.Fs.read_text("$root/docs/evidence/$scenario.jsonl") ?? ""
+        checked(mut r,"CLI and MCP · $scenario",!actual.is_empty() && actual == reference,"Matches the recorded transcript")
+    }
+    fixtures(mut r)
+    let bench = if build(root,"rakt.measure_detail","out/detail-bench") { output(root,"./out/detail-bench",[]) ?? "" } else { "" }
+    let d = parse(bench)
+    if selection_ok(d) {
+        let p50 = num(d,"p50_ns")
+        let p95 = num(d,"p95_ns")
+        report(mut r,"Mesh detail","pass","10,000 bounds · median $p50 ns · p95 $p95 ns · 0 selection allocations",bench)
+    } else { report(mut r,"Mesh detail","fail","Invalid totals, timing or allocation count","null") }
+    let stream = if build(root,"rakt.measure_stream","out/stream") { output(root,"./out/stream",[]) ?? "" } else { "" }
+    let st = parse(stream)
+    let mean = num(st,"mean_upload_bytes")
+    let fixed = num(st,"resident_bytes")
+    if num(st,"samples") == 30 && mean > 0 && fixed > 0 {
+        report(mut r,"Courtyard streaming","pass","30 frames · $fixed B resident · $mean B uploaded per frame on average",stream)
+    } else { report(mut r,"Courtyard streaming","fail","Missing upload sample","null") }
+}
+
+test "missing allocations or empty timings cannot pass the benchmark" {
+    assert !selection_ok(.Null)
+    assert !selection_ok(parse(r#"{"bounds":10000,"measured_calls":1200,"p50_ns":2,"p95_ns":3,"tier_sums":{"total":12000000,"hidden":3000000,"coarse":3000000,"medium":3000000,"fine":3000000}}"#))
+}

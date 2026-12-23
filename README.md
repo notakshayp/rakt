@@ -6,7 +6,7 @@
 
 A game engine written in Blood. Play a scene, give an agent the same controls, rewind a bug and verify the fix.
 
-**Pre-alpha** · [MIT](LICENSE) · [Engine checklist](ROADMAP.md#engine-checklist) · [Agent guide](docs/agent.md) · [Verification journal](docs/status.md)
+**Pre-alpha** · [MIT](LICENSE) · [Benchmarks and checks](docs/benchmarks.md) · [Engine checklist](ROADMAP.md#engine-checklist) · [Agent guide](docs/agent.md) · [Verification journal](docs/status.md)
 
 [![Last Light. Sunset over a rescue buoy and pine-covered coast](docs/evidence/signal-0.png)](https://github.com/notakshayp/rakt/raw/main/docs/evidence/last-light.mp4)
 
@@ -48,7 +48,17 @@ Both images use the same camera and wave phase at 6.5 seconds. Only the rescue f
 
 ![The near shoreline, pine branches and rock at the waterline](docs/evidence/signal-shore.png)
 
-The coastline, sky and sea come from a [procedural Metal shader](games/signal/signal.metal). Fine water detail fades with distance. The scene uses no imported texture sets. Mesh LOD, skinned characters and refractive caustics remain open. [See the measurements and limits](docs/last-light.md).
+The coastline, sky and sea come from a [procedural Metal shader](games/signal/signal.metal). Fine water detail fades with distance. The scene uses no imported texture sets. Skinned characters and refractive caustics remain open. [See the measurements and limits](docs/last-light.md).
+
+## Alpine Pass
+
+[![A flight over the river, through conifers toward snowy ridges](docs/evidence/alpine-adaptive.png)](docs/benchmarks.md#alpine-pass)
+
+Fly through 22,074 trees, 2,442 rocks and 256 terrain chunks. Press **L** to compare full and adaptive mesh detail at the same resolution. The GPU keeps the vertex table while the engine updates which triangles to draw.
+
+**[See all benchmark results](docs/benchmarks.md)** · [Play Alpine Pass](docs/benchmarks.md#play-the-standalone-example) · [Compare the full-detail frame](docs/evidence/alpine-full.png)
+
+Run `blood run rakt.bench` from the repository root for portable checks or `blood run rakt.bench -- --metal` for the full suite in a Mac desktop session. Both write `out/benchmarks/report.md` and `report.json`. GitHub Actions shows portable results in the run summary.
 
 ## Inspect a run
 

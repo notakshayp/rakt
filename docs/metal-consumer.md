@@ -55,6 +55,18 @@ The [workspace](../examples/consumer/workspace.blood) pins the compiler. [Prism�
 | Camera, slot 1 | Four float4 records. XYZ holds eye, right, up and forward respectively. The fourth components hold seconds, focal length on a 320 × 180 reference image, zero and near distance in metres. |
 | Shader functions | `drawWorld` and `recordSurface`. BGRA8Unorm, Depth32Float, clear depth 0 and greater comparison. Positive Z points forward. |
 
+## Switch detail while keeping vertices on the GPU
+
+For a scene with several index lists over one vertex table, call `upload_mesh` once. When the chosen triangles change, pass just their packed UInt32 triples to `rakt.mac.upload_indices(mut g, indices)`. Indices refer to the most recent successful full upload. Skip the call on unchanged frames. Use a new full upload when vertex positions, material words or the table order change.
+
+Each successful change allocates one replacement Metal index buffer. Already encoded draws retain their old resources. An empty list, a partial triangle or an out-of-range index returns `invalid_indices` and leaves the previous draw intact. Skip submission if the whole scene is hidden. An error before the first mesh upload returns `mesh_not_ready` on an initialized renderer.
+
+To reproduce the [offscreen check](../examples/consumer/prism/index_update.blood), export the current revision with `rev=$(git rev-parse HEAD)` in the build above. Before signing, run `echo yes > Prism.app/Contents/Resources/index-check.txt`. Launch the signed app and read `$root/prism-results/index-check.json`. The check renders the first Prism pose at 320 × 180, draws just the sky triangle, rejects an invalid update and restores the full island. The two sky PNGs must match byte for byte, as must the two island PNGs. The vertex buffer stays the same throughout.
+
+```json
+{"ok":true,"resident_vertices":true,"sky_only":true,"invalid_preserved":true,"restored":true}
+```
+
 ## What was checked
 
 Prism submitted 2,807 vertices and 2,873 triangles per pose. Both 960 × 540 diagnostic captures differed, while each matched its counterpart from a separate clean build on the same Mac. The report counts 240 additional live draws with the second mesh resident. That count is independent of display rate. CI builds and tests the isolated workspace and verifies the signed package. Native presentation needs a graphical Mac session.

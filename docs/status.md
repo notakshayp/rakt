@@ -1,5 +1,7 @@
 # Verification journal
 
+Start with [Benchmarks and checks](benchmarks.md) for the current suite and results. The entries below describe individual experiments at earlier revisions.
+
 2026-12-23 · macOS 27.2.1 arm64 · SDK 27.3 · Blood 0.0.19
 
 | Revision | Test | Outcome |
