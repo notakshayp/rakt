@@ -1,0 +1,249 @@
+namespace rakt.mac
+
+/// One owner per window. Command buffers retain their resources until completion.
+pub struct Renderer {
+    pub device:u64 = 0
+    pub queue:u64 = 0
+    pub mesh:u64 = 0
+    pub finish:u64 = 0
+    pub compare:u64 = 0
+    pub fixed:u64 = 0
+    pub fixed_count:u64 = 0
+    pub main:Surface = .{}
+    pub mirror:Surface = .{}
+    pub light:Surface = .{}
+    pub layer:u64 = 0
+    pub view:u64 = 0
+}
+
+@derive(Copy)
+pub struct Surface {
+    pub color:u64 = 0
+    pub depth:u64 = 0
+    pub width:u64 = 0
+    pub height:u64 = 0
+}
+
+priv fn buffer(dev:u64, bytes:std.bytes.Bytes) -> u64 needs { Cocoa } {
+    Cocoa.upload(dev,Cocoa.sel(c"newBufferWithBytes:length:options:"),bytes.view_of(),0)
+}
+
+/// BGRA8 for presentation. Mesh targets use RGBA8 plus reverse-Z Depth32Float.
+pub fn texture(dev:u64, format:u64, w:u64, h:u64, shared:bool) -> u64 needs { Cocoa } {
+    let info = Cocoa.texture_desc(Cocoa.cls(c"MTLTextureDescriptor"),Cocoa.sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),format,w,h,0)
+    let _ = Cocoa.one(info,Cocoa.sel(c"setStorageMode:"),if shared { 0 } else { 2 })
+    let _ = Cocoa.one(info,Cocoa.sel(c"setUsage:"),5)
+    Cocoa.one(dev,Cocoa.sel(c"newTextureWithDescriptor:"),info)
+}
+
+priv fn surface(dev:u64,w:u64,h:u64) -> Surface needs { Cocoa } {
+    .{color:texture(dev,70,w,h,false),depth:texture(dev,252,w,h,false),width:w,height:h}
+}
+
+priv fn release_surface(f:Surface) needs { Cocoa } {
+    drop_object(f.color)
+    drop_object(f.depth)
+}
+
+pub fn shutdown(mut g:Renderer) needs { Cocoa } {
+    release_surface(g.main)
+    release_surface(g.mirror)
+    release_surface(g.light)
+    drop_object(g.fixed)
+    drop_object(g.compare)
+    drop_object(g.mesh)
+    drop_object(g.finish)
+    drop_object(g.layer)
+    drop_object(g.queue)
+    drop_object(g.device)
+    g = .{}
+}
+
+priv fn pipeline(dev:u64, lib:u64, geometry:bool) -> u64 needs { Cocoa } {
+    let v = if geometry { string(c"drawWorld") } else { string(c"coverScreen") }
+    let f = if geometry { string(c"recordSurface") } else { string(c"developScene") }
+    let vertex = Cocoa.one(lib,Cocoa.sel(c"newFunctionWithName:"),v)
+    let fragment = Cocoa.one(lib,Cocoa.sel(c"newFunctionWithName:"),f)
+    defer drop_object(vertex)
+    defer drop_object(fragment)
+    if vertex == 0 || fragment == 0 { return 0 }
+    let d = Cocoa.send(alloc(c"MTLRenderPipelineDescriptor"),Cocoa.sel(c"init"))
+    defer drop_object(d)
+    let _ = Cocoa.one(d,Cocoa.sel(c"setVertexFunction:"),vertex)
+    let _ = Cocoa.one(d,Cocoa.sel(c"setFragmentFunction:"),fragment)
+    let _ = Cocoa.one(attachment(d),Cocoa.sel(c"setPixelFormat:"),if geometry { 70 } else { 80 })
+    if geometry { let _ = Cocoa.one(d,Cocoa.sel(c"setDepthAttachmentPixelFormat:"),252) }
+    Cocoa.two(dev,Cocoa.sel(c"newRenderPipelineStateWithDescriptor:error:"),d,0)
+}
+
+/// Return a stable error to the caller so the game can fall back to the CPU.
+pub fn prepare(mut g:Renderer, shader:str) -> str needs { Cocoa } {
+    if shader.is_empty() { return "missing_shader" }
+    g.device = Cocoa.default_gpu()
+    if g.device == 0 { return "no_metal_device" }
+    g.queue = Cocoa.send(g.device,Cocoa.sel(c"newCommandQueue"))
+    if g.queue == 0 { return "command_queue" }
+    let source = native_text(shader)
+    defer drop_object(source)
+    let lib = Cocoa.three(g.device,Cocoa.sel(c"newLibraryWithSource:options:error:"),source,0,0)
+    if lib == 0 { return "shader_compilation" }
+    defer drop_object(lib)
+    g.mesh = pipeline(g.device,lib,true)
+    g.finish = pipeline(g.device,lib,false)
+    if g.mesh == 0 || g.finish == 0 { return "pipeline" }
+    let desc = Cocoa.send(alloc(c"MTLDepthStencilDescriptor"),Cocoa.sel(c"init"))
+    defer drop_object(desc)
+    let _ = Cocoa.one(desc,Cocoa.sel(c"setDepthCompareFunction:"),4)
+    let _ = Cocoa.one(desc,Cocoa.sel(c"setDepthWriteEnabled:"),1)
+    g.compare = Cocoa.one(g.device,Cocoa.sel(c"newDepthStencilStateWithDescriptor:"),desc)
+    if g.compare == 0 { return "depth_state" }
+    let scene = rakt.lookout.scenery()
+    if scene.len() == 0 || scene.len()%48 != 0 { return "bad_scenery" }
+    g.fixed = buffer(g.device,scene)
+    g.fixed_count = scene.len()/16
+    if g.fixed == 0 { return "scenery_buffer" }
+    g.light = surface(g.device,1024,576)
+    g.mirror = surface(g.device,640,360)
+    if g.light.color == 0 || g.light.depth == 0 || g.mirror.color == 0 || g.mirror.depth == 0 { return "auxiliary_surfaces" }
+    ""
+}
+
+pub fn install(mut g:Renderer, parent:u64) -> bool needs { Cocoa } {
+    g.layer = Cocoa.send(alloc(c"CAMetalLayer"),Cocoa.sel(c"init"))
+    if g.layer == 0 { return false }
+    let _ = Cocoa.one(g.layer,Cocoa.sel(c"setDevice:"),g.device)
+    let _ = Cocoa.one(g.layer,Cocoa.sel(c"setPixelFormat:"),80)
+    let _ = Cocoa.one(g.layer,Cocoa.sel(c"setOpaque:"),1)
+    let _ = Cocoa.one(g.layer,Cocoa.sel(c"setDisplaySyncEnabled:"),1)
+    g.view = Cocoa.frame_view(alloc(c"NSView"),Cocoa.sel(c"initWithFrame:"),0.0,0.0,960.0,540.0)
+    if g.view == 0 { return false }
+    let _ = Cocoa.one(g.view,Cocoa.sel(c"setAutoresizingMask:"),18)
+    let _ = Cocoa.one(g.view,Cocoa.sel(c"setLayer:"),g.layer)
+    let _ = Cocoa.one(g.view,Cocoa.sel(c"setWantsLayer:"),1)
+    let _ = Cocoa.one(g.view,Cocoa.sel(c"setHidden:"),1)
+    let _ = Cocoa.one(parent,Cocoa.sel(c"addSubview:"),g.view)
+    drop_object(g.view)
+    true
+}
+
+/// Four float4 vectors per camera. The remaining words carry the tick, lens,
+/// swing angle and gate state. Scene distances are in metres throughout.
+priv fn vector(mut bytes:std.bytes.Bytes, a:rakt.spatial.Point, w:f64) {
+    rakt.spatial.append_world(mut bytes,a,std.f32.to_bits(w.to_f32()))
+}
+
+pub fn uniforms(cam:rakt.spatial.Camera, scene:rakt.lookout.Scene, tick:u64) -> std.bytes.Bytes {
+    let c = std.f64.cos(cam.yaw)
+    let s = std.f64.sin(cam.yaw)
+    let cp = std.f64.cos(cam.pitch)
+    let sp = std.f64.sin(cam.pitch)
+    let bytes = std.bytes.Bytes.with_capacity(80)
+    vector(mut bytes,cam.eye,tick.to_f64()/60.0)
+    vector(mut bytes,rakt.spatial.v(c,0.0,-s),cam.focal_px)
+    vector(mut bytes,rakt.spatial.v(-s*sp,cp,-c*sp),rakt.lookout.swing(scene,tick))
+    vector(mut bytes,rakt.spatial.v(s*cp,sp,c*cp),cam.near_m)
+    vector(mut bytes,rakt.spatial.v(if scene.opened != 0 { 1.0 } else { 0.0 },0.0,0.0),0.0)
+    bytes
+}
+
+priv fn pass_for(color:u64, depth:u64) -> u64 needs { Cocoa } {
+    let pass = Cocoa.send(Cocoa.cls(c"MTLRenderPassDescriptor"),Cocoa.sel(c"renderPassDescriptor"))
+    let output = attachment(pass)
+    let _ = Cocoa.one(output,Cocoa.sel(c"setTexture:"),color)
+    let _ = Cocoa.one(output,Cocoa.sel(c"setLoadAction:"),2)
+    let _ = Cocoa.one(output,Cocoa.sel(c"setStoreAction:"),1)
+    if depth != 0 {
+        let z = Cocoa.send(pass,Cocoa.sel(c"depthAttachment"))
+        let _ = Cocoa.one(z,Cocoa.sel(c"setTexture:"),depth)
+        let _ = Cocoa.one(z,Cocoa.sel(c"setLoadAction:"),2)
+        let _ = Cocoa.one(z,Cocoa.sel(c"setStoreAction:"),1)
+        Cocoa.depth_value(z,Cocoa.sel(c"setClearDepth:"),0.0)
+    }
+    pass
+}
+
+priv fn draw_mesh(g:Renderer, commands:u64, target:Surface, camera:u64, moving:u64, count:u64) -> bool needs { Cocoa } {
+    let pass = pass_for(target.color,target.depth)
+    let e = Cocoa.one(commands,Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),pass)
+    if e == 0 { return false }
+    let _ = Cocoa.one(e,Cocoa.sel(c"setRenderPipelineState:"),g.mesh)
+    let _ = Cocoa.one(e,Cocoa.sel(c"setDepthStencilState:"),g.compare)
+    let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),camera,0,1)
+    let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),g.fixed,0,0)
+    let _ = Cocoa.three(e,Cocoa.sel(c"drawPrimitives:vertexStart:vertexCount:"),3,0,g.fixed_count)
+    let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),moving,0,0)
+    let _ = Cocoa.three(e,Cocoa.sel(c"drawPrimitives:vertexStart:vertexCount:"),3,0,count)
+    let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
+    true
+}
+
+pub fn render_to(mut g:Renderer, scene:rakt.lookout.Scene, tick:u64, overlay:rakt.pixels.Canvas, target:u64, drawable:u64) -> str needs { Cocoa } {
+    if target == 0 || overlay.rgb.len() != 57600 { return "bad_target" }
+    let w = Cocoa.send(target,Cocoa.sel(c"width"))
+    let h = Cocoa.send(target,Cocoa.sel(c"height"))
+    if w == 0 || h == 0 || w > 4096 || h > 4096 { return "bad_dimensions" }
+    if g.main.width != w || g.main.height != h {
+        release_surface(g.main)
+        g.main = surface(g.device,w,h)
+    }
+    if g.main.color == 0 || g.main.depth == 0 { return "scene_targets" }
+    let dynamic = rakt.lookout.actors(scene,tick)
+    if dynamic.len() == 0 || dynamic.len()%48 != 0 { return "bad_actors" }
+    let count = dynamic.len()/16
+    let moving = buffer(g.device,dynamic)
+    defer drop_object(moving)
+    let cam = rakt.lookout.camera(scene)
+    let mirror = cam
+    mirror.eye.y = -cam.eye.y
+    mirror.pitch = -cam.pitch
+    let camera = buffer(g.device,uniforms(cam,scene,tick))
+    let reflected = buffer(g.device,uniforms(mirror,scene,tick))
+    let light = buffer(g.device,uniforms(rakt.lookout.sun_camera(),scene,tick))
+    defer drop_object(camera)
+    defer drop_object(reflected)
+    defer drop_object(light)
+    let pixels = std.bytes.Bytes.with_capacity(230400)
+    for i in 0u64..57600 { pixels.push_u32_le(overlay.rgb[i]) }
+    let hud = buffer(g.device,pixels)
+    defer drop_object(hud)
+    if camera == 0 || reflected == 0 || moving == 0 || light == 0 || hud == 0 { return "frame_buffer" }
+    let cmd = Cocoa.send(g.queue,Cocoa.sel(c"commandBuffer"))
+    if !draw_mesh(g,cmd,g.light,light,moving,count) ||
+       !draw_mesh(g,cmd,g.mirror,reflected,moving,count) ||
+       !draw_mesh(g,cmd,g.main,camera,moving,count) { return "mesh_encoder" }
+    let e = Cocoa.one(cmd,Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),pass_for(target,0))
+    if e == 0 { return "lighting_encoder" }
+    let _ = Cocoa.one(e,Cocoa.sel(c"setRenderPipelineState:"),g.finish)
+    let _ = Cocoa.three(e,Cocoa.sel(c"setFragmentBuffer:offset:atIndex:"),camera,0,0)
+    let _ = Cocoa.three(e,Cocoa.sel(c"setFragmentBuffer:offset:atIndex:"),light,0,1)
+    let _ = Cocoa.three(e,Cocoa.sel(c"setFragmentBuffer:offset:atIndex:"),hud,0,2)
+    let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.main.color,0)
+    let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.main.depth,1)
+    let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.mirror.color,2)
+    let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.light.depth,3)
+    let _ = Cocoa.three(e,Cocoa.sel(c"drawPrimitives:vertexStart:vertexCount:"),3,0,3)
+    let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
+    if drawable != 0 { let _ = Cocoa.one(cmd,Cocoa.sel(c"presentDrawable:"),drawable) }
+    let _ = Cocoa.send(cmd,Cocoa.sel(c"commit"))
+    let _ = Cocoa.send(cmd,Cocoa.sel(c"waitUntilCompleted"))
+    if Cocoa.send(cmd,Cocoa.sel(c"status")) != 4 { return "command_failed" }
+    ""
+}
+
+pub fn present(mut g:Renderer, scene:rakt.lookout.Scene, tick:u64, overlay:rakt.pixels.Canvas, detail:bool) -> str needs { Cocoa } {
+    let factor:f64 = if detail { 6.0 } else { 4.0 }
+    Cocoa.size(g.layer,Cocoa.sel(c"setDrawableSize:"),320.0*factor,180.0*factor)
+    let drawable = Cocoa.send(g.layer,Cocoa.sel(c"nextDrawable"))
+    if drawable == 0 { return "drawable" }
+    render_to(mut g,scene,tick,overlay,Cocoa.send(drawable,Cocoa.sel(c"texture")),drawable)
+}
+
+test "the renderer packs camera data in five 16 byte records" {
+    let cam = rakt.lookout.camera(.{})
+    let bytes = uniforms(cam,.{opened:3},60)
+    let p = bytes.view_of()
+    assert p.len() == 80 && std.bytes.load_u32_le(p,12) == 0x3f800000
+    assert std.bytes.load_u32_le(p,28) == std.f32.to_bits(cam.focal_px.to_f32())
+    assert std.bytes.load_u32_le(p,60) == std.f32.to_bits(cam.near_m.to_f32())
+    assert std.bytes.load_u32_le(p,64) == 0x3f800000
+}
