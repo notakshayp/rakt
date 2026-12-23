@@ -9,6 +9,7 @@ struct Frame {
     float4 zenith, horizon, glow;       // w: height, lamp, local effects
     float4 castSide, castUp, castDir;   // w: minus the shadow centre
     float4 motion;                     // horizontal velocity, port and starboard
+    float4 quality;                    // x: projected detail multiplier
 };
 
 constant float EDGE = 1280.f, CAST = 340.f, CAST_DEPTH = 700.f;
@@ -555,7 +556,7 @@ bool dissolved(float fade, float2 pixel) {
 // list says which of a pair this is. Size alone says how much of it to show.
 float meshFade(uint word, Item it, constant Frame &f) {
     if ((word&0x40000000u) == 0u) return 0.f;
-    float size = f.side.w*f.zenith.w/90.f*it.sphere.w/max(length(it.sphere.xyz-f.eye.xyz),it.sphere.w);
+    float size = f.quality.x*f.side.w*f.zenith.w/90.f*it.sphere.w/max(length(it.sphere.xyz-f.eye.xyz),it.sphere.w);
     float2 band = word&0x20000000u ? it.bands.zw : it.bands.xy;
     float w = smoothstep(band.x,band.y,size);
     return word&0x80000000u ? -w : max(w,.0001f);

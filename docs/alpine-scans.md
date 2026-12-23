@@ -97,7 +97,9 @@ To look for pops in the valley, two stretches were rendered in steps of a tenth 
 
 Both builds ran back to back on one Apple M5. [Raw results](evidence/alpine-scans-surface.json)
 
-`clip FROM TO` renders part of the 2,700-frame film for a matched comparison. Add a third number to split each frame into that many steps.
+The [shot clock](../engine/shot.blood) maps index and subdivision directly to seconds and normalized route progress. `film`, `clip` and `views` use a fixed 1.35× multiplier for choosing and blending meshes in both views. The lens stays put. Live play and the timing run stay at 1×. Every output sample refreshes visibility. The reference pairs run only in `capture`.
+
+`clip FROM TO` exports a half-open range from the 2,700-frame film. With a third argument of 10, indices count tenths of a frame. For example, `clip 7300 7390 10` writes 90 images starting at film frame 730. For ordinary range exports use `clip 730 739`. Inspect daylight, reflection and shadow alignment at the same indices. The flight is procedural, with no simulated history to pre-roll. General effects and exposure histories remain in [#66](https://github.com/notakshayp/rakt/issues/66).
 
 ## Ground, light and water
 
@@ -155,7 +157,7 @@ codesign --verify --strict AlpineScans.app
 ./$app/MacOS/alpine_scans play
 ```
 
-The true full-detail stills submit over two billion triangles per frame and can stall other GPU work for a few seconds. `capture`, `views`, `bench` and `film` write to `out/consumer/alpine-scans-results` and exit. `views` saves twelve stills along the route. `smoke` shows 180 frames and exits. `play` stays open until **Esc**. Missing downloads report `missing_assets`. `film` renders 2,700 frames of the whole route, 90 seconds at 30 fps, and took about five minutes. `bench` opens no window. It samples four separate stretches of the route, so it is not a preview of the flight. Encode it with the command below.
+The true full-detail stills submit over two billion triangles per frame and can stall other GPU work for a few seconds. `capture`, `views`, `bench` and `film` write to `out/consumer/alpine-scans-results` and exit. `views` saves twelve stills along the route. `smoke` shows 180 frames and exits. `play` stays open until **Esc**. Missing downloads report `missing_assets`. `film` renders 2,700 frames of the whole route, 90 seconds at 30 fps, with numbered PNGs and a JSON summary. `bench` opens no window. It samples four separate stretches of the route, so it is not a preview of the flight. Encode it with the command below.
 
 ```sh
 ffmpeg -framerate 30 -i alpine-scans-results/film-%d.png -map_metadata -1 -c:v libx264 -pix_fmt yuv420p -crf 23 -movflags +faststart -an alpine-scans-results/alpine-scans.mp4
@@ -170,7 +172,8 @@ ffmpeg -framerate 30 -i alpine-scans-results/film-%d.png -map_metadata -1 -c:v l
 - Textures and texture arrays with mipmaps, bound to vertex and fragment stages.
 - Instanced indexed draws.
 - Several passes and materials per frame, with depth textures that later passes can sample. The water also reads the pixel below it through framebuffer fetch, which is specific to Apple GPUs.
-- Use the existing index-only update API in this example. The sample still calls `upload_mesh`, which copies 6.6 MB of unchanged vertices each time.
+
+Alpine Scans now calls `upload_mesh` once, then `upload_indices` as visibility changes. A new stage is required for replacement terrain.
 
 The package adds three typed `objc_msgSend` calls: `drawPrimitives:vertexStart:vertexCount:instanceCount:`, `drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:` and `replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:`. Its [manifest](../examples/consumer/alpine_scans/package.blood) names every added selector. The shared platform files are unchanged.
 
