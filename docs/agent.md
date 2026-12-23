@@ -19,3 +19,9 @@ Use [MCP over stdio](https://modelcontextprotocol.io/specification/2026-07-28/ba
 Each mutation takes the current expected_revision and a unique request_id of 1–64 UTF-8 bytes. Retry the immediately previous successful mutation with identical arguments to get the original result. Older IDs are rejected. Restart after 8192 writes. Each step accepts 1–600 ticks with a 3600 tick recording limit. No persistent edits. [Generated tool definitions](tools-v1.json) include input schemas.
 
 For shell clients run `./rakt session --json < fixtures/investigate.jsonl`. Output is one object per line. [Recorded responses](evidence/investigation.jsonl) pair the actual MCP results with their inputs. Agent errors in a session are per-request. The CLI exits 0 for completion, 1 for a failed scenario or replay, 2 for invalid use and 3 for I/O failure.
+
+## Watch the MCP session
+
+Pass `--visible` after the project path to open the same host’s native window. Issue session_start, then hold and step. Use frame_capture for the game-only PNG at the reported tick. MCP returns an image block and a metadata object. The JSON session returns png_base64. The window adds an ownership strip. T takes human control, clears held actions and pauses. P resumes, N steps once and T returns control. Other writers receive human_control. Re-read project_describe after a handoff.
+
+Only the launching client can address a host. No attach socket, persistence or cross-process reconnect is implemented. The protocol is a bounded tools-only subset, without deferred jobs, MCP resources or subscriptions. Keep stdout draining while the window is open. The local inspector has no reach into arbitrary user files.

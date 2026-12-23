@@ -5,3 +5,5 @@ Original engine, examples, tooling, tests, documentation and marks are covered b
 * All .blood files use [Blood and std 0.0.19](https://github.com/anomalyco/blood/tree/v0.0.19) by Anomaly, MIT. Keep the [license](https://github.com/anomalyco/blood/blob/v0.0.19/LICENSE) and applicable third-party and Unicode notices with redistributions. The compiler archive includes these notices.
 * Apple Clang 21 and SDK 27.3 are external build tools. macOS provides libSystem at runtime under Apple’s terms. No SDK or driver is redistributed.
 * The SVG letters are original paths. The tagline requests a locally installed monospace face.
+
+The native adapter in platform/mac.blood uses Apple AppKit (including NSSound), Foundation, the Objective-C runtime and poll from libSystem, supplied by macOS. The game builds use no third-party engine, renderer, physics, interpreter or model. PNG uses the bundled Blood standard library. FFmpeg 8.1.2 was used externally to encode the documentation clip and is not shipped or linked. Actions checkout v4.2.2 is an external MIT-licensed CI step by GitHub, pinned by commit in the workflow.

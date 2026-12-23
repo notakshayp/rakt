@@ -14,3 +14,9 @@ Extract into an empty directory and add that directory to PATH. Keep std-store b
 | Linux, Windows, mobile, Metal, audio device, packaging | planned | No verified consumer builds |
 
 Planned means untried. Blocked means an observed obstacle. Compiles means a successful build. Runs means observed execution. Tested means specific checks passed. Supported requires ongoing regression coverage. Blood has profile and bench, with no standalone source formatter listed by this release.
+
+## Native first light · 2026-12-23
+
+On the M0 host, direct Blood bindings reached AppKit, Foundation and the Objective-C runtime. The disposable NSRect argument probe emitted a pointer in LLVM IR for a by-value record and produced invalid frame dimensions. On arm64 the binding passes the homogeneous coordinates in four double argument registers. No C glue is linked. Do not assume that workaround is portable.
+
+The standalone application was launched outside the repository. Manual input collected a spark, paused at tick 47, stepped to 48, pinned a bookmark, resized from 1920 × 1144 to 1276 × 782 including title bar and exited with Escape. Terminal-launched sandbox probes logged unavailable macOS services and could present without keyboard focus. The standalone app received focus. The CPU path and the visible MCP capture agreed on the exact PNG at tick 40. No GPU or real-time audio callback claims. The game uses precomputed Blood PCM with NSSound for playback. Output audibility and streaming remain unverified.
