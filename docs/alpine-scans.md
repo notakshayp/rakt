@@ -1,0 +1,148 @@
+# Alpine Scans
+
+**Experimental.** This is a separate workload from the Alpine Pass in the shared benchmark. It has its own scene resolution, downloaded assets, control mode and sample counts, so do not compare the two sets of numbers. Use `blood run rakt.bench` and the common guide, `docs/benchmarks.md`, for project results. Both shipped in [PR #18](https://github.com/notakshayp/rakt/pull/18). This scene is not part of that suite.
+
+A drone makes one unbroken 90-second flight. It starts high over a mountain lake in the early afternoon, dives to the water and spends most of the trip under a fir forest. The light drifts to sunset, then night, and the drone's lamp takes over. It crosses the lake again and climbs above the valley. [Alpine Scans](../examples/consumer/alpine_scans/main.blood) is a separate Blood package. Trees, stones, ground plants, hillsides and their lake reflections all pick meshes with [`select_detail`](detail.md).
+
+| Overlook | Forest by day |
+| --- | --- |
+| ![The lake and forest from above](reference/alpine-scans-adaptive-0.jpg) | ![Fir trunks on uneven ground](reference/alpine-scans-adaptive-1.jpg) |
+
+| Every visible mesh at full detail | Same pose and hour, adaptive |
+| --- | --- |
+| ![The forest at full detail](reference/alpine-scans-full-2.jpg) | ![The same forest with adaptive meshes](reference/alpine-scans-adaptive-2.jpg) |
+
+These are 1920 × 1080 GPU captures reduced to 1600 pixels and re-encoded as JPEG. [Capture report](evidence/alpine-scans-captures.json) · [Timing report](evidence/alpine-scans-bench.json) · [Asset list](evidence/alpine-scans-assets.json)
+
+## Controls
+
+| Action | Control |
+| --- | --- |
+| Switch fixed and adaptive detail | **L** |
+| Leave or rejoin the drone route | **P** |
+| Fly | **W A S D**, **E** up, **Q** down |
+| Look | **Left-drag** or **arrow keys** |
+| Advance one hour, hold the clock | **T**, **Y** |
+| Restart, quit | **R**, **Esc** |
+
+The route carries its own day. In free flight a day lasts four minutes. The title shows the clock, triangle and tier counts and GPU time.
+
+## Measured comparison
+
+Apple M5, 1920 × 1080 output resolved from a 2240 × 1260 scene. Each trial covers four 30-frame stretches of the route after 10 warm frames each, 120 measured frames in all. Trials ran fixed, adaptive, adaptive, fixed. Frames render offscreen with no window.
+
+| Measure | Fixed 1 | Adaptive 1 | Adaptive 2 | Fixed 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Main view triangles, mean | 37.3 M | 8.7 M | 8.7 M | 37.3 M |
+| Mirror triangles, mean | 37.9 M | 5.5 M | 5.5 M | 37.9 M |
+| Shadow triangles, mean | 3.2 M | 3.2 M | 3.2 M | 3.2 M |
+| GPU time, median | 72.1 ms | 34.0 ms | 29.4 ms | 65.7 ms |
+| GPU time, p95 | 107.9 ms | 48.3 ms | 47.1 ms | 102.4 ms |
+| Whole frame, median | 72.7 ms | 36.5 ms | 32.4 ms | 66.8 ms |
+| Whole frame, p95 | 109.1 ms | 49.6 ms | 48.2 ms | 102.8 ms |
+| Selection for both views, median | 0.56 ms | 0.58 ms | 0.60 ms | 0.58 ms |
+| Building lists, median | 2.01 ms | 2.05 ms | 2.04 ms | 2.12 ms |
+| Uploads, median | 1.97 ms | 1.74 ms | 1.48 ms | 1.64 ms |
+| Frames that updated meshes | 16 / 120 | 16 / 120 | 16 / 120 | 16 / 120 |
+
+**Fixed** draws the finest hillside mesh and the middle mesh of every visible object. It is the control because true full detail is impractical. In the paired stills, full detail submitted 0.63 to 1.19 billion main-view triangles and took 0.9 to 2.0 seconds of GPU time per frame.
+
+- Adaptive meshes cut median GPU time by about 2 to 2.5 times and main-view triangles by 4.3 times. Shading, water, sky, shadows and the close ground grid do not shrink with the meshes.
+- **Adaptive frames took a median of 32 to 36 ms, about 30 frames per second.** The p95 was 48 to 50 ms. An earlier build without the dense grass took about 24 ms.
+- The two orders differ by up to 16% in GPU time. Other desktop work may have contributed. These are completion times, not display FPS.
+
+## What the detail system drives
+
+| Part | Tiers | How the choice reaches the GPU |
+| --- | --- | --- |
+| 256 hillside chunks | 32², 16² and 8² cells with skirts | One vertex buffer for all tiers. Only the index stream changes, through `upload_mesh`. |
+| Trees, shrubs, stones, grass, ferns and logs | Three meshes for each of 14 models | One static vertex and index buffer. A list of instance IDs per model and tier changes. |
+| The lake's mirror | The same meshes | A reflected projection with its own histories and lists |
+
+A tree near the camera has about 60,000 triangles and cannot be copied into world space 28,000 times. The stable-vertex, changing-index scheme therefore covers terrain, and instancing covers the rest. Ground plants use their own history and pixel boundaries because they are small and close.
+
+Selection uses a guard projection. It widens the view by a third in each direction at the same pixels per metre, so objects are ready before they enter the frame. It runs after three metres of travel or 0.05 radians of turn. An object that changes tier dissolves over 0.8 seconds with complementary pixel patterns. Hillside chunks switch at once.
+
+## Ground, light and water
+
+Layered noise shapes the hills, gullies and hollows. Within 64 m of the camera, a grid of 40 cm cells adds knolls, hummocks and ruts that are too small for the 5 m terrain samples. Trees and stones stand on that ground, and grass follows it blade by blade. The grid has a fixed 204,800 triangles in every mode.
+
+The clock moves the sun, moon, sky, haze, stars, exposure and clouds. Mountains shade the valley through a map marched from the height field every frame. Trees and stones within 340 m cast a second shadow map. After dark the drone carries a headlamp, red and green wing lights and a white strobe. The lamp sits at the camera, so the shadows it would cast are hidden from view and are not drawn.
+
+The lake samples a real mirrored render, refracts a pebble bed and absorbs red light first with depth. Small waves turn toward the shore and leave thin foam. The last centimetres of water fade to the wet stones below. This is not a fluid simulation, and reflections assume a flat lake.
+
+## Assets
+
+The ground, rock, snow, pebble, bark and sprig images, the needle geometry and the stone models come from [Poly Haven](https://polyhaven.com/license) under CC0. The [asset list](evidence/alpine-scans-assets.json) records all 39 URLs, sizes and MD5 sums. The files are not in this repository. Heights, placement, sky, water, grass and tree structure are generated by this package.
+
+The scanned fir is an eight-metre sapling with about 71,000 needles, each modelled separately. [The packer](../examples/consumer/alpine_scans/scan.blood) grows firs about 27 m tall with tapered trunks and 104 branches. It covers them with folded sprays that use the scanned sprig photographs. The nearest tier adds needles copied from the scan. Stones are scans simplified on a grid.
+
+## Reproduce
+
+Use Apple Silicon macOS, Blood 0.0.19 on `PATH`, `curl`, `jq` and FFmpeg. Run from a clean checkout. The download is 168 MB.
+
+```sh
+set -e
+mkdir -p out/assets out/consumer/kit/platform
+jq -r '.files[].url' docs/evidence/alpine-scans-assets.json | (cd out/assets && xargs -n1 -P6 curl -sfO)
+jq -r '.files[] | "\(.md5)  \(.url | split("/") | last)"' docs/evidence/alpine-scans-assets.json | (cd out/assets && md5sum -c -)
+cd out/assets
+raw() { ffmpeg -loglevel error -y "$@" -pix_fmt rgba -f rawvideo -; }
+plain="rocky_terrain_02 aerial_grass_rock rock_face_03 forrest_ground_01 snow_02 ganges_river_pebbles"
+raised="forest_ground_04 brown_mud_leaves_01 pine_bark"
+{ for n in $(echo $plain); do raw -i ${n}_diff_2k.jpg -vf scale=2048:2048; done
+  for n in $(echo $raised); do raw -i ${n}_diff_2k.jpg -i ${n}_disp_2k.jpg -filter_complex "[1]format=gray,scale=2048:2048[a];[0]scale=2048:2048[c];[c][a]alphamerge"; done; } > ground.rgba
+for n in $(echo $plain $raised); do raw -i ${n}_nor_gl_2k.jpg -vf scale=2048:2048; done > ground-bumps.rgba
+{ raw -i fir_sapling_medium_twigs_diff_2k.jpg -i fir_sapling_medium_twigs_alpha_2k.jpg -filter_complex "[1]format=gray[a];[0][a]alphamerge,scale=1024:1024"
+  for n in fir_sapling_medium_branches_diff_2k rock_moss_set_01_diff_1k boulder_01_diff_1k namaqualand_boulder_02_diff_1k; do raw -i $n.jpg -vf scale=1024:1024; done; } > skin.rgba
+{ raw -i fir_sapling_medium_twigs_nor_gl_2k.jpg -vf scale=1024:1024
+  raw -f lavfi -i color=0x8080ff:s=1024x1024 -frames:v 1
+  for n in rock_moss_set_01 boulder_01 namaqualand_boulder_02; do raw -i ${n}_nor_gl_1k.jpg -vf scale=1024:1024; done; } > skin-bumps.rgba
+cd ../..
+cp -R examples/consumer/ out/consumer/
+cp -R LICENSE engine out/consumer/kit/
+cp platform/cocoa.blood platform/device.blood platform/window.blood out/consumer/kit/platform/
+cd out/consumer
+blood check
+blood test
+blood build alpine_scans.pack -o pack
+./pack ../assets ../assets/scans.bin
+app=AlpineScans.app/Contents
+mkdir -p $app/MacOS $app/Resources
+cp alpine_scans/Info.plist $app/
+cp alpine_scans/valley.metal ../assets/*.rgba ../assets/scans.bin $app/Resources/
+blood build alpine_scans.main -o $app/MacOS/alpine_scans
+codesign --force --sign - AlpineScans.app
+codesign --verify --strict AlpineScans.app
+./$app/MacOS/alpine_scans capture
+./$app/MacOS/alpine_scans bench
+./$app/MacOS/alpine_scans play
+```
+
+The true full-detail stills submit over two billion triangles per frame and can stall other GPU work for a few seconds. `capture`, `views`, `bench` and `film` write to `out/consumer/alpine-scans-results` and exit. `views` saves twelve stills along the route. `smoke` shows 180 frames and exits. `play` stays open until **Esc**. Missing downloads report `missing_assets`. `film` renders 2,700 frames of the whole route, 90 seconds at 30 fps, and took about five minutes. `bench` opens no window. It samples four separate stretches of the route, so it is not a preview of the flight. Encode it with the command below.
+
+```sh
+ffmpeg -framerate 30 -i alpine-scans-results/film-%d.png -map_metadata -1 -c:v libx264 -pix_fmt yuv420p -crf 23 -movflags +faststart -an alpine-scans-results/alpine-scans.mp4
+```
+
+## Renderer gap for issue 17
+
+**This example drives Metal directly.** The kit's indexed path draws one mesh with one shader and cannot bind textures, draw instances, render to a texture or cast shadows. [stage.blood](../examples/consumer/alpine_scans/stage.blood) therefore encodes its own passes. It reads the kit renderer's queue, pipeline, depth state, layer and terrain buffers but never releases them. Those fields are public, not a stable contract, so a renderer change can break this example.
+
+[Issue #17](https://github.com/notakshayp/rakt/issues/17) should cover these missing kit features.
+
+- Textures and texture arrays with mipmaps, bound to vertex and fragment stages.
+- Instanced indexed draws.
+- Several passes and materials per frame, with depth textures that later passes can sample. The water also reads the pixel below it through framebuffer fetch, which is specific to Apple GPUs.
+- Use the existing index-only update API in this example. The sample still calls `upload_mesh`, which copies 6.6 MB of unchanged vertices each time.
+
+The package adds two typed `objc_msgSend` calls: `drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:` and `replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:`. Its [manifest](../examples/consumer/alpine_scans/package.blood) names every added selector. The shared platform files are unchanged.
+
+## Limits
+
+- Adaptive and full detail are easiest to tell apart from high above. Structural similarity was 0.69 at the overlook and 0.93 to 0.96 at the other three stills.
+- Distant crowns use a few enlarged sprigs. From above they can look ragged beside nearer trees.
+- There is no occlusion culling. Trees behind a ridge are still drawn.
+- Terrain tiers are not blended.
+- Shadow detail follows distance from the shadow centre and can change in view.
+- Tested on one Apple M5. Other GPUs and long sessions are untested.
