@@ -1,0 +1,135 @@
+namespace rakt.checks
+
+/// All bundle names, entries, working directories and modes are fixed by this suite.
+priv fn package_app(root:str,app:str,bin:str,entry:str,plist:str,shader:str) -> bool needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let contents = "$app.app/Contents"
+    std.sys.Fs.make_dir_all("$root/$contents/MacOS") ?? return false
+    std.sys.Fs.make_dir_all("$root/$contents/Resources") ?? return false
+    if output(root,"cp",[plist.clone(),"$contents/Info.plist"]) is .None ||
+       output(root,"cp",[shader.clone(),"$contents/Resources/"]) is .None { return false }
+    build(root,entry,"$contents/MacOS/$bin")
+}
+
+priv fn launch(root:str,app:str,flag:str,value:str,result:str) -> std.json.Value needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let bundle = "$app.app"
+    if !flag.is_empty() { std.sys.Fs.write_atomic("$root/$bundle/Contents/Resources/$flag.txt",value) ?? return .Null }
+    if output(root,"/usr/bin/codesign",["--force","--sign","-",bundle.clone()]) is .None ||
+       output(root,"/usr/bin/codesign",["--verify","--strict",bundle.clone()]) is .None ||
+       output(root,"/usr/bin/open",["-n","-W",bundle.clone()]) is .None { return .Null }
+    parse(std.sys.Fs.read_text("$root/$result") ?? "")
+}
+
+priv fn metric(mut r:Run,name:str,valid:bool,summary:str,data:std.json.Value) needs { std.sys.Stdio } {
+    if valid && yes(data,"ok") { report(mut r,name,"pass",summary,data.encode()) }
+    else { report(mut r,name,"fail","Missing, incomplete or invalid result",data.encode()) }
+}
+
+priv fn standalone(mut r:Run) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let root = r.src.clone()
+    let consumer = "$root/examples/consumer"
+    let kit = "examples/consumer/kit"
+    let ready = output(root,"cp",["-R","LICENSE","engine","$kit/"]) is .Some(_) &&
+        output(root,"mkdir",["-p","$kit/platform"]) is .Some(_) &&
+        output(root,"cp",["platform/cocoa.blood","platform/device.blood","platform/window.blood","$kit/platform/"]) is .Some(_)
+    if !ready {
+        report(mut r,"Standalone consumer","fail","Could not export the SDK","null")
+        return
+    }
+    tests(mut r,consumer,"Standalone consumer")
+    if r.platform != "Darwin arm64" {
+        report(mut r,"Metal builds","skip","Requires Apple Silicon macOS","null")
+        return
+    }
+    let prism = package_app(consumer,"Prism","prism","prism.main","prism/Info.plist","prism/prism.metal")
+    let alpine = package_app(consumer,"Alpine","alpine","alpine.main","alpine/Info.plist","alpine/alpine.metal")
+    checked(mut r,"Metal builds",prism && alpine,"Prism and Alpine Pass from the isolated SDK")
+    if !r.metal { return }
+    if prism {
+        let v = launch(consumer,"Prism","index-check","yes","prism-results/index-check.json")
+        metric(mut r,"Prism indices",yes(v,"resident_vertices") && yes(v,"sky_only") && yes(v,"invalid_preserved") && yes(v,"restored"),
+            "Sky only, invalid update rejected, island restored byte for byte",v)
+    }
+    if alpine {
+        let v = launch(consumer,"Alpine","task","bench","alpine-results/bench.json")
+        alpine_stats(mut r,v)
+        let snaps = launch(consumer,"Alpine","task","capture","alpine-results/capture.json")
+        let paired = obj(snaps,"captures").len() == 12 && num(snaps,"width") == 1920 && num(snaps,"height") == 1080
+        let dir = "$consumer/alpine-results"
+        for i in 0u64..4 {
+            let a = std.sys.Fs.read("$dir/resident-$i.png") ?? []
+            let b = std.sys.Fs.read("$dir/full-$i.png") ?? []
+            let c = std.sys.Fs.read("$dir/adaptive-$i.png") ?? []
+            if a.len() < 1000 || a.view_of() != b.view_of() || c.len() < 1000 || b.view_of() == c.view_of() { paired = false }
+        }
+        metric(mut r,"Alpine Pass images",paired,"Four poses · full matches the unculled reference · adaptive changes geometry",snaps)
+    }
+}
+
+priv fn alpine_stats(mut r:Run,v:std.json.Value) needs { std.sys.Stdio } {
+    let trials = obj(v,"trials")
+    let ok = yes(v,"ok") && num(v,"width") == 1920 && num(v,"height") == 1080 &&
+        trials.len() == 6 && obj(v,"display_sync").as_bool() == .Some(false)
+    let modes:Vec<str> = ["resident","culled","adaptive"]
+    let tris:Vec<u64> = []
+    for i in 0u64..6 {
+        let item = trials.at(i) ?? .Null
+        let mode = modes[if i < 3 { i } else { 5-i }]
+        let p50 = num(obj(item,"frame_us"),"p50")
+        let p95 = num(obj(item,"frame_us"),"p95")
+        let gpu = num(obj(item,"gpu_us"),"p50")
+        let n = num(item,"mean_triangles")
+        let valid = ok && rakt.host.string(item,"mode") == mode && num(item,"frames") == 300 &&
+            rakt.host.number(item,"missing_gpu_samples") == 0 && n > 0 && p50 > 0 && p95 >= p50 && gpu > 0
+        let detail = "$n triangles · frame $p50 / $p95 µs (median / p95) · GPU median $gpu µs"
+        report(mut r,"Alpine · $mode · ${i+1}",if valid { "pass" } else { "fail" },if valid { detail } else { "Invalid trial" },item.encode())
+        tris.push(n)
+        if !valid { ok = false }
+    }
+    let ordered = tris[0] > tris[1] && tris[1] > tris[2] && tris[5] > tris[4] && tris[4] > tris[3]
+    let stable = tris[0] == tris[5] && tris[1] == tris[4] && tris[2] == tris[3]
+    checked(mut r,"Alpine Pass geometry",ok && ordered && stable,"Same triangle counts in reverse order, fewer with adaptive detail")
+}
+
+priv fn signal_times(mut r:Run,name:str,file:str) needs { std.sys.Fs,std.sys.Stdio } {
+    let raw = std.sys.Fs.read_text("${r.src}/signal-results/$file.json") ?? ""
+    let times = std.json.decode<Vec<u64>>(raw) ?? []
+    let valid = times.len() == 192
+    times.sort()
+    if !valid || times[0] == 0 {
+        report(mut r,name,"fail","Expected 192 valid Metal timestamps","null")
+    } else {
+        report(mut r,name,"pass","192 samples · GPU median ${times[95]} µs · p95 ${times[182]} µs",raw)
+    }
+}
+
+priv fn graphics(mut r:Run) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    if !r.metal || r.platform != "Darwin arm64" {
+        for name in ["Prism indices","Alpine Pass trials and images","Last Light sunset and night","Courtyard rendering and pacing"] {
+            report(mut r,name,if r.metal { "fail" } else { "skip" },"Requires --metal on a graphical Apple Silicon Mac","null")
+        }
+        return
+    }
+    let root = r.src.clone()
+    if package_app(root,"Signal","signal","rakt.signal_game","games/signal/Info.plist","games/signal/signal.metal") {
+        let signal = launch(root,"Signal","film","yes","signal-results/report.json")
+        metric(mut r,"Last Light rendering",num(signal,"rescue_tick") == 390 && num(signal,"frames") == 192 && yes(signal,"night"),
+            "Paired 720p captures and rescue control",signal)
+        signal_times(mut r,"Last Light · sunset","gpu")
+        signal_times(mut r,"Last Light · night","night-gpu")
+    } else { report(mut r,"Last Light rendering","fail","Build failed","null") }
+    if package_app(root,"Ridge","ridgecheck","rakt.mac.inspect_walk","platform/RidgeCheck.plist","games/ridge.metal") &&
+       output(root,"cp",["out/panorama.rkt","Ridge.app/Contents/Resources/"]) is .Some(_) {
+        let walk = launch(root,"Ridge","","","metal-frames/report.json")
+        let p95 = num(walk,"p95_us")
+        metric(mut r,"Courtyard offscreen",num(walk,"frames") == 30 && num(walk,"sheltered") == 516 && p95 > 0,"30 frames · submission p95 $p95 µs",walk)
+        for mode in ["yes","paced"] {
+            let on = mode == "yes"
+            let label = if on { "sync on" } else { "sync off" }
+            let live = launch(root,"Ridge","live",mode,"metal-frames/live.json")
+            let interval = num(obj(live,"interval_us"),"p95")
+            let misses = num(obj(live,"interval_us"),"over_33300")
+            metric(mut r,"Courtyard · $label",num(live,"frames") == 2160 && obj(live,"display_sync").as_bool() == .Some(on) && interval > 0,
+                "2,160 frames · interval p95 $interval µs · $misses over 33.3 ms",live)
+        }
+    } else { report(mut r,"Courtyard rendering","fail","Missing build or panorama","null") }
+}
