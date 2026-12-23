@@ -1,0 +1,262 @@
+namespace rakt.spatial
+
+/// Everything a screen-size query needs, without a canvas or depth array.
+/// focal_px is measured on the 180-line reference image. Height sets the pixel
+/// scale and width extends the horizontal field of view. At 16:9 this is
+/// exactly the 320 x 180 lens used by View and the Metal camera record.
+@derive(Copy)
+pub struct Projection {
+    pub camera: Camera
+    pub side: Point
+    pub up: Point
+    pub forward: Point
+    pub shift_x: f64 = 0.0
+    pub shift_y: f64 = 0.0
+    pub width: u64
+    pub height: u64
+    /// Distance along forward, not a radius. None leaves the view unbounded.
+    pub far_m: Option<f64> = .None
+}
+
+/// The answer for one sphere. A hidden or invalid sphere is all zeroes.
+/// depth_m is the camera-axis distance to its centre, negative behind the eye.
+@derive(Copy)
+pub struct SphereView {
+    pub visible: bool = false
+    pub depth_m: f64 = 0.0
+    pub diameter_px: f64 = 0.0
+    pub near_clipped: bool = false
+}
+
+@derive(Copy)
+priv struct Axes { side: Point, up: Point, forward: Point }
+
+/// Constants shared by every sphere in one query or batch.
+@derive(Copy)
+priv struct LensTerms {
+    near: f64
+    far: f64
+    focal: f64
+    half_x: f64
+    half_y: f64
+    reach_x: f64
+    reach_y: f64
+    gain: f64
+    diagonal: f64
+}
+
+priv fn axes(camera: Camera) -> Axes {
+    let c = std.f64.cos(camera.yaw)
+    let s = std.f64.sin(camera.yaw)
+    let cp = std.f64.cos(camera.pitch)
+    let sp = std.f64.sin(camera.pitch)
+    .{side:v(c,0.0,-s),up:v(-s*sp,cp,-c*sp),forward:v(s*cp,sp,c*cp)}
+}
+
+pub fn projection(camera: Camera, width: u64, height: u64) -> Projection {
+    let a = axes(camera)
+    .{camera:camera,side:a.side,up:a.up,forward:a.forward,width:width,height:height}
+}
+
+/// The same lens as an existing view. Its live camera, basis and shifts win.
+pub fn view_projection(f: View) -> Projection {
+    .{camera:f.camera,side:f.side,up:f.up,forward:f.forward,
+      shift_x:f.shift_x,shift_y:f.shift_y,width:f.width,height:f.height}
+}
+
+/// Output pixels per reference pixel. 540, 720 and 1080 lines give 3, 4 and 6.
+pub fn pixel_scale(p: Projection) -> f64 { p.height.to_f64()/180.0 }
+
+priv fn finite(p: Point) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z)
+}
+
+priv fn near_plane(camera: Camera) -> f64 { std.num.max<f64>(camera.near_m,0.001) }
+
+pub fn projection_valid(p: Projection) -> bool {
+    if p.width == 0 || p.height == 0 || !std.f64.is_finite(p.camera.near_m) ||
+       !std.f64.is_finite(p.camera.focal_px) || p.camera.focal_px <= 0.0 ||
+       !finite(p.camera.eye) || !finite(p.side) || !finite(p.up) || !finite(p.forward) ||
+       !std.f64.is_finite(p.shift_x) || !std.f64.is_finite(p.shift_y) { return false }
+    if p.far_m is .Some(far) { return std.f64.is_finite(far) && far > near_plane(p.camera) }
+    true
+}
+
+priv fn to_lens(eye: Point, side: Point, up: Point, forward: Point, sx: f64, sy: f64, p: Point) -> Point {
+    let offset = minus(p,eye)
+    let z = dot(offset,forward)
+    v(dot(offset,side)+z*sx,dot(offset,up)+z*sy,z)
+}
+
+/// Metres right, up and forward of the eye, including the projection shift.
+pub fn projected_space(p: Projection, point: Point) -> Point {
+    to_lens(p.camera.eye,p.side,p.up,p.forward,p.shift_x,p.shift_y,point)
+}
+
+/// Distance in reference pixels that a unit sphere reaches past a shifted edge.
+priv fn edge_reach(lens: f64, half: f64, shift: f64) -> f64 {
+    let edge = half+std.f64.abs(shift)*lens
+    std.f64.sqrt(lens*lens+edge*edge)
+}
+
+priv fn inside(q: Point, radius: f64, lens: f64, half_x: f64, half_y: f64, reach_x: f64, reach_y: f64) -> bool {
+    if std.f64.abs(q.x)*lens > q.z*half_x+radius*reach_x { return false }
+    std.f64.abs(q.y)*lens <= q.z*half_y+radius*reach_y
+}
+
+priv fn prepare(p: Projection) -> LensTerms {
+    let focal = p.camera.focal_px
+    let width = p.width.to_f64()
+    let height = p.height.to_f64()
+    let half_x = 90.0*width/height
+    let far = if p.far_m is .Some(limit) { limit } else { std.f64.INFINITY }
+    .{near:near_plane(p.camera),far:far,focal:focal,half_x:half_x,half_y:90.0,
+      reach_x:edge_reach(focal,half_x,p.shift_x),reach_y:edge_reach(focal,90.0,p.shift_y),
+      gain:2.0*focal*pixel_scale(p),diagonal:std.f64.sqrt(width*width+height*height)}
+}
+
+/// One implementation serves View, single queries and batches. Never allocates.
+priv fn measure(p: Projection, lens: LensTerms, center: Point, radius: f64, sides: bool) -> SphereView {
+    if !(radius > 0.0) || !std.f64.is_finite(radius) { return .{} }
+    let q = projected_space(p,center)
+    if !finite(q) || q.z+radius < lens.near || q.z-radius > lens.far { return .{} }
+    if sides && !inside(q,radius,lens.focal,lens.half_x,lens.half_y,lens.reach_x,lens.reach_y) { return .{} }
+    if q.z-radius <= lens.near {
+        return .{visible:true,depth_m:q.z,diameter_px:lens.diagonal,near_clipped:true}
+    }
+    // Undo the projection shift. A constant image translation moves the
+    // ellipse but cannot change its diameter.
+    let x = q.x-q.z*p.shift_x
+    let y = q.y-q.z*p.shift_y
+    let d = (q.z-radius)*(q.z+radius)
+    let projected = lens.gain*radius*std.f64.sqrt(d+x*x+y*y)/d
+    if !std.f64.is_finite(projected) { return .{} }
+    .{visible:true,depth_m:q.z,diameter_px:std.num.min<f64>(lens.diagonal,projected)}
+}
+
+/// Conservative visibility and the projected major axis in output pixels,
+/// capped at the viewport diagonal. Occlusion is not considered.
+pub fn project_sphere(p: Projection, center: Point, radius_m: f64) -> SphereView {
+    if !projection_valid(p) { return .{} }
+    measure(p,prepare(p),center,radius_m,true)
+}
+
+priv fn same(a: SphereView, b: SphereView) -> bool {
+    a.visible == b.visible && a.depth_m == b.depth_m && a.diameter_px == b.diameter_px && a.near_clipped == b.near_clipped
+}
+
+test "a projection and a rendered view agree exactly at 540, 720 and 1080 lines" {
+    let camera = Camera {eye:v(3.0,2.0,-7.0),yaw:0.4,pitch:-0.2,focal_px:190.0,near_m:0.25}
+    for factor in [3u64,4,6] {
+        let f = scaled(camera,factor)
+        f.shift_x = 0.07
+        f.shift_y = -0.04
+        let p = projection(camera,320*factor,180*factor)
+        p.shift_x = 0.07
+        p.shift_y = -0.04
+        let shown:u64 = 0
+        let clipped:u64 = 0
+        for i in 0i64..1331 {
+            let c = v((i%11-5).to_f64()*2.3,((i/11)%11-5).to_f64()*1.7,(i/121-3).to_f64()*3.1)
+            let r = 0.2+(i%7).to_f64()*0.35
+            let a = project_sphere(p,c,r)
+            assert same(a,project_sphere(view_projection(f),c,r))
+            let q = camera_space(f,c)
+            let w = projected_space(p,c)
+            assert q.x == w.x && q.y == w.y && q.z == w.z
+            assert a.visible == visible(f,c,r)
+            for last in [DetailTier.Hidden,DetailTier.Coarse,DetailTier.Medium,DetailTier.Fine] {
+                let old = mesh_detail(f,c,r,last)
+                let new = sphere_detail(p,c,r,last,.{})
+                assert old.tier == new.tier && old.diameter_px == new.diameter_px && old.near_clipped == new.near_clipped
+                assert old.diameter_px == a.diameter_px && old.near_clipped == a.near_clipped
+            }
+            if a.visible { shown += 1 }
+            if a.near_clipped { clipped += 1 }
+        }
+        assert shown > 100 && shown < 1331 && clipped > 0
+    }
+}
+
+test "diameter follows output height, including fractional scales" {
+    let camera = Camera {eye:v(0.0,0.0,0.0),focal_px:160.0}
+    let c = v(1.0,0.5,9.0)
+    let base = project_sphere(projection(camera,320,180),c,0.5).diameter_px
+    for lines in [540u64,720,768,900,1080,1440] {
+        let p = projection(camera,lines*16/9,lines)
+        let px = project_sphere(p,c,0.5).diameter_px
+        assert std.f64.abs(px-base*lines.to_f64()/180.0) < 0.000000001*px
+    }
+    let p = projection(camera,1366,768)
+    assert std.f64.abs(pixel_scale(p)-4.266666666667) < 0.000000001
+}
+
+test "ultrawide reveals more at the sides without changing size" {
+    let camera = Camera {eye:v(0.0,0.0,0.0),focal_px:160.0}
+    let wide = projection(camera,3440,1440)
+    let normal = projection(camera,2560,1440)
+    // Reference half widths are 215 and 160. At ten metres they are 13.4 and 10 metres.
+    let side = v(12.0,0.0,10.0)
+    assert project_sphere(wide,side,0.5).visible && !project_sphere(normal,side,0.5).visible
+    assert !project_sphere(wide,v(14.5,0.0,10.0),0.5).visible
+    let c = v(4.0,2.0,10.0)
+    assert project_sphere(wide,c,0.5).diameter_px == project_sphere(normal,c,0.5).diameter_px
+    // A tall window narrows the horizontal field and keeps the vertical one.
+    let tall = projection(camera,1080,1440)
+    assert !project_sphere(tall,v(6.0,0.0,10.0),0.5).visible && project_sphere(tall,v(0.0,5.0,10.0),0.5).visible
+}
+
+test "near and far planes clip conservatively" {
+    let p = projection(.{eye:v(0.0,0.0,0.0),near_m:0.25},1280,720)
+    let diagonal = std.f64.sqrt(1280.0*1280.0+720.0*720.0)
+    let touch = project_sphere(p,v(0.0,0.0,0.3),0.1)
+    assert touch.visible && touch.near_clipped && touch.diameter_px == diagonal
+    assert !project_sphere(p,v(0.0,0.0,0.1),0.1).visible
+    let c = v(0.0,0.0,100.0)
+    assert project_sphere(p,c,2.0).visible
+    p.far_m = .Some(99.0)
+    assert project_sphere(p,c,2.0).visible && !project_sphere(p,c,0.5).visible
+    p.far_m = .Some(98.0)
+    assert project_sphere(p,c,2.0).visible
+    p.far_m = .Some(97.99)
+    assert !project_sphere(p,c,2.0).visible
+}
+
+test "shifting the image moves the edge and preserves diameter" {
+    let camera = Camera {eye:v(0.0,0.0,0.0),focal_px:160.0}
+    let p = projection(camera,1280,720)
+    let c = v(-1.0,0.4,8.0)
+    let plain = project_sphere(p,c,0.5)
+    assert !project_sphere(p,v(-9.0,0.0,8.0),0.5).visible
+    p.shift_x = 0.25
+    p.shift_y = 0.1
+    assert std.f64.abs(project_sphere(p,c,0.5).diameter_px-plain.diameter_px) < 0.0000001
+    assert project_sphere(p,v(-9.0,0.0,8.0),0.5).visible && !project_sphere(p,v(7.5,0.0,8.0),0.5).visible
+}
+
+test "invalid cameras, targets and spheres return a zero answer" {
+    let good = projection(.{eye:v(0.0,0.0,0.0)},960,540)
+    let c = v(0.0,0.0,5.0)
+    let nan = std.f64.NAN
+    assert projection_valid(good) && project_sphere(good,c,1.0).visible
+    let bad:Vec<Projection> = []
+    for i in 0u64..12 {
+        let p = good
+        if i == 0 { p.width = 0 }
+        if i == 1 { p.height = 0 }
+        if i == 2 { p.camera.focal_px = 0.0 }
+        if i == 3 { p.camera.focal_px = -1.0 }
+        if i == 4 { p.camera.focal_px = nan }
+        if i == 5 { p.camera.near_m = nan }
+        if i == 6 { p.camera.eye.x = std.f64.INFINITY }
+        if i == 7 { p.forward.z = nan }
+        if i == 8 { p.shift_x = nan }
+        if i == 9 { p.far_m = .Some(nan) }
+        if i == 10 { p.far_m = .Some(0.08) }
+        if i == 11 { p = projection(.{eye:v(0.0,0.0,0.0),yaw:nan},960,540) }
+        bad.push(p)
+    }
+    for p in bad { assert !projection_valid(p) && same(project_sphere(p,c,1.0),.{}) }
+    for r in [0.0f64,-1.0,nan,std.f64.INFINITY] { assert same(project_sphere(good,c,r),.{}) }
+    assert same(project_sphere(good,v(nan,0.0,5.0),1.0),.{}) && same(project_sphere(good,v(0.0,nan,5.0),1.0),.{})
+}
