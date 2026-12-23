@@ -1,13 +1,15 @@
 // The host prepends one #define: PASS_LAND, PASS_NEAR, PASS_SCAN, PASS_CAST, PASS_WATER,
-// PASS_RIDGE, PASS_SKY or PASS_RESOLVE. Every pass uses the kit's two function names.
+// PASS_RIDGE, PASS_SKY, PASS_RESOLVE or one from forest.metal. Every pass uses the kit's two function names.
 #include <metal_stdlib>
 using namespace metal;
 
 struct Frame {
     float4 eye, side, up, forward;      // w: seconds, focal, width, near
     float4 key, color, sun, moon;       // w: exposure, stars, hour, mirrored
-    float4 zenith, horizon, glow;       // w: height, lamp, unused
+    float4 zenith, horizon, glow;       // w: height, lamp, local effects
     float4 castSide, castUp, castDir;   // w: minus the shadow centre
+    float4 motion;                     // horizontal velocity, port and starboard
+    float4 quality;                    // x: projected detail multiplier
 };
 
 constant float EDGE = 1280.f, CAST = 340.f, CAST_DEPTH = 700.f;
@@ -120,28 +122,30 @@ float3 ambient(float3 n, constant Frame &f) {
     return mix(ground,sky,n.y*.5f+.5f);
 }
 
-// The drone carries a headlight, red and green wing lights and a strobe. The
+float3 aircraft(constant Frame &f) {
+    return float3(f.eye.x,f.moon.w > 0.f ? -f.eye.y : f.eye.y,f.eye.z);
+}
+
+// The drone carries a headlight and alternating navigation lights. The
 // lamp sits at the eye, so its own shadows are always hidden from view.
 float3 headlight(float3 p, float3 n, float wrapping, constant Frame &f) {
     float on = f.horizon.w;
     if (on <= .001f) return 0.f;
     float flip = f.moon.w > 0.f ? -1.f : 1.f;
-    float3 e = f.eye.xyz*float3(1.f,flip,1.f), dir = f.forward.xyz*float3(1.f,flip,1.f);
+    float3 e = aircraft(f), dir = f.forward.xyz*float3(1.f,flip,1.f);
     float3 wing = f.side.xyz*float3(1.f,flip,1.f);
     float3 v = p-e;
     float d = length(v);
-    float3 l = v/d;
+    if (d >= 48.f) return 0.f;
+    float3 l = v/max(d,1e-4f);
     float face = saturate((dot(n,-l)+wrapping)/(1.f+wrapping));
     float spot = smoothstep(.79f,.965f,dot(l,normalize(dir-float3(0.f,.07f,0.f))));
     float3 light = float3(1.f,.95f,.86f)*(.72f*spot+.035f)*face/(1.f+d*d*.0045f);
-    float beat = fract(f.eye.w*.8f);
-    float blink = smoothstep(.0f,.04f,beat)*smoothstep(.34f,.18f,beat);
-    float flash = exp(-pow((fract(f.eye.w*.8f+.5f)-.05f)*42.f,2.f))+exp(-pow((fract(f.eye.w*.8f+.5f)-.17f)*42.f,2.f));
-    float near = face/(1.f+d*d*.035f);
+    float near = face*(1.f-smoothstep(5.f,15.f,d))/(1.f+d*d*.040f);
     float lean = dot(l,wing);
-    light += blink*near*(float3(1.f,.05f,.03f)*saturate(.25f-lean)+float3(.03f,1.f,.22f)*saturate(.25f+lean))*.55f;
-    light += flash*near*float3(.8f,.9f,1.f)*.40f;
-    return light*on;
+    light += near*(float3(1.f,.036f,.013f)*f.motion.z*saturate(.35f-lean)
+                  +float3(.018f,1.f,.14f)*f.motion.w*saturate(.35f+lean))*.94f;
+    return light*on*(1.f-smoothstep(32.f,48.f,d));
 }
 
 float3 bump(float3 n, float3 p, float h) {
@@ -211,9 +215,11 @@ float crownLight(depth2d<float> cast, float3 p, float bias, constant Frame &f, f
 }
 
 // ---------------------------------------------------------------- ground
-constant float PATCH = 64.f;
-constant uint PATCH_CELLS = 320u;
+// The host defines RING_CELL, RING_CELLS, RING_LEVELS and NODE_LOD so that
+// engine/ground_rings.blood and this file cannot drift apart.
 
+// One texture holds the survey, the relief tiles with their mips, and the
+// five-metre mesh. relief_atlas in stage.blood lays it out.
 float bedAt(texture2d<float> bed, float2 p) {
     float2 g = clamp((p+EDGE)/5.f,0.f,511.99f);
     uint2 i = uint2(g);
@@ -233,27 +239,57 @@ float smoothBed(texture2d<float> bed, float2 p) {
     return sum;
 }
 
-float2 patchCentre(constant Frame &f) { return floor(f.eye.xz/.8f)*.8f; }
-
-float patchFade(float2 p, constant Frame &f) {
-    float2 d = abs(p-patchCentre(f));
-    return smoothstep(PATCH-4.f,PATCH-18.f,max(d.x,d.y));
+float2 reliefLevel(texture2d<float> bed, float2 p, uint level) {
+    constexpr uint2 home[5] = {uint2(0,520),uint2(520,0),uint2(1036,0),uint2(1296,0),uint2(1428,0)};
+    constexpr uint2 pair[5] = {uint2(1024,0),uint2(1016,0),uint2(0,256),uint2(0,128),uint2(0,64)};
+    float2 g = p/(.4f*float(1u<<level));
+    uint wrapAt = (1024u>>level)-1u;
+    float2 low = floor(g), u = g-low;
+    uint2 i = uint2(int2(low))&wrapAt, k = (i+1u)&wrapAt;
+    float2 sum = 0.f;
+    for (uint c=0; c<2u; ++c) {
+        uint2 o = home[level]+pair[level]*c;
+        sum[c] = mix(mix(bed.read(o+i).x,bed.read(o+uint2(k.x,i.y)).x,u.x),mix(bed.read(o+uint2(i.x,k.y)).x,bed.read(o+k).x,u.x),u.y);
+    }
+    return sum;
 }
 
-// Layered noise in metres: knolls, hummocks, then ruts and clods.
-float roughness(float2 p, float base) {
-    float knoll = (fbm(p*.085f+31.f,3)-.44f)*2.3f;
-    float hummock = 1.f-abs(2.f*noise(p*.31f+8.f)-1.f);
-    float rut = fbm(p*.95f+3.f,3)-.44f;
-    float land = smoothstep(.2f,3.f,base);
-    return (knoll+(hummock*hummock-.35f)*.52f)*land+rut*mix(.16f,.44f,land);
+// Relief to add where the survey reads base. x: knolls, y: ruts.
+float bumpsAt(texture2d<float> bed, float2 p, float base, float lod) {
+    float2 a = abs(p);
+    float inside = 1.f-smoothstep(EDGE-90.f,EDGE-20.f,max(a.x,a.y));
+    if (inside <= 0.f) return 0.f;
+    uint low = uint(clamp(lod,0.f,4.f));
+    float f = clamp(lod,0.f,4.f)-float(low);
+    float2 h = reliefLevel(bed,p,low);
+    if (f > 0.f) h = mix(h,reliefLevel(bed,p,low+1u),f);
+    float dry = smoothstep(.2f,3.f,base);
+    return inside*(h.x*dry+h.y*(.16f+.28f*dry));
 }
 
-float groundAt(texture2d<float> bed, float2 p, constant Frame &f) {
-    float k = patchFade(p,f);
-    if (k <= 0.f) return bedAt(bed,p);
+float groundLod(texture2d<float> bed, float2 p, float lod) {
     float base = smoothBed(bed,p);
-    return mix(bedAt(bed,p),base+roughness(p,base),k);
+    return base+bumpsAt(bed,p,base,lod);
+}
+
+// The ground is a function of the world alone. Frame stays in the signature
+// for its callers, and nothing about the camera is read from it.
+float groundAt(texture2d<float> bed, float2 p, constant Frame &) { return groundLod(bed,p,0.f); }
+
+// The five-metre triangles that take over past the last ring.
+float meshAt(texture2d<float> bed, float2 p) {
+    float2 g = clamp((p+EDGE)/5.f,0.f,511.99f);
+    uint2 i = uint2(g)+uint2(0,1544);
+    float2 u = fract(g);
+    float b = bed.read(i+uint2(1,0)).x, c = bed.read(i+uint2(0,1)).x;
+    if (u.x+u.y < 1.f) { float a = bed.read(i).x; return a+(b-a)*u.x+(c-a)*u.y; }
+    float d = bed.read(i+uint2(1,1)).x;
+    return d+(c-d)*(1.f-u.x)+(b-d)*(1.f-u.y);
+}
+
+float2 ringCentre(constant Frame &f) {
+    float step = RING_CELL*float(1u<<RING_LEVELS);
+    return floor(f.eye.xz/step+.5f)*step;
 }
 
 // ---------------------------------------------------------------- terrain
@@ -303,9 +339,28 @@ float3 soil(texture2d_array<float> scan, texture2d_array<float> relief, Plane q,
     return c*float3(.60f,.555f,.47f)*(.40f+.95f*hollow)*(.62f+.72f*mid);
 }
 
-float3 pebbles(texture2d_array<float> scan, Plane q, float pick) {
-    float3 c = scatter(scan,q,2.4f,5,pick);
-    return mix(float3(grey(c)),c,.72f)*.72f;
+float3 pebbleSample(texture2d_array<float> scan, Plane q, bool normal) {
+    float2 uv = q.p/2.4f, dx = q.x/2.4f, dy = q.y/2.4f;
+    // Strong minification already removes all identifiable stones. Cross
+    // fade to a single filtered tap, including through the water surface.
+    float k = smoothstep(.09f,.22f,min(length(dx),length(dy)));
+    float3 c = 0.f;
+    if (k < 1.f) {
+        auto chart = rakt::tile_chart(uv*1.35f);
+        c = rakt::sample_surface(scan,wrap,5u,uv,dx,dy,chart,normal);
+    }
+    if (k > 0.f) {
+        float3 simple = normal ? float3(0.f,0.f,1.f) : tile(scan,q,2.4f,5u);
+        c = mix(c,simple,k);
+    }
+    return c;
+}
+
+float3 pebbles(texture2d_array<float> scan, Plane q) {
+    float3 c = pebbleSample(scan,q,false);
+    float drift = noise(q.p*.18f+31.f);
+    float3 tint = mix(float3(.84f,.88f,.90f),float3(1.14f,1.05f,.90f),drift);
+    return mix(float3(grey(c)),c,.72f)*.72f*tint;
 }
 #endif
 
@@ -322,11 +377,28 @@ struct Face {
 vertex Face drawWorld(uint id [[vertex_id]], constant Frame &f [[buffer(1)]],
                       texture2d<float> ridge [[texture(0)]], texture2d<float> bed [[texture(1)]],
                       texture2d<float> shelter [[texture(2)]]) {
-    float2 cell = float2(id%(PATCH_CELLS+1u),id/(PATCH_CELLS+1u));
-    float2 q = patchCentre(f)+(cell*2.f/float(PATCH_CELLS)-1.f)*PATCH;
-    float h = groundAt(bed,q,f), e = .4f;
-    float3 n = normalize(float3(groundAt(bed,q-float2(e,0),f)-groundAt(bed,q+float2(e,0),f),2.f*e,
-                                groundAt(bed,q-float2(0,e),f)-groundAt(bed,q+float2(0,e),f)));
+    // ring_vertex in engine/ground_rings.blood is the tested twin of this.
+    constexpr uint row = RING_CELLS+1u;
+    uint ring = id/(row*row), k = id%(row*row);
+    uint2 at = uint2(k%row,k/row);
+    float cell = RING_CELL*float(1u<<ring), half1 = cell*float(RING_CELLS)*.5f;
+    float2 q = ringCentre(f)+(float2(at)-float(RING_CELLS/2u))*cell;
+    float2 away = abs(q-f.eye.xz);
+    float end = half1-.5f*RING_CELL*float(1u<<RING_LEVELS)-cell;
+    float morph = smoothstep(half1*.55f,end,max(away.x,away.y));
+    float lod = float(ring), finish = 0.f;
+    if (ring+1u == RING_LEVELS) finish = morph;
+    else { q -= float2(at&1u)*cell*morph; lod += morph; }
+    float h = groundLod(bed,q,lod);
+    // Normals use one fixed step in the world, so light stays put as well.
+    float e = .5f, soft = max(lod-1.f,0.f);
+    float3 n = normalize(float3(groundLod(bed,q-float2(e,0),soft)-groundLod(bed,q+float2(e,0),soft),2.f*e,
+                                groundLod(bed,q-float2(0,e),soft)-groundLod(bed,q+float2(0,e),soft)));
+    if (finish > 0.f) {
+        h = mix(h,meshAt(bed,q),finish);
+        float3 far = normalize(float3(meshAt(bed,q-float2(5,0))-meshAt(bed,q+float2(5,0)),10.f,meshAt(bed,q-float2(0,5))-meshAt(bed,q+float2(0,5))));
+        n = normalize(mix(n,far,finish));
+    }
     float3 p = float3(q.x,h,q.y);
     float open = shelter.sample(hold,((q+EDGE)/5.f+.5f)/513.f,level(0.f)).x;
     return {project(p,f),p,n,open,ridgeAt(ridge,q)};
@@ -339,9 +411,11 @@ vertex Face drawWorld(uint id [[vertex_id]], device const uint4 *vertices [[buff
     float2 o = (float2((entry.w>>16)&255u,(entry.w>>8)&255u)-128.f)/127.f;
     float3 n = float3(o.x,1.f-abs(o.x)-abs(o.y),o.y);
     if (n.y < 0.f) n.xz = (1.f-abs(n.zx))*select(float2(-1.f),float2(1.f),n.xz >= 0.f);
-    // Sink the coarse ground below the close patch that replaces it.
-    float2 around = abs(p.xz-patchCentre(f));
-    if (f.moon.w <= 0.f && max(around.x,around.y) < PATCH-6.f) p.y -= 30.f;
+    // Sink the five-metre mesh below the rings that replace it. The rings have
+    // already taken its shape where the two overlap.
+    float2 around = abs(p.xz-ringCentre(f));
+    float reach = RING_CELL*float(1u<<(RING_LEVELS-1u))*float(RING_CELLS)*.5f;
+    if (f.moon.w <= 0.f && max(around.x,around.y) < reach-9.f) p.y -= 30.f;
     return {project(p,f),p,normalize(n),float(entry.w&255u)/255.f,ridgeAt(ridge,p.xz)};
 }
 #endif
@@ -442,10 +516,10 @@ fragment float4 recordSurface(Face in [[stage_in]], constant Frame &f [[buffer(1
     // Shore: dry pebbles, then a dark wet band that matches the water's bed.
     float wet = 0.f;
     if (beach > .01f) {
-        base = mix(base,pebbles(scan,flatland,pick),beach);
+        base = mix(base,pebbles(scan,flatland),beach);
         if (!glass) {
-            float2 stones = tangent(relief,flatland,2.4f,5);
-            n = normalize(mix(n,normalize(flat+float3(stones.x,0.f,-stones.y)*.8f*mid),beach));
+            float2 stones = pebbleSample(relief,flatland,true).xy;
+            n = normalize(mix(n,normalize(flat+float3(stones.x,0.f,stones.y)*.8f*mid),beach));
         }
         wet = smoothstep(.34f+.16f*noise(p.xz*1.1f),.04f,p.y);
         base *= 1.f-.55f*wet;
@@ -468,9 +542,34 @@ fragment float4 recordSurface(Face in [[stage_in]], constant Frame &f [[buffer(1
 #endif
 
 // ---------------------------------------------------------------- scans
-#if defined(PASS_SCAN) || defined(PASS_CAST)
-struct Item { packed_float3 place; float scale, yaw, stretch, tint, open; };
+struct Item { packed_float3 place; float scale, yaw, stretch, tint, open; float4 sphere, bands; };
 struct Point3 { packed_float3 place; uint word; uint normal; packed_float2 uv; uint spare; };
+
+// Complementary thresholds: a pixel shows the old mesh or the new, never both.
+bool dissolved(float fade, float2 pixel) {
+    if (fade == 0.f) return false;
+    float k = fract(52.9829189f*fract(dot(floor(pixel),float2(.06711056f,.00583715f))));
+    return fade > 0.f ? k > fade : k <= -fade;
+}
+
+// detail_mix from engine/detail.blood, evaluated for this frame's camera. The
+// list says which of a pair this is. Size alone says how much of it to show.
+float meshFade(uint word, Item it, constant Frame &f) {
+    if ((word&0x40000000u) == 0u) return 0.f;
+    float size = f.quality.x*f.side.w*f.zenith.w/90.f*it.sphere.w/max(length(it.sphere.xyz-f.eye.xyz),it.sphere.w);
+    float2 band = word&0x20000000u ? it.bands.zw : it.bands.xy;
+    float w = smoothstep(band.x,band.y,size);
+    return word&0x80000000u ? -w : max(w,.0001f);
+}
+
+// Keep the same share of texels at every mip so distant crowns stay full.
+float coverage(texture2d_array<float> skin, float2 uv, thread float4 &c) {
+    c = skin.sample(wrap,uv,0u);
+    float level = max(0.f,skin.calculate_clamped_lod(wrap,uv));
+    return c.a*(1.f+.42f*level);
+}
+
+#if defined(PASS_SCAN) || defined(PASS_CAST)
 struct Leaf {
     float4 clip [[position]];
     float3 point;
@@ -483,13 +582,6 @@ struct Leaf {
     uint material [[flat]];
     float fade [[flat]];
 };
-
-// Complementary thresholds: a pixel shows the old mesh or the new, never both.
-bool dissolved(float fade, float2 pixel) {
-    if (fade == 0.f) return false;
-    float k = fract(52.9829189f*fract(dot(floor(pixel),float2(.06711056f,.00583715f))));
-    return fade > 0.f ? k > fade : k <= -fade;
-}
 
 vertex Leaf drawWorld(uint id [[vertex_id]], uint slot [[instance_id]],
         device const Point3 *mesh [[buffer(0)]], constant Frame &f [[buffer(1)]],
@@ -514,10 +606,18 @@ vertex Leaf drawWorld(uint id [[vertex_id]], uint slot [[instance_id]],
         if (material == 7u) q.xz += .035f*float(v.word&255u)/255.f*float2(1.f,.7f)*(sin(f.eye.w*1.7f+base.x*.35f+base.z*.3f)+.5f*sin(f.eye.w*3.9f+base.x*1.3f));
         else if (leafy) q.y += .030f*sin(f.eye.w*2.1f+q.x*1.7f+q.z*1.3f+base.x);
     }
-    // Stand on the noise-displaced ground wherever the close patch is drawn.
-    // Grass follows it blade by blade.
-    float2 foothold = material == 7u ? base.xz+q.xz : base.xz;
-    if (patchFade(base.xz,f) > 0.f) base.y += groundAt(bed,foothold,f)-bedAt(bed,base.xz);
+    // Everything is planted on the fixed ground already. Grass also follows it
+    // from blade to blade.
+    if (material == 7u) base.y += groundAt(bed,base.xz+q.xz,f)-groundAt(bed,base.xz,f);
+    if (f.glow.w > 0.f && (material == 7u || material == 5u)) {
+        float4 flow = rakt::wash(base-aircraft(f),f.motion.xy,8.f,8.f,.24f);
+        if (flow.z > 0.f) {
+            float tip = material == 7u ? float(v.word&255u)/255.f : smoothstep(.02f,.68f,q.y);
+            float flex = tip*min(max(q.y,0.f),.48f)*(.48f+.08f*sin(f.eye.w*14.f+base.x*3.f+base.z));
+            q.xz += flow.xy*flex;
+            q.y -= flow.z*flex*.31f;
+        }
+    }
     float3 p = base+q;
     Leaf out;
 #if defined(PASS_CAST)
@@ -534,19 +634,8 @@ vertex Leaf drawWorld(uint id [[vertex_id]], uint slot [[instance_id]],
     out.tint = it.tint;
     out.lift = q.y;
     out.material = material;
-    out.fade = 0.f;
-    if (word&0x40000000u) {
-        float age = fmod(floor(f.eye.w*30.f)-float((word>>20)&1023u)+2048.f,1024.f)/24.f;
-        out.fade = clamp(age,.001f,1.f)*(word&0x80000000u ? -1.f : 1.f);
-    }
+    out.fade = meshFade(word,it,f);
     return out;
-}
-
-// Keep the same share of texels at every mip so distant crowns stay full.
-float coverage(texture2d_array<float> skin, float2 uv, thread float4 &c) {
-    c = skin.sample(wrap,uv,0u);
-    float level = max(0.f,skin.calculate_clamped_lod(wrap,uv));
-    return c.a*(1.f+.42f*level);
 }
 
 #if defined(PASS_CAST)
@@ -691,6 +780,19 @@ fragment float4 recordSurface(Sheet in [[stage_in]], constant Frame &f [[buffer(
     n = normalize(n+float3(toward.x,0.f,toward.y)*.16f*cos(run_up)*swell*shoal);
     n = normalize(float3(n.x*(.55f+.45f*calm),n.y,n.z*(.55f+.45f*calm)));
 
+    // Surface normal perturbation only. Preserve shoreline and water depth.
+    float churn = 0.f;
+    float4 flow = rakt::wash(p-aircraft(f),f.motion.xy,9.f,7.f,.32f);
+    if (f.glow.w > 0.f && flow.z > 0.f) {
+        float breakup = noise(p.xz*2.7f+t*.6f);
+        float ring = flow.w*9.f-t*9.4f+breakup*2.6f;
+        float fade = smoothstep(.03f,.40f,depth)*(1.f-smoothstep(.07f,.26f,foot));
+        float2 slope = flow.xy*(.09f*cos(ring)+.028f*sin(ring*2.2f+breakup*4.f));
+        n = normalize(n+float3(slope.x,0.f,slope.y)*fade);
+        float spray = noise(p.xz*29.f-flow.xy*1.8f+t*.8f);
+        float bubbles = mix(.35f,smoothstep(.35f,.76f,spray),1.f-smoothstep(.01f,.04f,foot));
+        churn = fade*flow.z*smoothstep(.3f,.86f,breakup)*smoothstep(.16f,.96f,sin(ring))*bubbles;
+    }
     float sun = ridgeAt(ridge,p.xz)*crownLight(cast,p,.8f,f,in.clip.xy);
     float3 light = f.color.xyz*sun;
 
@@ -700,7 +802,8 @@ fragment float4 recordSurface(Sheet in [[stage_in]], constant Frame &f [[buffer(
     float run = depth/max(-down.y,.25f);
     float2 q = p.xz+down.xz*run;
     float web = pow(1.f-abs(2.f*noise(q*.9f+t*.35f)-1.f),3.f)*pow(1.f-abs(2.f*noise(q*1.15f-t*.28f+5.f)-1.f),2.f);
-    float3 stones = depth > 14.f ? float3(0.f) : pebbles(scan,Plane{q,dfdx(p.xz),dfdy(p.xz)},noise(q*.071f+3.f))*.55f;
+    Plane refracted = {q,dfdx(q),dfdy(q)};
+    float3 stones = depth > 14.f ? float3(0.f) : pebbles(scan,refracted)*.55f;
     float3 torch = headlight(p,float3(0,1,0),.6f,f);
     float3 floorLit = stones*(torch*1.6f+light*max(f.key.y,0.f)*(.42f+2.1f*web*exp(-depth*.35f))+ambient(float3(0,1,0),f)*.8f);
     float3 loss = exp(-(run+depth*.6f)*float3(.36f,.165f,.160f));
@@ -747,6 +850,7 @@ fragment float4 recordSurface(Sheet in [[stage_in]], constant Frame &f [[buffer(
     float lip = smoothstep(.105f,.0f,depth)*(.35f+.65f*swell);
     float crest = smoothstep(.62f,.98f,swell)*smoothstep(.85f,.08f,depth)*.55f;
     float foam = saturate((lip+crest)*lace*broken*1.25f+lip*lip*.16f*broken)*inside*shoal;
+    foam = saturate(foam+churn*(.4f+.6f*lace)*.41f);
     float4 lake = develop(haze(color,p,f),f,in.clip.xy);
     // The last centimetres are clear, so the wet stones below show through.
     lake = mix(under,lake,mix(1.f,smoothstep(0.f,.17f,depth),inside));
