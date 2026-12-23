@@ -66,3 +66,20 @@ ffmpeg -hide_banner -loglevel error -y -framerate 30 -i prism-results/orbit-%d.p
 ```
 
 This initial interface supports one resident indexed mesh per renderer and a caller-supplied shader. For multiple materials, pass a material ID per vertex. Streaming scene chunks, skinned characters and a sustained live benchmark remain in [#3](https://github.com/notakshayp/rakt/issues/3).
+
+## Two frames in flight (experimental)
+
+The older pinned example above uses blocking draws. To try [#11](https://github.com/notakshayp/rakt/issues/11), use a checkout containing this section and substitute `rev=$(git rev-parse HEAD)` in the export. Record that SHA. Before signing, run the following in the staged workspace.
+
+```sh
+echo yes > Prism.app/Contents/Resources/queue.txt
+```
+
+After launch check `report.json` for success, then read `"$root/prism-results/queue.json"` from the same fresh export. Expect 240 ordered completions. The `timed` count excludes unavailable GPU timestamps. Prism first replaces the mesh and resizes with one uncollected submission, checks refusal of a third draw, drains both and compares a fresh blocking capture against the original second pose. This checks recovery of the blocking path. It does not compare displayed frames or measure presentation latency. Omit the marker for the original synchronous orbit.
+
+- Call `queue_indexed(mut g,cam,seconds,id)` on the window thread with a nonzero ID unique among outstanding draws. Empty error means committed. Acquiring a drawable can still block. At two outstanding draws the call returns `queue_full` before drawable acquisition. Collect one before retrying.
+- `pending_indexed(g)` counts uncollected submissions, including finished ones. Call `collect_indexed(mut g,false)` to poll the oldest or pass `true` to wait. ID zero with `pending` or `empty_queue` consumes nothing. A nonzero ID retires that draw, including on `command_failed`. Successful results include `gpu_us` (zero if unavailable).
+- Each draw copies camera data. Uploads copy caller bytes into new buffers that the standard Metal command buffer retains for execution. Reuse caller storage after upload. Two alternating depth targets follow actual drawable sizes on reuse. During queued drawing, `g.main` is the next slot. Use a fresh autorelease pool per frame. The additional Objective-C selector is `retain` for the command buffer across pools, balanced by release at collection.
+- Collect until empty before blocking presentation or capture. With outstanding work these return `frames_pending` or empty bytes respectively. Shutdown waits and releases uncollected commands but discards their results. Collect explicitly to observe failures.
+
+Run `blood test -k 'indexed queue'` for deterministic queue state tests with simulated command status. A graphical Apple Silicon run is required to test the native lifetime and timing behavior.
