@@ -1,9 +1,10 @@
 namespace alpine_scans
 
-/// Two selectors need signatures the kit does not declare. Both pass eight
-/// integer or pointer arguments, which arm64 carries in registers.
+/// Three selectors need signatures the kit does not declare. All pass at most
+/// eight integer or pointer arguments, which arm64 carries in registers.
 pub extern service Batch {
     fn instanced(obj:u64,selector:u64,primitive:u64,count:u64,format:u64,buffer:u64,offset:u64,instances:u64) = "objc_msgSend"
+    fn quads(obj:u64,selector:u64,primitive:u64,start:u64,count:u64,instances:u64) = "objc_msgSend"
     fn row(obj:u64,selector:u64,mut area:rakt.mac.MetalRegion,level:u64,slice:u64,texels:[u8],image:u64) = "objc_msgSend"
 }
 
@@ -26,6 +27,8 @@ pub struct Stage {
     pub sky:rakt.mac.Renderer
     pub ridge:rakt.mac.Renderer
     pub resolve:rakt.mac.Renderer
+    pub tree:rakt.mac.Renderer
+    pub tree_cast:rakt.mac.Renderer
     /// Owned Metal objects, released together by close_stage.
     pub owned:Vec<u64>
     pub mesh:u64 = 0
@@ -44,8 +47,12 @@ pub struct Stage {
     pub mirror:rakt.mac.Surface = .{}
     pub shade:rakt.mac.Surface = .{}
     pub relief_shade:rakt.mac.Surface = .{}
-    /// Triangles for the ground close to the camera. The shader places them.
+    /// Fixed triangle list for the ground rings. The shader places them.
     pub patch:u64 = 0
+    pub patch_count:u64 = 0
+    /// Colour and shape of each fir from eighty directions.
+    pub looks:u64 = 0
+    pub forms:u64 = 0
     pub gpu_us:u64 = 0
 }
 
@@ -63,13 +70,15 @@ pub struct Loads {
 pub struct Moment { pub camera:rakt.spatial.Camera, pub roll:f64, pub seconds:f64, pub hour:f64, pub canopy:f64, pub center:rakt.spatial.Point }
 
 pub fn new_stage() -> Stage {
-    .{land:.{},scan:.{},cast:.{},water:.{},near:.{},sky:.{},ridge:.{},resolve:.{},owned:[]}
+    .{land:.{},scan:.{},cast:.{},water:.{},near:.{},sky:.{},ridge:.{},resolve:.{},tree:.{},tree_cast:.{},owned:[]}
 }
 
 pub fn close_stage(mut s:Stage) needs { rakt.mac.Cocoa } {
     for o in s.owned { rakt.mac.drop_object(o) }
     s.owned = []
     rakt.mac.shutdown(mut s.resolve)
+    rakt.mac.shutdown(mut s.tree_cast)
+    rakt.mac.shutdown(mut s.tree)
     rakt.mac.shutdown(mut s.near)
     rakt.mac.shutdown(mut s.ridge)
     rakt.mac.shutdown(mut s.sky)
@@ -118,15 +127,18 @@ priv fn picture(mut s:Stage,format:u64,w:u64,h:u64,layers:u64,mips:bool,bytes:st
             Batch.row(t,put_row,mut area,0,layer,data[at..at+w*4],0)
         }
     }
-    if mips {
-        let cmd = rakt.mac.Cocoa.send(s.land.queue,rakt.mac.Cocoa.sel(c"commandBuffer"))
-        let e = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"blitCommandEncoder"))
-        let _ = rakt.mac.Cocoa.one(e,rakt.mac.Cocoa.sel(c"generateMipmapsForTexture:"),t)
-        let _ = rakt.mac.Cocoa.send(e,rakt.mac.Cocoa.sel(c"endEncoding"))
-        let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"commit"))
-        let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"waitUntilCompleted"))
-    }
+    if mips { shrink(s,t) }
     own(mut s,t)
+}
+
+/// Fill every smaller mip from the first level.
+priv fn shrink(s:Stage,t:u64) needs { rakt.mac.Cocoa } {
+    let cmd = rakt.mac.Cocoa.send(s.land.queue,rakt.mac.Cocoa.sel(c"commandBuffer"))
+    let e = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"blitCommandEncoder"))
+    let _ = rakt.mac.Cocoa.one(e,rakt.mac.Cocoa.sel(c"generateMipmapsForTexture:"),t)
+    let _ = rakt.mac.Cocoa.send(e,rakt.mac.Cocoa.sel(c"endEncoding"))
+    let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"commit"))
+    let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"waitUntilCompleted"))
 }
 
 priv fn target(mut s:Stage,w:u64,h:u64) -> rakt.mac.Surface needs { rakt.mac.Cocoa } {
@@ -137,18 +149,39 @@ priv fn target(mut s:Stage,w:u64,h:u64) -> rakt.mac.Surface needs { rakt.mac.Coc
     .{color:c,depth:d,width:w,height:h}
 }
 
-/// A 128 m square of 40 cm cells that follows the camera. Its shape comes from
-/// the surveyed heights plus noise in the shader, so it needs no vertices.
-pub const PATCH_CELLS:u64 = 320
+/// 0.4 m ground out to 64 m, 0.8 m to 128 m and 1.6 m to 256 m.
+pub fn rings() -> rakt.spatial.RingPolicy { .{cell_m:0.4,cells:320,levels:3} }
 
-priv fn patch_indices() -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(PATCH_CELLS*PATCH_CELLS*24)
-    let row = PATCH_CELLS+1
-    for j in 0..PATCH_CELLS { for i in 0..PATCH_CELLS {
-        let a = j*row+i
-        for k in [a,a+row,a+1,a+1,a+row,a+row+1] { b.push_u32_le(k.to_u32()) }
+/// Constants the shader shares with the engine's ring and relief code.
+pub fn shader_constants() -> str {
+    let p = rings()
+    "#define RING_CELL ${p.cell_m}f\n#define RING_CELLS ${p.cells}u\n#define RING_LEVELS ${p.levels}u\n#define NODE_LOD ${NODE_LOD}f\n"
+}
+
+/// Survey, relief tiles with mips and mesh corners in one float texture, so
+/// every shader that reads the ground needs a single binding.
+const ATLAS_W:u64 = 2048
+const ATLAS_H:u64 = 2057
+
+priv fn relief_atlas(land:Land) -> std.bytes.Bytes {
+    let cells:Vec<f64> = Vec.filled<f64>(ATLAS_W*ATLAS_H,0.0)
+    for j in 0..SIDE { for i in 0..SIDE {
+        cells[j*ATLAS_W+i] = land.height[j*SIDE+i]
+        cells[(j+1544)*ATLAS_W+i] = land.nodes[j*SIDE+i]
     } }
-    b
+    let home = [[0u64,520],[520,0],[1036,0],[1296,0],[1428,0]]
+    let pair = [[1024u64,0],[1016,0],[0,256],[0,128],[0,64]]
+    let n = RELIEF
+    for l in 0u64..5 {
+        for j in 0..n { for i in 0..n {
+            cells[(home[l][1]+j)*ATLAS_W+home[l][0]+i] = land.knolls.levels[l][j*n+i]
+            cells[(home[l][1]+pair[l][1]+j)*ATLAS_W+home[l][0]+pair[l][0]+i] = land.ruts.levels[l][j*n+i]
+        } }
+        n = n/2
+    }
+    let out = std.bytes.Bytes.with_capacity(ATLAS_W*ATLAS_H*4)
+    for h in cells { out.push_u32_le(std.f32.to_bits(h.to_f32())) }
+    out
 }
 
 /// The far height field at 12.5 m, plus its normals for lighting.
@@ -172,9 +205,10 @@ priv fn far_field() -> (std.bytes.Bytes,std.bytes.Bytes) {
     (tall,normals)
 }
 
-/// Compile the eight materials and move all static data to the GPU.
-pub fn open_stage(mut s:Stage,w:World,shader:str,assets:str) -> str needs { rakt.mac.Cocoa,Batch,std.sys.Fs } {
-    if shader.is_empty() { return "missing_shader" }
+/// Compile the ten materials and move all static data to the GPU.
+pub fn open_stage(mut s:Stage,w:World,source:str,assets:str) -> str needs { rakt.mac.Cocoa,Batch,std.sys.Fs } {
+    if source.is_empty() { return "missing_shader" }
+    let shader = "${shader_constants()}$source"
     let error = rakt.mac.open_indexed(mut s.land,"#define PASS_LAND 1\n$shader")
     if error.is_empty() { error = rakt.mac.open_indexed(mut s.scan,"#define PASS_SCAN 1\n$shader") }
     if error.is_empty() { error = rakt.mac.open_indexed(mut s.cast,"#define PASS_CAST 1\n$shader") }
@@ -183,6 +217,8 @@ pub fn open_stage(mut s:Stage,w:World,shader:str,assets:str) -> str needs { rakt
     if error.is_empty() { error = rakt.mac.open_indexed(mut s.near,"#define PASS_NEAR 1\n$shader") }
     if error.is_empty() { error = rakt.mac.open_indexed(mut s.ridge,"#define PASS_RIDGE 1\n$shader") }
     if error.is_empty() { error = rakt.mac.open_indexed(mut s.resolve,"#define PASS_RESOLVE 1\n$shader") }
+    if error.is_empty() { error = rakt.mac.open_indexed(mut s.tree,"#define PASS_TREE 1\n$shader") }
+    if error.is_empty() { error = rakt.mac.open_indexed(mut s.tree_cast,"#define PASS_TREE_CAST 1\n$shader") }
     if !error.is_empty() { return error }
     let files:Vec<std.bytes.Bytes> = []
     for name in ["ground","ground-bumps","skin","skin-bumps"] {
@@ -196,10 +232,10 @@ pub fn open_stage(mut s:Stage,w:World,shader:str,assets:str) -> str needs { rakt
     let (tall,normals) = far_field()
     s.tall = picture(mut s,55,1024,1024,0,false,tall)
     s.slopes = picture(mut s,70,1024,1024,0,true,normals)
-    let near = std.bytes.Bytes.with_capacity(SIDE*SIDE*4)
-    for h in w.land.height { near.push_u32_le(std.f32.to_bits(h.to_f32())) }
-    s.bed = picture(mut s,55,SIDE,SIDE,0,false,near)
-    s.patch = own(mut s,upload(device,patch_indices()))
+    s.bed = picture(mut s,55,ATLAS_W,ATLAS_H,0,false,relief_atlas(w.land))
+    let ring_ids = rakt.spatial.ring_indices(rings())
+    s.patch_count = ring_ids.len()/4
+    s.patch = own(mut s,upload(device,ring_ids))
     let shelter = std.bytes.Bytes.with_capacity(SIDE*SIDE*4)
     for h in w.land.light { shelter.push_u32_le(std.f64.clamp(h*255.0,0.0,255.0).to_u32()|0xff000000) }
     s.shelter = picture(mut s,70,SIDE,SIDE,0,false,shelter)
@@ -211,7 +247,7 @@ pub fn open_stage(mut s:Stage,w:World,shader:str,assets:str) -> str needs { rakt
     s.relief_shade = target(mut s,640,640)
     s.shade = target(mut s,CAST_SIZE,CAST_SIZE)
     for o in s.owned { if o == 0 { return "stage_resource" } }
-    ""
+    bake_firs(mut s,w,shader)
 }
 
 /// The mirror references the uploaded terrain vertices and swaps indices only.
@@ -255,6 +291,10 @@ priv fn frame_record(p:rakt.spatial.Projection,m:Moment,mirror:bool) -> std.byte
 }
 
 priv fn begin_pass(cmd:u64,color:u64,depth:u64,r:rakt.mac.Renderer,frame:u64) -> u64 needs { rakt.mac.Cocoa } {
+    begin_layer(cmd,color,0,depth,r,frame)
+}
+
+priv fn begin_layer(cmd:u64,color:u64,layer:u64,depth:u64,r:rakt.mac.Renderer,frame:u64) -> u64 needs { rakt.mac.Cocoa } {
     let pass = rakt.mac.Cocoa.send(rakt.mac.Cocoa.cls(c"MTLRenderPassDescriptor"),rakt.mac.Cocoa.sel(c"renderPassDescriptor"))
     let output = rakt.mac.attachment(pass)
     let z = rakt.mac.Cocoa.send(pass,rakt.mac.Cocoa.sel(c"depthAttachment"))
@@ -263,6 +303,7 @@ priv fn begin_pass(cmd:u64,color:u64,depth:u64,r:rakt.mac.Renderer,frame:u64) ->
         let _ = rakt.mac.Cocoa.one(a,rakt.mac.Cocoa.sel(c"setLoadAction:"),2)
         let _ = rakt.mac.Cocoa.one(a,rakt.mac.Cocoa.sel(c"setStoreAction:"),1)
     }
+    if layer > 0 { let _ = rakt.mac.Cocoa.one(output,rakt.mac.Cocoa.sel(c"setSlice:"),layer) }
     rakt.mac.Cocoa.depth_value(z,rakt.mac.Cocoa.sel(c"setClearDepth:"),0.0)
     let e = rakt.mac.Cocoa.one(cmd,rakt.mac.Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),pass)
     if e != 0 {
@@ -290,7 +331,8 @@ priv fn cover(e:u64,vertices:u64) needs { rakt.mac.Cocoa } {
     let _ = rakt.mac.Cocoa.three(e,rakt.mac.Cocoa.sel(c"drawPrimitives:vertexStart:vertexCount:"),3,0,vertices)
 }
 
-/// One instanced draw for each model and tier that has members.
+/// One instanced draw for each model and tier that has members. Coarse firs
+/// are cards and belong to draw_cards.
 priv fn draw_scans(e:u64,s:Stage,w:World,g:Groups,ids:u64) needs { rakt.mac.Cocoa,Batch } {
     if ids == 0 { return }
     buffer_at(e,s.mesh,0,0)
@@ -300,10 +342,25 @@ priv fn draw_scans(e:u64,s:Stage,w:World,g:Groups,ids:u64) needs { rakt.mac.Coco
     let shift = rakt.mac.Cocoa.sel(c"setVertexBuffer:offset:atIndex:")
     for k in 0..g.at.len()-1 {
         let n = g.at[k+1]-g.at[k]
-        if n == 0 { continue }
+        if n == 0 || (k < FIRS*3 && k%3 == 0) { continue }
         let m = w.scans.models[k/3]
         let _ = rakt.mac.Cocoa.three(e,shift,ids,g.at[k]*4,3)
         Batch.instanced(e,call,3,m.count[k%3],1,s.mesh_ids,m.start[k%3]*4,n)
+    }
+}
+
+/// Two triangles for each distant fir, or for each fir's shadow.
+priv fn draw_cards(e:u64,s:Stage,g:Groups,ids:u64) needs { rakt.mac.Cocoa,Batch } {
+    if ids == 0 { return }
+    buffer_at(e,s.items,0,2)
+    buffer_at(e,ids,0,3)
+    image_at(e,s.looks,0)
+    image_at(e,s.forms,1)
+    for m in 0..FIRS {
+        let n = g.at[m*3+1]-g.at[m*3]
+        if n == 0 { continue }
+        let _ = rakt.mac.Cocoa.three(e,rakt.mac.Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),ids,g.at[m*3]*4,3)
+        Batch.quads(e,rakt.mac.Cocoa.sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:"),3,0,6,n)
     }
 }
 
@@ -321,7 +378,7 @@ priv fn draw_world(e:u64,s:Stage,w:World,ground:u64,count_of:u64,g:Groups,ids:u6
     if lake {
         material(e,s.near)
         let _ = rakt.mac.Cocoa.two(e,vertex_image,s.shelter,2)
-        rakt.mac.Cocoa.indexed_draw(e,rakt.mac.Cocoa.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),3,PATCH_CELLS*PATCH_CELLS*6,1,s.patch,0)
+        rakt.mac.Cocoa.indexed_draw(e,rakt.mac.Cocoa.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),3,s.patch_count,1,s.patch,0)
     }
     material(e,s.scan)
     image_at(e,s.skin,0)
@@ -329,6 +386,8 @@ priv fn draw_world(e:u64,s:Stage,w:World,ground:u64,count_of:u64,g:Groups,ids:u6
     image_at(e,s.ground,2)
     image_at(e,s.ground_bumps,4)
     draw_scans(e,s,w,g,ids)
+    material(e,s.tree)
+    draw_cards(e,s,g,ids)
     if lake {
         material(e,s.water)
         image_at(e,s.ground,0)
@@ -367,6 +426,8 @@ pub fn draw_stage(mut s:Stage,w:World,l:Loads,main:Groups,mirror:Groups,casters:
     let _ = rakt.mac.Cocoa.two(shade,rakt.mac.Cocoa.sel(c"setVertexTexture:atIndex:"),s.bed,1)
     image_at(shade,s.skin,0)
     draw_scans(shade,s,w,casters,l.cast_ids)
+    material(shade,s.tree_cast)
+    draw_cards(shade,s,casters,l.cast_ids)
     let _ = rakt.mac.Cocoa.send(shade,rakt.mac.Cocoa.sel(c"endEncoding"))
     let back = begin_pass(cmd,s.mirror.color,s.mirror.depth,s.land,glass)
     if back == 0 { return "mirror_encoder" }

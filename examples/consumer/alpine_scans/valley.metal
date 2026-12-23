@@ -1,5 +1,5 @@
 // The host prepends one #define: PASS_LAND, PASS_NEAR, PASS_SCAN, PASS_CAST, PASS_WATER,
-// PASS_RIDGE, PASS_SKY or PASS_RESOLVE. Every pass uses the kit's two function names.
+// PASS_RIDGE, PASS_SKY, PASS_RESOLVE or one from forest.metal. Every pass uses the kit's two function names.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -211,9 +211,11 @@ float crownLight(depth2d<float> cast, float3 p, float bias, constant Frame &f, f
 }
 
 // ---------------------------------------------------------------- ground
-constant float PATCH = 64.f;
-constant uint PATCH_CELLS = 320u;
+// The host defines RING_CELL, RING_CELLS, RING_LEVELS and NODE_LOD so that
+// engine/ground_rings.blood and this file cannot drift apart.
 
+// One texture holds the survey, the relief tiles with their mips, and the
+// five-metre mesh. relief_atlas in stage.blood lays it out.
 float bedAt(texture2d<float> bed, float2 p) {
     float2 g = clamp((p+EDGE)/5.f,0.f,511.99f);
     uint2 i = uint2(g);
@@ -233,27 +235,57 @@ float smoothBed(texture2d<float> bed, float2 p) {
     return sum;
 }
 
-float2 patchCentre(constant Frame &f) { return floor(f.eye.xz/.8f)*.8f; }
-
-float patchFade(float2 p, constant Frame &f) {
-    float2 d = abs(p-patchCentre(f));
-    return smoothstep(PATCH-4.f,PATCH-18.f,max(d.x,d.y));
+float2 reliefLevel(texture2d<float> bed, float2 p, uint level) {
+    constexpr uint2 home[5] = {uint2(0,520),uint2(520,0),uint2(1036,0),uint2(1296,0),uint2(1428,0)};
+    constexpr uint2 pair[5] = {uint2(1024,0),uint2(1016,0),uint2(0,256),uint2(0,128),uint2(0,64)};
+    float2 g = p/(.4f*float(1u<<level));
+    uint wrapAt = (1024u>>level)-1u;
+    float2 low = floor(g), u = g-low;
+    uint2 i = uint2(int2(low))&wrapAt, k = (i+1u)&wrapAt;
+    float2 sum = 0.f;
+    for (uint c=0; c<2u; ++c) {
+        uint2 o = home[level]+pair[level]*c;
+        sum[c] = mix(mix(bed.read(o+i).x,bed.read(o+uint2(k.x,i.y)).x,u.x),mix(bed.read(o+uint2(i.x,k.y)).x,bed.read(o+k).x,u.x),u.y);
+    }
+    return sum;
 }
 
-// Layered noise in metres: knolls, hummocks, then ruts and clods.
-float roughness(float2 p, float base) {
-    float knoll = (fbm(p*.085f+31.f,3)-.44f)*2.3f;
-    float hummock = 1.f-abs(2.f*noise(p*.31f+8.f)-1.f);
-    float rut = fbm(p*.95f+3.f,3)-.44f;
-    float land = smoothstep(.2f,3.f,base);
-    return (knoll+(hummock*hummock-.35f)*.52f)*land+rut*mix(.16f,.44f,land);
+// Relief to add where the survey reads base. x: knolls, y: ruts.
+float bumpsAt(texture2d<float> bed, float2 p, float base, float lod) {
+    float2 a = abs(p);
+    float inside = 1.f-smoothstep(EDGE-90.f,EDGE-20.f,max(a.x,a.y));
+    if (inside <= 0.f) return 0.f;
+    uint low = uint(clamp(lod,0.f,4.f));
+    float f = clamp(lod,0.f,4.f)-float(low);
+    float2 h = reliefLevel(bed,p,low);
+    if (f > 0.f) h = mix(h,reliefLevel(bed,p,low+1u),f);
+    float dry = smoothstep(.2f,3.f,base);
+    return inside*(h.x*dry+h.y*(.16f+.28f*dry));
 }
 
-float groundAt(texture2d<float> bed, float2 p, constant Frame &f) {
-    float k = patchFade(p,f);
-    if (k <= 0.f) return bedAt(bed,p);
+float groundLod(texture2d<float> bed, float2 p, float lod) {
     float base = smoothBed(bed,p);
-    return mix(bedAt(bed,p),base+roughness(p,base),k);
+    return base+bumpsAt(bed,p,base,lod);
+}
+
+// The ground is a function of the world alone. Frame stays in the signature
+// for its callers, and nothing about the camera is read from it.
+float groundAt(texture2d<float> bed, float2 p, constant Frame &) { return groundLod(bed,p,0.f); }
+
+// The five-metre triangles that take over past the last ring.
+float meshAt(texture2d<float> bed, float2 p) {
+    float2 g = clamp((p+EDGE)/5.f,0.f,511.99f);
+    uint2 i = uint2(g)+uint2(0,1544);
+    float2 u = fract(g);
+    float b = bed.read(i+uint2(1,0)).x, c = bed.read(i+uint2(0,1)).x;
+    if (u.x+u.y < 1.f) { float a = bed.read(i).x; return a+(b-a)*u.x+(c-a)*u.y; }
+    float d = bed.read(i+uint2(1,1)).x;
+    return d+(c-d)*(1.f-u.x)+(b-d)*(1.f-u.y);
+}
+
+float2 ringCentre(constant Frame &f) {
+    float step = RING_CELL*float(1u<<RING_LEVELS);
+    return floor(f.eye.xz/step+.5f)*step;
 }
 
 // ---------------------------------------------------------------- terrain
@@ -322,11 +354,28 @@ struct Face {
 vertex Face drawWorld(uint id [[vertex_id]], constant Frame &f [[buffer(1)]],
                       texture2d<float> ridge [[texture(0)]], texture2d<float> bed [[texture(1)]],
                       texture2d<float> shelter [[texture(2)]]) {
-    float2 cell = float2(id%(PATCH_CELLS+1u),id/(PATCH_CELLS+1u));
-    float2 q = patchCentre(f)+(cell*2.f/float(PATCH_CELLS)-1.f)*PATCH;
-    float h = groundAt(bed,q,f), e = .4f;
-    float3 n = normalize(float3(groundAt(bed,q-float2(e,0),f)-groundAt(bed,q+float2(e,0),f),2.f*e,
-                                groundAt(bed,q-float2(0,e),f)-groundAt(bed,q+float2(0,e),f)));
+    // ring_vertex in engine/ground_rings.blood is the tested twin of this.
+    constexpr uint row = RING_CELLS+1u;
+    uint ring = id/(row*row), k = id%(row*row);
+    uint2 at = uint2(k%row,k/row);
+    float cell = RING_CELL*float(1u<<ring), half1 = cell*float(RING_CELLS)*.5f;
+    float2 q = ringCentre(f)+(float2(at)-float(RING_CELLS/2u))*cell;
+    float2 away = abs(q-f.eye.xz);
+    float end = half1-.5f*RING_CELL*float(1u<<RING_LEVELS)-cell;
+    float morph = smoothstep(half1*.55f,end,max(away.x,away.y));
+    float lod = float(ring), finish = 0.f;
+    if (ring+1u == RING_LEVELS) finish = morph;
+    else { q -= float2(at&1u)*cell*morph; lod += morph; }
+    float h = groundLod(bed,q,lod);
+    // Normals use one fixed step in the world, so light stays put as well.
+    float e = .5f, soft = max(lod-1.f,0.f);
+    float3 n = normalize(float3(groundLod(bed,q-float2(e,0),soft)-groundLod(bed,q+float2(e,0),soft),2.f*e,
+                                groundLod(bed,q-float2(0,e),soft)-groundLod(bed,q+float2(0,e),soft)));
+    if (finish > 0.f) {
+        h = mix(h,meshAt(bed,q),finish);
+        float3 far = normalize(float3(meshAt(bed,q-float2(5,0))-meshAt(bed,q+float2(5,0)),10.f,meshAt(bed,q-float2(0,5))-meshAt(bed,q+float2(0,5))));
+        n = normalize(mix(n,far,finish));
+    }
     float3 p = float3(q.x,h,q.y);
     float open = shelter.sample(hold,((q+EDGE)/5.f+.5f)/513.f,level(0.f)).x;
     return {project(p,f),p,n,open,ridgeAt(ridge,q)};
@@ -339,9 +388,11 @@ vertex Face drawWorld(uint id [[vertex_id]], device const uint4 *vertices [[buff
     float2 o = (float2((entry.w>>16)&255u,(entry.w>>8)&255u)-128.f)/127.f;
     float3 n = float3(o.x,1.f-abs(o.x)-abs(o.y),o.y);
     if (n.y < 0.f) n.xz = (1.f-abs(n.zx))*select(float2(-1.f),float2(1.f),n.xz >= 0.f);
-    // Sink the coarse ground below the close patch that replaces it.
-    float2 around = abs(p.xz-patchCentre(f));
-    if (f.moon.w <= 0.f && max(around.x,around.y) < PATCH-6.f) p.y -= 30.f;
+    // Sink the five-metre mesh below the rings that replace it. The rings have
+    // already taken its shape where the two overlap.
+    float2 around = abs(p.xz-ringCentre(f));
+    float reach = RING_CELL*float(1u<<(RING_LEVELS-1u))*float(RING_CELLS)*.5f;
+    if (f.moon.w <= 0.f && max(around.x,around.y) < reach-9.f) p.y -= 30.f;
     return {project(p,f),p,normalize(n),float(entry.w&255u)/255.f,ridgeAt(ridge,p.xz)};
 }
 #endif
@@ -468,9 +519,34 @@ fragment float4 recordSurface(Face in [[stage_in]], constant Frame &f [[buffer(1
 #endif
 
 // ---------------------------------------------------------------- scans
-#if defined(PASS_SCAN) || defined(PASS_CAST)
-struct Item { packed_float3 place; float scale, yaw, stretch, tint, open; };
+struct Item { packed_float3 place; float scale, yaw, stretch, tint, open; float4 sphere, bands; };
 struct Point3 { packed_float3 place; uint word; uint normal; packed_float2 uv; uint spare; };
+
+// Complementary thresholds: a pixel shows the old mesh or the new, never both.
+bool dissolved(float fade, float2 pixel) {
+    if (fade == 0.f) return false;
+    float k = fract(52.9829189f*fract(dot(floor(pixel),float2(.06711056f,.00583715f))));
+    return fade > 0.f ? k > fade : k <= -fade;
+}
+
+// detail_mix from engine/detail.blood, evaluated for this frame's camera. The
+// list says which of a pair this is. Size alone says how much of it to show.
+float meshFade(uint word, Item it, constant Frame &f) {
+    if ((word&0x40000000u) == 0u) return 0.f;
+    float size = f.side.w*f.zenith.w/90.f*it.sphere.w/max(length(it.sphere.xyz-f.eye.xyz),it.sphere.w);
+    float2 band = word&0x20000000u ? it.bands.zw : it.bands.xy;
+    float w = smoothstep(band.x,band.y,size);
+    return word&0x80000000u ? -w : max(w,.0001f);
+}
+
+// Keep the same share of texels at every mip so distant crowns stay full.
+float coverage(texture2d_array<float> skin, float2 uv, thread float4 &c) {
+    c = skin.sample(wrap,uv,0u);
+    float level = max(0.f,skin.calculate_clamped_lod(wrap,uv));
+    return c.a*(1.f+.42f*level);
+}
+
+#if defined(PASS_SCAN) || defined(PASS_CAST)
 struct Leaf {
     float4 clip [[position]];
     float3 point;
@@ -483,13 +559,6 @@ struct Leaf {
     uint material [[flat]];
     float fade [[flat]];
 };
-
-// Complementary thresholds: a pixel shows the old mesh or the new, never both.
-bool dissolved(float fade, float2 pixel) {
-    if (fade == 0.f) return false;
-    float k = fract(52.9829189f*fract(dot(floor(pixel),float2(.06711056f,.00583715f))));
-    return fade > 0.f ? k > fade : k <= -fade;
-}
 
 vertex Leaf drawWorld(uint id [[vertex_id]], uint slot [[instance_id]],
         device const Point3 *mesh [[buffer(0)]], constant Frame &f [[buffer(1)]],
@@ -514,10 +583,9 @@ vertex Leaf drawWorld(uint id [[vertex_id]], uint slot [[instance_id]],
         if (material == 7u) q.xz += .035f*float(v.word&255u)/255.f*float2(1.f,.7f)*(sin(f.eye.w*1.7f+base.x*.35f+base.z*.3f)+.5f*sin(f.eye.w*3.9f+base.x*1.3f));
         else if (leafy) q.y += .030f*sin(f.eye.w*2.1f+q.x*1.7f+q.z*1.3f+base.x);
     }
-    // Stand on the noise-displaced ground wherever the close patch is drawn.
-    // Grass follows it blade by blade.
-    float2 foothold = material == 7u ? base.xz+q.xz : base.xz;
-    if (patchFade(base.xz,f) > 0.f) base.y += groundAt(bed,foothold,f)-bedAt(bed,base.xz);
+    // Everything is planted on the fixed ground already. Grass also follows it
+    // from blade to blade.
+    if (material == 7u) base.y += groundAt(bed,base.xz+q.xz,f)-groundAt(bed,base.xz,f);
     float3 p = base+q;
     Leaf out;
 #if defined(PASS_CAST)
@@ -534,19 +602,8 @@ vertex Leaf drawWorld(uint id [[vertex_id]], uint slot [[instance_id]],
     out.tint = it.tint;
     out.lift = q.y;
     out.material = material;
-    out.fade = 0.f;
-    if (word&0x40000000u) {
-        float age = fmod(floor(f.eye.w*30.f)-float((word>>20)&1023u)+2048.f,1024.f)/24.f;
-        out.fade = clamp(age,.001f,1.f)*(word&0x80000000u ? -1.f : 1.f);
-    }
+    out.fade = meshFade(word,it,f);
     return out;
-}
-
-// Keep the same share of texels at every mip so distant crowns stay full.
-float coverage(texture2d_array<float> skin, float2 uv, thread float4 &c) {
-    c = skin.sample(wrap,uv,0u);
-    float level = max(0.f,skin.calculate_clamped_lod(wrap,uv));
-    return c.a*(1.f+.42f*level);
 }
 
 #if defined(PASS_CAST)

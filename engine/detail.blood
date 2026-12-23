@@ -59,6 +59,69 @@ pub fn mesh_detail(f:View, center:Point, radius_m:f64, previous:DetailTier) -> D
     choose(measure(p,prepare(p),center,radius_m,!f.world_stream),previous,.{})
 }
 
+/// Pixels a sphere would cover at the centre of the view. Turning or banking
+/// the camera leaves it unchanged, unlike the exact projected diameter.
+pub fn view_size(p:Projection,center:Point,radius_m:f64) -> f64 {
+    if !projection_valid(p) || !(radius_m > 0.0) || !std.f64.is_finite(radius_m) { return 0.0 }
+    let d = minus(center,p.camera.eye)
+    let far = std.f64.sqrt(dot(d,d))
+    if !std.f64.is_finite(far) { return 0.0 }
+    2.0*p.camera.focal_px*pixel_scale(p)*radius_m/std.f64.max(far,radius_m)
+}
+
+/// Size ranges over which one mesh gradually replaces another.
+@derive(Copy)
+pub struct DetailBands {
+    pub medium_from:f64
+    pub medium_to:f64
+    pub fine_from:f64
+    pub fine_to:f64
+}
+
+/// Spread each boundary by a share of its size on both sides. The ranges may
+/// not touch, because a mix holds only two neighbouring meshes.
+pub fn detail_bands(policy:DetailPolicy,spread:f64) -> Option<DetailBands> {
+    if !policy_valid(policy) || !(spread > 0.0) || spread >= 1.0 { return .None }
+    let b = DetailBands {medium_from:policy.medium_px*(1.0-spread),medium_to:policy.medium_px*(1.0+spread),
+        fine_from:policy.fine_px*(1.0-spread),fine_to:policy.fine_px*(1.0+spread)}
+    if b.medium_to >= b.fine_from { .None } else { .Some(b) }
+}
+
+/// Two neighbouring assets and the share of pixels the finer one covers.
+/// It is a pure function of size. There is no timer, history or frame rate in
+/// it, so the same pose always looks the same, in either direction of travel.
+@derive(Copy)
+pub struct DetailMix {
+    pub coarse:u64
+    pub fine:u64
+    pub weight:f64
+}
+
+priv fn ramp(size:f64,from:f64,to:f64) -> f64 {
+    let t = std.f64.clamp((size-from)/(to-from),0.0,1.0)
+    t*t*(3.0-2.0*t)
+}
+
+pub fn detail_mix(size_px:f64,b:DetailBands) -> DetailMix {
+    if size_px < b.fine_from { .{coarse:0,fine:1,weight:ramp(size_px,b.medium_from,b.medium_to)} }
+    else { .{coarse:1,fine:2,weight:ramp(size_px,b.fine_from,b.fine_to)} }
+}
+
+/// Which assets a draw list needs. margin covers movement until the list is
+/// rebuilt: 0.1 tolerates a ten percent change of size. The renderer computes
+/// weight again every frame, so a second asset is listed before it shows.
+pub fn detail_layers(size_px:f64,b:DetailBands,margin:f64) -> DetailMix {
+    let m = detail_mix(size_px,b)
+    let k = 1.0+std.f64.max(margin,0.0)
+    let from = if m.coarse == 0 { b.medium_from } else { b.fine_from }
+    let to = if m.coarse == 0 { b.medium_to } else { b.fine_to }
+    if size_px*k <= from { m.fine = m.coarse }
+    if size_px >= to*k { m.coarse = m.fine }
+    // Just under the finer range, the next pair is already within reach.
+    if m.coarse == 1 && m.fine == 1 && size_px*k > b.fine_from { m.fine = 2 }
+    m
+}
+
 /// Position in a coarse-to-fine asset table. Hidden has no asset to draw.
 pub fn detail_asset(tier:DetailTier) -> Option<u64> {
     match tier {
@@ -288,4 +351,41 @@ test "a sized history selects without touching the heap" {
     assert reselect(mut h,p,bounds.view_of()) > 0
     p.camera.eye.z = 5.0
     assert reselect(mut h,p,bounds.view_of()) > 0
+}
+
+test "a mix is continuous through both ranges and ignores camera rotation" {
+    let .Some(b) = detail_bands(.{medium_px:100.0,fine_px:400.0},0.2) else { assert false; return }
+    // Cover from the meshes, coarse to fine, may not step anywhere.
+    let last = 0.0
+    for i in 0u64..6000 {
+        let m = detail_mix(i.to_f64()*0.1,b)
+        let now = m.coarse.to_f64()+(m.fine-m.coarse).to_f64()*m.weight
+        assert now >= last && now-last < 0.005
+        last = now
+    }
+    assert last == 2.0 && detail_mix(100.0,b).weight == 0.5
+    let cam = Camera {eye:v(0.0,0.0,0.0),focal_px:160.0}
+    let straight = view_size(projection(cam,1280,720),v(5.0,1.0,30.0),2.0)
+    cam.yaw = 0.7
+    cam.pitch = -0.3
+    assert std.f64.abs(view_size(projection(cam,1280,720),v(5.0,1.0,30.0),2.0)-straight) < 0.000001
+    assert view_size(projection(cam,1280,720),v(0.0,0.0,1.0),2.0) == 1280.0 && view_size(projection(cam,0,720),v(0.0,0.0,1.0),2.0) == 0.0
+}
+
+test "listed assets always include whatever the mix shows before the next update" {
+    let .Some(b) = detail_bands(.{medium_px:100.0,fine_px:400.0},0.2) else { assert false; return }
+    let doubles:u64 = 0
+    for i in 1u64..6000 {
+        let size = i.to_f64()*0.1
+        let listed = detail_layers(size,b,0.1)
+        if listed.coarse != listed.fine { doubles += 1 }
+        for k in 0u64..21 {
+            let m = detail_mix(size*(0.91+k.to_f64()*0.009),b)
+            if m.weight < 1.0 { assert m.coarse == listed.coarse || m.coarse == listed.fine }
+            if m.weight > 0.0 { assert m.fine == listed.coarse || m.fine == listed.fine }
+        }
+    }
+    // Sizes away from the two ranges still draw a single mesh.
+    assert doubles > 1500 && doubles < 3500
+    assert detail_bands(.{medium_px:100.0,fine_px:120.0},0.2) is .None && detail_bands(.{},0.0) is .None
 }

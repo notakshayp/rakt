@@ -53,6 +53,20 @@ Use `detail_asset(tier)` to map coarse, medium and fine to 0, 1 and 2 respective
 
 [Inspect a single instance over MCP](agent.md#inspect-mesh-detail) · [Run the shared benchmarks](benchmarks.md) · [Change Metal indices](metal-consumer.md#switch-detail-while-keeping-vertices-on-the-gpu)
 
+## Blend two meshes by size
+
+A tier switch is a step, even when a timer dissolves it. For meshes that differ visibly, use sizes instead of history.
+
+1. Call `detail_bands(policy, 0.2)` once. It spreads each boundary by 20% and returns none if the two ranges would meet.
+2. When you rebuild a draw list, call `view_size(projection, center, radius_m)` and `detail_layers(size, bands, margin)`. List both assets when they differ. `margin` covers movement until the next rebuild.
+3. Each frame, evaluate `detail_mix(size, bands)` in the shader. Show the finer mesh on that share of pixels and the coarser mesh on the rest.
+
+`view_size` ignores where in the frame an object sits, so turning or banking cannot start a blend.
+
+## Keep displaced ground still
+
+[Ground rings](../engine/ground_rings.blood) are nested grids around a camera. Pass a `RingPolicy` to `ring_indices` for one unchanging triangle list, and run `ring_vertex` in the shader. Heights must be a function of world position and level of detail only. `ReliefTile` stores repeating bumps with matching mips. `ring_surface` gives the drawn height on the CPU for tests. The [standalone example](../examples/consumer/ground/main.blood) checks a flight without a GPU.
+
 ## Experimental forest flight
 
 [Alpine Scans](alpine-scans.md) uses separate histories for terrain and props in the camera and lake reflection. It adds instancing and multiple passes in the sample. [Issue #17](https://github.com/notakshayp/rakt/issues/17) tracks the shared renderer work needed to replace those direct Metal calls.
