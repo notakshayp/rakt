@@ -6,8 +6,9 @@ using namespace metal;
 struct Frame {
     float4 eye, side, up, forward;      // w: seconds, focal, width, near
     float4 key, color, sun, moon;       // w: exposure, stars, hour, mirrored
-    float4 zenith, horizon, glow;       // w: height, lamp, unused
+    float4 zenith, horizon, glow;       // w: height, lamp, local effects
     float4 castSide, castUp, castDir;   // w: minus the shadow centre
+    float4 motion;                     // horizontal velocity, port and starboard
 };
 
 constant float EDGE = 1280.f, CAST = 340.f, CAST_DEPTH = 700.f;
@@ -120,28 +121,30 @@ float3 ambient(float3 n, constant Frame &f) {
     return mix(ground,sky,n.y*.5f+.5f);
 }
 
-// The drone carries a headlight, red and green wing lights and a strobe. The
+float3 aircraft(constant Frame &f) {
+    return float3(f.eye.x,f.moon.w > 0.f ? -f.eye.y : f.eye.y,f.eye.z);
+}
+
+// The drone carries a headlight and alternating navigation lights. The
 // lamp sits at the eye, so its own shadows are always hidden from view.
 float3 headlight(float3 p, float3 n, float wrapping, constant Frame &f) {
     float on = f.horizon.w;
     if (on <= .001f) return 0.f;
     float flip = f.moon.w > 0.f ? -1.f : 1.f;
-    float3 e = f.eye.xyz*float3(1.f,flip,1.f), dir = f.forward.xyz*float3(1.f,flip,1.f);
+    float3 e = aircraft(f), dir = f.forward.xyz*float3(1.f,flip,1.f);
     float3 wing = f.side.xyz*float3(1.f,flip,1.f);
     float3 v = p-e;
     float d = length(v);
-    float3 l = v/d;
+    if (d >= 48.f) return 0.f;
+    float3 l = v/max(d,1e-4f);
     float face = saturate((dot(n,-l)+wrapping)/(1.f+wrapping));
     float spot = smoothstep(.79f,.965f,dot(l,normalize(dir-float3(0.f,.07f,0.f))));
     float3 light = float3(1.f,.95f,.86f)*(.72f*spot+.035f)*face/(1.f+d*d*.0045f);
-    float beat = fract(f.eye.w*.8f);
-    float blink = smoothstep(.0f,.04f,beat)*smoothstep(.34f,.18f,beat);
-    float flash = exp(-pow((fract(f.eye.w*.8f+.5f)-.05f)*42.f,2.f))+exp(-pow((fract(f.eye.w*.8f+.5f)-.17f)*42.f,2.f));
-    float near = face/(1.f+d*d*.035f);
+    float near = face*(1.f-smoothstep(5.f,15.f,d))/(1.f+d*d*.040f);
     float lean = dot(l,wing);
-    light += blink*near*(float3(1.f,.05f,.03f)*saturate(.25f-lean)+float3(.03f,1.f,.22f)*saturate(.25f+lean))*.55f;
-    light += flash*near*float3(.8f,.9f,1.f)*.40f;
-    return light*on;
+    light += near*(float3(1.f,.036f,.013f)*f.motion.z*saturate(.35f-lean)
+                  +float3(.018f,1.f,.14f)*f.motion.w*saturate(.35f+lean))*.94f;
+    return light*on*(1.f-smoothstep(32.f,48.f,d));
 }
 
 float3 bump(float3 n, float3 p, float h) {
@@ -537,6 +540,15 @@ vertex Leaf drawWorld(uint id [[vertex_id]], uint slot [[instance_id]],
     // Grass follows it blade by blade.
     float2 foothold = material == 7u ? base.xz+q.xz : base.xz;
     if (patchFade(base.xz,f) > 0.f) base.y += groundAt(bed,foothold,f)-bedAt(bed,base.xz);
+    if (f.glow.w > 0.f && (material == 7u || material == 5u)) {
+        float4 flow = rakt::wash(base-aircraft(f),f.motion.xy,8.f,8.f,.24f);
+        if (flow.z > 0.f) {
+            float tip = material == 7u ? float(v.word&255u)/255.f : smoothstep(.02f,.68f,q.y);
+            float flex = tip*min(max(q.y,0.f),.48f)*(.48f+.08f*sin(f.eye.w*14.f+base.x*3.f+base.z));
+            q.xz += flow.xy*flex;
+            q.y -= flow.z*flex*.31f;
+        }
+    }
     float3 p = base+q;
     Leaf out;
 #if defined(PASS_CAST)
@@ -710,6 +722,19 @@ fragment float4 recordSurface(Sheet in [[stage_in]], constant Frame &f [[buffer(
     n = normalize(n+float3(toward.x,0.f,toward.y)*.16f*cos(run_up)*swell*shoal);
     n = normalize(float3(n.x*(.55f+.45f*calm),n.y,n.z*(.55f+.45f*calm)));
 
+    // Surface normal perturbation only. Preserve shoreline and water depth.
+    float churn = 0.f;
+    float4 flow = rakt::wash(p-aircraft(f),f.motion.xy,9.f,7.f,.32f);
+    if (f.glow.w > 0.f && flow.z > 0.f) {
+        float breakup = noise(p.xz*2.7f+t*.6f);
+        float ring = flow.w*9.f-t*9.4f+breakup*2.6f;
+        float fade = smoothstep(.03f,.40f,depth)*(1.f-smoothstep(.07f,.26f,foot));
+        float2 slope = flow.xy*(.09f*cos(ring)+.028f*sin(ring*2.2f+breakup*4.f));
+        n = normalize(n+float3(slope.x,0.f,slope.y)*fade);
+        float spray = noise(p.xz*29.f-flow.xy*1.8f+t*.8f);
+        float bubbles = mix(.35f,smoothstep(.35f,.76f,spray),1.f-smoothstep(.01f,.04f,foot));
+        churn = fade*flow.z*smoothstep(.3f,.86f,breakup)*smoothstep(.16f,.96f,sin(ring))*bubbles;
+    }
     float sun = ridgeAt(ridge,p.xz)*crownLight(cast,p,.8f,f,in.clip.xy);
     float3 light = f.color.xyz*sun;
 
@@ -767,6 +792,7 @@ fragment float4 recordSurface(Sheet in [[stage_in]], constant Frame &f [[buffer(
     float lip = smoothstep(.105f,.0f,depth)*(.35f+.65f*swell);
     float crest = smoothstep(.62f,.98f,swell)*smoothstep(.85f,.08f,depth)*.55f;
     float foam = saturate((lip+crest)*lace*broken*1.25f+lip*lip*.16f*broken)*inside*shoal;
+    foam = saturate(foam+churn*(.4f+.6f*lace)*.41f);
     float4 lake = develop(haze(color,p,f),f,in.clip.xy);
     // The last centimetres are clear, so the wet stones below show through.
     lake = mix(under,lake,mix(1.f,smoothstep(0.f,.17f,depth),inside));

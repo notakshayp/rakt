@@ -67,7 +67,7 @@ Selection uses a guard projection. It widens the view by a third in each directi
 
 Layered noise shapes the hills, gullies and hollows. Within 64 m of the camera, a grid of 40 cm cells adds knolls, hummocks and ruts that are too small for the 5 m terrain samples. Trees and stones stand on that ground, and grass follows it blade by blade. The grid has a fixed 204,800 triangles in every mode.
 
-The clock moves the sun, moon, sky, haze, stars, exposure and clouds. Mountains shade the valley through a map marched from the height field every frame. Trees and stones within 340 m cast a second shadow map. After dark the drone carries a headlamp, red and green wing lights and a white strobe. The lamp sits at the camera, so the shadows it would cast are hidden from view and are not drawn.
+The clock moves the sun, moon, sky, haze, stars, exposure and clouds. Mountains shade the valley through a map marched from the height field every frame. Trees and stones within 340 m cast a second shadow map. After dark the drone carries a headlamp, alternating red and green wing lights. The lamp sits at the camera, so the shadows it would cast are hidden from view and are not drawn.
 
 The lake samples a real mirrored render, refracts a pebble bed and absorbs red light first with depth. Small waves turn toward the shore and leave thin foam. The last centimetres of water fade to the wet stones below. This is not a fluid simulation, and reflections assume a flat lake.
 
@@ -110,7 +110,7 @@ blood build alpine_scans.pack -o pack
 app=AlpineScans.app/Contents
 mkdir -p $app/MacOS $app/Resources
 cp alpine_scans/Info.plist $app/
-cp kit/engine/tiling.metal alpine_scans/valley.metal ../assets/*.rgba ../assets/scans.bin $app/Resources/
+cp kit/engine/tiling.metal kit/engine/wash.metal alpine_scans/valley.metal ../assets/*.rgba ../assets/scans.bin $app/Resources/
 blood build alpine_scans.main -o $app/MacOS/alpine_scans
 codesign --force --sign - AlpineScans.app
 codesign --verify --strict AlpineScans.app
@@ -161,3 +161,9 @@ A local M5 material probe used the actual layer 5 maps and the film resolve. To 
 Luminance standard deviation at 120 px went from 20.53 to 19.56 in resolved byte values. This tests specific repeats. Inspect moving refraction and the grazing-angle bank separately.
 
 A signed capture bundle can set a default mode such as `views` in `Contents/Resources/task.txt` before signing. An explicit command-line mode takes precedence. Absence of the file launches play.
+
+## Local airflow and lights
+
+[Source timing and velocity](../engine/source.blood) take absolute seconds and metric positions. [The GPU field](../engine/wash.metal) models a short trail as a velocity-aligned segment, capped at twice the radius. Hover collapses it to a radial footprint. A smooth altitude cutoff and a finite radius bound its reach. It is an analytic surface effect with no fluid grid, persistent wakes, collision or extra render targets.
+
+The consumer samples a symmetric difference on the flight curve, or the last simulation tick in free flight. Both views use the actual emitter, even for the reflected camera. Water slope and spray fade with depth, distance and pixel footprint. The water field ends at 7 m altitude and 9 m lateral distance. Flexible blades and bushes receive tip-weighted flow within 8 m. A steady beam fades out by 48 m, the two navigation lights by 15 m. Set `Moment.effects` to false for the matched control. This leaves the steady light in place.
