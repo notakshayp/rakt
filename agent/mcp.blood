@@ -1,0 +1,108 @@
+namespace rakt.host
+
+pub struct Protocol {
+    pub stage: u64 = 0
+    pub pending: std.bytes.Bytes
+    pub dropping: bool = false
+}
+
+pub fn protocol() -> Protocol { Protocol { pending:std.bytes.Bytes.new() } }
+
+priv fn fault(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":\"$message\"}}"
+}
+
+priv fn success(id: str, payload: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{$payload}}"
+}
+
+pub fn rpc(mut p: Protocol, mut s: Session, line: str) -> str {
+    let request = std.json.decode_value_bytes(line,32) ?? return fault("null",-32700,"Parse error")
+    let method = string(request,"method")
+    let token = field(request,"id")
+    let id = token.encode()
+    if string(request,"jsonrpc") != "2.0" || method.is_empty() {
+        return fault("null",-32600,"Invalid request")
+    }
+    if request.get_view("id").is_none() {
+        if method == "notifications/initialized" && p.stage == 1 { p.stage = 2 }
+        return ""
+    }
+    if !token.is_str() && token.as_i64().is_none() { return fault("null",-32600,"Invalid request id") }
+    let params = field(request,"params")
+    let meta = field(params,"_meta")
+    let version = string(meta,"io.modelcontextprotocol/protocolVersion")
+    let modern = !version.is_empty()
+    let prefix = if modern { "\"resultType\":\"complete\"," } else { "" }
+    if modern {
+        if version != "2026-07-28" {
+            let v = std.json.encode(version)
+            return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"2026-07-28\",\"2025-11-25\"],\"requested\":$v}}}"
+        }
+        let info = field(meta,"io.modelcontextprotocol/clientInfo")
+        if string(info,"name").is_empty() || string(info,"version").is_empty() ||
+            !field(meta,"io.modelcontextprotocol/clientCapabilities").is_object() {
+            return fault(id,-32602,"Missing client metadata")
+        }
+        if method == "server/discover" {
+            return success(id,r#""resultType":"complete","supportedVersions":["2026-07-28","2025-11-25"],"capabilities":{"tools":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"rakt","version":"0.0.1"}}"#)
+        }
+    } else {
+        if method == "initialize" && p.stage == 0 {
+            if string(params,"protocolVersion").is_empty() || !field(params,"capabilities").is_object() ||
+                !field(params,"clientInfo").is_object() { return fault(id,-32602,"Invalid initialize parameters") }
+            p.stage = 1
+            return success(id,r#""protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"rakt","version":"0.0.1"}"#)
+        }
+        if method == "ping" { return success(id,"") }
+        if p.stage != 2 { return fault(id,-32600,"Initialize or supply request metadata") }
+    }
+    if method == "tools/list" { return success(id,"${prefix}\"tools\":${catalogue()}") }
+    if method != "tools/call" { return fault(id,-32601,"Method not found") }
+    let name = string(params,"name")
+    let args = params.get("arguments") ?? std.json.Value.parse("{}") ?? .Null
+    if name.is_empty() || !args.is_object() { return fault(id,-32602,"Invalid tool parameters") }
+    let data = call(mut s,name,args)
+    if data.contains("\"error\":\"unsupported_tool\"") { return fault(id,-32602,"Unknown tool") }
+    let failed = data.contains("\"ok\":false")
+    success(id,"${prefix}\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(data)}}],\"structuredContent\":$data,\"isError\":$failed")
+}
+
+pub fn process(mut p: Protocol, mut s: Session, bytes: [u8], json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for b in bytes {
+        if b == 10 {
+            let line = p.pending.to_str() ?? ""
+            let answer = if p.dropping {
+                if json { reject(s,"line_limit") } else { fault("null",-32600,"Line over 65536 bytes") }
+            } else if json {
+                let q = std.json.decode_value_bytes(line,32) ?? .Null
+                call(mut s,string(q,"name"),field(q,"arguments"))
+            } else { rpc(mut p,mut s,line) }
+            p.dropping = false
+            p.pending.clear()
+            if !answer.is_empty() { std.sys.Stdio.write_out("$answer\n")? }
+        } else if p.pending.len() >= 65536 { p.dropping = true }
+        else { p.pending.push_byte(b) }
+    }
+}
+
+pub fn serve(json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p = protocol()
+    let s = session()
+    let chunk = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in_max(mut chunk,8192)? > 0 {
+        process(mut p,mut s,chunk,json)?
+        chunk.clear()
+    }
+}
+
+test "modern discovery has no handshake and legacy waits for initialized" {
+    let p = protocol()
+    let s = session()
+    assert rpc(mut p,mut s,r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).contains("-32600")
+    let msg = r#"{"jsonrpc":"2.0","id":"a","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"qa","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}"#
+    assert rpc(mut p,mut s,msg).contains("supportedVersions")
+    assert rpc(mut p,mut s,msg.replace("2026-07-28","2099-01-01")).contains("-32022")
+    assert rpc(mut p,mut s,msg.replace("server/discover","tools/list")).contains("sim_step")
+    assert rpc(mut p,mut s,"{").contains("-32700")
+}

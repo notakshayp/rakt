@@ -1,0 +1,233 @@
+namespace rakt.host
+
+@derive(Copy)
+pub enum Op {
+    Describe, Start, Observe, Inspect, Hold, Release, Step, Save, Restore, Verify, Stop, Patch, Undo, Events
+}
+
+pub struct Tool {
+    pub op: Op
+    pub name: str
+    pub help: str
+    pub writes: bool
+    pub argument: str = ""
+    pub schema: str = ""
+}
+
+pub fn registry() -> Vec<Tool> {
+    [
+        .{op:.Describe,name:"project_describe",help:"Read the compiled project map and action names.",writes:false},
+        .{op:.Start,name:"session_start",help:"Start a paused scene, seed 7. Stop before starting another.",writes:true,argument:"scene",schema:r#"{"type":"string","enum":["gate","broken","ember"]}"#},
+        .{op:.Observe,name:"player_observe",help:"Observe player-visible progress, without collision internals.",writes:false},
+        .{op:.Inspect,name:"entity_inspect",help:"Inspect all actors, contact filters and their source.",writes:false},
+        .{op:.Hold,name:"input_send",help:"Hold one additional player action until release.",writes:true,argument:"action",schema:r#"{"type":"string","enum":["right","left","up","down","start"]}"#},
+        .{op:.Release,name:"input_release",help:"Clear all held actions.",writes:true},
+        .{op:.Step,name:"sim_step",help:"Advance exact 60 Hz ticks. Session limit 3600.",writes:true,argument:"ticks",schema:r#"{"type":"integer","minimum":1,"maximum":600}"#},
+        .{op:.Save,name:"sim_checkpoint",help:"Save one checkpoint with held inputs.",writes:true},
+        .{op:.Restore,name:"sim_restore",help:"Rewind and truncate the recording to the checkpoint.",writes:true},
+        .{op:.Verify,name:"replay_verify",help:"Replay recorded player actions from spawn and compare every tick.",writes:false},
+        .{op:.Events,name:"events_read",help:"Report last objective event in this run.",writes:false},
+        .{op:.Patch,name:"scene_patch",help:"Preview by inspecting first. Change the plate mask at tick zero for this session.",writes:true,argument:"mask",schema:r#"{"type":"integer","enum":[1,2]}"#},
+        .{op:.Undo,name:"scene_undo",help:"Undo the last temporary mask change at tick zero.",writes:true},
+        .{op:.Stop,name:"session_stop",help:"Release inputs and discard this session.",writes:true},
+    ]
+}
+
+pub fn catalogue() -> str {
+    let out = "["
+    for tool in registry() {
+        if out.len() > 1 { out.push(",") }
+        let props = ""
+        let required = ""
+        if tool.writes {
+            props.push(r#""expected_revision":{"type":"integer","minimum":0},"request_id":{"type":"string","minLength":1,"maxLength":64}"#)
+            required.push(r#""expected_revision","request_id""#)
+            if !tool.argument.is_empty() {
+                props.push(",\"${tool.argument}\":${tool.schema}")
+                required.push(",\"${tool.argument}\"")
+            }
+        }
+        out.push("{\"name\":\"${tool.name}\",\"description\":${std.json.encode(tool.help)},\"inputSchema\":{\"type\":\"object\",\"properties\":{$props},\"required\":[$required],\"additionalProperties\":false}}")
+    }
+    out.push("]")
+    out
+}
+
+pub struct Session {
+    pub world: World = .{}
+    pub live: bool = false
+    pub revision: u64 = 0
+    pub generation: u64 = 0
+    pub tape: Tape = .{scene:"gate",seed:7}
+    pub saved: Option<World> = .None
+    pub undo: Option<World> = .None
+    pub last_id: str = ""
+    pub last_call: str = ""
+    pub last_answer: str = ""
+    pub used: Set<str>
+    pub human: bool = false
+}
+
+pub fn session() -> Session { Session { used: Set.new() } }
+
+pub fn field(obj: std.json.Value, key: str) -> std.json.Value {
+    obj.get(key) ?? std.json.Value.Null
+}
+
+pub fn string(obj: std.json.Value, key: str) -> str {
+    field(obj,key).as_str() ?? ""
+}
+
+pub fn number(obj: std.json.Value, key: str) -> u64 {
+    field(obj,key).as_u64() ?? std.u64.MAX
+}
+
+pub fn reply(s: Session, body: str) -> str {
+    "{\"project\":\"rakt\",\"session_id\":\"local-${s.generation}\",\"revision\":${s.revision},\"tick\":${s.world.tick},\"live\":${s.live},\"owner\":\"${if s.human { "human" } else { "agent" }}\",$body}"
+}
+
+pub fn reject(s: Session, reason: str) -> str {
+    reply(s, "\"ok\":false,\"error\":\"$reason\",\"next\":\"project_describe\"")
+}
+
+pub fn observe(s: Session) -> str {
+    let w = s.world
+    let p = player(w)
+    reply(s, "\"ok\":true,\"player\":{\"x\":${p.x},\"y\":${p.y}},\"outcome\":\"${outcome(w)}\",\"score\":${w.spark.score},\"held\":${std.json.encode(w.keys)}")
+}
+
+priv fn inspect(s: Session) -> str {
+    let w = s.world
+    if w.arcade {
+        return reply(s, "\"ok\":true,\"scene\":\"ember\",\"source\":\"games/ember.blood\",\"spark\":${std.json.encode(w.spark)}")
+    }
+    let overlap = rakt.core.overlaps(w.yard.player,w.yard.plate)
+    reply(s, "\"ok\":true,\"scene\":\"${scene(w)}\",\"source\":\"games/courtyard.blood\",\"overlap\":$overlap,\"filtered\":${overlap && !w.yard.pressed},\"entities\":${std.json.encode(w.yard)}")
+}
+
+pub fn press(mut keys: rakt.core.Input, action: str) -> bool {
+    match action {
+        "right" => keys.right = true
+        "left" => keys.left = true
+        "up" => keys.up = true
+        "down" => keys.down = true
+        "start" => keys.start = true
+        _ => return false
+    }
+    true
+}
+
+priv fn apply(mut s: Session, op: Op, args: std.json.Value) -> str {
+    if op is .Describe {
+        let active = if s.live { scene(s.world) } else { "none" }
+        return reply(s, "\"ok\":true,\"schema\":1,\"active\":\"$active\",\"entry\":\"main.blood\",\"hz\":60,\"seed\":7,\"scenes\":{\"gate\":\"Walk right to trigger the gate\",\"broken\":\"Reproduce a blocked gate\",\"ember\":\"Start and collect five sparks before rain wins\"},\"actions\":[\"left\",\"right\",\"start\",\"up\",\"down\"],\"next\":\"${if s.live { "player_observe" } else { "session_start" }}\"")
+    }
+    if !s.live && !(op is .Start) { return reject(s,"session_required") }
+    match op {
+        .Describe => return reject(s,"invalid_request")
+        .Observe => return observe(s)
+        .Inspect => return inspect(s)
+        .Events => return reply(s,"\"ok\":true,\"opened_at\":${s.world.yard.opened_at},\"last_pickup\":${s.world.spark.last_pickup}")
+        .Verify => return reply(s,"\"replay\":${verify(s.tape)}")
+        .Start => {
+            if s.live { return reject(s,"session_busy") }
+            let name = string(args,"scene")
+            if !valid_scene(name) { return reject(s,"invalid_scene") }
+            s.world = fresh(name,7)
+            s.tape = record(s.world)
+            s.generation += 1
+            s.live = true
+        }
+        .Hold => {
+            let action = string(args,"action")
+            if !s.world.arcade && action != "left" && action != "right" { return reject(s,"unsupported_action") }
+            if !press(mut s.world.keys,action) { return reject(s,"invalid_action") }
+        }
+        .Release => s.world.keys = .{}
+        .Step => {
+            let count = number(args,"ticks")
+            if count == 0 || count > 600 || count + s.world.tick > 3600 { return reject(s,"tick_limit") }
+            let keys = s.world.keys
+            step(mut s.world,mut s.tape,keys,count)
+        }
+        .Save => s.saved = .Some(s.world)
+        .Restore => {
+            let .Some(w) = s.saved else { return reject(s,"no_checkpoint") }
+            s.world = w
+            s.tape.frames = s.tape.frames.slice(0,w.tick)
+        }
+        .Patch | .Undo => {
+            if s.world.arcade || s.world.tick != 0 { return reject(s,"restore_spawn_first") }
+            if op is .Undo {
+                let .Some(old) = s.undo else { return reject(s,"nothing_to_undo") }
+                s.world = old
+                s.undo = .None
+            } else {
+                let mask = number(args,"mask")
+                if mask != 1 && mask != 2 { return reject(s,"invalid_mask") }
+                s.undo = .Some(s.world)
+                s.world.yard.plate.mask = mask
+            }
+            s.tape = record(s.world)
+            s.saved = .None
+        }
+        .Stop => {
+            s.world = .{}
+            s.live = false
+            s.saved = .None
+            s.undo = .None
+            s.tape = record(s.world)
+        }
+    }
+    s.revision += 1
+    observe(s)
+}
+
+/// One writer, one bounded history. An expired retry can never apply again.
+pub fn call(mut s: Session, name: str, args: std.json.Value) -> str {
+    for tool in registry() {
+        if name != tool.name { continue }
+        if !args.is_object() { return reject(s,"invalid_arguments") }
+        if !tool.writes {
+            if args.len() != 0 { return reject(s,"invalid_arguments") }
+            return apply(mut s,tool.op,args)
+        }
+        if s.human { return reject(s,"human_control") }
+        let id = string(args,"request_id")
+        let wanted: u64 = if tool.argument.is_empty() { 2 } else { 3 }
+        if id.is_empty() || id.len() > 64 || args.len() != wanted { return reject(s,"invalid_arguments") }
+        let signature = "$name/${args.encode()}"
+        if id == s.last_id && signature == s.last_call { return s.last_answer.clone() }
+        if s.used.contains(id) { return reject(s,"request_id_used") }
+        if number(args,"expected_revision") != s.revision { return reject(s,"stale_revision") }
+        if s.used.len() >= 8192 { return reject(s,"restart_host") }
+        let answer = apply(mut s,tool.op,args)
+        let _ = s.used.insert(id.clone())
+        s.last_id = move id
+        s.last_call = move signature
+        s.last_answer = answer.clone()
+        return answer
+    }
+    reject(s,"unsupported_tool")
+}
+
+test "retries, stale revisions, ownership, undo and independent sessions" {
+    let a = session()
+    let b = session()
+    let request = std.json.Value.parse(r#"{"scene":"broken","request_id":"a","expected_revision":0}"#) ?? .Null
+    let first = call(mut a,"session_start",request)
+    assert first == call(mut a,"session_start",request)
+    assert a.revision == 1 && b.revision == 0
+    let stale = std.json.Value.parse(r#"{"mask":1,"request_id":"b","expected_revision":0}"#) ?? .Null
+    assert call(mut a,"scene_patch",stale).contains("stale_revision")
+    let edit = std.json.Value.parse(r#"{"mask":1,"request_id":"c","expected_revision":1}"#) ?? .Null
+    a.human = true
+    assert call(mut a,"scene_patch",edit).contains("human_control")
+    a.human = false
+    let _ = call(mut a,"scene_patch",edit)
+    assert a.world.yard.plate.mask == 1
+    let undo = std.json.Value.parse(r#"{"request_id":"d","expected_revision":2}"#) ?? .Null
+    let _ = call(mut a,"scene_undo",undo)
+    assert a.world.yard.plate.mask == 2
+    assert call(mut a,"session_start",request).contains("request_id_used")
+}

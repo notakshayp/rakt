@@ -1,0 +1,21 @@
+# Connect your agent
+
+Build the project you trust first. The command and argument array below use absolute paths. Replace both occurrences of /path/to/rakt.
+
+```json
+{"mcpServers":{"rakt":{"command":"/path/to/rakt/rakt","args":["mcp","--project","/path/to/rakt"]}}}
+```
+
+The compiled scenes live in the executable. The project argument checks the package marker. No project scripts are loaded. Each process owns one isolated simulation. IDs are process-local. EOF ends it. No sockets, accounts, model, external writes or capture permissions are required. Start a fresh server for a different build. Developer inspection and temporary mask edits are available to the launching client. Never expose this development server to untrusted callers.
+
+Use [MCP over stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio). UTF-8, one JSON-RPC message per line, at most 65,536 bytes, nesting capped at 32. Only tools are advertised. For 2026-07-28 pass protocolVersion, clientInfo and clientCapabilities in params._meta under io.modelcontextprotocol/ on every request. Start with server/discover. For [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) send initialize, wait for the answer, send notifications/initialized and call tools/list. No subscriptions, background jobs or unsolicited chat delivery. The QA package is an independent native client for the legacy flow. Modern discovery is unit tested. Inspector and third-party host configuration remain unverified.
+
+1. Call project_describe with an empty object. The initial revision is zero.
+2. Call session_start with `{"scene":"broken","expected_revision":0,"request_id":"start"}`. Read player_observe. Avoid developer tools for a completion run.
+3. Save a sim_checkpoint. Hold right with input_send. Use sim_step for 38 ticks, input_release, then step two ticks. The player sees a closed door.
+4. Use entity_inspect. The two boxes overlap, but the layer bit is missing from the mask. Restore the spawn checkpoint. Use scene_patch with mask 1, then repeat the player inputs. The temporary edit invalidates the old checkpoint. Use scene_undo at tick zero to reverse a patch.
+5. Call replay_verify twice and session_stop. A matching replay of a broken game still reproduces the bug. Check the goal separately.
+
+Each mutation takes the current expected_revision and a unique request_id of 1–64 UTF-8 bytes. Retry the immediately previous successful mutation with identical arguments to get the original result. Older IDs are rejected. Restart after 8192 writes. Each step accepts 1–600 ticks with a 3600 tick recording limit. No persistent edits. [Generated tool definitions](tools-v1.json) include input schemas.
+
+For shell clients run `./rakt session --json < fixtures/investigate.jsonl`. Output is one object per line. [Recorded responses](evidence/investigation.jsonl) pair the actual MCP results with their inputs. Agent errors in a session are per-request. The CLI exits 0 for completion, 1 for a failed scenario or replay, 2 for invalid use and 3 for I/O failure.

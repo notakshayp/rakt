@@ -4,20 +4,32 @@
 
 # Rakt Engine
 
-An agent-first game engine in Blood, built so a player and a coding agent can reproduce the same bug from the same inputs.
+An agent-first game engine in Blood that lets you play a bug back, inspect the cause and test a fix with the same inputs.
 
-**Pre-alpha · M0** · [MIT](LICENSE) · Apple Silicon macOS
+**Pre-alpha · headless** · [MIT](LICENSE) · Apple Silicon macOS
 
-Use [Anomaly Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and Xcode Command Line Tools.
+Install [Anomaly Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) and Xcode Command Line Tools. Keep the standard library beside the compiler.
 
 ```sh
 git clone https://github.com/notakshayp/rakt.git
 cd rakt
 blood test
 blood build -o rakt
-./rakt
 ```
 
-The bootstrap tests edge contact, collision masks and world bounds in [motion.blood](engine/motion.blood). The executable is a launch probe. Next comes the pressure plate, gate and local stdio agent interface.
+| Play a recorded demo | Connect an agent |
+| --- | --- |
+| `./rakt scenario run ember --json` | `./rakt mcp --project .` |
+| [Compiled game rules](games/ember.blood) | [Setup and CLI fallback](docs/agent.md) |
 
-[Host notes](docs/platforms.md) · [Language policy](docs/blood-policy.md) · [Status](docs/status.md)
+### Why won’t the gate open?
+
+```sh
+./rakt scenario run gate --json --record
+./rakt replay out/gate.rkt --verify
+./rakt session --json < fixtures/investigate.jsonl
+```
+
+The broken plate and the working one occupy identical space. Only the player’s collision bit changes. [Follow the actual investigation](docs/evidence/investigation.jsonl) from ordinary input through mask inspection, rewind, repair and two matching replays.
+
+[Verification](docs/status.md) · [Platforms](docs/platforms.md) · [Blood policy](docs/blood-policy.md)
