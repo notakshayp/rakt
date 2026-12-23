@@ -1,19 +1,20 @@
-## What changes for the player or agent?
+## What changed?
 
-## How to reproduce
+Link the issue. Explain the effect on a player, agent or contributor. State which acceptance items remain open.
 
-Give the Blood version, host, commands, expected result and actual result.
+## Demo
 
-## Visual evidence
+Every PR needs a demo in this description. Give the smallest reproduction, the expected result and the actual result. Include the Blood version and target platform.
 
-For visible changes add the matched captures below or a short game-only recording. Label a new scene’s first capture. Include the fixture, seed, tick, camera and renderer. Remove desktop content, credentials, chat and machine paths.
+- Visual changes need matched captures or a game-only recording. Give the fixture, seed, tick, camera, resolution and renderer. Label first captures and separate replay footage from live performance.
+- Audio or timing changes need a playable clip with the trigger or timing called out.
+- Engine, tooling and documentation changes can show a short command, an MCP exchange, a trace, or a worked example with the observed output.
 
-| Before | After |
-| --- | --- |
-| | |
+Remove machine paths, credentials, private assets, desktop content and unrelated conversations.
 
 ## Checks
 
-- [ ] Blood tests, policy and standalone client
-- [ ] Existing replays or an explanation of any change
-- [ ] Documentation, licensing and platform notes
+- [ ] Demo reproduced on the code under review
+- [ ] Blood tests, policy, replay fixtures and standalone client checked
+- [ ] Risks, remaining gaps, platform coverage and dependency licenses documented
+- [ ] Linked issues updated with the result and any unfinished work
