@@ -6,11 +6,11 @@ A drone makes one unbroken 90-second flight. It starts high over a mountain lake
 
 | Overlook | Forest by day |
 | --- | --- |
-| ![The lake and forest from above](evidence/alpine-scans-adaptive-0.jpg) | ![Fir trunks on uneven ground](evidence/alpine-scans-adaptive-1.jpg) |
+| ![The lake and forest from above](reference/alpine-scans-adaptive-0.jpg) | ![Fir trunks on uneven ground](reference/alpine-scans-adaptive-1.jpg) |
 
 | Every visible mesh at full detail | Same pose and hour, adaptive |
 | --- | --- |
-| ![The forest at full detail](evidence/alpine-scans-full-2.jpg) | ![The same forest with adaptive meshes](evidence/alpine-scans-adaptive-2.jpg) |
+| ![The forest at full detail](reference/alpine-scans-full-2.jpg) | ![The same forest with adaptive meshes](reference/alpine-scans-adaptive-2.jpg) |
 
 These are 1920 × 1080 GPU captures reduced to 1600 pixels and re-encoded as JPEG. [Capture report](evidence/alpine-scans-captures.json) · [Timing report](evidence/alpine-scans-bench.json) · [Asset list](evidence/alpine-scans-assets.json)
 
