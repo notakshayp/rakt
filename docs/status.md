@@ -28,13 +28,29 @@ Both drops start at a 100 pixel clearance with gravity of 600 pixels per second 
 
 ## Hardware check
 
-All 35 local tests passed. The local MetalCheck app [checked three triangle draws and one courtyard view](platforms.md#apple-silicon-metal-readback). At spawn, 11 of 53,706 CPU-covered pixels differed in surface ID and 39 differed in ID or base color. The live game and all gallery images use the CPU. Next, compare moving views and add wet stone and brass shading on the GPU.
+The [mesh comparison revision](https://github.com/notakshayp/rakt/commit/4660fc8) passed 35 tests locally and [Linux CI](https://github.com/notakshayp/rakt/actions/runs/51371698283/job/158717987789). The local MetalCheck app [checked three triangle draws and one courtyard view](platforms.md#apple-silicon-metal-readback). At spawn, 11 of 53,706 CPU-covered pixels differed in surface ID and 39 differed in ID or base color. The live game and all gallery images use the CPU. Next, compare moving views and add wet stone and brass shading on the GPU.
+
+## Photo mode
+
+37 local tests passed, including lens convergence, pixel reconstruction and light accumulation. On the packaged Mac build I restarted, paused at tick 3, pressed F to focus on the bell and pressed F to return to the same paused tick. The shot is a still. Press F to leave it. Gameplay controls are suspended while it is open. In a visible MCP host use `photo_capture` instead. The test client checked an identical PNG from both transports at tick 0, revision 1. The [comparison](evidence/lens.html) holds camera framing and time constant.
+
+```sh
+./rakt photo fixtures/bell.rkt 0 124 65 --pinhole
+./rakt photo fixtures/bell.rkt 0 124 65
+./rakt photo fixtures/bell.rkt 0 124 65 --hd
+cmp out/pinhole-photo-bell-0-124-65.png docs/evidence/pinhole.png
+cmp out/photo-bell-0-124-65.png docs/evidence/aperture.png
+cmp out/hd-photo-bell-0-124-65.png docs/evidence/focus.png
+./rakt photo fixtures/bell.rkt 0 320 65 && exit 11 || test "$?" -eq 2
+```
+
+The preview uses 12 samples. Small high-contrast details can show repeated edges at large blur radii. The [HD still](evidence/focus.png) uses 48 samples and renders offline. Both versions include extra geometry for the garland and cord. The wide gameplay view uses simpler forms.
 
 ## The Fourth Bell · courtyard
 
 The 2D gallery landed in [4b18502](https://github.com/notakshayp/rakt/commit/4b18502). [e1b8995](https://github.com/notakshayp/rakt/commit/e1b8995) passed [both CI jobs](https://github.com/notakshayp/rakt/actions/runs/51367023551) and adds the [walk with sound](evidence/lookout.mp4), [gate comparison](evidence/bell.html) and [first capture comparison](evidence/lighting.html). A packaged Lookout.app displayed the human shelter finish. The game and Watch smoke runs each presented 60 frames. Shell-driven windows reported no keyboard focus. The packaged game's keyboard focus is separate. The clean-build Lookout app accepted R, H and Up, showed the Space prompt, paused on focus loss and reached shelter after restart, movement and a bell strike. Escape closed it. The smoke path also switches detail midway. Inspect the controls in [the README](../README.md).
 
-The tests cover depth order, near clipping, shadows, frustum bounds, the gate timeline, the bell, audio falloff, picking, undo and restart alongside the earlier tests. The separate client runs 97 calls over each transport (19 gate, 41 flight and 37 courtyard). The [courtyard transcript](evidence/lookout.jsonl) checks a blocked walk, the repair, two exact replay checks, and matching PNG and WAV payloads. The standard route rings at tick 120, opens at 156 and finishes at 336. The panorama adds a look across the gorge. Its corresponding ticks are 300, 336 and 516. The disconnected control must fail at 360.
+The tests cover depth order, near clipping, shadows, frustum bounds, the gate timeline, the bell, audio falloff, picking, undo and restart alongside the earlier tests. The separate client runs 98 calls over each transport (19 gate, 41 flight and 38 courtyard). The [courtyard transcript](evidence/lookout.jsonl) checks a blocked walk, the repair, two exact replay checks, and matching PNG and WAV payloads. The standard route rings at tick 120, opens at 156 and finishes at 336. The panorama adds a look across the gorge. Its corresponding ticks are 300, 336 and 516. The disconnected control must fail at 360.
 
 ```sh
 ./rakt scenario run bell --json --record

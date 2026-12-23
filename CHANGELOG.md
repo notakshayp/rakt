@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Added photo mode to the Mac courtyard, Watch, replay CLI and MCP. It uses the same simulation tick for every lens sample.
 * Added depth, surface ID and base color views to MCP and replay capture. The independent client checks each image across both transports.
 * Added direct Metal device discovery, triangle readback and an offscreen comparison with the CPU courtyard on Apple Silicon.
 
