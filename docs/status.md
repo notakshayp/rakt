@@ -6,7 +6,9 @@
 | --- | --- | --- |
 | [9f8a799](https://github.com/notakshayp/rakt/commit/9f8a799) | M0 clean local checkout | Built, launched and checked contact masks |
 | [cc50a3f](https://github.com/notakshayp/rakt/commit/cc50a3f) | First agent | Nine tests and 19 calls matched across two processes |
-| First light, the revision introducing [this clip](evidence/ember.gif) | CPU and native presentation | Thirteen tests, standalone app input, step, resize, shutdown and matched MCP image |
+| [0fed024](https://github.com/notakshayp/rakt/commit/0fed024) · [Clip](evidence/ember.gif) | CPU and native presentation | Thirteen tests, standalone app input, step, resize, shutdown and matched MCP image |
+
+The [first Actions run](https://github.com/notakshayp/rakt/actions/runs/51350738107) expired waiting for a macOS runner. There was no test result. The workflow now splits Linux simulation checks from macOS packaging. On a headless host substitute `blood build rakt.headless -o rakt` and omit the window smoke test.
 
 ## Reproduce from a clean tree
 

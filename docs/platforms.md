@@ -11,9 +11,13 @@ Extract into an empty directory and add that directory to PATH. Keep std-store b
 | Compiler, native CLI | tested | blood new, test, build and run. Disposable assertion 3u64 == 4 failed with exit 1, corrected equality passed. |
 | Darwin ABI | runs | Direct getpid and pthread_main_np calls returned a positive PID and main thread status 1. |
 | Web | blocked | Minimal wasm32-unknown-unknown build failed at link with “could not start wasm-ld”. |
-| Linux, Windows, mobile, Metal, audio device, packaging | planned | No verified consumer builds |
+| Windows, mobile, Metal, audio callback | planned | No verified consumer builds |
 
 Planned means untried. Blocked means an observed obstacle. Compiles means a successful build. Runs means observed execution. Tested means specific checks passed. Supported requires ongoing regression coverage. Blood has profile and bench, with no standalone source formatter listed by this release.
+
+## Headless target
+
+On the M0 host `blood build rakt.headless --target x86_64-unknown-linux-gnu --emit ir -o out/linux-headless` produced LLVM IR without Objective-C calls. The alternate entry restricts discovery to commands that work without a window. Linux execution needs a native runner. The CI matrix pins the Linux x86-64 archive to SHA-256 `1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8`.
 
 ## Native first light · 2026-12-23
 
