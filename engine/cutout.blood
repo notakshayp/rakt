@@ -1,0 +1,125 @@
+namespace rakt.spatial
+
+@derive(Copy)
+pub struct OpacityLevel {
+    pub side:u64
+    pub offset:u64
+}
+
+pub struct OpacityMask {
+    pub cutoff:u8
+    pub levels:Vec<OpacityLevel>
+    pub data:std.bytes.Bytes
+}
+
+/// Row-major R8 levels, largest first. The 4096 limit keeps a full
+/// reduction of 255-valued texels within a u32.
+pub fn cutout_mips(side:u64, cutoff:u8, source:std.bytes.Bytes) -> Option<OpacityMask> {
+    if side == 0 || side > 4096 || cutoff == 0 { return .None }
+    if (side & (side-1)) != 0 || source.len() != side*side { return .None }
+    let bytes = source.view_of()
+    let sums = Vec.filled<u32>(bytes.len(),0)
+    let covered:u64 = 0
+    for i in 0..bytes.len() {
+        sums[i] = bytes[i].to_u32()
+        if bytes[i] >= cutoff { covered += 1 }
+    }
+    let data = std.bytes.Bytes.with_capacity(bytes.len()*4/3+1)
+    data.push_bytes(bytes)
+    let levels:Vec<OpacityLevel> = [.{side:side,offset:0}]
+    let width = side
+    let area:u64 = 1
+    while width > 1 {
+        let half = width/2
+        area *= 4
+        let hist = Vec.filled<u64>(256,0)
+        // Reduce the original sums in place. Corrected alpha never feeds
+        // the next mip, so ties cannot change a coarser level's ranking.
+        for i in 0..half*half {
+            let k = (i/half)*2*width+2*(i%half)
+            let total = sums[k]+sums[k+1]+sums[k+width]+sums[k+width+1]
+            sums[i] = total
+            hist[(total.to_u64()+area/2)/area] += 1
+        }
+        let keep = (covered+area/2)/area
+        let bin:u64 = 255
+        while bin > 0 && hist[bin] < keep {
+            keep -= hist[bin]
+            bin -= 1
+        }
+        let offset = data.len()
+        levels.push(.{side:half,offset:offset})
+        data.resize(offset+half*half,0)
+        // Break ties across the level in alternating scan directions.
+        let carry = hist[bin]/2
+        for y in 0..half {
+            for x in 0..half {
+                let column = if y%2 == 0 { x } else { half-1-x }
+                let i = y*half+column
+                let mean = (sums[i].to_u64()+area/2)/area
+                let visible = mean > bin
+                if mean == bin {
+                    carry += keep
+                    visible = carry >= hist[bin]
+                    if visible { carry -= hist[bin] }
+                }
+                let value = mean.to_u8()
+                if visible && value < cutoff { value = cutoff }
+                if !visible && value >= cutoff { value = cutoff-1 }
+                data.set(offset+i,value)
+            }
+        }
+        width = half
+    }
+    .Some(OpacityMask {cutoff:cutoff,levels:move levels,data:move data})
+}
+
+/// Nearest texel in a selected mip. Invalid coordinates reject the sample.
+pub fn cutout_sample(mask:OpacityMask, level:u64, x:u64, y:u64) -> bool {
+    if level >= mask.levels.len() || mask.cutoff == 0 { return false }
+    let m = mask.levels[level]
+    if m.side > 4096 || x >= m.side || y >= m.side || m.offset >= mask.data.len() {
+        return false
+    }
+    let i = y*m.side+x
+    if i >= mask.data.len()-m.offset { return false }
+    mask.data.view_of()[m.offset+i] >= mask.cutoff
+}
+
+test "invalid opacity inputs reject before allocation or sampling" {
+    let bytes = std.bytes.Bytes.new()
+    assert cutout_mips(0,128,bytes) is .None
+    bytes.resize(9,255)
+    assert cutout_mips(3,128,bytes) is .None
+    assert cutout_mips(4,128,bytes) is .None
+    assert cutout_mips(8192,128,bytes) is .None
+    bytes.resize(1,0)
+    bytes.set(0,128)
+    assert cutout_mips(1,0,bytes) is .None
+    let .Some(mask) = cutout_mips(1,128,bytes) else { assert false; return }
+    bytes.set(0,0)
+    assert cutout_sample(mask,0,0,0)
+    assert !cutout_sample(mask,0,1,0) && !cutout_sample(mask,1,0,0)
+}
+
+test "partial alpha honors a non-default cutoff and preserves minority coverage" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.resize(16,199)
+    for i in 0u64..4 { bytes.set(i,200) }
+    let .Some(mask) = cutout_mips(4,200,bytes) else { assert false; return }
+    let count:u64 = 0
+    for i in 0u64..4 {
+        if cutout_sample(mask,1,i%2,i/2) { count += 1 }
+    }
+    assert count == 1 && !cutout_sample(mask,2,0,0)
+}
+
+test "solid and empty masks retain their coverage through the last mip" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.resize(4,255)
+    let .Some(opaque) = cutout_mips(2,255,bytes) else { assert false; return }
+    assert cutout_sample(opaque,1,0,0)
+    for i in 0u64..4 { bytes.set(i,0) }
+    let .Some(clear) = cutout_mips(2,1,bytes) else { assert false; return }
+    assert !cutout_sample(clear,1,0,0)
+}
