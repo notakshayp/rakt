@@ -303,9 +303,28 @@ float3 soil(texture2d_array<float> scan, texture2d_array<float> relief, Plane q,
     return c*float3(.60f,.555f,.47f)*(.40f+.95f*hollow)*(.62f+.72f*mid);
 }
 
-float3 pebbles(texture2d_array<float> scan, Plane q, float pick) {
-    float3 c = scatter(scan,q,2.4f,5,pick);
-    return mix(float3(grey(c)),c,.72f)*.72f;
+float3 pebbleSample(texture2d_array<float> scan, Plane q, bool normal) {
+    float2 uv = q.p/2.4f, dx = q.x/2.4f, dy = q.y/2.4f;
+    // Strong minification already removes all identifiable stones. Cross
+    // fade to a single filtered tap, including through the water surface.
+    float k = smoothstep(.09f,.22f,min(length(dx),length(dy)));
+    float3 c = 0.f;
+    if (k < 1.f) {
+        auto chart = rakt::tile_chart(uv*1.35f);
+        c = rakt::sample_surface(scan,wrap,5u,uv,dx,dy,chart,normal);
+    }
+    if (k > 0.f) {
+        float3 simple = normal ? float3(0.f,0.f,1.f) : tile(scan,q,2.4f,5u);
+        c = mix(c,simple,k);
+    }
+    return c;
+}
+
+float3 pebbles(texture2d_array<float> scan, Plane q) {
+    float3 c = pebbleSample(scan,q,false);
+    float drift = noise(q.p*.18f+31.f);
+    float3 tint = mix(float3(.84f,.88f,.90f),float3(1.14f,1.05f,.90f),drift);
+    return mix(float3(grey(c)),c,.72f)*.72f*tint;
 }
 #endif
 
@@ -442,10 +461,10 @@ fragment float4 recordSurface(Face in [[stage_in]], constant Frame &f [[buffer(1
     // Shore: dry pebbles, then a dark wet band that matches the water's bed.
     float wet = 0.f;
     if (beach > .01f) {
-        base = mix(base,pebbles(scan,flatland,pick),beach);
+        base = mix(base,pebbles(scan,flatland),beach);
         if (!glass) {
-            float2 stones = tangent(relief,flatland,2.4f,5);
-            n = normalize(mix(n,normalize(flat+float3(stones.x,0.f,-stones.y)*.8f*mid),beach));
+            float2 stones = pebbleSample(relief,flatland,true).xy;
+            n = normalize(mix(n,normalize(flat+float3(stones.x,0.f,stones.y)*.8f*mid),beach));
         }
         wet = smoothstep(.34f+.16f*noise(p.xz*1.1f),.04f,p.y);
         base *= 1.f-.55f*wet;
@@ -700,7 +719,8 @@ fragment float4 recordSurface(Sheet in [[stage_in]], constant Frame &f [[buffer(
     float run = depth/max(-down.y,.25f);
     float2 q = p.xz+down.xz*run;
     float web = pow(1.f-abs(2.f*noise(q*.9f+t*.35f)-1.f),3.f)*pow(1.f-abs(2.f*noise(q*1.15f-t*.28f+5.f)-1.f),2.f);
-    float3 stones = depth > 14.f ? float3(0.f) : pebbles(scan,Plane{q,dfdx(p.xz),dfdy(p.xz)},noise(q*.071f+3.f))*.55f;
+    Plane refracted = {q,dfdx(q),dfdy(q)};
+    float3 stones = depth > 14.f ? float3(0.f) : pebbles(scan,refracted)*.55f;
     float3 torch = headlight(p,float3(0,1,0),.6f,f);
     float3 floorLit = stones*(torch*1.6f+light*max(f.key.y,0.f)*(.42f+2.1f*web*exp(-depth*.35f))+ambient(float3(0,1,0),f)*.8f);
     float3 loss = exp(-(run+depth*.6f)*float3(.36f,.165f,.160f));

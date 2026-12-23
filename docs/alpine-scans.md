@@ -110,7 +110,7 @@ blood build alpine_scans.pack -o pack
 app=AlpineScans.app/Contents
 mkdir -p $app/MacOS $app/Resources
 cp alpine_scans/Info.plist $app/
-cp alpine_scans/valley.metal ../assets/*.rgba ../assets/scans.bin $app/Resources/
+cp kit/engine/tiling.metal alpine_scans/valley.metal ../assets/*.rgba ../assets/scans.bin $app/Resources/
 blood build alpine_scans.main -o $app/MacOS/alpine_scans
 codesign --force --sign - AlpineScans.app
 codesign --verify --strict AlpineScans.app
@@ -146,3 +146,18 @@ The package adds two typed `objc_msgSend` calls: `drawIndexedPrimitives:indexCou
 - Terrain tiers are not blended.
 - Shadow detail follows distance from the shadow centre and can change in view.
 - Tested on one Apple M5. Other GPUs and long sessions are untested.
+
+## Pebble mapping
+
+[The kit sampler](../engine/tiling.metal) uses the same triangular chart on both banks and through the water. Each world-space lattice vertex selects a stable scale, rotation and offset. The three samples share their transform with the screen derivatives. Rotate the decoded tangent slope back into the chart before combining it with the surface. The scan has downward V. This assumes isotropic material without landmarks or directional features. It borrows the lattice idea from [procedural stochastic texturing](https://thomasdeliot.wixsite.com/blog/single-post/2018/10/08/procedural-stochastic-textures-by-tiling-and-blending-gpu-zen-2). It omits histogram transfer and uses fourth-power weights for contrast. Visible stones cost three taps per map. At strong minification the transition can briefly use four albedo taps before falling back to one.
+
+A local M5 material probe used the actual layer 5 maps and the film resolve. To repeat, draw two flat full-width strips, 2240 × 630 each, with a 2.4 m period per 140 internal pixels, centred separately. Store linear luminance and remapped tangent X in R and G. In the first strip use the old scatter with pick noise at world × 0.071 + 3 and a single unrotated tangent sample. In the second use pebbleSample before tint. Resolve to 1920 × 1080, exclude 8 columns and 10 rows at each edge and compute horizontal Pearson correlation on overlapping pixels. No water or lighting was applied.
+
+| Channel | 2.4 m (120 px) before → after | 4.8 m (240 px) before → after |
+|---|---|---|
+| Luminance | 0.5502 → −0.0075 | 0.4975 → −0.0140 |
+| Tangent X | 1.0000 → 0.0046 | 1.0000 → 0.0046 |
+
+Luminance standard deviation at 120 px went from 20.53 to 19.56 in resolved byte values. This tests specific repeats. Inspect moving refraction and the grazing-angle bank separately.
+
+A signed capture bundle can set a default mode such as `views` in `Contents/Resources/task.txt` before signing. An explicit command-line mode takes precedence. Absence of the file launches play.
