@@ -1,0 +1,7 @@
+# Inventory
+
+Original engine, examples, tooling, tests, documentation and marks are covered by [MIT](LICENSE). No third-party sources, assets or fonts are vendored.
+
+* All .blood files use [Blood and std 0.0.19](https://github.com/anomalyco/blood/tree/v0.0.19) by Anomaly, MIT. Keep the [license](https://github.com/anomalyco/blood/blob/v0.0.19/LICENSE) and applicable third-party and Unicode notices with redistributions. The compiler archive includes these notices.
+* Apple Clang 21 and SDK 27.3 are external build tools. macOS provides libSystem at runtime under Apple’s terms. No SDK or driver is redistributed.
+* The SVG letters are original paths. The tagline requests a locally installed monospace face.
