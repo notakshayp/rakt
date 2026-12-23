@@ -7,3 +7,5 @@ Original engine, examples, tooling, tests, documentation and marks are covered b
 * The SVG letters are original paths. The tagline requests a locally installed monospace face.
 
 The native adapter in platform/mac.blood uses Apple AppKit (including NSSound), Foundation, the Objective-C runtime and poll from libSystem, supplied by macOS. The game builds use no third-party engine, renderer, physics, interpreter or model. PNG uses the bundled Blood standard library. FFmpeg 8.1.2 was used externally to encode the documentation clip and is not shipped or linked. Actions checkout v4.2.2 is an external MIT-licensed CI step by GitHub, pinned by commit in the workflow.
+
+Metal.framework is supplied by macOS. The original hardware shader in platform/probe.metal is written in Metal Shading Language and covered by the project MIT license. Device selection, resource lifetime, compilation, submission and readback checks are in Blood. The shader includes Apple's system metal_stdlib header at runtime. No driver, system headers or compiler are redistributed.

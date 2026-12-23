@@ -53,6 +53,8 @@ A second camera below the path renders reflections. Raindrops disturb them. A li
 ./rakt audio out/panorama.rkt
 ```
 
+**Metal on Apple Silicon** · A [hardware check](docs/platforms.md#apple-silicon-metal-readback) drew a red triangle at two sizes and read back six pixels. Run `./rakt metal --json` from the project root. [Observed output](docs/evidence/metal.json)
+
 ### Can an agent tell why the bell rang but the gate stayed shut?
 
 | Disconnected · tick 176 | Connected · tick 176 |

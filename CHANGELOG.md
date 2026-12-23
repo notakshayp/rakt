@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Added direct Metal device discovery and an offscreen triangle readback check for Apple Silicon.
+
 * Added a playable first-person courtyard, a monsoon gorge, software 3D rendering, bell and footstep synthesis, Lookout.app, pixel picking, voice inspection and a reversible gate repair. Existing format 1 tapes still replay. Newly written marks include an optional `lookout` field.
 
 ## v0.0.1-prealpha.1

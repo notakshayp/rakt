@@ -11,7 +11,7 @@ Extract into an empty directory and add that directory to PATH. Keep std-store b
 | Compiler, native CLI | tested | blood new, test, build and run. Disposable assertion 3u64 == 4 failed with exit 1, corrected equality passed. |
 | Darwin ABI | runs | Direct getpid and pthread_main_np calls returned a positive PID and main thread status 1. |
 | Web | blocked | Minimal wasm32-unknown-unknown build failed at link with “could not start wasm-ld”. |
-| Windows, mobile, Metal, audio callback | planned | No verified consumer builds |
+| Windows, mobile, audio callback | planned | No verified consumer builds |
 
 Planned means untried. Blocked means an observed obstacle. Compiles means a successful build. Runs means observed execution. Tested means specific checks passed. Supported requires ongoing regression coverage. Blood has profile and bench, with no standalone source formatter listed by this release.
 
@@ -28,3 +28,23 @@ The standalone application was launched outside the repository. Manual input col
 ## Courtyard
 
 The 3D path is portable CPU code. Both presentation sizes use the same camera, simulation and geometry. H toggles a 640 × 360 view in a standalone game or Watch. MCP keeps a 320 × 180 frame for reproducible pixel queries. The macOS binding adds the NSSound `setVolume:` selector through `objc_msgSend`. The bell uses mono attenuation and one fixed shelter region. It has no stereo positioning or geometric audio ray tracing. The 1280 × 720 movie uses offline replay capture with the 24 kHz mono WAV. Live speaker output was not independently recorded.
+
+## Apple Silicon Metal readback
+
+A signed local QA app reached the default device, compiled the [two shader functions](../platform/probe.metal), submitted a triangle three times, waited for completion and checked both an inside and outside pixel. [Result transcribed from the app](evidence/metal.json). The targets were shared RGBA8Unorm textures sized 64 × 64, 256 × 144 and 64 × 64. Each target was destroyed after its samples. A solid red clear fails the corner check.
+
+`./rakt doctor --json` reports device availability in this process. `./rakt metal --json` additionally compiles the local probe and checks GPU output. Run it at the root of a trusted checkout. A missing device or failed draw returns 1. In the restricted terminal the framework returned no device. The separately launched native app completed all draws. The game stays on the CPU in both cases. Hosted builds check compilation and packaging only. No Metal window presentation, game meshes, sustained performance or Intel Mac support has been verified.
+
+To reproduce the native check after creating `out/rakt.icns` with the [packaging steps](status.md), run the following.
+
+```sh
+mkdir -p out/MetalCheck.app/Contents/MacOS out/MetalCheck.app/Contents/Resources
+cp platform/MetalCheck.plist out/MetalCheck.app/Contents/Info.plist
+cp platform/probe.metal out/rakt.icns out/MetalCheck.app/Contents/Resources/
+blood build rakt.mac.probe -o out/MetalCheck.app/Contents/MacOS/metalcheck
+codesign --force --sign - out/MetalCheck.app
+codesign --verify --strict out/MetalCheck.app
+open out/MetalCheck.app
+```
+
+The [binding](../platform/metal.blood) uses Metal and the Objective-C runtime directly. On Darwin arm64 the 48-byte MTLRegion crosses the ABI indirectly. The one-pixel read uses a 4-byte buffer, a stride of 4 and a 1 × 1 × 1 region. The probe is an explicit local operation. It is absent from the MCP tools.
