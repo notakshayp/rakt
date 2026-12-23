@@ -6,7 +6,7 @@ Build the project you trust first. The command and argument array below use abso
 {"mcpServers":{"rakt":{"command":"/path/to/rakt/rakt","args":["mcp","--project","/path/to/rakt"]}}}
 ```
 
-The compiled scenes live in the executable. The project argument checks the package marker. No project scripts are loaded. Each process owns one isolated simulation. IDs are process-local. EOF ends it. No sockets, accounts, model, external writes or capture permissions are required. Start a fresh server for a different build. Developer inspection and temporary mask edits are available to the launching client. Never expose this development server to untrusted callers.
+The compiled scenes live in the executable. The project argument checks the package marker. No project scripts are loaded. Each process owns one isolated simulation. IDs are process-local. EOF ends it. No sockets, accounts, model, external writes or capture permissions are required. Start a fresh server for a different build. Developer inspection and temporary mask and connection edits are available to the launching client. Never expose this development server to untrusted callers.
 
 Use [MCP over stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio). UTF-8, one JSON-RPC message per line, at most 65,536 bytes, nesting capped at 32. Only tools are advertised. For 2026-07-28 pass protocolVersion, clientInfo and clientCapabilities in params._meta under io.modelcontextprotocol/ on every request. Start with server/discover. For [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) send initialize, wait for the answer, send notifications/initialized and call tools/list. No subscriptions, background jobs or unsolicited chat delivery. The QA package is an independent native client for the legacy flow. Modern discovery is unit tested. Inspector and third-party host configuration remain unverified.
 
@@ -19,6 +19,15 @@ Use [MCP over stdio](https://modelcontextprotocol.io/specification/2026-07-28/ba
 Each mutation takes the current expected_revision and a unique request_id of 1–64 UTF-8 bytes. Retry the immediately previous successful mutation with identical arguments to get the original result. Older IDs are rejected. Restart after 8192 writes. Each step accepts 1–600 ticks with a 3600 tick recording limit. No persistent edits. [Generated tool definitions](tools-v1.json) include input schemas.
 
 For shell clients run `./rakt session --json < fixtures/investigate.jsonl`. Output is one object per line. [Recorded responses](evidence/investigation.jsonl) pair the actual MCP results with their inputs. Agent errors in a session are per-request. The CLI exits 0 for completion, 1 for a failed scenario or replay, 2 for invalid use and 3 for I/O failure.
+
+## Investigate the 3D gate
+
+Run `./rakt session --json < fixtures/lookout.jsonl` or build the separate QA client and run `./out/client bell`. The CLI stream includes media as base64. The [34-call transcript](evidence/lookout.jsonl) replaces each payload with the name of the field that matched across transports.
+
+1. Start `silent`, take a frame and call `scene_pick` with `{"pixel":{"x":124,"y":65}}`. The bell surface is 4777 mm along the camera axis at spawn. The top-left PNG origin is (0, 0). The visible mesh wins before rain and glow. IDs name surface groups, not unique instances.
+2. Checkpoint, walk 74 ticks and press start for one tick. `audio_inspect` reports an active bell 179 cm away. Move forward another 166 ticks. The gate is still locked at 760 cm. `entity_inspect` exposes the disconnected listener.
+3. Restore spawn and use `bell_link` with `{"connected":true,"expected_revision":11,"request_id":"repair"}`. This session-only edit resets the tape and invalidates the checkpoint. Use `scene_undo` at tick zero to undo the latest edit.
+4. Repeat the same input. `events_read` now reports the strike at 75, open gate at 111 and shelter at 241. Gain falls from 1000 to 150 parts per thousand. Compare the captured PCM and verify twice. The longer gallery tape looks around first, so its event ticks differ.
 
 ## Watch the MCP session
 

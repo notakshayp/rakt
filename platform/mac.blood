@@ -7,6 +7,7 @@ pub extern service Cocoa {
     fn send(obj: u64, selector: u64) -> u64 = "objc_msgSend"
     fn one(obj: u64, selector: u64, a: u64) -> u64 = "objc_msgSend"
     fn window(obj: u64, selector: u64, x: f64, y: f64, w: f64, h: f64, flags: u64, backing: u64, defer_it: u8) -> u64 = "objc_msgSend"
+    fn volume(obj: u64, selector: u64, gain: f32) = "objc_msgSend"
     fn size(obj: u64, selector: u64, w: f64, h: f64) = "objc_msgSend"
     fn text(obj: u64, selector: u64, text: std.ffi.CStr) -> u64 = "objc_msgSend"
     fn event(obj: u64, selector: u64, mask: u64, date: u64, mode: u64, dequeue: u8) -> u64 = "objc_msgSend"
@@ -29,8 +30,8 @@ priv fn string(text: std.ffi.CStr) -> u64 needs { Cocoa } {
     Cocoa.text(Cocoa.cls(c"NSString"),Cocoa.sel(c"stringWithUTF8String:"),text)
 }
 
-priv fn display(view: u64, frame: rakt.pixels.Canvas) -> bool needs { Cocoa } {
-    let bytes = rakt.pixels.bmp(frame)
+priv fn display(view: u64, frame: rakt.pixels.Canvas, detail:bool) -> bool needs { Cocoa } {
+    let bytes = if detail { rakt.pixels.bitmap(frame,640,360) } else { rakt.pixels.bmp(frame) }
     let data = Cocoa.bytes(Cocoa.cls(c"NSData"),Cocoa.sel(c"dataWithBytes:length:"),bytes)
     let image = Cocoa.one(alloc(c"NSImage"),Cocoa.sel(c"initWithData:"),data)
     if image == 0 { return false }
@@ -71,6 +72,7 @@ priv fn begin(mut s: rakt.host.Session, scene: str) {
     s.tape = rakt.host.record(s.world)
     s.saved = .None
     s.undo = .None
+    s.notes = []
     s.generation += 1
     s.revision += 1
 }
@@ -92,13 +94,13 @@ priv fn run(app: u64, win: u64, view: u64, scene: str, server: bool, smoke: bool
     let editing = false
     let draft = ""
     let voices: Vec<u64> = []
-    for pitch in 0u64..6 {
-        let pcm = rakt.audio.chime(pitch)
+    for pitch in 0u64..9 {
+        let pcm = if pitch >= 7 { rakt.audio.wav(rakt.lookout.foley(pitch==8)) } else if pitch == 6 { rakt.audio.wav(rakt.lookout.bell_wave()) } else { rakt.audio.chime(pitch) }
         let data = Cocoa.bytes(Cocoa.cls(c"NSData"),Cocoa.sel(c"dataWithBytes:length:"),pcm)
         voices.push(Cocoa.one(alloc(c"NSSound"),Cocoa.sel(c"initWithData:"),data))
     }
     defer {
-        for ix in 0u64..6 {
+        for ix in 0u64..9 {
             let voice = voices[ix]
             let _ = Cocoa.send(voice,Cocoa.sel(c"stop"))
             let _ = Cocoa.send(voice,Cocoa.sel(c"release"))
@@ -106,15 +108,25 @@ priv fn run(app: u64, win: u64, view: u64, scene: str, server: bool, smoke: bool
     }
     let last_score: u64 = 0
     let was_open = false
+    let ringing = false
+    let detail = false
+    let pending_press = false
+    let last_foot = rakt.lookout.foot(.{})
+    let previous_tick:u64 = 0
+    let previous_generation:u64 = 0
+    let previous_revision:u64 = 0
+    let previous_pause = false
     while Cocoa.flag(win,Cocoa.sel(c"isVisible")) != 0 {
         let pool = Cocoa.pool()
         defer Cocoa.drain(pool)
         let single = false
+        let redraw = false
         for _ in 0u64..64 {
             let ev = Cocoa.event(app,Cocoa.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),std.u64.MAX,0,mode,1)
             if ev == 0 { break }
             let kind = Cocoa.send(ev,Cocoa.sel(c"type"))
             if kind == 10 || kind == 11 {
+                redraw = true
                 let code = Cocoa.key(ev,Cocoa.sel(c"keyCode"))
                 if kind == 10 && Cocoa.flag(ev,Cocoa.sel(c"isARepeat")) != 0 { continue }
                 if editing {
@@ -138,6 +150,7 @@ priv fn run(app: u64, win: u64, view: u64, scene: str, server: bool, smoke: bool
                     draft = ""
                     continue
                 }
+                if kind == 10 && code == 4 && !server && s.world.game is .Lookout { detail = !detail }
                 if watching && kind == 10 {
                     if code == 15 {
                         rakt.host.seek(mut s,source,0)
@@ -168,6 +181,7 @@ priv fn run(app: u64, win: u64, view: u64, scene: str, server: bool, smoke: bool
                 }
                 if s.human {
                     keyboard(mut keys,code,kind == 10)
+                    if kind == 10 && code == 49 && s.world.game is .Lookout { pending_press = true }
                     if kind == 10 && code == 35 { paused = !paused }
                     if kind == 10 && code == 45 { single = true; paused = true }
                     if kind == 10 && code == 15 {
@@ -201,20 +215,55 @@ priv fn run(app: u64, win: u64, view: u64, scene: str, server: bool, smoke: bool
         debt = if paused { 0 } else { debt + elapsed*60 }
         let count = if single { 1u64 } else { debt/1000000000 }
         debt %= 1000000000
+        let input = keys
+        if pending_press && active && !paused { input.start = true }
         if watching && !s.human {
             rakt.host.playback(mut s,source,count)
             if s.world.tick == source.frames.len() { paused = true }
-        } else { rakt.host.human_step(mut s,keys,count) }
+        } else { rakt.host.human_step(mut s,input,count) }
+        if count > 0 || !s.human || !active || paused { pending_press = false }
         if s.world.tick == 3600 { paused = true }
-        let frame = rakt.host.draw(s.world)
+        let hill = s.world.game is .Lookout
+        if hill && !smoke && !redraw && frames > 0 && previous_pause == paused &&
+           previous_revision == s.revision && previous_tick == s.world.tick && previous_generation == s.generation {
+            let _ = Cocoa.send(app,Cocoa.sel(c"updateWindows"))
+            std.sys.Clock.sleep(.{ns:12000000})
+            continue
+        }
+        previous_pause = paused
+        previous_revision = s.revision
+        let large = hill && !server && (detail || (smoke && frames >= 30))
+        let frame = if large { rakt.pixels.blank() } else { rakt.host.draw(s.world) }
+        if hill {
+            let h = s.world.hill
+            let phase = rakt.lookout.foot(h)
+            if previous_generation == s.generation && s.world.tick > previous_tick {
+                if phase != last_foot { let _ = Cocoa.flag(voices[7],Cocoa.sel(c"play")) }
+                if h.opened > previous_tick { let _ = Cocoa.flag(voices[8],Cocoa.sel(c"play")) }
+            }
+            last_foot = phase
+            if s.human { rakt.lookout.caption(mut frame,h,s.world.tick) }
+        }
+        previous_generation = s.generation
+        previous_tick = s.world.tick
         let score = s.world.spark.score
         if score > last_score || (s.world.yard.open && !was_open) {
             let _ = Cocoa.flag(voices[score],Cocoa.sel(c"play"))
         }
+        let rang = s.world.hill.rung > 0
+        if rang {
+            Cocoa.volume(voices[6],Cocoa.sel(c"setVolume:"),rakt.lookout.gain(s.world.hill).to_f32())
+            if !ringing { let _ = Cocoa.flag(voices[6],Cocoa.sel(c"play")) }
+        } else if ringing { let _ = Cocoa.send(voices[6],Cocoa.sel(c"stop")) }
+        ringing = rang
         last_score = score
         was_open = s.world.yard.open
         strip(mut frame,s,paused,editing,draft,source.frames.len(),server,dev)
-        if !display(view,frame) { return 4 }
+        if large {
+            let full = rakt.lookout.picture(s.world.hill,s.world.tick,2)
+            overlay(mut full.canvas,frame)
+            if !display(view,full.canvas,true) { return 4 }
+        } else if !display(view,frame,false) { return 4 }
         let _ = Cocoa.send(app,Cocoa.sel(c"updateWindows"))
         frames += 1
         if smoke {
@@ -227,7 +276,8 @@ priv fn run(app: u64, win: u64, view: u64, scene: str, server: bool, smoke: bool
                 return 0
             }
         }
-        std.sys.Clock.sleep(.{ns:12000000})
+        let rest: i64 = if hill && !paused { 1000000 } else if hill { 30000000 } else { 12000000 }
+        std.sys.Clock.sleep(.{ns:rest})
     }
     0
 }
@@ -249,6 +299,7 @@ pub fn launch(scene: str, server: bool, smoke: bool, source: rakt.host.Tape, dev
     let _ = Cocoa.send(view,Cocoa.sel(c"release"))
     let title = if server { string(c"RAKT   /   T control    P pause    N step    B note    Esc quit") }
         else if !source.frames.is_empty() { string(c"RAKT   /   Watch     Space play    Arrows step    T take over    B note    Esc quit") }
+        else if scene == "bell" || scene == "silent" { string(c"The Fourth Bell   /   Arrows walk and turn    Space ring    H detail    P pause    R reset    Esc quit") }
         else { string(c"RAKT   /   Space start    P pause    N step    R restart    Esc quit") }
     let _ = Cocoa.one(win,Cocoa.sel(c"setTitle:"),title)
     Cocoa.size(win,Cocoa.sel(c"setContentAspectRatio:"),16.0,9.0)
@@ -259,4 +310,16 @@ pub fn launch(scene: str, server: bool, smoke: bool, source: rakt.host.Tape, dev
     let _ = Cocoa.send(win,Cocoa.sel(c"close"))
     let _ = Cocoa.send(win,Cocoa.sel(c"release"))
     result
+}
+
+test "human courtyard restarts at the bell with released buttons and a fresh tape" {
+    let s = rakt.host.session()
+    begin(mut s,"bell")
+    rakt.host.human_step(mut s,.{up:true},74)
+    rakt.host.human_step(mut s,.{start:true},1)
+    rakt.host.human_step(mut s,.{up:true},166)
+    assert s.world.hill.finish == 241 && s.world.keys.up
+    begin(mut s,"bell")
+    assert s.generation == 2 && s.world.tick == 0 && s.tape.frames.is_empty()
+    assert s.world.hill.rung == 0 && !s.world.keys.up && s.human
 }

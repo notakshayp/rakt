@@ -26,6 +26,42 @@ Watch and feedback landed in [7ad4224](https://github.com/notakshayp/rakt/commit
 
 Both drops start at a 100 pixel clearance with gravity of 600 pixels per second squared. Both hit at tick 35 and settle within 312 ticks. The contact lab holds Right for 120 ticks. The player stops at 220 with the broken mask and reaches 272 with the fix. The pressure plate first activates at 30. Each demo exports every third tick. The bounce GIF plays at 20 fps and the contact GIF slows to 10 fps. The media are local Blood outputs encoded with FFmpeg for the README. Sound is an offline reconstruction from the recorded events, with a half-second tail. It contains no microphone or desktop recording.
 
+## The Fourth Bell · courtyard
+
+The 2D gallery landed in [4b18502](https://github.com/notakshayp/rakt/commit/4b18502). This revision adds the [walk with sound](evidence/lookout.mp4), [gate comparison](evidence/bell.html) and [first capture comparison](evidence/lighting.html). A packaged Lookout.app displayed the human shelter finish. The game and Watch smoke runs each presented 60 frames. Shell-driven windows reported no keyboard focus. The packaged game's keyboard focus is separate. Restart is covered by a test and the smoke path switches detail midway. Inspect the controls in [the README](../README.md).
+
+Thirty-two tests cover depth order, near clipping, shadows, frustum bounds, the gate timeline, the bell, audio falloff, picking, undo and restart alongside the earlier tests. The separate client runs 19 gate, 41 flight and 34 courtyard calls over both transports. The [courtyard transcript](evidence/lookout.jsonl) checks a blocked walk, the repair, two exact replay checks, and matching PNG and WAV payloads. The standard route rings at tick 120, opens at 156 and finishes at 336. The panorama adds a look across the gorge. Its corresponding ticks are 300, 336 and 516. The disconnected control must fail at 360.
+
+```sh
+./rakt scenario run bell --json --record
+./rakt replay fixtures/bell.rkt --verify
+./rakt scenario run silent --json --record && exit 11 || test "$?" -eq 1
+./rakt capture out/silent.rkt 176
+./rakt capture fixtures/bell.rkt 176
+if cmp -s out/silent-176.png out/bell-176.png; then exit 1; fi
+./rakt scenario run panorama --json --record
+./rakt replay out/panorama.rkt --verify
+./rakt capture out/panorama.rkt 105 --hd
+./rakt audio out/panorama.rkt
+./out/client bell > out/lookout
+diff docs/evidence/lookout.jsonl out/lookout
+blood build rakt.measure -o out/measure
+./out/measure
+./rakt play bell --smoke
+./rakt watch out/panorama.rkt --smoke
+```
+
+Run those after building the tools below. The renderer benchmark samples every eighteenth tick of the panorama starting at tick one. It measures 30 CPU frames per size without AppKit or encoding. In two local runs before shadow mapping and rain rings, the means were 10.6–11.1 ms at 320 × 180 and 27.5–29.0 ms at 640 × 360. The added effects took the means to 16.0–16.2 ms and 38.6–39.0 ms. A subsequent foliage bounds and camera motion pass measured 15.8–16.1 ms and 40.4–40.6 ms. No reliable speedup. Paused and unchanged frames now skip scene rendering. These short samples include system load and are not FPS promises.
+
+For the [local gallery](evidence/index.html), the CPU renderer saved 541 frames in about 138 seconds on Apple Silicon. The WAV peaked at −5.1 dBFS. FFmpeg only encodes the engine output. Produce the panorama audio and tape as above, then run the following before another bell capture reuses the numbered files.
+
+```sh
+./rakt capture out/panorama.rkt 540 --hd --film
+ffmpeg -hide_banner -loglevel error -y -framerate 60 -i out/hd-bell-%d.png -i out/bell.wav -vf 'fps=30,tpad=stop_mode=clone:stop_duration=0.5' -shortest -pix_fmt yuv420p -c:v libx264 -threads 4 -crf 26 -maxrate 3400k -bufsize 3400k -preset medium -c:a aac -b:a 96k -movflags +faststart out/lookout.mp4
+```
+
+The bridge remains scenery. Next, make it traversable, drive delayed footsteps from recorded movement and test a mid-route save. High-resolution real-time rendering still needs a GPU backend. The human session is limited to 3,600 ticks before restart. Longer walks need a larger or streamed tape.
+
 ## Reproduce from a clean tree
 
 ```sh
@@ -79,7 +115,13 @@ codesign --force --sign - out/Ember.app
 codesign --force --sign - out/Watch.app
 codesign --verify --strict out/Ember.app
 codesign --verify --strict out/Watch.app
-open out/Ember.app
+mkdir -p out/Lookout.app/Contents/MacOS out/Lookout.app/Contents/Resources
+cp platform/Lookout.plist out/Lookout.app/Contents/Info.plist
+cp out/rakt.icns out/Lookout.app/Contents/Resources/
+blood build rakt.lookout_game -o out/Lookout.app/Contents/MacOS/lookout
+codesign --force --sign - out/Lookout.app
+codesign --verify --strict out/Lookout.app
+open out/Lookout.app
 ```
 
-This local build uses ad-hoc signing. No distribution signature or notarization. Run `open out/Watch.app` for offline playback. Both bundles omit developer capture writes. The development CLI is separate. The next priority is an attachable observer with reconnect, followed by durable frame references. [Limitations and tests](platforms.md) · [Roadmap](../ROADMAP.md)
+This local build uses ad-hoc signing. No distribution signature or notarization. Run `open out/Watch.app` for offline playback. All three bundles omit developer capture writes. The development CLI is separate. An attachable observer and durable frame references remain open. [Limitations and tests](platforms.md) · [Roadmap](../ROADMAP.md)

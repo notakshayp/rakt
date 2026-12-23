@@ -9,10 +9,11 @@ A game engine written in Blood where a person and an agent can play the same sce
 **Pre-alpha** · Apple Silicon macOS · Headless Linux x86-64 · [MIT](LICENSE) · [Engine checklist](ROADMAP.md#engine-checklist) · [Test results](docs/status.md)
 
 <p align="center">
-  <a href="docs/evidence/ember.mp4"><img src="docs/evidence/ember.gif" width="720" alt="A spark crosses a rainy mountain valley, collects five moving lights, and wins."></a><br>
-  <strong>Ember</strong> · CPU-rendered gameplay from a recorded input sequence<br>
-  <a href="https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/ember.mp4">Video with sound ↗</a> · <a href="https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/ember.wav">Five pickup chimes ↗</a> · <a href="docs/evidence/flight.jsonl">41 agent calls</a>
+  <a href="https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/lookout.mp4"><img src="docs/evidence/lookout.png" width="960" alt="A brass bell hangs above a rain-soaked stone path in the Western Ghats. Beyond it, a wooden gate guards a shelter."></a><br>
+  <strong>The Fourth Bell</strong> · Playable courtyard · <a href="https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/lookout.mp4">Watch the 9.5-second walk with sound ↗</a> · <a href="docs/evidence/lookout.jsonl">Read the agent run</a>
 </p>
+
+Look left over the gorge. Walk to the brass bell, ring it and slip under the rising gate. The shelter is marked by a brass sun. RAKT builds the scene from triangles and synthesizes the sound in Blood. This is the first courtyard of a longer game.
 
 ## Try it
 
@@ -27,15 +28,42 @@ blood build -o rakt
 
 | Play on Mac | Connect an agent |
 | --- | --- |
-| `./rakt play ember` | `./rakt mcp --project .` |
-| `./rakt watch fixtures/ember.rkt` | `./rakt mcp --project . --visible` (Mac) |
-| [Game rules](games/ember.blood) | [Setup, tools and CLI fallback](docs/agent.md) |
+| `./rakt play bell` | `./rakt mcp --project .` |
+| `./rakt watch fixtures/bell.rkt` | `./rakt mcp --project . --visible` (Mac) |
+| [Courtyard rules](games/lookout.blood) | [Setup, tools and CLI fallback](docs/agent.md) |
 
-**Space** starts Ember. Fly with **WASD** or the **arrows**. Follow the gold ring and collect five lights before the rain puts you out. **P** pauses, **N** steps, **R** restarts and **Esc** quits.
+**W/S** walk forward and back. **A/D** turn. The arrows also work. Press **Space** near the bell and **H** for higher detail. **P** pauses, **N** steps, **R** restarts and **Esc** quits.
 
 ## Engine demos
 
 Each preview below came from the engine. Open [the local gallery](docs/evidence/index.html) after cloning for playback with sound and a draggable gate comparison. The commands write their results into `out/`.
+
+### The Fourth Bell · 3D rendering and audio
+
+| Across the gorge | Under the bell | Inside the shelter |
+| --- | --- | --- |
+| ![Falls behind a suspension bridge](docs/evidence/gorge.png) | ![Tarnish and rings on the bell](docs/evidence/brass.png) | ![A brass sun between two lamps](docs/evidence/shelter.png) |
+
+A second camera below the path renders reflections. Raindrops disturb them. A light-space depth map casts shadows through the canopy. The bell sings with nine decaying partials. Walk away and the sound fades, then drops again under the roof. The [720p clip](https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/lookout.mp4) is an offline CPU render of a real input tape. The live CPU view runs at 320 × 180 or 640 × 360.
+
+```sh
+./rakt scenario run panorama --json --record
+./rakt watch out/panorama.rkt                 # Mac, press Space
+./rakt capture out/panorama.rkt 105 --hd
+./rakt audio out/panorama.rkt
+```
+
+### Can an agent tell why the bell rang but the gate stayed shut?
+
+| Disconnected · tick 176 | Connected · tick 176 |
+| --- | --- |
+| ![Bell swings beside closed bars](docs/evidence/locked.png) | ![Same camera and swing, clear passage to the sun](docs/evidence/lift.png) |
+
+The [client](qa/client.blood) identified the bell from one pixel. It rang it, observed the player blocked at 7.6 m, restored spawn, changed only the connection and repeated the same actions. The player reached 12 m. Both replays verified. [34 calls and responses](docs/evidence/lookout.jsonl) · [Matched views](docs/evidence/bell.html) · [First render vs today](docs/evidence/lighting.html)
+
+```sh
+./rakt session --json < fixtures/lookout.jsonl
+```
 
 ### Gravity and bounce
 
@@ -50,6 +78,14 @@ Same height, same gravity. Both hit the floor on tick 35. Changing the bounce co
 The white square is the player’s hitbox. At tick 30 it touches both plates. The upper plate ignores the player’s layer and the lower plate lifts its gate. Both players keep moving right. One stops at x=220 and the other reaches x=272. Shown at half speed. [Contact code](engine/motion.blood) · `./rakt demo contacts`
 
 ### 2D drawing, particles and sound
+
+<p align="center">
+  <a href="docs/evidence/ember.mp4"><img src="docs/evidence/ember.gif" width="720" alt="A spark crosses a rainy mountain valley, collects five moving lights, and wins."></a><br>
+  <strong>Ember</strong> · CPU-rendered gameplay from a recorded input sequence<br>
+  <a href="https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/ember.mp4">Video with sound ↗</a> · <a href="https://github.com/notakshayp/rakt/raw/refs/heads/main/docs/evidence/ember.wav">Five pickup chimes ↗</a> · <a href="docs/evidence/flight.jsonl">41 agent calls</a>
+</p>
+
+Run `./rakt play ember`. Press **Space** and fly with the arrows or **WASD**. Collect five lights before the rain puts you out.
 
 | Spawn | Second pickup | Win |
 | --- | --- | --- |
@@ -88,6 +124,6 @@ Try the negative control with `./rakt scenario run broken --json`. It deliberate
 
 ## What comes next
 
-The current engine is 2D. Independent session attachment, general rigid bodies, 3D rendering, spatial sound, a scene editor and *The Fourth Bell* are [on the roadmap](ROADMAP.md).
+The bridge is scenery today. The [roadmap](ROADMAP.md) covers the longer three-bell walk, delayed footsteps, GPU rendering, spatial audio, general rigid bodies, agent reattachment and an editor.
 
 [Architecture](docs/architecture.md) · [Platforms](docs/platforms.md) · [Blood policy](docs/blood-policy.md) · [Contribute](CONTRIBUTING.md) · [Starter issues](https://github.com/notakshayp/rakt/labels/good%20first%20issue)

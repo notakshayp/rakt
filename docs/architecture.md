@@ -17,10 +17,18 @@ flowchart TD
     D --> W[AppKit presentation]
 ```
 
-The root package has separate namespaces. Engine code in engine owns reusable input, geometry, audio synthesis and pixels. It never imports games. The two games own objectives and art. The host in agent binds these to a single tick function and exposes the registry to both transports. The separately compiled qa package talks to executables over pipes and cannot reach game internals.
+The root package has separate namespaces. Engine code in engine owns reusable input, geometry, audio synthesis and pixels. It never imports games. The games own objectives and art. The host in agent binds these to a single tick function and exposes the registry to both transports. The separately compiled qa package talks to executables over pipes and cannot reach game internals.
 
-Coordinates are integer logical pixels, with origin at bottom left, positive x right and y up. A Body is an axis-aligned square with half extent radius. An inclusive overlap and a nonzero layer-mask intersection produce contact. The courtyard latches on the first contact so walking beyond the plate cannot close the door on the player.
+2D coordinates are integer logical pixels, with origin at bottom left, positive x right and y up. A Body is an axis-aligned square with half extent radius. An inclusive overlap and a nonzero layer-mask intersection produce contact. The courtyard latches on the first contact so walking beyond the plate cannot close the door on the player.
 
 Every frame drains at most 64 native events and reads at most 4096 bytes of pending MCP input, then advances simulation, synthesizes presentation cues and presents the resulting frame. Human time uses monotonic nanoseconds with catch-up clamped to 100 ms. Agent time changes only through commands. Title waits consume no recording budget in human mode. The tape holds at most 3600 ticks. Restart at the cap. All state belongs to a single process and thread. No live snapshot is serialized as a memory dump.
 
 A new backend must map physical events to the same Input, release on focus loss, feed human_step or the tool registry, call draw without mutating the world and own native resources until shutdown. Repeat the fixture, resize, focus and EOF tests before advertising it. See platform/mac.blood for the current adapter.
+
+## The 3D path
+
+The game stores integer centimetres and degrees. Rendering converts to metres and radians, with +X right, +Y up and +Z forward at zero yaw. Positive yaw turns toward +X. The camera projects both triangle windings, clips across the near plane and interpolates reciprocal camera depth. The nearest surface writes RGB and a surface ID together. A pick uses the same pixel center, camera basis and depth to recover a world point. Rain, halos and captions cannot steal an interaction.
+
+The game submits geometry to the view, a mirrored view for puddles, and a light view for shadow tests. Grass and crown bounds can reject an entire cluster. A 2 × 2 depth comparison softens the shadow edges. The [renderer](../engine/spatial.blood) has no knowledge of doors or objectives. [The scene](../games/ridge.blood) owns the materials and [the game](../games/lookout.blood) owns movement and gate clearance. Collision uses bounded ground-plane regions. The bridge across the valley is scenery.
+
+Format 1 tapes keep existing 2D playback. Per-frame marks now have an optional `lookout` field. New 2D output encodes that field as null. Replays compare state, never pixel colors, time spent rendering or audio device timing. Sound uses 400 mono samples per tick. The WAV includes rain, footsteps, the latch and the bell. AppKit triggers the three foreground cues from live events.

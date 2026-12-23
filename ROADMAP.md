@@ -8,7 +8,7 @@
 | M0.1 | External tool discovery, movement, gate inspection, rewind, replay twice | Tested via qa/client.blood |
 | M1 | Live window, resize, control handoff and second client attachment | Window and visible stdio work. Reattachment remains open |
 | M2 | Play Ember, replay, catch altered input, take control and pin a comment | Tested in the packaged Mac viewer and external client |
-| M3 | A 3D courtyard, camera, collision, bell and spatial sound | Planned |
+| M3 | A 3D courtyard, camera, collision, bell and gate repair | [Playable](docs/evidence/lookout.mp4). Mono distance gain and roof attenuation only |
 | M4 | The Fourth Bell, a monsoon walk with delayed footsteps and an unseen reply | Planned |
 | M5 | Independent package consumer and shipping tools | Planned |
 | M6 | Linux, then Windows, web and mobile probes | Linux headless passed. Web linker blocked |
@@ -24,20 +24,20 @@ A checked item names a specific working path. Open items describe the next missi
 | --- | --- | --- |
 | Clock and app | Fixed 60 Hz ticks, bounded catch-up, pause, step, restart, resize and exit | Sleep recovery, interpolation, pacing measurements |
 | Platform and input | Apple Silicon window, keyboard actions, release on blur | Pointer picking, gamepads, remapping, touch and haptics |
-| Math and memory | Integer 2D coordinates, boxes and bounded recordings | 3D transforms, rays, lifetime counters, jobs and cancellation |
-| Scenes and entities | Two compiled games, stable actor names, events and a temporary mask edit with undo | Dynamic entities, hierarchy, prefabs, scene serialization and persistent edits |
+| Math and memory | 2D boxes, 3D vectors, camera transforms and bounded recordings | General transforms, rays, lifetime counters, jobs and cancellation |
+| Scenes and entities | Compiled games, surface IDs, events and reversible mask and gate edits | Dynamic entities, hierarchy, prefabs, scene serialization and persistent edits |
 | 2D graphics | CPU pixels, shapes, rain, particles, text, PNG capture | Texture atlas, spritesheets, tilemaps, layers and batching |
-| GPU and 3D | No hardware renderer yet | Metal device, readback, meshes, camera, depth, materials, lighting, shadows and culling |
-| Physics | Gravity and floor bounce, axis-aligned overlaps, layers, trigger masks and door blocking | Casts, broad phase, rigid bodies, constraints, slopes and continuous collision |
-| Characters and animation | Keyboard movement and procedural spark motion | 3D controller, skeletons, clips, blending, IK and ragdolls |
-| Sound | Offline mono mixing, WAV capture and five audible pickup chimes. Mac playback wired | Verify device output, add streaming, buses, panning and spatial occlusion |
-| Game AI and worlds | Seeded 2D scenery and rain | Perception, steering, pathfinding, behaviour, terrain and streaming |
-| UI and accessibility | Pixel font, title, score, objective, win and loss screens | Scalable layout, focus traversal, captions, localization and motion preferences |
+| GPU and 3D | CPU mesh rasterization, depth, clipping, procedural materials, shadows, reflections and fog | Metal device, GPU readback, textures, PBR and antialiasing |
+| Physics | Gravity and floor bounce, axis-aligned overlaps, layers, trigger masks and courtyard blocking | Casts, broad phase, rigid bodies, constraints, slopes and continuous collision |
+| Characters and animation | Keyboard movement and procedural spark and bell motion | General 3D controller, skeletons, clips, blending, IK and ragdolls |
+| Sound | Offline mono mixing, WAV capture and five audible pickup chimes. Bell distance gain and roof attenuation | Verify device output, add streaming, buses, panning and spatial occlusion |
+| Game AI and worlds | Procedural 3D gorge, trees, waterfall and weather | Perception, steering, pathfinding, behaviour, terrain and streaming |
+| UI and accessibility | Pixel font, title, score, objective prompts, bell captions, win and loss screens | Scalable layout, focus traversal, captions, localization and motion preferences |
 | Assets and saves | Procedural artwork, versioned input tapes, atomic writes | Image, WAV and glTF import, dependency graph, hot reload, save slots and migrations |
-| Agent access | Local MCP and CLI, project discovery, input, inspection, PNG and WAV capture, checkpoints | Second client attach, reconnect, permissions, picking and persistent authoring |
+| Agent access | Local MCP and CLI, project discovery, input, inspection, PNG and WAV capture, pixel picking, voice inspection and checkpoints | Second client attach, reconnect, permissions and persistent authoring |
 | Watch | Visible host, takeover, replay stepping and frame notes with replies | Persistent conversation, timeline seek and side-by-side live replays |
-| Tests and profiling | Scenarios, divergent tick detection, image checks and independent client comparison | Random exploration, failure reduction, CPU and GPU timings, allocation and frame budgets |
+| Tests and profiling | Scenarios, divergent tick detection, image checks and independent client comparison and CPU frame sampling | Random exploration, failure reduction, GPU timings, allocation and frame budgets |
 | Editor and distribution | Separate game executable and ad-hoc Mac app bundle | Project generator, independent consumer, editor, signing and additional native backends |
-| Games | [Gate investigation](docs/evidence/investigation.jsonl) and [Ember](docs/evidence/ember.gif) | The Fourth Bell courtyard, then the full 3D walk |
+| Games | [Gate investigation](docs/evidence/investigation.jsonl), [Ember](docs/evidence/ember.gif) and [The Fourth Bell courtyard](docs/evidence/lookout.png) | Traversable bridge, three bells, player lamp, delayed footsteps and the unseen answer |
 
 Networking, multiplayer and plugins come after offline play and packaging.
