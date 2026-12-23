@@ -1,0 +1,113 @@
+namespace rakt.mac
+
+/// Nearest ranks, keeping the original order for matching slow frames to ticks.
+@derive(std.Json)
+priv struct Series {
+    samples:u64 = 0
+    p50:u64 = 0
+    p95:u64 = 0
+    p99:u64 = 0
+    peak:u64 = 0
+    over_33300:u64 = 0
+    values:Vec<u64> = []
+}
+
+priv fn distribution(values:Vec<u64>) -> Series {
+    let sorted:Vec<u64> = []
+    let misses:u64 = 0
+    for i in 0..values.len() {
+        let v = values[i]
+        if v > 33300 { misses += 1 }
+        // Zero reports an unavailable hardware timestamp.
+        if v != 0 { sorted.push(v) }
+    }
+    let n = sorted.len()
+    if n == 0 { return .{values:values.clone()} }
+    sorted.sort()
+    .{samples:n,p50:sorted[(n*50-1)/100],p95:sorted[(n*95-1)/100],
+      p99:sorted[(n*99-1)/100],peak:sorted[n-1],over_33300:misses,values:values.clone()}
+}
+
+test "cadence preserves frame order, excludes missing samples and counts strict budget misses" {
+    let v:Vec<u64> = [33301,0,33300]
+    for i in 0u64..98 { v.push(i+1) }
+    let d = distribution(v)
+    assert d.samples == 100 && d.p50 == 50 && d.p95 == 95 && d.p99 == 33300
+    assert d.peak == 33301 && d.over_33300 == 1 && d.values[0] == 33301 && d.values[1] == 0
+    assert distribution([0u64]).samples == 0 && distribution([99u64]).p99 == 99
+}
+
+/// One drawable per tick. Run the normal renderer and audio-free input simulation.
+/// There is no image readback, file I/O or JSON encoding in the timed interval.
+priv fn pace(shader:str,tape:rakt.host.Tape,sync:bool) -> str needs { Cocoa,std.sys.Clock } {
+    let g = Renderer {profile:true}
+    let error = prepare(mut g,shader)
+    if !error.is_empty() { shutdown(mut g); return error }
+    let mode = if sync { "VSync" } else { "Paced, VSync off" }
+    let win = make_window("RAKT    /    Metal 720p    /    $mode    /    Four courtyard walks    /    Esc cancel")
+    defer { if win != 0 { close_window(win) } }
+    defer shutdown(mut g)
+    if win == 0 || !install(mut g,window_view(win)) { return "no_window" }
+    if !display_sync(g,sync) { return "display_sync" }
+    let _ = Cocoa.one(g.view,Cocoa.sel(c"setHidden:"),0)
+    let intervals:Vec<u64> = []
+    let work:Vec<u64> = []
+    let acquire:Vec<u64> = []
+    let before_draw:Vec<u64> = []
+    let gpu:Vec<u64> = []
+    let active:u64 = 0
+    let allocated:u64 = 0
+    let world = rakt.host.fresh(tape.scene,tape.seed)
+    let previous:u64 = 0
+    let start:u64 = 0
+    let due = std.sys.Clock.now()
+    for i in 0u64..2280 {
+        let pool = Cocoa.pool()
+        defer Cocoa.drain(pool)
+        let now = std.sys.Clock.now()
+        if now < due { std.sys.Clock.sleep(.{ns:(due-now).to_i64()}) }
+        let begin = std.sys.Clock.now()
+        // Rebase after a missed period. Never drop simulation ticks to catch up.
+        due = if begin > due+16666667 { begin+16666667 } else { due+16666667 }
+        if !poll_window(win) { return "cancelled" }
+        let warm = i < 120
+        let index = if warm { i } else { (i-120)%540 }
+        if index == 0 { world = rakt.host.fresh(tape.scene,tape.seed) }
+        rakt.host.advance(mut world,tape.frames[index].keys)
+        let hud = rakt.pixels.blank()
+        let label = if warm { "WARM UP" } else { "PASS ${1+(i-120)/540} OF 4" }
+        rakt.pixels.rect(mut hud,0,0,320,11,0x181721)
+        rakt.pixels.label(mut hud,5,3,"METAL 720P    $label    TICK ${world.tick}    ESC CANCEL",1,0xffefd8)
+        rakt.pixels.rect(mut hud,0,10,((index+1)*320/540).to_i64(),1,0xca3344)
+        let focus = Cocoa.flag(win,Cocoa.sel(c"isKeyWindow")) != 0
+        let request = std.sys.Clock.now()
+        let drawable = next_frame(mut g,false)
+        let acquired = std.sys.Clock.now()
+        if drawable == 0 { return "drawable" }
+        let issue = render_to(mut g,world.hill,world.tick,hud,Cocoa.send(drawable,Cocoa.sel(c"texture")),drawable)
+        let end = std.sys.Clock.now()
+        if !issue.is_empty() { return issue }
+        if g.main.width != 1280 || g.main.height != 720 { return "wrong_extent" }
+        if index == 539 && (world.hill.finish != 516 || world.hill.opened != 336 || world.hill.rung != 300) {
+            return "unexpected_walk"
+        }
+        if warm { start = end }
+        else {
+            intervals.push((end-previous)/1000)
+            work.push((end-begin)/1000)
+            if focus { active += 1 }
+            before_draw.push((request-begin)/1000)
+            acquire.push((acquired-request)/1000)
+            gpu.push(g.last_gpu_us)
+            allocated = std.num.max(allocated,Cocoa.send(g.device,Cocoa.sel(c"currentAllocatedSize")))
+        }
+        previous = end
+    }
+    let enabled = if sync { "true" } else { "false" }
+    let cadence = std.json.encode(distribution(intervals))
+    let frame = std.json.encode(distribution(work))
+    let prep = std.json.encode(distribution(before_draw))
+    let wait = std.json.encode(distribution(acquire))
+    let commands = std.json.encode(distribution(gpu))
+    "{\"ok\":true,\"backend\":\"metal\",\"width\":1280,\"height\":720,\"seed\":${tape.seed},\"warmup\":120,\"laps\":4,\"frames\":2160,\"elapsed_us\":${(previous-start)/1000},\"peak_sampled_metal_bytes\":$allocated,\"display_sync\":$enabled,\"focused_frames\":$active,\"prepare_us\":$prep,\"drawable_us\":$wait,\"interval_us\":$cadence,\"work_us\":$frame,\"gpu_us\":$commands}"
+}

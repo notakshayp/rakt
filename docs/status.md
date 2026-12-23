@@ -156,3 +156,7 @@ open out/Lookout.app
 ```
 
 This local build uses ad-hoc signing. No distribution signature or notarization. Run `open out/Watch.app` for offline playback. All three bundles omit developer capture writes. The development CLI is separate. An attachable observer and durable frame references remain open. [Limitations and tests](platforms.md) · [Roadmap](../ROADMAP.md)
+
+## Last Light and sustained Metal runs
+
+The [paired capture](last-light.md) completed 192 frames per lighting mode at 1280 × 720. The read-only course returns six checkpoints and the rescue fires on tick 390. The Mac app accepted arrow look and switched to night while range stayed at 34 m. [Courtyard pacing](platforms.md#courtyard-frame-pacing) covers another 2,160 frames per setting after warm-up.
