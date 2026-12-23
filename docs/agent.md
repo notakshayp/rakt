@@ -22,7 +22,9 @@ For shell clients run `./rakt session --json < fixtures/investigate.jsonl`. Outp
 
 ## Investigate the 3D gate
 
-Run `./rakt session --json < fixtures/lookout.jsonl` or build the separate QA client and run `./out/client bell`. The CLI stream includes media as base64. The [34-call transcript](evidence/lookout.jsonl) replaces each payload with the name of the field that matched across transports.
+Run `./rakt session --json < fixtures/lookout.jsonl` or build the separate QA client and run `./out/client bell`. The CLI stream includes media as base64. The [37-call transcript](evidence/lookout.jsonl) replaces each payload with the name of the field that matched across transports.
+
+At any tick in `bell` or `silent`, call `pass_capture` with `{"pass":"ids"}`, `{"pass":"depth"}` or `{"pass":"albedo"}`. These read-only CPU views are 320 × 180, even when the window is in high detail. Gold (#ffc34c) identifies the bell assembly (3) and pink (#e84468) the gate (4). Depth fades from warm to cool with distance. Use `scene_pick` for a number in millimetres. Albedo shows the base mesh colors before weather and glow. Replay export takes one pass per call, without `--hd` or `--film`.
 
 1. Start `silent`, take a frame and call `scene_pick` with `{"pixel":{"x":124,"y":65}}`. The bell surface is 4777 mm along the camera axis at spawn. The top-left PNG origin is (0, 0). The visible mesh wins before rain and glow. IDs name surface groups, not unique instances.
 2. Checkpoint, walk 74 ticks and press start for one tick. `audio_inspect` reports an active bell 179 cm away. Move forward another 166 ticks. The gate is still locked at 760 cm. `entity_inspect` exposes the disconnected listener.

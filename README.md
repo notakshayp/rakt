@@ -53,7 +53,15 @@ A second camera below the path renders reflections. Raindrops disturb them. A li
 ./rakt audio out/panorama.rkt
 ```
 
-**Metal on Apple Silicon** · A [hardware check](docs/platforms.md#apple-silicon-metal-readback) drew a red triangle at two sizes and read back six pixels. Run `./rakt metal --json` from the project root. [Observed output](docs/evidence/metal.json)
+### What can the agent see?
+
+| Base color | Depth · warm is near | Surface groups · bell in gold |
+| --- | --- | --- |
+| ![Courtyard before atmospheric effects](docs/evidence/albedo-bell-0.png) | ![Path receding from pale gold to blue](docs/evidence/depth-bell-0.png) | ![Gold bell frame and pink gate](docs/evidence/ids-bell-0.png) |
+
+These CPU views share a camera and a tick. Ask MCP for `pass_capture` with `{"pass":"ids"}` or run `./rakt capture fixtures/bell.rkt 0 --pass ids`. Pick pixel (124, 65) to find the bell.
+
+**Metal on Apple Silicon** · The [offscreen check](docs/platforms.md#apple-silicon-metal-readback) submitted 50,787 triangles at spawn. Metal and the CPU agreed on 53,695 of 53,706 visible surface IDs and both picked the bell. [Read the result](docs/evidence/metal.json)
 
 ### Can an agent tell why the bell rang but the gate stayed shut?
 
@@ -61,7 +69,7 @@ A second camera below the path renders reflections. Raindrops disturb them. A li
 | --- | --- |
 | ![Bell swings beside closed bars](docs/evidence/locked.png) | ![Same camera and swing, clear passage to the sun](docs/evidence/lift.png) |
 
-The [client](qa/client.blood) identified the bell from one pixel. It rang it, observed the player blocked at 7.6 m, restored spawn, changed only the connection and repeated the same actions. The player reached 12 m. Both replays verified. [34 calls and responses](docs/evidence/lookout.jsonl) · [Matched views](docs/evidence/bell.html) · [First render vs today](docs/evidence/lighting.html)
+The [client](qa/client.blood) identified the bell from one pixel. It rang it, observed the player blocked at 7.6 m, restored spawn, changed only the connection and repeated the same actions. The player reached 12 m. Both replays verified. [37 calls and responses](docs/evidence/lookout.jsonl) · [Matched views](docs/evidence/bell.html) · [First render vs today](docs/evidence/lighting.html)
 
 ```sh
 ./rakt session --json < fixtures/lookout.jsonl

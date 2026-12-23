@@ -31,9 +31,18 @@ The 3D path is portable CPU code. Both presentation sizes use the same camera, s
 
 ## Apple Silicon Metal readback
 
-A signed local QA app reached the default device, compiled the [two shader functions](../platform/probe.metal), submitted a triangle three times, waited for completion and checked both an inside and outside pixel. [Result transcribed from the app](evidence/metal.json). The targets were shared RGBA8Unorm textures sized 64 × 64, 256 × 144 and 64 × 64. Each target was destroyed after its samples. A solid red clear fails the corner check.
+An ad-hoc signed local QA app reached the default device, compiled the [four shader functions](../platform/probe.metal), submitted a triangle three times, waited for completion and checked both an inside and outside pixel. [Result transcribed from the app](evidence/metal.json). The targets were shared RGBA8Unorm textures sized 64 × 64, 256 × 144 and 64 × 64. Each target was destroyed after its samples. A solid red clear fails the corner check.
 
-`./rakt doctor --json` reports device availability in this process. `./rakt metal --json` additionally compiles the local probe and checks GPU output. Run it at the root of a trusted checkout. A missing device or failed draw returns 1. In the restricted terminal the framework returned no device. The separately launched native app completed all draws. The game stays on the CPU in both cases. Hosted builds check compilation and packaging only. No Metal window presentation, game meshes, sustained performance or Intel Mac support has been verified.
+The same app submitted 50,787 triangles from the courtyard at spawn. The binding uses `newBufferWithBytes:length:options:` to upload 20 bytes per vertex, then `setVertexBuffer:offset:atIndex:` to bind the stream. A Depth32Float attachment uses greater-than with a zero clear. The fragment shader writes base RGB and the surface ID into RGBA8Unorm. Blood reads back 180 rows of 320 pixels with `getBytes:bytesPerRow:fromRegion:mipmapLevel:`. It checks the nearest surface identified by depth testing, without comparing floating-point depth values.
+
+| Spawn view | Matches out of 53,706 CPU geometry pixels | Required |
+| --- | ---: | ---: |
+| Surface ID | 53,695 | ≥ 99% |
+| Surface ID and base RGB | 53,667 | ≥ 97% |
+
+The pass also requires at least 30,000 reference pixels and bell ID 3 at (124, 65). Pixels with CPU ID zero are excluded. This checks one camera before weather, glow and reflections. It does not measure frame rate.
+
+`./rakt doctor --json` reports device availability in this process. `./rakt metal --json` additionally compiles the local probe and checks GPU output. Run it at the root of a trusted checkout. A missing device or failed draw returns 1. In the restricted terminal the framework returned no device. The separately launched native app completed all draws. The game stays on the CPU in both cases. Hosted builds check compilation and packaging only. No Metal window presentation, sustained performance or Intel Mac support has been verified.
 
 To reproduce the native check after creating `out/rakt.icns` with the [packaging steps](status.md), run the following.
 

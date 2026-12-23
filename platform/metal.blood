@@ -80,7 +80,106 @@ priv fn native_text(value:str) -> u64 needs { Cocoa } {
     Cocoa.source(alloc(c"NSString"),Cocoa.sel(c"initWithBytes:length:encoding:"),bytes.view_of(),4)
 }
 
-priv fn run_gpu(program:str) -> str needs { Cocoa } {
+@derive(std.Json)
+priv struct Comparison {
+    pub triangles:u64 = 0
+    pub pixels:u64 = 0
+    pub id_matches:u64 = 0
+    pub color_matches:u64 = 0
+    pub bell_id:u32 = 0
+}
+
+priv fn compare_rows(view:rakt.spatial.View, target:u64, mut report:Comparison) needs { Cocoa } {
+    let row = std.bytes.Bytes.new()
+    row.resize(1280,0)
+    for y in 0u64..180 {
+        let area = MetalRegion {x:0,y:y,z:0,w:320,h:1,d:1}
+        Cocoa.read_row(target,Cocoa.sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:"),mut row.slice_mut(0,1280),mut area,0)
+        let data = row.view_of()
+        for x in 0u64..320 {
+            let i = (179-y)*320+x
+            let offset = x*4
+            let id = data[offset+3].to_u32()
+            if x == 124 && y == 65 { report.bell_id = id }
+            if view.objects[i] == 0 { continue }
+            report.pixels += 1
+            let rgb = (data[offset].to_u32()<<16) | (data[offset+1].to_u32()<<8) | data[offset+2].to_u32()
+            if view.objects[i] == id {
+                report.id_matches += 1
+                if view.canvas.rgb[i] == rgb { report.color_matches += 1 }
+            }
+        }
+    }
+}
+
+priv fn target_320(dev:u64, format:u64) -> u64 needs { Cocoa } {
+    let info = Cocoa.texture_desc(Cocoa.cls(c"MTLTextureDescriptor"),Cocoa.sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),format,320,180,0)
+    let _ = Cocoa.one(info,Cocoa.sel(c"setStorageMode:"),if format == 252 { 2 } else { 0 })
+    let _ = Cocoa.one(info,Cocoa.sel(c"setUsage:"),4)
+    Cocoa.one(dev,Cocoa.sel(c"newTextureWithDescriptor:"),info)
+}
+
+priv fn mesh(dev:u64, queue:u64, lib:u64, mut report:Comparison) -> str needs { Cocoa } {
+    let f = rakt.lookout.surfaces(.{},0,1,true)
+    report.triangles = f.vertices.len()/60
+    if f.vertices.len()%60 != 0 || report.triangles == 0 { return "empty_mesh" }
+    let buffer = Cocoa.upload(dev,Cocoa.sel(c"newBufferWithBytes:length:options:"),f.vertices.view_of(),0)
+    if buffer == 0 { return "vertex_upload" }
+    defer drop_object(buffer)
+    let vertex = Cocoa.one(lib,Cocoa.sel(c"newFunctionWithName:"),string(c"projectMesh"))
+    let frag = Cocoa.one(lib,Cocoa.sel(c"newFunctionWithName:"),string(c"surfaceColor"))
+    defer drop_object(vertex)
+    defer drop_object(frag)
+    if vertex == 0 || frag == 0 { return "missing_mesh_function" }
+    let pipeline_info = Cocoa.send(alloc(c"MTLRenderPipelineDescriptor"),Cocoa.sel(c"init"))
+    defer drop_object(pipeline_info)
+    let _ = Cocoa.one(pipeline_info,Cocoa.sel(c"setVertexFunction:"),vertex)
+    let _ = Cocoa.one(pipeline_info,Cocoa.sel(c"setFragmentFunction:"),frag)
+    let _ = Cocoa.one(attachment(pipeline_info),Cocoa.sel(c"setPixelFormat:"),70)
+    let _ = Cocoa.one(pipeline_info,Cocoa.sel(c"setDepthAttachmentPixelFormat:"),252)
+    let pipeline = Cocoa.two(dev,Cocoa.sel(c"newRenderPipelineStateWithDescriptor:error:"),pipeline_info,0)
+    if pipeline == 0 { return "mesh_pipeline" }
+    defer drop_object(pipeline)
+    let depth_info = Cocoa.send(alloc(c"MTLDepthStencilDescriptor"),Cocoa.sel(c"init"))
+    defer drop_object(depth_info)
+    let _ = Cocoa.one(depth_info,Cocoa.sel(c"setDepthCompareFunction:"),4)
+    let _ = Cocoa.one(depth_info,Cocoa.sel(c"setDepthWriteEnabled:"),1)
+    let state = Cocoa.one(dev,Cocoa.sel(c"newDepthStencilStateWithDescriptor:"),depth_info)
+    if state == 0 { return "mesh_depth_state" }
+    defer drop_object(state)
+    let texture = target_320(dev,70)
+    let depth = target_320(dev,252)
+    defer drop_object(texture)
+    defer drop_object(depth)
+    if texture == 0 || depth == 0 { return "mesh_targets" }
+    let pass = Cocoa.send(Cocoa.cls(c"MTLRenderPassDescriptor"),Cocoa.sel(c"renderPassDescriptor"))
+    let color = attachment(pass)
+    let z = Cocoa.send(pass,Cocoa.sel(c"depthAttachment"))
+    let _ = Cocoa.one(color,Cocoa.sel(c"setTexture:"),texture)
+    let _ = Cocoa.one(color,Cocoa.sel(c"setLoadAction:"),2)
+    let _ = Cocoa.one(color,Cocoa.sel(c"setStoreAction:"),1)
+    let _ = Cocoa.one(z,Cocoa.sel(c"setTexture:"),depth)
+    let _ = Cocoa.one(z,Cocoa.sel(c"setLoadAction:"),2)
+    let _ = Cocoa.one(z,Cocoa.sel(c"setStoreAction:"),0)
+    Cocoa.depth_value(z,Cocoa.sel(c"setClearDepth:"),0.0)
+    let commands = Cocoa.send(queue,Cocoa.sel(c"commandBuffer"))
+    let encoder = Cocoa.one(commands,Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),pass)
+    if encoder == 0 { return "mesh_encoder" }
+    let _ = Cocoa.one(encoder,Cocoa.sel(c"setRenderPipelineState:"),pipeline)
+    let _ = Cocoa.one(encoder,Cocoa.sel(c"setDepthStencilState:"),state)
+    let _ = Cocoa.three(encoder,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),buffer,0,0)
+    let _ = Cocoa.three(encoder,Cocoa.sel(c"drawPrimitives:vertexStart:vertexCount:"),3,0,report.triangles*3)
+    let _ = Cocoa.send(encoder,Cocoa.sel(c"endEncoding"))
+    let _ = Cocoa.send(commands,Cocoa.sel(c"commit"))
+    let _ = Cocoa.send(commands,Cocoa.sel(c"waitUntilCompleted"))
+    if Cocoa.send(commands,Cocoa.sel(c"status")) != 4 { return "mesh_command_failed" }
+    compare_rows(f,texture,mut report)
+    if report.pixels < 30000 || report.bell_id != 3 ||
+       report.id_matches*100 < report.pixels*99 || report.color_matches*100 < report.pixels*97 { return "mesh_mismatch" }
+    ""
+}
+
+priv fn run_gpu(program:str, mut report:Comparison) -> str needs { Cocoa } {
     if program.is_empty() { return "missing_shader" }
     let dev = Cocoa.default_gpu()
     if dev == 0 { return "no_metal_device" }
@@ -111,15 +210,17 @@ priv fn run_gpu(program:str) -> str needs { Cocoa } {
         let result = if i == 1 { draw_triangle(dev,queue,pipeline,256,144) } else { draw_triangle(dev,queue,pipeline,64,64) }
         if !result.is_empty() { return result }
     }
-    ""
+    mesh(dev,queue,lib,mut report)
 }
 
 pub fn check_gpu(program:str) -> str needs { Cocoa } {
     let pool = Cocoa.pool()
     defer Cocoa.drain(pool)
-    let issue = run_gpu(program)
-    if !issue.is_empty() { return "{\"ok\":false,\"error\":\"$issue\",\"renderer\":\"cpu\"}" }
-    r#"{"ok":true,"probe":"metal","draws":3,"sizes":[[64,64],[256,144],[64,64]],"center_rgb":[255,0,0],"corner_rgb":[0,0,0],"renderer":"cpu"}"#
+    let report = Comparison {}
+    let issue = run_gpu(program,mut report)
+    let stats = std.json.encode(report)
+    if !issue.is_empty() { return "{\"ok\":false,\"error\":\"$issue\",\"mesh\":$stats,\"renderer\":\"cpu\"}" }
+    "{\"ok\":true,\"probe\":\"metal\",\"triangle_draws\":3,\"sizes\":[[64,64],[256,144],[64,64]],\"center_rgb\":[255,0,0],\"corner_rgb\":[0,0,0],\"mesh\":$stats,\"renderer\":\"cpu\"}"
 }
 
 /// Local QA app. Show the actual readback result even when no terminal is attached.

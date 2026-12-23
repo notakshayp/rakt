@@ -28,18 +28,21 @@ Both drops start at a 100 pixel clearance with gravity of 600 pixels per second 
 
 ## Hardware check
 
-All 33 local tests passed. The local MetalCheck app [verified three GPU draws](platforms.md#apple-silicon-metal-readback). A separate test rejects all-black output, swapped channels and an all-red clear. The game footage below still comes from the CPU. Next, submit the same camera and scene geometry to Metal and compare against CPU depth and surface IDs.
+All 35 local tests passed. The local MetalCheck app [checked three triangle draws and one courtyard view](platforms.md#apple-silicon-metal-readback). At spawn, 11 of 53,706 CPU-covered pixels differed in surface ID and 39 differed in ID or base color. The live game and all gallery images use the CPU. Next, compare moving views and add wet stone and brass shading on the GPU.
 
 ## The Fourth Bell · courtyard
 
 The 2D gallery landed in [4b18502](https://github.com/notakshayp/rakt/commit/4b18502). [e1b8995](https://github.com/notakshayp/rakt/commit/e1b8995) passed [both CI jobs](https://github.com/notakshayp/rakt/actions/runs/51367023551) and adds the [walk with sound](evidence/lookout.mp4), [gate comparison](evidence/bell.html) and [first capture comparison](evidence/lighting.html). A packaged Lookout.app displayed the human shelter finish. The game and Watch smoke runs each presented 60 frames. Shell-driven windows reported no keyboard focus. The packaged game's keyboard focus is separate. The clean-build Lookout app accepted R, H and Up, showed the Space prompt, paused on focus loss and reached shelter after restart, movement and a bell strike. Escape closed it. The smoke path also switches detail midway. Inspect the controls in [the README](../README.md).
 
-Thirty-two tests cover depth order, near clipping, shadows, frustum bounds, the gate timeline, the bell, audio falloff, picking, undo and restart alongside the earlier tests. The separate client runs 19 gate, 41 flight and 34 courtyard calls over both transports. The [courtyard transcript](evidence/lookout.jsonl) checks a blocked walk, the repair, two exact replay checks, and matching PNG and WAV payloads. The standard route rings at tick 120, opens at 156 and finishes at 336. The panorama adds a look across the gorge. Its corresponding ticks are 300, 336 and 516. The disconnected control must fail at 360.
+The tests cover depth order, near clipping, shadows, frustum bounds, the gate timeline, the bell, audio falloff, picking, undo and restart alongside the earlier tests. The separate client runs 97 calls over each transport (19 gate, 41 flight and 37 courtyard). The [courtyard transcript](evidence/lookout.jsonl) checks a blocked walk, the repair, two exact replay checks, and matching PNG and WAV payloads. The standard route rings at tick 120, opens at 156 and finishes at 336. The panorama adds a look across the gorge. Its corresponding ticks are 300, 336 and 516. The disconnected control must fail at 360.
 
 ```sh
 ./rakt scenario run bell --json --record
 ./rakt replay fixtures/bell.rkt --verify
 ./rakt scenario run silent --json --record && exit 11 || test "$?" -eq 1
+./rakt capture fixtures/bell.rkt 0 --pass ids
+./rakt capture fixtures/bell.rkt 0 --pass depth
+./rakt capture fixtures/bell.rkt 0 --pass albedo
 ./rakt capture out/silent.rkt 176
 ./rakt capture fixtures/bell.rkt 176
 if cmp -s out/silent-176.png out/bell-176.png; then exit 1; fi
