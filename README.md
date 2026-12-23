@@ -69,16 +69,16 @@ Run `blood run rakt.bench` from the repository root for portable checks or `bloo
 
 Call `signal_inspect` with `{}` to reproduce the [six checkpoints](docs/evidence/signal-route.json) without a GPU. This read-only route uses the same steering and throttle as the videos. For interactive MCP control, pixel picking, rewind and replay, use **The Fourth Bell**. [See the 40 calls that diagnosed a stuck gate](docs/evidence/lookout.jsonl).
 
-## More engine demos
+## More 3D scenes
 
 | Feature | Try it | Evidence |
 | --- | --- | --- |
 | Wet stone, shadows, reflections and distance-based sound | `./rakt play bell` · W/S walk, A/D turn, Space rings the bell | [Courtyard walk with audio](https://github.com/notakshayp/rakt/raw/main/docs/evidence/metal.mp4) · [Live timing](docs/platforms.md#courtyard-frame-pacing) |
 | CPU and Metal, detail and depth of field | In the courtyard press **M** for backend, **H** for detail, **F** for a still | [Lens comparison](docs/evidence/lens.html) · [Five inspection views](docs/regression-gallery.md) |
-| Gravity, bounce, collision masks and triggers | `./rakt demo bounce` · `./rakt demo contacts` | [Physics clips](docs/regression-gallery.md#gravity-and-bounce) |
-| Replay, bookmarks and handoff | `./rakt watch fixtures/ember.rkt` | [Take control](docs/evidence/takeover.md) |
-| An independent game with its own mesh, camera and shader | [Build Prism](docs/metal-consumer.md) | [Orbit clip](https://github.com/notakshayp/rakt/raw/main/docs/evidence/orbit.mp4) · [GPU check](docs/evidence/prism.json) |
+| An independent game with its own mesh, camera and shader | [Check assets](docs/metal-consumer.md#check-assets-before-opening-metal) · [Build Prism](docs/metal-consumer.md) | [Orbit clip](https://github.com/notakshayp/rakt/raw/main/docs/evidence/orbit.mp4) · [GPU check](docs/evidence/prism.json) |
 
-Open [the gallery](docs/evidence/index.html) locally for video playback and comparisons. Every screenshot above comes from the engine.
+Every screenshot above comes from the engine. Open the [capture gallery](docs/evidence/index.html) locally for video playback and comparisons.
+
+The [regression gallery](docs/regression-gallery.md) covers collision, sound, replay and takeover. Its [concept image](docs/regression-gallery.md#art-direction) is an art reference and is excluded from benchmark results.
 
 [Architecture](docs/architecture.md) · [Platforms](docs/platforms.md) · [Blood policy](docs/blood-policy.md) · [Contributing](CONTRIBUTING.md) · [Roadmap](ROADMAP.md) · [Notices](THIRD_PARTY_NOTICES.md)

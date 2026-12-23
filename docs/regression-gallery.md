@@ -65,9 +65,9 @@ The [320 × 180 renderer](../games/monsoon.blood) draws mountain layers, moving 
 
 <img src="evidence/watch-44.png" alt="Watch is paused at tick 44. A human question remains attached to tick 45." width="640">
 
-In `./rakt watch`, press **Space** to play, **B** to type a question and **Return** to pin it. Move back one tick with **Left**. The image above reproduces that check. The note stays at tick 45 while the replay returns to 44. Press **T** then **P** to fly a new route, or **R** to reset the recording.
+Run `./rakt watch fixtures/ember.rkt` to replay Ember. Press **Space** to play, **B** to type a question and **Return** to pin it. Move back one tick with **Left**. The image above reproduces that check. The note stays at tick 45 while the replay returns to 44. Press **T** then **P** to fly a new route, or **R** to reset the recording.
 
-In a visible MCP session the agent can poll `feedback_read` and answer with `chat_post`. **T** returns control. Standalone Watch works offline. Notes live only for the session.
+In a visible MCP session the agent can poll `feedback_read` and answer with `chat_post`. **T** returns control. Standalone Watch works offline. Notes live only for the session. See the [panorama takeover at tick 280](evidence/takeover.md) for the 3D replay check.
 
 ## An agent fixes a gate
 
