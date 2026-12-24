@@ -69,13 +69,19 @@ The [selection test](../examples/consumer/prism/reduction_route.blood) sweeps a 
 
 ## Render the transition
 
+![Full and adaptive geometry above the corresponding light silhouettes](evidence/reduction-walk.png)
+
+Full geometry is on the left and adaptive geometry on the right. The bottom row shows the light’s view. The [83-frame sequence](evidence/reduction-walk.png) plays at 12 frames per second for inspection. Its RGB frames match the Metal captures byte for byte.
+
 The separate [Prism game](../examples/consumer/prism/reduction_walk.blood) bakes two firs, a cliff and thin metal railings into one object. One source mesh supplies all three views of the geometry. The 16-sided crowns can simplify while the ten-sided posts keep their edges. With the default hard-edge threshold, the first CPU run lost 232 railing samples beyond one pixel of corresponding coverage. This game sets `hard_cos` to 0.84, which protects the posts’ 36° corners. A distance limit alone cannot preserve subpixel objects.
 
 | Tier | Bound | Stored alone | Triangles |
 | --- | ---: | ---: | ---: |
-| Source | 0 | Original mesh | 2,176 |
+| Source | 0 | 47,376 B | 2,176 |
 | 18 mm | 17.936 mm | 33,656 B | 1,490 |
 | 55 mm | 53.655 mm | 30,656 B | 1,340 |
+
+The resident table needs 81,336 B. It shares 1,329 source vertices across all three index ranges. The smaller standalone sizes assume compaction and separate ownership.
 
 1. Build a [`reduction_table`](../engine/reduction_draw.blood) with the original `Indexed` geometry and its `Reduction`. The returned `mesh` stores one vertex buffer and all tiers’ indices, starting with the source. Upload that mesh once through `rakt.mac.upload_mesh`. Reserve it for reduction draws. A regular indexed draw would submit every tier at once.
 2. Each frame call `reduction_mix` with the current projection and enclosing sphere, then `reduction_draw(table,mix)`. Reuse that draw for the light and camera. For different scales, calculate both estimates and use the more detailed selection. The fixture uses matched lenses, object distances and resolutions. The two projections view the object from different directions.
@@ -90,7 +96,19 @@ The shader uses pass 0 for shaded geometry, 1 for ID and motion, and 2 for ID an
 
 The fixture rejects an ID mismatch without support in the other view’s 3 × 3 neighbourhood, a mismatch rate of 1% or more, or missing object classes. Both camera silhouettes and shadow depth must repeat on return, including the cut. The mean absolute depth difference summed over matching light IDs and divided by the source's lit pixel count must stay below 5 mm. Fewer than one component in 10,000 may deviate by more than 0.25 px from source motion.
 
-On the CPU, 87 of 297,548 camera pixels and 26 of 291,518 light pixels changed ID. Every change stayed at an edge. All 84 repeat checks passed, with a maximum motion difference of 0.125 px. The JSON includes projected bounds in thousandths of a pixel, triangle counts and coarse samples by frame. These measurements cover static geometry and moving views. Light checks compare the shadow map itself, before receiver filtering.
+In the [CPU run](evidence/reduction-cpu.json), 87 of 297,548 camera pixels and 26 of 291,518 light pixels changed ID. Every change stayed at an edge. All 84 repeat checks passed, with a maximum motion difference of 0.125 px. The JSON includes projected bounds in thousandths of a pixel, triangle counts and coarse samples by frame. These measurements cover static geometry and moving views. Light checks compare the shadow map itself, before receiver filtering.
+
+The [Metal run](evidence/reduction-metal.json) changed 89 of 297,538 camera samples and 30 of 291,538 light samples. Every difference stayed at an edge. The maximum motion difference was 0.125 px across 567,546 measured components. The largest projected error bound was 0.822 px. Every one of the 2,073,600 mixed samples agreed with the pixel selected from the separate fine and coarse renders.
+
+| Camera draw, macOS 27.2.1 arm64, Blood 0.0.19 | Poses | GPU p50 | GPU p95 |
+| --- | ---: | ---: | ---: |
+| Source | 83 | 335 µs | 2,017 µs |
+| Adaptive | 83 | 252 µs | 2,210 µs |
+| Fine alone during a fade | 18 | 124 µs | 1,436 µs |
+| Coarse alone during a fade | 18 | 230 µs | 2,531 µs |
+| Both tiers during a fade | 18 | 240 µs | 2,844 µs |
+
+Times use nearest ranks from [the measured revision](https://github.com/notakshayp/rakt/commit/80a6479991c9f43cd4816b3b1b06582893f96de3). The 18-frame p95 is the slowest sample. The two-draw median was 116 µs above the fine-only median. The spread is too wide to infer a speedup or predict live frame rates.
 
 ### Run the Metal comparison
 
