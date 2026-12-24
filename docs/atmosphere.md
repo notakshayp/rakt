@@ -61,6 +61,19 @@ Pass a projection and linear frame to `rakt.atmosphere.resolve`. Maintain a sepa
 
 Each stability test jitters the sample locations inside the sixteen strata for twelve frames at 64 × 36. Read `raw_delta` and `resolved_delta` as mean absolute changes in linear luminance across consecutive frames. All 25,344 eligible samples must reuse history. A move between the two viewpoints and then a seed edit must each reset all 2,304 samples to the new measurement with age one.
 
+## Read a replay
+
+These measurements come from the [Linux replay at 433a070](https://github.com/notakshayp/rakt/actions/runs/51534689314/job/159269051449). The original daylight check failed because it assumed the valley observer always saw the sun. At 07 the eye is at X = 0 and the sun ray crosses the roof height at X = 7.76, Z = 1.04. That point falls inside the roof rectangle. The observer under the eaves looks along a parallel ray crossing the same height at X = 17.76, outside the rectangle. Check this geometry against the triangles before interpreting the shaft values.
+
+| Hour | Valley / shelter range, m | Shadow X, m | East wind, m/s | Valley / shelter shaft |
+| --- | --- | --- | --- | --- |
+| 07 | 56.98 / 178.77 | −4.31 | 3.03 / 0.61 | 0 / 0.00186 |
+| 12 | 44.12 / 139.81 | 0 | 5.55 / 0.73 | 0.03194 / 0 |
+| 17 | 31.62 / 101.96 | 4.31 | 9.21 / 0.82 | 0.000016 / 0.000019 |
+| 22 | 28.49 / 92.47 | 0 | 7.51 / 0.61 | 0 / 0 |
+
+At noon the valley mean luminance change fell from 0.02992 to 0.01099. Under the roof it fell from 0.05052 to 0.02490. All eight trials capped history at four frames and discarded 2,304 samples on each of the two changes.
+
 ## Measure on Metal
 
 On a graphical Apple Silicon Mac, coordinate a single timed run of `blood run rakt.bench --metal`. **Sky integration on Metal** builds a separate SkyCheck app. Each camera and time uses a matched sky-only control and a volume draw. The app checks one warm-up and three measured readbacks per case against full-precision CPU colours to within two display codes per channel. Inspect the three `sky_us` and `volume_us` command-buffer durations for each pair.
