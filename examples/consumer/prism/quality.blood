@@ -1,0 +1,92 @@
+namespace prism
+
+/// A fixed load model isolates the controller from host speed. Work depends
+/// on the selected visual settings. All four runs see the same 360 ticks.
+priv fn quality_budget(hz:u64,fixed:bool) -> rakt.quality.Budget {
+    .{output:.{width:1920,height:1080},hz:hz,memory_bytes:167772160,fixed:fixed,
+      shading:[.{pixel_limit:2073600,shadow_side:1024,effects_permille:1000},
+               .{pixel_limit:1440000,shadow_side:768,effects_permille:850},
+               .{pixel_limit:921600,shadow_side:256,effects_permille:400}],
+      geometry:[.{lod_percent:100,foliage_permille:1000},
+                .{lod_percent:125,foliage_permille:720},
+                .{lod_percent:160,foliage_permille:360}]}
+}
+
+priv fn quality_cost(s:rakt.quality.Settings,t:u64) -> rakt.quality.Load {
+    let pixels = s.raster.width*s.raster.height
+    let shadow = s.shading.shadow_side*s.shading.shadow_side
+    let leaves = s.geometry.foliage_permille
+    let gpu = if t < 60 { 2500+pixels/80+shadow/300+5*s.shading.effects_permille } else { 10000u64 }
+    let cpu = if t >= 120 && t < 180 { 3000+35*leaves } else { 8000u64 }
+    let stream = if t >= 240 && t < 300 { 50331648u64 } else { 0u64 }
+    .{frame_us:std.num.max(cpu,gpu),cpu_us:cpu,gpu_us:.Some(gpu),
+      bytes:83886080+pixels*16+shadow*8+leaves*8192+stream}
+}
+
+@derive(std.Json)
+priv struct QualityRun {
+    hz:u64
+    fixed:bool
+    p95_us:u64
+    missed:u64
+    peak_bytes:u64
+    memory_misses:u64
+    pressure_ticks:Vec<u64>
+    changes:Vec<u64>
+    recover_frames:Vec<u64>
+    reversals:u64
+    last:rakt.quality.Settings
+}
+
+priv fn quality_run(hz:u64,fixed:bool) -> Option<QualityRun> {
+    let b = quality_budget(hz,fixed)
+    let .Some(c) = rakt.quality.controller(move b) else { return .None }
+    let intervals:Vec<u64> = []
+    let changes:Vec<u64> = []
+    let recovered:Vec<u64> = []
+    let peak:u64 = 0
+    let pressure:Vec<u64> = []
+    let missed:u64 = 0
+    let reversals:u64 = 0
+    for t in 0u64..360 {
+        let s = rakt.quality.settings(c)
+        let load = quality_cost(s,t)
+        let .Some(d) = rakt.quality.observe(mut c,load) else { return .None }
+        intervals.push(load.frame_us)
+        peak = std.num.max(peak,load.bytes)
+        if d.memory_bound { pressure.push(t) }
+        if d.missed { missed += 1 }
+        if d.changed {
+            changes.push(t)
+            if d.restoring != (t%120 >= 60) { reversals += 1 }
+            if d.restoring && d.next.render_level == 0 && d.next.detail_level == 0 {
+                recovered.push(t%120-59)
+            }
+        }
+        if d.next.raster.width < 1280 || d.next.raster.width*9 != d.next.raster.height*16 ||
+            d.next.geometry.foliage_permille < 360 || d.next.shading.effects_permille < 400 { return .None }
+    }
+    let .Some(report) = rakt.timing.pacing(intervals.view_of(),hz,0) else { return .None }
+    if report.misses != missed { return .None }
+    .Some(.{hz:hz,fixed:fixed,p95_us:report.p95_us,missed:missed,peak_bytes:peak,memory_misses:pressure.len(),pressure_ticks:move pressure,
+        changes:move changes,recover_frames:move recovered,reversals:reversals,last:rakt.quality.settings(c)})
+}
+
+pub fn quality_route() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.SystemStdio } {
+        let rows:Vec<QualityRun> = []
+        for hz in [30u64,60u64] {
+            let .Some(reference) = quality_run(hz,true) else { return 1 }
+            let .Some(run) = quality_run(hz,false) else { return 1 }
+            if !reference.changes.is_empty() || reference.missed != 120 || reference.memory_misses != 60 ||
+                run.missed >= reference.missed || run.p95_us >= reference.p95_us ||
+                run.memory_misses >= reference.memory_misses || run.reversals != 0 ||
+                run.recover_frames.len() != 3 || run.last.render_level != 0 || run.last.detail_level != 0 { return 1 }
+            rows.push(move reference)
+            rows.push(move run)
+        }
+        let data = "{\"ok\":true,\"synthetic\":true,\"frames\":360,\"fixed30\":${std.json.encode(rows[0])},\"auto30\":${std.json.encode(rows[1])},\"fixed60\":${std.json.encode(rows[2])},\"auto60\":${std.json.encode(rows[3])}}"
+        std.sys.Stdio.write_out("$data\n") ?? return 3
+        0
+    }
+}
