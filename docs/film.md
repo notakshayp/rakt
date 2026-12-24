@@ -45,3 +45,22 @@ The directory-level `manifest.json` records the source, shots, clocks, raster, c
 Discrete IDs and depth use the middle shutter sample, choosing the later one for even counts. The audio clock uses integer frame boundaries at 48 kHz by default and stays continuous across cuts. The exporter writes no sound. Each PNG is replaced atomically. A missing frame marker indicates interrupted output and the frame can be rendered again.
 
 The check compares 80 PNGs, 20 completion markers and both manifests. It also requires visible sparks and a no-spark control, a prefetch, two reset events per resumed range and at most two loaded islands. The JSON report records the resumed frames' render times including preparation and readback, output times including accumulation and file writes, and process peak resident memory. Peak RSS includes earlier work in the same process and excludes separate GPU allocation accounting. These are offline measurements at 320 × 180 with two shutter samples per frame. They do not estimate interactive frame rate.
+
+## Measured export
+
+[Watch both shots](evidence/film.mp4) · [Per-frame timings](evidence/film.json) · [24 fps manifest](evidence/film-manifest.json)
+
+| Before the cut, frame 11 | After the cut, resumed frame 12 |
+| --- | --- |
+| ![The first crystal releases sparks over the stairway](evidence/film-before.png) | ![The new island from a closer angle, with pre-rolled sparks](evidence/film-after.png) |
+
+On [c854987](https://github.com/notakshayp/rakt/commit/c854987f307fba8b320727f546e88c86792cb79b), both the portable and Metal checks matched all 80 PNGs and 20 frame markers per backend. The 24 fps range showed sparks in seven of its ten frames. The 30 fps range showed them in eight. Each loaded two of eight islands at peak.
+
+| Backend | Output rate | Mean render per resumed frame | Mean accumulation and output per frame | Process peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| CPU | 24 fps | 4.135 ms | 9.857 ms | 17,367,040 B |
+| CPU | 30 fps | 4.502 ms | 12.669 ms | 17,367,040 B |
+| Metal | 24 fps | 5.360 ms | 3.981 ms | 28,573,696 B |
+| Metal | 30 fps | 5.180 ms | 3.919 ms | 28,573,696 B |
+
+The peak is for both frame rates in each process. The Metal route includes two synchronized draws and readbacks for each shutter sample. The portable check uses different shading. These short runs establish repeatable output, with no speed comparison between backends.
