@@ -108,10 +108,23 @@ These are deterministic **model predictions**. Neither duration nor residency co
 | Profile | Missed deadlines | Frames over 160 MiB | Frames to recover after GPU, CPU and memory pressure |
 | --- | ---: | ---: | --- |
 | Fixed, both rates | 120 | 60 | No change |
-| Adaptive, 30 Hz | 6 | 5 | 12, 12, 28 |
-| Adaptive, 60 Hz | 20 | 5 | 28, 28, 28 |
+| Adaptive, 30 Hz | 6 | 6 | 12, 12, 28 |
+| Adaptive, 60 Hz | 20 | 6 | 28, 28, 28 |
 
-Read `p95_us`, `peak_bytes`, zero-based change ticks, and `reversals` in each result. A reversal here means dropping quality in the light phase or raising it during a heavy phase. The first burst frame can exceed the byte limit before the next decision. Peak usage can stay the same even if fewer frames exceed the limit.
+Read `p95_us`, `peak_bytes`, zero-based change ticks, and `reversals` in each result. A reversal here means dropping quality in the light phase or raising it during a heavy phase. The first burst frame can exceed the byte limit before the next decision. Peak usage can stay the same even if fewer frames exceed the limit. At tick 240 the incoming settings take 183,975,936 bytes. The next tier takes 170,168,320 bytes on ticks 241–245. After four settling ticks the controller takes its second step at 245. Tick 246 is the first under budget at 157,679,616 bytes.
+
+### Check the decision against recorded Metal intervals
+
+The portable suite also replays both 2,160-frame courtyard captures. It passes CPU preparation, GPU time and the completion interval separately. Memory stays fixed at each recording's sampled Metal peak against a 64 MiB limit. This tests a decision with historical inputs. No frames are re-rendered.
+
+| Recording | Target | Late intervals | CPU preparation over target | GPU over target | Quality drops |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Paced | 30 Hz | 8 | 2 | 0 | 0 |
+| Sync | 30 Hz | 873 | 1 | 0 | 0 |
+| Paced | 60 Hz | 1,163 | 2 | 0 | 0 |
+| Sync | 60 Hz | 2,131 | 5 | 0 | 0 |
+
+The CPU spikes are isolated and the GPU never exceeds the frame period. The controller reports the misses and leaves quality alone. The test cannot explain all remaining wait time. Each JSON row lists late intervals and CPU spikes at 30 Hz, followed by the same two counts at 60 Hz.
 
 ### Using the controller
 
