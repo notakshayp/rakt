@@ -30,6 +30,8 @@ Read the `Extension lifecycle` record in `out/benchmarks/report.json` after the 
 
 ## Inspect a slow frame
 
+For per-job timings, upload bytes, object and asset searches, pose-matched comparisons and an editor timeline, see [frame attribution](frame-attribution.md). Use `frame_profile` with the recorded Prism route.
+
 Use `./rakt trace FILE [FRAME]` with a [courtyard pacing report](platforms.md#courtyard-frame-pacing) on either CLI build. For [#54](https://github.com/notakshayp/rakt/issues/54) the query joins the raw columns before ranking. No window or running session is required.
 
 ```sh
@@ -126,6 +128,10 @@ Run [the independent cloth lab](flex.md) for the two budget reports. Compare the
 ## Inspect an independent scene
 
 [Switchyard](entities.md) accepts one uppercase action per input byte in interactive mode. For a checked replay, run `./switchyard prism/switchyard.json RREEERRN` in the exported consumer. Inspect the JSON frames for sorted actors, local and world transforms, camera, tick and ordered lifecycle events.
+
+## Tune an authored world
+
+In the [packaged Ridge game](world-project.md), edit `ridge.json` and `clearing.json` in an isolated directory. Run `./ridge tune` and read `evidence.json`. Check `host`, `targets` and `comparison.outcomes` in order. Use `comparison.trials` for maximum image errors, the responsible pose and frame times. Keep `selection.json` with the two input files. Run `./ridge replay` in a new process to verify the 24 image hashes and restore the original detail setting.
 
 ## Inspect a streaming route
 

@@ -69,7 +69,7 @@ open -n -W Flare.app
 cat flare-results/particles.json
 ```
 
-The device trial destroys and reinstalls the graphics resources during the cut for each size. It requires 39 matched audits and 39 capture-free timing samples, including the three dense frames. Missing device timestamps fail the test. Metal execution and timings remain pending on Apple hardware.
+The device trial destroys and reinstalls the graphics resources during the cut for each size. It requires 39 matched audits and 39 capture-free timing samples, including the three dense frames. Missing device timestamps fail the test.
 
 ## Portable results
 
@@ -102,3 +102,23 @@ The [captured frames](https://github.com/notakshayp/rakt/actions/runs/5153837648
 | ![Thirty-two effects](evidence/flare-10000-4.png) | ![512 effects](evidence/flare-100000-4.png) | ![4,096 effects](evidence/flare-1000000-4.png) |
 
 [Initial million-particle view](evidence/flare-1000000-0.png) · [Same view after the cut](evidence/flare-1000000-4.png)
+
+### Apple M5 sweep
+
+The [combined desktop run](https://github.com/notakshayp/rakt/commit/f440e952a0d5e65a1ec993c77e005bb6d465d23e) on Darwin arm64 with Blood 0.0.19 used the same particle code, Metal shader and game. All 39 audits matched the CPU reference for the draw counters, selection checksum, per-pixel layers and encoded RGB. The renderer restored each system from its packet during the cut. Each frame uploaded 320 B after installation. [Raw device results](evidence/flare-metal/particles.json) include separate capture-free timings.
+
+| Requested and live | Effects | Dense fragments | Peak layers | Dense GPU ms | Dense blocking ms | Resident bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 32 | 75,000 | 14 | 3.447 | 4.180 | 782,848 |
+| 100,000 | 512 | 750,000 | 46 | 28.676 | 28.953 | 3,693,568 |
+| 1,000,000 | 4,096 | 7,500,000 | 283 | 346.974 | 350.098 | 32,722,944 |
+
+All requested particles were drawn in each dense trial. At one million this is far outside a real-time budget. The twelve traversal samples below thin, hide and retire particles. They exclude the dense draw. The host column covers encoding. The blocking column includes command completion. With twelve samples the nearest-rank p95 is the maximum.
+
+| Return after the cut | Host p95 ms | GPU p95 ms | Blocking p95 ms | Packet restore bytes |
+| --- | ---: | ---: | ---: | ---: |
+| [10,000](evidence/flare-metal/flare-10000.png) | 0.213 | 2.433 | 2.822 | 162,048 |
+| [100,000](evidence/flare-metal/flare-100000.png) | 0.210 | 2.311 | 2.605 | 1,632,768 |
+| [1,000,000](evidence/flare-metal/flare-1000000.png) | 0.230 | 14.375 | 15.274 | 16,262,144 |
+
+The CPU simulation delivers gameplay events even at zero visual density. The device measures the visual workload only. See the contact totals and zero dropped events in the portable table above.
