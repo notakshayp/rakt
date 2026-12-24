@@ -1,0 +1,332 @@
+namespace rakt.terrain
+
+/// A finite region on a signed world lattice. Positions are metres. Height,
+/// relief, drop limits and brush offsets are integer centimetres.
+@derive(Copy,std.Json)
+pub struct Settings {
+    pub version:u64 = 1
+    pub seed:u64
+    pub x:i64
+    pub z:i64
+    pub step_m:u64
+    pub cells:u64
+    pub tile_cells:u64
+    pub relief_cm:u64
+    pub erosion:u64
+    pub stream_area:u64
+    pub waterfall_cm:u64
+    pub snow_cm:u64
+}
+
+@derive(Copy,std.Json)
+pub struct Outlet {
+    pub x:i64
+    pub z:i64
+    /// Sea level is zero. Positive levels designate a lake.
+    pub level_cm:u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct Landmark { pub x:i64, pub z:i64, pub height_cm:u64 }
+
+@derive(Copy,std.Json)
+pub struct Brush {
+    pub x:i64
+    pub z:i64
+    pub radius_m:u64
+    pub raise_cm:i64
+    /// 100 protects the centre from both smoothing and incision.
+    pub protect:u64 = 0
+}
+
+@derive(std.Json)
+pub struct Recipe {
+    pub settings:Settings
+    pub outlets:Vec<Outlet>
+    pub pins:Vec<Landmark> = []
+    pub masks:Vec<Brush> = []
+}
+
+@derive(Copy,Eq)
+pub struct Cell {
+    pub height_cm:u64 = 0
+    pub dx_cm:i64 = 0
+    pub dz_cm:i64 = 0
+    pub downstream:u64 = 0
+    pub outlet:u64 = 0
+    pub area:u64 = 1
+    pub drop_cm:u64 = 0
+}
+
+pub struct Region {
+    recipe:Recipe
+    signature:u32
+    samples:Vec<Cell> = []
+}
+
+pub fn tiles(s:Settings) -> u64 {
+    if s.tile_cells == 0 || s.cells > 256 || s.cells%s.tile_cells != 0 { return 0 }
+    let n = s.cells/s.tile_cells
+    n*n
+}
+
+priv fn inside(s:Settings,x:i64,z:i64) -> bool {
+    let extent = (s.cells*s.step_m).to_i64()
+    x >= s.x && z >= s.z && x <= s.x+extent && z <= s.z+extent
+}
+
+priv fn lattice(s:Settings,x:i64,z:i64) -> Option<u64> {
+    if !inside(s,x,z) { return .None }
+    let u = (x-s.x).to_u64()
+    let v = (z-s.z).to_u64()
+    if u%s.step_m != 0 || v%s.step_m != 0 { return .None }
+    .Some((v/s.step_m)*(s.cells+1)+u/s.step_m)
+}
+
+/// Validate the recipe without generating any terrain. This is sufficient
+/// for reading already baked tiles with the same recipe and generator.
+pub fn open_region(move recipe:Recipe) -> Result<Region,str> {
+    let s = recipe.settings
+    if s.version != 1 { return .Err("generator_version") }
+    if s.cells < 2 || s.cells > 256 || s.tile_cells == 0 || s.cells%s.tile_cells != 0 ||
+       s.step_m == 0 || s.step_m > 128 || s.x < -1000000 || s.z < -1000000 ||
+       s.x > 1000000 || s.z > 1000000 { return .Err("lattice") }
+    if s.erosion > 100 || s.relief_cm == 0 || s.relief_cm > 400000 ||
+       s.stream_area == 0 || s.waterfall_cm == 0 { return .Err("relief") }
+    if recipe.outlets.is_empty() || recipe.outlets.len() > 64 ||
+       recipe.masks.len() > 256 || recipe.pins.len() > 256 { return .Err("controls") }
+    let occupied = Vec.filled<bool>((s.cells+1)*(s.cells+1),false)
+    for o in recipe.outlets {
+        let i = lattice(s,o.x,o.z) ?? return .Err("outlet_position")
+        if occupied[i] || o.level_cm > 400000 { return .Err("outlet") }
+        occupied[i] = true
+    }
+    for p in recipe.pins {
+        let i = lattice(s,p.x,p.z) ?? return .Err("pin_position")
+        if occupied[i] || p.height_cm == 0 || p.height_cm > 500000 { return .Err("pin") }
+        occupied[i] = true
+    }
+    for m in recipe.masks {
+        if !inside(s,m.x,m.z) || m.radius_m == 0 || m.radius_m > 65536 ||
+           m.raise_cm < -400000 || m.raise_cm > 400000 || m.protect > 100 { return .Err("mask") }
+    }
+    let identity = std.bytes.Bytes.new()
+    identity.push_str(std.json.encode(recipe))
+    .Ok(.{recipe:move recipe,signature:std.hash.crc32(identity.view_of())})
+}
+
+@overflow(wrap)
+priv fn corner(seed:u64,x:u64,z:u64) -> u64 {
+    std.rand.splitmix_mix(seed^(x*0x9e3779b97f4a7c15)^(z*0x94d049bb133111eb))%1025
+}
+
+priv fn smooth(t:u64) -> u64 { (t*t*(3072-2*t))/1048576 }
+
+priv fn mix(a:u64,b:u64,k:u64) -> u64 { (a*(1024-k)+b*k)/1024 }
+
+priv fn noise(seed:u64,x:u64,z:u64,span:u64) -> u64 {
+    let i = x/span
+    let j = z/span
+    let u = smooth((x%span)*1024/span)
+    let v = smooth((z%span)*1024/span)
+    let a = mix(corner(seed,i,j),corner(seed,i+1,j),u)
+    let b = mix(corner(seed,i,j+1),corner(seed,i+1,j+1),u)
+    mix(a,b,v)
+}
+
+priv fn distance2(x:i64,z:i64,u:i64,v:i64) -> u64 {
+    ((x-u)*(x-u)+(z-v)*(z-v)).to_u64()
+}
+
+priv fn raw(r:Recipe,x:i64,z:i64) -> (u64,u64) {
+    let s = r.settings
+    let u = (x+1048576).to_u64()
+    let v = (z+1048576).to_u64()
+    let step = s.step_m
+    let broad = noise(s.seed,u,v,36*step)
+    let fold = noise(s.seed^87,u,v,16*step)
+    let ridge = 2*std.num.min(fold,1024-fold)
+    let crags = noise(s.seed^379,u,v,7*step)
+    let gravel = noise(s.seed^901,u,v,3*step)
+    let shape = (5*broad+5*ridge+2*crags+gravel)/13
+    let near = std.u64.MAX
+    for o in r.outlets { near = std.num.min(near,distance2(x,z,o.x,o.z)) }
+    let distance = std.num.min<u64>(1024,near*1024/(step*step*400))
+    let h = (s.relief_cm*(100+shape)*(180+distance)/1353312).to_i64()
+    let protect:u64 = 0
+    for m in r.masks {
+        let d = distance2(x,z,m.x,m.z)
+        let radius = m.radius_m*m.radius_m
+        if d >= radius { continue }
+        let weight = smooth((radius-d)*1024/radius)
+        h += m.raise_cm*weight.to_i64()/1024
+        protect = std.num.max(protect,m.protect*weight/1024)
+    }
+    (std.num.clamp<i64>(h,1,500000).to_u64(),s.erosion*(100-protect)/100)
+}
+
+priv fn neighbor(i:u64,k:u64,n:u64) -> Option<u64> {
+    let x = i%n+k%3
+    let z = i/n+k/3
+    if x == 0 || z == 0 || x > n || z > n || k == 4 { return .None }
+    .Some((z-1)*n+x-1)
+}
+
+priv fn earlier(h:[u64],a:u64,b:u64) -> bool { h[a] < h[b] || (h[a] == h[b] && a < b) }
+
+priv fn insert(mut heap:Vec<u64>,h:[u64],cell:u64) {
+    let i = heap.len()
+    heap.push(cell)
+    while i > 0 && earlier(h,cell,heap[(i-1)/2]) {
+        let parent = (i-1)/2
+        heap[i] = heap[parent]
+        i = parent
+    }
+    heap[i] = cell
+}
+
+priv fn extract(mut heap:Vec<u64>,h:[u64]) -> u64 {
+    let root = heap[0]
+    let last = heap[heap.len()-1]
+    heap.truncate(heap.len()-1)
+    if heap.is_empty() { return root }
+    let i:u64 = 0
+    while 2*i+1 < heap.len() {
+        let j = 2*i+1
+        if j+1 < heap.len() && earlier(h,heap[j+1],heap[j]) { j += 1 }
+        if !earlier(h,heap[j],last) { break }
+        heap[i] = heap[j]
+        i = j
+    }
+    heap[i] = last
+    root
+}
+
+/// Multi-source priority flood. A one-centimetre gradient guarantees
+/// that every non-outlet vertex has a strictly lower neighbor.
+priv fn drain(r:Recipe,mut h:Vec<u64>) -> Vec<Cell> {
+    let s = r.settings
+    let n = s.cells+1
+    let done = Vec.filled<bool>(n*n,false)
+    let out = Vec.filled<Cell>(n*n,.{})
+    let heap:Vec<u64> = []
+    let order = Vec.with_capacity<u64>(n*n)
+    for k in 0..r.outlets.len() {
+        let o = r.outlets[k]
+        let i = lattice(s,o.x,o.z) ?? 0
+        h[i] = o.level_cm
+        done[i] = true
+        out[i].outlet = k+1
+        out[i].downstream = i
+        insert(mut heap,h.view_of(),i)
+    }
+    while !heap.is_empty() {
+        let a = extract(mut heap,h.view_of())
+        order.push(a)
+        for k in 0u64..9 {
+            let b = neighbor(a,k,n) ?? continue
+            if done[b] { continue }
+            done[b] = true
+            h[b] = std.num.max(h[b],h[a]+1)
+            insert(mut heap,h.view_of(),b)
+        }
+    }
+    // D8 steepest descent. Compare squared grades without rounding the
+    // diagonal length. The heap order visits every lower vertex first.
+    for a in order {
+        out[a].height_cm = h[a]
+        let left = neighbor(a,3,n) ?? a
+        let right = neighbor(a,5,n) ?? a
+        let back = neighbor(a,1,n) ?? a
+        let front = neighbor(a,7,n) ?? a
+        out[a].dx_cm = h[right].to_i64()-h[left].to_i64()
+        out[a].dz_cm = h[front].to_i64()-h[back].to_i64()
+        if out[a].outlet != 0 { continue }
+        let best:u64 = 0
+        let to = a
+        for k in 0u64..9 {
+            let b = neighbor(a,k,n) ?? continue
+            if h[b] >= h[a] { continue }
+            let d = h[a]-h[b]
+            let grade = d*d*(if k%2 == 1 { 2u64 } else { 1u64 })
+            if grade > best { best = grade; to = b }
+        }
+        out[a].downstream = to
+        out[a].drop_cm = h[a]-h[to]
+        out[a].outlet = out[to].outlet
+    }
+    for i in 0..order.len() {
+        let a = order[order.len()-1-i]
+        let b = out[a].downstream
+        if b != a {
+            let amount = out[a].area
+            out[b].area += amount
+        }
+    }
+    out
+}
+
+priv fn fix_controls(r:Recipe,mut h:Vec<u64>,mut erosion:Vec<u64>) {
+    for p in r.pins {
+        let i = lattice(r.settings,p.x,p.z) ?? 0
+        h[i] = p.height_cm
+        erosion[i] = 0
+    }
+    for o in r.outlets {
+        let i = lattice(r.settings,o.x,o.z) ?? 0
+        h[i] = o.level_cm
+        erosion[i] = 0
+    }
+}
+
+/// Stage tiles in any permutation. Thermal smoothing and drainage use the
+/// entire neighbor lattice. Commit only after every exact pin is verified.
+pub fn generate(mut world:Region,order:[u64]) -> str {
+    let r = world.recipe
+    let s = r.settings
+    if order.len() != tiles(s) { return "tile_order" }
+    let n = s.cells+1
+    let side = s.cells/s.tile_cells
+    let seen = Vec.filled<bool>(order.len(),false)
+    let h = Vec.filled<u64>(n*n,0)
+    let rate = Vec.filled<u64>(n*n,0)
+    for id in order {
+        if id >= order.len() || seen[id] { return "tile_order" }
+        seen[id] = true
+        for row in 0..s.tile_cells+1 { for col in 0..s.tile_cells+1 {
+            let x = id%side*s.tile_cells+col
+            let z = id/side*s.tile_cells+row
+            let (height,erosion) = raw(r,s.x+(x*s.step_m).to_i64(),s.z+(z*s.step_m).to_i64())
+            h[z*n+x] = height
+            rate[z*n+x] = erosion
+        } }
+    }
+    fix_controls(r,mut h,mut rate)
+    for _ in 0u64..2 {
+        let next = Vec.filled<u64>(n*n,0)
+        for a in 0..n*n {
+            let total:u64 = 0
+            for k in 0u64..9 { total += h[neighbor(a,k,n) ?? a] }
+            next[a] = (h[a]*(100-rate[a])+(total/9)*rate[a])/100
+        }
+        h = move next
+    }
+    let first = drain(r,mut h)
+    for i in 0..n*n {
+        let power = std.num.min<u64>(first[i].area,128)
+        let cut = power*s.relief_cm*rate[i]/128000
+        h[i] -= std.num.min(h[i],cut)
+    }
+    let final = drain(r,mut h)
+    for p in r.pins {
+        let i = lattice(s,p.x,p.z) ?? return "pin_position"
+        if final[i].height_cm != p.height_cm { return "blocked_landmark" }
+    }
+    world.samples = move final
+    ""
+}
+
+pub fn vertex(world:Region,index:u64) -> Option<Cell> {
+    if index >= world.samples.len() { return .None }
+    .Some(world.samples[index])
+}
