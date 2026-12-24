@@ -99,6 +99,10 @@ The first check fails (exit 1). Frames 765–794 contain three late completions 
 
 Call `rakt.timing.rolling_pacing(intervals,hz,width,allowed)` on one continuous segment. The width must fit the recording and be positive. The allowance cannot exceed the width. The scan counts misses in linear time, retains the earliest full window with the highest count and lists its late frames in order. Both endpoints are one-based and inclusive. The CLI scans across lap boundaries because the completion clock continues. A frame window has no fixed duration.
 
+## Inspect an independent scene
+
+[Switchyard](entities.md) accepts one uppercase action per input byte in interactive mode. For a checked replay, run `./switchyard prism/switchyard.json RREEERRN` in the exported consumer. Inspect the JSON frames for sorted actors, local and world transforms, camera, tick and ordered lifecycle events.
+
 ## Inspect mesh detail
 
 Call `detail_inspect` with `{"sample":{"pose":0,"instance":5400}}`. It replays the [10,000-sphere benchmark](detail.md) from its initial camera through the requested pose so the result includes the same history as the benchmark. It leaves any running session untouched. The pose range is 0–299 and the instance range is 0–9999.
