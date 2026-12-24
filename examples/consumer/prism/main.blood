@@ -1,15 +1,43 @@
 namespace prism
 
-priv fn show(shader:str,folder:str,film:bool) -> str needs { rakt.mac.Cocoa, std.sys.Fs, std.sys.Clock } {
+// Exercise replacement and resize across pool boundaries before the orbit.
+priv fn check_queue(mut g:rakt.mac.Renderer) -> str needs { rakt.mac.Cocoa } {
+    for id in 1u64..3 {
+        let frame = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(frame)
+        let second = id == 2
+        let upload = rakt.mac.upload_mesh(mut g,shape(second))
+        if !upload.is_empty() { return upload }
+        let w:u64 = if second { 1280 } else { 960 }
+        if !rakt.mac.resize(mut g,w,w*9/16) { return "queue_resize" }
+        let draw = rakt.mac.queue_indexed(mut g,camera(second),id.to_f64(),id)
+        if !draw.is_empty() { return draw }
+    }
+    if rakt.mac.queue_indexed(mut g,camera(true),3.0,3) != "queue_full" { return "missing_backpressure" }
+    for id in 1u64..3 {
+        let done = rakt.mac.collect_indexed(mut g,true)
+        if !done.error.is_empty() { return done.error }
+        if done.id != id { return "wrong_frame" }
+    }
+    ""
+}
+
+priv fn show(shader:str,folder:str,film:bool,queued:bool) -> str needs { rakt.mac.Cocoa, std.sys.Fs, std.sys.Clock } {
     let pool = rakt.mac.Cocoa.pool()
     defer rakt.mac.Cocoa.drain(pool)
     let g = rakt.mac.Renderer {}
-    defer rakt.mac.shutdown(mut g)
     let error = rakt.mac.open_indexed(mut g,shader)
-    if !error.is_empty() { return error }
+    if !error.is_empty() {
+        rakt.mac.shutdown(mut g)
+        return error
+    }
     let win = rakt.mac.make_window("Prism    /    RAKT    /    Metal")
-    if win == 0 { return "no_window" }
+    if win == 0 {
+        rakt.mac.shutdown(mut g)
+        return "no_window"
+    }
     defer rakt.mac.close_window(win)
+    defer rakt.mac.shutdown(mut g)
     if !rakt.mac.install(mut g,rakt.mac.window_view(win)) { return "no_layer" }
     let first:u32 = 0
     for pose in 0u64..2 {
@@ -41,18 +69,45 @@ priv fn show(shader:str,folder:str,film:bool) -> str needs { rakt.mac.Cocoa, std
             std.sys.Clock.sleep(.{ns:12000000})
         }
     }
+    if queued {
+        let issue = check_queue(mut g)
+        if !issue.is_empty() { return issue }
+        let again = rakt.mac.capture_indexed(mut g,camera(true),1.0,960,540)
+        if again.len() == 0 || std.hash.crc32(again.view_of()) != first { return "post_queue_capture" }
+    }
     // Keep pose two resident. Only camera constants change in the continuous draw.
+    let completed:u64 = 0
+    let timed:u64 = 0
     let begin = std.sys.Clock.now()
     for i in 0u64..240 {
         let frame = rakt.mac.Cocoa.pool()
         defer rakt.mac.Cocoa.drain(frame)
         if !rakt.mac.poll_window(win) { return "closed" }
         let t = i.to_f64()/240.0
-        let draw = rakt.mac.present_indexed(mut g,orbit(t),1.0+t*4.0)
+        if rakt.mac.pending_indexed(g) == 2 {
+            let done = rakt.mac.collect_indexed(mut g,true)
+            if !done.error.is_empty() { return done.error }
+            completed += 1
+            if done.id != completed { return "wrong_frame" }
+            if done.gpu_us > 0 { timed += 1 }
+        }
+        let draw = if queued { rakt.mac.queue_indexed(mut g,orbit(t),1.0+t*4.0,i+1) }
+                   else { rakt.mac.present_indexed(mut g,orbit(t),1.0+t*4.0) }
         if !draw.is_empty() { return draw }
         let deadline = begin+(i+1)*1000000000/60
         let now = std.sys.Clock.now()
         if deadline > now { std.sys.Clock.sleep(.{ns:(deadline-now).to_i64()}) }
+    }
+    if queued {
+        while rakt.mac.pending_indexed(g) != 0 {
+            let done = rakt.mac.collect_indexed(mut g,true)
+            if !done.error.is_empty() { return done.error }
+            completed += 1
+            if done.id != completed { return "wrong_frame" }
+            if done.gpu_us > 0 { timed += 1 }
+        }
+        if completed != 240 { return "missing_frame" }
+        std.sys.Fs.write_atomic("$folder/queue.json","{\"completed\":$completed,\"timed\":$timed}") ?? return "write_failed"
     }
     if film {
         for i in 0u64..120 {
@@ -64,6 +119,22 @@ priv fn show(shader:str,folder:str,film:bool) -> str needs { rakt.mac.Cocoa, std
             if png.len() == 0 { return "orbit_capture" }
             std.sys.Fs.write_atomic("$folder/orbit-$i.png",png) ?? return "orbit_write"
         }
+    }
+    if queued {
+        // Keep the two teardown probes separate from the timed orbit.
+        for id in 241u64..243 {
+            let frame = rakt.mac.Cocoa.pool()
+            defer rakt.mac.Cocoa.drain(frame)
+            let draw = rakt.mac.queue_indexed(mut g,orbit(1.0),5.0,id)
+            if !draw.is_empty() { return draw }
+        }
+        if rakt.mac.pending_indexed(g) != 2 { return "shutdown_setup" }
+        let result = rakt.mac.shutdown_indexed(mut g)
+        if result.first.id != 241 || result.second.id != 242 { return "shutdown_order" }
+        if !result.first.error.is_empty() { return "shutdown_241" }
+        if !result.second.error.is_empty() { return "shutdown_242" }
+        if rakt.mac.pending_indexed(g) != 0 || g.device != 0 || g.layer != 0 { return "shutdown_reset" }
+        std.sys.Fs.write_atomic("$folder/shutdown.json","{\"ids\":[${result.first.id},${result.second.id}],\"pending\":${rakt.mac.pending_indexed(g)}}") ?? return "write_failed"
     }
     ""
 }
@@ -77,13 +148,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
     let dir = "$base/prism-results"
     std.sys.Fs.make_dir_all(dir) ?? return 3
     let scene_mode = (std.sys.Fs.read_text("$contents/Resources/scene-check.txt") ?? "").trim().clone()
-    if scene_mode == "yes" || scene_mode == "live" {
-        let log = "$dir/scene.json"
+    if scene_mode == "yes" || scene_mode == "live" || scene_mode == "islands" {
+        let log = if scene_mode == "islands" { "$dir/islands.json" } else { "$dir/scene.json" }
         std.sys.Fs.write_atomic(log,r#"{"ok":false,"error":"in_progress"}"#) ?? return 3
         let shader = std.sys.Fs.read_text("$contents/Resources/scene.metal") ?? return 3
-        let outcome = provide { rakt.mac.Cocoa } { scene_probe(shader,dir,scene_mode == "live") }
-        let ok = outcome.starts_with("{")
-        let report = if ok { outcome.clone() } else { "{\"ok\":false,\"error\":\"$outcome\"}" }
+        let outcome = provide { rakt.mac.Cocoa } {
+            if scene_mode == "islands" { panel_probe(shader,dir) } else { scene_probe(shader,dir,scene_mode == "live") }
+        }
+        let ok = outcome.starts_with("{\"ok\":true,")
+        let report = if outcome.starts_with("{") { outcome.clone() } else { "{\"ok\":false,\"error\":\"$outcome\"}" }
         std.sys.Fs.write_atomic(log,report) ?? return 3
         std.sys.Stdio.eprintln(report)
         return if ok { 0 } else { 1 }
@@ -165,8 +238,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdi
         std.sys.Stdio.eprintln(json)
         return if success { 0 } else { 1 }
     }
+    let display = (std.sys.Fs.read_text("$contents/Resources/display-check.txt") ?? "").trim()
+    if display == "full" || display == "short" {
+        let frames:u64 = if display == "full" { 900 } else { 45 }
+        let output = provide { rakt.mac.Cocoa } { display_probe(source,dir,frames) }
+        let ok = output.starts_with("{")
+        let result = if ok { output.clone() } else { "{\"ok\":false,\"error\":\"$output\"}" }
+        std.sys.Fs.write_atomic(log,result) ?? return 3
+        std.sys.Stdio.eprintln(result)
+        return if ok { 0 } else { 1 }
+    }
     let film = (std.sys.Fs.read_text("$contents/Resources/film.txt") ?? "").trim()=="yes"
-    let reason = provide { rakt.mac.Cocoa } { show(source,dir,film) }
+    let queued = (std.sys.Fs.read_text("$contents/Resources/queue.txt") ?? "").trim()=="yes"
+    let reason = provide { rakt.mac.Cocoa } { show(source,dir,film,queued) }
     let report = if reason.is_empty() {
         r#"{"ok":true,"backend":"metal","presented":[[960,540],[1280,720]],"captures":[960,540],"distinct":true,"orbit_draws":240}"#
     } else { "{\"ok\":false,\"error\":\"$reason\"}" }
