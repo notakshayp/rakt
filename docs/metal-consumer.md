@@ -105,6 +105,8 @@ Set the flag to `yes` before signing for offscreen checks only. The app writes b
 
 The default shader reads the standard packed world vertices. In the high byte set bit `0x80` for mapped color, `0x40` for alpha testing and `0x20` for the reflector. All vertices of a triangle should agree on flags. Mapped vertices encode normalized atlas U and V in bits 8–15 and 0–7. The RGBA atlas stores RGB color and linear roughness in alpha. The separate R8 chain uses the same UVs with its uploaded cutoff in all three geometry passes. Unmapped vertices use RGB from the low 24 bits. The reflector should lie at `water_y` and is omitted from the mirror and shadow passes.
 
+Use [per-material cutouts](cutout.md#per-material-scene-masks) when cards need independent textures, cutoffs or sampler addressing. The reserved high byte `0xd0` selects local UVs and the island's alpha channel. The legacy R8 slot stays bound for other materials. The `opacity_side` preflight field describes that shared R8 resource only.
+
 For a custom material, prepend a Metal macro to the shader before opening the scene. The hook receives a float4 (linear color and roughness), a world position and the flag byte. For example, this tint preserves roughness.
 
 ```metal

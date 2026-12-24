@@ -46,6 +46,7 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | [Prism](metal-consumer.md#switch-detail-while-keeping-vertices-on-the-gpu) | Swap indices while keeping vertices, draw only the sky, reject invalid indices and restore the original image byte for byte. |
 | [Indexed program warmup](variants.md) | Deduplicate a four-use route in two slots. On Metal, compare the first load to a cache hit, verify eight frames and test both source replacement and build invalidation. |
 | [Prism opacity on Metal](cutout.md#metal-geometry-pass) | Check 80 images across views, mips, draw orders and sizes, then collect 120 moving camera GPU times and verify atlas reuse and replacement. |
+| [Cutout materials](cutout.md#per-material-scene-masks) | Count passing texels at four levels for two independent cutoffs. On Metal compare 64 resolved images to opaque geometry with physical gaps, including isolated shadow and reflection views. Verify that 120 moving frames reuse the atlas and geometry. |
 | [Alpine Pass](#alpine-pass) | Compare three geometry modes in both orders and check the images at four poses. |
 | Last Light on Metal | Paired rescue captures and 192 GPU timestamps per lighting condition at 720p. |
 | [Courtyard on Metal](platforms.md#courtyard-frame-pacing) | 30 offscreen submissions and 2,160 live frames per sync setting. Inspect p95 frame interval, counts above 33.3 ms and how often the window had focus. |
