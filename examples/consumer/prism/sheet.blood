@@ -1,0 +1,204 @@
+namespace prism
+
+@derive(std.Json)
+priv struct SheetRun {
+    mode:u64
+    frames:u64
+    draws:Vec<u64>
+    index_count:u64
+    vertices:u64
+    constants:u64
+    uploads:u64
+    peak_geometry:u64
+    peak_rss:Option<u64>
+    build:rakt.timing.TimingRange
+    wait:rakt.timing.TimingRange
+    gpu:rakt.timing.TimingRange
+    cpu:rakt.timing.TimingRange
+    acquire:rakt.timing.TimingRange
+    interval:rakt.timing.TimingRange
+    delay:rakt.timing.TimingRange
+    missing:u64
+}
+
+// The purple marker crosses the near plane. The post stays above both
+// reflectors while the platform is visible only in the lower one.
+priv fn sheet_boxes() -> Vec<rakt.spatial.Aabb> {
+    [
+        .{id:1,low:.{x:-3.2,y:0.1,z:4.5},high:.{x:3.2,y:0.6,z:9.0}},
+        .{id:2,low:.{x:-0.55,y:1.6,z:6.0},high:.{x:0.55,y:5.8,z:7.1}},
+        .{id:3,low:.{x:0.8,y:-0.8,z:3.0},high:.{x:1.6,y:-0.1,z:4.0}},
+        .{id:4,low:.{x:12.0,y:0.0,z:3.0},high:.{x:12.8,y:3.7,z:4.0}},
+        .{id:5,low:.{x:-0.17,y:1.85,z:-0.1},high:.{x:-0.13,y:1.97,z:0.2}}
+    ]
+}
+
+priv fn sheet_views(phase:f64,side:u64,all:bool) -> Vec<rakt.spatial.ChunkView> {
+    let views:Vec<rakt.spatial.ChunkView> = []
+    let a = phase*6.283185307179586
+    for i in 0u64..4 {
+        let v = chunk_view(i)
+        let c = v.lens.camera
+        if i == 3 { c.eye.z += 1.5*std.f64.sin(a) }
+        else {
+            c.eye.x += 2.0*std.f64.sin(a)
+            c.pitch += 0.47*std.f64.sin(2.0*a)
+        }
+        v.lens = rakt.spatial.projection(c,side,side*9/16)
+        v.lens.far_m = .Some(20.0)
+        v.unculled = all
+        views.push(v)
+    }
+    views
+}
+
+priv fn sheet_check(mut g:rakt.mac.Renderer,dir:str) -> str needs { rakt.mac.Cocoa,std.sys.Fs } {
+    let broken:u64 = 0
+    for i in 0u64..48 {
+        let ref = sheet_views(i.to_f64()/48.0,320,true)
+        let selected = sheet_views(i.to_f64()/48.0,320,false)
+        for depth in [0.0f64,1.0f64] {
+            let pool = rakt.mac.Cocoa.pool()
+            defer rakt.mac.Cocoa.drain(pool)
+            let .Ok(a) = rakt.mac.draw_chunk_sheet(mut g,ref.view_of(),.None,depth,0) else { return "reference" }
+            let .Ok(b) = rakt.mac.draw_chunk_sheet(mut g,selected.view_of(),.None,depth,0) else { return "selected" }
+            if a.png.view_of() != b.png.view_of() { return "sheet_mismatch_$i" }
+            let .Ok(c) = rakt.mac.draw_chunk_sheet(mut g,selected.view_of(),.Some(selected[0].lens),depth,0)
+                else { return "control" }
+            if c.png.view_of() != a.png.view_of() { broken += 1 }
+            if depth == 0.0 {
+                for m in [0u64,2u64] {
+                    let lens:Option<rakt.spatial.Projection> = if m == 0 { .Some(selected[0].lens) } else { .None }
+                    let .Ok(pic) = rakt.mac.draw_chunk_sheet(mut g,selected.view_of(),lens,-1.0,0)
+                        else { return "strip" }
+                    std.sys.Fs.write_atomic("$dir/view-$m-$i.png",pic.png) ?? return "write_strip"
+                }
+            }
+            if i == 0 && depth == 0.0 {
+                if c.png.view_of() == a.png.view_of() { return "lost_control" }
+                let lists:Vec<Vec<u64>> = []
+                for pass in b.passes { lists.push(serials(pass.draws.view_of())) }
+                if std.json.encode(lists) != "[[1,3,5],[1,2],[2],[1,2,3,4,5]]" { return "sheet_lists" }
+                for m in 0u64..3 {
+                    let views = sheet_views(0.0,640,m == 1)
+                    let .Ok(pic) = rakt.mac.draw_chunk_sheet(mut g,views.view_of(),if m == 0 { .Some(views[0].lens) } else { .None },-1.0,0)
+                        else { return "preview" }
+                    std.sys.Fs.write_atomic("$dir/sheet-$m.png",pic.png) ?? return "write_preview"
+                }
+            }
+        }
+    }
+    if broken == 0 { return "negative_control" }
+    ""
+}
+
+priv fn measure_sheet(mut g:rakt.mac.Renderer,win:u64,dir:str,mode:u64,n:u64,key:rakt.spatial.ChunkHandle) -> Result<SheetRun,str> needs { rakt.mac.Cocoa,std.sys.Clock,std.sys.Fs } {
+    let data = sheet_boxes()
+    let changed = data[2]
+    changed.low.x += 0.4
+    changed.high.x += 0.4
+    let moved = box_mesh(changed)
+    let original = box_mesh(data[2])
+    let count = original.vertices.len()/16
+    let before = rakt.mac.resident_stats(g)
+    let subs:Vec<u64> = [0,0,0,0]
+    let indices:u64 = 0
+    let cpu:Vec<u64> = []
+    let acquire:Vec<u64> = []
+    let build:Vec<u64> = []
+    let wait:Vec<u64> = []
+    let gpu:Vec<u64> = []
+    let rows:Vec<rakt.timing.Presentation> = []
+    let exposed:u64 = 0
+    let begin = std.sys.Clock.now()
+    for step in 0..n+30 {
+        let pool = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(pool)
+        let deadline = begin+step*1000000000/30
+        let now = std.sys.Clock.now()
+        if deadline > now { std.sys.Clock.sleep(.{ns:(deadline-now).to_i64()}) }
+        if !rakt.mac.poll_window(win) { return .Err("closed") }
+        if rakt.mac.window_exposed(win) { exposed += 1 }
+        if step >= 2 {
+            let .Ok(d) = rakt.mac.await_display(mut g,100000) else { return .Err("collect") }
+            if d.frame != step-1 { return .Err("order") }
+            if step >= 32 { rows[step-32].presented_us = d.presented_us }
+        }
+        let start = rakt.mac.host_us()
+        let i = if step < 30 { 0u64 } else { step-30 }
+        if i == n/3 || i == 2*n/3 {
+            let swap = if i == n/3 { rakt.mac.upload_chunk(mut g,moved,.Some(key)) }
+                       else { rakt.mac.upload_chunk(mut g,original,.Some(key)) }
+            if !(swap is .Ok(_)) { return .Err("swap") }
+        }
+        let v = sheet_views(i.to_f64()/n.to_f64(),640,mode==1)
+        let chosen:Option<rakt.spatial.Projection> = if mode == 0 { .Some(v[0].lens) } else { .None }
+        let ready = rakt.mac.host_us()
+        let result = rakt.mac.draw_chunk_sheet(mut g,v.view_of(),chosen,-1.0,step+1)
+        if result is .Err(why) { return .Err(why.clone()) }
+        let .Ok(f) = result else { return .Err("draw") }
+        let end = rakt.mac.host_us()
+        if step < 30 { continue }
+        for j in 0u64..4 {
+            subs[j] += f.passes[j].draws.len()
+            for d in f.passes[j].draws { indices += d.indices }
+        }
+        cpu.push(end-start)
+        build.push(ready-start+f.build_us)
+        acquire.push(f.acquire_us)
+        wait.push(f.wait_us)
+        if f.gpu_us > 0 { gpu.push(f.gpu_us) }
+        rows.push(.{frame:step+1,tick:i,input_us:.Some(start),presented_us:.None})
+    }
+    std.sys.Clock.sleep(.{ns:100000000})
+    for i in n-2..n {
+        let .Ok(d) = rakt.mac.await_display(mut g,100000) else { return .Err("tail") }
+        if d.frame != i+31 { return .Err("tail_order") }
+        rows[i].presented_us = d.presented_us
+    }
+    let after = rakt.mac.resident_stats(g)
+    let bytes = after.uploaded_bytes-before.uploaded_bytes
+    if bytes != 1056 || gpu.len() < n*9/10 { return .Err("sheet_counters") }
+    std.sys.Fs.write_atomic("$dir/sheet-stamps-$mode.json",std.json.encode(rows)) ?? return .Err("write_clock")
+    if exposed == 0 { return .Err("window_occluded") }
+    let .Some(time) = rakt.timing.presented_route(rows.view_of(),30) else { return .Err("display_clock") }
+    let .Some(delay) = time.input else { return .Err("input_clock") }
+    if delay.count < n*9/10 { return .Err("display_coverage") }
+    let vertices = count*(subs[0]+subs[1]+subs[2]+subs[3])
+    .Ok(.{mode:mode,frames:n,draws:move subs,index_count:indices,vertices:vertices,constants:n*448,uploads:bytes,
+        peak_geometry:after.peak_bytes,peak_rss:std.perf.peak_rss_bytes(),build:rakt.timing.timing_range(mut build),
+        wait:rakt.timing.timing_range(mut wait),gpu:rakt.timing.timing_range(mut gpu),cpu:rakt.timing.timing_range(mut cpu),
+        acquire:rakt.timing.timing_range(mut acquire),interval:time.intervals,delay:delay,missing:time.skipped})
+}
+
+priv fn sheet_probe(shader:str,dir:str,n:u64) -> str needs { rakt.mac.Cocoa,std.sys.Clock,std.sys.Fs } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let g = rakt.mac.Renderer {}
+    let error = rakt.mac.open_indexed(mut g,shader)
+    if !error.is_empty() { rakt.mac.shutdown(mut g); return error }
+    let win = rakt.mac.make_window("Prism  /  Independent views")
+    if win == 0 { rakt.mac.shutdown(mut g); return "window" }
+    defer rakt.mac.close_window(win)
+    rakt.mac.show_benchmark_window(win)
+    defer rakt.mac.shutdown(mut g)
+    if !rakt.mac.install(mut g,rakt.mac.window_view(win)) { return "layer" }
+    let keys:Vec<rakt.spatial.ChunkHandle> = []
+    for b in sheet_boxes() {
+        let .Ok(h) = rakt.mac.upload_chunk(mut g,box_mesh(b),.None) else { return "initial" }
+        keys.push(h)
+    }
+    let check = sheet_check(mut g,dir)
+    if !check.is_empty() { return check }
+    let runs:Vec<SheetRun> = []
+    for m in 0u64..3 {
+        let result = measure_sheet(mut g,win,dir,m,n,keys[2])
+        if result is .Err(why) { return why.clone() }
+        let .Ok(run) = result else { return "measure" }
+        runs.push(move run)
+    }
+    if runs[1].draws[0] != 5*n || runs[2].index_count >= runs[1].index_count { return "no_reduction" }
+    rakt.mac.shutdown(mut g)
+    if rakt.mac.resident_stats(g).live != 0 || g.device != 0 { return "teardown" }
+    "{\"ok\":true,\"pairs\":96,\"camera_only_failed\":true,\"runs\":${std.json.encode(runs)}}"
+}

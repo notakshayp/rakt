@@ -1,0 +1,225 @@
+namespace rakt.graph
+
+@derive(Copy,Eq,std.Json)
+pub enum Backend { Cpu, Metal, Vulkan, D3D12 }
+
+@derive(Copy,Eq,std.Json)
+pub enum Format { Bgra8, Rgba8, Rgba16Float, Depth32 }
+
+@derive(Copy,Eq,std.Json)
+pub enum Begin { Clear, Load }
+
+@derive(Copy,Eq,std.Json)
+pub enum End { Store, Discard }
+
+@derive(Copy,Eq,std.Json)
+pub enum Need { Off, Prefer, Require }
+
+@derive(Copy,Eq,std.Json)
+pub enum Path { Off, Native, Snapshot, Direct, SplitSlices }
+
+/// Feature bits come from a device probe. A backend name alone enables nothing.
+@derive(Copy,std.Json)
+pub struct Capabilities {
+    pub backend:Backend
+    pub fusion:bool = false
+    pub tile:bool = false
+    pub hdr:bool = false
+    pub msaa4:bool = false
+    pub fetch:bool = false
+    pub indirect:bool = false
+    pub arrays:bool = false
+}
+
+@derive(Copy,std.Json)
+pub struct Resource {
+    pub id:u64
+    pub format:Format
+    pub width:u64
+    pub height:u64
+    pub samples:u64 = 1
+    pub layers:u64 = 1
+    pub imported:bool = false
+    pub exported:bool = false
+    pub transient:bool = false
+}
+
+@derive(Copy,std.Json)
+pub struct Attachment {
+    pub id:u64
+    pub begin:Begin = .Clear
+    pub end:End = .Store
+}
+
+@derive(std.Json)
+pub struct Pass {
+    pub id:u64
+    pub after:Vec<u64> = []
+    pub reads:Vec<u64> = []
+    pub color:Attachment
+    pub depth:Option<Attachment> = .None
+    pub fetch:Need = .Off
+    pub indirect:Need = .Off
+    pub arrays:Need = .Off
+}
+
+@derive(std.Json)
+pub struct Graph {
+    pub resources:Vec<Resource>
+    pub passes:Vec<Pass>
+}
+
+@derive(Copy,std.Json)
+pub struct Step {
+    pub id:u64
+    pub source:u64
+    pub group:u64
+    pub fetch:Path = .Off
+    pub indirect:Path = .Off
+    pub arrays:Path = .Off
+    pub snapshot_bytes:u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct Lifetime {
+    pub id:u64
+    pub first:u64
+    pub last:u64
+    pub bytes:u64
+    pub local:bool = false
+}
+
+@derive(std.Json)
+pub struct Schedule {
+    pub backend:Backend
+    pub steps:Vec<Step> = []
+    pub resources:Vec<Lifetime> = []
+    pub groups:u64 = 0
+    pub attachment_bytes:u64 = 0
+    pub peak_live_bytes:u64 = 0
+    pub peak_tile_bytes:u64 = 0
+}
+
+pub fn size(r:Resource) -> u64 {
+    let bytes:u64 = if r.format == .Rgba16Float { 8 } else { 4 }
+    r.width*r.height*r.samples*r.layers*bytes
+}
+
+priv fn resource(g:Graph,id:u64) -> Option<u64> {
+    for i in 0..g.resources.len() { if g.resources[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn attachment(p:Pass,id:u64) -> Option<Attachment> {
+    if p.color.id == id { return .Some(p.color) }
+    if p.depth is .Some(d) { if d.id == id { return .Some(d) } }
+    .None
+}
+
+priv fn reads(p:Pass,id:u64) -> bool {
+    for i in p.reads { if i == id { return true } }
+    false
+}
+
+priv fn overlaps(a:Pass,b:Pass) -> bool {
+    if attachment(b,a.color.id) is .Some(_) || reads(b,a.color.id) { return true }
+    if a.depth is .Some(d) {
+        if attachment(b,d.id) is .Some(_) || reads(b,d.id) { return true }
+    }
+    false
+}
+
+priv fn path(need:Need,supported:bool,otherwise:Path) -> Path {
+    if need == .Off { return .Off }
+    if supported { return .Native }
+    otherwise
+}
+
+priv fn check(g:Graph,caps:Capabilities) -> str {
+    if g.resources.is_empty() || g.passes.is_empty() || g.resources.len() > 256 || g.passes.len() > 256 {
+        return "graph_size"
+    }
+    if caps.tile && caps.backend != .Metal && caps.backend != .Vulkan { return "tile_backend" }
+    for i in 0..g.resources.len() {
+        let r = g.resources[i]
+        if r.id == 0 || resource(g,r.id) != .Some(i) { return "resource_id" }
+        if r.width == 0 || r.height == 0 || r.width > 8192 || r.height > 8192 ||
+            r.layers == 0 || r.layers > 256 { return "resource_extent" }
+        if r.samples != 1 && !(r.samples == 4 && caps.msaa4) { return "sample_count" }
+        if r.format == .Rgba16Float && !caps.hdr { return "unsupported_format" }
+        if r.transient && (r.imported || r.exported) { return "external_transient" }
+    }
+    for i in 0..g.passes.len() {
+        let p = g.passes[i]
+        if p.id == 0 { return "pass_id" }
+        for j in 0..i { if g.passes[j].id == p.id { return "pass_id" } }
+        if p.after.len() > 256 || p.reads.len() > 256 { return "pass_size" }
+        let ix = resource(g,p.color.id) ?? return "unknown_color"
+        let color = g.resources[ix]
+        if color.format == .Depth32 || color.layers != 1 { return "color_binding" }
+        if p.depth is .Some(d) {
+            let k = resource(g,d.id) ?? return "unknown_depth"
+            let r = g.resources[k]
+            if r.format != .Depth32 || r.layers != 1 || r.width != color.width || r.height != color.height ||
+                r.samples != color.samples { return "depth_binding" }
+        }
+        if p.fetch != .Off && (p.color.begin != .Load || color.samples != 1) { return "fetch_source" }
+        if p.fetch == .Require && !caps.fetch { return "unsupported_fetch" }
+        if p.indirect == .Require && !caps.indirect { return "unsupported_indirect" }
+        if p.arrays == .Require && !caps.arrays { return "unsupported_arrays" }
+        let array_read = false
+        for j in 0..p.reads.len() {
+            let id = p.reads[j]
+            let k = resource(g,id) ?? return "unknown_read"
+            if attachment(p,id) is .Some(_) { return "feedback_hazard" }
+            for earlier in 0..j { if p.reads[earlier] == id { return "duplicate_read" } }
+            if g.resources[k].samples != 1 { return "resolve_required" }
+            if g.resources[k].layers > 1 { array_read = true }
+        }
+        if array_read != (p.arrays != .Off) { return "array_binding" }
+    }
+    ""
+}
+
+/// Explicit predecessor edges order all conflicting accesses. Stable
+/// topological order breaks ties by pass ID, independent of declaration order.
+priv fn order(g:Graph) -> Result<Vec<u64>,str> {
+    let n = g.passes.len()
+    let links = Vec.filled<bool>(n*n,false)
+    for i in 0..n {
+        for id in g.passes[i].after {
+            let source = n
+            for j in 0..n { if g.passes[j].id == id { source = j; break } }
+            if source == n { return .Err("unknown_pass") }
+            if links[source*n+i] { return .Err("duplicate_edge") }
+            links[source*n+i] = true
+        }
+    }
+    for k in 0..n { for i in 0..n {
+        if links[i*n+k] {
+            for j in 0..n { if links[k*n+j] { links[i*n+j] = true } }
+        }
+    } }
+    for i in 0..n { if links[i*n+i] { return .Err("cycle") } }
+    for i in 0..n { for j in 0..i {
+        if links[i*n+j] || links[j*n+i] { continue }
+        if overlaps(g.passes[i],g.passes[j]) || overlaps(g.passes[j],g.passes[i]) {
+            return .Err("unordered_hazard")
+        }
+    } }
+    let done = Vec.filled<bool>(n,false)
+    let ids = Vec.with_capacity<u64>(n)
+    for _ in 0..n {
+        let pick = n
+        for i in 0..n {
+            if done[i] { continue }
+            let blocked = false
+            for j in 0..n { if !done[j] && links[j*n+i] { blocked = true; break } }
+            if !blocked && (pick == n || g.passes[i].id < g.passes[pick].id) { pick = i }
+        }
+        if pick == n { return .Err("cycle") }
+        done[pick] = true
+        ids.push(pick)
+    }
+    .Ok(move ids)
+}

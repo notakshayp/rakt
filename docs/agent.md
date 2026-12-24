@@ -30,6 +30,8 @@ Read the `Extension lifecycle` record in `out/benchmarks/report.json` after the 
 
 ## Inspect a slow frame
 
+For per-job timings, upload bytes, object and asset searches, pose-matched comparisons and an editor timeline, see [frame attribution](frame-attribution.md). Use `frame_profile` with the recorded Prism route.
+
 Use `./rakt trace FILE [FRAME]` with a [courtyard pacing report](platforms.md#courtyard-frame-pacing) on either CLI build. For [#54](https://github.com/notakshayp/rakt/issues/54) the query joins the raw columns before ranking. No window or running session is required.
 
 ```sh
@@ -123,6 +125,10 @@ Run [the independent cloth lab](flex.md) for the two budget reports. Compare the
 
 [Run the standalone courier](motion.md) to read selected clips, pose samples, contact ticks and crowd costs as JSON. The pose at tick 45 includes the physical jump height and the pose at tick 68 records the grip.
 
+## Check a game release
+
+Inspect **Standalone release** and **Standalone Apple Silicon** in the benchmark report. Compare `north.pin` and `south.pin` before reviewing the replay and resource digests. Check `sdk_drift`, `asset_drift` and the `platforms` array. A compiled app without a graphical launch has no measured Metal result. See [the clean export](standalone.md).
+
 ## Inspect an independent scene
 
 [Switchyard](entities.md) accepts one uppercase action per input byte in interactive mode. For a checked replay, run `./switchyard prism/switchyard.json RREEERRN` in the exported consumer. Inspect the JSON frames for sorted actors, local and world transforms, camera, tick and ordered lifecycle events.
@@ -138,6 +144,16 @@ Read **World streaming** in the shared benchmark JSON. Compare `stream.last` wit
 ## Inspect weather and tracks
 
 Use the [rain path](runoff.md) to compare slow and fast digests, material gains, snow and ice depths, and the exact volume accumulated at each outlet. Inspect changes at ticks 13, 19, 31 and 117.
+
+## Inspect the atmosphere
+
+Read the [Tarn replay](atmosphere.md) in valley and shelter pairs. Compare visibility, wind, listener gains, shaft radiance and projected shadow direction. Verify the camera and weather cuts before comparing temporal stability.
+
+## Inspect a multipass draw
+
+Use the [standalone Quay export](metal-consumer.md#reproduce-quay) to run `blood run quay.preflight` without a display. The three intentional errors name assets 601–603 and their missing map or invalid transform. Columns in `panels` are shadow, mirror and camera draws for the cards alone. A zero camera count with a nonzero mirror or shadow count is expected in the last four poses.
+
+Read `quay-results/scene.json` after the desktop test or the **Quay multipass on Metal** entry in the shared report. Match the blocking and queued rows by array position. For each queued row the corresponding `gpu_us` array entry belongs to the same frame. The four `encode_ns` values measure CPU work in shadow, mirror, camera and resolve order. The first two queued draws allocate the two target sets. Later poses replace geometry and material bindings with those sets still resident.
 
 ## Inspect mesh detail
 

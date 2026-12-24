@@ -36,3 +36,10 @@ The [suite](../bench/survey_device.blood) writes a revision-specific `manifest.j
 [`rakt.trials.analyze`](../engine/trials.blood) reports p50, p95, p99 and worst intervals, missed 30 and 60 Hz deadlines, worst frame, peak process RSS, GPU and input ranges. RSS is a process high-water mark, so later passes may include allocations from earlier reporting. Unavailable timestamps, GPU counts and memory stay missing. A false focus sample or missing required counter disqualifies the phase. A changed or unknown power source at the two endpoints disqualifies the run. The manifest records the optional thermal status text reported by macOS at the endpoints. These endpoint samples cannot exclude a mid-run power or thermal transition.
 
 The baseline is p95 ≤ 33,333 µs and the stretch is p95 ≤ 16,666 µs, using integer microsecond timestamps. Report each outcome separately across both warm B passes and the sustained B pass. A is the paired control. Compare 1 against 2 and 4 against 3 separately to spot order effects. Preserve misses even if a percentile passes. Inspect the worst frame with adjacent attempts in its pass file. Unavailable hardware, skipped tests or a missing independent comparison cannot establish either budget.
+
+
+### Retiring display receipts
+
+Orbit and the four-view trial use the same 100 ms upper bound as the Air profile when waiting for a display timestamp. The previous two-slot path could retire a completed GPU command before the compositor had stamped its drawable. In the combined desktop test the first four-view mode had only 386 of 900 stamps. Orbit had 897, 832, 579 and 826, despite having all 900 GPU durations in every mode. The run failed the original coverage gates.
+
+The bounded wait occurs before retirement. It can delay subsequent submissions. Missing timestamps remain unavailable after the deadline, including on a covered or inactive desktop. The existing 90% four-view and 95% Orbit coverage gates still apply. Image comparisons continue to use immediate collection after the GPU has finished copying.

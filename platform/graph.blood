@@ -1,0 +1,154 @@
+namespace rakt.mac
+
+/// Resident chunk handles, never native GPU pointers. Declaration order
+/// matches the graph. The schedule determines encoding order.
+@derive(Copy)
+pub struct GraphLayer { pub id:u64, pub chunk:rakt.spatial.ChunkHandle }
+
+/// Conservative subset exercised by the indexed stack. Apple7 is the
+/// baseline Apple GPU family used on the Apple silicon Mac route.
+pub fn graph_capabilities(g:Renderer) -> rakt.graph.Capabilities needs { Cocoa } {
+    let tile = g.device != 0 && Cocoa.family(g.device,Cocoa.sel(c"supportsFamily:"),1007) != 0
+    .{backend:.Metal,fusion:true,tile:tile}
+}
+
+priv fn graph_depth(device:u64,w:u64,h:u64,local:bool) -> u64 needs { Cocoa } {
+    let info = Cocoa.texture_desc(Cocoa.cls(c"MTLTextureDescriptor"),
+        Cocoa.sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),252,w,h,0)
+    if info == 0 { return 0 }
+    let mode:u64 = if local { 3 } else { 2 }
+    let _ = Cocoa.one(info,Cocoa.sel(c"setStorageMode:"),mode)
+    let _ = Cocoa.one(info,Cocoa.sel(c"setUsage:"),4)
+    let depth = Cocoa.one(device,Cocoa.sel(c"newTextureWithDescriptor:"),info)
+    if depth != 0 && Cocoa.send(depth,Cocoa.sel(c"storageMode")) != mode {
+        drop_object(depth)
+        return 0
+    }
+    depth
+}
+
+priv fn graph_encoder(g:Renderer,cmd:u64,target:u64,depth:u64,camera:u64,group:u64,groups:u64)
+    -> u64 needs { Cocoa } {
+    let pass = pass_for(target,depth)
+    let z = Cocoa.send(pass,Cocoa.sel(c"depthAttachment"))
+    if group > 0 {
+        let _ = Cocoa.one(attachment(pass),Cocoa.sel(c"setLoadAction:"),1)
+        let _ = Cocoa.one(z,Cocoa.sel(c"setLoadAction:"),1)
+    }
+    // A local texture is used only by a single clear-to-discard group.
+    if group+1 == groups { let _ = Cocoa.one(z,Cocoa.sel(c"setStoreAction:"),0) }
+    let e = Cocoa.one(cmd,Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),pass)
+    if e != 0 {
+        let _ = Cocoa.one(e,Cocoa.sel(c"setRenderPipelineState:"),g.mesh)
+        let _ = Cocoa.one(e,Cocoa.sel(c"setDepthStencilState:"),g.compare)
+        let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),camera,0,1)
+    }
+    e
+}
+
+priv fn graph_pixels(target:u64,w:u64,h:u64) -> Option<Vec<u32>> needs { Cocoa } {
+    let row = std.bytes.Bytes.new()
+    row.resize(w*4,0)
+    let pixels = Vec.with_capacity<u32>(w*h)
+    for y in 0..h {
+        if !scanline(target,mut row,h-1-y) { return .None }
+        let raw = row.view_of()
+        for x in 0..w { pixels.push(std.bytes.load_u32_le(raw,x*4)&0xffffff) }
+    }
+    .Some(move pixels)
+}
+
+/// Blocking Metal capture for opaque linear BGRA8 + reverse Depth32.
+/// Standard camera record, one chunk per pass, no sampled resources.
+pub fn capture_graph(mut g:Renderer,graph:rakt.graph.Graph,layers:[GraphLayer],
+        camera:rakt.spatial.Camera,optimize:bool) -> Result<rakt.graph.Frame,str>
+        needs { Cocoa,std.sys.Clock } {
+    let issue = admission(g,0)
+    if !issue.is_empty() { return .Err(move issue) }
+    if g.device == 0 || g.mesh == 0 || g.finish != 0 || g.programs.active != 0 { return .Err("indexed_required") }
+    let pool = Cocoa.pool()
+    defer Cocoa.drain(pool)
+    let built = rakt.graph.raster_schedule(graph,graph_capabilities(g),optimize)
+    if built is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(s) = built else { return .Err("schedule") }
+    let w = graph.resources[0].width
+    let h = graph.resources[0].height
+    let lens = rakt.spatial.projection(camera,w,h)
+    if !extent(w,h) || !rakt.spatial.projection_valid(lens) { return .Err("raster_extent") }
+    if layers.len() != s.steps.len() { return .Err("layer_count") }
+    let .Ok(pass) = rakt.spatial.chunk_pass(g.chunks,.{lens:lens,unculled:true}) else {
+        return .Err("chunk_pass")
+    }
+    let counts:Vec<u64> = []
+    for i in 0..layers.len() {
+        let layer = layers[i]
+        if layer.id != graph.passes[i].id { return .Err("layer_id") }
+        let count:u64 = 0
+        for d in pass.draws { if d.handle == layer.chunk { count = d.indices; break } }
+        if count == 0 { return .Err("stale_chunk") }
+        counts.push(count)
+    }
+    let local = s.resources[1].local
+    if local && s.groups != 1 { return .Err("local_depth") }
+    let target = texture(g.device,80,w,h,true)
+    let depth = graph_depth(g.device,w,h,local)
+    let constants = buffer(g.device,chunk_record(pass,0.0,0.0))
+    defer drop_object(target)
+    defer drop_object(depth)
+    defer drop_object(constants)
+    if target == 0 || depth == 0 || constants == 0 { return .Err("graph_allocation") }
+    let cmd = Cocoa.send(g.queue,Cocoa.sel(c"commandBuffer"))
+    if cmd == 0 { return .Err("command_buffer") }
+    let e:u64 = 0
+    let draw = Cocoa.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:")
+    let times:Vec<rakt.graph.Stamp> = []
+    for i in 0..s.steps.len() {
+        let step = s.steps[i]
+        let start = std.sys.Clock.now()
+        if i == 0 || step.group != s.steps[i-1].group {
+            e = graph_encoder(g,cmd,target,depth,constants,step.group,s.groups)
+            if e == 0 { return .Err("graph_encoder") }
+        }
+        let pair = g.buffers[layers[step.source].chunk.slot]
+        let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),pair.vertices,0,0)
+        Cocoa.indexed_draw(e,draw,3,counts[step.source],1,pair.indices,0)
+        if i+1 == s.steps.len() || s.steps[i+1].group != step.group {
+            let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
+        }
+        times.push(.{id:step.id,start_ns:start,end_ns:std.sys.Clock.now()})
+    }
+    let status = submit(mut g,cmd,0)
+    if !status.is_empty() { return .Err(move status) }
+    let start = Cocoa.seconds(cmd,Cocoa.sel(c"GPUStartTime"))
+    let end = Cocoa.seconds(cmd,Cocoa.sel(c"GPUEndTime"))
+    let trace = rakt.graph.Trace {schedule:move s,timestamps:move times}
+    if start > 0.0 && end > start && std.f64.is_finite(end) { trace.gpu = .Some(.{start_s:start,end_s:end}) }
+    let pixels = graph_pixels(target,w,h) ?? return .Err("graph_readback")
+    .Ok(.{width:w,height:h,pixels:move pixels,trace:move trace})
+}
+
+pub struct GraphPair { pub split:rakt.graph.Frame, pub fused:rakt.graph.Frame }
+
+/// Compare schedules in a single device lifetime. The caller supplies
+/// the same graph, indexed layers and camera as capture_cpu.
+pub fn graph_trial(graph:rakt.graph.Graph,layers:[rakt.graph.Layer],camera:rakt.spatial.Camera,source:str)
+    -> Result<GraphPair,str> needs { Cocoa,std.sys.Clock } {
+    let pool = Cocoa.pool()
+    defer Cocoa.drain(pool)
+    let g = Renderer {}
+    defer shutdown(mut g)
+    let error = open_indexed(mut g,source)
+    if !error.is_empty() { return .Err(move error) }
+    let handles:Vec<GraphLayer> = []
+    for layer in layers {
+        let .Ok(h) = upload_chunk(mut g,layer.data,.None) else { return .Err("graph_upload") }
+        handles.push(.{id:layer.id,chunk:h})
+    }
+    let split = capture_graph(mut g,graph,handles.view_of(),camera,false)
+    if split is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(a) = split else { return .Err("graph_split") }
+    let fused = capture_graph(mut g,graph,handles.view_of(),camera,true)
+    if fused is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(b) = fused else { return .Err("graph_fused") }
+    .Ok(.{split:move a,fused:move b})
+}
