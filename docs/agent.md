@@ -111,6 +111,10 @@ Call `rakt.timing.rolling_pacing(intervals,hz,width,allowed)` on one continuous 
 
 Use **Asset reload** in the benchmark JSON. Compare `edited` and `rejected` for identical revisions, compressed bytes and fingerprint. Compare `fixed` and `other` for changed compression and the same raw byte count. The [asset guide](assets.md) maps each changed bit to a record, including dependent material and model bindings.
 
+## Inspect joint and cloth simulation
+
+Run [the independent cloth lab](flex.md) for the two budget reports. Compare the impact and fallen poses, solver times, clipping and maximum motion, including the distant hold and return.
+
 ## Inspect a character pose
 
 [Run the standalone courier](motion.md) to read selected clips, pose samples, contact ticks and crowd costs as JSON. The pose at tick 45 includes the physical jump height and the pose at tick 68 records the grip.
