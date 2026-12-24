@@ -21,13 +21,21 @@ pub fn scene_window(mut g:Renderer,title:str) -> str needs { Cocoa } {
 pub struct SceneReport {
     pub backend:str
     pub presented:bool
+    pub queued:bool
+    pub frame:u64
+    pub pending:u64
     pub draws:Vec<u64>
     pub encode_ns:Vec<u64>
+    pub setup_ns:u64
+    pub acquire_ns:u64
+    pub submit_ns:u64
     pub gpu_us:Option<u64>
+    pub frame_bytes:u64
     pub target_bytes:u64
     pub allocated_bytes:u64
     pub retired_bytes:u64
     pub geometry:rakt.spatial.ChunkStats
+    pub materials:SceneMaterialStats
 }
 
 pub struct SceneFrame {
@@ -36,6 +44,29 @@ pub struct SceneFrame {
 }
 
 priv fn scene_bytes(s:Surface) -> u64 { s.width*s.height*8 }
+
+/// A queued frame owns all three target pairs. At most one previous slot
+/// must remain resident when admitting a draw. Drop idle capacity on demand.
+priv fn scene_spare(g:Renderer) -> u64 {
+    scene_bytes(g.spare)+scene_bytes(g.spare_mirror)+scene_bytes(g.spare_light)
+}
+
+priv fn needed_spare(g:Renderer,queued:bool,bytes:u64,limit:u64) -> Option<u64> {
+    if bytes > limit { return .None }
+    let spare = scene_spare(g)
+    if queued && spare <= limit-bytes { return .Some(spare) }
+    if pending_indexed(g) != 0 { return .None }
+    .Some(0)
+}
+
+priv fn drop_scene_spare(mut g:Renderer) needs { Cocoa } {
+    release_surface(g.spare)
+    release_surface(g.spare_mirror)
+    release_surface(g.spare_light)
+    g.spare = .{}
+    g.spare_mirror = .{}
+    g.spare_light = .{}
+}
 
 priv fn complete_target(s:Surface) -> bool { s.color != 0 && s.depth != 0 }
 
@@ -92,14 +123,24 @@ priv fn resolve_scene(g:Renderer,cmd:u64,target:u64,camera:u64,light:u64) -> boo
     true
 }
 
-priv fn draw_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,live:bool) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
+priv fn draw_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,live:bool,frame:u64,
+                   queued:bool,observe:bool) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
+    let start = std.sys.Clock.now()
     if !g.scene_mode { return .Err("scene_required") }
+    if (queued || observe) && frame == 0 { return .Err("invalid_frame") }
+    let denied = admission(g,if queued { frame } else { 0 })
+    if !denied.is_empty() { return .Err(move denied) }
+    if observe {
+        let issue = can_observe(g,frame)
+        if !issue.is_empty() { return .Err(move issue) }
+    }
     if live && (g.layer == 0 || g.view == 0) { return .Err("no_layer") }
     if !std.f64.is_finite(t) { return .Err("invalid_time") }
     if g.opacity == 0 || g.atlas == 0 { return .Err("scene_materials") }
     let planned = rakt.spatial.scene_plan(g.chunks,v)
     if planned is .Err(reason) { return .Err(reason.clone()) }
     let .Ok(plan) = planned else { return .Err("scene_plan") }
+    let .Some(spare) = needed_spare(g,queued,plan.target_bytes,v.target_limit) else { return .Err("target_budget") }
     let w = v.camera.width
     let h = v.camera.height
     let pool = Cocoa.pool()
@@ -108,8 +149,9 @@ priv fn draw_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,live:bool) -> 
         if g.scene_window != 0 && !poll_window(g.scene_window) { return .Err("closed") }
         if !resize(mut g,w,h) { return .Err("resize") }
     }
-    let old = scene_bytes(g.main)+scene_bytes(g.mirror)+scene_bytes(g.light)
+    let old = scene_bytes(g.main)+scene_bytes(g.mirror)+scene_bytes(g.light)+scene_spare(g)
     let .Ok(added) = scene_surfaces(mut g,v) else { return .Err("scene_targets") }
+    if spare == 0 && scene_spare(g) != 0 { drop_scene_spare(mut g) }
     let light = scene_constants(g,plan.shadow,t,v.water_y,0.0)
     let mirror = scene_constants(g,plan.mirror,t,v.water_y,1.0)
     let camera = scene_constants(g,plan.camera,t,v.water_y,2.0)
@@ -140,25 +182,85 @@ priv fn draw_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,live:bool) -> 
     let e = std.sys.Clock.now()
     if !resolve_scene(g,cmd,target,camera,light) { return .Err("resolve_encoder") }
     let f = std.sys.Clock.now()
-    let issue = submit(mut g,cmd,drawable)
-    if !issue.is_empty() { return .Err(move issue) }
+    let copy:u64 = 0
+    defer { drop_object(copy) }
+    if observe && g.display.proof {
+        copy = texture(g.device,80,w,h,true)
+        let blit = Cocoa.send(cmd,Cocoa.sel(c"blitCommandEncoder"))
+        if copy == 0 || blit == 0 { return .Err("display_copy") }
+        let _ = Cocoa.two(blit,Cocoa.sel(c"copyFromTexture:toTexture:"),target,copy)
+        let _ = Cocoa.send(blit,Cocoa.sel(c"endEncoding"))
+    }
+    let before = std.sys.Clock.now()
+    if queued {
+        let _ = Cocoa.send(cmd,Cocoa.sel(c"retain"))
+        commit_draw(cmd,drawable)
+        track(mut g,.{command:cmd,id:frame})
+    } else {
+        let issue = submit(mut g,cmd,drawable)
+        if !issue.is_empty() { return .Err(move issue) }
+    }
+    let after = std.sys.Clock.now()
+    if observe {
+        let item = Watch {frame:frame,drawable:Cocoa.send(drawable,Cocoa.sel(c"retain")),copy:copy,width:w,height:h}
+        if g.display.front.frame == 0 { g.display.front = item } else { g.display.back = item }
+        copy = 0
+    }
     let png = if live { std.bytes.Bytes.new() } else { bgra_png(target,w,h) }
     if !live && png.len() == 0 { return .Err("scene_readback") }
     let report = SceneReport {
-        backend:"metal",presented:live,draws:[plan.shadow.draws.len(),plan.mirror.draws.len(),plan.camera.draws.len(),1],
-        encode_ns:[b-a,c-b,d-c,f-e],gpu_us:if g.profile && g.last_gpu_us > 0 { .Some(g.last_gpu_us) } else { .None },
-        target_bytes:plan.target_bytes,allocated_bytes:added,retired_bytes:old+added-plan.target_bytes,
-        geometry:resident_stats(g)
+        backend:"metal",presented:live,queued:queued,frame:frame,pending:pending_indexed(g),
+        draws:[plan.shadow.draws.len(),plan.mirror.draws.len(),plan.camera.draws.len(),1],
+        encode_ns:[b-a,c-b,d-c,f-e],setup_ns:a-start,acquire_ns:if live { e-d } else { 0 },submit_ns:after-before,
+        gpu_us:if !queued && g.profile && g.last_gpu_us > 0 { .Some(g.last_gpu_us) } else { .None },
+        frame_bytes:plan.target_bytes,target_bytes:plan.target_bytes+spare,
+        allocated_bytes:added,retired_bytes:old+added-plan.target_bytes-spare,
+        geometry:resident_stats(g),materials:scene_material_stats(g)
     }
     .Ok(.{report:move report,png:move png})
 }
 
 pub fn capture_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
-    draw_scene(mut g,v,t,false)
+    draw_scene(mut g,v,t,false,0,false,false)
 }
 
 pub fn present_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
-    draw_scene(mut g,v,t,true)
+    draw_scene(mut g,v,t,true,0,false,false)
+}
+
+/// Commit a complete multipass draw. Collect its GPU result by ID via
+/// collect_indexed. The queue holds at most two outstanding submissions.
+pub fn queue_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,frame:u64) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
+    draw_scene(mut g,v,t,true,frame,true,false)
+}
+
+/// Also retain a display receipt. Copies are opt-in via enable_display_copies.
+/// Collect each receipt with collect_display after retiring the GPU work.
+pub fn observe_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,frame:u64,
+                     queued:bool) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
+    draw_scene(mut g,v,t,true,frame,queued,true)
+}
+
+test "scene queue rotates all three target pairs and charges both slots" {
+    let g = Renderer {scene_mode:true}
+    g.main = .{width:10,height:10}
+    g.mirror = .{width:10,height:10}
+    g.light = .{width:4,height:4}
+    assert needed_spare(g,true,1728,1728) == .Some(0)
+    track(mut g,.{command:1,id:7})
+    assert scene_spare(g) == 1728 && g.main.width == 0 && g.light.width == 0 && g.mirror.width == 0
+    assert needed_spare(g,true,1728,3455) is .None
+    assert needed_spare(g,true,1728,3456) == .Some(1728)
+    assert admission(g,7) == "duplicate_frame" && admission(g,0) == "frames_pending"
+    g.main = .{width:5,height:5}
+    g.mirror = .{width:5,height:5}
+    g.light = .{width:2,height:2}
+    track(mut g,.{command:2,id:8})
+    assert admission(g,9) == "queue_full" && scene_spare(g) == 432
+    assert g.main.width == 10 && g.mirror.width == 10 && g.light.width == 4
+    assert retire(mut g,4,1.0,2.0).id == 7
+    assert retire(mut g,5,0.0,0.0).id == 8
+    assert needed_spare(g,false,1728,1728) == .Some(0)
 }
 
 priv struct SceneIslands { slots:u64, bytes:std.bytes.Bytes }
@@ -402,4 +504,111 @@ pub fn draw_temporal(mut t:Temporal,p:rakt.temporal.Pass,scene:std.bytes.Bytes,l
         result.pixels = move pixels
     }
     .Ok(move result)
+}
+
+@derive(Copy)
+priv struct SceneBindings {
+    rough:u64 = 0
+    table:u64 = 0
+    count:u64 = 0
+    rough_bytes:u64 = 0
+    revision:u64 = 0
+}
+
+priv fn release_bindings(b:SceneBindings) needs { Cocoa } {
+    drop_object(b.rough)
+    drop_object(b.table)
+}
+
+priv fn bound_materials(count:u64,slots:u64) -> bool { count == 64 || slots>>count == 0 }
+
+priv fn material_rect(mut b:std.bytes.Bytes,a:rakt.spatial.AtlasIsland,side:u64) {
+    let size = side.to_f64()
+    vector(mut b,rakt.spatial.v(a.x.to_f64()/size,a.y.to_f64()/size,a.width.to_f64()/size),a.height.to_f64()/size)
+}
+
+priv fn material_wrap(mode:rakt.spatial.AtlasWrap) -> f64 {
+    match mode { .Clamp => 0.0, .Repeat => 1.0, .Mirror => 2.0 }
+}
+
+priv fn material_table(items:[rakt.spatial.SceneMaterial],color:rakt.spatial.TextureAtlas,
+                       rough:rakt.spatial.TextureAtlas) -> std.bytes.Bytes {
+    let table = std.bytes.Bytes.with_capacity(items.len()*64)
+    for item in items {
+        let a = color.islands[item.albedo]
+        let b = rough.islands[item.roughness]
+        material_rect(mut table,a,color.plan.side)
+        material_rect(mut table,b,rough.plan.side)
+        vector(mut table,rakt.spatial.v(item.scale.u,item.scale.v,item.offset.u),item.offset.v)
+        vector(mut table,rakt.spatial.v(material_wrap(a.wrap),material_wrap(b.wrap),a.cutoff.to_f64()),
+            if item.reflector { 1.0 } else { 0.0 })
+    }
+    table
+}
+
+/// Publish both maps and all material records together. Existing commands
+/// retain their original buffers and textures. Validation failures preserve
+/// the previous set, including the shared legacy cutout table.
+pub fn upload_scene_materials(mut g:Renderer,items:[rakt.spatial.SceneMaterial],color:rakt.spatial.TextureAtlas,
+                              rough:rakt.spatial.TextureAtlas) -> str needs { Cocoa } {
+    if !g.scene_mode { return "scene_required" }
+    let gaps = rakt.spatial.scene_material_gaps(items,color,rough)
+    if !gaps.is_empty() { return gaps[0].feature.clone() }
+    for b in g.buffers { if !bound_materials(items.len(),b.materials) { return "material_in_use" } }
+    let pool = Cocoa.pool()
+    defer Cocoa.drain(pool)
+    let albedo = atlas_target(g,color,0,true,true)
+    if albedo is .Err(reason) { return reason.clone() }
+    let .Ok(a) = albedo else { return "albedo_texture" }
+    let .Ok(b) = atlas_target(g,rough,0,true,false) else { release_transfer(a); return "roughness_texture" }
+    let table = buffer(g.device,material_table(items,color,rough))
+    if table == 0 { release_transfer(a); release_transfer(b); return "material_table" }
+    fill_atlas(a,color,0)
+    fill_atlas(b,rough,0)
+    if g.opacity == 0 {
+        let white = std.bytes.Bytes.new()
+        white.push_byte(255)
+        let mask = rakt.spatial.OpacityMask {cutoff:128,data:move white,levels:[.{side:1,offset:0}]}
+        if !upload_opacity(mut g,mask).is_empty() {
+            release_transfer(a)
+            release_transfer(b)
+            drop_object(table)
+            return "opacity_texture"
+        }
+    }
+    publish_atlas(mut g,a)
+    release_bindings(g.materials)
+    g.materials = .{rough:b.texture,table:table,count:items.len(),rough_bytes:b.bytes,revision:g.materials.revision+1}
+    ""
+}
+
+/// Release typed bindings only once all referring meshes have been retired.
+/// The color atlas remains available to legacy draws until its replacement.
+pub fn remove_scene_materials(mut g:Renderer) -> bool needs { Cocoa } {
+    if !g.scene_mode { return false }
+    for b in g.buffers { if b.materials != 0 { return false } }
+    release_bindings(g.materials)
+    g.materials = .{revision:g.materials.revision}
+    true
+}
+
+@derive(Copy,std.Json)
+pub struct SceneMaterialStats {
+    pub revision:u64
+    pub count:u64
+    pub color_bytes:u64
+    pub roughness_bytes:u64
+    pub opacity_bytes:u64
+    pub table_bytes:u64
+}
+
+pub fn scene_material_stats(g:Renderer) -> SceneMaterialStats {
+    .{revision:g.materials.revision,count:g.materials.count,color_bytes:g.atlas_bytes,
+      roughness_bytes:g.materials.rough_bytes,opacity_bytes:g.mask_bytes,table_bytes:g.materials.count*64}
+}
+
+test "scene material references cannot outlive the table" {
+    assert bound_materials(0,0) && !bound_materials(0,1)
+    assert bound_materials(64,std.u64.MAX) && !bound_materials(63,std.u64.MAX)
+    assert bound_materials(3,5) && !bound_materials(2,5)
 }

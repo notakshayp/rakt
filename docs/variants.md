@@ -26,4 +26,89 @@ Run `blood run rakt.bench -- --metal` on an Apple Silicon desktop. The [probe](.
 
 The report separates base setup, empty-cache warmup, a cache hit, per-use lookup and offscreen capture in nanoseconds. Each of the eight GPU command times is in microseconds. Capture includes readback and PNG encoding. There is no presentation in this test.
 
-The cache is process-local and bounded by entry count. An atomic replacement can briefly hold two sets of programs. Loading is synchronous on the renderer owner thread. The OS shader cache can already be warm, so this cannot establish fresh-install latency. Background compilation, disk archives, memory in bytes and sustained first-encounter frame comparisons remain open in [#68](https://github.com/notakshayp/rakt/issues/68).
+The [eight-frame result](evidence/program-legacy.json) covers synchronous reuse within a process. For background work and persistence across processes, use the following path for [#68](https://github.com/notakshayp/rakt/issues/68).
+
+## Background loading
+
+Run `blood run prism.archive_plan` in the [standalone export](metal-consumer.md#check-assets-before-opening-metal). The portable check covers two retained programs, the fallback, byte caps, changed compiler identity and damaged data.
+
+```json
+{"ok":true,"slots":3,"stripped":1,"missing":1,"over_budget":1,"stamp_bytes":128}
+```
+
+1. Open an indexed renderer with the compatible fallback. Give [`begin_programs`](../platform/device.blood) a version 1 manifest, catalog and a `ProgramArchive`. Use a dedicated single-writer directory. Bump `compiler` when changing toolchain or options, and `build` on a game revision. A bad plan, excessive retained source bytes or busy renderer fails before any device work.
+2. Use `std.tasks.PoolTasks` and the compiler-only `rakt.mac.ProgramMetal` service. Fork `prepare_programs(request,ready)` inside a scope. Pump the window and draw while the wait flag is clear. Selection returns the validated fallback until publication. The worker obtains its own device reference and uses an autorelease pool. All window and renderer calls stay on the owner.
+3. Join once `ready.is_set()` is true. Joining an unstarted job immediately can let the pool run it inline. The compiler rejects this with `variant_owner`. Consume the linear result exactly once with `finish_programs(mut g,move request,move prepared)`. Successful publication switches all states together. On a failed shader, the old cache and selection survive. To abandon a request, call `cancel_programs`, then collect and finish the worker anyway to release its states. A cancelled or superseded result returns `renderer_changed`.
+4. Use `select_program` as before. `program_audit` reports deferred requests during load, misses after publication and unexpected synchronous builds after the first indexed draw. `unexpected_programs` retains up to 64 attempts with build, key and sequence number. Selection performs no source lookup or compilation. See the [complete game loop](../examples/consumer/prism/program_route.blood).
+
+### Identity and limits
+
+The [portable format](../engine/program_archive.blood) fingerprints the indexed ABI revision, fixed attachments, Metal device registry ID, system version hash, compiler ID, build ID, fallback source and ordered material/pass keys with exact source digests. The system version hash comes from Foundation. A stale, truncated or damaged entry is rejected before giving its data to Metal. A strict state lookup uses `MTLPipelineOptionFailOnBinaryArchiveMiss`. An incompatible driver archive causes a recorded rejection and a background build. The game supplies trusted shader sources on both runs.
+
+Source and disk limits each accept up to 64 MiB. The source limit covers retained variants. The disk limit covers a single archive and the 128-byte BLAKE3 identity and checksum stamp. The writer checks the serialized size before replacing the entry and writes the stamp last. An oversize candidate is discarded. An interrupted write becomes a miss if the stamp no longer matches. Reserve separate space for temporary serialization, the fallback, concurrent old and new state sets, compiler scratch and opaque driver allocations. The 64-slot cap also bounds the number of resident states per set.
+
+Both manifests use the existing Objective-C runtime and Metal device functions. Added names are `registryID`, `NSProcessInfo`, `processInfo`, `operatingSystemVersionString`, `hash`, `NSURL`, `fileURLWithPath:`, `NSArray`, `arrayWithObject:`, `MTLBinaryArchiveDescriptor`, `setUrl:`, `newBinaryArchiveWithDescriptor:error:`, `addRenderPipelineFunctionsWithDescriptor:error:`, `serializeToURL:error:`, `setBinaryArchives:` and `newRenderPipelineStateWithDescriptor:options:reflection:error:`.
+
+## Two process comparison
+
+Use `blood run rakt.bench -- --metal` on Apple Silicon. To isolate this check, run the following inside the standalone export. Each launch starts a new process. The cold run removes only Prism's three cache files in its results directory. The warm run reuses that directory. The guard probe uses a separate directory.
+
+```sh
+mkdir -p Cache.app/Contents/Resources Cache.app/Contents/MacOS
+cp prism/Info.plist Cache.app/Contents/
+cp prism/prism.metal prism/material.metal prism/elevation.metal Cache.app/Contents/Resources/
+blood build prism.main -o Cache.app/Contents/MacOS/prism
+for mode in cold warm guard; do
+    printf '%s' "$mode" > Cache.app/Contents/Resources/program-profile.txt
+    codesign --force --sign - Cache.app
+    codesign --verify --strict Cache.app
+    open -n -W Cache.app
+    cat "prism-results/program-$mode.json"
+done
+```
+
+Prism draws two laps per process at 960 × 540, aiming for 30 Hz. Each 15-frame segment selects material color, elevation, the missing key or the over-budget pass. The missing and over-budget segments use the original shading. After timing, each fixed 320 × 180 view must match the cold capture byte for byte.
+
+| Slot 0 · Shaded fallback | Slot 1 · Material | Slot 2 · Elevation |
+| --- | --- | --- |
+| ![Prism in twilight](evidence/program-0.png) | ![Material colors](evidence/program-1.png) | ![Elevation contours](evidence/program-2.png) |
+
+Apple M5, Blood 0.0.19. The archive occupies 57,952 bytes including its stamp. The two retained sources use 2,101 bytes. Both runs compiled the source libraries on the worker. Only the cold run needed pipeline compilation. A fresh installation here means an empty application archive. The system shader cache was left intact.
+
+| Measurement | [Cold](evidence/program-cold.json) | [Warm](evidence/program-warm.json) |
+| --- | ---: | ---: |
+| Synchronous fallback setup | 158.957 ms | 31.405 ms |
+| Request to publication, including fallback draws | 164.625 ms | 34.147 ms |
+| Worker time | 154.739 ms | 6.198 ms |
+| Pipeline builds / strict archive hits | 2 / 0 | 0 / 2 |
+| Verified fallback draws during load | 3 | 1 |
+| First material / elevation present call | 15.608 / 1.297 ms | 2.266 / 0.694 ms |
+| Repeated material / elevation present call | 1.262 / 0.798 ms | 1.167 / 2.537 ms |
+| Maximum selection time | 1.291 µs | 7.042 µs |
+| Synchronous present p95 | 2.863 ms | 2.214 ms |
+| Display interval p95 | 33.334 ms | 50.000 ms |
+| Missing / over-budget requests | 30 / 30 | 30 / 30 |
+| Unexpected compiles / calls over 33.333 ms | 0 / 0 | 0 / 0 |
+
+The warm run reduced loading time and both first-use present calls. Its maximum lookup and display interval p95 regressed. Each run lacked one display timestamp, leaving 118 valid intervals. The synchronous call includes drawable acquisition and GPU wait. The display interval comes from the drawable's presentation timestamp. Two short runs cannot attribute the pacing change to the cache.
+
+The [guard probe](evidence/program-guard.json) rejected an oversized source, a changed compiler and damaged archive bytes. A 129-byte disk cap left zero persisted bytes. Late publication after cancellation failed. A failed source replacement kept the previous material image intact. A deliberately forced synchronous build after play began recorded exactly one event for build 13, material 3, pass 1.
+
+## Fresh export on Apple M5
+
+The [integrated revision](https://github.com/notakshayp/rakt/commit/014b127ecb04f6397a8692c0467765d8d849500a) was exported without local build files. Blood 0.0.19 passed 243 engine tests and 239 standalone tests. Each of four signed app launches used the same Prism build with a different mode marker. [Linux CI](https://github.com/notakshayp/rakt/actions/runs/51542575875/job/159294825088) passed 86 portable checks and skipped 21, including the Metal launches.
+
+| Measurement | [Cold](evidence/program-recheck-cold.json) | [Warm](evidence/program-recheck-warm.json) |
+| --- | ---: | ---: |
+| Synchronous fallback setup | 490.269 ms | 47.043 ms |
+| Request to publication | 181.024 ms | 39.968 ms |
+| Worker time | 169.749 ms | 13.419 ms |
+| Pipeline builds / strict archive hits | 2 / 0 | 0 / 2 |
+| Verified fallback draws during load | 7 | 1 |
+| First material / elevation present call | 16.395 / 0.249 ms | 2.988 / 0.355 ms |
+| Maximum selection time | 0.958 µs | 2.333 µs |
+| Present call p95 | 2.263 ms | 2.169 ms |
+| Display interval p95 | 33.333 ms | 33.333 ms |
+| Valid intervals / unavailable timestamps | 119 / 0 | 118 / 1 |
+
+The first elevation call and maximum selection time increased. All 240 selection and presentation calls finished within 33.333 ms each. Actual display intervals reached 50 ms. Each route used three slots, 2,101 retained source bytes and 57,952 disk bytes. Each recorded 30 missing-material requests, 30 over-budget requests and no unexpected compilation. The three PNGs and guard report matched the earlier files byte for byte. The [synchronous control](evidence/program-recheck-legacy.json) again verified eight draws with four fallbacks.

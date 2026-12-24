@@ -71,3 +71,14 @@ On an Apple Silicon desktop run `blood run rakt.bench -- --metal` from the repos
 Run `blood run rakt.bench` for the portable checks. On Apple Silicon this builds the app and skips its graphical launch. Each backend processes 21 images. Five poses per preset use 160 × 90 and the last two use 320 × 180. The independent off check compares all 561,600 packed pixels with the original render and requires the final portable off PNG to match the neutral PNG byte for byte. At two consecutive poses, disable every authored operation in turn and compare against separately removing it and reconnecting its consumers. Require a visible difference from the enabled graph. Controls also check a 3.5 linear red highlight, pre- and post-effect overlay placement and cold-frame parity on ticks 0, 3 and 5.
 
 Read **Look graph** and **Look graph on Metal** in the report. The per-preset rows include capture hashes, graph cost, frame counts and total elapsed nanoseconds. The reported transient size is the peak logical working image payload, 24 bytes per CPU pixel or 16 per Metal pixel, excluding inputs, history, display buffers and allocator overhead. Device time uses available command buffer timestamps in microseconds. A zero timestamp total is unavailable. The Metal comparison permits one display code per channel against the reference. The neutral and disabled paths require exact equality. The run directory retains paired poses 2 and 6 under `looks` and, after a hardware run, `look-metal`. CPU checks alone establish no device result.
+
+### Apple M5 route
+
+The [combined desktop export](https://github.com/notakshayp/rakt/commit/f440e952a0d5e65a1ec993c77e005bb6d465d23e) ran the same look implementation, graph data and shaders with Blood 0.0.19. The [device report](evidence/looks-metal/result.json) covers seven poses per preset. At each pose the bypass output preserved the source bytes, for 561,600 exact pixels across the three presets. All twelve individual disable tests passed.
+
+| Neutral | Cinematic | Cel |
+| --- | --- | --- |
+| ![Neutral at 2](evidence/looks-metal/neutral-2.png) | ![Cinematic at 2](evidence/looks-metal/cinematic-2.png) | ![Cel at 2](evidence/looks-metal/cel-2.png) |
+| ![Neutral at 6](evidence/looks-metal/neutral-6.png) | ![Cinematic at 6](evidence/looks-metal/cinematic-6.png) | ![Cel at 6](evidence/looks-metal/cel-6.png) |
+
+Cinematic reset history at frames 0, 3 and 5 and peaked at 1,843,200 logical transient bytes. Cel needed 2,764,800 B. The respective effect totals were 25,552 and 37,868 µs on the GPU. The neutral graph produced no effect commands. The linear input highlight reached 3.5 and the cinematic output reached 6.618 before display conversion. Both active looks changed 187,088 of 187,200 pixels while preserving the overlay. These diagnostic totals include two image sizes and should not be extrapolated to display frame rates.
