@@ -13,8 +13,8 @@
 
 ## Reproduce
 
-Run `blood run rakt.bench` using Blood 0.0.19. In a [fresh export](visibility.md), run `blood run prism.slab_write` followed by `blood run prism.slab_read`. The writer refuses to replace an existing overlay. The new process rebuilds the catalog and reads only local state.
+Run `blood run rakt.bench` using Blood 0.0.19. Copy [Ember’s existing pickup effects](evidence/ember.wav) to the root of a [fresh export](visibility.md) as `stone-source.wav`. In that directory run `blood run prism.slab_write` followed by `blood run prism.slab_read`. The writer refuses to replace an existing overlay. The new process rebuilds the catalog and reads only local state.
 
 The game checks two identical stone slabs, then wets the second to 900/1,000. It also probes damaged stone, bronze, glass, fractional filtering and a tangent normal. For each state it sums the 24 × 24 linear luminances rounded in units of 0.00001 and measures horizontal travel in micrometres over eight physics ticks after an oblique impact. It recovers the audio filter coefficients from two basis values across a block boundary and checks gain at DC and Nyquist in parts per million. Only the second slab should darken, slide farther and lose high frequencies. The complete readings must survive restart.
 
-This test measures CPU shading, simulated contact and filter transfer. It does not play a recording or exercise a Metal shader.
+The game uses the first pickup from the repository’s Ember fixture as the impact cue, frames 8,000 through 19,999 of the 24 kHz mono recording. Compare [dry](evidence/slab-dry.wav) and [wet](evidence/slab-wet.wav). The original pair must be identical before wetting. The engine processes the same source again on reload. Each rendered file must match its checked-in half-second reference byte for byte. The cue is a game chime. The test measures CPU shading, simulated contact and digital output without room acoustics, speakers or a Metal shader.
