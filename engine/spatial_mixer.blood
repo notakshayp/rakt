@@ -1,0 +1,287 @@
+namespace rakt.acoustics
+
+@derive(Copy,std.Json)
+pub struct Cue {
+    pub id:u64
+    pub at:u64
+    pub frames:u64
+    pub source:Motion
+    pub bus:u64 = 0
+    pub priority:u64 = 0
+    pub gain:f64 = 1.0
+}
+
+@derive(Copy,std.Json)
+pub struct Window { pub first:u64, pub count:u64 }
+
+@derive(Copy,std.Json)
+pub struct Event { pub id:u64, pub sample:u64, pub kind:u64 }
+
+pub const START:u64 = 1
+pub const END:u64 = 2
+pub const STOLEN:u64 = 3
+pub const REJECTED:u64 = 4
+
+@derive(Copy,std.Json)
+pub struct Metrics {
+    pub samples:u64 = 0
+    pub starts:u64 = 0
+    pub steals:u64 = 0
+    pub rejected:u64 = 0
+    pub underruns:u64 = 0
+    pub clipped:u64 = 0
+    pub peak_buffer_bytes:u64 = 0
+    pub dropped_events:u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct Stereo { pub left:f64 = 0.0, pub right:f64 = 0.0 }
+
+priv struct Voice {
+    cue:Cue
+    active:bool = false
+    done:bool = false
+    phase:f64 = 0.0
+    written:u64 = 0
+    tail:u64 = 0
+    lag:u64 = 0
+    paths:Response = .{}
+    page:Vec<f64>
+    delayed:Vec<f64>
+    low:f64 = 0.0
+}
+
+pub struct Mixer {
+    limit:u64
+    capacity:u64
+    gains:Vec<f64>
+    voices:Vec<Voice> = []
+    log:Vec<Event> = []
+    meters:Metrics = .{}
+    feedback:Vec<Stereo>
+    room:u64 = 0
+}
+
+/// A mono stream belongs to one cue. Pending and active source buffers
+/// share a hard limit of twice the playback voice count.
+pub fn open(voices:u64,page_frames:u64,buses:u64) -> Option<Mixer> {
+    if voices == 0 || voices > 32 || page_frames < 4 || page_frames > 65536 || buses == 0 || buses > 16 { return .None }
+    .Some(.{limit:voices,capacity:page_frames,gains:Vec.filled<f64>(buses,1.0),
+            feedback:Vec.filled<Stereo>(HISTORY,.{}),meters:.{peak_buffer_bytes:HISTORY*16}})
+}
+
+pub fn metrics(m:Mixer) -> Metrics { m.meters }
+
+pub fn events(mut m:Mixer) -> Vec<Event> {
+    let result = m.log.clone()
+    m.log = []
+    result
+}
+
+pub fn bus(mut m:Mixer,id:u64,gain:f64) -> bool {
+    if id >= m.gains.len() || !(gain >= 0.0 && gain <= 1.0) { return false }
+    m.gains[id] = gain
+    true
+}
+
+priv fn voice_index(m:Mixer,id:u64) -> Option<u64> {
+    for i in 0..m.voices.len() { if m.voices[i].cue.id == id { return .Some(i) } }
+    .None
+}
+
+pub fn queue(mut m:Mixer,c:Cue) -> bool {
+    if c.id == 0 || c.at < m.meters.samples || c.frames == 0 || c.frames > 86400000 ||
+       !valid_motion(c.source) || c.bus >= m.gains.len() || !(c.gain >= 0.0 && c.gain <= 1.0) ||
+       voice_index(m,c.id) is .Some(_) || m.voices.len() >= 2*m.limit { return false }
+    let capacity = m.capacity
+    m.voices.push(.{cue:c,page:Vec.filled<f64>(capacity,0.0),delayed:Vec.filled<f64>(HISTORY,0.0)})
+    let bytes = HISTORY*16+m.voices.len()*(capacity+HISTORY)*8
+    m.meters.peak_buffer_bytes = std.num.max(m.meters.peak_buffer_bytes,bytes)
+    true
+}
+
+pub fn move_source(mut m:Mixer,id:u64,s:Motion) -> bool {
+    if !valid_motion(s) { return false }
+    let i = voice_index(m,id) ?? return false
+    m.voices[i].cue.source = s
+    true
+}
+
+/// Absolute source frames the producer may submit now. On a late packet,
+/// resume at the current source position, never replay stale material.
+pub fn writable(m:Mixer,id:u64) -> Option<Window> {
+    let i = voice_index(m,id) ?? return .None
+    let v = m.voices[i]
+    let cursor = std.num.min(v.cue.frames,v.phase.to_u64())
+    let first = std.num.max(cursor,v.written)
+    let stop = std.num.min(v.cue.frames,cursor+m.capacity)
+    .Some(.{first:first,count:stop-first})
+}
+
+/// Caller supplies sequential little-endian signed PCM16 mono pages at
+/// RATE. Validate the complete page before touching any stream storage.
+pub fn feed(mut m:Mixer,id:u64,first:u64,pcm:[u8]) -> bool {
+    let w = writable(m,id) ?? return false
+    if w.first != first || pcm.is_empty() || pcm.len()%2 != 0 || pcm.len()/2 > w.count { return false }
+    let i = voice_index(m,id) ?? return false
+    for j in 0..(pcm.len()/2) {
+        let sample = std.bytes.load_u16_le(pcm,2*j).to_i64()
+        if sample >= 32768 { sample -= 65536 }
+        let slot = (first+j)%m.capacity
+        m.voices[i].page[slot] = sample.to_f64()/32768.0
+    }
+    m.voices[i].written = first+pcm.len()/2
+    true
+}
+
+priv fn mark(mut m:Mixer,id:u64,kind:u64,at:u64) {
+    if m.log.len() == 256 { m.meters.dropped_events += 1; return }
+    m.log.push(.{id:id,kind:kind,sample:at})
+}
+
+/// Resolve contention at the scheduled sample. Equal priorities retain
+/// the older voice. Queue order breaks ties for simultaneous requests.
+priv fn admit(mut m:Mixer,index:u64) {
+    let count = 0u64
+    let low = index
+    for i in 0..m.voices.len() {
+        if !m.voices[i].active || m.voices[i].done { continue }
+        if count == 0 || m.voices[i].cue.priority < m.voices[low].cue.priority { low = i }
+        count += 1
+    }
+    let c = m.voices[index].cue
+    if count >= m.limit {
+        if m.voices[low].cue.priority >= c.priority {
+            m.voices[index].done = true
+            m.meters.rejected += 1
+            mark(mut m,c.id,REJECTED,c.at)
+            return
+        }
+        let old = m.voices[low].cue.id
+        m.voices[low].done = true
+        m.meters.steals += 1
+        mark(mut m,old,STOLEN,c.at)
+    }
+    let lag = m.voices[index].paths.direct.delay
+    m.voices[index].lag = lag
+    m.voices[index].active = true
+    m.meters.starts += 1
+    mark(mut m,c.id,START,c.at)
+}
+
+/// The source cursor carries fractional Doppler phase across pages.
+/// Latch launch delay once. A changing absolute delay would shift pitch
+/// a second time. Reflection offsets stay relative to the current path.
+priv fn sample(mut v:Voice,at:u64,gain:f64,mut sum:Stereo) -> bool {
+    let k = v.phase.to_u64()
+    let value = 0.0
+    let ready = true
+    if k < v.cue.frames {
+        let f = v.phase-k.to_f64()
+        let next = if f > 0.0 && k+1 < v.cue.frames { k+1 } else { k }
+        if next < v.written {
+            let a = v.page[k%v.page.len()]
+            value = a+(v.page[next%v.page.len()]-a)*f
+        } else { ready = false }
+        v.phase += v.paths.ratio
+    } else {
+        v.tail += 1
+        if v.tail == HISTORY { v.done = true }
+    }
+    let slot = at%HISTORY
+    v.delayed[slot] = value
+    let direct = v.paths.direct
+    let source = v.delayed[(slot+HISTORY-v.lag)%HISTORY]
+    v.low = v.paths.smoothing*v.low+(1.0-v.paths.smoothing)*source
+    let level = gain*v.cue.gain
+    sum.left += level*direct.left*v.low
+    sum.right += level*direct.right*v.low
+    for echo in v.paths.reflected {
+        let lag = std.num.min(HISTORY-1,v.lag+std.num.max(echo.delay,direct.delay)-direct.delay)
+        let x = level*v.delayed[(slot+HISTORY-lag)%HISTORY]
+        sum.left += x*echo.left
+        sum.right += x*echo.right
+    }
+    ready
+}
+
+priv fn room_tail(mut m:Mixer,zone:Zone,mut frame:Stereo) {
+    if m.room != zone.instance {
+        for i in 0..m.feedback.len() { m.feedback[i] = .{} }
+        m.room = zone.instance
+    }
+    if zone.instance == 0 { return }
+    let slot = m.meters.samples%HISTORY
+    let prior = m.feedback[(slot+HISTORY-zone.delay)%HISTORY]
+    m.feedback[slot] = .{left:frame.left+zone.feedback*prior.right,right:frame.right+zone.feedback*prior.left}
+    frame.left += zone.wet*prior.right
+    frame.right += zone.wet*prior.left
+}
+
+/// The same pull path feeds an output device or an offline file. The
+/// host updates geometry, sources, buses and listener at block boundaries.
+pub fn render(mut m:Mixer,g:Geometry,ear:Listener,n:u64) -> Option<Vec<Stereo>> {
+    if n == 0 || n > 4096 || m.meters.samples > std.u64.MAX-n || !valid_motion(ear.motion) ||
+       !bounded(ear.right) || std.f64.abs(rakt.physics.length(ear.right)-1.0) > 0.000001 { return .None }
+    for i in 0..m.voices.len() {
+        let paths = query(g,ear,m.voices[i].cue.source) ?? return .None
+        m.voices[i].paths = move paths
+    }
+    let zone = zone_at(g,ear.motion.position)
+    let output = Vec.with_capacity<Stereo>(n)
+    for _ in 0..n {
+        let at = m.meters.samples
+        for i in 0..m.voices.len() {
+            if !m.voices[i].active && !m.voices[i].done && m.voices[i].cue.at == at { admit(mut m,i) }
+        }
+        let mix = Stereo {}
+        for i in 0..m.voices.len() {
+            if !m.voices[i].active || m.voices[i].done { continue }
+            let gain = m.gains[m.voices[i].cue.bus]
+            if !sample(mut m.voices[i],at,gain,mut mix) { m.meters.underruns += 1 }
+            if m.voices[i].done {
+                let id = m.voices[i].cue.id
+                mark(mut m,id,END,at+1)
+            }
+        }
+        room_tail(mut m,zone,mut mix)
+        if std.f64.abs(mix.left) > 1.0 || std.f64.abs(mix.right) > 1.0 { m.meters.clipped += 1 }
+        mix.left = std.num.clamp(mix.left,-1.0,1.0)
+        mix.right = std.num.clamp(mix.right,-1.0,1.0)
+        output.push(mix)
+        m.meters.samples += 1
+    }
+    let i = m.voices.len()
+    while i > 0 {
+        i -= 1
+        if m.voices[i].done { let _ = m.voices.remove(i) ?? return .None }
+    }
+    .Some(move output)
+}
+
+/// Encode an already rendered stereo block or complete take at RATE.
+pub fn stereo_wav(frames:[Stereo]) -> Option<std.bytes.Bytes> {
+    if frames.len() > 86400000 || frames.is_empty() { return .None }
+    let b = std.bytes.Bytes.with_capacity(44+frames.len()*4)
+    let bytes = frames.len().to_u32()*4
+    b.push_str("RIFF")
+    b.push_u32_le(bytes+36)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(2)
+    b.push_u32_le(RATE.to_u32())
+    b.push_u32_le(RATE.to_u32()*4)
+    b.push_u16_le(4)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(bytes)
+    for frame in frames {
+        for x in [frame.left,frame.right] {
+            if !std.f64.is_finite(x) { return .None }
+            let s = std.num.clamp(x*32768.0,-32768.0,32767.0).to_i64()
+            b.push_u16_le(((s+65536)%65536).to_u16())
+        }
+    }
+    .Some(move b)
+}
