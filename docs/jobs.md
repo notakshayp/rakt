@@ -17,7 +17,7 @@ blood build yard.main -o tile-check
 BLOOD_THREADS=4 ./tile-check
 ```
 
-Use a native host with four pool threads. The program returns 2 when the pool is too small. It runs one worker, then three workers, with identical game inputs. The benchmark checks both runs against the same expected state sequence.
+Use a native host with at least two runnable tokens and four carrier slots. The program reports the actual limits and returns 2 when the pool is too small. The [0.0.19 scheduler](https://github.com/anomalyco/blood/blob/v0.0.19/std/tasks.blood) releases a token while the caller or a worker waits. The three workers and the caller still need separate carrier slots. Run again with `BLOOD_THREADS=2 ./tile-check` to exercise the same work at a lower CPU ceiling. Both runs compare one worker with three workers on identical game inputs. The benchmark checks both runs against the same expected state sequence.
 
 | Tick | Expected result |
 | --- | --- |
