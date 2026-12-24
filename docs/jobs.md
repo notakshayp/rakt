@@ -1,6 +1,6 @@
 # Bounded preparation jobs
 
-Use [rakt.jobs](../engine/jobs.blood) to prepare immutable staging data off the simulation thread. The [standalone Prism route](../examples/consumer/prism/prepare.blood) builds terrain tiles in native Blood workers. The application owns the tile formula, tick schedule and destination buffers.
+Use [rakt.jobs](../engine/jobs.blood) to prepare immutable staging data off the simulation thread. The [standalone Yard route](../examples/consumer/yard/main.blood) builds terrain tiles in native Blood workers. The application owns the tile formula, tick schedule and destination buffers.
 
 ## Reproduce the route
 
@@ -13,7 +13,7 @@ git archive HEAD examples/consumer | tar -xf - -C "$stage"
 root="$stage/examples/consumer"
 git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/kit"
 cd "$root"
-blood build prism.prepare -o tile-check
+blood build yard.main -o tile-check
 BLOOD_THREADS=4 ./tile-check
 ```
 
