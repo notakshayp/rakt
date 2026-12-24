@@ -119,6 +119,10 @@ Run [the independent cloth lab](flex.md) for the two budget reports. Compare the
 
 [Run the standalone courier](motion.md) to read selected clips, pose samples, contact ticks and crowd costs as JSON. The pose at tick 45 includes the physical jump height and the pose at tick 68 records the grip.
 
+## Check a game release
+
+Inspect **Standalone release** and **Standalone Apple Silicon** in the benchmark report. Compare `north.pin` and `south.pin` before reviewing the replay and resource digests. Check `sdk_drift`, `asset_drift` and the `platforms` array. A compiled app without a graphical launch has no measured Metal result. See [the clean export](standalone.md).
+
 ## Inspect an independent scene
 
 [Switchyard](entities.md) accepts one uppercase action per input byte in interactive mode. For a checked replay, run `./switchyard prism/switchyard.json RREEERRN` in the exported consumer. Inspect the JSON frames for sorted actors, local and world transforms, camera, tick and ordered lifecycle events.
