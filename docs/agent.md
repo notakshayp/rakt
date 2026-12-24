@@ -142,3 +142,7 @@ Call `audio_capture` with an empty object after 1 to 600 ticks. MCP returns a WA
 ## Last Light
 
 Call `signal_inspect` with `{}` with or without a session. It replays the fixed rescue course in memory, leaves the revision untouched and returns six boat positions in centimetres. The CLI equivalent is `./rakt scenario run signal --json`. Expect rescue at tick 390 and a final range of 450 cm. The [course](last-light.md) has no interactive MCP session or tape support yet.
+
+## Inspect a local save
+
+Use the [Prism save probe](saves.md) in a fresh consumer export. After the interrupted writer exits, run `blood run prism.inspect_save -- prism-results/save-check 1` for a read-only JSON report. The file remains pending. Loading slot 1 still selects the published first generation.
