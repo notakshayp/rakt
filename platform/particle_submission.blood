@@ -1,0 +1,88 @@
+namespace rakt.mac
+
+/// Copy diagnostic buffers to shared RGBA8 textures. No device pointer
+/// crosses the SDK. The overdraw counter is indexed from the bottom left.
+priv fn particle_copy(device:u64,cmd:u64,source:u64,width:u64,height:u64) -> u64 needs { Cocoa } {
+    let target = texture(device,70,width,height,true)
+    if target == 0 { return 0 }
+    let e = Cocoa.send(cmd,Cocoa.sel(c"blitCommandEncoder"))
+    if e == 0 { drop_object(target); return 0 }
+    let take = Cocoa.sel(c"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:")
+    let size = MetalTriple {x:width,y:height,z:1}
+    let origin = MetalTriple {x:0,y:0,z:0}
+    Cocoa.blit_level(e,take,source,0,width*4,0,mut size,target,0,0,mut origin)
+    let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
+    target
+}
+
+priv fn particle_rows(target:u64,w:u64,h:u64) -> std.bytes.Bytes needs { Cocoa } {
+    let out = std.bytes.Bytes.new()
+    if target == 0 { return out }
+    let row = std.bytes.Bytes.new()
+    row.resize(w*4,0)
+    for y in 0..h {
+        if !scanline(target,mut row,y) { return std.bytes.Bytes.new() }
+        out.push_bytes(row.view_of())
+    }
+    out
+}
+
+@derive(Copy,std.Json)
+pub struct ParticleTime {
+    pub tick:u64
+    pub encode_ns:u64
+    pub frame_ns:u64
+    pub gpu_us:u64
+    pub resident:u64
+    pub upload:u64
+    pub commands:u64
+}
+
+pub struct ParticleFrame {
+    pub time:ParticleTime
+    pub header:std.bytes.Bytes
+    pub coverage:std.bytes.Bytes
+    pub png:std.bytes.Bytes
+}
+
+/// Time only frames with capture disabled. CPU gameplay is deliberately
+/// independent of this renderer. Keep each installed packet paired with
+/// its originating system, refreshing after every successful publish.
+pub fn render_particles(mut d:ParticleRenderer,s:rakt.particles.System,v:rakt.particles.View,
+        m:rakt.particles.Mesh,capture:bool) -> Result<ParticleFrame,str>
+    needs { Cocoa,ParticleCommands,std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let stats = rakt.particles.counters(s)
+    if d.g.device == 0 || d.g.finish != 0 || pending_indexed(d.g) != 0 ||
+       d.packet == 0 || stats.created != d.generation || stats.slots != d.slots {
+        return .Err("particle_snapshot")
+    }
+    let data = rakt.particles.constants(s,v,m)
+    if data.len() != 64 { return .Err("particle_view") }
+    let pool = Cocoa.pool()
+    defer Cocoa.drain(pool)
+    let cmd = Cocoa.send(d.g.queue,Cocoa.sel(c"commandBuffer"))
+    if cmd == 0 { return .Err("particle_command") }
+    let constants = buffer(d.g.device,data)
+    let args = buffer(d.g.device,rakt.particles.arguments())
+    defer drop_object(constants)
+    defer drop_object(args)
+    if constants == 0 || args == 0 { return .Err("particle_memory") }
+    if !select_particles(d,cmd,constants,args) { return .Err("particle_compute") }
+    if !draw_particles(d,cmd,constants,args) { return .Err("particle_indirect") }
+    let head = if capture { particle_copy(d.g.device,cmd,args,64,1) } else { 0u64 }
+    let hits = if capture { particle_copy(d.g.device,cmd,d.hits,320,180) } else { 0u64 }
+    defer drop_object(head)
+    defer drop_object(hits)
+    if capture && (head == 0 || hits == 0) { return .Err("particle_capture") }
+    let encoded = std.sys.Clock.now()-start
+    let status = submit(mut d.g,cmd,0)
+    if !status.is_empty() { return .Err(move status) }
+    let elapsed = std.sys.Clock.now()-start
+    let duration = gpu_duration(Cocoa.seconds(cmd,Cocoa.sel(c"GPUStartTime")),Cocoa.seconds(cmd,Cocoa.sel(c"GPUEndTime")))
+    let time = ParticleTime {tick:stats.tick,encode_ns:encoded,frame_ns:elapsed,gpu_us:duration,
+        resident:d.resident,upload:320,commands:4}
+    let image = if capture { bgra_png(d.g.main.color,320,180) } else { std.bytes.Bytes.new() }
+    if capture && image.len() == 0 { return .Err("particle_image") }
+    .Ok(.{time:time,header:particle_rows(head,64,1),coverage:particle_rows(hits,320,180),png:move image})
+}
