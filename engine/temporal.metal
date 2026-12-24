@@ -20,26 +20,24 @@ vertex float4 raktScreen(uint id [[vertex_id]]) {
     return float4(id == 1u ? 3.f : -1.f, id == 2u ? 3.f : -1.f, 0.f, 1.f);
 }
 
+// A 2x2 tile stores four *separate* samples of the internal pixel. Resolving
+// before upsampling would spread a post onto adjacent, fully uncovered wall.
+float2 samplePosition(uint k) {
+    constexpr float2 offset[] = {float2(.125f,.375f),float2(.625f,.125f),
+                                 float2(.875f,.625f),float2(.375f,.875f)};
+    return offset[k];
+}
+
 fragment RaktPair raktSample(float4 pos [[position]],
                               constant RaktControls &c [[buffer(0)]],
                               constant float4 *scene [[buffer(1)]]) {
-    constexpr float2 offset[] = {float2(-.375f,-.125f),float2(.125f,-.375f),
-                                 float2(.375f,.125f),float2(-.125f,.375f)};
-    float2 scale = c.sizes.zw / c.sizes.xy;
-    uint count = uint(c.sampleInfo.z);
-    RaktHit nearest;
-    float3 light = 0.f;
-    bool reactive = false;
-    for (uint k=0; k<count; ++k) {
-        float2 at = pos.xy + c.sampleInfo.xy + (count == 1u ? float2(0.f) : offset[k]);
-        RaktHit hit = gameSample(at * scale,scene);
-        if (k == 0u || hit.depth < nearest.depth) nearest = hit;
-        light += hit.color;
-        reactive = reactive || hit.opacity < 1.f;
-    }
-    float id = reactive ? -nearest.surface : nearest.surface;
-    return { float4(light/float(count),id),
-             float4(nearest.motion,nearest.depth,nearest.previousDepth) };
+    uint2 cell = uint2(pos.xy);
+    uint k = (cell.x & 1u) + 2u*(cell.y & 1u);
+    float2 at = c.sampleInfo.z == 1.f ? pos.xy :
+        float2(cell/2u) + samplePosition(k) + c.sampleInfo.xy;
+    RaktHit hit = gameSample(at*c.sizes.zw/c.sizes.xy,scene);
+    float id = hit.opacity < 1.f ? -hit.surface : hit.surface;
+    return {float4(hit.color,id),float4(hit.motion,hit.depth,hit.previousDepth)};
 }
 
 fragment RaktPair raktResolve(float4 pos [[position]], constant RaktControls &c [[buffer(0)]],
@@ -47,11 +45,44 @@ fragment RaktPair raktResolve(float4 pos [[position]], constant RaktControls &c 
                                texture2d<float> data [[texture(1)]],
                                texture2d<float> prior [[texture(2)]],
                                texture2d<float> labels [[texture(3)]]) {
-    constexpr sampler linearClamp(coord::pixel,address::clamp_to_edge,filter::linear);
-    float2 q = pos.xy*c.sizes.xy/c.sizes.zw;
-    float id = light.read(uint2(q)).w;
-    float4 surface = data.read(uint2(q));
-    float3 now = light.sample(linearClamp,q).rgb;
+    if (c.sampleInfo.z == 1.f) {
+        float4 color = light.read(uint2(pos.xy));
+        return {float4(color.rgb,1.f),float4(data.read(uint2(pos.xy)).xyz,color.w)};
+    }
+    float2 scale = c.sizes.zw/c.sizes.xy;
+    float2 q = pos.xy/scale;
+    float3 now = 0.f;
+    float4 surface = 0.f;
+    float id = 0.f, taps = 0.f;
+    bool reactive = false;
+    // There is at most one tap of each orientation in an output pixel.
+    // Gather it directly, including the nearest sample as a fallback at
+    // very low scales where no subsample lands inside the output footprint.
+    float nearest = 1e20f;
+    uint2 fallback = uint2(0);
+    for (uint k=0; k<4; ++k) {
+        float2 delta = samplePosition(k)+c.sampleInfo.xy;
+        float2 cell = clamp(floor(q-delta+.5f),float2(0.f),c.sizes.xy-1.f);
+        float2 d = (cell+delta)*scale-pos.xy;
+        uint2 p = 2u*uint2(cell)+uint2(k&1u,k>>1u);
+        if (dot(d,d)<nearest) { nearest=dot(d,d); fallback=p; }
+        if (any(d<-.5f) || any(d>=.5f)) continue;
+        float4 color = light.read(p);
+        float4 info = data.read(p);
+        if (taps == 0.f || info.z < surface.z) { surface=info; id=color.w; }
+        reactive = reactive || color.w <= 0.f;
+        now += color.rgb;
+        taps += 1.f;
+    }
+    if (taps == 0.f) {
+        float4 color = light.read(fallback);
+        now = color.rgb;
+        surface = data.read(fallback);
+        id = color.w;
+    } else {
+        now /= taps;
+        if (reactive) id = -abs(id);
+    }
     float2 previous = pos.xy - surface.xy;
     float4 meta = float4(surface.xyz,id);
     RaktPair fresh = {float4(now,1.f),meta};
@@ -79,18 +110,14 @@ fragment RaktPair raktResolve(float4 pos [[position]], constant RaktControls &c 
     }
     if (weight < .25f) return fresh;
     float4 history = sum / weight;
-    // Cap radiance drift on remaining mixed-coverage edges and clamp to the
-    // local color envelope. Keep only two generations of output textures.
-    float3 lo = now, hi = now;
-    for (int y=-1; y<=1; ++y) for (int x=-1; x<=1; ++x) {
-        int2 p = clamp(int2(q)+int2(x,y),int2(0),int2(c.sizes.xy)-1);
-        float3 v = light.read(uint2(p)).rgb;
-        lo = min(lo,v);
-        hi = max(hi,v);
-    }
-    float3 previousColor = clamp(history.rgb,max(lo,now-.15f),min(hi,now+.15f));
-    float length = min(8.f,history.a+1.f);
-    return {float4(mix(previousColor,now,1.f/length),length),meta};
+    // A small motion can safely build confidence. Fast subpixel movement
+    // across an edge should use more current light to prevent trailing.
+    float speed = smoothstep(.05f,.5f,length(surface.xy));
+    float cap = mix(.075f,.025f,speed);
+    float3 previousColor = clamp(history.rgb,now-cap,now+cap);
+    float frames = min(8.f,history.a+1.f);
+    float share = (1.f-1.f/frames)*mix(.85f,.3f,speed);
+    return {float4(mix(now,previousColor,share),frames),meta};
 }
 
 fragment float4 raktOutput(float4 pos [[position]], texture2d<float> image [[texture(0)]]) {
