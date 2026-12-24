@@ -1,0 +1,142 @@
+namespace yard
+
+/// Prepare one 64x64 terrain tile. Only the worker owns the scratch pixels.
+priv fn tile_lane(p:rakt.jobs.Ports,started:std.sync.WaitFlag,release:std.sync.WaitFlag)
+        needs { std.sys.Clock } {
+    loop {
+        let .Some(w) = rakt.jobs.receive(p) else { break }
+        let key = w.request.key
+        if key == 900 {
+            // Force a real late result, even if a builder ignores cancellation.
+            started.notify_all()
+            let ok = release.wait_timeout(3000000000)
+            rakt.jobs.finish(p,move w,ok,4242)
+            continue
+        }
+        if key == 10 { std.sys.Clock.sleep(.{ns:2000000}) }
+        let sum:u64 = 0
+        let ok = key != 30
+        for y in 0u64..64 {
+            if !ok || rakt.jobs.cancelled(p,w) { ok = false; break }
+            for x in 0u64..64 {
+                let value = ((x*x+y*y+key*(x+2*y+1)+w.input)%251).to_u8()
+                w.payload[y*64+x] = value
+                sum += value.to_u64()
+            }
+        }
+        rakt.jobs.finish(p,move w,ok,sum)
+    }
+}
+
+@derive(std.Json)
+priv struct TileRun {
+    workers:u64
+    ticks:Vec<u64>
+    applied:Vec<u64>
+    replay:Vec<u64>
+    stats:rakt.jobs.Stats
+    gate_ns:u64
+}
+
+priv fn tile_script(mut q:rakt.jobs.Queue,p:rakt.jobs.Ports,lanes:u64,
+                    started:std.sync.WaitFlag,release:std.sync.WaitFlag) -> Option<TileRun> {
+    let old = rakt.jobs.owner(q,0) ?? return .None
+    let prior = rakt.jobs.Request {owner:old,key:900,bytes:4096}
+    if !(rakt.jobs.enqueue(mut q,prior,[]) is .Ok(1)) ||
+       !(rakt.jobs.enqueue(mut q,.{owner:old,key:901,bytes:4096},[]) is .Ok(2)) ||
+       rakt.jobs.dispatch(mut q,p) != .Some(1) { return .None }
+    let begin = std.perf.now_ns()
+    if !started.wait_timeout(3000000000) { return .None }
+    let gate = std.perf.now_ns()-begin
+    if rakt.jobs.collect(mut q,p,false) || rakt.jobs.boundary(mut q,12) ||
+       !rakt.jobs.retire_scene(mut q,p) { return .None }
+    release.notify_all()
+    if !rakt.jobs.collect(mut q,p,true) || !rakt.jobs.boundary(mut q,12) ||
+       rakt.jobs.result(q,1) is .Some(_) || !rakt.jobs.payload(q,1).is_empty() ||
+       rakt.jobs.state(q,1) != .Some(.Retired) || rakt.jobs.state(q,2) != .Some(.Retired) ||
+       !rakt.jobs.release(mut q,p) { return .None }
+
+    // Same destination slot in a fresh scene. Reject both stale owners and
+    // excessive reservations before accepting the next wave.
+    let live = rakt.jobs.owner(q,0) ?? return .None
+    let temp = rakt.jobs.owner(q,1) ?? return .None
+    if !(rakt.jobs.enqueue(mut q,prior,[]) is .Err("stale_owner")) ||
+       !(rakt.jobs.enqueue(mut q,.{owner:live,key:1,bytes:32769},[]) is .Err("byte_budget")) { return .None }
+    let priorities:Vec<u64> = [5,100,8,10,7,12,3,2]
+    for k in 0u64..8 {
+        let after:Vec<u64> = if k == 1 { [3] } else if k == 3 { [5] } else if k == 6 { [3,4] } else { [] }
+        let item = rakt.jobs.Request {owner:if k == 5 { temp } else { live },key:(k+1)*10,
+            bytes:4096,priority:priorities[k]}
+        let .Ok(id) = rakt.jobs.enqueue(mut q,item,after.view_of()) else { return .None }
+        if id != k+3 { return .None }
+    }
+    if !(rakt.jobs.enqueue(mut q,.{owner:live,key:9,bytes:1},[]) is .Err("queue_full")) ||
+       !rakt.jobs.cancel(mut q,p,7) || rakt.jobs.dispatch(mut q,p) != .Some(8) { return .None }
+    loop {
+        while rakt.jobs.dispatch(mut q,p) is .Some(_) {}
+        if rakt.jobs.stats(q).in_flight == 0 { break }
+        if !rakt.jobs.collect(mut q,p,true) { return .None }
+    }
+    if !rakt.jobs.retire_buffer(mut q,p,temp) || rakt.jobs.current(q,temp) ||
+       rakt.jobs.state(q,8) != .Some(.Retired) || rakt.jobs.state(q,5) != .Some(.Failed) ||
+       rakt.jobs.state(q,6) != .Some(.Blocked) || rakt.jobs.state(q,7) != .Some(.Cancelled) ||
+       !rakt.jobs.payload(q,3).is_empty() || rakt.jobs.boundary(mut q,12) ||
+       !rakt.jobs.boundary(mut q,24) || rakt.jobs.boundary(mut q,25) { return .None }
+
+    // Only the coordinator applies published results, in ticket order.
+    let ids:Vec<u64> = []
+    let replay:Vec<u64> = [0]
+    let state:u64 = 0
+    for id in 3u64..11 {
+        let tile = rakt.jobs.payload(q,id)
+        if tile.is_empty() { continue }
+        if tile.len() != 4096 { return .None }
+        let sum:u64 = 0
+        for pixel in tile { sum += pixel.to_u64() }
+        if rakt.jobs.result(q,id) != .Some(sum) { return .None }
+        ids.push(id)
+        state = state*31+sum
+        replay.push(state)
+    }
+    if std.json.encode(ids) != "[3,4,9,10]" || !rakt.jobs.release(mut q,p) { return .None }
+    let s = rakt.jobs.stats(q)
+    if s.in_flight != 0 || s.live_bytes != 0 || s.reserved_bytes != 0 || s.allocated_bytes != 28672 ||
+       s.allocated_bytes != s.released_bytes || s.off_thread != 7 || s.peak_reserved_bytes != 32768 ||
+       s.peak_bytes > 32768 || s.peak_in_flight != lanes || s.full != 1 || s.over_budget != 1 ||
+       s.late != 1 || s.wait_ns == 0 || s.early_boundaries != 1 { return .None }
+    .Some(.{workers:lanes,ticks:[12,24],applied:move ids,replay:move replay,stats:s,gate_ns:gate})
+}
+
+priv fn tile_route(lanes:u64) -> Option<TileRun> needs { std.tasks.Tasks,std.sys.Clock } {
+    let q = rakt.jobs.queue(8,lanes,32768,2) ?? return .None
+    let p = rakt.jobs.ports(q)
+    let started = std.sync.WaitFlag.new()
+    let release = std.sync.WaitFlag.new()
+    let out = scope {
+        let workers:Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.with_capacity(lanes)
+        for _ in 0..lanes {
+            let lane:std.tasks.Task<(),std.tasks.NoError> = fork { tile_lane(p,started,release) }
+            workers.push_linear(move lane)
+        }
+        let run = tile_script(mut q,p,lanes,started,release)
+        release.notify_all()
+        rakt.jobs.stop(p)
+        for worker in move workers { let _ = std.tasks.Task.join(move worker) }
+        run
+    }
+    std.sync.WaitFlag.close(move release)
+    std.sync.WaitFlag.close(move started)
+    rakt.jobs.close(move p)
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Clock.Live,std.sys.SystemStdio,std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() < 4 { return 2 }
+        let serial = tile_route(1) ?? return 1
+        let parallel = tile_route(3) ?? return 1
+        if serial.replay.view_of() != parallel.replay.view_of() { return 1 }
+        std.sys.Stdio.write_out("{\"ok\":true,\"single\":${std.json.encode(serial)},\"parallel\":${std.json.encode(parallel)}}\n") ?? return 3
+        0
+    }
+}
