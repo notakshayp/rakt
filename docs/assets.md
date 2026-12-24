@@ -1,6 +1,6 @@
 # Import, cook and reload assets
 
-Use [rakt.assets](../engine/asset_bank.blood) for one independently versioned model package per bank. The separate [Yard game](../examples/consumer/yard/banner.blood) draws the [banner](../examples/consumer/yard/banner.gltf) with [skeletal motion](motion.md) and a [surface material](surfaces.md), changes its color, loses a referenced file and recovers during play.
+Use [rakt.assets](../engine/asset_bank.blood) for one independently versioned model package per bank. The separate [Yard game](../examples/consumer/yard/banner.blood) draws the [banner](../examples/consumer/yard/banner.gltf.json) with [skeletal motion](motion.md) and a [surface material](surfaces.md), changes its color, loses a referenced file and recovers during play.
 
 ## Owner loop
 
