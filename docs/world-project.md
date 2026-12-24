@@ -20,6 +20,7 @@ cp ridge kit/LICENSE yard/ridge.json yard/clearing.json "$stage/play/"
 cd "$stage/play"
 ./ridge tune
 ./ridge replay
+./ridge geometry
 ./ridge W
 ./ridge WWDDWW
 ```
@@ -47,8 +48,44 @@ The benchmark launches a clean four-file release. Run `blood run rakt.bench` fro
 | 2 | Cull tiles and retain about half the trees |
 | 3 | Cull tiles and retain about a quarter of the trees |
 
-Two crossing flights contribute 12 poses each. After one warmup per level, each pose is visited twice. The second lap reverses the order of the levels. Each candidate gets 48 measured draws covering view allocation, visibility, geometry and rasterization. Reference draws, comparisons, PNG encoding, setup and disk access are outside those times. Reported p50, p95 and p99 use nearest ranks. With 48 frames the p99 equals the maximum. RSS is the process high-water mark after tuning, including both worlds and the comparison buffers.
+Two crossing flights contribute 12 poses each. After one warmup per level, each pose is visited twice. The second lap reverses the order of the levels. On the CPU each candidate gets 48 measured draws covering view allocation, visibility, geometry and rasterization. Reference draws, comparisons, PNG encoding, setup and disk access are outside those times. Reported p50, p95 and p99 use nearest ranks. With 48 frames the p99 equals the maximum. RSS is the process high-water mark after tuning, including both worlds and the comparison buffers.
 
 A pixel changes if any of color, object ID or depth differs from the unculled edited world. A lost pixel has become background. Each candidate compares 2,764,800 pixels. The fastest accepted p95 wins, with lower levels winning ties. The checked-in limits require zero changed pixels. Both thinning levels must show visible defects. At poses 5 and 17, `before-*.png` shows the original terrain, `full-*.png` the edited full-detail view, and `after-*.png` the retained view. Both edits must change the image. The retained and edited full-detail files must match byte for byte.
 
 The `comparison.outcomes` list follows `targets` in order. Missing observations, different processors, platforms, backends and resolutions produce `skipped`. Exceeding either budget produces `missed`. Only observed values inside both budgets produce `met`. A CPU result gives no Metal, display cadence or interactive window performance result. Timings vary with host load.
+
+## Verify indexed geometry
+
+The same terrain cells and canopy faces supply the [indexed export](../engine/world_geometry.blood). `geometry` packs one vertex table with material IDs, a background triangle, all triangle indices, tile ranges and two thinner index lists. `indices` selects the requested level and camera. `verify_geometry` independently emits the software renderer's visible faces and expands the selected index list back to ordered vertices. Every position bit, color and ID must agree.
+
+The release command `./ridge geometry` checks four levels at all 24 poses and refuses an out-of-bounds level. Read **Ridge geometry** in the portable report. One [Linux x86-64 run](https://github.com/notakshayp/rakt/actions/runs/51539697802/job/159285369076) reconstructed 96 streams, measured 5,271,388 vertex and index bytes and counted 1,931,256 / 818,080 / 674,408 / 601,736 triangles across the routes in level order. These are CPU submission checks.
+
+## Run Ridge on an Apple M5
+
+Use a graphical session on an Apple M5 with the Apple command-line tools. Keep the machine awake and run one timed scene at a time. From a clean committed checkout, run `blood run rakt.bench -- --metal`. This includes the separate 320 × 180 CPU release. Use `--desktop` instead of `--metal` if the launcher needs manual opens. Open the named apps when prompted. Portable mode on an Apple Silicon Mac builds Ridge.app and leaves the launch unmeasured.
+
+To reproduce just the GPU application, use the clean export above. The Ridge package supplies the game settings, steering and two crossing camera routes. The [native entry](../examples/consumer/ridge_metal/main.blood) imports these from Yard. The shader and device logic belong to the SDK.
+
+```sh
+cd "$root"
+mkdir -p "$stage/Ridge.app/Contents/MacOS" "$stage/Ridge.app/Contents/Resources"
+cp ridge_metal/Info.plist "$stage/Ridge.app/Contents/"
+cp kit/LICENSE kit/engine/world_project.metal yard/ridge.json yard/clearing.json "$stage/Ridge.app/Contents/Resources/"
+printf '%s\n' WWDDWW > "$stage/Ridge.app/Contents/Resources/controls.txt"
+blood build ridge_metal.main --release -o "$stage/Ridge.app/Contents/MacOS/ridge"
+cd "$stage"
+codesign --force --sign - Ridge.app
+codesign --verify --strict Ridge.app
+open -n -W Ridge.app
+cat Ridge-results/result.json
+```
+
+Find `Ridge-results` beside the app, or under the run directory when using the suite. It contains the successful flight and miss images, six matched pose images, reversible `selection.json` and `result.json`. The app reads the packaged controls, flies the retained level, and also tries `W` as a miss. The supplied controls must find the marker. To try a different move sequence, write it before signing a fresh test app.
+
+### Read the device evidence
+
+- [Device tuning](../engine/world_project_gpu.blood) uses `start`, `upload`, `draw`, `tune_device` and `stop` with a dedicated device and per-project geometry. The [shared Metal shader](../engine/world_project.metal) uses the indexed renderer's camera record. The first vector's fourth component holds the target height for the sky gradient. Terrain and trees use the same world positions and color words as the CPU. The [offscreen target](../engine/world_target.blood) stores BGRA8 with visible IDs in alpha and separate depth testing.
+- The native check uses 1920 × 1080 pixels. Each level has one warmup and two laps of 24 poses in opposite level orders. Frame time includes index selection, upload, encoding and waiting for GPU completion. GPU time uses the command buffer start and end timestamps. Image readback, visual comparison, PNG encoding and file writes are outside the measured interval. These times do not measure presentation cadence.
+- Compare `measured.comparison.trials` in nanoseconds and `measured.timings` in microseconds at the same level. Each level compares 99,532,800 RGB and ID samples against fresh full-detail Metal draws. Read maximum changed and lost pixels, defect pose, covered pixels and triangle counts. Levels 0 and 1 must be exact. Levels 2 and 3 must show visible defects. The app reloads the chosen setting, restores full detail and requires all 24 pairs of raw frames to match. The CPU probe checks depth separately.
+- Read the CPU model, logical processor count, kernel, [GPU name](https://developer.apple.com/documentation/metal/mtldevice/name), peak process RSS and the largest observed [currentAllocatedSize](https://developer.apple.com/documentation/metal/mtldevice/currentallocatedsize) after each draw. The latter is a device resource counter. Keep it separate from RSS. The existing Cocoa binding uses `objc_msgSend` and `sel_registerName` for `name`, `length`, `characterAtIndex:` and `currentAllocatedSize`. The package manifests list the required selectors.
+- **Ridge Darwin arm64 metal** requires matching CPU and GPU names of Apple M5, valid command timestamps and memory counters. The p95 frame and command budgets are 16,666,666 ns and the process RSS cap is 512 MiB. A missed budget fails the row. A different chip, missing timing evidence or no launch leaves it skipped. The CPU and device reports each mark other backends as skipped. Read both separately.
