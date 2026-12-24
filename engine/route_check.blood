@@ -1,0 +1,202 @@
+namespace rakt.temporal
+
+/// Texture probes refer to zero-based image pixels in strictly increasing order.
+/// Mip numbers are absolute levels of the original atlas, finest first.
+@derive(Copy,std.Json)
+pub struct TextureProbe {
+    pub pixel:u64
+    pub asset:u64
+    pub projected_px:u64
+    pub tier:u64
+    pub levels:u64
+    pub resident_first:u64
+    pub sampled:u64
+}
+
+pub struct RouteView {
+    pub frame:u64
+    pub tick:u64
+    pub pose:rakt.spatial.Camera
+    pub image:Frame
+    pub probes:Vec<TextureProbe>
+    pub skipped:bool = false
+    pub interval_us:Option<u64> = .None
+}
+
+@derive(Copy,std.Json)
+pub struct RouteCheck {
+    pub frame:u64
+    pub tick:u64
+    pub interval_us:Option<u64>
+    pub stable:u64 = 0
+    pub comparable:u64 = 0
+    pub wrong_mip:u64 = 0
+    pub first_pixel:Option<u64> = .None
+    pub expected_probe:Option<TextureProbe> = .None
+    pub actual_probe:Option<TextureProbe> = .None
+    pub repeated:bool = false
+    pub jitter:bool = false
+    pub drift_px:f64 = 0.0
+    pub replay_from:Option<u64> = .None
+}
+
+priv fn valid_view(v:RouteView) -> bool {
+    if v.skipped || v.interval_us == .Some(0) || !checkable(v.image) { return false }
+    if !std.f64.is_finite(v.pose.yaw) || !std.f64.is_finite(v.pose.pitch) ||
+        !rakt.spatial.projection_valid(rakt.spatial.projection(v.pose,v.image.width,v.image.height)) { return false }
+    for i in 0..v.probes.len() {
+        let p = v.probes[i]
+        if p.pixel >= v.image.samples.len() || (i > 0 && v.probes[i-1].pixel >= p.pixel) ||
+            p.projected_px == 0 || p.resident_first >= p.levels || p.sampled >= p.levels { return false }
+    }
+    true
+}
+
+/// Unproject a stable control pixel using axial depth, then project through
+/// the measured camera. Positive screen Y follows the camera's up axis.
+priv fn drift(a:rakt.spatial.Projection,b:rakt.spatial.Projection,control:Frame,observed:Frame,i:u64) -> Option<f64> {
+    let x = (i%a.width).to_f64()+0.5-a.width.to_f64()*0.5
+    let y = (i/a.width).to_f64()+0.5-a.height.to_f64()*0.5
+    let d = control.samples[i].depth_m
+    let k = d/(a.camera.focal_px*rakt.spatial.pixel_scale(a))
+    let sx = (x+control.offset.x)*k
+    let sy = (y+control.offset.y)*k
+    let eye = a.camera.eye
+    let point = rakt.spatial.v(eye.x+a.side.x*sx+a.up.x*sy+a.forward.x*d,
+        eye.y+a.side.y*sx+a.up.y*sy+a.forward.y*d,
+        eye.z+a.side.z*sx+a.up.z*sy+a.forward.z*d)
+    let p = rakt.spatial.projected_space(b,point)
+    if !(p.z > 0.0) { return .None }
+    let scale = b.camera.focal_px*rakt.spatial.pixel_scale(b)/p.z
+    let dx = std.f64.abs(p.x*scale-observed.offset.x-x)
+    let dy = std.f64.abs(p.y*scale-observed.offset.y-y)
+    if !usable(dx) || !usable(dy) { return .None }
+    .Some(std.f64.max(dx,dy))
+}
+
+priv fn same_rgb(a:Sample,b:Sample) -> bool {
+    a.color.r == b.color.r && a.color.g == b.color.g && a.color.b == b.color.b
+}
+
+/// Compare two clean controls with the actual output at the second tick.
+/// Missing evidence is distinct from a clean result. An empty probe list
+/// checks only motion and repetition. Check comparable before claiming mip parity.
+pub fn check_route_pair(prior:RouteView,control:RouteView,actual:RouteView,tolerance_px:f64) -> Option<RouteCheck> {
+    if !usable(tolerance_px) || control.frame == 0 || control.frame-1 != prior.frame ||
+        control.frame != actual.frame || control.tick != actual.tick ||
+        control.image.cut || actual.image.cut ||
+        prior.image.width != control.image.width || prior.image.height != control.image.height ||
+        actual.image.width != control.image.width || actual.image.height != control.image.height ||
+        control.probes.len() != actual.probes.len() ||
+        !valid_view(prior) || !valid_view(control) || !valid_view(actual) { return .None }
+    let a = rakt.spatial.projection(control.pose,control.image.width,control.image.height)
+    let b = rakt.spatial.projection(actual.pose,actual.image.width,actual.image.height)
+    let r = RouteCheck {frame:actual.frame,tick:actual.tick,interval_us:actual.interval_us}
+    // Matched poses need no unprojection. This also keeps zero tolerance
+    // reliable at large world coordinates where the round trip loses bits.
+    let p = control.pose
+    let q = actual.pose
+    let aligned = p.eye.x == q.eye.x && p.eye.y == q.eye.y && p.eye.z == q.eye.z &&
+        p.yaw == q.yaw && p.pitch == q.pitch && p.focal_px == q.focal_px
+    if aligned {
+        r.drift_px = std.f64.max(std.f64.abs(control.image.offset.x-actual.image.offset.x),
+            std.f64.abs(control.image.offset.y-actual.image.offset.y))
+    }
+    let changed = false
+    let held = true
+    for i in 0..control.image.samples.len() {
+        let old = prior.image.samples[i]
+        if !same_rgb(old,actual.image.samples[i]) { held = false }
+        if !stable_sample(prior.image,control.image,i) { continue }
+        r.stable += 1
+        if !same_rgb(old,control.image.samples[i]) { changed = true }
+        if !aligned {
+            let .Some(px) = drift(a,b,control.image,actual.image,i) else { return .None }
+            r.drift_px = std.f64.max(r.drift_px,px)
+        }
+    }
+    if r.stable == 0 { return .None }
+    r.repeated = held && changed
+    r.jitter = r.drift_px > tolerance_px
+    for i in 0..control.probes.len() {
+        let expected = control.probes[i]
+        let seen = actual.probes[i]
+        let j = expected.pixel
+        if j != seen.pixel || expected.sampled < expected.resident_first { return .None }
+        if !stable_sample(prior.image,control.image,j) { continue }
+        let s = actual.image.samples[j]
+        if s.opacity < 1.0 || s.surface != control.image.samples[j].surface { continue }
+        if expected.asset != seen.asset || expected.levels != seen.levels ||
+            expected.projected_px != seen.projected_px || expected.tier != seen.tier { return .None }
+        r.comparable += 1
+        if seen.sampled != expected.sampled || seen.sampled < seen.resident_first {
+            if r.first_pixel is .None {
+                r.first_pixel = .Some(j)
+                r.expected_probe = .Some(expected)
+                r.actual_probe = .Some(seen)
+            }
+            r.wrong_mip += 1
+        }
+    }
+    if r.jitter || r.repeated || r.wrong_mip != 0 { r.replay_from = .Some(prior.frame) }
+    .Some(r)
+}
+
+priv fn route_test(frame:u64) -> RouteView {
+    .{frame:frame,tick:frame+20,pose:.{eye:rakt.spatial.v(0.0,0.0,0.0),focal_px:180.0},
+      image:flat(2,0.5,4.0,1),probes:[.{pixel:0,asset:7,projected_px:16,tier:1,levels:4,resident_first:1,sampled:2}]}
+}
+
+test "a still image is legal until the control actually changes" {
+    let a = route_test(0)
+    let b = route_test(1)
+    let c = route_test(1)
+    let .Some(still) = check_route_pair(a,b,c,0.0) else { assert false; return }
+    assert !still.repeated && !still.jitter && still.replay_from is .None && still.comparable == 1
+    b.image.samples[2].color.b = 0.75
+    let .Some(repeat) = check_route_pair(a,b,c,0.0) else { assert false; return }
+    assert repeat.repeated && repeat.replay_from == .Some(0)
+    c.image.samples[2].color.b = 0.75
+    c.pose.eye.x = 0.5
+    let .Some(at) = check_route_pair(a,b,c,0.25) else { assert false; return }
+    assert at.drift_px == 0.25 && !at.jitter && !at.repeated
+    let .Some(moved) = check_route_pair(a,b,c,0.24) else { assert false; return }
+    assert moved.jitter && moved.replay_from == .Some(0)
+}
+
+test "a missing resident level fails while a new occluder has no mip evidence" {
+    let a = route_test(2)
+    let b = route_test(3)
+    let c = route_test(3)
+    c.probes[0].resident_first = 3
+    let .Some(bad) = check_route_pair(a,b,c,0.01) else { assert false; return }
+    assert bad.wrong_mip == 1 && bad.first_pixel == .Some(0)
+    let .Some(seen) = bad.actual_probe else { assert false; return }
+    let .Some(expected) = bad.expected_probe else { assert false; return }
+    assert seen.resident_first == 3 && expected.resident_first == 1 && seen.sampled == expected.sampled
+    a.image.samples[0].surface = 2
+    let .Some(exposed) = check_route_pair(a,b,c,0.01) else { assert false; return }
+    assert exposed.stable == 3 && exposed.comparable == 0 && exposed.replay_from is .None
+    c.probes[0].sampled = 4
+    assert check_route_pair(a,b,c,0.01) is .None
+}
+
+test "a skip or cut cannot manufacture a route verdict" {
+    let a = route_test(9)
+    let b = route_test(10)
+    let c = route_test(10)
+    a.skipped = true
+    assert check_route_pair(a,b,c,0.01) is .None
+    a.skipped = false
+    c.image.cut = true
+    assert check_route_pair(a,b,c,0.01) is .None
+    c.image.cut = false
+    c.tick += 1
+    assert check_route_pair(a,b,c,0.01) is .None
+    c.tick -= 1
+    c.probes[0].pixel = 1
+    assert check_route_pair(a,b,c,0.01) is .None
+    c.probes[0].pixel = 0
+    c.probes.push(.{pixel:0,asset:7,projected_px:16,tier:1,levels:4,resident_first:1,sampled:2})
+    assert check_route_pair(a,c,c,0.01) is .None
+}

@@ -116,3 +116,19 @@ Run `blood run prism.surface_route` in the [standalone export](visibility.md) or
 Call [`rakt.temporal.check_surfaces`](../engine/surface_check.blood) with two adjacent clean frames and the candidate at the second pose and jitter. Split at skips. The control supplies motion and previous depth so a broken candidate cannot hide a hole. The nearest reprojected opaque sample must match the control ID and expected previous depth within 5%. Each eligible pixel counts once, testing ID or opacity first, then relative depth error (here 1%), then absolute error per linear RGB channel (0.1). A value exactly at the tolerance passes. Use a different ID or zero opacity with finite positive depth for missing coverage.
 
 Treat `None` as insufficient evidence. Cuts, resizes, invalid buffers and zero stable samples cannot pass. These synthetic checks require matched controls and do not measure GPU speed, identify a wrong mip or detect repeated display frames.
+
+## Check texture detail, held images and camera jitter
+
+From the same standalone export run `blood run prism.route_faults`. The [moving fence](../examples/consumer/prism/route_faults.blood) uses 56 frames at 64 × 48 and the same 16-phase offset sequence. The test runs all 55 clean pairs before making three independent changes to frame 25. The `stable` array gives the number of eligible pixels per pair, starting with frames 0 and 1. Replay from `replay_from` through `frame` inclusive.
+
+| Change at frame 25 | Expected result for frames 24–25 |
+| --- | --- |
+| Report atlas mip 3 where the footprint selected 2 | One wrong mip at pixel 1,334 |
+| Copy every RGB channel from frame 24 while advancing the simulation | `repeated` is true |
+| Resample a quarter pixel away from the scheduled horizontal offset | `jitter` is true at a 0.1 px tolerance |
+
+Use [`check_route_pair`](../engine/route_check.blood) with two consecutive clean views and a candidate matching the second frame and tick. Supply camera pose, axial depth in metres, motion in pixels, offsets and optional presentation interval in microseconds. Record texture probes in increasing pixel order with the same asset, mesh tier, projected footprint and atlas level count. Levels are absolute, starting at zero. A fallback belongs in the clean control if intentional. A missing resident level or a different sampled level counts as a fault on a stable, matching opaque surface. Read `expected_probe` and `actual_probe` to inspect the first mismatch.
+
+The camera check reprojects stable control pixels through the measured pose and compares the maximum horizontal or vertical deviation to tolerance. Y increases upward. Exact RGB repetition counts only when a stable control pixel changed. A static scene can remain identical. Use the surface check above for holes, depth and brightness. A skip, cut into the target frame, invalid data, mismatched probes or no stable surfaces returns `None`. Zero comparable probes leaves mip selection unverified.
+
+This portable CPU fixture uses the atlas planner and synthetic frame metadata. Its mip probe represents a recorded sampling decision. It cannot verify hardware texture reads, clock accuracy, or repeats introduced by the display compositor.
