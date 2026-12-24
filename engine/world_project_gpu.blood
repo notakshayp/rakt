@@ -1,0 +1,189 @@
+namespace rakt.world_project
+
+pub struct Device {
+    target:rakt.mac.WorldTarget = .{}
+    identity:str = ""
+    width:u64 = 0
+    height:u64 = 0
+}
+
+pub fn start(mut d:Device,shader:str,width:u64,height:u64) -> str needs { rakt.mac.Cocoa } {
+    let reason = rakt.mac.open_world_target(mut d.target,shader,width,height)
+    if !reason.is_empty() { return reason.clone() }
+    d.width = width
+    d.height = height
+    ""
+}
+
+pub fn stop(mut d:Device) needs { rakt.mac.Cocoa } {
+    rakt.mac.release_world_target(mut d.target)
+    d = Device {}
+}
+
+pub fn upload(mut d:Device,g:Geometry) -> bool needs { rakt.mac.Cocoa } {
+    if !rakt.mac.upload_world(mut d.target,g.full) { return false }
+    d.identity = g.identity.clone()
+    true
+}
+
+pub fn draw(mut d:Device,w:World,g:Geometry,cam:rakt.spatial.Camera,level:u64) -> Option<rakt.mac.WorldFrame> needs { rakt.mac.Cocoa } {
+    if d.identity != w.identity { return .None }
+    let start_ns = std.perf.now_ns()
+    let ids = indices(w,g,cam,level) ?? return .None
+    rakt.mac.record_world(mut d.target,cam,ids,start_ns)
+}
+
+@derive(Copy,std.Json)
+pub struct DeviceCost {
+    pub p50_us:u64 = 0
+    pub p95_us:u64 = 0
+    pub p99_us:u64 = 0
+    pub missing_times:u64 = 0
+    pub allocated_bytes:u64 = 0
+    pub triangles:u64 = 0
+    pub covered_px:u64 = 0
+}
+
+@derive(std.Json)
+pub struct DeviceComparison {
+    pub host:Host
+    pub gpu:str
+    pub mesh_bytes:u64
+    pub timings:Vec<DeviceCost>
+    pub comparison:Comparison
+}
+
+/// Compare device RGB and visible ID, including the sky and silhouettes.
+/// Count each changed pixel once. No CPU image participates in this verdict.
+priv fn device_diff(mut t:Trial,mut gpu:DeviceCost,pose:u64,a:rakt.mac.WorldFrame,b:rakt.mac.WorldFrame) -> bool {
+    if a.width != b.width || a.height != b.height || !rakt.spatial.indexed_extent(a.width,a.height) ||
+       a.bgra.len() != a.width*a.height*4 || a.bgra.len() != b.bgra.len() || b.frame_ns == 0 { return false }
+    let source = a.bgra.view_of()
+    let chosen = b.bgra.view_of()
+    let changed = 0u64
+    let lost = 0u64
+    let covered = 0u64
+    for i in 0..a.width*a.height {
+        let left = std.bytes.load_u32_le(source,i*4)
+        let right = std.bytes.load_u32_le(chosen,i*4)
+        if left != right { changed += 1 }
+        if (left>>24) > 2 || (right>>24) > 2 { return false }
+        if (right>>24) != 0 { covered += 1 }
+        else if (left>>24) != 0 { lost += 1 }
+    }
+    if covered == 0 { return false }
+    t.frames += 1
+    t.changed_px += changed
+    t.compared_px += a.width*a.height
+    t.max_lost_px = std.num.max(t.max_lost_px,lost)
+    if changed > t.max_changed_px { t.max_changed_px = changed; t.defect_pose = pose }
+    if b.frame_ns > t.worst_ns { t.worst_ns = b.frame_ns; t.worst_pose = pose }
+    gpu.triangles += b.triangles
+    gpu.covered_px += covered
+    gpu.allocated_bytes = std.num.max(gpu.allocated_bytes,b.allocated_bytes)
+    if b.gpu_us == 0 { gpu.missing_times += 1 }
+    true
+}
+
+priv fn gpu_outcome(h:Host,name:str,c:DeviceCost,t:Target,p95:u64,rss:u64) -> str {
+    if name.is_empty() || (!t.cpu.is_empty() && t.cpu != name) ||
+       c.missing_times != 0 || c.allocated_bytes == 0 || c.p95_us == 0 { return "skipped" }
+    let status = verdict(h,t,p95,rss)
+    if status == "met" && c.p95_us > t.p95_ns/1000 { return "missed" }
+    status
+}
+
+/// Draw all quality bounds at the requested native extent. Each pose has a
+/// fresh unculled control. The second lap reverses the candidate order.
+pub fn tune_device(mut d:Device,w:World,g:Geometry,s:Spec,cameras:[rakt.spatial.Camera]) -> Option<DeviceComparison>
+    needs { rakt.mac.Cocoa,std.sys.Process } {
+    if cameras.is_empty() || cameras.len() > 512 || digest(s) != w.identity || g.identity != w.identity { return .None }
+    let h = probe() ?? return .None
+    h.width = d.width
+    h.height = d.height
+    h.backend = "metal"
+    let gpu = rakt.mac.world_gpu(d.target) ?? return .None
+    if !upload(mut d,g) { return .None }
+    let n = w.bounds.max_level+1
+    let trials:Vec<Trial> = []
+    let timings:Vec<DeviceCost> = []
+    for i in 0..n {
+        if draw(mut d,w,g,cameras[0],i) is .None { return .None }
+        trials.push(.{level:i})
+        timings.push(.{})
+    }
+    let times = Vec.filled<u64>(2*cameras.len()*n,0)
+    let device_times = Vec.filled<u64>(2*cameras.len()*n,0)
+    for lap in 0u64..2 { for i in 0..cameras.len() {
+        let clean = draw(mut d,w,g,cameras[i],0) ?? return .None
+        for k in 0..n {
+            let level = if lap == 0 { k } else { n-1-k }
+            let image = draw(mut d,w,g,cameras[i],level) ?? return .None
+            let t = trials[level]
+            let c = timings[level]
+            if !device_diff(mut t,mut c,i,clean,image) { return .None }
+            let at = (lap*cameras.len()+i)*n+level
+            times[at] = image.frame_ns
+            device_times[at] = image.gpu_us
+            trials[level] = t
+            timings[level] = c
+        }
+    } }
+    let best = 0u64
+    for i in 0..n {
+        let t = trials[i]
+        let c = timings[i]
+        let cpu:Vec<u64> = []
+        let commands:Vec<u64> = []
+        for k in 0..t.frames {
+            cpu.push(times[k*n+i])
+            commands.push(device_times[k*n+i])
+        }
+        finish(mut t,w.bounds,move cpu)
+        if c.missing_times == 0 {
+            commands.sort()
+            c.p50_us = commands[(t.frames*50+99)/100-1]
+            c.p95_us = commands[(t.frames*95+99)/100-1]
+            c.p99_us = commands[(t.frames*99+99)/100-1]
+        }
+        trials[i] = t
+        timings[i] = c
+        if t.accepted && t.p95_ns < trials[best].p95_ns { best = i }
+    }
+    if !trials[0].accepted { return .None }
+    let rss = std.perf.peak_rss_bytes() ?? return .None
+    let outcomes:Vec<str> = []
+    for t in s.targets { outcomes.push(gpu_outcome(h,gpu,timings[best],t,trials[best].p95_ns,rss)) }
+    let c = Comparison {choice:.{world:w.identity.clone(),prior:0,best:best},poses:cameras.len(),
+        trials:move trials,peak_rss_bytes:rss,outcomes:move outcomes}
+    .Some(.{host:move h,gpu:move gpu,mesh_bytes:mesh_bytes(g),timings:move timings,comparison:move c})
+}
+
+test "missing device clocks and a different GPU cannot meet a named target" {
+    let h = Host {platform:"Darwin arm64",cpu:"Apple M5",logical:"10",kernel:"test",backend:"metal",width:1920,height:1080}
+    let t = Target {platform:"Darwin arm64",cpu:"Apple M5",backend:"metal",width:1920,height:1080,p95_ns:16000000,rss_bytes:1024}
+    let c = DeviceCost {allocated_bytes:8,p95_us:3000}
+    assert gpu_outcome(h,"Apple M5",c,t,14000000,900) == "met"
+    assert gpu_outcome(h,"Apple M4",c,t,14000000,900) == "skipped"
+    assert gpu_outcome(h,"Apple M5",c,t,17000000,900) == "missed"
+    c.missing_times = 1
+    assert gpu_outcome(h,"Apple M5",c,t,14000000,900) == "skipped"
+}
+
+test "device defects include an ID change with identical RGB and a lost pixel" {
+    let a = std.bytes.Bytes.new()
+    a.push_u32_le(0x01112233)
+    a.push_u32_le(0x02112233)
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x02112233)
+    b.push_u32_le(0x00112233)
+    let full = rakt.mac.WorldFrame {bgra:move a,width:2,height:1,triangles:4,frame_ns:80,gpu_us:9,allocated_bytes:16}
+    let reduced = rakt.mac.WorldFrame {bgra:move b,width:2,height:1,triangles:3,frame_ns:70,gpu_us:0,allocated_bytes:12}
+    let cost = DeviceCost {}
+    let trial = Trial {level:1}
+    assert device_diff(mut trial,mut cost,5,full,reduced)
+    assert trial.frames == 1 && trial.compared_px == 2 && trial.changed_px == 2
+    assert trial.max_changed_px == 2 && trial.max_lost_px == 1 && trial.defect_pose == 5
+    assert cost.covered_px == 1 && cost.triangles == 3 && cost.missing_times == 1
+    assert rakt.mac.world_png(full) is .Some(_)
+}

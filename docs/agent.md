@@ -115,6 +115,10 @@ Call `rakt.timing.rolling_pacing(intervals,hz,width,allowed)` on one continuous 
 
 Find **Release bundles** in the report. `audit.graph.entries` records the root, parent edge, group and raw and compressed bytes for each stable ID. Compare `audit.partial` with `install.resume` and check `install.colors` for red, red, green, red, green across interruption, rejection, installation, rollback and restoration. See [the offline procedure](bundles.md).
 
+## Inspect transparent effects
+
+See the [Kiln comparison](transparency.md). Match the particle count before comparing projected footprints. Check the smoke leak control and thin-layer errors, then read the composition p95, modeled traffic and live target bytes.
+
 ## Inspect an asset edit
 
 Use **Asset reload** in the benchmark JSON. Compare `edited` and `rejected` for identical revisions, compressed bytes and fingerprint. Compare `fixed` and `other` for changed compression and the same raw byte count. The [asset guide](assets.md) maps each changed bit to a record, including dependent material and model bindings.
@@ -150,6 +154,8 @@ Use [look graphs](looks.md) in `./rakt session --json` or MCP. Call `look_inspec
 ## Tune an authored world
 
 In the [packaged Ridge game](world-project.md), edit `ridge.json` and `clearing.json` in an isolated directory. Run `./ridge tune` and read `evidence.json`. Check `host`, `targets` and `comparison.outcomes` in order. Use `comparison.trials` for maximum image errors, the responsible pose and frame times. Keep `selection.json` with the two input files. Run `./ridge replay` in a new process to verify the 24 image hashes and restore the original detail setting.
+
+For [Ridge on Metal](world-project.md#run-ridge-on-an-apple-m5), compare the shared route hash, target receipts and all four geometry totals. Read `Ridge-results/result.json` beside the signed app. Inspect `measured.gpu`, `measured.comparison.outcomes`, frame and command percentiles, missing time counts and both memory counters. Only a completed Apple M5 run can meet that named target.
 
 ## Inspect a streaming route
 
