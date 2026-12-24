@@ -1,6 +1,6 @@
 # Reduce a static mesh offline
 
-[`rakt.spatial.reduce_indexed`](../engine/reduction.blood) removes interior vertices from one indexed triangle mesh until a distance budget is spent. It covers the static mesh part of [#23](https://github.com/notakshayp/rakt/issues/23). Motion is separate.
+[`rakt.spatial.reduce_indexed`](../engine/reduction.blood) removes interior vertices from one indexed triangle mesh until a distance budget is spent. [Render the transition](#render-the-transition) to compare coverage, shadows and motion against the original mesh.
 
 ## Reproduce
 
@@ -16,6 +16,7 @@ cd "$root"
 blood test
 blood run prism.reduction
 blood run prism.reduction_route
+blood run prism.reduction_walk
 ```
 
 The [Prism fixture](../examples/consumer/prism/reduction.blood) prints one JSON object and exits 0. Its test pins the whole object. Any failed check prints `{"ok":false}` and exits 1.
@@ -64,7 +65,50 @@ Pass the source and all tiers' enclosing sphere, a projection and a positive pix
 
 The selector scales the distance bound by focal length in output pixels divided by the sphere's nearest depth. An extra factor accounts for off-axis movement in depth. The fade begins when the estimate falls below the limit and ends at 75% of the limit. If two ranges would overlap, the coarser transition moves farther away. This limits the number of simultaneous tiers to two.
 
-The [route](../examples/consumer/prism/reduction_route.blood) sweeps a 1.5 m sphere out to 34 m, cuts to the closest pose and checks the reverse journey. A 1280 × 720 lens and a one-pixel limit yield 36 blended poses. All 181 pairs must repeat exactly and all three boundaries must blend. The benchmark measures one sheet bake and the whole sweep, including comparisons, in nanoseconds. This measures selection only. Silhouette images, shadow stability, velocity and two-draw rendering cost remain open.
+The [selection test](../examples/consumer/prism/reduction_route.blood) sweeps a 1.5 m sphere out to 34 m, cuts to the closest pose and checks the reverse journey. A 1280 × 720 lens and a one-pixel limit yield 36 blended poses. All 181 pairs must repeat exactly and all three boundaries must blend. The benchmark measures one sheet bake and the whole sweep, including comparisons, in nanoseconds.
+
+## Render the transition
+
+The separate [Prism game](../examples/consumer/prism/reduction_walk.blood) bakes two firs, a cliff and thin metal railings into one object. One source mesh supplies all three views of the geometry. The 16-sided crowns can simplify while the ten-sided posts keep their edges. With the default hard-edge threshold, the first CPU run lost 232 railing samples beyond one pixel of corresponding coverage. This game sets `hard_cos` to 0.84, which protects the posts’ 36° corners. A distance limit alone cannot preserve subpixel objects.
+
+| Tier | Bound | Stored alone | Triangles |
+| --- | ---: | ---: | ---: |
+| Source | 0 | Original mesh | 2,176 |
+| 18 mm | 17.936 mm | 33,656 B | 1,490 |
+| 55 mm | 53.655 mm | 30,656 B | 1,340 |
+
+1. Build a [`reduction_table`](../engine/reduction_draw.blood) with the original `Indexed` geometry and its `Reduction`. The returned `mesh` stores one vertex buffer and all tiers’ indices, starting with the source. Upload that mesh once through `rakt.mac.upload_mesh`. Reserve it for reduction draws. A regular indexed draw would submit every tier at once.
+2. Each frame call `reduction_mix` with the current projection and enclosing sphere, then `reduction_draw(table,mix)`. Reuse that draw for the light and camera. For different scales, calculate both estimates and use the more detailed selection. The fixture uses matched lenses, object distances and resolutions. The two projections view the object from different directions.
+3. Pass the draw to `rakt.mac.present_reduction` for live presentation or `capture_reduction` for a top-down BGRA8 diagnostic. Both use [the indexed Metal path](../platform/device.blood) and a `ReductionView`. Set `previous` to the prior camera, or `.None` at a cut, seek or resize. For a portable reference call `reduction_reference` with the same draw and camera. It resolves one isolated object into a CPU `View`.
+4. [The Metal shader](../engine/reduction.metal) reads the usual vertices at slot 0 and two camera records plus the output size at slot 1. It tests complementary 8 × 8 ordered coverage before depth writes. A zero or full share costs one draw. A mixed share submits both tiers in one pass with shared depth. Use the material’s high byte as a nonzero surface ID. Keep that ID constant across a triangle.
+
+The shader uses pass 0 for shaded geometry, 1 for ID and motion, and 2 for ID and shadow-map depth. Pass 1 encodes motion as current minus previous position in top-left output pixels, in eighths of a pixel centered at 128. Zero in both channels means invalid history. The diagnostic channels saturate near ±16 px. The underlying velocity calculation has no such limit. Pass 2 packs axial depth in millimetres, capped at 65,535 mm. A game can keep the projection and `lodKeep` functions and replace the fragment output with its own material.
+
+### Matched route
+
+`blood run prism.reduction_walk` compares CPU rasters for a 320 × 180 retreat from 4.6 m to 22.6 m, the reverse journey and a final cut to the far pose. The first frame and the cut both clear history. The pixel limit is 0.85. Frames 13–15 submit 3,666 triangles and frames 30–35 submit 2,830, with the same counts on return. The two ranges use the same vertex positions and identities for every projection. Motion reprojects the winning point into the previous lens, independent of previous triangle numbering.
+
+The fixture rejects an ID mismatch without support in the other view’s 3 × 3 neighbourhood, a mismatch rate of 1% or more, or missing object classes. Both camera silhouettes and shadow depth must repeat on return, including the cut. The mean absolute depth difference summed over matching light IDs and divided by the source's lit pixel count must stay below 5 mm. Fewer than one component in 10,000 may deviate by more than 0.25 px from source motion.
+
+On the CPU, 87 of 297,548 camera pixels and 26 of 291,518 light pixels changed ID. Every change stayed at an edge. All 84 repeat checks passed, with a maximum motion difference of 0.125 px. The JSON includes projected bounds in thousandths of a pixel, triangle counts and coarse samples by frame. These measurements cover static geometry and moving views. Light checks compare the shadow map itself, before receiver filtering.
+
+### Run the Metal comparison
+
+Run `blood run rakt.bench -- --metal` at the repository root, or continue from the exported consumer workspace above with these commands.
+
+```sh
+mkdir -p MeshCheck.app/Contents/MacOS MeshCheck.app/Contents/Resources
+cp prism/Info.plist MeshCheck.app/Contents/
+cp kit/engine/reduction.metal MeshCheck.app/Contents/Resources/
+echo yes > MeshCheck.app/Contents/Resources/lod-check.txt
+blood build prism.main -o MeshCheck.app/Contents/MacOS/prism
+codesign --force --sign - MeshCheck.app
+codesign --verify --strict MeshCheck.app
+open -n -W MeshCheck.app
+cat prism-results/lod.json
+```
+
+The [Metal test](../examples/consumer/prism/reduction_gpu.blood) warms six frames and alternates source and adaptive submission order. At each of the 18 mixed frames it draws fine and coarse separately and verifies the selected pixel against those two independent captures for both camera and light. That checks 2,073,600 samples, including background. GPU command times in µs exclude readback, image encoding and CPU setup. They measure offscreen draws at this scale. For the full suite, find the 83 matched frames under `mesh/` in the run directory. The standalone command writes `prism-results/lod-0.png` through `lod-82.png`.
 
 ## Limits
 
