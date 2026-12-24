@@ -131,6 +131,10 @@ Run [the independent cloth lab](flex.md) for the two budget reports. Compare the
 
 Read **World streaming** in the shared benchmark JSON. Compare `stream.last` with `control.last` for residency, chunk bytes, failure recovery and worker replies. Check `bad_pixels`, `missing` and the final `end` counters before comparing frame timings. The [standalone route](streaming.md) includes a reverse and a teleport with pending work.
 
+## Inspect weather and tracks
+
+Use the [rain path](runoff.md) to compare slow and fast digests, material gains, snow and ice depths, and the exact volume accumulated at each outlet. Inspect changes at ticks 13, 19, 31 and 117.
+
 ## Inspect mesh detail
 
 Call `detail_inspect` with `{"sample":{"pose":0,"instance":5400}}`. It replays the [10,000-sphere benchmark](detail.md) from its initial camera through the requested pose so the result includes the same history as the benchmark. It leaves any running session untouched. The pose range is 0–299 and the instance range is 0–9999.
