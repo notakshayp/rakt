@@ -123,6 +123,10 @@ Run [the independent cloth lab](flex.md) for the two budget reports. Compare the
 
 [Run the standalone courier](motion.md) to read selected clips, pose samples, contact ticks and crowd costs as JSON. The pose at tick 45 includes the physical jump height and the pose at tick 68 records the grip.
 
+## Edit a look
+
+Use [look graphs](looks.md) in `./rakt session --json` or MCP. Call `look_inspect` with `{}`. Supply a complete version-one graph as `graph` to `look_preview` for a private plan. `look_edit` also takes a fresh request ID and the expected session revision. In a live `bell` or `silent` scene, `look_capture` with `{}` applies the stored look to one surface image with fresh history. Use `frame_capture` for the game view. The standalone Prism workshop owns files and accepts the same graph.
+
 ## Inspect an independent scene
 
 [Switchyard](entities.md) accepts one uppercase action per input byte in interactive mode. For a checked replay, run `./switchyard prism/switchyard.json RREEERRN` in the exported consumer. Inspect the JSON frames for sorted actors, local and world transforms, camera, tick and ordered lifecycle events.
