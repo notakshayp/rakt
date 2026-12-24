@@ -4,7 +4,7 @@ A survey pilot must find a clearing on a newly raised ridge. [Ridge](../examples
 
 ## Build and play
 
-Use Blood 0.0.19 on Linux x86-64 with `lscpu`, or on Apple Silicon with `sysctl`. The benchmark uses the same release compiler and game entry. Use a new writable directory for each experiment. The game overwrites its own reports and images there.
+Use Blood 0.0.19 on Linux x86-64 with `lscpu`, or on Apple Silicon with `sysctl` or `system_profiler`. The benchmark uses the same release compiler and game entry. Use a new writable directory for each experiment. The game overwrites its own reports and images there.
 
 ```sh
 set -e
@@ -18,12 +18,15 @@ blood build yard.ridge --release -o ridge
 mkdir "$stage/play"
 cp ridge kit/LICENSE yard/ridge.json yard/clearing.json "$stage/play/"
 cd "$stage/play"
+./ridge host
 ./ridge tune
 ./ridge replay
 ./ridge geometry
 ./ridge W
 ./ridge WWDDWW
 ```
+
+The host command reads the platform, kernel, CPU and processor count without timing the game. When macOS restricts the CPU queries, Rakt reads just the chip name and processor total from the hardware profile. It does not print or save the profile. Missing observations fail the probe. The Metal path obtains its own device name separately.
 
 The two independent input runs begin 500 m west and 1,000 m south of the marker. Each **W**, **A**, **S** or **D** advances 250 m north, west, south or east. A flight accepts up to 96 moves inside the inner 7 km square. The first run should miss and the second should find the origin. Each writes the final view to `flight.png`. This is a headless game with discrete commands and image output.
 
