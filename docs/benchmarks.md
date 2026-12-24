@@ -58,6 +58,7 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | [Instance sweep](instances.md) | Sweep 1, 1,000 and 100,000 indexed instances across camera, reflection and light. Verify stable IDs, incremental ranges, overflow, packed uploads and 36 CPU raster frames per size. With `--metal`, audit GPU-selected IDs and compare direct vs indirect images, frame p95 and device times. |
 | Engine and SDK | Blood check and tests in the root and stand-alone consumer workspace, platform build and source policy. Mac also builds Prism and Alpine. |
 | [Spatial mixer](spatial-audio.md) | Compare streamed and offline stereo, measure wall and room arrivals and check event timing, voice priority, underruns and buffer cost. |
+| [Kiln transparency](transparency.md) | Track coverage, overdraw, weighted blend error and half-size smoke near a moving depth edge. Add Metal p95 and resource allocations with `--metal`. |
 | [Slab response](surfaces.md) | Wet one slab, compare filtered PBR samples, sliding and impact filter gains with its dry twin, then reload in a separate process. |
 | [Asset reload](assets.md) | Draw a skinned glTF banner, replace its texture, lose a binary reference and recover. Check dependent revisions, PCM and mip data, cooked fingerprints, resident bytes and reload latency. |
 | [3D physics](physics.md) | Replay 638 impacts, a swinging chain, stairs, slope and a moving platform at three fixed render rates and one jittered rate. Bound drift and penetration, check 12,800 rays and report nanoseconds. |
