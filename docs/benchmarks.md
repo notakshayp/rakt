@@ -22,6 +22,7 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | Check | Evidence and pass criteria |
 | --- | --- |
 | [Prism preflight](metal-consumer.md#check-assets-before-opening-metal) | Accept one masked asset and check seven ordered diagnostics across three other assets in the isolated SDK, without a GPU. |
+| [Texture atlas](mips.md) | Check 48,600 samples against an independent wrap reference and catch 144 leaks in the control. With Metal, require 96 matching diagnostic images, including coarse fallback with a zero-byte transfer budget. |
 | [Prism visibility](visibility.md) | Compare the camera, two reflected views and a light using the same five boxes in the standalone SDK. The report includes each ordered ID list. |
 | Engine and SDK | Blood check and tests in the root and stand-alone consumer workspace, platform build and source policy. Mac also builds Prism and Alpine. |
 | Games, physics and audio | [Last Light](last-light.md) must match the six poses and rescue at tick 390. Gate, Ember, Bell and Panorama replay recorded ticks. The suite also exercises contacts, bounce, audio and the intentionally broken bell. |

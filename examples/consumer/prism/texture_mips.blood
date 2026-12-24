@@ -1,0 +1,141 @@
+namespace prism
+
+/// Red is a one-texel checker. Blue is lopsided, so a wrong wrap or flip shows.
+/// Green stays zero. Any green in a sample came from a neighbor.
+priv fn mip_red(x:u64,y:u64) -> bool { (x+y)%2 == 0 }
+priv fn mip_blue(x:u64,y:u64) -> bool { x < 3 || y == 6 }
+
+priv fn mip_push(mut out:std.bytes.Bytes,red:bool,green:bool,blue:bool) {
+    for on in [red,green,blue,true] { out.push_byte(if on { 255 } else { 0 }) }
+}
+
+priv fn mip_tile(green:bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for y in 0u64..8 { for x in 0u64..8 {
+        if green { mip_push(mut out,false,true,false) } else { mip_push(mut out,mip_red(x,y),false,mip_blue(x,y)) }
+    } }
+    out
+}
+
+/// Plain texel rules, written without the engine's helpers.
+priv fn mip_index(i:i64,n:i64,wrap:rakt.spatial.AtlasWrap) -> u64 {
+    let k = i
+    if wrap is .Clamp { return std.num.clamp<i64>(i,0,n-1).to_u64() }
+    if wrap is .Repeat {
+        while k < 0 { k += n }
+        while k >= n { k -= n }
+        return k.to_u64()
+    }
+    // Reflect at the edges until the index lands inside.
+    while k < 0 || k >= n { k = if k < 0 { -1-k } else { 2*n-1-k } }
+    k.to_u64()
+}
+
+/// Share of lit source texels under one texel of a smaller level. Sources are
+/// only fully on or off, so this share is the exact linear value.
+priv fn mip_share(x:u64,y:u64,block:u64,blue:bool) -> f64 {
+    let count:u64 = 0
+    for j in 0..block { for i in 0..block {
+        let on = if blue { mip_blue(x*block+i,y*block+j) } else { mip_red(x*block+i,y*block+j) }
+        if on { count += 1 }
+    } }
+    count.to_f64()/(block*block).to_f64()
+}
+
+/// Bilinear reference over an endless wrapped plane that has no atlas.
+priv fn mip_expected(u:f64,v:f64,level:u64,wrap:rakt.spatial.AtlasWrap,blue:bool) -> f64 {
+    let block = 1u64<<level
+    let n = 8u64>>level
+    let x = u*n.to_f64()-0.5
+    let y = v*n.to_f64()-0.5
+    let i = std.f64.floor(x)
+    let j = std.f64.floor(y)
+    let sum = 0.0
+    for b in 0u64..2 { for a in 0u64..2 {
+        let part = (if a == 1 { x-i } else { 1.0-x+i })*(if b == 1 { y-j } else { 1.0-y+j })
+        let px = mip_index(i.to_i64()+a.to_i64(),n.to_i64(),wrap)
+        let py = mip_index(j.to_i64()+b.to_i64(),n.to_i64(),wrap)
+        sum += part*mip_share(px,py,block,blue)
+    } }
+    sum
+}
+
+/// Three patterned islands, one per wrap mode, with green tiles on all sides.
+priv fn mip_atlas(space:rakt.spatial.AtlasSpace) -> Result<rakt.spatial.TextureAtlas,str> {
+    let islands:Vec<rakt.spatial.AtlasIsland> = [
+        .{x:32,y:32,width:8,height:8,wrap:.Clamp},
+        .{x:80,y:32,width:8,height:8,wrap:.Repeat},
+        .{x:32,y:80,width:8,height:8,wrap:.Mirror}
+    ]
+    let images:Vec<std.bytes.Bytes> = [mip_tile(false),mip_tile(false),mip_tile(false)]
+    for y in 0u64..5 { for x in 0u64..5 {
+        if (x == 1 && y == 1) || (x == 3 && y == 1) || (x == 1 && y == 3) { continue }
+        islands.push(.{x:8+x*24,y:8+y*24,width:8,height:8})
+        images.push(mip_tile(true))
+    } }
+    rakt.spatial.atlas_mips(.{side:128,levels:4,gutter:8,space:space},islands.view_of(),images.view_of())
+}
+
+/// The mistake to catch: the same tile between green ones without gutters.
+priv fn mip_unpadded() -> u64 {
+    let sheet = std.bytes.Bytes.new()
+    for y in 0u64..8 { for x in 0u64..24 {
+        if x < 8 || x >= 16 { mip_push(mut sheet,false,true,false) } else { mip_push(mut sheet,mip_red(x-8,y),false,mip_blue(x-8,y)) }
+    } }
+    let islands:Vec<rakt.spatial.AtlasIsland> = [.{x:8,y:8,width:24,height:8}]
+    let images:Vec<std.bytes.Bytes> = [sheet]
+    let .Ok(atlas) = rakt.spatial.atlas_mips(.{side:64,levels:4,gutter:8},islands.view_of(),images.view_of()) else { return 0 }
+    let bled:u64 = 0
+    for level in 0u64..4 { for j in 0u64..9 { for i in 0u64..9 {
+        let u = (1.0+i.to_f64()/8.0)/3.0
+        let .Some(c) = rakt.spatial.atlas_sample(atlas,0,level,u,j.to_f64()/8.0) else { return 0 }
+        if c.g > 0.005 { bled += 1 }
+    } } }
+    bled
+}
+
+priv fn mip_result() -> str {
+    let bad = r#"{"ok":false}"#
+    let checked:u64 = 0
+    let wrong:u64 = 0
+    let green:u64 = 0
+    let bytes:u64 = 0
+    let half:Vec<u64> = []
+    for space in [rakt.spatial.AtlasSpace.Srgb,rakt.spatial.AtlasSpace.Linear] {
+        let .Ok(atlas) = mip_atlas(space) else { return bad }
+        bytes = atlas.data.len()
+        let l = atlas.levels[1]
+        half.push(atlas.data.view_of()[l.offset+(16*l.side+16)*4].to_u64())
+        for island in 0u64..3 {
+            let wrap = atlas.islands[island].wrap
+            for level in 0u64..4 { for j in 0u64..45 { for i in 0u64..45 {
+                // From -2.25 to 3.25, on texel centres, edges and seams.
+                let u = i.to_f64()*0.125-2.25
+                let v = j.to_f64()*0.125-2.25
+                let .Some(c) = rakt.spatial.atlas_sample(atlas,island,level,u,v) else { return bad }
+                // Half a byte is at most 0.0045 in linear light.
+                if std.f64.abs(c.r-mip_expected(u,v,level,wrap,false)) > 0.005 ||
+                   std.f64.abs(c.b-mip_expected(u,v,level,wrap,true)) > 0.005 || std.f64.abs(c.a-1.0) > 0.000001 { wrong += 1 }
+                if c.g != 0.0 { green += 1 }
+                checked += 1
+            } } }
+        }
+    }
+    let bled = mip_unpadded()
+    let ok = wrong == 0 && green == 0 && bled > 0
+    "{\"ok\":$ok,\"levels\":4,\"bytes\":$bytes,\"checked\":$checked,\"mismatched\":$wrong,\"neighbor_green\":$green,\"unpadded_bleeds\":$bled,\"half_srgb_linear\":${std.json.encode(half)}}"
+}
+
+pub fn texture_mips() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.SystemStdio } {
+        let report = mip_result()
+        std.sys.Stdio.write_out("$report\n") ?? return 3
+        if report.contains("\"ok\":true") { 0 } else { 1 }
+    }
+}
+
+test "atlas islands match an endless plane in every wrap mode and level" {
+    // Without gutters 2, 2, 4 and 8 of 9 columns lie within half a texel of a
+    // green tile at the four levels, on all 9 rows. That makes 144.
+    assert mip_result() == r#"{"ok":true,"levels":4,"bytes":87040,"checked":48600,"mismatched":0,"neighbor_green":0,"unpadded_bleeds":144,"half_srgb_linear":[188,128]}"#
+}
