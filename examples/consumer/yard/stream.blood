@@ -1,0 +1,209 @@
+namespace yard
+
+/// A 1,536 metre terrace. A proxy joins all sixteen panels in one cell.
+priv fn height(i:u64) -> u64 { 1+(i*7+i/3)%4 }
+
+priv fn terrace(i:u64,panels:u64) -> rakt.spatial.Indexed {
+    let vertices = std.bytes.Bytes.with_capacity(panels*64)
+    let indices = std.bytes.Bytes.with_capacity(panels*24)
+    let h = height(i).to_f64()
+    for j in 0..panels {
+        let a = (8*i).to_f64()+8.0*j.to_f64()/panels.to_f64()
+        let b = (8*i).to_f64()+8.0*(j+1).to_f64()/panels.to_f64()
+        let ink:u32 = if panels == 1 { 0x6688aa } else if j%2 == 1 { 0xfecc88 } else { 0xcc7044 }
+        rakt.spatial.append_world(mut vertices,rakt.spatial.v(a,-2.0,4.0),ink)
+        rakt.spatial.append_world(mut vertices,rakt.spatial.v(b,-2.0,4.0),ink)
+        rakt.spatial.append_world(mut vertices,rakt.spatial.v(b,h,4.0),ink)
+        rakt.spatial.append_world(mut vertices,rakt.spatial.v(a,h,4.0),ink)
+        let n = (4*j).to_u32()
+        indices.push_u32_le(n)
+        indices.push_u32_le(n+1)
+        indices.push_u32_le(n+2)
+        indices.push_u32_le(n)
+        indices.push_u32_le(n+2)
+        indices.push_u32_le(n+3)
+    }
+    .{vertices:move vertices,indices:move indices}
+}
+
+priv fn stream_lane(p:rakt.jobs.Ports) {
+    loop {
+        let .Some(w) = rakt.jobs.receive(p) else { break }
+        let id = w.request.key
+        // One unavailable asset, one invalid index. Both must recover.
+        if id == 4 && w.request.owner.generation == 1 {
+            rakt.jobs.finish(p,move w,false,0)
+            continue
+        }
+        let mesh = terrace(id,16)
+        if id == 5 && w.request.owner.generation == 1 { mesh.indices.set(0,199) }
+        rakt.streaming.finish(p,move w,mesh)
+    }
+}
+
+@derive(std.Json)
+priv struct Trip {
+    ok:bool = false
+    frames:u64 = 0
+    proxy_draws:u64 = 0
+    detail_draws:u64 = 0
+    proxy_pixels:u64 = 0
+    covered:u64 = 0
+    probes:u64 = 0
+    fallback_probes:u64 = 0
+    missing:u64 = 0
+    bad_pixels:u64 = 0
+    cold_ns:u64 = 0
+    p95_ns:u64 = 0
+    p99_ns:u64 = 0
+    worst_ns:u64 = 0
+    over_60hz:u64 = 0
+    peak_rss_bytes:u64 = 0
+    last:rakt.streaming.Stats = .{}
+    end:rakt.streaming.Stats = .{}
+}
+
+priv fn corner(raw:[u8],pos:u64) -> rakt.spatial.Point {
+    rakt.spatial.v(std.f32.from_bits(std.bytes.load_u32_le(raw,pos)).to_f64(),
+        std.f32.from_bits(std.bytes.load_u32_le(raw,pos+4)).to_f64(),
+        std.f32.from_bits(std.bytes.load_u32_le(raw,pos+8)).to_f64())
+}
+
+priv fn draw_terrace(mut t:Trip,w:rakt.streaming.World,x:u64) -> Option<rakt.spatial.View> {
+    let camera = rakt.spatial.Camera {eye:rakt.spatial.v(x.to_f64(),2.0,-12.0),focal_px:64.0}
+    let f = rakt.spatial.begin(camera)
+    let lens = rakt.spatial.projection(camera,320,180)
+    let .Ok(list) = rakt.streaming.draws(w,.{lens:lens}) else { return .None }
+    for d in list {
+        let raw = rakt.streaming.vertices(w,d.handle)
+        let ids = rakt.streaming.indices(w,d.handle)
+        if d.indices*4 != ids.len() || raw.is_empty() { return .None }
+        if d.proxy { t.proxy_draws += 1 } else { t.detail_draws += 1 }
+        for j in 0..d.indices/3 {
+            let a = std.bytes.load_u32_le(ids,j*12).to_u64()*16
+            let b = std.bytes.load_u32_le(ids,j*12+4).to_u64()*16
+            let c = std.bytes.load_u32_le(ids,j*12+8).to_u64()*16
+            let ink = std.bytes.load_u32_le(raw,a+12)
+            rakt.spatial.triangle(mut f,corner(raw,a),corner(raw,b),corner(raw,c),ink,(d.cell+1).to_u32())
+        }
+    }
+    .Some(move f)
+}
+
+/// Analytical silhouette, independent of the mesh, frustum and rasterizer.
+/// Pixel centres never lie on an edge. Test every pixel including background.
+priv fn check_terrace(mut t:Trip,f:rakt.spatial.View,x:u64) {
+    for u in 0u64..320 {
+        let q = x*4+u
+        let inside = q >= 160 && q < 160+192*32
+        let id = if inside { 1+(q-160)/32 } else { 0u64 }
+        let top = if inside { 82+height(id-1)*4 } else { 0u64 }
+        for v in 0u64..180 {
+            let want = if v >= 74 && v < top { id } else { 0u64 }
+            let at = v*320+u
+            if f.objects[at].to_u64() != want { t.bad_pixels += 1 }
+            if f.canvas.rgb[at] == 0x6688aa { t.proxy_pixels += 1 }
+            if want != 0 { t.covered += 1 }
+        }
+    }
+}
+
+priv fn floor_probe(mut t:Trip,w:rakt.streaming.World,x:u64) {
+    t.probes += 1
+    let id = x/8
+    if rakt.streaming.ground(w,x.to_f64(),4.0) != .Some(height(id).to_f64()) { t.missing += 1 }
+    if !rakt.streaming.active(w,id) { t.fallback_probes += 1 }
+}
+
+priv fn player_x(frame:u64) -> u64 {
+    if frame < 48 { return 32+frame }
+    if frame < 96 { return 80+(frame-48)*16 }
+    if frame < 128 { return 848-(frame-96)*16 }
+    1408+frame-128
+}
+
+priv fn play(mut w:rakt.streaming.World,p:rakt.jobs.Ports,cold:u64,all:bool) -> Option<Trip> {
+    let t = Trip {}
+    for i in 0u64..192 {
+        let proxy = terrace(i,1)
+        if !rakt.streaming.add(mut w,.{asset:i,ground:height(i).to_f64(),bytes:1408},move proxy) { return .None }
+    }
+    if all {
+        for i in 0u64..192 {
+            let mesh = terrace(i,16)
+            if !rakt.streaming.preload(mut w,i,move mesh) { return .None }
+        }
+    }
+    t.cold_ns = std.perf.now_ns()-cold
+    let times:Vec<u64> = []
+    for frame in 0u64..192 {
+        let start = std.perf.now_ns()
+        let x = player_x(frame)
+        let ally = 1080+frame/4
+        let vx:f64 = if frame < 48 || frame >= 128 { 60.0 } else if frame < 96 { 960.0 } else { -960.0 }
+        let player = rakt.streaming.Source {x:x.to_f64(),z:4.0,vx:vx,lead:1.0/60.0,radius:1}
+        let scout = rakt.streaming.Source {x:ally.to_f64(),z:4.0,vx:15.0,lead:1.0,radius:1}
+        if !all && !rakt.streaming.advance(mut w,p,frame+1,[player,scout],frame == 128) { return .None }
+        // Sweep across every metre of a fast step, including both ends.
+        let low = if vx < 0.0 { x-16 } else { x }
+        for step in 0u64..17 { floor_probe(mut t,w,low+step) }
+        floor_probe(mut t,w,ally)
+        let f = draw_terrace(mut t,w,x) ?? return .None
+        // Keep one batch outstanding across the jump. Otherwise make timing
+        // include the complete cost of the tick, even a slow worker.
+        if !all && frame != 127 && !rakt.streaming.collect(mut w,p,true) { return .None }
+        let dt = std.perf.now_ns()-start
+        times.push(dt)
+        if dt > 16666666 { t.over_60hz += 1 }
+        check_terrace(mut t,f,x)
+        t.frames += 1
+    }
+    times.sort()
+    t.p95_ns = times[182]
+    t.p99_ns = times[190]
+    t.worst_ns = times[191]
+    t.last = rakt.streaming.stats(w)
+    if !rakt.streaming.active(w,player_x(191)/8) || !rakt.streaming.active(w,(1080+191/4)/8) ||
+       !rakt.streaming.shutdown(mut w,p) { return .None }
+    t.end = rakt.streaming.stats(w)
+    t.peak_rss_bytes = std.perf.peak_rss_bytes() ?? return .None
+    t.ok = t.bad_pixels == 0 && t.missing == 0 && t.covered > 0 && t.probes == 3456 &&
+        t.end.retired == t.end.loaded && t.end.activated == t.end.deactivated
+    .Some(move t)
+}
+
+priv fn traverse(all:bool) -> Option<Trip> needs { std.tasks.Tasks } {
+    let cold = std.perf.now_ns()
+    let count:u64 = if all { 192 } else { 8 }
+    let b = rakt.streaming.Budget {resident:count,workers:3,geometry_bytes:16896+1408*count,
+        staging_bytes:4224,upload_bytes:4224,retire:3}
+    let w = rakt.streaming.world(192,1,8.0,b) ?? return .None
+    let p = rakt.streaming.ports(w)
+    let run = scope {
+        let workers:Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.with_capacity(3)
+        if !all {
+            for _ in 0u64..3 {
+                let lane:std.tasks.Task<(),std.tasks.NoError> = fork { stream_lane(p) }
+                workers.push_linear(move lane)
+            }
+        }
+        let trip = play(mut w,p,cold,all)
+        rakt.jobs.stop(p)
+        for worker in move workers { let _ = std.tasks.Task.join(move worker) }
+        trip
+    }
+    rakt.jobs.close(move p)
+    run
+}
+
+priv fn trace_world(all:bool) -> u8 {
+    provide { std.sys.SystemStdio,std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() < 4 { return 2 }
+        let trip = traverse(all) ?? { std.sys.Stdio.eprintln("World lifecycle failed"); return 1 }
+        std.sys.Stdio.write_out("${std.json.encode(trip)}\n") ?? return 3
+        if trip.ok { 0 } else { 1 }
+    }
+}
+
+pub fn stream_world() -> u8 { trace_world(false) }
+pub fn resident_world() -> u8 { trace_world(true) }
