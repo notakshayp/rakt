@@ -160,3 +160,52 @@ ffmpeg -hide_banner -loglevel error -y -framerate 30 -i prism-results/orbit-%d.p
 ```
 
 This initial interface supports one resident indexed mesh per renderer and a caller-supplied shader. For multiple materials, pass a material ID per vertex. Streaming scene chunks, skinned characters and a sustained live benchmark remain in [#3](https://github.com/notakshayp/rakt/issues/3).
+
+## Two frames in flight (experimental)
+
+The older pinned example above uses blocking draws. To try [#11](https://github.com/notakshayp/rakt/issues/11), use a checkout containing this section and substitute `rev=$(git rev-parse HEAD)` in the export. Record that SHA. Before signing, run the following in the staged workspace.
+
+```sh
+echo yes > Prism.app/Contents/Resources/queue.txt
+```
+
+After launch check `report.json` for success, then read `"$root/prism-results/queue.json"` from the same fresh export. Expect 240 ordered completions. The `timed` count excludes unavailable GPU timestamps. Prism first replaces the mesh and resizes with one uncollected submission, checks refusal of a third draw, drains both and compares a fresh blocking capture against the original second pose. This checks recovery of the blocking path. It does not compare displayed frames or measure presentation latency. Omit the marker for the original synchronous orbit.
+
+- Call `queue_indexed(mut g,cam,seconds,id)` on the window thread with a nonzero ID unique among outstanding draws. Empty error means committed. Acquiring a drawable can still block. At two outstanding draws the call returns `queue_full` before drawable acquisition. Collect one before retrying.
+- `pending_indexed(g)` counts uncollected submissions, including finished ones. Call `collect_indexed(mut g,false)` to poll the oldest or pass `true` to wait. ID zero with `pending` or `empty_queue` consumes nothing. A nonzero ID retires that draw, including on `command_failed`. Successful results include `gpu_us` (zero if unavailable).
+- Each draw copies camera data. Uploads copy caller bytes into new buffers that the standard Metal command buffer retains for execution. Reuse caller storage after upload. Two alternating depth targets follow actual drawable sizes on reuse. During queued drawing, `g.main` is the next slot. Use a fresh autorelease pool per frame. The additional Objective-C selector is `retain` for the command buffer across pools, balanced by release at collection.
+- Collect until empty before blocking presentation or capture. With outstanding work these return `frames_pending` or empty bytes respectively. Call `shutdown_indexed(mut g)` on the window thread before closing the window to wait, release the renderer and get a `ShutdownReport`. Its `first` and `second` fields hold uncollected results in submission order, including failures and GPU times. ID zero means an unused slot. The original `shutdown` still waits and discards the report.
+
+The [resident chunk passes](visibility.md#resident-chunks) share the indexed depth targets. Collect all pending submissions before calling `capture_chunks` or `present_chunks`. Both return `.Err("frames_pending")` before allocating a capture texture or acquiring a drawable while either slot is occupied.
+
+With the queue marker, Prism submits two extra draws after the orbit and any film capture. Each leaves its frame pool before shutdown. Check a fresh export for `report.json` with `ok=true` and `shutdown.json` with `{"ids":[241,242],"pending":0}` in `prism-results`. These probes are excluded from the 240 orbit draws. They test uncollected commands across pool boundaries. GPU execution may already have finished when shutdown starts.
+
+Run `blood test -k 'indexed queue'` for deterministic queue state tests with simulated command status. A graphical Apple Silicon run is required to test the native lifetime and timing behavior.
+
+## Measure the live frame queue
+
+Use the current revision for **both** parts of the standalone build above. Include `platform/scene.blood` and `platform/scene.metal` in the kit export alongside `platform/cocoa.blood`, `platform/device.blood` and `platform/window.blood`. Before signing write `echo full > Prism.app/Contents/Resources/display-check.txt`. Allow just over two minutes for four live passes plus the diagnostic images. The shared desktop suite runs the same probe. For a smoke test only, replace `full` with `short` for 45 frames per pass.
+
+The probe runs the same 1280 × 720 orbit, synchronized to the display and capped at 30 Hz. After 30 warm-up draws per run, the first two runs keep the mesh resident, blocking first and then queued. The last two runs switch meshes once a second and reverse the mode order. All 900 attempts in each run have frame IDs. The camera sample precedes the mesh update. Camera-to-display measures that software sample to Metal's display timestamp. A physical input device and panel response are outside this interval.
+
+- `observe_indexed` takes a nonzero frame ID and either mode. Collect queued commands in order. The wait column measures the blocking wait in synchronous mode and the entire retirement call two ticks later in queued mode. These calls happen at different points in the frame. Acquisition is included in the presentation call.
+- Release each observation with `collect_display`. The independent FIFO retains at most two drawables. Poll with `false` for a pending result or pass `true` at the sampling deadline to accept a missing stamp. The probe samples two ticks later, with a final 100 ms drain. A zero [presentedTime](https://developer.apple.com/documentation/metal/mtldrawable/presentedtime) is unavailable. Intervals never bridge that gap. The 30 Hz cap allows two ticks for observation. An exploratory 60 Hz run returned only two timestamps in 90 attempts.
+- After measurement a fresh renderer enables `enable_display_copies` before resize. A blit copies each drawable in the same command as the draw. Prism drains the queue, then compares RGB bytes from both modes against an independent synchronous offscreen draw. The 24 poses include two sizes, changes of mesh while a command is pending, and a shutdown probe with IDs 100 and 101. The comparison checks submitted pixels, not the display compositor.
+- Bindings added for observation are `CACurrentMediaTime`, `presentedTime`, `setFramebufferOnly:`, `framebufferOnly`, `blitCommandEncoder` and `copyFromTexture:toTexture:`. Ordinary calls do not retain drawables for measurement or issue copies.
+
+Check `prism-results/report.json` for four runs and 24 matching triplets. The standalone app also saves `route-0.json` through `route-3.json` with individual attempts and separate PNGs for each mode. The shared suite requires at least 95% timestamp coverage for both GPU and presentation, validates mode order and checks shutdown. It does not require a performance gain.
+
+### M5 queue measurements
+
+[Probe revision e607046](https://github.com/notakshayp/rakt/commit/e6070462cabd3f4e031b5ea2fa39ef9dc04eb787) · macOS 27.2.1 · 16 GB Apple M5 MacBook Air · Blood 0.0.19 · [All timings in µs](evidence/prism-queue.json) · [Matched drawable samples](evidence/prism-queue.mp4)
+
+Each cell below gives p50 / p95 / p99 in milliseconds. The 30 Hz cap controls submission. Display intervals can still span multiple refreshes. The two modes share the same 900 camera samples. One display timestamp was unavailable in the first run, leaving 897 valid intervals there and 899 in each other run.
+
+| Mesh | Mode | Display interval | Camera to display | CPU completion wait | GPU execution |
+| --- | --- | --- | --- | --- | --- |
+| Resident | Blocking | 33.333 / 49.999 / 50.000 | 18.967 / 36.003 / 52.256 | 1.001 / 3.113 / 4.541 | 0.703 / 2.800 / 4.218 |
+| Resident | Queued | 33.333 / 33.334 / 50.000 | 26.414 / 42.717 / 43.299 | 0.012 / 0.021 / 0.030 | 0.796 / 2.661 / 3.636 |
+| 29 replacements | Queued | 33.333 / 49.999 / 50.000 | 18.946 / 35.677 / 36.735 | 0.011 / 0.019 / 0.027 | 0.497 / 2.586 / 3.704 |
+| 29 replacements | Blocking | 33.333 / 50.000 / 66.666 | 32.680 / 49.348 / 49.787 | 1.031 / 2.903 / 4.398 | 0.649 / 2.583 / 4.108 |
+
+Peak uncollected commands were zero and two. Queueing reduced CPU wait on both routes. On the resident route it **increased camera-to-display p95 by 6.714 ms**. With replacements it lowered that figure by 13.671 ms. This is one run per condition on a shared machine. Keep the default synchronous unless the specific game benefits. The clip pairs the 24 untimed poses at 12 fps, blocking on the left and queued on the right. Each original pair matched the offscreen reference before video encoding.
