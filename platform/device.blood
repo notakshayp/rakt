@@ -12,6 +12,7 @@ pub struct Renderer {
     warm_serial:u64 = 0
     previous_slot:u64 = 0
     audit:ProgramAudit = .{}
+    encounters:Vec<CompileAttempt> = []
     pub finish:u64 = 0
     pub compare:u64 = 0
     vertex_count:u64 = 0
@@ -843,6 +844,27 @@ pub struct ProgramAudit {
 
 pub fn program_audit(g:Renderer) -> ProgramAudit { g.audit }
 
+@derive(Copy,std.Json)
+pub struct CompileAttempt {
+    pub sequence:u64
+    pub build:u64
+    pub key:rakt.variants.Key
+}
+
+/// Retain the latest 64 attempts. Sequence numbers expose overwrites.
+pub fn unexpected_programs(g:Renderer) -> [CompileAttempt] from {g} {
+    g.encounters.view_of()
+}
+
+priv fn runtime_compile(mut g:Renderer,build:u64,key:rakt.variants.Key) {
+    if !g.audit.started { return }
+    let n = g.audit.unexpected
+    let entry = CompileAttempt {sequence:n+1,build:build,key:key}
+    if n < 64 { g.encounters.push(entry) } else { g.encounters[n%64] = entry }
+    g.audit.unexpected += 1
+    g.audit.last_compile = .Some(key)
+}
+
 priv struct ProgramCache {
     build:u64 = 0
     active:u64 = 0
@@ -926,10 +948,7 @@ pub fn warm_indexed(mut g:Renderer,m:rakt.variants.Manifest,programs:[Program]) 
     }
     let next = ProgramCache {build:m.build}
     for index in ids {
-        if g.audit.started && !programs[index].source.is_empty() {
-            g.audit.unexpected += 1
-            g.audit.last_compile = .Some(programs[index].key)
-        }
+        if !programs[index].source.is_empty() { runtime_compile(mut g,m.build,programs[index].key) }
         let state = indexed_program(g.device,programs[index].source)
         if state == 0 {
             discard_programs(next)
@@ -1492,6 +1511,13 @@ pub fn prepare_programs(request:ProgramRequest,ready:std.sync.WaitFlag)
     let start = std.sys.Clock.now()
     let result = BuiltPrograms {}
     result.info.background = std.perf.thread_id() != request.owner
+    if !result.info.background {
+        // An immediate blocking join can execute an unstarted job inline.
+        // Refuse it before touching the compiler on the render thread.
+        result.error = "variant_owner"
+        ready.notify_all()
+        return .{id:request.id.clone(),serial:request.serial,result:move result}
+    }
     let device = ProgramMetal.default_gpu()
     if device == 0 || ProgramMetal.send(device,ProgramMetal.sel(c"registryID")) != request.target.device {
         result.error = "archive_device"
@@ -1562,10 +1588,6 @@ pub fn finish_programs(mut g:Renderer,move request:ProgramRequest,move prepared:
         return .Err(result.error.clone())
     }
     let ProgramRequest {id:_,serial:_,renderer:_,target,config:_,owner:_,keys,sources,bytes:_} = move request
-    if g.audit.started && !result.info.background && !keys.is_empty() {
-        g.audit.unexpected += result.info.libraries
-        g.audit.last_compile = .Some(keys[keys.len()-1])
-    }
     discard_programs(g.programs)
     g.programs = .{build:target.build,keys:move keys,sources:move sources,states:move result.states}
     .Ok(result.info)
@@ -1583,6 +1605,12 @@ test "a deferred selection cannot accidentally bind a stale program" {
     assert select_program(mut g,13,k) == 0
     let log = program_audit(g)
     assert log.deferred == 1 && log.misses == 1 && log.last_missing == .Some(k) && log.unexpected == 0
+    runtime_compile(mut g,12,k)
+    assert unexpected_programs(g).is_empty()
+    g.audit.started = true
+    for i in 0u64..65 { runtime_compile(mut g,i+1,k) }
+    assert unexpected_programs(g).len() == 64 && unexpected_programs(g)[0].sequence == 65
+    assert unexpected_programs(g)[1].build == 2 && g.audit.unexpected == 65
 }
 
 @derive(Copy, std.Json)

@@ -161,3 +161,102 @@ priv fn program_route(base:str,material:str,relief:str,dir:str,mode:str) -> str
         info.libraries == 2 && info.source_bytes > 0 && info.disk_bytes > 128 && info.disk_bytes <= config.limits.disk_bytes && !info.rejected
     "{\"ok\":$ok,\"mode\":\"$mode\",\"base_ns\":$base_ns,\"load_ns\":$load_ns,\"matched\":$matched,\"warmup\":${std.json.encode(info)},\"walk\":${std.json.encode(walk)}}"
 }
+
+priv fn rebuild(mut g:rakt.mac.Renderer,m:rakt.variants.Manifest,programs:[rakt.mac.Program],
+                config:rakt.mac.ProgramArchive,cancel:bool) -> Result<rakt.mac.Warmup,str>
+       needs { rakt.mac.Cocoa,rakt.mac.ProgramMetal,std.sys.Clock,std.sys.Fs,std.tasks.Tasks } {
+    let start = rakt.mac.begin_programs(mut g,m,programs,config)
+    if start is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(request) = start else { return .Err("plan") }
+    let busy = rakt.mac.warm_indexed(mut g,m,programs) is .Err("variant_busy")
+    let ready = std.sync.WaitFlag.new()
+    let prepared = scope {
+        let worker = fork { rakt.mac.prepare_programs(request,ready) }
+        if cancel { rakt.mac.cancel_programs(mut g) }
+        // This offscreen control has no window to pump. Join only after
+        // completion so the pool cannot run a queued job on the owner.
+        while !ready.is_set() { std.sys.Clock.sleep(.{ns:100000}) }
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.WaitFlag.close(move ready)
+    let result = rakt.mac.finish_programs(mut g,move request,move prepared)
+    if !busy { return .Err("competing_request") }
+    result
+}
+
+priv fn guard_programs(base:str,material:str,dir:str) -> str
+       needs { rakt.mac.Cocoa,rakt.mac.ProgramMetal,std.sys.Clock,std.sys.Fs,std.tasks.Tasks } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let g = rakt.mac.Renderer {}
+    defer rakt.mac.shutdown(mut g)
+    if !rakt.mac.open_indexed(mut g,base).is_empty() || !rakt.mac.upload_mesh(mut g,shape(false)).is_empty() {
+        return "setup"
+    }
+    let m = route_manifest()
+    let k = m.used[0]
+    let catalog:Vec<rakt.mac.Program> = [.{key:k,source:material.clone()}]
+    let cfg = rakt.mac.ProgramArchive {directory:"$dir/guard-cache",compiler:1,limits:.{source_bytes:1,disk_bytes:1048576}}
+    if !(rebuild(mut g,m,catalog.view_of(),cfg,false) is .Err("source_budget")) { return "source_limit" }
+    cfg.limits.source_bytes = material.len()
+    let .Ok(first) = rebuild(mut g,m,catalog.view_of(),cfg,false) else { return "initial" }
+    if first.disk_bytes == 0 || rakt.mac.select_program(mut g,m.build,k) == 0 { return "install" }
+    let reference = rakt.mac.capture_indexed(mut g,camera(false),0.0,320,180)
+    if reference.is_empty() { return "capture" }
+    if !(rebuild(mut g,m,catalog.view_of(),cfg,true) is .Err("renderer_changed")) { return "cancel" }
+    if rakt.mac.program_stats(g).active != 1 { return "cancel_active" }
+    std.sys.Fs.write_atomic("${cfg.directory}/pipelines.bin","damaged") ?? return "damage"
+    let .Ok(repair) = rebuild(mut g,m,catalog.view_of(),cfg,false) else { return "repair" }
+    if !repair.rejected || repair.compiled != 1 || repair.disk_bytes == 0 { return "integrity" }
+    cfg.compiler += 1
+    let .Ok(changed) = rebuild(mut g,m,catalog.view_of(),cfg,false) else { return "compiler" }
+    if !changed.rejected || changed.archive_hits != 0 || changed.disk_bytes == 0 { return "stale" }
+    cfg.limits.disk_bytes = rakt.variants.STAMP_BYTES+1
+    let .Ok(small) = rebuild(mut g,m,catalog.view_of(),cfg,false) else { return "small" }
+    if small.disk_bytes != 0 || !small.rejected || !(std.sys.Fs.list(cfg.directory) ?? return "list").is_empty() {
+        return "disk_limit"
+    }
+    if rakt.mac.select_program(mut g,m.build,k) != 1 { return "old" }
+    catalog[0].source = ""
+    if !(rebuild(mut g,m,catalog.view_of(),cfg,false) is .Err("variant_library")) ||
+       rakt.mac.capture_indexed(mut g,camera(false),0.0,320,180).view_of() != reference.view_of() { return "rollback" }
+    if rakt.mac.program_audit(g).unexpected != 0 { return "surprise" }
+    // Negative control. The synchronous load after first draw must log the offending key.
+    m.build += 1
+    catalog[0].source = material.clone()
+    if !(rakt.mac.warm_indexed(mut g,m,catalog.view_of()) is .Ok(1)) { return "forced" }
+    let events = rakt.mac.unexpected_programs(g)
+    if events.len() != 1 || events[0].key != k || events[0].build != m.build { return "missing_event" }
+    "{\"ok\":true,\"source_refused\":true,\"stale_rejected\":${changed.rejected},\"corrupt_rejected\":${repair.rejected},\"cancelled\":true,\"rollback\":true,\"disk_bytes\":${small.disk_bytes},\"control\":${std.json.encode(events[0])}}"
+}
+
+priv fn disk_plan() -> str {
+    let m = inspection_route()
+    let keys:Vec<rakt.variants.Key> = [m.used[1],m.used[0],m.used[3],.{material:9,pass_id:1}]
+    let .Ok(plan) = rakt.variants.plan(m,keys.view_of()) else { return "" }
+    let sources:Vec<str> = ["material","elevation"]
+    let target = rakt.variants.Target {device:12,compiler:3,system:42,build:m.build}
+    let base = rakt.variants.source_id("prism")
+    let .Some(id) = rakt.variants.archive_id(target,base,plan.keys.view_of(),sources.view_of()) else { return "" }
+    let first = rakt.variants.archive_stamp(id,b"metal")
+    target.compiler += 1
+    let .Some(next) = rakt.variants.archive_id(target,base,plan.keys.view_of(),sources.view_of()) else { return "" }
+    let cap = rakt.variants.Limits {source_bytes:17,disk_bytes:133}
+    let ok = first != rakt.variants.archive_stamp(next,b"metal") && first != rakt.variants.archive_stamp(id,b"Metal") &&
+        rakt.variants.archive_fits(cap,5) && !rakt.variants.archive_fits(cap,6) &&
+        rakt.variants.source_fits(cap,8,9) && !rakt.variants.source_fits(cap,8,10)
+    "{\"ok\":$ok,\"slots\":${plan.keys.len()+1},\"stripped\":${plan.stripped},\"missing\":${plan.missing.len()},\"over_budget\":${plan.over_budget.len()},\"stamp_bytes\":${first.len()}}"
+}
+
+pub fn archive_plan() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.SystemStdio } {
+        let result = disk_plan()
+        if result.is_empty() { return 1 }
+        std.sys.Stdio.write_out("$result\n") ?? return 3
+        0
+    }
+}
+
+test "the standalone route budgets two programs and a fallback" {
+    assert disk_plan() == r#"{"ok":true,"slots":3,"stripped":1,"missing":1,"over_budget":1,"stamp_bytes":128}"#
+}
