@@ -1,0 +1,122 @@
+namespace rakt.spatial
+
+priv fn unit_normal(p:Point) -> Point {
+    let squared = dot(p,p)
+    // Midpoint cancellation in three quantized signed channels.
+    if squared < 0.00005 { return v(0.0,0.0,1.0) }
+    let k = 1.0/std.f64.sqrt(squared)
+    v(p.x*k,p.y*k,p.z*k)
+}
+
+priv fn unpack_normal(b:[u8],i:u64) -> Point {
+    unit_normal(v(b[i].to_f64()/127.5-1.0,b[i+1].to_f64()/127.5-1.0,b[i+2].to_f64()/127.5-1.0))
+}
+
+priv fn packed_axis(value:f64) -> u8 {
+    std.f64.round(std.f64.clamp((value+1.0)*127.5,0.0,255.0)).to_u8()
+}
+
+priv fn mirror_sign(x:f64,wrap:AtlasWrap) -> f64 {
+    if wrap is .Mirror && x-2.0*std.f64.floor(x*0.5) >= 1.0 { -1.0 } else { 1.0 }
+}
+
+/// Bilinear tangent normal for the chosen chart, corrected for both the
+/// source's Y convention and each reflected tile. The result is unit length.
+pub fn atlas_normal(sheet:TextureAtlas,id:u64,level:u64,u:f64,vv:f64) -> Option<Point> {
+    if sheet.plan.role != .Tangent || sheet.plan.space != .Linear { return .None }
+    let .Some(c) = atlas_sample(sheet,id,level,u,vv) else { return .None }
+    let a = sheet.islands[id]
+    if a.tangent_sign != 1 && a.tangent_sign != -1 { return .None }
+    .Some(unit_normal(v((2.0*c.r-1.0)*mirror_sign(u,a.wrap),
+        (2.0*c.g-1.0)*mirror_sign(vv,a.wrap)*a.tangent_sign.to_f64(),2.0*c.b-1.0)))
+}
+
+/// Import-time validation for cached cooked data. Do not walk every pixel
+/// during a residency request. The budget planner checks level bounds only.
+pub fn check_material(sheet:TextureAtlas) -> str {
+    if !valid_atlas(sheet) { return "atlas_layout" }
+    let bytes = sheet.data.view_of()
+    for a in sheet.islands {
+        let base:u64 = 0
+        for i in 0..sheet.levels.len() {
+            let m = sheet.levels[i]
+            let w = a.width>>i
+            let h = a.height>>i
+            let g = sheet.plan.gutter>>i
+            let x = a.x>>i
+            let y = a.y>>i
+            let pass:u64 = 0
+            for row in 0..h+2*g { for col in 0..w+2*g {
+                let p = m.offset+((y+row-g)*m.side+x+col-g)*4
+                if row < g || row >= g+h || col < g || col >= g+w {
+                    let xx = x+atlas_wrapped(col.to_i64()-g.to_i64(),w,a.wrap)
+                    let yy = y+atlas_wrapped(row.to_i64()-g.to_i64(),h,a.wrap)
+                    if std.bytes.load_u32_le(bytes,p) != std.bytes.load_u32_le(bytes,m.offset+(yy*m.side+xx)*4) {
+                        return "atlas_padding"
+                    }
+                    continue
+                }
+                if a.cutoff > 0 && bytes[p+3] >= a.cutoff { pass += 1 }
+                if sheet.plan.role is .Tangent {
+                    let normal = v(bytes[p].to_f64()/127.5-1.0,bytes[p+1].to_f64()/127.5-1.0,bytes[p+2].to_f64()/127.5-1.0)
+                    if std.f64.abs(dot(normal,normal)-1.0) > 0.014 { return "atlas_normal_length" }
+                }
+            } }
+            if i == 0 { base = pass }
+            let area = 1u64<<(2*i)
+            if pass != (base+area/2)/area { return "atlas_coverage" }
+        }
+    }
+    ""
+}
+
+/// Convert a projected span into the side of an equivalent full sheet.
+/// Use the larger axis and the highest demand across visible draws.
+pub fn atlas_footprint(atlas:TextureAtlas,id:u64,w_px:f64,h_px:f64,tiles_u:f64,tiles_v:f64) -> Option<u64> {
+    if id >= atlas.islands.len() || !valid_chain(atlas) { return .None }
+    let a = atlas.islands[id]
+    if a.width == 0 || a.height == 0 || w_px < 0.0 || h_px < 0.0 || tiles_u <= 0.0 || tiles_v <= 0.0 ||
+       !std.f64.is_finite(w_px) || !std.f64.is_finite(h_px) || !std.f64.is_finite(tiles_u) || !std.f64.is_finite(tiles_v) {
+        return .None
+    }
+    let x = w_px/a.width.to_f64()/tiles_u
+    let y = h_px/a.height.to_f64()/tiles_v
+    .Some(std.f64.ceil(std.f64.clamp(std.num.max(x,y),0.0,1.0)*atlas.plan.side.to_f64()).to_u64())
+}
+
+test "typed materials enforce color space, signs and mirrored normal orientation" {
+    let fixed:Vec<std.bytes.Bytes> = [atlas_flat(16,192,192,218,255)]
+    let boxes:Vec<AtlasIsland> = [.{x:4,y:4,width:4,height:4,wrap:.Mirror,tangent_sign:-1}]
+    let plan = AtlasPlan {side:16,levels:3,gutter:4,role:.Tangent}
+    assert atlas_mips(plan,boxes.view_of(),fixed.view_of()) is .Err("atlas_space")
+    plan.space = .Linear
+    let .Ok(sheet) = atlas_mips(plan,boxes.view_of(),fixed.view_of()) else { assert false; return }
+    assert check_material(sheet).is_empty()
+    let .Some(a) = atlas_normal(sheet,0,1,0.25,0.25) else { assert false; return }
+    let .Some(b) = atlas_normal(sheet,0,1,-0.25,1.75) else { assert false; return }
+    assert a.x > 0.0 && a.y < 0.0 && b.x == -a.x && b.y == -a.y && b.z == a.z
+    assert std.f64.abs(dot(b,b)-1.0) < 0.000001
+    assert atlas_footprint(sheet,0,2.0,4.0,1.0,4.0) == .Some(8)
+    assert atlas_footprint(sheet,0,2.0,4.0,0.0,1.0) is .None
+    assert atlas_footprint(sheet,0,std.f64.NAN,4.0,1.0,1.0) is .None
+    boxes[0].tangent_sign = 0
+    assert atlas_mips(plan,boxes.view_of(),fixed.view_of()) is .Err("tangent_sign")
+    plan.role = .Color
+    assert atlas_mips(plan,boxes.view_of(),fixed.view_of()) is .Err("atlas_space")
+    plan.space = .Srgb
+    plan.role = .Mask
+    assert atlas_mips(plan,boxes.view_of(),fixed.view_of()) is .Err("atlas_space")
+}
+
+test "corrupted cutout coverage and padding are rejected independently" {
+    let leaves:Vec<std.bytes.Bytes> = [atlas_flat(64,0,0,0,255)]
+    let boxes:Vec<AtlasIsland> = [.{x:4,y:4,width:8,height:8,wrap:.Repeat,cutoff:128}]
+    let .Ok(sheet) = atlas_mips(.{side:16,gutter:4,levels:2,role:.Mask,space:.Linear},boxes.view_of(),leaves.view_of())
+        else { assert false; return }
+    assert check_material(sheet).is_empty()
+    sheet.data.set(0,1)
+    assert check_material(sheet) == "atlas_padding"
+    sheet.data.set(0,0)
+    for i in 0u64..64 { sheet.data.set(1024+i*4+3,0) }
+    assert check_material(sheet) == "atlas_coverage"
+}
