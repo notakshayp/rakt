@@ -1,0 +1,63 @@
+namespace rakt.mac
+
+pub struct TransparencyReadback {
+    pub pixels:Vec<u32>
+    pub gpu_us:u64
+    pub allocation_bytes:u64
+    pub upload_bytes:u64
+}
+
+priv fn fx_surface(dev:u64,w:u64,h:u64,readback:bool) -> Surface needs { Cocoa } {
+    .{color:texture(dev,80,w,h,readback),depth:texture(dev,252,w,h,false),width:w,height:h}
+}
+
+/// Bind the second header for the half-size pass (height marker zero),
+/// the first for the full pass. All resources live through submit().
+priv fn fx_pass(g:Renderer,cmd:u64,target:Surface,packed:u64,source:u64,small:bool) -> bool needs { Cocoa } {
+    let e = geometry_encoder(g,cmd,target,packed)
+    if e == 0 { return false }
+    let _ = Cocoa.three(e,Cocoa.sel(c"setFragmentBuffer:offset:atIndex:"),packed,0,0)
+    let _ = Cocoa.three(e,Cocoa.sel(c"setFragmentBuffer:offset:atIndex:"),packed,if small { 16 } else { 0 },1)
+    let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),source,0)
+    let _ = Cocoa.three(e,Cocoa.sel(c"drawPrimitives:vertexStart:vertexCount:"),3,0,3)
+    let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
+    true
+}
+
+/// Use a dedicated renderer opened with transparency.metal. A single
+/// timestamp interval includes both passes and excludes upload and readback.
+pub fn capture_transparency(mut g:Renderer,f:rakt.transparency.Frame,
+        method:rakt.transparency.Method) -> Result<TransparencyReadback,str> needs { Cocoa } {
+    if g.device == 0 || g.mesh == 0 || g.finish != 0 || pending_indexed(g) != 0 || !g.profile ||
+        !extent(f.width,f.height) { return .Err("fx_renderer") }
+    let bytes = rakt.transparency.upload(f,method) ?? return .Err("fx_frame")
+    let data = buffer(g.device,bytes)
+    defer drop_object(data)
+    let full = fx_surface(g.device,f.width,f.height,true)
+    defer release_surface(full)
+    let blank = texture(g.device,80,1,1,false)
+    defer drop_object(blank)
+    if data == 0 || full.color == 0 || full.depth == 0 || blank == 0 { return .Err("fx_target") }
+    let half = method == rakt.transparency.Method.Half || method == rakt.transparency.Method.BilinearControl
+    let low = if half { fx_surface(g.device,(f.width+1)/2,(f.height+1)/2,false) } else { Surface {} }
+    defer release_surface(low)
+    if half && (low.color == 0 || low.depth == 0) { return .Err("fx_half_target") }
+    let allocated:u64 = 0
+    for resource in [data,full.color,full.depth,low.color,low.depth,blank] {
+        if resource != 0 { allocated += Cocoa.send(resource,Cocoa.sel(c"allocatedSize")) }
+    }
+    let cmd = Cocoa.send(g.queue,Cocoa.sel(c"commandBuffer"))
+    if cmd == 0 { return .Err("fx_command") }
+    if half && !fx_pass(g,cmd,low,data,blank,true) { return .Err("fx_low") }
+    let source = if half { low.color } else { blank }
+    if !fx_pass(g,cmd,full,data,source,false) || !submit(mut g,cmd,0).is_empty() { return .Err("fx_submit") }
+    let row = std.bytes.Bytes.new()
+    row.resize(f.width*4,0)
+    let pixels = Vec.with_capacity<u32>(f.width*f.height)
+    for y in 0..f.height {
+        if !scanline(full.color,mut row,y) { return .Err("fx_readback") }
+        let raw = row.view_of()
+        for x in 0..f.width { pixels.push(std.bytes.load_u32_le(raw,x*4)) }
+    }
+    .Ok(.{pixels:move pixels,gpu_us:g.last_gpu_us,allocation_bytes:allocated,upload_bytes:bytes.len()})
+}

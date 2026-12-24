@@ -1,0 +1,315 @@
+namespace rakt.look
+
+@derive(Copy)
+pub struct RGB { pub r:f64, pub g:f64, pub b:f64 }
+
+@derive(Copy)
+pub struct Motion { pub dx:i64, pub dy:i64 }
+
+@derive(Copy)
+pub struct Overlay { pub pixel:u64, pub rgb:u32 }
+
+/// Bottom-up linear RGB and normals, positive axial depth in metres, stable
+/// IDs and the signed offset in whole pixels to the prior frame.
+pub struct Frame {
+    pub width:u64
+    pub height:u64
+    pub tick:u64
+    pub cut:bool = false
+    pub linear:Vec<RGB> = []
+    pub depth:Vec<f64> = []
+    pub normals:Vec<rakt.spatial.Point> = []
+    pub ids:Vec<u32> = []
+    pub motion:Vec<Motion> = []
+    pub ui:Vec<Overlay> = []
+}
+
+pub struct History {
+    width:u64 = 0
+    height:u64 = 0
+    stamp:str = ""
+    tick:u64 = 0
+    linear:Vec<RGB> = []
+}
+
+@derive(Copy,std.Json)
+pub struct Stats {
+    pub cost:Cost
+    pub reset:bool
+    pub bytes:u64
+    pub elapsed_ns:u64
+    pub gpu_us:u64 = 0
+    pub peak_linear:f64 = 0.0
+}
+
+pub struct Image {
+    pub stats:Stats
+    pub rgb:Vec<u32>
+}
+
+pub fn rgb(r:f64,g:f64,b:f64) -> RGB { .{r:r,g:g,b:b} }
+
+pub fn unpack(c:u32) -> RGB {
+    rgb(((c>>16)&255).to_f64()/255.0,((c>>8)&255).to_f64()/255.0,(c&255).to_f64()/255.0)
+}
+
+priv fn bounded(x:f64,lo:f64,hi:f64) -> bool {
+    std.f64.is_finite(x) && x >= lo && x <= hi
+}
+
+priv fn valid_color(c:RGB) -> bool {
+    bounded(c.r,0.0,65504.0) && bounded(c.g,0.0,65504.0) && bounded(c.b,0.0,65504.0)
+}
+
+priv fn validate(f:Frame,c:Cost) -> str {
+    if f.width == 0 || f.height == 0 || f.width > 4096 || f.height > 4096 ||
+       f.tick > 0xffffffff || f.width*f.height > 4194304 || (c.targets+1)*f.width*f.height > 16777216 { return "extent" }
+    let n = f.width*f.height
+    if f.linear.len() != n { return "linear" }
+    if c.needs.depth && f.depth.len() != n { return "depth" }
+    if c.needs.normals && f.normals.len() != n { return "normal" }
+    if c.needs.ids && f.ids.len() != n { return "id" }
+    if c.needs.motion && f.motion.len() != n { return "motion" }
+    for px in f.ui { if px.pixel >= n || px.rgb > 0xffffff { return "ui" } }
+    for i in 0..n {
+        if !valid_color(f.linear[i]) { return "linear" }
+        if c.needs.depth && !bounded(f.depth[i],0.0,10000000.0) { return "depth" }
+        if c.needs.normals {
+            let q = f.normals[i]
+            if !bounded(q.x,-1.0,1.0) || !bounded(q.y,-1.0,1.0) || !bounded(q.z,-1.0,1.0) { return "normal" }
+        }
+        if c.needs.motion {
+            let v = f.motion[i]
+            if v.dx < -4096 || v.dy < -4096 || v.dx > 4096 || v.dy > 4096 { return "motion" }
+        }
+    }
+    ""
+}
+
+priv fn reset_history(f:Frame,h:History,stamp:str) -> bool {
+    f.cut || h.width != f.width || h.height != f.height || h.tick+1 != f.tick ||
+        h.stamp != stamp || h.linear.len() != f.linear.len()
+}
+
+priv fn source_pixels(g:Graph,f:Frame) -> Vec<RGB> {
+    let pixels = f.linear.clone()
+    if g.enabled && g.ui == "before" {
+        for p in f.ui { pixels[p.pixel] = unpack(p.rgb) }
+    }
+    pixels
+}
+
+priv fn mix_rgb(a:RGB,b:RGB,t:f64) -> RGB {
+    rgb(a.r+(b.r-a.r)*t,a.g+(b.g-a.g)*t,a.b+(b.b-a.b)*t)
+}
+
+priv fn add(a:RGB,b:RGB) -> RGB { rgb(a.r+b.r,a.g+b.g,a.b+b.b) }
+
+priv fn scale(c:RGB,t:f64) -> RGB { rgb(c.r*t,c.g*t,c.b*t) }
+
+priv fn clip(c:RGB) -> RGB {
+    rgb(std.num.clamp<f64>(c.r,0.0,65504.0),std.num.clamp<f64>(c.g,0.0,65504.0),std.num.clamp<f64>(c.b,0.0,65504.0))
+}
+
+priv fn lut(x:f64,lo:f64,mid:f64,hi:f64) -> f64 {
+    if x < 0.5 { return lo+(mid-lo)*(2.0*x) }
+    if x < 1.0 { return mid+(hi-mid)*(2.0*x-1.0) }
+    hi+(x-1.0)
+}
+
+priv fn neighbor(f:Frame,i:u64,x:i64,y:i64) -> u64 {
+    let u = std.num.clamp<i64>((i%f.width).to_i64()+x,0,f.width.to_i64()-1)
+    let v = std.num.clamp<i64>((i/f.width).to_i64()+y,0,f.height.to_i64()-1)
+    v.to_u64()*f.width+u.to_u64()
+}
+
+priv fn edge(f:Frame,a:u64,b:u64,t:f64) -> bool {
+    if f.ids[a] != f.ids[b] || std.f64.abs(f.depth[a]-f.depth[b]) > t { return true }
+    let n = rakt.spatial.minus(f.normals[a],f.normals[b])
+    rakt.spatial.dot(n,n) > 0.3
+}
+
+priv fn neighborhood(o:Op,f:Frame,i:u64,c:RGB,pixels:[RGB],src:u64) -> RGB {
+    let d = o.radius.to_i64()
+    let a = neighbor(f,i,-d,0)
+    let b = neighbor(f,i,d,0)
+    if o.code == 10 {
+        let delta = if i%f.width < f.width/2 { -d } else { d }
+        return rgb(pixels[src+neighbor(f,i,delta,0)].r,c.g,pixels[src+neighbor(f,i,-delta,0)].b)
+    }
+    let e = neighbor(f,i,0,-d)
+    let j = neighbor(f,i,0,d)
+    if o.code == 7 {
+        if edge(f,i,a,o.threshold) || edge(f,i,b,o.threshold) || edge(f,i,e,o.threshold) || edge(f,i,j,o.threshold) {
+            return unpack(o.low)
+        }
+        return c
+    }
+    let sum = add(add(pixels[src+a],pixels[src+b]),add(pixels[src+e],pixels[src+j]))
+    if o.code == 9 {
+        let blur = std.num.min<f64>(1.0,std.f64.abs(f.depth[i]-o.threshold)/4.0)
+        return mix_rgb(c,scale(sum,0.25),blur)
+    }
+    let t = o.threshold
+    add(c,rgb(std.num.max<f64>(0.0,sum.r*0.25-t),std.num.max<f64>(0.0,sum.g*0.25-t),std.num.max<f64>(0.0,sum.b*0.25-t)))
+}
+
+priv fn point(o:Op,f:Frame,h:History,reset:bool,i:u64,c:RGB) -> RGB {
+    if o.code == 1 {
+        if f.ids[i] == 0 { return c }
+        let n = f.normals[i]
+        let light = n.x*0.38+n.y*0.75-n.z*0.45
+        let ramp = if light < 0.15 { o.low } else if light < o.threshold { o.mid } else { o.high }
+        let tint = unpack(ramp)
+        return rgb(c.r*tint.r,c.g*tint.g,c.b*tint.b)
+    }
+    if o.code == 2 {
+        let l = unpack(o.low)
+        let m = unpack(o.mid)
+        let t = unpack(o.high)
+        return rgb(lut(c.r,l.r,m.r,t.r),lut(c.g,l.g,m.g,t.g),lut(c.b,l.b,m.b,t.b))
+    }
+    if o.code == 3 {
+        let k = ((i%65536)*25173+(f.tick%65536)*13849+27183)%65536
+        let noise = (k.to_f64()/65535.0-0.5)*0.25
+        return add(c,rgb(noise,noise,noise))
+    }
+    if o.code == 4 {
+        let amount = f.depth[i]/(f.depth[i]+std.num.max<f64>(0.01,o.threshold))
+        return mix_rgb(c,unpack(o.high),amount)
+    }
+    if o.code == 5 { return scale(c,4.0) }
+    if reset { return c }
+    let flow = f.motion[i]
+    h.linear[neighbor(f,i,flow.dx,flow.dy)]
+}
+
+priv fn channel(linear:f64,srgb:bool,filmic:bool) -> u32 {
+    let x = if filmic { linear/(linear+1.0) } else { std.num.min<f64>(1.0,linear) }
+    if srgb {
+        x = if x <= 0.0031308 { x*12.92 } else { 1.055*std.f64.pow(x,1.0/2.4)-0.055 }
+    }
+    (x*255.0+0.5).to_u32()
+}
+
+/// Display conversion happens once. History retains unclipped scene colour.
+/// A disabled graph bypasses both its operations and its display transform.
+priv fn finish(g:Graph,f:Frame,mut h:History,move stamp:str,move linear:Vec<RGB>,mut stats:Stats) -> Result<Vec<u32>,str> {
+    let filmic = g.enabled && g.transform == "filmic"
+    let srgb = filmic || (g.enabled && g.transform == "srgb")
+    let packed = Vec.with_capacity<u32>(linear.len())
+    for c in linear {
+        if !valid_color(c) { return .Err("nonfinite_output") }
+        stats.peak_linear = std.num.max(stats.peak_linear,std.num.max(c.r,std.num.max(c.g,c.b)))
+        packed.push((channel(c.r,srgb,filmic)<<16)|(channel(c.g,srgb,filmic)<<8)|channel(c.b,srgb,filmic))
+    }
+    if !g.enabled || g.ui == "after" { for p in f.ui { packed[p.pixel] = p.rgb } }
+    if stats.cost.needs.history {
+        h.width = f.width
+        h.height = f.height
+        h.tick = f.tick
+        h.stamp = move stamp
+        h.linear = move linear
+    } else { h = History {} }
+    .Ok(move packed)
+}
+
+pub fn render(g:Graph,f:Frame,mut h:History) -> Result<Image,str> {
+    let start = std.perf.now_ns()
+    let compiled = compile(g)
+    if compiled is .Err(e) { return .Err(e.clone()) }
+    let .Ok(plan) = compiled else { return .Err("plan") }
+    let issue = validate(f,plan.cost)
+    if !issue.is_empty() { return .Err(issue.clone()) }
+    let stamp = std.enc.hex_32(std.hash.blake3(std.json.encode(g)))
+    let reset = reset_history(f,h,stamp)
+    let n = f.linear.len()
+    let pixels = source_pixels(g,f)
+    for _ in n..n*(plan.cost.targets+1) { pixels.push(rgb(0.0,0.0,0.0)) }
+    for pass in plan.stages {
+        let src = pass.input*n
+        for i in 0..n {
+            let color = pixels[src+i]
+            for j in pass.first..pass.first+pass.count {
+                let o = plan.operations[j]
+                let next = if o.code <= 6 { point(o,f,h,reset,i,color) }
+                    else if o.code == 11 { pixels[pass.extra*n+i] }
+                    else { neighborhood(o,f,i,color,pixels.view_of(),src) }
+                color = clip(mix_rgb(color,next,o.strength))
+            }
+            pixels[pass.target*n+i] = color
+        }
+    }
+    let linear = Vec.with_capacity<RGB>(n)
+    for i in 0..n { linear.push(pixels[plan.result*n+i]) }
+    let stats = Stats {cost:plan.cost,reset:reset,bytes:plan.cost.targets*n*24,elapsed_ns:0}
+    let .Ok(packed) = finish(g,f,mut h,move stamp,move linear,mut stats) else { return .Err("colour") }
+    stats.elapsed_ns = std.perf.now_ns()-start
+    .Ok(.{stats:stats,rgb:move packed})
+}
+
+pub fn png(image:Image,width:u64,height:u64) -> Option<std.bytes.Bytes> {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || width*height != image.rgb.len() { return .None }
+    let rows = std.bytes.Bytes.with_capacity(height*(1+3*width))
+    for y in 0..height {
+        rows.push_byte(0)
+        for x in 0..width { rows.push_u24_be(image.rgb[(height-1-y)*width+x]) }
+    }
+    .Some(rakt.pixels.png_rgb(width.to_u32(),height.to_u32(),rows))
+}
+
+test "missing inputs fail only when used and a cut rejects previous colour" {
+    let f = Frame {width:1,height:1,tick:1,linear:[rgb(2.0,0.0,0.0)]}
+    let g = Graph {output:1,nodes:[.{id:1,kind:"history",source:0}]}
+    let h = History {}
+    assert render(g,f,mut h) is .Err("motion")
+    f.motion.push(.{dx:0,dy:0})
+    let .Ok(first) = render(g,f,mut h) else { assert false; return }
+    assert first.stats.peak_linear == 2.0
+    f.tick = 2
+    f.linear[0] = rgb(0.0,1.0,0.0)
+    let .Ok(second) = render(g,f,mut h) else { assert false; return }
+    assert second.rgb[0] == 0xff0000
+    f.cut = true
+    f.tick = 3
+    let .Ok(fresh) = render(g,f,mut h) else { assert false; return }
+    assert fresh.stats.reset && fresh.rgb[0] == 0x00ff00
+    g.nodes[0].kind = "ink"
+    assert render(g,f,mut h) is .Err("depth")
+    g.nodes[0].on = false
+    assert render(g,f,mut h) is .Ok(_)
+}
+
+test "each required field is type checked before drawing" {
+    let g = Graph {output:1,nodes:[.{id:1,kind:"ink",source:0}]}
+    let f = Frame {width:2,height:1,tick:5}
+    let h = History {}
+    assert render(g,f,mut h) is .Err("linear")
+    f.linear = [rgb(1.3,0.2,0.3),rgb(0.8,0.2,0.0)]
+    assert render(g,f,mut h) is .Err("depth")
+    f.depth = [1.0,1.0]
+    assert render(g,f,mut h) is .Err("normal")
+    f.normals = [rakt.spatial.v(0.0,1.0,0.0),rakt.spatial.v(0.0,1.0,0.0)]
+    assert render(g,f,mut h) is .Err("id")
+    f.ids = [4,5]
+    let .Ok(line) = render(g,f,mut h) else { assert false; return }
+    assert line.rgb[0] == 0 && line.rgb[1] == 0
+    f.linear[0].r = std.f64.NAN
+    assert render(g,f,mut h) is .Err("linear")
+    f.width = 0
+    assert render(g,f,mut h) is .Err("extent")
+}
+
+test "disabled transforms preserve input bytes and the presentation overlay" {
+    let f = Frame {width:2,height:1,tick:0,linear:[unpack(0x123456),unpack(0x808080)],ui:[.{pixel:1,rgb:0x131313}]}
+    let g = Graph {output:1,enabled:false,transform:"filmic",ui:"before",nodes:[.{id:1,kind:"exposure",source:0}]}
+    let h = History {}
+    let .Ok(a) = render(g,f,mut h) else { assert false; return }
+    assert a.rgb[0] == 0x123456 && a.rgb[1] == 0x131313 && a.stats.bytes == 0
+    g.enabled = true
+    let .Ok(b) = render(g,f,mut h) else { assert false; return }
+    assert b.rgb[0] != a.rgb[0] && b.rgb[1] != a.rgb[1]
+    g.ui = "after"
+    let .Ok(c) = render(g,f,mut h) else { assert false; return }
+    assert c.rgb[0] == b.rgb[0] && c.rgb[1] == 0x131313
+}

@@ -1,0 +1,115 @@
+namespace prism
+
+@derive(Copy,std.Json)
+priv struct TarnStability {
+    raw_delta:f64 = 0.0
+    resolved_delta:f64 = 0.0
+    reused:u64 = 0
+    max_age:f64 = 0.0
+    camera_cut:u64 = 0
+    weather_cut:u64 = 0
+}
+
+priv fn tarn_ray(pixel:u64) -> rakt.spatial.Point {
+    let x = ((pixel%64).to_f64()-31.5)/32.0
+    let y = (17.5-(pixel/64).to_f64())/32.0+0.45
+    let n = std.f64.sqrt(1.0+x*x+y*y)
+    rakt.spatial.v(x/n,y/n,1.0/n)
+}
+
+priv fn tarn_luma(c:rakt.temporal.Light) -> f64 { c.r*0.2126+c.g*0.7152+c.b*0.0722 }
+
+/// Compare twelve stratified estimates of one frozen view, change lens,
+/// then change the cloud field without moving the observer.
+priv fn tarn_jitter(f:rakt.atmosphere.Field,t:f64,inside:bool) -> Option<TarnStability> {
+    let h:Option<rakt.atmosphere.History> = .None
+    let totals = TarnStability {}
+    let previous:Vec<f64> = []
+    let scene = f.clone()
+    for tick in 0u64..14 {
+        if tick == 13 { scene.seed += 31 }
+        let l = rakt.spatial.projection(tarn_lens(if tick >= 12 { !inside } else { inside }),64,36)
+        l.shift_y = -0.45
+        let a = rakt.atmosphere.freeze(scene,t) ?? return .None
+        let jitter = rakt.temporal.jitter(tick,8).x+0.5
+        let samples:Vec<rakt.temporal.Sample> = []
+        let raw:Vec<f64> = []
+        for pixel in 0u64..2304 {
+            let dir = tarn_ray(pixel)
+            let c = rakt.atmosphere.integrate(a,l.camera.eye,dir,96.0,rakt.atmosphere.sky(a,dir),jitter).color
+            let light = rakt.temporal.Light {r:c.x,g:c.y,b:c.z}
+            raw.push(tarn_luma(light))
+            samples.push(.{color:light,surface:1,depth_m:96.0,previous_m:96.0})
+        }
+        let current = rakt.atmosphere.resolve(a,l,.{width:64,height:36,samples:move samples},h) ?? return .None
+        if tick == 12 { totals.camera_cut = current.tally.cut }
+        if tick == 13 { totals.weather_cut = current.tally.cut }
+        if h is .Some(prev) {
+            for k in 0u64..2304 {
+                let pixel = current.image.pixels[k]
+                totals.max_age = std.num.max(totals.max_age,pixel.frames)
+                let now = tarn_luma(pixel.color)
+                if tick >= 12 {
+                    if pixel.frames != 1.0 || now != raw[k] { return .None }
+                } else {
+                    totals.raw_delta += std.f64.abs(raw[k]-previous[k])
+                    totals.resolved_delta += std.f64.abs(now-tarn_luma(prev.image.pixels[k].color))
+                }
+            }
+        }
+        totals.reused += current.tally.reused
+        h = .Some(move current)
+        previous = move raw
+    }
+    totals.raw_delta /= 25344.0
+    totals.resolved_delta /= 25344.0
+    .Some(totals)
+}
+
+@derive(std.Json)
+priv struct TarnPair {
+    view:TarnReading
+    stability:TarnStability
+    packet_pixels:u64
+    shadow_min:f64
+    shadow_max:f64
+}
+
+priv fn tarn_day() -> Result<Vec<TarnPair>,str> needs { std.sys.Fs,std.sys.Clock } {
+    let f = tarn_field()
+    let dir = "prism-results/tarn"
+    std.sys.Fs.make_dir_all(dir) ?? return .Err("folder")
+    let rows:Vec<TarnPair> = []
+    for time in [0.0f64,5.0,10.0,15.0] {
+        let a = rakt.atmosphere.freeze(f,time) ?? return .Err("weather")
+        for inside in [false,true] {
+            let shot = tarn_frame(f,a,inside,dir)
+            if shot is .Err(msg) { return .Err(msg.clone()) }
+            let .Ok(view) = shot else { return .Err("view") }
+            let stability = tarn_jitter(f,time,inside) ?? return .Err("history")
+            let packet_pixels = tarn_packet_check(a,inside) ?? return .Err("packet")
+            let low = 1.0
+            let high = 0.0
+            for i in 0u64..64 {
+                let q = rakt.spatial.v(i.to_f64()-32.0,0.0,14.0)
+                let energy = rakt.atmosphere.sun_path(a,q)
+                low = std.num.min(low,energy)
+                high = std.num.max(high,energy)
+            }
+            rows.push(.{view:move view,stability:stability,packet_pixels:packet_pixels,shadow_min:low,shadow_max:high})
+        }
+    }
+    .Ok(move rows)
+}
+
+pub fn tarn() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    provide { std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemStdio } {
+        let result = tarn_day()
+        if result is .Err(reason) { std.sys.Stdio.eprintln("tarn_$reason"); return 1 }
+        let .Ok(rows) = result else { return 1 }
+        let data = "{\"ok\":true,\"rows\":${std.json.encode(rows)}}\n"
+        std.sys.Fs.write_atomic("prism-results/tarn/replay.json",data) ?? return 3
+        std.sys.Stdio.write_out(data) ?? return 3
+        0
+    }
+}

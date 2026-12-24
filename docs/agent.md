@@ -113,6 +113,14 @@ The first check fails (exit 1). Frames 765–794 contain three late completions 
 
 Call `rakt.timing.rolling_pacing(intervals,hz,width,allowed)` on one continuous segment. The width must fit the recording and be positive. The allowance cannot exceed the width. The scan counts misses in linear time, retains the earliest full window with the highest count and lists its late frames in order. Both endpoints are one-based and inclusive. The CLI scans across lap boundaries because the completion clock continues. A frame window has no fixed duration.
 
+## Audit a release
+
+Find **Release bundles** in the report. `audit.graph.entries` records the root, parent edge, group and raw and compressed bytes for each stable ID. Compare `audit.partial` with `install.resume` and check `install.colors` for red, red, green, red, green across interruption, rejection, installation, rollback and restoration. See [the offline procedure](bundles.md).
+
+## Inspect transparent effects
+
+See the [Kiln comparison](transparency.md). Match the particle count before comparing projected footprints. Check the smoke leak control and thin-layer errors, then read the composition p95, modeled traffic and live target bytes.
+
 ## Inspect an asset edit
 
 Use **Asset reload** in the benchmark JSON. Compare `edited` and `rejected` for identical revisions, compressed bytes and fingerprint. Compare `fixed` and `other` for changed compression and the same raw byte count. The [asset guide](assets.md) maps each changed bit to a record, including dependent material and model bindings.
@@ -128,6 +136,10 @@ Run [the independent cloth lab](flex.md) for the two budget reports. Compare the
 ## Inspect input and focus
 
 Run [Harbour Lights](inputs.md) with the scripted route to get the initial menu and one UI tree per action. Compare the final headings and focus with the five input routes in the shared report.
+
+## Edit a look
+
+Use [look graphs](looks.md) in `./rakt session --json` or MCP. Call `look_inspect` with `{}`. Supply a complete version-one graph as `graph` to `look_preview` for a private plan. `look_edit` also takes a fresh request ID and the expected session revision. In a live `bell` or `silent` scene, `look_capture` with `{}` applies the stored look to one surface image with fresh history. Use `frame_capture` for the game view. The standalone Prism workshop owns files and accepts the same graph.
 
 ## Check a game release
 
@@ -148,6 +160,10 @@ Read **World streaming** in the shared benchmark JSON. Compare `stream.last` wit
 ## Inspect weather and tracks
 
 Use the [rain path](runoff.md) to compare slow and fast digests, material gains, snow and ice depths, and the exact volume accumulated at each outlet. Inspect changes at ticks 13, 19, 31 and 117.
+
+## Inspect the atmosphere
+
+Read the [Tarn replay](atmosphere.md) in valley and shelter pairs. Compare visibility, wind, listener gains, shaft radiance and projected shadow direction. Verify the camera and weather cuts before comparing temporal stability.
 
 ## Inspect a multipass draw
 
