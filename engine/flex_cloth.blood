@@ -1,0 +1,192 @@
+namespace rakt.flex
+
+@derive(Copy,std.Json)
+pub struct Particle {
+    pub p:rakt.physics.V
+    pub velocity:rakt.physics.V = .{}
+    pub mass:f64
+    pub radius:f64
+}
+
+@derive(Copy,std.Json)
+pub struct Edge { pub a:u64, pub b:u64, pub stiffness:f64 = 1.0 }
+
+@derive(Copy,std.Json)
+pub struct Face { pub a:u64, pub b:u64, pub c:u64 }
+
+@derive(Copy,std.Json)
+pub struct Pin { pub particle:u64, pub joint:u64, pub local:rakt.physics.V }
+
+@derive(Copy)
+priv struct Link { edge:Edge, rest:f64 }
+
+pub struct Cloth {
+    nodes:Vec<Particle>
+    links:Vec<Link> = []
+    faces:Vec<Face>
+    pins:Vec<Pin>
+    pinned:Vec<bool>
+}
+
+pub fn particles(c:Cloth) -> Vec<Particle> { c.nodes.clone() }
+pub fn faces(c:Cloth) -> Vec<Face> { c.faces.clone() }
+
+pub fn cloth(move nodes:Vec<Particle>,edges:[Edge],move faces:Vec<Face>,move pins:Vec<Pin>) -> Option<Cloth> {
+    if nodes.is_empty() || nodes.len() > 4096 || edges.len() > 32768 || faces.len() > 16384 { return .None }
+    let n = nodes.len()
+    for p in nodes {
+        if p.radius <= 0.0 || p.mass <= 0.0 || !std.f64.is_finite(p.radius) || !std.f64.is_finite(p.mass) ||
+           !finite(p.p) || !finite(p.velocity) { return .None }
+    }
+    let fixed = Vec.filled<bool>(n,false)
+    for anchor in pins {
+        if anchor.particle >= n || fixed[anchor.particle] || !finite(anchor.local) { return .None }
+        fixed[anchor.particle] = true
+    }
+    for face in faces {
+        if face.a >= n || face.b >= n || face.c >= n || face.a == face.b || face.a == face.c || face.b == face.c {
+            return .None
+        }
+    }
+    let links:Vec<Link> = []
+    for e in edges {
+        if e.a >= n || e.b >= n || e.a == e.b || e.stiffness <= 0.0 || e.stiffness > 1.0 ||
+           !std.f64.is_finite(e.stiffness) { return .None }
+        let d = rakt.physics.length(rakt.physics.sub(nodes[e.a].p,nodes[e.b].p))
+        if d <= 0.000001 { return .None }
+        links.push(.{edge:e,rest:d})
+    }
+    .Some(.{nodes:move nodes,links:move links,faces:move faces,pins:move pins,pinned:move fixed})
+}
+
+/// Face pressure from velocity relative to the air, shared by the corners.
+priv fn pressure(c:Cloth,wind:rakt.physics.V) -> Vec<rakt.physics.V> {
+    let forces = Vec.filled<rakt.physics.V>(c.nodes.len(),.{})
+    for face in c.faces {
+        let a = c.nodes[face.a]
+        let b = c.nodes[face.b]
+        let d = c.nodes[face.c]
+        let area = cross(rakt.physics.sub(b.p,a.p),rakt.physics.sub(d.p,a.p))
+        let twice = rakt.physics.length(area)
+        if twice < 0.00000001 { continue }
+        let normal = rakt.physics.mul(area,1.0/twice)
+        let average = rakt.physics.mul(rakt.physics.add(a.velocity,rakt.physics.add(b.velocity,d.velocity)),1.0/3.0)
+        let speed = rakt.physics.dot(normal,rakt.physics.sub(wind,average))
+        let f = rakt.physics.mul(normal,speed*std.f64.abs(speed)*twice*0.1)
+        for i in [face.a,face.b,face.c] {
+            let sum = rakt.physics.add(forces[i],f)
+            forces[i] = sum
+        }
+    }
+    forces
+}
+
+priv fn constrain(mut c:Cloth,k:u64) {
+    let link = c.links[k]
+    let i = link.edge.a
+    let j = link.edge.b
+    let a = c.nodes[i]
+    let b = c.nodes[j]
+    let x = if c.pinned[i] { 0.0 } else { 1.0/a.mass }
+    let y = if c.pinned[j] { 0.0 } else { 1.0/b.mass }
+    let d = rakt.physics.sub(b.p,a.p)
+    let n = rakt.physics.length(d)
+    if x+y == 0.0 || n < 0.00000001 { return }
+    let correction = rakt.physics.mul(d,(n-link.rest)*link.edge.stiffness/((x+y)*n))
+    c.nodes[i].p = rakt.physics.add(a.p,rakt.physics.mul(correction,x))
+    c.nodes[j].p = rakt.physics.sub(b.p,rakt.physics.mul(correction,y))
+}
+
+priv fn move_node(p:Particle,delta:rakt.physics.V,world:rakt.physics.World,f:rakt.physics.Filter,mut r:Report) -> rakt.physics.V {
+    let sweep = rakt.physics.sweep(world,.{center:p.p,radius:p.radius},delta,f,0)
+    let .Some(hit) = sweep.hit else { return rakt.physics.add(p.p,delta) }
+    r.contacts += 1
+    let back = hit.penetration-std.num.min(0.0,rakt.physics.dot(delta,hit.normal))*(1.0-hit.fraction)
+    rakt.physics.add(p.p,rakt.physics.add(delta,rakt.physics.mul(hit.normal,back)))
+}
+
+priv fn depenetrate(mut c:Cloth,world:rakt.physics.World,f:rakt.physics.Filter,mut r:Report) {
+    for i in 0..c.nodes.len() {
+        if c.pinned[i] { continue }
+        let p = c.nodes[i]
+        let q = rakt.physics.overlap(world,.{center:p.p,radius:p.radius},f,0)
+        if q.hit is .Some(hit) && hit.penetration > 0.0 {
+            c.nodes[i].p = rakt.physics.add(p.p,rakt.physics.mul(hit.normal,hit.penetration))
+            r.contacts += 1
+        }
+    }
+}
+
+/// Fixed 120 Hz. A distant frozen cloth follows a common pin translation.
+/// Differently moving pins require the full solver, preventing stale warps.
+pub fn drape(mut c:Cloth,bones:[rakt.motion.Transform],world:rakt.physics.World,f:rakt.physics.Filter,
+             gravity:rakt.physics.V,wind:rakt.physics.V,budget:Budget,sleep:bool) -> Option<Report> {
+    if !valid_budget(budget) || !finite(gravity) || !finite(wind) { return .None }
+    let targets:Vec<rakt.physics.V> = []
+    let carry = rakt.physics.V {}
+    for pin in c.pins {
+        if pin.joint >= bones.len() { return .None }
+        let target = position(bones[pin.joint],pin.local)
+        if !finite(target) { return .None }
+        let shift = rakt.physics.sub(target,c.nodes[pin.particle].p)
+        if targets.is_empty() { carry = shift }
+        if sleep && rakt.physics.length(rakt.physics.sub(shift,carry)) > 0.000001 { return .None }
+        targets.push(target)
+    }
+    let r = Report {sleeping:sleep}
+    let original = c.nodes.clone()
+    if sleep {
+        for i in 0..c.nodes.len() {
+            c.nodes[i].velocity = .{}
+            c.nodes[i].p = move_node(original[i],carry,world,f,mut r)
+        }
+        for i in 0..c.pins.len() { c.nodes[c.pins[i].particle].p = targets[i] }
+    } else {
+        let dt = rakt.physics.seconds()/budget.substeps.to_f64()
+        for substep in 0..budget.substeps {
+            let before = c.nodes.clone()
+            let force = pressure(c,wind)
+            for i in 0..c.nodes.len() {
+                if c.pinned[i] { continue }
+                let p = before[i]
+                let a = rakt.physics.add(gravity,rakt.physics.mul(force[i],1.0/p.mass))
+                let speed = bounded(rakt.physics.add(p.velocity,rakt.physics.mul(a,dt)),8.0)
+                c.nodes[i].p = move_node(p,rakt.physics.mul(speed,dt),world,f,mut r)
+            }
+            for i in 0..c.pins.len() {
+                let index = c.pins[i].particle
+                let start = original[index].p
+                let fraction = (substep+1).to_f64()/budget.substeps.to_f64()
+                c.nodes[index].p = rakt.physics.add(start,rakt.physics.mul(rakt.physics.sub(targets[i],start),fraction))
+            }
+            for k in 0..budget.iterations {
+                for j in 0..c.links.len() {
+                    let index = if k%2 == 0 { j } else { c.links.len()-1-j }
+                    constrain(mut c,index)
+                    r.corrections += 1
+                }
+                depenetrate(mut c,world,f,mut r)
+            }
+            for i in 0..c.nodes.len() {
+                let shift = rakt.physics.sub(c.nodes[i].p,before[i].p)
+                c.nodes[i].velocity = bounded(rakt.physics.mul(shift,1.0/(dt*(1.0+3.0*dt))),8.0)
+            }
+        }
+    }
+    for i in 0..c.pins.len() {
+        let d = rakt.physics.sub(targets[i],c.nodes[c.pins[i].particle].p)
+        r.pin_error_m = std.num.max(r.pin_error_m,rakt.physics.length(d))
+    }
+    for link in c.links {
+        let d = rakt.physics.sub(c.nodes[link.edge.a].p,c.nodes[link.edge.b].p)
+        r.stretch = std.num.max(r.stretch,rakt.physics.length(d)/link.rest-1.0)
+    }
+    for i in 0..c.nodes.len() {
+        let p = c.nodes[i]
+        if !finite(p.p) || !finite(p.velocity) { return .None }
+        r.travel_m = std.num.max(r.travel_m,rakt.physics.length(rakt.physics.sub(p.p,original[i].p)))
+        let hit = rakt.physics.overlap(world,.{center:p.p,radius:p.radius},f,0)
+        if hit.hit is .Some(h) { r.penetration_m = std.num.max(r.penetration_m,h.penetration) }
+    }
+    .Some(r)
+}
