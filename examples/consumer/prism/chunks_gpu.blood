@@ -1,0 +1,95 @@
+namespace prism
+
+/// Draw the same projected view twice, through the same caller shader.
+/// Check each pixel, not just the CPU candidate IDs.
+priv fn chunk_pair(mut g:rakt.mac.Renderer,v:rakt.spatial.ChunkView,t:f64) -> bool needs { rakt.mac.Cocoa } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let full = v
+    full.unculled = true
+    let .Ok(a) = rakt.mac.capture_chunks(mut g,full,t) else { return false }
+    let .Ok(b) = rakt.mac.capture_chunks(mut g,v,t) else { return false }
+    a.draws.len() == rakt.mac.resident_stats(g).live && !a.png.view_of().is_empty() &&
+        a.png.view_of() == b.png.view_of()
+}
+
+priv fn chunk_probe(shader:str) -> str needs { rakt.mac.Cocoa } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let g = rakt.mac.Renderer {}
+    defer rakt.mac.shutdown(mut g)
+    let error = rakt.mac.open_indexed(mut g,shader)
+    if !error.is_empty() { return error }
+    let boxes = view_boxes()
+    let keys:Vec<rakt.spatial.ChunkHandle> = []
+    for b in boxes {
+        let .Ok(h) = rakt.mac.upload_chunk(mut g,box_mesh(b),.None) else { return "add" }
+        keys.push(h)
+    }
+    let start = rakt.mac.resident_stats(g)
+    let lists:Vec<Vec<u64>> = []
+    let images:Vec<std.bytes.Bytes> = []
+    for i in 0u64..4 {
+        let .Ok(frame) = rakt.mac.capture_chunks(mut g,chunk_view(i),0.0) else { return "first_frame" }
+        lists.push(serials(frame.draws.view_of()))
+        images.push(move frame.png)
+    }
+    if std.json.encode(lists) != "[[1,3,5],[1,2],[2],[1,2,3,4,5]]" { return "selected" }
+    if images[1].view_of() == images[2].view_of() { return "same_mirrors" }
+    let pairs = 0u64
+    for pose in 0u64..5 {
+        for i in 0u64..4 {
+            let v = chunk_view(i)
+            if pose != 0 {
+                let cam = v.lens.camera
+                cam.eye.x += pose.to_f64()*0.5
+                if i != 3 { cam.pitch += pose.to_f64()*0.15 }
+                v.lens = rakt.spatial.projection(cam,192,108)
+                v.lens.far_m = .Some(20.0)
+                if pose == 3 { v.lens.shift_x = -0.15 }
+                if pose == 4 { v.lens.far_m = .Some(4.0) }
+            }
+            for pass in [0.0f64,1.0] {
+                if !chunk_pair(mut g,v,pass) { return "mismatch_$pose-$i" }
+                pairs += 1
+            }
+        }
+    }
+    let motion = rakt.mac.resident_stats(g).uploaded_bytes-start.uploaded_bytes
+    let post = keys[1]
+    let bad = box_mesh(boxes[1])
+    bad.indices.set(0,255)
+    if !(rakt.mac.upload_chunk(mut g,bad,.Some(post)) is .Err("invalid_indexed_mesh")) { return "invalid_update" }
+    let .Ok(kept) = rakt.mac.capture_chunks(mut g,chunk_view(1),0.0) else { return "kept" }
+    if kept.png.view_of() != images[1].view_of() { return "corrupt" }
+    // Negative control. Remove both contributions missing from the camera list.
+    if !rakt.mac.remove_chunk(mut g,post) || !rakt.mac.remove_chunk(mut g,keys[3]) { return "retire" }
+    for i in 0u64..4 {
+        let .Ok(cam_only) = rakt.mac.capture_chunks(mut g,chunk_view(i),0.0) else { return "camera_only" }
+        if (cam_only.png.view_of() == images[i].view_of()) != (i == 0) { return "missing_contributor_$i" }
+    }
+    let .Ok(caster) = rakt.mac.upload_chunk(mut g,box_mesh(boxes[3]),.None) else { return "caster" }
+    let .Ok(fresh) = rakt.mac.upload_chunk(mut g,box_mesh(boxes[1]),.None) else { return "post" }
+    if fresh.slot != post.slot || fresh == post || rakt.mac.remove_chunk(mut g,post) ||
+       !(rakt.mac.upload_chunk(mut g,box_mesh(boxes[3]),.Some(post)) is .Err("stale_chunk")) { return "stale" }
+    let .Ok(restored) = rakt.mac.capture_chunks(mut g,chunk_view(1),0.0) else { return "restore" }
+    if restored.png.view_of() != images[1].view_of() { return "restored_image" }
+    let before = rakt.mac.resident_stats(g)
+    let moved = boxes[1]
+    moved.low.y = 0.5
+    moved.high.y = 1.75
+    moved.low.x += 2.0
+    moved.high.x += 2.0
+    let .Ok(same) = rakt.mac.upload_chunk(mut g,box_mesh(moved),.Some(fresh)) else { return "replace" }
+    let delta = rakt.mac.resident_stats(g).uploaded_bytes-before.uploaded_bytes
+    if same != fresh || rakt.mac.resident_bounds(g,caster) is .None { return "preserve" }
+    let .Ok(changed) = rakt.mac.capture_chunks(mut g,chunk_view(2),0.0) else { return "changed" }
+    if changed.png.view_of() == images[2].view_of() || !chunk_pair(mut g,chunk_view(2),0.0) { return "moved" }
+    // Above-water pixels must match a post physically cut at the new height.
+    moved.low.y = 1.0
+    if rakt.mac.upload_chunk(mut g,box_mesh(moved),.Some(fresh)) is .Err(_) { return "trim" }
+    let .Ok(trim) = rakt.mac.capture_chunks(mut g,chunk_view(2),0.0) else { return "trim_draw" }
+    if trim.png.view_of() != changed.png.view_of() { return "clip" }
+    if motion != 0 || delta != 528 || start.resident_bytes != 2640 { return "accounting" }
+    "{\"ok\":true,\"pairs\":$pairs,\"views\":${std.json.encode(lists)},\"motion_bytes\":$motion,\"replacement_bytes\":$delta,\"peak_bytes\":${before.peak_bytes},\"camera_only_mismatches\":3,\"clip\":true,\"restored\":true}"
+}

@@ -39,7 +39,18 @@ Expected output
 
 For each plane the test checks the corner furthest along the inward normal. A box is rejected if even this corner is outside. Contact and straddling boxes survive. Some objects near frustum corners may survive all planes without actually entering the frustum.
 
-This CPU fixture measures candidate IDs. Occlusion, GPU-resident chunks, triangle clipping, rendered ID parity against an unculled reference and the 30-second timing path remain open in [#12](https://github.com/notakshayp/rakt/issues/12).
+## Resident chunks
+
+Run `blood run prism.chunks` in the exported consumer above. The [portable route](../examples/consumer/prism/chunks.blood) checks the same four lists, then tests 90 camera poses against the original bounds for the camera and two reflectors. The 270 queries select 384 draws. Geometry payloads total 2,640 bytes initially, zero during motion and 528 for one replacement.
+
+1. Open an indexed renderer with a caller shader. Use `rakt.mac.upload_chunk(mut g,mesh,.None)` for each world-space indexed mesh. Keep the returned handle within that renderer's lifetime. Replacing with `.Some(handle)` preserves the handle and draw order. Failed updates leave the old buffers intact.
+2. Use `resident_bounds` and `resident_stats` for bounds and geometry accounting. The peak counts live mesh payloads only. It excludes transient replacement buffers, textures, uniforms and driver overhead. The bounds ID is the handle serial. Shaders still receive the game’s vertex IDs.
+3. Pass a `rakt.spatial.ChunkView` with the target-sized lens to `capture_chunks` or `present_chunks`. Use a different light lens for shadows and set `water_y` for each reflected view. Each call returns the submitted handles and index counts. Capture also returns PNG bytes. Presentation needs an attached layer. Both wait for completion.
+4. Use `remove_chunk` to retire one handle. A reused slot receives a new serial. Call `shutdown` to free all remaining buffers.
+
+The [example shader](../examples/consumer/prism/chunks.metal) takes six float4 values at vertex slot 1. The first four contain the eye, side, up and forward vectors with time, focal length, winding sign and near distance in their last lanes. The fifth gives the two lens shifts, horizontal half extent and far distance (zero disables it). The sixth supplies water height and clip sign. The reflected basis is already applied. The shader clips intersecting triangles. This example draws both faces.
+
+Run `blood run rakt.bench -- --metal` on an Apple Silicon desktop. The [offscreen test](../examples/consumer/prism/chunks_gpu.blood) compares the selected and unculled draws for five poses, four views and two outputs (object ID and quantized reverse depth). It checks two target sizes, stale handles, rejected replacement, restoration and clipping against a physically trimmed post. Removing everything outside the camera must change three views. These are independent passes. Compositing and the 30-second presentation comparison remain separate work for [#12](https://github.com/notakshayp/rakt/issues/12).
 
 ## Occlusion after the opaque pass
 
