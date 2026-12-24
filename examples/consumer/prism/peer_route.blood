@@ -1,0 +1,138 @@
+namespace prism
+
+priv struct Transit { due:u64, to_host:bool, packet:str }
+
+@derive(Copy, std.Json)
+priv struct LinkStats {
+    inputs:u64 = 0
+    applied:u64 = 0
+    immediate:u64 = 0
+    hidden:u64 = 0
+    interpolated:u64 = 0
+    stale:u64 = 0
+    dropped:u64 = 0
+    packets:u64 = 0
+    correction:u64 = 0
+    bytes:u64 = 0
+    peak_bytes:u64 = 0
+    max_pending:u64 = 0
+    predicted:i64 = 0
+    replay:i64 = 0
+    authoritative:i64 = 0
+}
+
+priv struct Link {
+    peer:u64
+    host:rakt.netplay.Authority
+    player:rakt.netplay.Client
+    flight:Vec<Transit> = []
+    peak:u64 = 0
+    stats:LinkStats = .{}
+}
+
+priv fn connect_player(id:u64,x:i64) -> Option<Link> {
+    let stream = rakt.netplay.authority(.{id:id,x:x}) ?? return .None
+    let client = rakt.netplay.client(id,1) ?? return .None
+    .Some(.{peer:id,host:move stream,player:move client,stats:.{replay:x}})
+}
+
+priv fn arena_step(x:i64,v:i64) -> i64 {
+    let next = x+v
+    if next > 36 { return 36 }
+    if next < -36 { return -36 }
+    next
+}
+
+priv fn send_link(mut l:Link,t:u64,to_host:bool,packet:str) {
+    l.stats.bytes += packet.len()
+    l.peak += packet.len()
+    l.stats.packets += 1
+    let salt:u64 = if to_host { 1 } else { 4 }
+    let serial = t*11+l.peer*7+salt
+    if t <= 170 && (serial%7 == 0 || (l.peer == 1 && t >= 62 && t <= 67)) {
+        l.stats.dropped += 1
+        return
+    }
+    let delay = if t > 170 { 1u64 } else { 1+serial%5 }
+    l.flight.push(.{due:t+delay,to_host:to_host,packet:packet.clone()})
+}
+
+priv fn deliver_link(mut l:Link,t:u64) -> bool {
+    let waiting:Vec<Transit> = []
+    for msg in l.flight {
+        if msg.due > t { waiting.push(.{due:msg.due,to_host:msg.to_host,packet:msg.packet.clone()}); continue }
+        if msg.to_host {
+            let result = rakt.netplay.receive(mut l.host,l.peer,t,msg.packet,|x,v| { arena_step(x,v) })
+            if result is .Ok(batch) {
+                if batch.count == 0 || batch.count > 8 || batch.first != l.stats.applied+1 { return false }
+                l.stats.applied += batch.count
+            } else { l.stats.stale += 1 }
+        } else {
+            let applied = rakt.netplay.correct(mut l.player,msg.packet)
+            if applied is .Ok(delta) {
+                if delta > l.stats.correction { l.stats.correction = delta }
+                if rakt.netplay.nearby(l.player) is .None { l.stats.hidden += 1 }
+                if rakt.netplay.interpolate(l.player,0.5) is .Some(_) { l.stats.interpolated += 1 }
+            } else { l.stats.stale += 1 }
+        }
+    }
+    l.flight = move waiting
+    true
+}
+
+priv fn player_frame(mut l:Link,t:u64,other:Option<rakt.netplay.Unit>) -> bool {
+    if l.stats.inputs < 120 && ((l.peer == 1 && t > 6 && (t < 65 || t > 74)) || (l.peer == 2 && t > 22)) {
+        let sign:i64 = if l.peer == 1 { 1 } else { -1 }
+        let move_by = if l.stats.inputs%96 < 48 { 2*sign } else { -2*sign }
+        let x = rakt.netplay.predicted(l.player)
+        if !rakt.netplay.predict(mut l.player,move_by) { return false }
+        l.stats.inputs += 1
+        l.stats.replay = arena_step(l.stats.replay,move_by)
+        if rakt.netplay.predicted(l.player) == x+move_by { l.stats.immediate += 1 }
+    }
+    if rakt.netplay.input_packet(mut l.player,t) is .Some(packet) { send_link(mut l,t,true,packet) }
+    let snap = rakt.netplay.snapshot(mut l.host,t,other,42) ?? return false
+    send_link(mut l,t,false,snap)
+    let depth = rakt.netplay.pending(l.player)
+    if depth > l.stats.max_pending { l.stats.max_pending = depth }
+    if l.peak > l.stats.peak_bytes { l.stats.peak_bytes = l.peak }
+    if l.peak > 512 || l.flight.len() > 10 { return false }
+    l.peak = 0
+    true
+}
+
+priv fn finish_link(mut l:Link) -> bool {
+    l.stats.predicted = rakt.netplay.predicted(l.player)
+    l.stats.authoritative = rakt.netplay.actor(l.host).x
+    let s = l.stats
+    s.inputs == 120 && s.applied == s.inputs && s.immediate == s.inputs &&
+    s.predicted == s.replay && s.authoritative == s.replay && s.max_pending <= 64 &&
+    rakt.netplay.pending(l.player) == 0 && s.hidden > 0 && s.interpolated > 0 &&
+    s.stale > 0 && s.dropped > 0 && s.correction > 0 && s.peak_bytes <= 512
+}
+
+priv fn play_links() -> str {
+    let a = connect_player(1,-32) ?? return ""
+    let b = connect_player(2,32) ?? return ""
+    for t in 1u64..201 {
+        if t == 65 {
+            let epoch = rakt.netplay.renew(mut a.host) ?? return ""
+            if !rakt.netplay.reconnect(mut a.player,epoch) { return "" }
+        }
+        if !deliver_link(mut a,t) || !deliver_link(mut b,t) { return "" }
+        let peer:Option<rakt.netplay.Unit> = if t >= 17 { .Some(rakt.netplay.actor(b.host)) } else { .None }
+        if !player_frame(mut a,t,peer) { return "" }
+        if t >= 17 && !player_frame(mut b,t,.Some(rakt.netplay.actor(a.host))) { return "" }
+    }
+    let ok = finish_link(mut a) && finish_link(mut b)
+    let bytes = a.stats.bytes+b.stats.bytes
+    "{\"ok\":$ok,\"ticks\":200,\"join\":17,\"reconnect\":65,\"bytes\":$bytes,\"first\":${std.json.encode(a.stats)},\"second\":${std.json.encode(b.stats)}}"
+}
+
+pub fn peer_route() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.SystemStdio } {
+        let log = play_links()
+        std.sys.Stdio.write_out("$log\n") ?? return 3
+        if log.starts_with("{\"ok\":true") { 0 } else { 1 }
+    }
+}
