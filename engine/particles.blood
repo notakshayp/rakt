@@ -1,0 +1,250 @@
+namespace rakt.particles
+
+/// Fixed integer pixels and ticks. Y points up. Each effect emits sprites
+/// (0), a planar mesh (1), one-step trails (2) or tapered ribbons (3).
+@derive(Copy,std.Json)
+pub struct Effect {
+    pub seed:u32
+    pub kind:u32
+    pub x:i64
+    pub y:i64
+    pub spread:u32
+    pub vx:i64
+    pub vy:i64
+    pub jitter:u32
+    pub ax:i64 = 0
+    pub ay:i64 = -1
+    pub floor_y:i64
+    pub life:u32
+    pub radius:u32
+    pub priority:u32
+    pub color:u32
+    pub gameplay:bool = true
+}
+
+@derive(Copy,std.Json)
+pub struct Limits {
+    pub slots:u64
+    pub bursts:u64
+    pub page:u64
+}
+
+@derive(Copy,std.Json)
+pub struct Counters {
+    pub tick:u64 = 0
+    pub live:u64 = 0
+    pub peak:u64 = 0
+    pub slots:u64 = 0
+    pub queued:u64 = 0
+    pub accepted:u64 = 0
+    pub created:u64 = 0
+    pub reused:u64 = 0
+    pub burst_overflow:u64 = 0
+    pub pool_overflow:u64 = 0
+    pub rejected:u64 = 0
+    pub collisions:u64 = 0
+    pub expired:u64 = 0
+    pub pending:u64 = 0
+    pub backpressure:u64 = 0
+    pub emitted_events:u64 = 0
+    pub delivered:u64 = 0
+    pub dropped_events:u64 = 0
+    pub peak_pending:u64 = 0
+}
+
+@derive(Copy)
+priv struct Seed { id:u32, effect:u32, born:u32, life:u32 }
+
+@derive(Copy)
+priv struct Burst { effect:u32, count:u64 }
+
+/// No graphics context owns gameplay state. Slot records live until reuse.
+/// The impact spool holds at most one terminal collision per resident slot.
+pub struct System {
+    limits:Limits
+    effects:Vec<Effect>
+    queue:Vec<Burst>
+    seeds:Vec<Seed>
+    active:Vec<u32>
+    free:Vec<u32>
+    hits:Vec<u32>
+    cursor:u64 = 0
+    stats:Counters = .{}
+}
+
+pub fn counters(s:System) -> Counters { s.stats }
+
+priv fn valid_effect(e:Effect) -> bool {
+    e.kind < 4 && e.x >= -8192 && e.x <= 8192 && e.y >= -8192 && e.y <= 8192 &&
+    e.spread <= 512 && e.floor_y >= -9216 && e.floor_y < e.y-e.spread.to_i64() &&
+    e.vx >= -8 && e.vx <= 8 && e.vy >= -8 && e.vy <= 8 && e.jitter <= 4 &&
+    e.ax >= -1 && e.ax <= 1 && e.ay >= -1 && e.ay <= 0 && e.life >= 1 && e.life <= 32 &&
+    e.radius > 0 && e.radius <= 8 && e.priority <= 1000 && e.color <= 0xffffff
+}
+
+pub fn create(l:Limits,move effects:Vec<Effect>) -> Result<System,str> {
+    if l.slots == 0 || l.slots > 1000000 || l.bursts == 0 || l.bursts > 65536 ||
+       l.page == 0 || l.page > 65536 || effects.is_empty() || effects.len() > 65536 {
+        return .Err("particle_limits")
+    }
+    for e in effects { if !valid_effect(e) { return .Err("particle_effect") } }
+    .Ok(.{limits:l,effects:move effects,queue:Vec.with_capacity<Burst>(l.bursts),
+        seeds:Vec.with_capacity<Seed>(l.slots),active:Vec.with_capacity<u32>(l.slots),
+        free:Vec.with_capacity<u32>(l.slots),hits:Vec.with_capacity<u32>(l.slots)})
+}
+
+/// Reserve a complete burst or return it to the caller. Neither an
+/// overflowing queue nor a pool shortage silently accepts a partial burst.
+pub fn enqueue(mut s:System,effect:u64,count:u64) -> str {
+    if effect >= s.effects.len() || count == 0 || count > 1000000 { return "particle_request" }
+    if s.queue.len() >= s.limits.bursts {
+        s.stats.burst_overflow += 1
+        s.stats.rejected += count
+        return "burst_full"
+    }
+    if count+s.stats.queued+s.stats.live > s.limits.slots {
+        s.stats.pool_overflow += 1
+        s.stats.rejected += count
+        return "pool_full"
+    }
+    if s.stats.accepted+count > 0xffffffff { return "particle_ids" }
+    s.queue.push(.{effect:effect.to_u32(),count:count})
+    s.stats.queued += count
+    s.stats.accepted += count
+    ""
+}
+
+priv fn busy(mut s:System) -> bool {
+    if s.stats.pending == 0 { return false }
+    s.stats.backpressure += 1
+    true
+}
+
+pub fn publish(mut s:System) -> str {
+    if busy(mut s) { return "events_pending" }
+    if s.queue.is_empty() { return "" }
+    for b in s.queue {
+        for _ in 0..b.count {
+            s.stats.created += 1
+            let a = Seed {id:s.stats.created.to_u32(),effect:b.effect,born:s.stats.tick.to_u32(),
+                life:s.effects[b.effect.to_u64()].life}
+            let slot = s.seeds.len()
+            if !s.free.is_empty() {
+                let last = s.free.len()-1
+                slot = s.free[last].to_u64()
+                s.free.truncate(last)
+                s.seeds[slot] = a
+                s.stats.reused += 1
+            } else { s.seeds.push(a) }
+            s.active.push(slot.to_u32())
+        }
+    }
+    s.queue.truncate(0)
+    s.stats.queued = 0
+    s.stats.live = s.active.len()
+    s.stats.slots = s.seeds.len()
+    s.stats.peak = std.num.max(s.stats.peak,s.stats.live)
+    ""
+}
+
+@derive(Copy,std.Json)
+pub struct Point { pub x:i64, pub y:i64 }
+
+/// A specified wrapping 32-bit recurrence shared by Blood and Metal.
+priv fn roll(n:u64) -> u64 {
+    let a = (n+2654435769)&0xffffffff
+    let b = ((a^(a>>16))*2246822507)&0xffffffff
+    let c = ((b^(b>>13))*3266489909)&0xffffffff
+    c^(c>>16)
+}
+priv fn signed_sample(n:u64,width:u32) -> i64 {
+    (n%(width.to_u64()*2+1)).to_i64()-width.to_i64()
+}
+
+@derive(Copy)
+priv struct Path { x:i64, y:i64, vx:i64, vy:i64, rank:u64 }
+
+priv fn path(a:Seed,e:Effect) -> Path {
+    let r = roll(a.id.to_u64()^e.seed.to_u64())
+    let h = roll(r)
+    let j = roll(h)
+    let k = roll(j)
+    .{x:e.x+signed_sample(r,e.spread),y:e.y+signed_sample(h,e.spread),
+        vx:e.vx+signed_sample(j,e.jitter),vy:e.vy+signed_sample(k,e.jitter),rank:roll(k)%1000}
+}
+
+priv fn at(p:Path,e:Effect,t:i64) -> Point {
+    let k = (t*(t-1))/2
+    .{x:p.x+t*p.vx+k*e.ax,y:p.y+t*p.vy+k*e.ay}
+}
+
+/// Resolve the terminal sweep before retiring an expired particle.
+/// Acceleration never points upward. A ground crossing cannot reverse.
+pub fn advance(mut s:System) -> str {
+    if busy(mut s) { return "events_pending" }
+    if !s.queue.is_empty() { return "publish_first" }
+    if s.stats.tick == 0xffffffff { return "particle_clock" }
+    s.stats.tick += 1
+    let kept:u64 = 0
+    let n = s.active.len()
+    for i in 0..n {
+        let slot = s.active[i]
+        let a = s.seeds[slot.to_u64()]
+        let t = s.stats.tick-a.born.to_u64()
+        let e = s.effects[a.effect.to_u64()]
+        let q = at(path(a,e),e,t.to_i64())
+        if q.y <= e.floor_y {
+            s.stats.collisions += 1
+            if e.gameplay {
+                s.hits.push(slot)
+                s.stats.emitted_events += 1
+            }
+        } else if t >= a.life.to_u64() {
+            s.stats.expired += 1
+        } else {
+            s.active[kept] = slot
+            kept += 1
+            continue
+        }
+        s.free.push(slot)
+    }
+    s.active.truncate(kept)
+    s.stats.live = kept
+    s.stats.pending = s.hits.len()
+    s.stats.peak_pending = std.num.max(s.stats.peak_pending,s.stats.pending)
+    ""
+}
+
+@derive(Copy,std.Json)
+pub struct Impact {
+    pub id:u32
+    pub effect:u32
+    pub tick:u64
+    pub x:f64
+    pub y:i64
+}
+
+/// Page through all terminal contacts. Until the last page has been read
+/// the simulation refuses to advance or overwrite the retained seed slots.
+pub fn drain(mut s:System) -> Vec<Impact> {
+    let count = std.num.min(s.limits.page,s.stats.pending)
+    let out = Vec.with_capacity<Impact>(count)
+    for i in s.cursor..(s.cursor+count) {
+        let a = s.seeds[s.hits[i].to_u64()]
+        let e = s.effects[a.effect.to_u64()]
+        let p = path(a,e)
+        let age = (s.stats.tick-a.born.to_u64()).to_i64()
+        let x = at(p,e,age-1)
+        let y = at(p,e,age)
+        let u = (x.y-e.floor_y).to_f64()/(x.y-y.y).to_f64()
+        out.push(.{id:a.id,effect:a.effect,tick:s.stats.tick,x:x.x.to_f64()+u*(y.x-x.x).to_f64(),y:e.floor_y})
+    }
+    s.stats.delivered += count
+    s.stats.pending -= count
+    s.cursor += count
+    if s.stats.pending == 0 {
+        s.cursor = 0
+        s.hits.truncate(0)
+    }
+    out
+}
