@@ -1,0 +1,94 @@
+namespace ridge_metal
+
+priv fn capture(path:str,f:rakt.mac.WorldFrame) -> bool needs { std.sys.Fs } {
+    let png = rakt.mac.world_png(f) ?? return false
+    std.sys.Fs.write_atomic(path,png.view_of()) ?? return false
+    true
+}
+
+priv fn before(mut d:rakt.world_project.Device,src:rakt.world_project.Spec,cameras:[rakt.spatial.Camera],out:str) -> bool
+    needs { std.sys.Fs,rakt.mac.Cocoa } {
+    let .Ok(w) = rakt.world_project.generate(src) else { return false }
+    let g = rakt.world_project.geometry(w) ?? return false
+    if !rakt.world_project.upload(mut d,g) { return false }
+    for i in [5u64,17u64] {
+        let image = rakt.world_project.draw(mut d,w,g,cameras[i],0) ?? return false
+        if !capture("$out/before-$i.png",image) { return false }
+    }
+    true
+}
+
+priv fn verify(mut d:rakt.world_project.Device,w:rakt.world_project.World,g:rakt.world_project.Geometry,
+    cameras:[rakt.spatial.Camera],choice:rakt.world_project.Choice,out:str) -> Option<u64>
+    needs { std.sys.Fs,rakt.mac.Cocoa } {
+    let file = "$out/selection.json"
+    std.sys.Fs.write_atomic(file,std.json.encode(choice)) ?? return .None
+    let saved = std.json.decode<rakt.world_project.Choice>(yard.ridge_text(file) ?? return .None) ?? return .None
+    if std.json.encode(choice) != std.json.encode(saved) { return .None }
+    let best = rakt.world_project.apply(w,saved,0,false) ?? return .None
+    let prior = rakt.world_project.apply(w,saved,best,true) ?? return .None
+    if prior != 0 { return .None }
+    let matches = 0u64
+    for i in 0..cameras.len() {
+        let selected = rakt.world_project.draw(mut d,w,g,cameras[i],best) ?? return .None
+        let restored = rakt.world_project.draw(mut d,w,g,cameras[i],prior) ?? return .None
+        if selected.bgra.view_of() == restored.bgra.view_of() { matches += 1 }
+        if i == 5 || i == 17 {
+            if !capture("$out/full-$i.png",restored) || !capture("$out/after-$i.png",selected) { return .None }
+        }
+    }
+    .Some(matches)
+}
+
+priv fn fly(mut d:rakt.world_project.Device,w:rakt.world_project.World,g:rakt.world_project.Geometry,
+    level:u64,keys:str,file:str) -> Option<str> needs { std.sys.Fs,rakt.mac.Cocoa } {
+    let p = yard.steer(keys) ?? return .None
+    let f = rakt.world_project.draw(mut d,w,g,p.camera,level) ?? return .None
+    if !capture(file,f) { return .None }
+    let hash = std.enc.hex_32(std.hash.blake3(f.bgra.view_of()))
+    .Some("{\"x\":${p.x},\"z\":${p.z},\"found\":${std.json.encode(p.found)},\"bgra\":${std.json.encode(hash)}}")
+}
+
+priv fn route(resources:str,out:str) -> Result<str,str> needs { std.sys.Fs,std.sys.Process,rakt.mac.Cocoa } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let spec = std.json.decode<rakt.world_project.Spec>(yard.ridge_text("$resources/ridge.json") ?? return .Err("source")) ?? return .Err("spec")
+    let edit = std.json.decode<rakt.world_project.Edit>(yard.ridge_text("$resources/clearing.json") ?? return .Err("edit")) ?? return .Err("change")
+    let edited = rakt.world_project.edit(spec,edit) ?? return .Err("project")
+    let shader = yard.ridge_text("$resources/world_project.metal") ?? return .Err("shader")
+    let controls = yard.ridge_text("$resources/controls.txt") ?? return .Err("controls")
+    let d = rakt.world_project.Device {}
+    defer rakt.world_project.stop(mut d)
+    let reason = rakt.world_project.start(mut d,shader,1920,1080)
+    if !reason.is_empty() { return .Err(reason.clone()) }
+    let poses = yard.flights()
+    if !before(mut d,spec,poses.view_of(),out) { return .Err("original") }
+    let .Ok(w) = rakt.world_project.generate(edited) else { return .Err("terrain") }
+    let mesh = rakt.world_project.geometry(w) ?? return .Err("geometry")
+    let measured = rakt.world_project.tune_device(mut d,w,mesh,edited,poses.view_of()) ?? return .Err("measure")
+    let matches = verify(mut d,w,mesh,poses.view_of(),measured.comparison.choice,out) ?? return .Err("verify")
+    let best = measured.comparison.choice.best
+    let miss = fly(mut d,w,mesh,best,"W","$out/miss.png") ?? return .Err("miss")
+    let hit = fly(mut d,w,mesh,best,controls.trim(),"$out/flight.png") ?? return .Err("fly")
+    let route_hash = yard.route_id(poses)
+    .Ok("{\"measured\":${std.json.encode(measured)},\"route\":${std.json.encode(route_hash)},\"matches\":$matches,\"miss\":$miss,\"hit\":$hit}")
+}
+
+pub fn main() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Process } {
+    let .Some(bytes) = std.os.argv0_bytes() else { return 2 }
+    let bin = std.path.parent(bytes.to_str() ?? return 2) ?? return 2
+    let contents = std.path.parent(bin) ?? return 2
+    let app = std.path.parent(contents) ?? return 2
+    let base = std.path.parent(app) ?? return 2
+    let dir = "$base/Ridge-results"
+    std.sys.Fs.make_dir_all(dir) ?? return 3
+    let result = provide { rakt.mac.Cocoa } { route("$contents/Resources",dir) }
+    if result is .Err(error) {
+        let body = "{\"error\":${std.json.encode(error)}}"
+        std.sys.Fs.write_atomic("$dir/result.json",body) ?? return 3
+        return 1
+    }
+    let .Ok(log) = result else { return 1 }
+    std.sys.Fs.write_atomic("$dir/result.json",log) ?? return 3
+    0
+}
