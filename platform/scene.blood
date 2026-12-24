@@ -198,3 +198,208 @@ test "resident cutout table shifts with the selected mip suffix and excludes rou
     assert std.bytes.load_u32_le(b,16) == 5 && std.bytes.load_u32_le(b,20) == 1
     assert std.bytes.load_u32_le(b,24) == 2 && std.bytes.load_u32_le(b,28) == 0x2d7
 }
+
+/// One independently sized, double-buffered chain for a camera, mirror or
+/// other temporal view. Textures never cross between views.
+pub struct Temporal {
+    renderer:Renderer = .{}
+    source:u64 = 0
+    resolve:u64 = 0
+    output:u64 = 0
+    current:Surface = .{}
+    prior:Surface = .{}
+    next:Surface = .{}
+    last:Option<rakt.temporal.Pass> = .None
+}
+
+pub fn close_temporal(mut t:Temporal) needs { Cocoa } {
+    release_surface(t.current)
+    release_surface(t.prior)
+    release_surface(t.next)
+    drop_object(t.source)
+    drop_object(t.resolve)
+    drop_object(t.output)
+    shutdown(mut t.renderer)
+    t = .{}
+}
+
+priv fn second_attachment(descriptor:u64) -> u64 needs { Cocoa } {
+    let list = Cocoa.send(descriptor,Cocoa.sel(c"colorAttachments"))
+    Cocoa.one(list,Cocoa.sel(c"objectAtIndexedSubscript:"),1)
+}
+
+priv fn temporal_pipeline(device:u64,lib:u64,name:std.ffi.CStr,display:bool) -> u64 needs { Cocoa } {
+    let fn_name = Cocoa.sel(c"newFunctionWithName:")
+    let vertex = Cocoa.one(lib,fn_name,string(c"raktScreen"))
+    let pixel = Cocoa.one(lib,fn_name,string(name))
+    defer drop_object(vertex)
+    defer drop_object(pixel)
+    if vertex == 0 || pixel == 0 { return 0 }
+    let d = Cocoa.send(alloc(c"MTLRenderPipelineDescriptor"),Cocoa.sel(c"init"))
+    defer drop_object(d)
+    let _ = Cocoa.one(d,Cocoa.sel(c"setVertexFunction:"),vertex)
+    let _ = Cocoa.one(d,Cocoa.sel(c"setFragmentFunction:"),pixel)
+    let format = Cocoa.sel(c"setPixelFormat:")
+    // MTLPixelFormatRGBA16Float = 115. Output is BGRA8Unorm.
+    let _ = Cocoa.one(attachment(d),format,if display { 80 } else { 115 })
+    if !display { let _ = Cocoa.one(second_attachment(d),format,115) }
+    Cocoa.two(device,Cocoa.sel(c"newRenderPipelineStateWithDescriptor:error:"),d,0)
+}
+
+/// Supply the engine's temporal.metal and a trusted game shader implementing
+/// gameSample. Call close_temporal on every exit, including setup errors.
+pub fn open_temporal(mut t:Temporal,engine:str,game:str) -> str needs { Cocoa } {
+    if t.renderer.device != 0 { return "already_initialized" }
+    if engine.is_empty() || game.is_empty() { return "temporal_source" }
+    let device = Cocoa.default_gpu()
+    if device == 0 { return "no_metal_device" }
+    t.renderer.device = device
+    t.renderer.profile = true
+    t.renderer.queue = Cocoa.send(device,Cocoa.sel(c"newCommandQueue"))
+    if t.renderer.queue == 0 { return "command_queue" }
+    let src = native_text("$engine\n$game")
+    defer drop_object(src)
+    let lib = Cocoa.three(device,Cocoa.sel(c"newLibraryWithSource:options:error:"),src,0,0)
+    if lib == 0 { return "temporal_shader" }
+    defer drop_object(lib)
+    t.source = temporal_pipeline(device,lib,c"raktSample",false)
+    t.resolve = temporal_pipeline(device,lib,c"raktResolve",false)
+    t.output = temporal_pipeline(device,lib,c"raktOutput",true)
+    if t.source == 0 || t.resolve == 0 || t.output == 0 { return "temporal_pipeline" }
+    ""
+}
+
+pub fn temporal_window(mut t:Temporal,title:str) -> str needs { Cocoa } {
+    if t.output == 0 || t.renderer.scene_window != 0 { return "temporal_window" }
+    t.renderer.scene_window = make_window(title)
+    if t.renderer.scene_window == 0 { return "no_window" }
+    if !install(mut t.renderer,window_view(t.renderer.scene_window)) { return "no_layer" }
+    ""
+}
+
+/// Both slots are color attachments. The second stores motion and depth.
+priv fn temporal_pair(device:u64,size:rakt.spatial.Raster) -> Surface needs { Cocoa } {
+    .{width:size.width,height:size.height,color:texture(device,115,size.width,size.height,false),
+      depth:texture(device,115,size.width,size.height,false)}
+}
+
+priv fn histories(mut t:Temporal,p:rakt.temporal.Pass) -> bool needs { Cocoa } {
+    let side:u64 = if p.native { 1 } else { 2 }
+    let sheet = rakt.spatial.Raster {width:p.internal.width*side,height:p.internal.height*side}
+    if t.current.width == sheet.width && t.current.height == sheet.height &&
+       t.prior.width == p.output.width && t.prior.height == p.output.height { return true }
+    let now = temporal_pair(t.renderer.device,sheet)
+    let prior = temporal_pair(t.renderer.device,p.output)
+    let next = temporal_pair(t.renderer.device,p.output)
+    if !complete_target(now) || !complete_target(prior) || !complete_target(next) {
+        release_surface(now)
+        release_surface(prior)
+        release_surface(next)
+        return false
+    }
+    release_surface(t.current)
+    release_surface(t.prior)
+    release_surface(t.next)
+    t.current = now
+    t.prior = prior
+    t.next = next
+    t.last = .None
+    true
+}
+
+priv fn temporal_encode(cmd:u64,pipeline:u64,output:Surface,controls:u64,scene:u64,textures:Vec<u64>) -> bool needs { Cocoa } {
+    let d = pass_for(output.color,0)
+    if output.depth != 0 {
+        let data = second_attachment(d)
+        let _ = Cocoa.one(data,Cocoa.sel(c"setTexture:"),output.depth)
+        let _ = Cocoa.one(data,Cocoa.sel(c"setLoadAction:"),2)
+        let _ = Cocoa.one(data,Cocoa.sel(c"setStoreAction:"),1)
+    }
+    let e = Cocoa.one(cmd,Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),d)
+    if e == 0 { return false }
+    let _ = Cocoa.one(e,Cocoa.sel(c"setRenderPipelineState:"),pipeline)
+    let bind = Cocoa.sel(c"setFragmentBuffer:offset:atIndex:")
+    let _ = Cocoa.three(e,bind,controls,0,0)
+    if scene != 0 { let _ = Cocoa.three(e,bind,scene,0,1) }
+    let slot = Cocoa.sel(c"setFragmentTexture:atIndex:")
+    for i in 0..textures.len() { let _ = Cocoa.two(e,slot,textures[i],i) }
+    let _ = Cocoa.three(e,Cocoa.sel(c"drawPrimitives:vertexStart:vertexCount:"),3,0,3)
+    let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
+    true
+}
+
+pub struct TemporalFrame {
+    pub layout:rakt.temporal.Layout
+    pub gpu_us:Option<u64>
+    /// Captures only. Linear RGB and history confidence in 0xAARRGGBB.
+    pub pixels:Vec<u32> = []
+}
+
+priv fn temporal_words(target:u64,size:rakt.spatial.Raster) -> Option<Vec<u32>> needs { Cocoa } {
+    let pixels = Vec.with_capacity<u32>(size.width*size.height)
+    let row = std.bytes.Bytes.new()
+    row.resize(size.width*4,0)
+    for y in 0..size.height {
+        if !scanline(target,mut row,y) { return .None }
+        let bytes = row.view_of()
+        for x in 0..size.width { pixels.push(std.bytes.load_u32_le(bytes,x*4)) }
+    }
+    .Some(move pixels)
+}
+
+/// Provide one or more float4 records for the game shader. The ordinary live
+/// path presents directly, with no readback. A capture advances the same chain.
+pub fn draw_temporal(mut t:Temporal,p:rakt.temporal.Pass,scene:std.bytes.Bytes,live:bool) -> Result<TemporalFrame,str> needs { Cocoa } {
+    if t.output == 0 || t.source == 0 || t.resolve == 0 { return .Err("temporal_not_ready") }
+    if pending_indexed(t.renderer) != 0 { return .Err("frames_pending") }
+    if scene.len() == 0 || scene.len()%16 != 0 || scene.len() > 65536 { return .Err("temporal_uniforms") }
+    let .Some(layout) = rakt.temporal.layout(p,t.last) else { return .Err("temporal_layout") }
+    let pool = Cocoa.pool()
+    defer Cocoa.drain(pool)
+    let w = p.output.width
+    let h = p.output.height
+    if live {
+        if t.renderer.scene_window == 0 || t.renderer.layer == 0 { return .Err("temporal_no_window") }
+        if !poll_window(t.renderer.scene_window) { return .Err("closed") }
+        if !resize(mut t.renderer,w,h) { return .Err("temporal_resize") }
+    }
+    if !histories(mut t,p) { return .Err("temporal_targets") }
+    let bytes = std.bytes.Bytes.new()
+    vector(mut bytes,rakt.spatial.v(p.internal.width.to_f64(),p.internal.height.to_f64(),w.to_f64()),h.to_f64())
+    vector(mut bytes,rakt.spatial.v(layout.jitter_x,layout.jitter_y,layout.taps.to_f64()),if layout.reset { 1.0 } else { 0.0 })
+    let constants = buffer(t.renderer.device,bytes)
+    let input = buffer(t.renderer.device,scene)
+    defer drop_object(constants)
+    defer drop_object(input)
+    if constants == 0 || input == 0 { return .Err("temporal_buffer") }
+    let cmd = Cocoa.send(t.renderer.queue,Cocoa.sel(c"commandBuffer"))
+    if cmd == 0 { return .Err("command_buffer") }
+    if !temporal_encode(cmd,t.source,t.current,constants,input,[]) ||
+       !temporal_encode(cmd,t.resolve,t.next,constants,0,[t.current.color,t.current.depth,t.prior.color,t.prior.depth]) {
+        return .Err("temporal_encoder")
+    }
+    let drawable = 0u64
+    if live {
+        let _ = Cocoa.one(t.renderer.view,Cocoa.sel(c"setHidden:"),0)
+        drawable = Cocoa.send(t.renderer.layer,Cocoa.sel(c"nextDrawable"))
+        if drawable == 0 { return .Err("drawable") }
+    }
+    let target = if live { Cocoa.send(drawable,Cocoa.sel(c"texture")) } else { texture(t.renderer.device,80,w,h,true) }
+    defer { if !live { drop_object(target) } }
+    if target == 0 || Cocoa.send(target,Cocoa.sel(c"width")) != w || Cocoa.send(target,Cocoa.sel(c"height")) != h {
+        return .Err("temporal_output")
+    }
+    if !temporal_encode(cmd,t.output,.{color:target},constants,0,[t.next.color]) { return .Err("temporal_output_encoder") }
+    let error = submit(mut t.renderer,cmd,drawable)
+    if !error.is_empty() { return .Err(move error) }
+    let saved = t.prior
+    t.prior = t.next
+    t.next = saved
+    t.last = .Some(p)
+    let result = TemporalFrame {layout:layout,gpu_us:if t.renderer.last_gpu_us == 0 { .None } else { .Some(t.renderer.last_gpu_us) }}
+    if !live {
+        let .Some(pixels) = temporal_words(target,p.output) else { return .Err("temporal_readback") }
+        result.pixels = move pixels
+    }
+    .Ok(move result)
+}
