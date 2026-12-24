@@ -14,6 +14,7 @@ struct SurfaceVertex {
     uint flags [[flat]];
     float2 settings [[flat]];
     uint4 island [[flat]];
+    float3 toEye;
 };
 
 // Surface word high byte: 0x80 mapped, 0x40 alpha-tested, 0x20 reflector.
@@ -30,24 +31,50 @@ vertex SurfaceVertex drawWorld(uint index [[vertex_id]], device const uint4 *mes
     const float3 color = float3((v.w>>16)&255u,(v.w>>8)&255u,v.w&255u)/255.f;
     const uint flags = v.w>>24;
     // upload_chunk validates all references before the mesh becomes resident.
-    const uint4 island = flags == 0xd0u ? islands[(v.w>>18)&63u] : uint4(0u);
-    const float repeatCount = flags == 0xd0u ? float(1u+((v.w>>16)&3u)) : 1.f;
-    return {clip,world,color.yz*repeatCount,cuts,color,flags,c.settings.xy,island};
+    const uint slot = (v.w>>18)&63u;
+    const uint4 island = flags == 0xd0u ? islands[slot] : uint4(slot,0,0,0);
+    const float repeatCount = (flags == 0xd0u || flags == 0x98u) ? float(1u+((v.w>>16)&3u)) : 1.f;
+    return {clip,world,color.yz*repeatCount,cuts,color,flags,c.settings.xy,island,-q};
 }
 
 #ifndef RAKT_MATERIAL
 #define RAKT_MATERIAL(sample, world, flags) (sample)
 #endif
 
+struct SceneMap { float4 albedo, rough, transform, settings; };
+
+static float2 islandUV(float2 uv,float4 rect,float mode) {
+    const float2 local = mode < 0.5f ? saturate(uv) : mode < 1.5f ? fract(uv) :
+                         1.f-abs(fract(uv*0.5f)*2.f-1.f);
+    return rect.xy+local*rect.zw;
+}
+
 fragment float4 recordSurface(SurfaceVertex v [[stage_in]], texture2d<float> mask [[texture(0)]],
-                              texture2d<float> atlas [[texture(1)]]) {
+                              texture2d<float> atlas [[texture(1)]], texture2d<float> rough [[texture(2)]],
+                              device const SceneMap *maps [[buffer(0)]]) {
     constexpr sampler linearMap(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
     constexpr sampler coverage(coord::normalized, address::repeat, filter::nearest, mip_filter::nearest);
-    const bool wet = (v.flags & 32u) != 0;
+    bool wet = (v.flags & 32u) != 0;
     float4 texel = atlas.sample(linearMap,v.uv);
     const float alpha = mask.sample(coverage,v.uv).r;
     const float3 n = cross(dfdx(v.world),dfdy(v.world));
     const float3 normal = n * rsqrt(max(dot(n,n),1.e-20f));
+    const float2 dx = dfdx(v.uv), dy = dfdy(v.uv);
+    if (v.flags == 0x98u) {
+        const SceneMap m = maps[v.island.x];
+        const float2 uv = islandUV(v.uv,m.albedo,m.settings.x);
+        const float2 span = m.albedo.zw;
+        if (m.settings.z > 0.f) {
+            texel = atlas.sample(coverage,uv,gradient2d(dx*span,dy*span));
+            if (round(texel.a*255.f) < m.settings.z) discard_fragment();
+        } else {
+            texel = atlas.sample(linearMap,uv,gradient2d(dx*span,dy*span));
+        }
+        const float2 dataUV = islandUV(v.uv*m.transform.xy+m.transform.zw,m.rough,m.settings.y);
+        const float2 scale = m.transform.xy*m.rough.zw;
+        texel.a = rough.sample(linearMap,dataUV,gradient2d(dx*scale,dy*scale)).r;
+        wet = m.settings.w > 0.f;
+    }
     if (v.flags == 0xd0u) {
         // Take derivatives before folding UVs to avoid selecting a coarser
         // mip right at a wrap seam. Each level has its own padded islands.
@@ -56,7 +83,7 @@ fragment float4 recordSurface(SurfaceVertex v [[stage_in]], texture2d<float> mas
                              mode == 1u ? fract(v.uv) : 1.f-abs(fract(v.uv*0.5f)*2.f-1.f);
         const float scale = float(v.island.z)/float(atlas.get_width());
         const float2 uv = float2(v.island.xy)/float(atlas.get_width())+local*scale;
-        texel = atlas.sample(coverage,uv,gradient2d(dfdx(v.uv)*scale,dfdy(v.uv)*scale));
+        texel = atlas.sample(coverage,uv,gradient2d(dx*scale,dy*scale));
         if (round(texel.a*255.f) < float(v.island.w&255u)) discard_fragment();
         texel.a = 0.25f;
     }
@@ -64,9 +91,16 @@ fragment float4 recordSurface(SurfaceVertex v [[stage_in]], texture2d<float> mas
     if (v.flags != 0xd0u && (v.flags & 64u) && alpha < v.settings.x) discard_fragment();
     const float4 base = (v.flags & 128u) ? texel : float4(v.tint,0.25f);
     const float4 m = saturate(RAKT_MATERIAL(base,v.world,v.flags));
-    const float diffuse = 0.5f+0.5f*abs(dot(normal,normalize(float3(-0.35f,0.86f,0.45f))));
+    const float3 sun = normalize(float3(-0.35f,0.86f,0.45f));
+    const float diffuse = 0.5f+0.5f*abs(dot(normal,sun));
+    float3 shaded = diffuse*m.rgb;
+    if (v.flags == 0x98u && !wet) {
+        const float3 halfway = sun+normalize(v.toEye);
+        const float nh = saturate(abs(dot(normal,halfway))*rsqrt(max(dot(halfway,halfway),1.e-10f)));
+        shaded += 0.25f*(1.f-m.a)*powr(nh,mix(64.f,4.f,m.a));
+    }
     // Preserve zero alpha for a clear texel. Wet pixels carry roughness.
-    return float4(diffuse*m.rgb,wet ? 0.5f+0.5f*m.a : 0.25f);
+    return float4(shaded,wet ? 0.5f+0.5f*m.a : 0.25f);
 }
 
 struct Screen { float4 clip [[position]]; };
