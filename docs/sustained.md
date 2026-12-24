@@ -1,0 +1,36 @@
+# A controlled presentation trial
+
+This trial measures a foreground 720p Metal window running [Prism](../examples/consumer/prism/profile.blood) on a 16 GB M5 MacBook Air. Its small procedural island is a test of submission, presentation and telemetry. Use scene-specific trials for more expensive artwork. No device result follows from compiling the code.
+
+## Run
+
+Use Blood 0.0.19, a graphical session and one dedicated machine. Close other workloads and keep power, display settings and focus steady. Run only one timed scene on the machine. From a committed checkout, use `blood run rakt.bench -- --sustain` for automatic launch or `blood run rakt.bench -- --sustain-desktop` to open the signed Journey bundle when prompted. Allow at least six minutes. The launch deadline is 20 minutes. Escape cancels the game.
+
+This mode exports a clean copy and runs only the profile. Normal CI exercises the analysis tests and marks device execution skipped. A mismatched machine rejects an explicit request. An exclusive directory under `out/benchmarks` prevents two copies of this trial in the same checkout. That lock cannot detect another worktree or unrelated applications. If interrupted, confirm the app and benchmark have ended before removing a stale empty `presentation.lock` directory.
+
+## Protocol
+
+Each lap advances a horizontal collision ray through a crystal collider and moves a camera once around its island in 600 fixed ticks. The game samples the input clock before simulation, submits a full-detail 1280 × 720 drawable and later retires the corresponding command and display receipt. A schedules synchronously. B allows two frames in flight. Attempts are paced at 60 Hz. No readback or JSON serialization occurs inside a timed pass.
+
+| Order | Attempt count | State | Mode |
+| --- | ---: | --- | --- |
+| 0 | 600 | First run of the process | A |
+| 1–2 | 600 each | Warmed pipeline and mesh | A then B |
+| 3–4 | 600 each | Reversed order | B then A |
+| 5 | 18,001 | Continuous traversal over 30 laps | B |
+
+The first delay starts at entry to the Blood game and includes setup and pipeline creation. It excludes launch services and the loader. OS and driver caches remain untouched. Later first delays start just before scheduling a pass. Passes share the pipeline, mesh, window and renderer. There is a gap for retirement and reporting between passes. The final pass must span at least 299 seconds of display timestamps.
+
+The first lap's collision sequence must include hits and misses, agree across trials and repeat on subsequent laps. After timing, twelve matched poses require identical 720p decoded content by exact PNG comparison across offscreen capture, synchronous drawable and queued drawable copies. Image readback and the separate offline production route carry no live FPS claim.
+
+## Evidence
+
+The [suite](../bench/survey_device.blood) writes a revision-specific `manifest.json`, the six summary records in `report.json` and the `survey` directory. Each `pass-N.json` contains three parallel arrays. Index them by attempt with frame starting at one and tick at zero.
+
+- **observations** includes acquisition, submission, completion wait, input, focus, presentation and GPU duration. Submission is host time inside the draw call. It may include acquisition and completion. Never add overlapping counters.
+- **display** includes actual intervals, sample-to-display delay, gaps and cuts. The first frame of each trial begins a new segment. A missing timestamp breaks both adjacent intervals. Input delay starts at the simulated input sample and excludes human and physical display response.
+- **landmarks** tracks the crystal by its authored ID, submitted camera, projected diameter, axial depth, tier and unjittered motion in pixels, positive Y up. These are world projections, independent of visibility and the fragment buffer. The crystal uses procedural materials at a fixed tier, so its texture residency is null. The [fence control](benchmarks.md#check-stable-surfaces) exercises actual atlas decisions and stable-surface diagnostics separately.
+
+[`rakt.trials.analyze`](../engine/trials.blood) reports p50, p95, p99 and worst intervals, missed 30 and 60 Hz deadlines, worst frame, peak process RSS, GPU and input ranges. RSS is a process high-water mark, so later passes may include allocations from earlier reporting. Unavailable timestamps, GPU counts and memory stay missing. A false focus sample or missing required counter disqualifies the phase. A changed or unknown power source at the two endpoints disqualifies the run. The manifest records the optional thermal status text reported by macOS at the endpoints. These endpoint samples cannot exclude a mid-run power or thermal transition.
+
+The baseline is p95 ≤ 33,333 µs and the stretch is p95 ≤ 16,666 µs, using integer microsecond timestamps. Report each outcome separately across both warm B passes and the sustained B pass. A is the paired control. Compare 1 against 2 and 4 against 3 separately to spot order effects. Preserve misses even if a percentile passes. Inspect the worst frame with adjacent attempts in its pass file. Unavailable hardware, skipped tests or a missing independent comparison cannot establish either budget.
