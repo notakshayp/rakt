@@ -103,6 +103,10 @@ The first check fails (exit 1). Frames 765–794 contain three late completions 
 
 Call `rakt.timing.rolling_pacing(intervals,hz,width,allowed)` on one continuous segment. The width must fit the recording and be positive. The allowance cannot exceed the width. The scan counts misses in linear time, retains the earliest full window with the highest count and lists its late frames in order. Both endpoints are one-based and inclusive. The CLI scans across lap boundaries because the completion clock continues. A frame window has no fixed duration.
 
+## Inspect a character pose
+
+[Run the standalone courier](motion.md) to read selected clips, pose samples, contact ticks and crowd costs as JSON. The pose at tick 45 includes the physical jump height and the pose at tick 68 records the grip.
+
 ## Inspect an independent scene
 
 [Switchyard](entities.md) accepts one uppercase action per input byte in interactive mode. For a checked replay, run `./switchyard prism/switchyard.json RREEERRN` in the exported consumer. Inspect the JSON frames for sorted actors, local and world transforms, camera, tick and ordered lifecycle events.
