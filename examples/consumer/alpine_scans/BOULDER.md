@@ -10,3 +10,5 @@
 To reproduce the geometry export, download and verify these two files against the manifest. Place them in the standalone consumer's root. Run `blood run alpine_scans.boulder`. The [importer](boulder.blood) extracts all positions and triangle indices of primitive zero in mesh zero, without transforms or materials.
 
 The BLD1 file stores a four-byte magic, two little-endian u32 counts for vertices and indices, XYZ triples as little-endian float32, then the indices as little-endian u32.
+
+The [checked-in scan](../prism/boulder.bld) contains 67,042 original positions and 66,122 triangles, 1,597,980 bytes with CRC32 1698615490. Both source checksums and the export counts are recorded in the [Linux import run](https://github.com/notakshayp/rakt/actions/runs/51519224890/job/159218788165). Compare a fresh export with `cmp boulder.bld prism/boulder.bld`. The benchmark uses the repository copy offline.

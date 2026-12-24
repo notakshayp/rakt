@@ -1,0 +1,255 @@
+namespace rakt.pages
+
+@derive(Copy,std.Json)
+pub struct Ticket { pub asset:u64, pub page:u64, pub epoch:u64, pub bytes:u64 }
+
+@derive(Copy,std.Json)
+pub struct AssetStats {
+    pub asset:u64
+    pub roots:u64 = 0
+    pub pages:u64 = 0
+    pub bytes:u64 = 0
+    pub peak:u64 = 0
+    pub requests:u64 = 0
+    pub dropped:u64 = 0
+}
+
+pub struct Buffer {
+    pub handle:rakt.spatial.ChunkHandle = .{slot:0,serial:0}
+    pub mesh:rakt.spatial.Indexed
+}
+
+pub struct Cache {
+    catalog:Catalog
+    limit:u64
+    reference:bool
+    handles:rakt.spatial.ChunkStore = .{}
+    pub buffers:Vec<Buffer> = []
+    assets:Vec<AssetStats> = []
+    owners:Vec<u64> = []
+    live:Vec<bool> = []
+    issued:Vec<u64> = []
+    visible:Vec<bool> = []
+    desired:Vec<bool> = []
+    error:Vec<f64> = []
+    ready:bool = false
+    epoch:u64 = 0
+}
+
+pub fn stats(cache:Cache) -> rakt.spatial.ChunkStats { rakt.spatial.chunk_stats(cache.handles) }
+
+pub fn asset_stats(cache:Cache,asset:u64) -> Option<AssetStats> {
+    for a in cache.assets { if a.asset == asset { return .Some(a) } }
+    .None
+}
+
+priv fn finite(p:rakt.spatial.Point) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z)
+}
+
+priv fn valid(c:Cluster) -> bool {
+    c.asset > 0 && c.children > 0 && c.children <= 8 && std.f64.is_finite(c.error_m) &&
+    c.error_m >= 0.0 && finite(c.low) && finite(c.high) && c.low.x <= c.high.x &&
+    c.low.y <= c.high.y && c.low.z <= c.high.z
+}
+
+/// Reserve every root, or every leaf in the fully resident control.
+pub fn open_cache(move catalog:Catalog,limit:u64,reference:bool) -> Result<Cache,str> {
+    let n = catalog.pages.len()
+    let m = catalog.clusters.len()
+    if catalog.version != 1 || m == 0 || n > 1048576 { return .Err("page_catalog") }
+    let cache = Cache {catalog:move catalog,limit:limit,reference:reference,
+        live:Vec.filled<bool>(n,false),issued:Vec.filled<u64>(n,0),visible:Vec.filled<bool>(m,false),
+        desired:Vec.filled<bool>(m,false),error:Vec.filled<f64>(m,0.0)}
+    let at:u64 = 0
+    let needed:u64 = 0
+    for c in cache.catalog.clusters {
+        if !valid(c) || c.root != at || at+c.children >= n { return .Err("page_cluster") }
+        let owner = cache.assets.len()
+        for i in 0..cache.assets.len() { if cache.assets[i].asset == c.asset { owner = i; break } }
+        if owner == cache.assets.len() { cache.assets.push(.{asset:c.asset}) }
+        for j in 0..c.children+1 {
+            let p = cache.catalog.pages[at]
+            if p.vertices == 0 || p.vertices > 0xffffffff || p.indices == 0 ||
+               p.indices%3 != 0 || p.indices > 0xffffffff { return .Err("page_size") }
+            if reference == (j != 0) { needed += size(p) }
+            cache.owners.push(owner)
+            cache.buffers.push(.{mesh:.{vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}})
+            at += 1
+        }
+    }
+    if at != n { return .Err("page_catalog") }
+    if needed > limit { return .Err("page_budget") }
+    .Ok(move cache)
+}
+
+/// Bootstrap pages at epoch zero. A cold cache refuses to plan a partial view.
+pub fn bootstrap(cache:Cache) -> Vec<Ticket> {
+    let list:Vec<Ticket> = []
+    for c in cache.catalog.clusters {
+        for j in 0..c.children+1 {
+            let id = c.root+j
+            if cache.reference == (j != 0) && !cache.live[id] {
+                list.push(.{asset:c.asset,page:id,epoch:0,bytes:size(cache.catalog.pages[id])})
+            }
+        }
+    }
+    list
+}
+
+priv fn drop_page(mut cache:Cache,id:u64) {
+    if !cache.live[id] { return }
+    let h = cache.buffers[id].handle
+    if !rakt.spatial.retire_chunk(mut cache.handles,h) { return }
+    cache.buffers[id] = .{mesh:.{vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}}
+    cache.live[id] = false
+    let a = cache.owners[id]
+    cache.assets[a].pages -= 1
+    cache.assets[a].bytes -= size(cache.catalog.pages[id])
+    cache.assets[a].dropped += 1
+}
+
+/// CRC, dimensions, identity, epoch, budget and #12 layout must all pass
+/// before a handle becomes visible. Retrying a failed read is safe.
+pub fn supply(mut cache:Cache,t:Ticket,data:[u8]) -> str {
+    let i = t.page
+    if i >= cache.live.len() || cache.live[i] || t.epoch != cache.epoch { return "stale_page" }
+    let a = cache.owners[i]
+    if t.asset != cache.assets[a].asset { return "page_asset" }
+    let root = false
+    for c in cache.catalog.clusters { if c.root == i { root = true; break } }
+    if t.epoch == 0 {
+        if cache.reference == root { return "page_bootstrap" }
+    } else if root || cache.issued[i] != t.epoch { return "unsolicited_page" }
+    let p = cache.catalog.pages[i]
+    if t.bytes != size(p) || data.len() != t.bytes || std.hash.crc32(data) != p.crc { return "page_data" }
+    if size(p) > cache.limit-stats(cache).resident_bytes { return "page_budget" }
+    let mesh = rakt.spatial.Indexed {vertices:std.bytes.Bytes.with_capacity(16*p.vertices),
+        indices:std.bytes.Bytes.with_capacity(4*p.indices)}
+    mesh.vertices.push_bytes(data[0..16*p.vertices])
+    mesh.indices.push_bytes(data[16*p.vertices..data.len()])
+    let layout = rakt.spatial.chunk_layout(mesh) ?? return "page_layout"
+    let .Ok(handle) = rakt.spatial.commit_chunk(mut cache.handles,layout,.None) else { return "page_commit" }
+    cache.live[i] = true
+    cache.buffers[i] = .{handle:handle,mesh:move mesh}
+    cache.assets[a].pages += 1
+    if root { cache.assets[a].roots += 1 }
+    cache.assets[a].bytes += size(p)
+    cache.assets[a].peak = std.num.max(cache.assets[a].bytes,cache.assets[a].peak)
+    ""
+}
+
+priv fn projected(c:Cluster,lens:rakt.spatial.Projection) -> f64 {
+    let f = lens.forward
+    let p = rakt.spatial.v(if f.x < 0.0 { c.high.x } else { c.low.x },
+        if f.y < 0.0 { c.high.y } else { c.low.y },if f.z < 0.0 { c.high.z } else { c.low.z })
+    let d = rakt.spatial.dot(rakt.spatial.minus(p,lens.camera.eye),f)
+    c.error_m*lens.camera.focal_px*lens.height.to_f64()/180.0/std.f64.max(lens.camera.near_m,d)
+}
+
+pub struct Plan {
+    pub requests:Vec<Ticket> = []
+    pub visible:u64 = 0
+    pub culled:u64 = 0
+    pub pressure:u64 = 0
+    pub requested_bytes:u64 = 0
+}
+
+/// Highest projected displacement first, stable by cluster ID. Reserve
+/// space for complete sibling sets before evicting any previous child.
+pub fn plan(mut cache:Cache,lens:rakt.spatial.Projection,threshold:f64,max_requests:u64,max_bytes:u64)
+    -> Result<Plan,str> {
+    let f = rakt.spatial.projection_frustum(lens)
+    if !f.valid || !std.f64.is_finite(threshold) || threshold < 0.0 { return .Err("page_view") }
+    if !cache.ready {
+        if !bootstrap(cache).is_empty() { return .Err("page_cold") }
+        cache.ready = true
+    }
+    if cache.epoch == std.u64.MAX { return .Err("page_epoch") }
+    cache.epoch += 1
+    let out = Plan {}
+    let order:Vec<u64> = []
+    let free = cache.limit
+    for i in 0..cache.catalog.clusters.len() {
+        let c = cache.catalog.clusters[i]
+        cache.visible[i] = rakt.spatial.intersects(f,.{id:i+1,low:c.low,high:c.high})
+        cache.desired[i] = false
+        if !cache.reference { free -= size(cache.catalog.pages[c.root]) }
+        if !cache.visible[i] { out.culled += 1; continue }
+        out.visible += 1
+        cache.error[i] = projected(c,lens)
+        if cache.reference || cache.error[i] <= threshold { continue }
+        let at = order.len()
+        order.push(i)
+        while at > 0 && cache.error[order[at-1]] < cache.error[i] {
+            let prev = order[at-1]
+            order[at] = prev
+            at -= 1
+        }
+        order[at] = i
+    }
+    if cache.reference { return .Ok(move out) }
+    for i in order {
+        let c = cache.catalog.clusters[i]
+        let bytes:u64 = 0
+        for j in 1u64..c.children+1 { bytes += size(cache.catalog.pages[c.root+j]) }
+        if bytes > free { out.pressure += 1; continue }
+        free -= bytes
+        cache.desired[i] = true
+    }
+    for i in 0..cache.catalog.clusters.len() {
+        if cache.desired[i] { continue }
+        let c = cache.catalog.clusters[i]
+        for j in 1u64..c.children+1 { drop_page(mut cache,c.root+j) }
+    }
+    for i in order {
+        if !cache.desired[i] { continue }
+        let c = cache.catalog.clusters[i]
+        for j in 1u64..c.children+1 {
+            let id = c.root+j
+            if cache.live[id] { continue }
+            if out.requests.len() >= max_requests { return .Ok(move out) }
+            let bytes = size(cache.catalog.pages[id])
+            if bytes > max_bytes-out.requested_bytes { continue }
+            out.requested_bytes += bytes
+            out.requests.push(.{asset:c.asset,page:id,epoch:cache.epoch,bytes:bytes})
+            cache.issued[id] = cache.epoch
+            cache.assets[cache.owners[id]].requests += 1
+        }
+    }
+    .Ok(move out)
+}
+
+pub struct Cut {
+    pub pages:Vec<u64> = []
+    pub coarse:u64 = 0
+    pub refined:u64 = 0
+    pub pending:u64 = 0
+    pub max_error_px:f64 = 0.0
+}
+
+pub fn select(cache:Cache) -> Result<Cut,str> {
+    if !cache.ready { return .Err("page_cold") }
+    let cut = Cut {}
+    for i in 0..cache.catalog.clusters.len() {
+        if !cache.visible[i] { continue }
+        let c = cache.catalog.clusters[i]
+        let fine = cache.reference || cache.desired[i]
+        if fine {
+            for j in 1u64..c.children+1 {
+                if !cache.live[c.root+j] || !rakt.spatial.chunk_exists(cache.handles,cache.buffers[c.root+j].handle) { fine = false; break }
+            }
+        }
+        if fine {
+            for j in 1u64..c.children+1 { cut.pages.push(c.root+j) }
+            cut.refined += 1
+        } else {
+            if !cache.live[c.root] || !rakt.spatial.chunk_exists(cache.handles,cache.buffers[c.root].handle) { return .Err("page_gap") }
+            cut.pages.push(c.root)
+            cut.coarse += 1
+            if cache.desired[i] { cut.pending += 1 }
+            cut.max_error_px = std.f64.max(cut.max_error_px,cache.error[i])
+        }
+    }
+    .Ok(move cut)
+}
