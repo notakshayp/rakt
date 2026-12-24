@@ -1,0 +1,111 @@
+namespace dusk
+
+priv fn valid_trace(t:rakt.graph.Trace) -> bool {
+    if t.timestamps.len() != 3 || t.schedule.steps.len() != 3 { return false }
+    let expected = [42u64,71,93]
+    for i in 0u64..3 {
+        let stamp = t.timestamps[i]
+        if t.schedule.steps[i].id != expected[i] || stamp.id != expected[i] ||
+           stamp.start_ns > stamp.end_ns || (i > 0 && stamp.start_ns < t.timestamps[i-1].end_ns) {
+            return false
+        }
+    }
+    t.timestamps[2].end_ns > t.timestamps[0].start_ns
+}
+
+priv fn verify(split:rakt.graph.Frame,fused:rakt.graph.Frame,dir:str,metal:bool)
+    -> str needs { std.sys.Fs } {
+    let .Ok(delta) = rakt.graph.compare(split,fused,1.0/255.0) else { return "pass_identity" }
+    if delta.pixels != 57600 || delta.outside != 0 { return "linear_distance" }
+    let a = split.trace
+    let b = fused.trace
+    if !valid_trace(a) || !valid_trace(b) || a.schedule.groups != 3 || b.schedule.groups != 1 ||
+       a.schedule.attachment_bytes != 2073600 || b.schedule.attachment_bytes != 230400 ||
+       a.schedule.peak_live_bytes != 460800 || a.schedule.peak_tile_bytes != 0 ||
+       b.schedule.peak_live_bytes+b.schedule.peak_tile_bytes != 460800 { return "accounting" }
+    if metal {
+        if a.schedule.backend != .Metal || b.schedule.backend != .Metal ||
+           b.schedule.peak_tile_bytes != 230400 { return "tile_depth" }
+        if a.gpu is .None || b.gpu is .None { return "missing_device_timestamps" }
+    } else if a.schedule.backend != .Cpu || b.schedule.backend != .Cpu ||
+              b.schedule.peak_tile_bytes != 0 || a.gpu is .Some(_) || b.gpu is .Some(_) { return "backend" }
+    // The ridge comes last but must lose the depth test against the tower.
+    if fused.pixels[84*320+86] != 0xffe3ba || fused.pixels[121*320+222] != 0xffedb6 ||
+       fused.pixels[54*320+306] != 0x152b3d { return "layer_probe" }
+    std.sys.Fs.make_dir_all(dir) ?? return "directory"
+    std.sys.Fs.write_atomic("$dir/split.png",rakt.graph.png(split)) ?? return "split_image"
+    std.sys.Fs.write_atomic("$dir/fused.png",rakt.graph.png(fused)) ?? return "fused_image"
+    "{\"ok\":true,\"difference\":${std.json.encode(delta)},\"split\":${std.json.encode(a)},\"fused\":${std.json.encode(b)}}"
+}
+
+priv fn portable() -> str needs { std.sys.Fs,std.sys.Clock } {
+    let g = description()
+    let data = layers()
+    let .Ok(a) = rakt.graph.capture_cpu(g,data.view_of(),camera(),false) else { return "split" }
+    let .Ok(b) = rakt.graph.capture_cpu(g,data.view_of(),camera(),true) else { return "fused" }
+    verify(a,b,"graph-cpu",false)
+}
+
+pub fn route() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    provide { std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemStdio } {
+        let result = portable()
+        std.sys.Stdio.write_out("$result\n") ?? return 3
+        if result.starts_with("{") { 0 } else { 1 }
+    }
+}
+
+priv fn device(source:str,dir:str) -> str needs { rakt.mac.Cocoa,std.sys.Fs,std.sys.Clock } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let g = rakt.mac.Renderer {}
+    defer rakt.mac.shutdown(mut g)
+    let error = rakt.mac.open_indexed(mut g,source)
+    if !error.is_empty() { return error }
+    if !rakt.mac.graph_capabilities(g).tile { return "tile_unavailable" }
+    let graph = description()
+    let handles:Vec<rakt.mac.GraphLayer> = []
+    for layer in layers() {
+        let .Ok(h) = rakt.mac.upload_chunk(mut g,layer.data,.None) else { return "upload" }
+        handles.push(.{id:layer.id,chunk:h})
+    }
+    let split = rakt.mac.capture_graph(mut g,graph,handles.view_of(),camera(),false)
+    if split is .Err(reason) { return reason.clone() }
+    let .Ok(a) = split else { return "split" }
+    let fused = rakt.mac.capture_graph(mut g,graph,handles.view_of(),camera(),true)
+    if fused is .Err(reason) { return reason.clone() }
+    let .Ok(b) = fused else { return "fused" }
+    verify(a,b,dir,true)
+}
+
+pub fn main() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    let .Some(bytes) = std.os.argv0_bytes() else { return 2 }
+    let bin = std.path.parent(bytes.to_str() ?? return 2) ?? return 2
+    let contents = std.path.parent(bin) ?? return 2
+    let app = std.path.parent(contents) ?? return 2
+    let base = std.path.parent(app) ?? return 2
+    let dir = "$base/graph-metal"
+    std.sys.Fs.make_dir_all(dir) ?? return 3
+    let log = "$dir/report.json"
+    std.sys.Fs.write_atomic(log,r#"{"ok":false,"error":"in_progress"}"#) ?? return 3
+    let shader = std.sys.Fs.read_text("$contents/Resources/dusk.metal") ?? return 3
+    let outcome = provide { rakt.mac.Cocoa } { device(shader,dir) }
+    let success = outcome.starts_with("{")
+    let report = if success { outcome.clone() } else { "{\"ok\":false,\"error\":${std.json.encode(outcome)}}" }
+    std.sys.Fs.write_atomic(log,report) ?? return 3
+    std.sys.Stdio.eprintln(report)
+    if success { 0 } else { 1 }
+}
+
+test "the linear comparator detects a two-code error and rejects mismatched pass IDs" {
+    provide { std.sys.Clock.Live } {
+        let g = description()
+        let data = layers()
+        let .Ok(a) = rakt.graph.capture_cpu(g,data.view_of(),camera(),false) else { assert false; return }
+        let .Ok(b) = rakt.graph.capture_cpu(g,data.view_of(),camera(),true) else { assert false; return }
+        b.pixels[0] = a.pixels[0]^2
+        let .Ok(d) = rakt.graph.compare(a,b,1.0/255.0) else { assert false; return }
+        assert d.outside == 1 && d.max_error == 2.0/255.0
+        b.trace.schedule.steps[1].id = 101
+        assert rakt.graph.compare(a,b,0.0) is .Err("pass_order")
+    }
+}
