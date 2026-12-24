@@ -47,7 +47,7 @@ For [#17](https://github.com/notakshayp/rakt/issues/17), run `blood run rakt.ben
 stage=$(mktemp -d)
 git archive HEAD examples/consumer | tar -xf - -C "$stage"
 root="$stage/examples/consumer"
-git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood | tar -xf - -C "$root/kit"
+git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/kit"
 (cd "$root" && blood run prism.preflight)
 ```
 
@@ -63,6 +63,61 @@ git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platf
 Use an empty gap list to proceed. Otherwise report each `asset_id` and `feature` and revise the import or explicitly select a fallback. Target dimensions must each be 1–4096 pixels. Omit `opacity_side` for an unmasked asset or request a power of two from 1 through 4096. Flags request engine bindings or passes on the public indexed path. A shader can still implement its own lighting math.
 
 This portable check inspects declarations only. It cannot establish device availability, shader compilation, valid mesh bytes or a complete mip chain. Keep handling errors from the renderer.
+
+## Render a scene with shadows and a reflection
+
+Use the current export above. [Prism](../examples/consumer/prism/scene_gpu.blood) supplies five meshes, an opacity mask, a color atlas with roughness, a camera, a light and a horizontal lake. The [scene renderer](../platform/scene.blood) owns the intermediate textures, chooses draws from the resident chunks and resolves the final image.
+
+| Original pose | Red gem moved 1.55 m right |
+| --- | --- |
+| ![Red reflection at lower left](evidence/prism-lake.png) | ![Red reflection closer to the centre](evidence/prism-lake-moved.png) |
+
+Both captures use the same 640 × 360 camera at time zero. The red gem itself is above the frame. Moving its chunk changes the reflection and its shadow. The [Metal report](evidence/prism-lake.json) records four shadow draws, four mirror draws, three direct draws and one resolve. Each of the nine selected images matched the corresponding full draw byte for byte.
+
+### Reproduce
+
+In the exported consumer, run `blood run prism.scene_views`. The portable check uses the [five visibility boxes](visibility.md) and compares the ordered shadow, reflection and camera IDs. At 320 × 180 for all three views, the intermediate targets total 1,382,400 bytes. The test also rejects a budget one byte smaller.
+
+On an Apple Silicon desktop, run `blood run rakt.bench -- --metal` from the repository root. For just the lake, use the exported consumer as follows.
+
+```sh
+cd "$root"
+mkdir -p Scene.app/Contents/MacOS Scene.app/Contents/Resources
+cp prism/Info.plist Scene.app/Contents/
+cp kit/platform/scene.metal Scene.app/Contents/Resources/
+echo live > Scene.app/Contents/Resources/scene-check.txt
+blood build prism.main -o Scene.app/Contents/MacOS/prism
+codesign --force --sign - Scene.app
+codesign --verify --strict Scene.app
+open -n -W Scene.app
+cat prism-results/scene.json
+```
+
+Set the flag to `yes` before signing for offscreen checks only. The app writes both images beside the JSON. Expect nine pairs, a restored initial image and, in live mode, three successful presentations. The test changes the extent, restores it, moves one gem, varies roughness, switches the mask to opaque, turns the light away, moves the gem without shadows and restores the original inputs. It also verifies failure before materials exist, budget rejection, reused targets, live resize and shutdown.
+
+### Use the public API
+
+1. Call `rakt.spatial.scene_gaps` with your asset requests. This path supports the mapped inputs, shadow, planar reflection and resolve flags. Invalid sizes and conflicting mask extents name the offending asset. The earlier `indexed_gaps` describes the single-pass renderer. Use `scene_plan` to validate both lenses and the combined target budget on the CPU.
+2. Supply the bundled [scene.metal](../platform/scene.metal) source to `rakt.mac.open_scene`. Use one renderer per scene. Defer `shutdown` even when setup fails. The consumer kit declares the resolve uniform binding `setFragmentBuffer:offset:atIndex:`. Games do not need Objective-C calls.
+3. Call `upload_atlas`, `upload_opacity` and [upload_chunk](visibility.md#resident-chunks). Both textures must be bound even for solid materials. Use a white mask if all surfaces are opaque. Pass the same handle to replace a mesh. The game never binds the render targets.
+4. Supply a `SceneViews` with `camera`, `light`, `water_y` and an optional `target_limit` in bytes. The default limit is 128 MiB. Use `unculled: true` for the reference. All three geometry lists and the reflected basis use the supplied projections. The mirror has the same size as the camera.
+5. Use `capture_scene(mut g,views,seconds)` to get a PNG and report. For live output, call `scene_window` once, then `present_scene` with the same arguments. Presentation pumps the owned window and returns an empty PNG. Stop on `closed`. Both paths submit one command buffer and wait for completion.
+
+The default shader reads the standard packed world vertices. In the high byte set bit `0x80` for mapped color, `0x40` for alpha testing and `0x20` for the reflector. All vertices of a triangle should agree on flags. Mapped vertices encode normalized atlas U and V in bits 8–15 and 0–7. The RGBA atlas stores RGB color and linear roughness in alpha. The separate R8 chain uses the same UVs with its uploaded cutoff in all three geometry passes. Unmapped vertices use RGB from the low 24 bits. The reflector should lie at `water_y` and is omitted from the mirror and shadow passes.
+
+For a custom material, prepend a Metal macro to the shader before opening the scene. The hook receives a float4 (linear color and roughness), a world position and the flag byte. For example, this tint preserves roughness.
+
+```metal
+#define RAKT_MATERIAL(m, p, flags) float4((m).rgb * float3(1.0, 0.85, 0.7), (m).a)
+```
+
+### Read the report
+
+`draws` and `encode_ns` follow shadow, reflection, camera and resolve order. CPU encoding excludes selection, texture allocation, drawable acquisition, waiting and readback. Set `profile: true` to request whole-command `gpu_us`. Missing timestamps produce null. The live flag describes the test route. The two recorded reports come from captures before presentation.
+
+`target_bytes` counts the three retained RGBA8 and Depth32Float pairs. `allocated_bytes` and `retired_bytes` describe changes on that call. Replacements are allocated before the old targets are released. The budget covers the resulting active set and excludes that temporary overlap, output, material textures, meshes and driver overhead. At 640 × 360 with a 512 × 512 light the target total was 5,783,552 bytes. At 320 × 180 it fell to 3,018,752 bytes. The light pair stayed resident and cumulative geometry uploads stayed at 29,696 bytes.
+
+This first path handles a single perspective light, one horizontal reflector and one packed material sheet. The direct view receives shadows. Reflected geometry uses the material and diffuse term only. Roughness attenuates the reflected contribution. Independent roughness UVs, blurred reflections, multiple lights, transparent blending and queued submissions remain open.
 
 ## Integrate a scene
 

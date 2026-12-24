@@ -179,7 +179,7 @@ for n in $(echo $plain $raised); do raw -i ${n}_nor_gl_2k.jpg -vf scale=2048:204
 cd ../..
 cp -R examples/consumer/ out/consumer/
 cp -R LICENSE engine out/consumer/kit/
-cp platform/cocoa.blood platform/device.blood platform/window.blood out/consumer/kit/platform/
+cp platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal out/consumer/kit/platform/
 cd out/consumer
 blood check
 blood test

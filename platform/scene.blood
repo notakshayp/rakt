@@ -1,0 +1,162 @@
+namespace rakt.mac
+
+/// Uses the engine's scene.metal or a compatible material specialization.
+pub fn open_scene(mut g:Renderer,source:str) -> str needs { Cocoa } {
+    let error = configure(mut g,source,false)
+    if error.is_empty() { g.scene_mode = true }
+    error
+}
+
+/// Optional live target. The renderer owns its window until shutdown.
+pub fn scene_window(mut g:Renderer,title:str) -> str needs { Cocoa } {
+    if !g.scene_mode { return "scene_required" }
+    if g.layer != 0 || g.scene_window != 0 { return "already_installed" }
+    g.scene_window = make_window(title)
+    if g.scene_window == 0 { return "no_window" }
+    if !install(mut g,window_view(g.scene_window)) { return "no_layer" }
+    ""
+}
+
+@derive(std.Json)
+pub struct SceneReport {
+    pub backend:str
+    pub presented:bool
+    pub draws:Vec<u64>
+    pub encode_ns:Vec<u64>
+    pub gpu_us:Option<u64>
+    pub target_bytes:u64
+    pub allocated_bytes:u64
+    pub retired_bytes:u64
+    pub geometry:rakt.spatial.ChunkStats
+}
+
+pub struct SceneFrame {
+    pub report:SceneReport
+    pub png:std.bytes.Bytes
+}
+
+priv fn scene_bytes(s:Surface) -> u64 { s.width*s.height*8 }
+
+priv fn complete_target(s:Surface) -> bool { s.color != 0 && s.depth != 0 }
+
+/// Only replace changed pairs. Keep all old targets if any allocation fails.
+priv fn scene_surfaces(mut g:Renderer,v:rakt.spatial.SceneViews) -> Result<u64,str> needs { Cocoa } {
+    let p = v.camera
+    let l = v.light
+    let camera_size = g.main.width != p.width || g.main.height != p.height
+    let light_size = g.light.width != l.width || g.light.height != l.height
+    let a = Surface {}
+    let b = Surface {}
+    let c = Surface {}
+    if camera_size {
+        a = surface(g.device,p.width,p.height)
+        b = surface(g.device,p.width,p.height)
+    }
+    if light_size { c = surface(g.device,l.width,l.height) }
+    if (camera_size && (!complete_target(a) || !complete_target(b))) || (light_size && !complete_target(c)) {
+        release_surface(a)
+        release_surface(b)
+        release_surface(c)
+        return .Err("scene_targets")
+    }
+    if camera_size {
+        release_surface(g.main)
+        release_surface(g.mirror)
+        g.main = a
+        g.mirror = b
+    }
+    if light_size { release_surface(g.light); g.light = c }
+    .Ok(scene_bytes(a)+scene_bytes(b)+scene_bytes(c))
+}
+
+priv fn scene_constants(g:Renderer,pass:rakt.spatial.ChunkPass,t:f64,y:f64,role:f64) -> u64 needs { Cocoa } {
+    let bytes = chunk_record(pass,t,y)
+    vector(mut bytes,rakt.spatial.v(g.mask_cutoff.to_f64()/255.0,role,0.0),0.0)
+    buffer(g.device,bytes)
+}
+
+priv fn resolve_scene(g:Renderer,cmd:u64,target:u64,camera:u64,light:u64) -> bool needs { Cocoa } {
+    let e = Cocoa.one(cmd,Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),pass_for(target,0))
+    if e == 0 { return false }
+    let _ = Cocoa.one(e,Cocoa.sel(c"setRenderPipelineState:"),g.finish)
+    let bind = Cocoa.sel(c"setFragmentBuffer:offset:atIndex:")
+    let _ = Cocoa.three(e,bind,camera,0,0)
+    let _ = Cocoa.three(e,bind,light,0,1)
+    let texture_slot = Cocoa.sel(c"setFragmentTexture:atIndex:")
+    let _ = Cocoa.two(e,texture_slot,g.main.color,0)
+    let _ = Cocoa.two(e,texture_slot,g.main.depth,1)
+    let _ = Cocoa.two(e,texture_slot,g.mirror.color,2)
+    let _ = Cocoa.two(e,texture_slot,g.light.depth,3)
+    let _ = Cocoa.three(e,Cocoa.sel(c"drawPrimitives:vertexStart:vertexCount:"),3,0,3)
+    let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
+    true
+}
+
+priv fn draw_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,live:bool) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
+    if !g.scene_mode { return .Err("scene_required") }
+    if live && (g.layer == 0 || g.view == 0) { return .Err("no_layer") }
+    if !std.f64.is_finite(t) { return .Err("invalid_time") }
+    if g.opacity == 0 || g.atlas == 0 { return .Err("scene_materials") }
+    let planned = rakt.spatial.scene_plan(g.chunks,v)
+    if planned is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(plan) = planned else { return .Err("scene_plan") }
+    let w = v.camera.width
+    let h = v.camera.height
+    let pool = Cocoa.pool()
+    defer Cocoa.drain(pool)
+    if live {
+        if g.scene_window != 0 && !poll_window(g.scene_window) { return .Err("closed") }
+        if !resize(mut g,w,h) { return .Err("resize") }
+    }
+    let old = scene_bytes(g.main)+scene_bytes(g.mirror)+scene_bytes(g.light)
+    let .Ok(added) = scene_surfaces(mut g,v) else { return .Err("scene_targets") }
+    let light = scene_constants(g,plan.shadow,t,v.water_y,0.0)
+    let mirror = scene_constants(g,plan.mirror,t,v.water_y,1.0)
+    let camera = scene_constants(g,plan.camera,t,v.water_y,2.0)
+    defer drop_object(light)
+    defer drop_object(mirror)
+    defer drop_object(camera)
+    if light == 0 || mirror == 0 || camera == 0 { return .Err("camera_buffer") }
+    let cmd = Cocoa.send(g.queue,Cocoa.sel(c"commandBuffer"))
+    if cmd == 0 { return .Err("command_buffer") }
+    let a = std.sys.Clock.now()
+    if !encode_chunks(g,cmd,g.light,light,plan.shadow) { return .Err("shadow_encoder") }
+    let b = std.sys.Clock.now()
+    if !encode_chunks(g,cmd,g.mirror,mirror,plan.mirror) { return .Err("mirror_encoder") }
+    let c = std.sys.Clock.now()
+    if !encode_chunks(g,cmd,g.main,camera,plan.camera) { return .Err("scene_encoder") }
+    let d = std.sys.Clock.now()
+    let drawable:u64 = 0
+    if live {
+        let _ = Cocoa.one(g.view,Cocoa.sel(c"setHidden:"),0)
+        drawable = Cocoa.send(g.layer,Cocoa.sel(c"nextDrawable"))
+        if drawable == 0 { return .Err("drawable") }
+    }
+    let target = if live { Cocoa.send(drawable,Cocoa.sel(c"texture")) } else { texture(g.device,80,w,h,true) }
+    defer { if !live { drop_object(target) } }
+    if target == 0 || Cocoa.send(target,Cocoa.sel(c"width")) != w || Cocoa.send(target,Cocoa.sel(c"height")) != h {
+        return .Err("scene_output")
+    }
+    let e = std.sys.Clock.now()
+    if !resolve_scene(g,cmd,target,camera,light) { return .Err("resolve_encoder") }
+    let f = std.sys.Clock.now()
+    let issue = submit(mut g,cmd,drawable)
+    if !issue.is_empty() { return .Err(move issue) }
+    let png = if live { std.bytes.Bytes.new() } else { bgra_png(target,w,h) }
+    if !live && png.len() == 0 { return .Err("scene_readback") }
+    let report = SceneReport {
+        backend:"metal",presented:live,draws:[plan.shadow.draws.len(),plan.mirror.draws.len(),plan.camera.draws.len(),1],
+        encode_ns:[b-a,c-b,d-c,f-e],gpu_us:if g.profile && g.last_gpu_us > 0 { .Some(g.last_gpu_us) } else { .None },
+        target_bytes:plan.target_bytes,allocated_bytes:added,retired_bytes:old+added-plan.target_bytes,
+        geometry:resident_stats(g)
+    }
+    .Ok(.{report:move report,png:move png})
+}
+
+pub fn capture_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
+    draw_scene(mut g,v,t,false)
+}
+
+pub fn present_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
+    draw_scene(mut g,v,t,true)
+}
