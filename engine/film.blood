@@ -1,0 +1,200 @@
+namespace rakt.film
+
+/// Frame numbers are absolute. Each cut owns its camera, effect clock and LOD.
+@derive(Copy, std.Json)
+pub struct Cut {
+    pub first:u64
+    pub start:rakt.spatial.Camera
+    pub end:rakt.spatial.Camera
+    pub exposure:f64 = 1.0
+    pub far_m:Option<f64> = .None
+    pub detail_min:u64 = 0
+    pub detail_max:u64 = 2
+    pub preroll_ticks:u64 = 0
+    pub shutter_degrees:u64 = 0
+    pub samples:u64 = 1
+}
+
+@derive(Copy, std.Json)
+pub struct Channels {
+    pub alpha:bool = false
+    pub depth:bool = false
+    pub ids:bool = false
+}
+
+@derive(std.Json)
+pub struct Sequence {
+    /// Include the game content and renderer revision to reject incompatible resumes.
+    pub source:str
+    pub clock:rakt.spatial.Shot
+    pub raster:rakt.spatial.Raster
+    pub cuts:Vec<Cut>
+    pub tick_hz:u64 = 120
+    pub audio_hz:u64 = 48000
+    pub prefetch_frames:u64 = 1
+    pub channels:Channels = .{}
+}
+
+@derive(Copy)
+pub struct Sample {
+    pub frame:u64
+    pub part:u64
+    pub shot:u64
+    pub reset:bool
+    /// Advance the simulation by applying updates [from_tick, tick).
+    pub from_tick:u64
+    pub tick:u64
+    pub seconds:f64
+    pub camera:rakt.spatial.Camera
+    pub settings:Cut
+    pub audio_first:u64
+    pub audio_end:u64
+}
+
+pub struct Range {
+    plan:Sequence
+    first:u64
+    end:u64
+    frame:u64
+    part:u64 = 0
+    tick:u64 = 0
+}
+
+priv fn valid_camera(c:rakt.spatial.Camera) -> bool {
+    c.near_m > 0.0 && rakt.spatial.projection_valid(rakt.spatial.projection(c,320,180))
+}
+
+/// Half-open output interval. Limits keep all shutter and clock products in u64.
+pub fn select(move plan:Sequence,first:u64,end:u64) -> Result<Range,str> {
+    let c = plan.clock
+    if first >= end || end > c.frames || c.frames > 10000000 || c.fps > 1000 ||
+       rakt.spatial.shot_sample(c,first,1) is .None || plan.tick_hz == 0 || plan.tick_hz > 10000 ||
+       plan.audio_hz == 0 || plan.audio_hz > 384000 || plan.source.is_empty() ||
+       !rakt.spatial.indexed_extent(plan.raster.width,plan.raster.height) || plan.prefetch_frames > 120 {
+        return .Err("invalid_sequence")
+    }
+    if plan.cuts.is_empty() || plan.cuts[0].first != 0 { return .Err("missing_first_shot") }
+    let last = 0u64
+    for i in 0..plan.cuts.len() {
+        let k = plan.cuts[i]
+        if k.far_m is .Some(far) {
+            if !std.f64.is_finite(far) || far <= std.num.max(0.001,std.num.max(k.start.near_m,k.end.near_m)) {
+                return .Err("invalid_cut")
+            }
+        }
+        if (i > 0 && k.first <= last) || k.first >= c.frames || !valid_camera(k.start) || !valid_camera(k.end) ||
+           k.samples == 0 || k.samples > 16 || k.shutter_degrees > 360 ||
+           (k.shutter_degrees == 0 && k.samples != 1) || k.preroll_ticks > 1000000 ||
+           k.detail_min > k.detail_max || !std.f64.is_finite(k.exposure) || k.exposure <= 0.0 || k.exposure > 64.0 {
+            return .Err("invalid_cut")
+        }
+        last = k.first
+    }
+    .Ok(.{plan:move plan,first:first,end:end,frame:first})
+}
+
+priv fn mix(a:f64,b:f64,t:f64) -> f64 { a*(1.0-t)+b*t }
+
+priv fn path(a:rakt.spatial.Camera,b:rakt.spatial.Camera,t:f64) -> rakt.spatial.Camera {
+    .{eye:rakt.spatial.v(mix(a.eye.x,b.eye.x,t),mix(a.eye.y,b.eye.y,t),mix(a.eye.z,b.eye.z,t)),
+      yaw:mix(a.yaw,b.yaw,t),pitch:mix(a.pitch,b.pitch,t),focal_px:mix(a.focal_px,b.focal_px,t),
+      near_m:mix(a.near_m,b.near_m,t)}
+}
+
+priv fn at(r:Range,frame:u64,part:u64) -> Sample {
+    let shot = 0u64
+    while shot+1 < r.plan.cuts.len() && r.plan.cuts[shot+1].first <= frame { shot += 1 }
+    let k = r.plan.cuts[shot]
+    let end = if shot+1 < r.plan.cuts.len() { r.plan.cuts[shot+1].first } else { r.plan.clock.frames }
+    let reset = part == 0 && (frame == k.first || frame == r.first)
+    // Midpoint of each shutter interval. A closed shutter lands exactly on
+    // the frame boundary. No sample can cross an outgoing cut.
+    let units = 720*k.samples
+    let offset = (2*part+1)*k.shutter_degrees
+    let local = (frame-k.first)*units+offset
+    let fraction = local.to_f64()/((end-k.first)*units).to_f64()
+    let fps = r.plan.clock.fps
+    let tick = k.preroll_ticks+local*r.plan.tick_hz/(units*fps)
+    .{frame:frame,part:part,shot:shot,reset:reset,from_tick:if reset { 0 } else { r.tick },tick:tick,
+      seconds:(frame*units+offset).to_f64()/(units*fps).to_f64(),camera:path(k.start,k.end,fraction),
+      settings:k,audio_first:frame*r.plan.audio_hz/fps,audio_end:(frame+1)*r.plan.audio_hz/fps}
+}
+
+pub fn current(r:Range) -> Option<Sample> {
+    if r.frame >= r.end { .None } else { .Some(at(r,r.frame,r.part)) }
+}
+
+pub fn advance(mut r:Range) -> bool {
+    let .Some(s) = current(r) else { return false }
+    r.tick = s.tick
+    r.part += 1
+    if r.part == s.settings.samples { r.part = 0; r.frame += 1 }
+    true
+}
+
+pub struct Assets {
+    pub visible:Vec<u64>
+    pub prefetch:Vec<u64>
+}
+
+priv fn frustum(r:Range,s:Sample) -> rakt.spatial.Frustum {
+    let p = rakt.spatial.projection(s.camera,r.plan.raster.width,r.plan.raster.height)
+    p.far_m = s.settings.far_m
+    rakt.spatial.projection_frustum(p)
+}
+
+/// Always evaluate film visibility from the shot, independently of live LOD
+/// history. Look ahead beyond the requested range so a resume behaves identically.
+pub fn assets(r:Range,bounds:[rakt.spatial.Aabb]) -> Assets {
+    let .Some(s) = current(r) else { return .{visible:[],prefetch:[]} }
+    let visible = rakt.spatial.visible_ids(frustum(r,s),bounds)
+    let next:Vec<u64> = []
+    let stop = std.num.min(r.plan.clock.frames,r.frame+1+r.plan.prefetch_frames)
+    for frame in (r.frame+1)..stop {
+        let future = frustum(r,at(r,frame,0))
+        for id in rakt.spatial.visible_ids(future,bounds) {
+            if !visible.contains(id) && !next.contains(id) { next.push(id) }
+        }
+    }
+    .{visible:move visible,prefetch:move next}
+}
+
+priv fn fixture() -> Sequence {
+    let a = rakt.spatial.Camera {eye:rakt.spatial.v(0.0,0.0,0.0)}
+    let b = rakt.spatial.Camera {eye:rakt.spatial.v(50.0,0.0,0.0)}
+    .{source:"unit",clock:.{frames:8,fps:24},raster:.{width:1,height:1},tick_hz:240,audio_hz:44100,
+      cuts:[.{first:0,start:a,end:a,shutter_degrees:360,samples:2,preroll_ticks:4},
+            .{first:4,start:b,end:b,preroll_ticks:20,detail_min:1,detail_max:1}]}
+}
+
+test "a cold range advances from the cut and clears prior history on crossing the next one" {
+    let .Ok(r) = select(fixture(),3,5) else { assert false; return }
+    let .Some(a) = current(r) else { assert false; return }
+    assert a.reset && a.from_tick == 0 && a.tick == 36 && a.audio_first == 5512 && a.audio_end == 7350
+    let boxes:Vec<rakt.spatial.Aabb> = [
+        .{id:3,low:rakt.spatial.v(-1.0,0.0,3.0),high:rakt.spatial.v(1.0,1.0,5.0)},
+        .{id:6,low:rakt.spatial.v(49.0,0.0,3.0),high:rakt.spatial.v(51.0,1.0,5.0)}]
+    let loaded = assets(r,boxes.view_of())
+    assert loaded.visible.len() == 1 && loaded.visible[0] == 3 && loaded.prefetch.len() == 1 && loaded.prefetch[0] == 6
+    assert advance(mut r)
+    let .Some(b) = current(r) else { assert false; return }
+    assert !b.reset && b.from_tick == 36 && b.tick == 41 && b.seconds < 4.0/24.0
+    assert advance(mut r)
+    let .Some(c) = current(r) else { assert false; return }
+    assert c.reset && c.tick == 20 && c.from_tick == 0 && b.audio_end == c.audio_first && c.settings.detail_max == 1
+    assert advance(mut r) && current(r) is .None && !advance(mut r)
+}
+
+test "reject ambiguous cuts, overflowing clocks and invalid ranges" {
+    let a = fixture()
+    a.cuts[1].first = 0
+    assert select(move a,0,8) is .Err("invalid_cut")
+    let b = fixture()
+    b.cuts[0].shutter_degrees = 361
+    assert select(move b,0,8) is .Err("invalid_cut")
+    let c = fixture()
+    c.clock.frames = 0xffffffffffffffff
+    assert select(move c,0,1) is .Err("invalid_sequence")
+    assert select(fixture(),6,6) is .Err("invalid_sequence")
+    assert select(fixture(),0,9) is .Err("invalid_sequence")
+}

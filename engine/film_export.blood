@@ -1,0 +1,195 @@
+namespace rakt.film
+
+/// Accumulate sRGB samples in linear light. Keep just one output frame.
+@derive(Copy)
+priv struct Sum {
+    r:u32 = 0
+    g:u32 = 0
+    b:u32 = 0
+    alpha:u32 = 0
+    tag:u32 = 0
+}
+
+pub struct Export {
+    range:Range
+    folder:str
+    pixels:Vec<Sum>
+    linear:Vec<u32>
+    failed:bool = false
+    render_ns:u64 = 0
+    output_ns:u64 = 0
+}
+
+/// Measured separately from deterministic image and clock files.
+@derive(Copy, std.Json)
+pub struct Cost {
+    pub frame:u64
+    pub render_ns:u64
+    pub output_ns:u64
+    pub peak_rss_bytes:Option<u64>
+}
+
+priv fn decode(v:u64) -> u32 {
+    let x = v.to_f64()/255.0
+    let c = if x <= 0.04045 { x/12.92 } else { std.f64.pow((x+0.055)/1.055,2.4) }
+    std.f64.round(c*65535.0).to_u32()
+}
+
+priv fn gamma(sum:u32,gain:f64) -> u8 {
+    let x = std.num.min(1.0,sum.to_f64()*gain)
+    let c = if x <= 0.0031308 { 12.92*x } else { 1.055*std.f64.pow(x,1.0/2.4)-0.055 }
+    std.f64.round(c*255.0).to_u8()
+}
+
+/// One writer per directory. Reuse a destination only with the identical
+/// render plan. A nonempty unmarked folder may contain someone else's files.
+pub fn start(move range:Range,folder:str) -> Result<Export,str> needs { std.sys.Fs } {
+    if range.frame != range.first || range.part != 0 || folder.is_empty() { return .Err("export_start") }
+    let config = std.json.encode(range.plan)
+    let manifest = "{\"schema\":1,\"color_space\":\"sRGB\",\"alpha\":\"coverage_u8\",\"depth\":\"forward_cm_u16\",\"ids\":\"surface_u8\",\"plan\":$config}\n"
+    std.sys.Fs.make_dir_all(folder) ?? return .Err("export_directory")
+    let file = "$folder/manifest.json"
+    let exists = std.sys.Fs.exists(file) ?? return .Err("manifest_read")
+    if exists {
+        let old = std.sys.Fs.read_text(file) ?? return .Err("manifest_read")
+        if old != manifest { return .Err("incompatible_sequence") }
+    } else {
+        let files = std.sys.Fs.list(folder) ?? return .Err("directory_read")
+        if !files.is_empty() { return .Err("missing_manifest") }
+        std.sys.Fs.write_atomic(file,manifest) ?? return .Err("manifest_write")
+    }
+    let table:Vec<u32> = []
+    for i in 0u64..256 { table.push(decode(i)) }
+    let n = range.plan.raster.width*range.plan.raster.height
+    .Ok(.{range:move range,folder:folder.clone(),pixels:Vec.filled<Sum>(n,.{}),linear:move table})
+}
+
+pub fn sample(e:Export) -> Option<Sample> {
+    if e.failed { .None } else { current(e.range) }
+}
+
+pub fn demands(e:Export,bounds:[rakt.spatial.Aabb]) -> Assets { assets(e.range,bounds) }
+
+pub fn frame_name(frame:u64) -> str {
+    let digits = "$frame"
+    let name = "frame-"
+    while name.len()+digits.len() < 14 { name.push("0") }
+    name.push(digits)
+    name
+}
+
+priv fn write_image(file:str,img:std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    if img.len() == 0 { return false }
+    std.sys.Fs.write_atomic(file,img) ?? return false
+    true
+}
+
+/// The per-frame JSON is the commit marker. Remove an existing marker before
+/// replacing planes. Interruption leaves the frame eligible for re-export.
+priv fn emit(e:Export,s:Sample) -> bool needs { std.sys.Fs } {
+    let target = e.range.plan.raster
+    let w = target.width.to_u32()
+    let h = target.height.to_u32()
+    let channels = e.range.plan.channels
+    let n = s.settings.samples.to_u32()
+    let gain = s.settings.exposure/(65535.0*n.to_f64())
+    let rgb = std.bytes.Bytes.new()
+    let alpha = std.bytes.Bytes.new()
+    let depth = std.bytes.Bytes.new()
+    let ids = std.bytes.Bytes.new()
+    for y in 0..target.height {
+        rgb.push_byte(0)
+        if channels.alpha { alpha.push_byte(0) }
+        if channels.depth { depth.push_byte(0) }
+        if channels.ids { ids.push_byte(0) }
+        for x in 0..target.width {
+            let p = e.pixels[y*target.width+x]
+            rgb.push_byte(gamma(p.r,gain))
+            rgb.push_byte(gamma(p.g,gain))
+            rgb.push_byte(gamma(p.b,gain))
+            if channels.alpha { alpha.push_byte(((p.alpha+n/2)/n).to_u8()) }
+            if channels.depth { depth.push_u16_be((p.tag&65535).to_u16()) }
+            if channels.ids { ids.push_byte(((p.tag>>16)&255).to_u8()) }
+        }
+    }
+    let base = "${e.folder}/${frame_name(s.frame)}"
+    let marker = "$base.json"
+    let stamp = "{\"frame\":${s.frame},\"shot\":${s.shot},\"audio_first\":${s.audio_first},\"audio_end\":${s.audio_end},\"tick\":${s.tick}}\n"
+    let exists = std.sys.Fs.exists(marker) ?? return false
+    if exists { std.sys.Fs.remove(marker) ?? return false }
+    if !write_image("$base.png",rakt.pixels.png_rgb(w,h,rgb)) { return false }
+    if channels.alpha && !write_image("$base-alpha.png",rakt.pixels.png_gray(w,h,8,alpha)) { return false }
+    if channels.depth && !write_image("$base-depth.png",rakt.pixels.png_gray(w,h,16,depth)) { return false }
+    if channels.ids && !write_image("$base-ids.png",rakt.pixels.png_gray(w,h,8,ids)) { return false }
+    std.sys.Fs.write_atomic(marker,stamp) ?? return false
+    true
+}
+
+/// Submit exactly one sample. Color words contain 0x00RRGGBB in sRGB.
+/// Tags contain 0xAAIIZZZZ (coverage byte, surface byte, forward centimetres).
+/// Preserve the central sample's discrete tags instead of averaging identities.
+pub fn submit(mut e:Export,rgb:[u32],tags:[u32],render_ns:u64) -> Result<Option<Cost>,str> needs { std.sys.Fs,std.sys.Clock } {
+    let .Some(s) = sample(e) else { return .Err("inactive_export") }
+    let channels = e.range.plan.channels
+    let aux = channels.alpha || channels.depth || channels.ids
+    if rgb.len() != e.pixels.len() || (aux && tags.len() != rgb.len()) ||
+       render_ns > 0xffffffffffffffff-e.render_ns { return .Err("invalid_sample") }
+    e.render_ns += render_ns
+    let start_ns = std.sys.Clock.now()
+    for i in 0..rgb.len() {
+        let p = if s.part == 0 { Sum {} } else { e.pixels[i] }
+        let c = rgb[i].to_u64()
+        p.r += e.linear[(c>>16)&255]
+        p.g += e.linear[(c>>8)&255]
+        p.b += e.linear[c&255]
+        if aux {
+            p.alpha += tags[i]>>24
+            if s.part == s.settings.samples/2 { p.tag = tags[i] }
+        }
+        e.pixels[i] = p
+    }
+    let last = s.part+1 == s.settings.samples
+    if last && !emit(e,s) { e.failed = true; return .Err("frame_write") }
+    let _ = advance(mut e.range)
+    e.output_ns += std.sys.Clock.now()-start_ns
+    if !last { return .Ok(.None) }
+    let cost = Cost {frame:s.frame,render_ns:e.render_ns,output_ns:e.output_ns,peak_rss_bytes:std.perf.peak_rss_bytes()}
+    e.render_ns = 0
+    e.output_ns = 0
+    .Ok(.Some(cost))
+}
+
+test "linear shutter integration, stable numbering and grayscale depth validation" {
+    assert gamma(decode(0)+decode(255),0.5/65535.0) == 188
+    for i in 0u64..256 { assert gamma(decode(i),1.0/65535.0) == i.to_u8() }
+    assert frame_name(1) == "frame-00000001" && frame_name(9999999) == "frame-09999999"
+    assert rakt.pixels.png_gray(1,1,16,b"\x00\x01").len() == 0
+    assert rakt.pixels.png_gray(1,1,16,b"\x00\x01\x02").len() > 0
+    assert rakt.pixels.png_gray(1,1,8,b"\x02\x01").len() == 0
+}
+
+test "resume refuses changed source, invalid tags and incomplete metadata" {
+    provide { std.sys.MemFs,std.sys.Clock.Live } {
+        let plan = fixture()
+        plan.channels = .{depth:true,ids:true}
+        let .Ok(r) = select(move plan,3,4) else { assert false; return }
+        let .Ok(e) = start(move r,"frames") else { assert false; return }
+        let rgb:Vec<u32> = [0x00ffffff]
+        let empty:Vec<u32> = []
+        let tags:Vec<u32> = [0xff03abcd]
+        assert submit(mut e,rgb.view_of(),empty.view_of(),1) is .Err("invalid_sample")
+        assert submit(mut e,rgb.view_of(),tags.view_of(),7) is .Ok(.None)
+        assert !(std.sys.Fs.exists("frames/frame-00000003.json") ?? true)
+        let .Ok(.Some(cost)) = submit(mut e,rgb.view_of(),tags.view_of(),9) else { assert false; return }
+        assert cost.render_ns == 16 && cost.frame == 3
+        assert std.sys.Fs.exists("frames/frame-00000003.json") ?? false
+        assert std.sys.Fs.exists("frames/frame-00000003-depth.png") ?? false
+        assert !(std.sys.Fs.exists("frames/frame-00000003-alpha.png") ?? true)
+        assert submit(mut e,rgb.view_of(),tags.view_of(),0) is .Err("inactive_export")
+        let other = fixture()
+        other.source = "changed"
+        other.channels = .{depth:true,ids:true}
+        let .Ok(bad) = select(move other,2,5) else { assert false; return }
+        assert start(move bad,"frames") is .Err("incompatible_sequence")
+    }
+}
