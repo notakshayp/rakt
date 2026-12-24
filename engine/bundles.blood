@@ -1,0 +1,259 @@
+namespace rakt.bundles
+
+pub const LAUNCH:u64 = 1
+pub const DYNAMIC:u64 = 2
+pub const EXTRA:u64 = 3
+pub const LOCALE:u64 = 4
+pub const CINEMATIC:u64 = 5
+
+@derive(Copy,Eq)
+pub enum Origin { Runtime, Capture, Test, Transport }
+
+pub struct Input {
+    pub id:u64
+    pub origin:Origin
+    pub data:std.bytes.Bytes
+    pub refs:Vec<u64> = []
+}
+
+@derive(Copy,std.Json)
+pub struct Root { pub id:u64, pub role:u64 }
+
+/// Group 0 is required before launch. Groups 1, 2 and 3 are independent.
+@derive(std.Json)
+pub struct Entry {
+    pub id:u64
+    pub refs:Vec<u64>
+    pub group:u64
+    pub root:u64
+    pub parent:u64
+    pub original:u64
+    pub packed:u64
+    pub raw_hash:str
+    pub chunk:str
+    pub owner:u64
+}
+
+@derive(std.Json)
+pub struct Manifest {
+    pub version:u64 = 1
+    pub generation:u64
+    pub base:str
+    pub roots:Vec<Root>
+    pub entries:Vec<Entry>
+}
+
+@derive(std.Json)
+pub struct Audit {
+    pub orphans:Vec<u64> = []
+    pub excluded:Vec<u64> = []
+    pub duplicates:Vec<u64> = []
+    pub bytes:Vec<u64> = [0,0,0,0]
+    pub source_bytes:u64 = 0
+}
+
+pub struct Package { pub manifest:Manifest, pub audit:Audit, data:Vec<Vec<u8>> }
+
+priv fn hash(raw:[u8]) -> str { std.enc.hex_32(std.hash.blake3(raw)) }
+
+pub fn fingerprint(m:Manifest) -> str { hash(std.json.encode(m)) }
+
+priv fn key(s:str) -> bool {
+    if s.len() != 64 { return false }
+    let bytes:[u8] = s
+    for b in bytes { if (b < 48 || b > 57) && (b < 97 || b > 102) { return false } }
+    true
+}
+
+priv fn segment(role:u64) -> u64 { if role <= DYNAMIC { 0 } else { role-2 } }
+
+priv fn position(ids:[u64],id:u64) -> Option<u64> {
+    let low = 0u64
+    let high = ids.len()
+    while low < high {
+        let mid = (low+high)/2
+        if ids[mid] == id { return .Some(mid) }
+        if ids[mid] < id { low = mid+1 } else { high = mid }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Mark { flags:u64 = 0, root:u64 = 0, parent:u64 = 0 }
+
+priv fn group(flags:u64) -> u64 {
+    if flags == 2 { return 1 }
+    if flags == 4 { return 2 }
+    if flags == 8 { return 3 }
+    0
+}
+
+priv fn ascending(ids:[u64]) -> bool {
+    if ids.len() > 128 { return false }
+    for i in 0..ids.len() { if ids[i] == 0 || (i > 0 && ids[i-1] >= ids[i]) { return false } }
+    true
+}
+
+priv fn ordered(roots:[Root]) -> bool {
+    if roots.is_empty() || roots.len() > 128 || roots[0].role != LAUNCH { return false }
+    for i in 0..roots.len() {
+        let r = roots[i]
+        if r.id == 0 || r.role < LAUNCH || r.role > CINEMATIC { return false }
+        if i > 0 && (roots[i-1].role > r.role || (roots[i-1].role == r.role && roots[i-1].id >= r.id)) { return false }
+    }
+    true
+}
+
+/// Inputs and references must use ascending, stable game IDs. Walk each
+/// segment independently. A dependency shared by segments enters core.
+pub fn build(inputs:[Input],roots:[Root],generation:u64,base:str) -> Result<Package,str> {
+    if inputs.is_empty() || inputs.len() > 512 || !ordered(roots) || generation == 0 ||
+       (generation == 1 && !base.is_empty()) || (generation > 1 && !key(base)) { return .Err("settings") }
+    let ids:Vec<u64> = []
+    let audit = Audit {}
+    for i in 0..inputs.len() {
+        let a = inputs[i]
+        if a.id == 0 || (i > 0 && a.id <= ids[i-1]) || !ascending(a.refs.view_of()) { return .Err("ids") }
+        ids.push(a.id)
+    }
+    let marks = Vec.filled<Mark>(inputs.len(),.{})
+    let manifest = Manifest {generation:generation,base:base.clone(),roots:[],entries:[]}
+    for r in roots {
+        manifest.roots.push(r)
+        let bit = 1u64<<segment(r.role)
+        let first = position(ids.view_of(),r.id) ?? return .Err("missing_dependency")
+        if (marks[first].flags&bit) != 0 { continue }
+        let todo:Vec<u64> = [first]
+        if marks[first].flags == 0 { marks[first].root = r.id }
+        marks[first].flags |= bit
+        let head = 0u64
+        while head < todo.len() {
+            let i = todo[head]
+            head += 1
+            if inputs[i].origin != .Runtime { return .Err("development_dependency") }
+            for id in inputs[i].refs {
+                let j = position(ids.view_of(),id) ?? return .Err("missing_dependency")
+                if (marks[j].flags&bit) != 0 { continue }
+                if marks[j].flags == 0 {
+                    marks[j].root = r.id
+                    marks[j].parent = inputs[i].id
+                }
+                marks[j].flags |= bit
+                todo.push(j)
+            }
+        }
+    }
+    let data:Vec<Vec<u8>> = []
+    for i in 0..inputs.len() {
+        let a = inputs[i]
+        if a.origin != .Runtime { audit.excluded.push(a.id); continue }
+        let mark = marks[i]
+        if mark.flags == 0 { audit.orphans.push(a.id); continue }
+        let n = a.data.len()
+        if n == 0 || n > 16777216 || n > 67108864-audit.source_bytes { return .Err("payload_size") }
+        audit.source_bytes += n
+        let raw = hash(a.data.view_of())
+        let g = group(mark.flags)
+        let duplicate = manifest.entries.len()
+        for j in 0..manifest.entries.len() {
+            if manifest.entries[j].raw_hash == raw { duplicate = j; break }
+        }
+        let e = Entry {id:a.id,refs:a.refs.clone(),group:g,root:mark.root,parent:mark.parent,
+            original:n,packed:0,raw_hash:raw,chunk:"",owner:a.id}
+        if duplicate < manifest.entries.len() {
+            let prior = manifest.entries[duplicate]
+            e.owner = prior.id
+            e.chunk = prior.chunk.clone()
+            e.packed = prior.packed
+            if prior.group != g { manifest.entries[duplicate].group = 0 }
+            audit.duplicates.push(a.id)
+            data.push([])
+        } else {
+            let bytes = std.compress.deflate.deflate_zlib_level(a.data.view_of(),9)
+            e.chunk = hash(bytes.view_of())
+            e.packed = bytes.len()
+            data.push(move bytes)
+        }
+        manifest.entries.push(move e)
+    }
+    // A promoted canonical payload can carry its own dependency list. Keep
+    // closing the core set until all such dependencies are available at boot.
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..manifest.entries.len() {
+            if manifest.entries[i].group != 0 { continue }
+            for k in 0..manifest.entries[i].refs.len() {
+                let id = manifest.entries[i].refs[k]
+                let j = locate(manifest,id) ?? return .Err("missing_dependency")
+                if manifest.entries[j].group != 0 { manifest.entries[j].group = 0; changed = true }
+                let owner = locate(manifest,manifest.entries[j].owner) ?? return .Err("missing_payload")
+                if manifest.entries[owner].group != 0 { manifest.entries[owner].group = 0; changed = true }
+            }
+        }
+    }
+    for e in manifest.entries { if e.owner == e.id { audit.bytes[e.group] += e.packed } }
+    if std.json.encode(manifest).len() > 1048576 { return .Err("manifest_size") }
+    .Ok(.{manifest:move manifest,audit:move audit,data:move data})
+}
+
+priv fn locate(m:Manifest,id:u64) -> Option<u64> {
+    let low = 0u64
+    let high = m.entries.len()
+    while low < high {
+        let mid = (low+high)/2
+        if m.entries[mid].id == id { return .Some(mid) }
+        if m.entries[mid].id < id { low = mid+1 } else { high = mid }
+    }
+    .None
+}
+
+priv fn valid(m:Manifest) -> bool {
+    if m.version != 1 || m.generation == 0 || !ordered(m.roots.view_of()) ||
+       m.entries.is_empty() || m.entries.len() > 512 ||
+       (m.generation == 1 && !m.base.is_empty()) || (m.generation > 1 && !key(m.base)) { return false }
+    let total = 0u64
+    for i in 0..m.entries.len() {
+        let e = m.entries[i]
+        if e.id == 0 || (i > 0 && m.entries[i-1].id >= e.id) || e.group > 3 ||
+           e.original == 0 || e.original > 16777216 || e.packed == 0 || e.packed > 17825792 ||
+           !key(e.chunk) || !key(e.raw_hash) || !ascending(e.refs.view_of()) { return false }
+        total += e.original
+    }
+    if total > 67108864 { return false }
+    for root in m.roots {
+        let i = locate(m,root.id) ?? return false
+        if m.entries[i].group != 0 && m.entries[i].group != segment(root.role) { return false }
+    }
+    for e in m.entries {
+        let i = locate(m,e.owner) ?? return false
+        let canonical = m.entries[i]
+        if canonical.owner != canonical.id || canonical.id > e.id || canonical.chunk != e.chunk ||
+           canonical.original != e.original || canonical.raw_hash != e.raw_hash || canonical.packed != e.packed ||
+           (canonical.group != 0 && canonical.group != e.group) { return false }
+        for id in e.refs {
+            let j = locate(m,id) ?? return false
+            if m.entries[j].group != 0 && m.entries[j].group != e.group { return false }
+        }
+    }
+    true
+}
+
+priv fn sample(id:u64,origin:Origin,deps:Vec<u64>) -> Input {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(id.to_u32())
+    .{id:id,origin:origin,data:move b,refs:deps.clone()}
+}
+
+test "a shared payload enters core while unreachable and forbidden files stay outside" {
+    let items:Vec<Input> = [sample(1,.Runtime,[]),sample(2,.Runtime,[4]),sample(3,.Runtime,[4]),
+        sample(4,.Runtime,[]),sample(5,.Runtime,[]),sample(6,.Transport,[])]
+    let roots:Vec<Root> = [.{id:1,role:LAUNCH},.{id:2,role:EXTRA},.{id:3,role:LOCALE}]
+    let .Ok(p) = build(items.view_of(),roots.view_of(),1,"") else { assert false; return }
+    assert valid(p.manifest) && p.manifest.entries[3].group == 0
+    assert p.audit.orphans.len() == 1 && p.audit.excluded.len() == 1
+    items[0].refs.push(6)
+    assert build(items.view_of(),roots.view_of(),1,"") is .Err("development_dependency")
+    items[0].refs[0] = 9
+    assert build(items.view_of(),roots.view_of(),1,"") is .Err("missing_dependency")
+}
