@@ -5,6 +5,7 @@ pub struct Renderer {
     pub device:u64 = 0
     pub queue:u64 = 0
     pub mesh:u64 = 0
+    programs:ProgramCache = .{}
     pub finish:u64 = 0
     pub compare:u64 = 0
     vertex_count:u64 = 0
@@ -61,6 +62,7 @@ pub fn shutdown(mut g:Renderer) needs { Cocoa } {
     drop_object(g.indices)
     drop_object(g.fixed)
     drop_object(g.compare)
+    discard_programs(g.programs)
     drop_object(g.mesh)
     drop_object(g.finish)
     if g.view != 0 {
@@ -281,7 +283,8 @@ priv fn draw_mesh(g:Renderer, commands:u64, target:Surface, camera:u64, moving:u
     let pass = pass_for(target.color,target.depth)
     let e = Cocoa.one(commands,Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),pass)
     if e == 0 { return false }
-    let _ = Cocoa.one(e,Cocoa.sel(c"setRenderPipelineState:"),g.mesh)
+    let state = if g.programs.active == 0 { g.mesh } else { g.programs.states[g.programs.active-1] }
+    let _ = Cocoa.one(e,Cocoa.sel(c"setRenderPipelineState:"),state)
     let _ = Cocoa.one(e,Cocoa.sel(c"setDepthStencilState:"),g.compare)
     let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),camera,0,1)
     if g.opacity != 0 { let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.opacity,0) }
@@ -459,4 +462,99 @@ test "validate triangle count and indices before GPU upload" {
     assert !valid_mesh(data)
     assert extent(1280,720) && !extent(0,540) && !extent(960,4097)
     assert camera_record(.{eye:rakt.spatial.v(0.0,0.0,0.0)},1.0,0.0).len() == 64
+}
+
+/// Programs must use the fallback's indexed ABI and attachment formats.
+pub struct Program { pub key:rakt.variants.Key, pub source:str }
+
+priv struct ProgramCache {
+    build:u64 = 0
+    active:u64 = 0
+    keys:Vec<rakt.variants.Key> = []
+    sources:Vec<str> = []
+    states:Vec<u64> = []
+    misses:u64 = 0
+    requests:u64 = 0
+}
+
+@derive(Copy, std.Json)
+pub struct ProgramStats {
+    pub build:u64
+    pub entries:u64
+    pub active:u64
+    pub requests:u64
+    pub misses:u64
+}
+
+pub fn program_stats(g:Renderer) -> ProgramStats {
+    let c = g.programs
+    .{build:c.build,entries:c.states.len()+(if g.mesh == 0 { 0u64 } else { 1u64 }),
+        active:c.active,requests:c.requests,misses:c.misses}
+}
+
+priv fn discard_programs(c:ProgramCache) needs { Cocoa } {
+    for state in c.states { drop_object(state) }
+}
+
+priv fn indexed_program(device:u64,code:str) -> u64 needs { Cocoa } {
+    if code.is_empty() { return 0 }
+    let source = native_text(code)
+    defer drop_object(source)
+    if source == 0 { return 0 }
+    let lib = Cocoa.three(device,Cocoa.sel(c"newLibraryWithSource:options:error:"),source,0,0)
+    if lib == 0 { return 0 }
+    defer drop_object(lib)
+    pipeline(device,lib,true,true)
+}
+
+/// Load between routes on the renderer's owner thread. Reuse an exact
+/// manifest and source match. A failed replacement preserves the previous
+/// states, counters and active selection. The fallback belongs to open_indexed.
+pub fn warm_indexed(mut g:Renderer,m:rakt.variants.Manifest,programs:[Program]) -> Result<u64,str> needs { Cocoa } {
+    if g.device == 0 || g.mesh == 0 || g.finish != 0 { return .Err("indexed_required") }
+    if programs.len() > 65536 { return .Err("variant_count") }
+    let keys:Vec<rakt.variants.Key> = []
+    for entry in programs { keys.push(entry.key) }
+    let planned = rakt.variants.plan(m,keys.view_of())
+    if planned is .Err(problem) { return .Err(problem.clone()) }
+    let .Ok(plan) = planned else { return .Err("invalid_manifest") }
+    let ids:Vec<u64> = []
+    let same = g.programs.build == m.build && g.programs.keys.len() == plan.keys.len()
+    for i in 0..plan.keys.len() {
+        let key = plan.keys[i]
+        for j in 0..programs.len() {
+            if programs[j].key != key { continue }
+            if same && (g.programs.keys[i] != key || g.programs.sources[i] != programs[j].source) { same = false }
+            ids.push(j)
+            break
+        }
+    }
+    if same {
+        g.programs.active = 0
+        return .Ok(0)
+    }
+    let next = ProgramCache {build:m.build}
+    for index in ids {
+        let state = indexed_program(g.device,programs[index].source)
+        if state == 0 {
+            discard_programs(next)
+            return .Err("variant_pipeline")
+        }
+        next.states.push(state)
+        next.sources.push(programs[index].source.clone())
+        next.keys.push(programs[index].key)
+    }
+    discard_programs(g.programs)
+    g.programs = move next
+    .Ok(ids.len())
+}
+
+/// No shader source, allocation or compilation in the draw-time lookup.
+/// A miss returns zero and selects the original fallback immediately.
+pub fn select_program(mut g:Renderer,build:u64,key:rakt.variants.Key) -> u64 {
+    let slot = rakt.variants.slot(build,g.programs.build,g.programs.keys.view_of(),key)
+    g.programs.active = slot
+    g.programs.requests += 1
+    if slot == 0 { g.programs.misses += 1 }
+    slot
 }
