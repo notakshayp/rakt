@@ -81,3 +81,68 @@ Run `blood run prism.ridge` in the isolated package above. The [route](../exampl
 Run `blood run rakt.bench -- --metal` on an Apple Silicon desktop to check the same choices in [indexed Metal draws](../examples/consumer/prism/ridge_gpu.blood). The vertex buffer stays resident. A separate pass compares each object's ID and another compares reverse depth quantized to 24 bits. Each comparison is byte-exact against the full GPU draw. After two warmup draws the ID pass records 12 paired GPU command times per half in microseconds with alternating order. The report excludes CPU selection, index updates and readback from GPU times.
 
 This is an opt-in CPU selector. An open view can cost more than drawing the original list. Measure the entire frame before enabling it in gameplay. The fixture exercises a CPU depth source and a specific Metal projection. It cannot establish equivalent coverage for arbitrary shaders or multisampling.
+
+## Masked ridge views
+
+If multiple batches share this frame's opaque depth, reduce it once. Assign separate view IDs to the camera, each mirror and each light. Advance the epoch every frame and whenever the opaque geometry, cutout mask or coverage changes. The hierarchy owns a reduced snapshot, so the source buffer can be reused.
+
+```blood
+let view = rakt.spatial.OcclusionView {epoch:frame,view_id:pass,lens:rakt.spatial.view_projection(f)}
+let h = rakt.spatial.occlusion_hierarchy(view,f.depth.view_of())
+let trees = rakt.spatial.occlusion_batch(h,view,tree_bounds.view_of(),false)
+let rocks = rakt.spatial.occlusion_batch(h,view,rock_bounds.view_of(),false)
+```
+
+Pass the **current** view to every query. A different epoch, view ID, projection or invalid depth shape makes `occlusion_matches(h,view)` false. The query keeps every candidate as `uncertain`. The game must change the epoch when the scene changes at a fixed lens. The selector cannot detect stale input relabeled as current. Set the last argument to true for a full reference. Use `occlusion_reason(decision.reason)` to log why an instance survived.
+
+Run these commands in the exported consumer at the top of this page. The three arguments to `ridge_inspect` are frame (0–23), view (0 camera, 1 mirror, 2 light) and tree ID (3–658). Invalid queries exit 2.
+
+```sh
+blood run prism.ridge_views
+blood run prism.ridge_inspect -- 0 0 8
+blood run prism.ridge_inspect -- 0 2 8
+blood run prism.ridge_inspect -- 18 0 8
+```
+
+```jsonl
+{"ok":true,"frame":0,"view":0,"id":8,"reason":"occluded","candidates":656,"submitted":402,"rejected":254}
+{"ok":true,"frame":0,"view":2,"id":8,"reason":"exposed","candidates":656,"submitted":571,"rejected":85}
+{"ok":true,"frame":18,"view":0,"id":8,"reason":"near","candidates":656,"submitted":656,"rejected":0}
+```
+
+The [second route](../examples/consumer/prism/ridge_views.blood) raises the grove four metres behind a masked sheet. It uses a nearest-sampled 32 × 32 opacity map with three holes. The camera crosses the sheet between frames 11 and 12, turns 180° at 18 and returns via an oblique view at 19. Each pose also has a reflection across the water at zero metres and a moving perspective light.
+
+The [CPU run](evidence/bank-cpu.json) matched every ID, depth and color in all 72 views. It rejected 2,998 camera, 1,160 mirror and 1,942 light submissions, leaving 41,132 of 47,232 candidates. Queries with an incorrect epoch or view kept all 47,232. Reusing the previous frame's list directly would lose 16,221 visible tree pixels. Sealing holes in the depth source would lose 42,155. Reusing the camera list would lose 25,179 reflected pixels and 694 light-view pixels.
+
+### Live draw comparison
+
+Run `blood run rakt.bench -- --metal` at the repository root on an Apple Silicon desktop. To run only [the bank comparison](../examples/consumer/prism/ridge_views_gpu.blood), use the exported consumer.
+
+```sh
+mkdir -p BankCheck.app/Contents/MacOS BankCheck.app/Contents/Resources
+cp prism/Info.plist BankCheck.app/Contents/
+cp prism/bank.metal BankCheck.app/Contents/Resources/
+echo yes > BankCheck.app/Contents/Resources/bank-check.txt
+blood build prism.main -o BankCheck.app/Contents/MacOS/prism
+codesign --force --sign - BankCheck.app
+codesign --verify --strict BankCheck.app
+open -n -W BankCheck.app
+cat prism-results/bank.json
+```
+
+The [Metal run](evidence/bank-metal.json) compared 144 pairs of images across the same 72 views. Object IDs and 24-bit reverse depth matched full draws byte for byte. Reusing camera decisions changed seven mirror and four light ID images. Below, the same [shader](../examples/consumer/prism/bank.metal) renders both images. Only the depth used for selection in frame 0 changes.
+
+| Masked depth preserves the grove | Solid depth wrongly removes it |
+| --- | --- |
+| ![Green trees visible through three openings](evidence/bank-camera.png) | ![Tree pixels disappear from the openings](evidence/bank-sealed.png) |
+
+The timing run uses a 320 × 180 window drawable with display sync disabled, six warmup draws and twelve alternating full and selected pairs per half. Both start with resident vertices and a full index buffer. The selected path rasterizes masked depth on the CPU, reduces it, checks all 656 bounds and builds and uploads indices when needed. The blocked half transferred 1,404,000 index bytes. The open half rejected nothing and transferred zero.
+
+Elapsed times include drawable acquisition and synchronous command completion. They exclude restoring the full list before each trial, window events, diagnostic captures, readback, encoding image files and the later display scanout. GPU times cover the command alone. The table gives arithmetic means in milliseconds on macOS 27.2.1 arm64 with Blood 0.0.19.
+
+| Segment | CPU depth and selection | Index work | Full GPU | Selected GPU | Full elapsed | Selected elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Blocked | 1.290 | 0.225 | 3.587 | 2.947 | 12.007 | 10.842 |
+| Open | 0.256 | No upload | 3.433 | 2.362 | 10.049 | 10.442 |
+
+In the blocked segment, mean CPU selection and index work took 1.515 ms, exceeding the 0.641 ms difference in mean GPU time. The median elapsed time rose from 7.061 to 7.938 ms despite a lower mean. Drawable waits vary even in the open segment where both paths draw identical geometry. These short samples support keeping selection opt-in. Measure on the target scene before assuming an improvement. The comparison uses single-sample cutout coverage at mip level zero and separate mirror and light passes.
