@@ -145,6 +145,10 @@ Read **World streaming** in the shared benchmark JSON. Compare `stream.last` wit
 
 Use the [rain path](runoff.md) to compare slow and fast digests, material gains, snow and ice depths, and the exact volume accumulated at each outlet. Inspect changes at ticks 13, 19, 31 and 117.
 
+## Inspect the atmosphere
+
+Read the [Tarn replay](atmosphere.md) in valley and shelter pairs. Compare visibility, wind, listener gains, shaft radiance and projected shadow direction. Verify the camera and weather cuts before comparing temporal stability.
+
 ## Inspect a multipass draw
 
 Use the [standalone Quay export](metal-consumer.md#reproduce-quay) to run `blood run quay.preflight` without a display. The three intentional errors name assets 601–603 and their missing map or invalid transform. Columns in `panels` are shadow, mirror and camera draws for the cards alone. A zero camera count with a nonzero mirror or shadow count is expected in the last four poses.
