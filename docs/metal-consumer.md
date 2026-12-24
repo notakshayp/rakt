@@ -194,3 +194,18 @@ The probe runs the same 1280 × 720 orbit, synchronized to the display and cappe
 - Bindings added for observation are `CACurrentMediaTime`, `presentedTime`, `setFramebufferOnly:`, `framebufferOnly`, `blitCommandEncoder` and `copyFromTexture:toTexture:`. Ordinary calls do not retain drawables for measurement or issue copies.
 
 Check `prism-results/report.json` for four runs and 24 matching triplets. The standalone app also saves `route-0.json` through `route-3.json` with individual attempts and separate PNGs for each mode. The shared suite requires at least 95% timestamp coverage for both GPU and presentation, validates mode order and checks shutdown. It does not require a performance gain.
+
+### M5 queue measurements
+
+[Probe revision e607046](https://github.com/notakshayp/rakt/commit/e6070462cabd3f4e031b5ea2fa39ef9dc04eb787) · macOS 27.2.1 · 16 GB Apple M5 MacBook Air · Blood 0.0.19 · [All timings in µs](evidence/prism-queue.json) · [Matched drawable samples](evidence/prism-queue.mp4)
+
+Each cell below gives p50 / p95 / p99 in milliseconds. The 30 Hz cap controls submission. Display intervals can still span multiple refreshes. The two modes share the same 900 camera samples. One display timestamp was unavailable in the first run, leaving 897 valid intervals there and 899 in each other run.
+
+| Mesh | Mode | Display interval | Camera to display | CPU completion wait | GPU execution |
+| --- | --- | --- | --- | --- | --- |
+| Resident | Blocking | 33.333 / 49.999 / 50.000 | 18.967 / 36.003 / 52.256 | 1.001 / 3.113 / 4.541 | 0.703 / 2.800 / 4.218 |
+| Resident | Queued | 33.333 / 33.334 / 50.000 | 26.414 / 42.717 / 43.299 | 0.012 / 0.021 / 0.030 | 0.796 / 2.661 / 3.636 |
+| 29 replacements | Queued | 33.333 / 49.999 / 50.000 | 18.946 / 35.677 / 36.735 | 0.011 / 0.019 / 0.027 | 0.497 / 2.586 / 3.704 |
+| 29 replacements | Blocking | 33.333 / 50.000 / 66.666 | 32.680 / 49.348 / 49.787 | 1.031 / 2.903 / 4.398 | 0.649 / 2.583 / 4.108 |
+
+Peak uncollected commands were zero and two. Queueing reduced CPU wait on both routes. On the resident route it **increased camera-to-display p95 by 6.714 ms**. With replacements it lowered that figure by 13.671 ms. This is one run per condition on a shared machine. Keep the default synchronous unless the specific game benefits. The clip pairs the 24 untimed poses at 12 fps, blocking on the left and queued on the right. Each original pair matched the offscreen reference before video encoding.
