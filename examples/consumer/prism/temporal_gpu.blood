@@ -1,0 +1,134 @@
+namespace prism
+
+priv fn fence_data(frame:u64,rate:f64,scale:f64) -> std.bytes.Bytes {
+    let t = frame.to_f64()
+    let b = if frame == 0 { 0.0 } else { t-1.0 }
+    let data = std.bytes.Bytes.new()
+    rakt.spatial.append_world(mut data,rakt.spatial.v(fence_shift(t,rate),wall_shift(t,rate),fence_shift(b,rate)),
+        std.f32.to_bits(wall_shift(b,rate).to_f32()))
+    rakt.spatial.append_world(mut data,rakt.spatial.v(scale,0.0,0.0),0)
+    data
+}
+
+/// Probe fresh/reused confidence on a flat source where every pixel has
+/// the same expected outcome. The texture alpha byte encodes 1..8 frames.
+priv fn history_checks(mut g:rakt.mac.Temporal) -> bool needs { rakt.mac.Cocoa } {
+    for i in 0u64..12 {
+        let input = rakt.spatial.Raster {width:48,height:36}
+        let output = rakt.spatial.Raster {width:64,height:48}
+        if i >= 3 { input = output }
+        if i >= 5 { output = .{width:80,height:60} }
+        let p = rakt.temporal.Pass {frame:i,internal:input,output:output,cut:i == 2}
+        let d = std.bytes.Bytes.new()
+        rakt.spatial.append_world(mut d,rakt.spatial.v(0.0,0.0,0.0),0)
+        let expected = if i == 8 { 12.0 } else if i == 9 { 0.0 } else { 4.0 }
+        let x = if i == 10 { 100.0 } else { 0.0 }
+        let opacity:f64 = if i == 6 { 0.5 } else { 1.0 }
+        rakt.spatial.append_world(mut d,rakt.spatial.v(x,4.0,expected),std.f32.to_bits(opacity.to_f32()))
+        let .Ok(r) = rakt.mac.draw_temporal(mut g,p,d,false) else { return false }
+        if r.pixels.len() != output.width*output.height { return false }
+        for c in r.pixels {
+            let byte = c>>24
+            let reuse = i == 1 || i == 4 || i == 11
+            if (reuse && byte != 64) || (!reuse && byte != 32) { return false }
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct FenceMetal {
+    layout:rakt.temporal.Layout
+    quality:Score
+    gpu_samples:u64
+    gpu_p50_us:u64
+    gpu_p95_us:u64
+    history_pixels:u64
+    confidence_sum:u64
+}
+
+priv fn save_fence(base:str,colors:Vec<u32>) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    for y in 0..FENCE_H {
+        bytes.push_byte(0)
+        for x in 0..FENCE_W { bytes.push_u24_be(colors[y*FENCE_W+x]&0xffffff) }
+    }
+    let png = rakt.pixels.png_rgb(FENCE_W.to_u32(),FENCE_H.to_u32(),bytes)
+    std.sys.Fs.write_atomic("$base.png",png) ?? return false
+    true
+}
+
+priv fn run_fence(mut g:rakt.mac.Temporal,rate:f64,real:Vec<Truth>,mode:u64,base:str) -> Option<FenceMetal> needs { rakt.mac.Cocoa,std.sys.Fs } {
+    let input = rakt.spatial.Raster {width:FENCE_W,height:FENCE_H}
+    let output = input
+    if mode >= 3 { input = .{width:48,height:36} }
+    let p = rakt.temporal.Pass {frame:0,internal:input,output:output,native:mode == 0,spatial_only:mode == 1 || mode == 3}
+    let sums = Sums {}
+    let was:Vec<f64> = []
+    let durations:Vec<u64> = []
+    let reused = 0u64
+    let confidence = 0u64
+    let .Some(info) = rakt.temporal.layout(p,.None) else { return .None }
+    for frame in 0..FENCE_FRAMES {
+        p.frame = frame
+        let .Ok(r) = rakt.mac.draw_temporal(mut g,p,fence_data(frame,rate,1.0),false) else { return .None }
+        if r.pixels.len() != FENCE_W*FENCE_H { return .None }
+        let now:Vec<f64> = []
+        for pixel in r.pixels {
+            let a = pixel>>24
+            if a < 32 || (r.layout.reset && a != 32) { return .None }
+            if a > 32 { reused += 1 }
+            confidence += a.to_u64()
+            now.push((pixel&255).to_f64()/255.0)
+        }
+        if frame > 0 { measure(mut sums,frame,now,was,real[frame],real[frame-1]) }
+        if frame >= 8 && r.gpu_us is .Some(us) { durations.push(us) }
+        if mode == 0 || mode == 2 || mode == 4 {
+            if !save_fence("$base-$mode-$frame",r.pixels) { return .None }
+        }
+        was = move now
+        if frame == 16 { info = r.layout }
+    }
+    durations.sort()
+    let n = durations.len()
+    if n == 0 || (mode == 2 || mode == 4) != (reused != 0) { return .None }
+    .Some(.{layout:info,quality:score(sums),gpu_samples:n,gpu_p50_us:durations[(n-1)/2],
+            gpu_p95_us:durations[n-1-n/20],history_pixels:reused,confidence_sum:confidence})
+}
+
+/// A full native route and two matched controls per input size. Reuse the
+/// CPU truth images without deriving any quality metrics from GPU estimates.
+priv fn compare_fence(mut g:rakt.mac.Temporal,rate:f64,base:str) -> str needs { rakt.mac.Cocoa,std.sys.Fs } {
+    let refs:Vec<Truth> = []
+    for frame in 0..FENCE_FRAMES { refs.push(truth(frame.to_f64(),rate)) }
+    let rows:Vec<FenceMetal> = []
+    for mode in 0u64..5 {
+        let .Some(row) = run_fence(mut g,rate,refs,mode,base) else { return "fence_mode_$mode" }
+        rows.push(move row)
+    }
+    std.json.encode(rows)
+}
+
+priv fn temporal_probe(engine:str,shader:str,dir:str) -> str needs { rakt.mac.Cocoa,std.sys.Fs } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let g = rakt.mac.Temporal {}
+    defer rakt.mac.close_temporal(mut g)
+    let problem = rakt.mac.open_temporal(mut g,engine,shader)
+    if !problem.is_empty() { return problem }
+    if !history_checks(mut g) { return "history_checks" }
+    let slow = compare_fence(mut g,0.1,"$dir/slow")
+    if !slow.starts_with("[") { return "slow_$slow" }
+    let fast = compare_fence(mut g,1.0,"$dir/fast")
+    if !fast.starts_with("[") { return "fast_$fast" }
+    let window = rakt.mac.temporal_window(mut g,"Prism    /    Temporal reconstruction")
+    if !window.is_empty() { return window }
+    let displayed = 0u64
+    for frame in 0..FENCE_FRAMES {
+        let p = rakt.temporal.Pass {frame:frame,internal:.{width:240,height:135},output:.{width:320,height:180}}
+        let .Ok(live) = rakt.mac.draw_temporal(mut g,p,fence_data(frame,1.0,4.0),true) else { return "present" }
+        if !live.pixels.is_empty() || live.layout.reset != (frame == 0) { return "live_history" }
+        displayed += 1
+    }
+    "{\"ok\":true,\"frames\":$FENCE_FRAMES,\"presented\":$displayed,\"history_checks\":12,\"slow\":$slow,\"fast\":$fast}"
+}
