@@ -1,0 +1,144 @@
+namespace prism
+
+// Four tiles along Z. The rock extends across the joint between tiles
+// one and two. The other two contain an undisturbed approach path.
+priv fn rock_layout() -> rakt.volume.Layout {
+    .{width:8,height:8,depth:32,seed:853,generator:4}
+}
+
+priv fn cliff_field() -> Vec<bool> {
+    let cells:Vec<bool> = []
+    for z in 0u64..32 { for y in 0u64..8 { for x in 0u64..8 {
+        cells.push(y == 0 || (x >= 2 && x <= 5 && z >= 10 && z <= 21))
+    } } }
+    cells
+}
+
+priv fn ridge_skins(w:rakt.volume.World) -> Option<Vec<rakt.volume.Skin>> {
+    let skins:Vec<rakt.volume.Skin> = []
+    for id in 0..rakt.volume.tiles(w) {
+        let skin = rakt.volume.mesh(w,id) ?? return .None
+        skins.push(move skin)
+    }
+    .Some(move skins)
+}
+
+// Trace a two-cell-wide, three-cell-high walker across the floor in
+// either direction. Return the free distance to its first obstruction.
+priv fn free_path(w:rakt.volume.World,reverse:bool) -> u64 {
+    for step in 0u64..16 {
+        let z = if reverse { 23-step } else { 8+step }
+        for x in 3u64..5 {
+            if rakt.volume.sample(w,x,0,z) != .Some(true) { return step }
+            for y in 1u64..4 {
+                if rakt.volume.sample(w,x,y,z) != .Some(false) { return step }
+            }
+        }
+    }
+    16
+}
+
+priv fn rock_view(skins:[rakt.volume.Skin],reverse:bool) -> rakt.spatial.View {
+    let origin = rakt.spatial.v(4.0,2.5,if reverse { 23.5 } else { 8.5 })
+    let view = rakt.spatial.begin(.{eye:origin,yaw:if reverse { 3.141592653589793 } else { 0.0 }})
+    for skin in skins {
+        let id = skin.source.tile.to_u32()+1
+        for face in skin.faces {
+            rakt.spatial.triangle(mut view,face.a,face.b,face.c,0xbb9060,id)
+            rakt.spatial.triangle(mut view,face.a,face.c,face.d,0xbb9060,id)
+        }
+    }
+    view
+}
+
+priv fn verify_entrances(w:rakt.volume.World,skins:[rakt.volume.Skin],forward:u64,backward:u64) -> bool {
+    for skin in skins { if !rakt.volume.current(w,skin.source) { return false } }
+    let oracle = ridge_skins(w) ?? return false
+    for reverse in [false,true] {
+        let distance = free_path(w,reverse)
+        if distance != (if reverse { backward } else { forward }) { return false }
+        let frame = rock_view(skins,reverse)
+        let control = rock_view(oracle.view_of(),reverse)
+        if frame.objects.view_of() != control.objects.view_of() ||
+           frame.depth.view_of() != control.depth.view_of() || frame.canvas.rgb.view_of() != control.canvas.rgb.view_of() {
+            return false
+        }
+        let pixel:u64 = 90*320+160
+        if distance == 16 {
+            if frame.objects[pixel] != 0 || frame.depth[pixel] != 0.0 { return false }
+        } else {
+            let expected = 1.0/(distance.to_f64()-0.5)
+            if frame.objects[pixel] == 0 || std.f64.abs(frame.depth[pixel]-expected) > 0.000001 { return false }
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct DigStep { cells:u64, tiles:Vec<u64>, ns:u64 }
+
+priv fn dig_step(mut w:rakt.volume.World,mut skins:Vec<rakt.volume.Skin>,edit:rakt.volume.Edit) -> Option<DigStep>
+    needs { std.sys.Clock } {
+    let before = std.sys.Clock.now()
+    let .Ok(change) = rakt.volume.apply(mut w,edit) else { return .None }
+    let ids:Vec<u64> = []
+    for s in change.dirty {
+        if s.tile != 1 && s.tile != 2 { return .None }
+        if rakt.volume.current(w,skins[s.tile].source) { return .None }
+        let next = rakt.volume.mesh(w,s.tile) ?? return .None
+        if next.source != s { return .None }
+        skins[s.tile] = move next
+        ids.push(s.tile)
+    }
+    let ns = std.sys.Clock.now()-before
+    if ids.len() != 2 || ids[0] == ids[1] || ns == 0 { return .None }
+    .Some(.{cells:change.cells,tiles:move ids,ns:ns})
+}
+
+pub fn tunnel_write() -> u8 needs { std.sys.Clock,std.sys.Fs,std.sys.Stdio } {
+    provide { std.sys.Clock.Live,std.sys.SystemFs,std.sys.SystemStdio } {
+        let folder = "prism-results"
+        let path = "$folder/cave-v1.json"
+        let exists = std.sys.Fs.exists(path) ?? return 1
+        if exists { return 2 }
+        std.sys.Fs.make_dir_all(folder) ?? return 1
+        let w = rakt.volume.create(rock_layout(),cliff_field()) ?? return 1
+        let skins = ridge_skins(w) ?? return 1
+        if !verify_entrances(w,skins.view_of(),2,2) { return 1 }
+        let updates:Vec<DigStep> = []
+        let cut = rakt.volume.Edit {x:3,y:1,z:10,w:2,h:3,d:12,solid:false}
+        let plug = rakt.volume.Edit {x:3,y:1,z:15,w:2,h:3,d:1,solid:true}
+        for i in 0u64..3 {
+            let e = if i == 0 { cut } else { plug }
+            e.solid = i == 1
+            let change = dig_step(mut w,mut skins,e) ?? return 1
+            if change.cells != (if i == 0 { 72 } else { 6 }) { return 1 }
+            updates.push(move change)
+            let a:u64 = if i == 1 { 7 } else { 16 }
+            let b:u64 = if i == 1 { 8 } else { 16 }
+            if !verify_entrances(w,skins.view_of(),a,b) { return 1 }
+        }
+        let raw = rakt.volume.edits(w)
+        std.sys.Fs.write_atomic(path,raw) ?? return 1
+        std.sys.Stdio.write_out("{\"ok\":true,\"pairs\":8,\"bytes\":${raw.len()},\"updates\":${std.json.encode(updates)}}\n") ?? return 3
+        0
+    }
+}
+
+pub fn tunnel_read() -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    provide { std.sys.SystemFs,std.sys.SystemStdio } {
+        let raw = std.sys.Fs.read_text("prism-results/cave-v1.json") ?? return 1
+        let other = rock_layout()
+        other.generator += 1
+        if !(rakt.volume.replay(other,cliff_field(),raw) is .Err("generator")) { return 1 }
+        let .Ok(w) = rakt.volume.replay(rock_layout(),cliff_field(),raw) else { return 1 }
+        if rakt.volume.edits(w) != raw { return 1 }
+        let skins = ridge_skins(w) ?? return 1
+        if !verify_entrances(w,skins.view_of(),16,16) { return 1 }
+        for z in 10u64..22 {
+            if rakt.volume.sample(w,3,4,z) != .Some(true) || rakt.volume.sample(w,2,2,z) != .Some(true) { return 1 }
+        }
+        std.sys.Stdio.write_out("{\"ok\":true,\"pairs\":2,\"bytes\":${raw.len()},\"forward\":16,\"reverse\":16,\"incompatible\":true}\n") ?? return 3
+        0
+    }
+}
