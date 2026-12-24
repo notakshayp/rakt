@@ -1,0 +1,129 @@
+namespace rakt.checks
+
+priv fn power_source(consumer:str) -> str needs { std.sys.Process,std.sys.Stdio } {
+    let raw = output(consumer,"/usr/bin/pmset",["-g","batt"]) ?? ""
+    if raw.starts_with("Now drawing from 'AC Power'") { return "ac" }
+    if raw.starts_with("Now drawing from 'Battery Power'") { return "battery" }
+    "unknown"
+}
+
+/// Retain the model family only. Never print or write the hardware inventory.
+priv fn air_model(consumer:str) -> bool needs { std.sys.Process } {
+    let ret = std.sys.Process.run_status(.{program:"/usr/sbin/system_profiler",cwd:consumer.clone(),
+        args:["SPHardwareDataType","-json"],stdout:.Capture,stderr:.Capture,timeout_ns:15000000000}) ?? return false
+    let good = std.sys.Exit.Code {code:0}
+    if ret.status != good { return false }
+    let items = obj(parse(ret.stdout),"SPHardwareDataType")
+    rakt.host.string(items.at(0) ?? .Null,"machine_name") == "MacBook Air"
+}
+
+@derive(std.Json)
+priv struct TrialManifest {
+    schema:u64 = 1
+    revision:str
+    compiler:str
+    scene:str = "Prism island with raised crystal"
+    camera:str = "orbit at tick modulo 600 divided by 600"
+    input:str = "sine ray at crystal height"
+    renderer:str = "indexed Metal with display sync"
+    resolution:str = "1280x720"
+    render_scale:f64 = 1.0
+    quality:str = "fixed full geometry, procedural materials"
+    order:str = "first sync, warm sync queued queued sync, sustained queued"
+    focus:str = "sample isKeyWindow at each attempt"
+    cache:str = "new process then reused pipeline, driver caches untouched"
+    power_start:str
+    power_end:str = "unknown"
+    machine:str = "MacBook Air"
+    model:str
+    processor:str
+    ram_bytes:str
+    os:str
+    thermal_start:Option<str>
+    thermal_end:Option<str> = .None
+}
+
+priv fn device_rows(v:std.json.Value) -> bool {
+    let rows = obj(v,"runs")
+    if !yes(v,"ok") || !yes(v,"parity") || !yes(v,"complete") || rows.len() != 6 { return false }
+    let game = rakt.host.string(rows.at(0) ?? .Null,"gameplay")
+    if game.len() != 64 { return false }
+    let pass30 = true
+    let pass60 = true
+    for i in 0u64..6 {
+        let row = rows.at(i) ?? return false
+        let r = obj(row,"result")
+        let n:u64 = if i == 5 { 18001 } else { 600 }
+        let queued = i == 2 || i == 3 || i == 5
+        let timing = obj(r,"interval")
+        let p = num(timing,"p95_us")
+        if rakt.host.number(row,"order") != i || yes(row,"queued") != queued ||
+           rakt.host.string(row,"gameplay") != game || num(row,"hits") == 0 ||
+           !yes(r,"complete") || num(r,"frames") != n || num(r,"focused") != n ||
+           num(r,"peak_rss_bytes") == 0 || num(r,"first_display_us") == 0 ||
+           num(obj(r,"input"),"count") != n || num(obj(r,"gpu"),"count") != n ||
+           num(timing,"count") != n-1 || p == 0 || num(timing,"p50_us") > p ||
+           num(timing,"p99_us") < p || num(timing,"peak_us") < num(timing,"p99_us") ||
+           (i == 5 && num(r,"span_us") < 299000000) { return false }
+        if queued && p > 33333 { pass30 = false }
+        if queued && p > 16666 { pass60 = false }
+    }
+    yes(v,"target_30") == pass30 && yes(v,"stretch_60") == pass60
+}
+
+priv fn profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Fs } {
+    let title = "M5 sustained presentation"
+    if !r.sustained {
+        report(mut r,title,"skip","Opt in with --sustain on a 16 GB M5 MacBook Air","null")
+        return
+    }
+    if r.platform != "Darwin arm64" {
+        report(mut r,title,"fail","Apple silicon desktop unavailable","null")
+        return
+    }
+    let processor = output(consumer,"/usr/sbin/sysctl",["-n","machdep.cpu.brand_string"]) ?? ""
+    let ram = output(consumer,"/usr/sbin/sysctl",["-n","hw.memsize"]) ?? ""
+    let model = output(consumer,"/usr/sbin/sysctl",["-n","hw.model"]) ?? ""
+    let os = output(consumer,"/usr/bin/sw_vers",["-productVersion"]) ?? ""
+    if processor != "Apple M5" || ram != "17179869184" || model.is_empty() || os.is_empty() || !air_model(consumer) {
+        report(mut r,title,"fail","Could not verify the requested M5 Air profile","null")
+        return
+    }
+    if !package_app(consumer,"Journey","prism","prism.main","prism/Info.plist","prism/prism.metal") {
+        report(mut r,title,"fail","Could not build the survey","null")
+        return
+    }
+    let lock = "out/benchmarks/presentation.lock"
+    if output(".","mkdir",[lock.clone()]) is .None {
+        report(mut r,title,"fail","Another presentation trial holds the lock","null")
+        return
+    }
+    let manifest = TrialManifest {revision:r.revision.clone(),compiler:r.compiler.clone(),
+        power_start:power_source(consumer),model:model.clone(),processor:processor.clone(),ram_bytes:ram.clone(),
+        os:os.clone(),thermal_start:output(consumer,"/usr/bin/pmset",["-g","therm"])}
+    let result = launch(r.desktop,consumer,"Journey","sustained","run","prism-results/survey.json")
+    manifest.power_end = power_source(consumer)
+    manifest.thermal_end = output(consumer,"/usr/bin/pmset",["-g","therm"])
+    let released = output(".","rmdir",[lock.clone()]) is .Some(_)
+    let meta = std.json.encode(manifest)
+    let saved = std.sys.Fs.write_atomic("${r.dir}/manifest.json",meta) is .Some(_)
+    let copy = output(".","cp",["-R","$consumer/prism-results/survey",r.dir.clone()]) is .Some(_)
+    let ok = released && saved && copy && device_rows(result) && manifest.power_start != "unknown" &&
+        manifest.power_start == manifest.power_end
+    let data = "{\"manifest\":$meta,\"profile\":${result.encode()}}"
+    if !ok {
+        report(mut r,title,"fail","Incomplete profile, changed power source or parity mismatch",data)
+        return
+    }
+    let final_row = obj(obj(result,"runs").at(5) ?? .Null,"result")
+    let p95 = num(obj(final_row,"interval"),"p95_us")
+    let misses = num(final_row,"missed_30")
+    report(mut r,title,if yes(result,"target_30") { "pass" } else { "fail" },
+        "Queued warm and sustained 30 Hz gate · sustained p95 $p95 us · $misses late intervals",data)
+    report(mut r,"M5 60 Hz stretch",if yes(result,"stretch_60") { "pass" } else { "fail" },
+        "Queued warm and sustained 60 Hz gate",result.encode())
+}
+
+test "a smoke test cannot substitute for measured paired trials" {
+    assert !device_rows(parse(r#"{"ok":true,"parity":true,"complete":true,"target_30":true,"runs":[]}"#))
+}
