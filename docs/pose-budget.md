@@ -53,9 +53,10 @@ projected sphere, the current lens and the game's policy to `schedule` once
 per simulation tick. Deliver returned markers to gameplay immediately.
 The shared detail policy supplies hysteresis. Prism chooses 80 and 24
 pixels as boundaries, with intervals of one, two or four ticks. Markers,
-first and last poses, promotions, demotions, teleports and important
-reactions force evaluation. Skipped ticks hold local rotations and still
-advance root motion. Declare a teleport explicitly for short relocations.
+first and last poses, promotions, demotions, camera cuts, teleports
+and important reactions force evaluation. A camera cut resets projected
+size history and leaves the actor's world-space interpolation intact.
+Skipped ticks hold local rotations and still advance root motion. Declare a teleport explicitly for short relocations.
 Larger jumps also invalidate the previous pose automatically.
 
 Call `render_pose` with a fractional position in the last tick. The game
@@ -77,12 +78,13 @@ requires identical event clocks, less than a millimetre of plant slip,
 penetration and grip drift, and a reduction in clip evaluations for both
 crowds. Time varies with the machine.
 
-## Recorded portable comparison
+## Why refresh on camera cuts?
 
 [Linux x86-64 on 6ee2655](https://github.com/notakshayp/rakt/actions/runs/51523243698/job/159231797760)
 ran all nine combinations. The sprint clip fell from 5,656 to 1,192 bytes.
 Its maximum endpoint error from storage was 0.0249 mm. These are the
-irregular-clock rows for each population.
+irregular-clock rows for each population before adding forced refreshes
+at camera cuts.
 
 | Rigs | Full samples | Scheduled samples | CPU ns per 84 vertices |
 | ---: | ---: | ---: | ---: |
@@ -91,9 +93,12 @@ irregular-clock rows for each population.
 | 256 | 6,144 | 3,658 | 2,743 |
 
 The 256-rig run had a maximum 34.24 mm joint difference after scheduling
-and IK, planted slip below 0.001 mm and zero missed events. The suite
-checks all rates against a 50 mm joint bound. This first run predates the
-vertex packet replay and GPU probe below.
+and IK, planted slip below 0.001 mm and zero missed events. The [60 Hz replay](https://github.com/notakshayp/rakt/actions/runs/51524030195/job/159234304423)
+also sampled tick 19, where the opposite swing foot was 52.32 mm behind
+the full-rate pose at the camera reversal. The scheduler now refreshes
+on each cut, including distant characters that stay in the same tier.
+This trades up to two additional evaluations per player for tighter
+tracking. The suite checks every rate against a 50 mm joint bound.
 
 ## Verify skinning on Apple silicon
 
