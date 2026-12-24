@@ -1,0 +1,159 @@
+namespace rakt.spatial
+
+@derive(Copy, Eq)
+pub enum OcclusionReason { Reference, Uncertain, Near, Exposed, Occluded }
+
+@derive(Copy)
+pub struct OcclusionDecision { pub id:u64, pub reason:OcclusionReason }
+
+pub struct OcclusionReport {
+    pub candidates:u64
+    pub rejected:u64
+    pub submitted:u64
+    pub decisions:Vec<OcclusionDecision>
+}
+
+priv struct DepthMip { width:u64, height:u64, depth:Vec<f64> }
+
+/// The farthest covered depth proves occlusion for a whole block. Even
+/// one missing or invalid sample makes that block incapable of rejecting.
+priv fn reduce_depth(src:[f64],width:u64,height:u64) -> DepthMip {
+    let w = (width+1)/2
+    let h = (height+1)/2
+    let depth = Vec.filled<f64>(w*h,0.0)
+    for y in 0..h {
+        let a = y*2*width
+        let b = if y*2+1 < height { a+width } else { a }
+        for x in 0..w {
+            let l = x*2
+            let r = std.num.min(l+1,width-1)
+            let s = src[a+l]
+            let t = src[a+r]
+            let u = src[b+l]
+            let v0 = src[b+r]
+            if std.f64.is_finite(s) && std.f64.is_finite(t) && std.f64.is_finite(u) && std.f64.is_finite(v0) {
+                depth[y*w+x] = std.num.min(std.num.min(s,t),std.num.min(u,v0))
+            }
+        }
+    }
+    .{width:w,height:h,depth:move depth}
+}
+
+priv fn classify_box(p:Projection,levels:[DepthMip],b:Aabb) -> OcclusionReason {
+    if levels.len() == 0 || !finite(b.low) || !finite(b.high) ||
+       b.low.x > b.high.x || b.low.y > b.high.y || b.low.z > b.high.z { return .Uncertain }
+    let w = p.width.to_f64()
+    let h = p.height.to_f64()
+    let focal = p.camera.focal_px*pixel_scale(p)
+    let left = std.f64.INFINITY
+    let bottom = std.f64.INFINITY
+    let right = -std.f64.INFINITY
+    let top = -std.f64.INFINITY
+    let nearest = std.f64.INFINITY
+    // With all corners in front of the near plane, extrema of the
+    // perspective projection occur at corners of the box.
+    for i in 0u64..8 {
+        let x = if (i&1) == 0 { b.low.x } else { b.high.x }
+        let y = if (i&2) == 0 { b.low.y } else { b.high.y }
+        let z = if (i&4) == 0 { b.low.z } else { b.high.z }
+        let q = projected_space(p,v(x,y,z))
+        if !finite(q) { return .Uncertain }
+        if q.z <= near_plane(p.camera) { return .Near }
+        let px = w*0.5+q.x*focal/q.z
+        let py = h*0.5+q.y*focal/q.z
+        if !std.f64.is_finite(px) || !std.f64.is_finite(py) { return .Uncertain }
+        left = std.num.min(left,px)
+        right = std.num.max(right,px)
+        bottom = std.num.min(bottom,py)
+        top = std.num.max(top,py)
+        nearest = std.num.min(nearest,q.z)
+    }
+    if right < 0.0 || top < 0.0 || left >= w || bottom >= h { return .Uncertain }
+    // Pad outwards for sub-pixel rasterization. At the selected level
+    // the inclusive rectangle meets at most two blocks along either axis.
+    let x0 = std.num.max(0.0,std.f64.floor(left)-1.0).to_u64()
+    let y0 = std.num.max(0.0,std.f64.floor(bottom)-1.0).to_u64()
+    let x1 = std.num.min(w-1.0,std.f64.ceil(right)+1.0).to_u64()
+    let y1 = std.num.min(h-1.0,std.f64.ceil(top)+1.0).to_u64()
+    let limit = (1.0+0.000001)/nearest+0.000000001
+    for level in levels {
+        x0 /= 2
+        y0 /= 2
+        x1 /= 2
+        y1 /= 2
+        if x1-x0 > 1 || y1-y0 > 1 { continue }
+        for y in y0..y1+1 {
+            for x in x0..x1+1 {
+                if level.depth[y*level.width+x] <= limit { return .Exposed }
+            }
+        }
+        return .Occluded
+    }
+    .Uncertain
+}
+
+/// Supply one view's current opaque 1/z samples, bottom row first. Zero
+/// denotes an uncovered pixel. Submit everything except .Occluded in order.
+/// This is an occlusion stage only. Frustum selection is independent.
+pub fn occlusion(p:Projection,depth:[f64],bounds:[Aabb],reference:bool) -> OcclusionReport {
+    let levels:Vec<DepthMip> = []
+    if !reference && !bounds.is_empty() && projection_valid(p) &&
+       p.width <= depth.len()/p.height && depth.len() == p.width*p.height {
+        levels.push(reduce_depth(depth,p.width,p.height))
+        loop {
+            let i = levels.len()-1
+            let w = levels[i].width
+            let h = levels[i].height
+            if w == 1 && h == 1 { break }
+            let next = reduce_depth(levels[i].depth.view_of(),w,h)
+            levels.push(move next)
+        }
+    }
+    let decisions:Vec<OcclusionDecision> = []
+    let rejected:u64 = 0
+    for b in bounds {
+        let reason = if reference { OcclusionReason.Reference } else { classify_box(p,levels.view_of(),b) }
+        if reason is .Occluded { rejected += 1 }
+        decisions.push(.{id:b.id,reason:reason})
+    }
+    .{candidates:bounds.len(),submitted:bounds.len()-rejected,rejected:rejected,decisions:move decisions}
+}
+
+test "one uncovered pixel anywhere survives odd depth reductions and camera cuts" {
+    let p = projection(.{eye:v(0.0,0.0,0.0),near_m:0.2},9,5)
+    let boxes:Vec<Aabb> = [.{id:44,low:v(-6.0,-4.0,5.0),high:v(6.0,4.0,6.0)}]
+    let z = Vec.filled<f64>(45,0.4)
+    assert occlusion(p,z.view_of(),boxes.view_of(),false).rejected == 1
+    for i in 0u64..45 {
+        for hole in [0.0f64,-0.2,std.f64.NAN,std.f64.INFINITY] {
+            z[i] = hole
+            let r = occlusion(p,z.view_of(),boxes.view_of(),false)
+            assert r.submitted == 1 && r.decisions[0].reason is .Exposed
+        }
+        z[i] = 0.4
+    }
+    assert occlusion(p,z.view_of(),boxes.view_of(),true).decisions[0].reason is .Reference
+    p.width = 10
+    assert occlusion(p,z.view_of(),boxes.view_of(),false).decisions[0].reason is .Uncertain
+}
+
+test "strict depth, near crossings, invalid geometry and independent views" {
+    let p = projection(.{eye:v(0.0,0.0,0.0),near_m:0.2},32,18)
+    let boxes:Vec<Aabb> = [
+        .{id:6,low:v(-0.1,-0.1,5.0),high:v(0.1,0.1,6.0)},
+        .{id:9,low:v(-0.1,-0.1,4.0),high:v(0.1,0.1,7.0)},
+        .{id:8,low:v(-0.1,-0.1,0.2),high:v(0.1,0.1,9.0)},
+        .{id:3,low:v(0.0,0.0,9.0),high:v(-1.0,1.0,20.0)},
+        .{id:1,low:v(std.f64.NAN,0.0,8.0),high:v(1.0,1.0,9.0)}
+    ]
+    let z = Vec.filled<f64>(576,0.25)
+    let r = occlusion(p,z.view_of(),boxes.view_of(),false)
+    assert r.candidates == 5 && r.rejected == 1 && r.submitted == 4
+    assert r.decisions[0].reason is .Occluded && r.decisions[0].id == 6
+    assert r.decisions[1].reason is .Exposed && r.decisions[2].reason is .Near
+    assert r.decisions[3].reason is .Uncertain && r.decisions[4].reason is .Uncertain
+    z[9*32+16] = 0.0
+    assert occlusion(reflection_frustum(p,0.0).lens,z.view_of(),boxes.view_of(),false).rejected == 0
+    p.shift_x = 0.5
+    assert occlusion(p,z.view_of(),boxes.view_of(),false).rejected == 1
+}

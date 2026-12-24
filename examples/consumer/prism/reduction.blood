@@ -1,0 +1,167 @@
+namespace prism
+
+/// Two materials meet at x = 0 on a gentle saddle. Each side owns its vertices.
+priv fn reduction_sheet() -> rakt.spatial.Indexed {
+    let stream = std.bytes.Bytes.new()
+    for z in 0u64..24 { for x in 0u64..24 {
+        let word:u32 = if x < 12 { 0x01cc7744 } else { 0x024488cc }
+        for k in [0u64,2,1,1,2,3] {
+            let px = (x+k%2).to_f64()/12.0-1.0
+            let pz = (z+k/2).to_f64()/12.0-1.0
+            rakt.spatial.append_world(mut stream,rakt.spatial.v(px,0.2*px*px*(1.0-pz*pz)+0.1*pz*pz,pz),word)
+        }
+    } }
+    rakt.spatial.indexed(stream)
+}
+
+/// A right-angled roof. Both slopes share the ridge vertices at x = 0.
+priv fn reduction_roof() -> rakt.spatial.Indexed {
+    let stream = std.bytes.Bytes.new()
+    for z in 0u64..16 { for x in 0u64..16 {
+        for k in [0u64,2,1,1,2,3] {
+            let px = (x+k%2).to_f64()/8.0-1.0
+            rakt.spatial.append_world(mut stream,rakt.spatial.v(px,1.0-std.f64.abs(px),(z+k/2).to_f64()/8.0-1.0),0x03aaaaaa)
+        }
+    } }
+    rakt.spatial.indexed(stream)
+}
+
+priv fn reduction_corner(vertices:std.bytes.Bytes,indices:std.bytes.Bytes,i:u64) -> rakt.spatial.Point {
+    let at = std.bytes.load_u32_le(indices.view_of(),i*4).to_u64()*16
+    let d = vertices.view_of()
+    rakt.spatial.v(std.f32.from_bits(std.bytes.load_u32_le(d,at)).to_f64(),
+        std.f32.from_bits(std.bytes.load_u32_le(d,at+4)).to_f64(),std.f32.from_bits(std.bytes.load_u32_le(d,at+8)).to_f64())
+}
+
+priv fn reduction_corners(vertices:std.bytes.Bytes,indices:std.bytes.Bytes) -> Vec<rakt.spatial.Point> {
+    let out:Vec<rakt.spatial.Point> = []
+    for i in 0..indices.len()/4 { out.push(reduction_corner(vertices,indices,i)) }
+    out
+}
+
+priv fn segment_gap(p:rakt.spatial.Point,a:rakt.spatial.Point,b:rakt.spatial.Point) -> f64 {
+    let ab = rakt.spatial.minus(b,a)
+    let ap = rakt.spatial.minus(p,a)
+    let t = std.f64.clamp(rakt.spatial.dot(ap,ab)/rakt.spatial.dot(ab,ab),0.0,1.0)
+    let d = rakt.spatial.v(ap.x-ab.x*t,ap.y-ab.y*t,ap.z-ab.z*t)
+    rakt.spatial.dot(d,d)
+}
+
+/// Squared distance to the nearest triangle, by exhaustive search.
+priv fn surface_gap(p:rakt.spatial.Point,mesh:Vec<rakt.spatial.Point>) -> f64 {
+    let best = 1000000.0
+    for f in 0..mesh.len()/3 {
+        let a = mesh[f*3]
+        let b = mesh[f*3+1]
+        let c = mesh[f*3+2]
+        let n = rakt.spatial.cross(rakt.spatial.minus(b,a),rakt.spatial.minus(c,a))
+        let h = rakt.spatial.dot(rakt.spatial.minus(p,a),n)
+        let inside = rakt.spatial.dot(rakt.spatial.cross(rakt.spatial.minus(b,a),rakt.spatial.minus(p,a)),n) >= 0.0 &&
+            rakt.spatial.dot(rakt.spatial.cross(rakt.spatial.minus(c,b),rakt.spatial.minus(p,b)),n) >= 0.0 &&
+            rakt.spatial.dot(rakt.spatial.cross(rakt.spatial.minus(a,c),rakt.spatial.minus(p,c)),n) >= 0.0
+        let d = if inside { h*h/rakt.spatial.dot(n,n) }
+            else { std.f64.min(segment_gap(p,a,b),std.f64.min(segment_gap(p,b,c),segment_gap(p,c,a))) }
+        best = std.f64.min(best,d)
+    }
+    best
+}
+
+/// Corners, edge midpoints and centres of one surface against the other.
+priv fn sampled_gap(from:Vec<rakt.spatial.Point>,to:Vec<rakt.spatial.Point>) -> f64 {
+    let far = 0.0
+    for f in 0..from.len()/3 {
+        let a = from[f*3]
+        let b = from[f*3+1]
+        let c = from[f*3+2]
+        far = std.f64.max(far,surface_gap(a,to))
+        far = std.f64.max(far,surface_gap(rakt.spatial.v((a.x+b.x)*0.5,(a.y+b.y)*0.5,(a.z+b.z)*0.5),to))
+        far = std.f64.max(far,surface_gap(rakt.spatial.v((a.x+b.x+c.x)/3.0,(a.y+b.y+c.y)/3.0,(a.z+b.z+c.z)/3.0),to))
+    }
+    std.f64.sqrt(far)
+}
+
+priv fn edge_key(indices:std.bytes.Bytes,i:u64) -> u64 {
+    let d = indices.view_of()
+    let a = std.bytes.load_u32_le(d,i*4).to_u64()
+    let b = std.bytes.load_u32_le(d,(if i%3 == 2 { i-2 } else { i+1 })*4).to_u64()
+    (std.num.min<u64>(a,b)<<32)|std.num.max<u64>(a,b)
+}
+
+priv fn edge_uses(indices:std.bytes.Bytes) -> Map<u64,u64> {
+    let uses:Map<u64,u64> = Map.new()
+    for i in 0..indices.len()/4 {
+        let key = edge_key(indices,i)
+        uses.insert(key,(uses.lookup(key) ?? 0)+1)
+    }
+    uses
+}
+
+/// Every border edge, both sides of the seam and every ridge edge survives.
+/// No new border may appear.
+priv fn edges_kept(source:rakt.spatial.Indexed,indices:std.bytes.Bytes,ridge:bool) -> Option<u64> {
+    let before = edge_uses(source.indices)
+    let after = edge_uses(indices)
+    let kept:u64 = 0
+    for i in 0..source.indices.len()/4 {
+        let key = edge_key(source.indices,i)
+        let uses = before.lookup(key) ?? 0
+        let a = reduction_corner(source.vertices,source.indices,i)
+        let b = reduction_corner(source.vertices,source.indices,if i%3 == 2 { i-2 } else { i+1 })
+        if uses != 1 && !(ridge && a.x == 0.0 && b.x == 0.0) { continue }
+        if (after.lookup(key) ?? 0) != uses { return .None }
+        // A ridge edge is met once from each slope.
+        if uses == 1 || a.z < b.z { kept += 1 }
+    }
+    for i in 0..indices.len()/4 {
+        let key = edge_key(indices,i)
+        if after.lookup(key) == .Some(1) && before.lookup(key) != .Some(1) { return .None }
+    }
+    .Some(kept)
+}
+
+/// Rounded up, after forgiving a thousandth of a micrometre of float noise.
+priv fn micrometres(x:f64) -> u64 { std.f64.ceil(std.f64.max(x*1000000.0-0.001,0.0)).to_u64() }
+
+priv fn reduction_case(name:str,source:rakt.spatial.Indexed,ridge:bool) -> Option<str> {
+    let budgets:Vec<f64> = [0.002,0.008,0.03]
+    let .Ok(r) = rakt.spatial.reduce_indexed(source,budgets.view_of(),.{}) else { return .None }
+    let original = reduction_corners(source.vertices,source.indices)
+    let rows = ""
+    let kept:u64 = 0
+    for t in r.tiers {
+        let .Some(n) = edges_kept(source,t.indices,ridge) else { return .None }
+        kept = n
+        let now = reduction_corners(source.vertices,t.indices)
+        let seen = std.f64.max(sampled_gap(original,now),sampled_gap(now,original))
+        if t.bound_m > t.budget_m || seen > t.bound_m+0.000000001 { return .None }
+        for f in 0..now.len()/3 {
+            // Both surfaces are heightfields, so no triangle may face down.
+            if rakt.spatial.cross(rakt.spatial.minus(now[f*3+1],now[f*3]),rakt.spatial.minus(now[f*3+2],now[f*3])).y <= 0.0 { return .None }
+        }
+        let alone = rakt.spatial.compact_indexed(source.vertices,t.indices)
+        if alone.vertices.len()+alone.indices.len() != t.compact_bytes { return .None }
+        if !rows.is_empty() { rows.push(",") }
+        rows.push("{\"budget_um\":${micrometres(t.budget_m)},\"bound_um\":${micrometres(t.bound_m)},\"sampled_um\":${micrometres(seen)},\"triangles\":${t.triangles},\"vertices\":${t.vertices},\"index_bytes\":${t.index_bytes},\"compact_bytes\":${t.compact_bytes}}")
+    }
+    let bytes = source.vertices.len()+source.indices.len()
+    .Some("{\"name\":\"$name\",\"triangles\":${r.source_triangles},\"vertices\":${r.source_vertices},\"bytes\":$bytes,\"locked\":${r.locked_vertices},\"edges_kept\":$kept,\"tiers\":[$rows]}")
+}
+
+priv fn reduction_result() -> str {
+    let bad = r#"{"ok":false}"#
+    let .Some(sheet) = reduction_case("seamed_sheet",reduction_sheet(),false) else { return bad }
+    let .Some(roof) = reduction_case("hard_ridge",reduction_roof(),true) else { return bad }
+    "{\"ok\":true,\"cases\":[$sheet,$roof]}"
+}
+
+pub fn reduction() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.SystemStdio } {
+        let result = reduction_result()
+        std.sys.Stdio.write_out("$result\n") ?? return 3
+        if result.starts_with(r#"{"ok":true"#) { 0 } else { 1 }
+    }
+}
+
+test "reduced tiers keep the perimeter, seam and ridge inside an independently sampled bound" {
+    assert reduction_result() == r#"{"ok":true,"cases":[{"name":"seamed_sheet","triangles":1152,"vertices":650,"bytes":24224,"locked":144,"edges_kept":144,"tiers":[{"budget_um":2000,"bound_um":1989,"sampled_um":1884,"triangles":696,"vertices":422,"index_bytes":8352,"compact_bytes":15104},{"budget_um":8000,"bound_um":7998,"sampled_um":3632,"triangles":314,"vertices":231,"index_bytes":3768,"compact_bytes":7464},{"budget_um":30000,"bound_um":29269,"sampled_um":11118,"triangles":184,"vertices":166,"index_bytes":2208,"compact_bytes":4864}]},{"name":"hard_ridge","triangles":512,"vertices":289,"bytes":10768,"locked":79,"edges_kept":80,"tiers":[{"budget_um":2000,"bound_um":0,"sampled_um":0,"triangles":98,"vertices":82,"index_bytes":1176,"compact_bytes":2488},{"budget_um":8000,"bound_um":0,"sampled_um":0,"triangles":98,"vertices":82,"index_bytes":1176,"compact_bytes":2488},{"budget_um":30000,"bound_um":0,"sampled_um":0,"triangles":98,"vertices":82,"index_bytes":1176,"compact_bytes":2488}]}]}"#
+}

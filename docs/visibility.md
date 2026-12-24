@@ -39,4 +39,45 @@ Expected output
 
 For each plane the test checks the corner furthest along the inward normal. A box is rejected if even this corner is outside. Contact and straddling boxes survive. Some objects near frustum corners may survive all planes without actually entering the frustum.
 
-This CPU fixture measures candidate IDs. Occlusion, GPU-resident chunks, triangle clipping, rendered ID parity against an unculled reference and the 30-second timing path remain open in [#12](https://github.com/notakshayp/rakt/issues/12).
+## Resident chunks
+
+Run `blood run prism.chunks` in the exported consumer above. The [portable route](../examples/consumer/prism/chunks.blood) checks the same four lists, then tests 90 camera poses against the original bounds for the camera and two reflectors. The 270 queries select 384 draws. Geometry payloads total 2,640 bytes initially, zero during motion and 528 for one replacement.
+
+1. Open an indexed renderer with a caller shader. Use `rakt.mac.upload_chunk(mut g,mesh,.None)` for each world-space indexed mesh. Keep the returned handle within that renderer's lifetime. Replacing with `.Some(handle)` preserves the handle and draw order. Failed updates leave the old buffers intact.
+2. Use `resident_bounds` and `resident_stats` for bounds and geometry accounting. The peak counts live mesh payloads only. It excludes transient replacement buffers, textures, uniforms and driver overhead. The bounds ID is the handle serial. Shaders still receive the game’s vertex IDs.
+3. Pass a `rakt.spatial.ChunkView` with the target-sized lens to `capture_chunks` or `present_chunks`. Use a different light lens for shadows and set `water_y` for each reflected view. Each call returns the submitted handles and index counts. Capture also returns PNG bytes. Presentation needs an attached layer. Both wait for completion.
+4. Use `remove_chunk` to retire one handle. A reused slot receives a new serial. Call `shutdown` to free all remaining buffers.
+
+The [example shader](../examples/consumer/prism/chunks.metal) takes six float4 values at vertex slot 1. The first four contain the eye, side, up and forward vectors with time, focal length, winding sign and near distance in their last lanes. The fifth gives the two lens shifts, horizontal half extent and far distance (zero disables it). The sixth supplies water height and clip sign. The reflected basis is already applied. The shader clips intersecting triangles. This example draws both faces.
+
+Run `blood run rakt.bench -- --metal` on an Apple Silicon desktop. The [offscreen test](../examples/consumer/prism/chunks_gpu.blood) compares the selected and unculled draws for five poses, four views and two outputs (object ID and quantized reverse depth). It checks two target sizes, stale handles, rejected replacement, restoration and clipping against a physically trimmed post. Removing everything outside the camera must change three views. These are independent passes. Compositing and the 30-second presentation comparison remain separate work for [#12](https://github.com/notakshayp/rakt/issues/12).
+
+## Occlusion after the opaque pass
+
+A camera can see the bounds of a tree even when a ridge hides every pixel. Use [occlusion](../engine/occlusion.blood) to skip such trees in a second draw. The game chooses the opaque occluders. Build a fresh depth image for each camera, reflection or perspective light on every frame, including cuts. Supply bounds that enclose all animated vertices for that draw.
+
+```blood
+let report = rakt.spatial.occlusion(rakt.spatial.view_projection(f),f.depth.view_of(),boxes.view_of(),false)
+for decision in report.decisions {
+    if decision.reason is .Occluded { continue }
+    // Submit the geometry for decision.id.
+}
+```
+
+The input is one reciprocal camera-axis distance in metres⁻¹ per pixel, bottom row first. Zero means clear. Leave holes clear after alpha testing. Transparent layers cannot supply opaque depth. A Metal depth attachment with near/z values would need conversion and matching row orientation. Use this path only with matching projection, viewport, coverage and sample positions. Discard depth from previous frames.
+
+The engine reduces 2×2 blocks to the minimum reciprocal depth, retaining odd edges. It projects all eight corners, pads the screen rectangle by a pixel and tests at most four covering blocks. The closest corner must be strictly behind all of them with a depth margin. A clear sample can keep additional geometry. Decisions preserve input order.
+
+| Reason | What to do |
+| --- | --- |
+| Reference | The final argument was true. Submit all candidates without building the hierarchy. |
+| Uncertain | Submit. Check lens, depth dimensions, bounds and upstream frustum filtering. |
+| Near | Submit. At least one corner is at or behind the near plane. |
+| Exposed | Submit. The hierarchy cannot prove complete coverage. |
+| Occluded | Skip this object for this view and frame only. |
+
+Run `blood run prism.ridge` in the isolated package above. The [route](../examples/consumer/prism/ridge.blood) submits 656 trees at 320 × 180. Twelve poses approach a split ridge and twelve more cross into the open, including a sudden turn and a cut back. The test compares every CPU depth, ID and color against drawing every tree. A visible tree through the gap at the first pose is required. Each half reports candidate, rejected and submitted counts, total CPU selection time (including the hierarchy), selected draw time and reference draw time in nanoseconds. Both draws exclude the shared ridge pass.
+
+Run `blood run rakt.bench -- --metal` on an Apple Silicon desktop to check the same choices in [indexed Metal draws](../examples/consumer/prism/ridge_gpu.blood). The vertex buffer stays resident. A separate pass compares each object's ID and another compares reverse depth quantized to 24 bits. Each comparison is byte-exact against the full GPU draw. After two warmup draws the ID pass records 12 paired GPU command times per half in microseconds with alternating order. The report excludes CPU selection, index updates and readback from GPU times.
+
+This is an opt-in CPU selector. An open view can cost more than drawing the original list. Measure the entire frame before enabling it in gameplay. The fixture exercises a CPU depth source and a specific Metal projection. It cannot establish equivalent coverage for arbitrary shaders or multisampling.

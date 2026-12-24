@@ -14,6 +14,8 @@ pub struct Renderer {
     pub fixed_count:u64 = 0
     /// Owned R8Unorm mip chain from upload_opacity. Zero leaves the slot unbound.
     pub opacity:u64 = 0
+    /// RGBA8 color or data atlas at fragment texture slot 1.
+    pub atlas:u64 = 0
     pub main:Surface = .{}
     spare:Surface = .{}
     oldest:Flight = .{}
@@ -26,6 +28,8 @@ pub struct Renderer {
     pub drawable_height:u64 = 0
     pub profile:bool = false
     pub last_gpu_us:u64 = 0
+    chunks:rakt.spatial.ChunkStore = .{}
+    buffers:Vec<ChunkBuffers> = []
 }
 
 @derive(Copy)
@@ -84,6 +88,8 @@ pub fn shutdown_indexed(mut g:Renderer) -> ShutdownReport needs { Cocoa } {
     release_surface(g.light)
     drop_object(g.opacity)
     drop_object(g.indices)
+    drop_object(g.atlas)
+    for pair in g.buffers { free_pair(pair) }
     drop_object(g.fixed)
     drop_object(g.compare)
     discard_programs(g.programs)
@@ -142,19 +148,9 @@ priv fn configure(mut g:Renderer, shader:str, direct:bool) -> str needs { Cocoa 
     ""
 }
 
-priv fn valid_indices(indices:std.bytes.Bytes,vertex_count:u64) -> bool {
-    let n = indices.len()
-    if n == 0 || n%12 != 0 || n/4 > 0xffffffff { return false }
-    let ids = indices.view_of()
-    for i in 0..n/4 {
-        if std.bytes.load_u32_le(ids,i*4).to_u64() >= vertex_count { return false }
-    }
-    true
-}
-
 pub fn valid_mesh(data:rakt.spatial.Indexed) -> bool {
     let v = data.vertices.len()
-    v != 0 && v%16 == 0 && valid_indices(data.indices,v/16)
+    v != 0 && v%16 == 0 && rakt.spatial.valid_triangle_indices(data.indices,v/16)
 }
 
 /// Validate and allocate first. A rejected replacement leaves the previous draw intact.
@@ -182,7 +178,7 @@ pub fn upload_mesh(mut g:Renderer, data:rakt.spatial.Indexed) -> str needs { Coc
 pub fn upload_indices(mut g:Renderer,indices:std.bytes.Bytes) -> str needs { Cocoa } {
     if g.device == 0 { return "no_metal_device" }
     if g.fixed == 0 || g.vertex_count == 0 { return "mesh_not_ready" }
-    if !valid_indices(indices,g.vertex_count) { return "invalid_indices" }
+    if !rakt.spatial.valid_triangle_indices(indices,g.vertex_count) { return "invalid_indices" }
     let replacement = buffer(g.device,indices)
     if replacement == 0 { return "mesh_buffer" }
     drop_object(g.indices)
@@ -238,6 +234,43 @@ pub fn upload_opacity(mut g:Renderer,mask:rakt.spatial.OpacityMask) -> str needs
     }
     drop_object(g.opacity)
     g.opacity = replacement
+    ""
+}
+
+/// Replace a resident RGBA8 chain with a contiguous suffix of cooked levels.
+/// Texture level zero corresponds to first. Never bind uninitialized levels.
+pub fn upload_atlas(mut g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64) -> str needs { Cocoa } {
+    if g.device == 0 { return "no_metal_device" }
+    if !rakt.spatial.valid_atlas(atlas) || first >= atlas.levels.len() { return "invalid_atlas" }
+    let base = atlas.levels[first].side
+    let count = atlas.levels.len()-first
+    // MTLPixelFormatRGBA8Unorm_sRGB for color, MTLPixelFormatRGBA8Unorm for data.
+    let format = if atlas.plan.space is .Srgb { 71u64 } else { 70u64 }
+    let info = Cocoa.texture_desc(Cocoa.cls(c"MTLTextureDescriptor"),
+        Cocoa.sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),format,base,base,0)
+    if info == 0 { return "atlas_descriptor" }
+    let _ = Cocoa.one(info,Cocoa.sel(c"setMipmapLevelCount:"),count)
+    let _ = Cocoa.one(info,Cocoa.sel(c"setStorageMode:"),0)
+    let _ = Cocoa.one(info,Cocoa.sel(c"setUsage:"),1)
+    let next = Cocoa.one(g.device,Cocoa.sel(c"newTextureWithDescriptor:"),info)
+    if next == 0 { return "atlas_texture" }
+    if Cocoa.send(next,Cocoa.sel(c"mipmapLevelCount")) != count {
+        drop_object(next)
+        return "atlas_texture"
+    }
+    let data = atlas.data.view_of()
+    let put = Cocoa.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+    for i in first..atlas.levels.len() {
+        let m = atlas.levels[i]
+        let stride = m.side*4
+        for y in 0..m.side {
+            let at = m.offset+y*stride
+            let area = MetalRegion {x:0,y:y,z:0,w:m.side,h:1,d:1}
+            Cocoa.write_row(next,put,mut area,i-first,data[at..at+stride])
+        }
+    }
+    drop_object(g.atlas)
+    g.atlas = next
     ""
 }
 
@@ -304,15 +337,22 @@ priv fn pass_for(color:u64, depth:u64) -> u64 needs { Cocoa } {
     pass
 }
 
-priv fn draw_mesh(g:Renderer, commands:u64, target:Surface, camera:u64, moving:u64, count:u64) -> bool needs { Cocoa } {
+priv fn geometry_encoder(g:Renderer,commands:u64,target:Surface,camera:u64) -> u64 needs { Cocoa } {
     let pass = pass_for(target.color,target.depth)
     let e = Cocoa.one(commands,Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),pass)
-    if e == 0 { return false }
+    if e == 0 { return 0 }
     let state = if g.programs.active == 0 { g.mesh } else { g.programs.states[g.programs.active-1] }
     let _ = Cocoa.one(e,Cocoa.sel(c"setRenderPipelineState:"),state)
     let _ = Cocoa.one(e,Cocoa.sel(c"setDepthStencilState:"),g.compare)
     let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),camera,0,1)
     if g.opacity != 0 { let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.opacity,0) }
+    if g.atlas != 0 { let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.atlas,1) }
+    e
+}
+
+priv fn draw_mesh(g:Renderer, commands:u64, target:Surface, camera:u64, moving:u64, count:u64) -> bool needs { Cocoa } {
+    let e = geometry_encoder(g,commands,target,camera)
+    if e == 0 { return false }
     let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),g.fixed,0,0)
     // MTLPrimitiveTypeTriangle and MTLIndexTypeUInt32. Reuse these buffers in all views.
     Cocoa.indexed_draw(e,Cocoa.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),3,g.fixed_count,1,g.indices,0)
@@ -405,18 +445,24 @@ pub fn collect_indexed(mut g:Renderer,wait:bool) -> Completion needs { Cocoa } {
     retire(mut g,status,Cocoa.seconds(cmd,Cocoa.sel(c"GPUStartTime")),Cocoa.seconds(cmd,Cocoa.sel(c"GPUEndTime")))
 }
 
-priv fn draw_indexed(mut g:Renderer,cam:rakt.spatial.Camera,t:f64,target:u64,drawable:u64,id:u64) -> str needs { Cocoa } {
-    if g.finish != 0 || g.mesh == 0 || g.fixed_count == 0 { return "mesh_not_ready" }
-    if target == 0 { return "no_target" }
-    let width = Cocoa.send(target,Cocoa.sel(c"width"))
-    let height = Cocoa.send(target,Cocoa.sel(c"height"))
-    if !extent(width,height) { return "bad_dimensions" }
+priv fn ensure_depth(mut g:Renderer,width:u64,height:u64) -> str needs { Cocoa } {
     if g.main.width != width || g.main.height != height {
         let depth = texture(g.device,252,width,height,false)
         if depth == 0 { return "depth_texture" }
         release_surface(g.main)
         g.main = .{depth:depth,width:width,height:height}
     }
+    ""
+}
+
+priv fn draw_indexed(mut g:Renderer,cam:rakt.spatial.Camera,t:f64,target:u64,drawable:u64,id:u64) -> str needs { Cocoa } {
+    if g.finish != 0 || g.mesh == 0 || g.fixed_count == 0 { return "mesh_not_ready" }
+    if target == 0 { return "no_target" }
+    let width = Cocoa.send(target,Cocoa.sel(c"width"))
+    let height = Cocoa.send(target,Cocoa.sel(c"height"))
+    if !extent(width,height) { return "bad_dimensions" }
+    let depth_error = ensure_depth(mut g,width,height)
+    if !depth_error.is_empty() { return depth_error }
     let camera = buffer(g.device,camera_record(cam,t,0.0))
     defer drop_object(camera)
     if camera == 0 { return "camera_buffer" }
@@ -490,16 +536,16 @@ priv fn bgra_png(target:u64,width:u64,height:u64) -> std.bytes.Bytes needs { Coc
 
 test "LOD changes accept only complete triangles within the resident vertex range" {
     let ids = std.bytes.Bytes.new()
-    assert !valid_indices(ids,3)
+    assert !rakt.spatial.valid_triangle_indices(ids,3)
     ids.push_u32_le(0)
     ids.push_u32_le(2)
-    assert !valid_indices(ids,3)
+    assert !rakt.spatial.valid_triangle_indices(ids,3)
     ids.push_u32_le(1)
-    assert valid_indices(ids,3) && !valid_indices(ids,2)
+    assert rakt.spatial.valid_triangle_indices(ids,3) && !rakt.spatial.valid_triangle_indices(ids,2)
     ids.push_u32_le(0)
     ids.push_u32_le(1)
     ids.push_u32_le(0xffffffff)
-    assert !valid_indices(ids,3)
+    assert !rakt.spatial.valid_triangle_indices(ids,3)
 }
 
 test "opacity uploads accept only a complete packed mip chain" {
@@ -699,4 +745,150 @@ test "indexed queue shutdown preserves both IDs after a failed first draw" {
     assert report.first.id == 239 && report.first.error == "command_failed"
     assert report.second.id == 240 && report.second.error.is_empty()
     assert report.second.gpu_us == 125000 && pending_indexed(g) == 0
+}
+
+@derive(Copy)
+priv struct ChunkBuffers { vertices:u64 = 0, indices:u64 = 0 }
+
+priv fn free_pair(b:ChunkBuffers) needs { Cocoa } {
+    drop_object(b.vertices)
+    drop_object(b.indices)
+}
+
+pub fn resident_stats(g:Renderer) -> rakt.spatial.ChunkStats { rakt.spatial.chunk_stats(g.chunks) }
+
+pub fn resident_bounds(g:Renderer,h:rakt.spatial.ChunkHandle) -> Option<rakt.spatial.Aabb> {
+    rakt.spatial.chunk_bounds(g.chunks,h)
+}
+
+/// None adds a chunk. Some(handle) replaces only that chunk. Allocate both
+/// immutable buffers before making a change visible to any subsequent draw.
+pub fn upload_chunk(mut g:Renderer,data:rakt.spatial.Indexed,replace:Option<rakt.spatial.ChunkHandle>) -> Result<rakt.spatial.ChunkHandle,str> needs { Cocoa } {
+    if g.device == 0 || g.mesh == 0 || g.finish != 0 { return .Err("indexed_required") }
+    if replace is .Some(h) && !rakt.spatial.chunk_exists(g.chunks,h) { return .Err("stale_chunk") }
+    let .Some(layout) = rakt.spatial.chunk_layout(data) else { return .Err("invalid_indexed_mesh") }
+    let pair = ChunkBuffers {vertices:buffer(g.device,data.vertices),indices:buffer(g.device,data.indices)}
+    if pair.vertices == 0 || pair.indices == 0 {
+        free_pair(pair)
+        return .Err("mesh_buffer")
+    }
+    let result = rakt.spatial.commit_chunk(mut g.chunks,layout,replace)
+    let .Ok(key) = result else { free_pair(pair); return result }
+    if key.slot == g.buffers.len() { g.buffers.push(pair) }
+    else {
+        free_pair(g.buffers[key.slot])
+        g.buffers[key.slot] = pair
+    }
+    .Ok(key)
+}
+
+pub fn remove_chunk(mut g:Renderer,key:rakt.spatial.ChunkHandle) -> bool needs { Cocoa } {
+    if !rakt.spatial.retire_chunk(mut g.chunks,key) { return false }
+    free_pair(g.buffers[key.slot])
+    g.buffers[key.slot] = .{}
+    true
+}
+
+/// First four vectors preserve the indexed camera layout. The final two
+/// supply lens shift, horizontal extent, far plane and the water clip.
+priv fn chunk_record(pass:rakt.spatial.ChunkPass,seconds:f64,water:f64) -> std.bytes.Bytes {
+    let p = pass.lens
+    let bytes = std.bytes.Bytes.with_capacity(96)
+    vector(mut bytes,p.camera.eye,seconds)
+    vector(mut bytes,p.side,p.camera.focal_px)
+    vector(mut bytes,p.up,if pass.reverse_winding { -1.0 } else { 1.0 })
+    vector(mut bytes,p.forward,std.num.max<f64>(p.camera.near_m,0.001))
+    vector(mut bytes,rakt.spatial.v(p.shift_x,p.shift_y,90.0*p.width.to_f64()/p.height.to_f64()),p.far_m ?? 0.0)
+    vector(mut bytes,rakt.spatial.v(water,pass.clip_sign,0.0),0.0)
+    bytes
+}
+
+pub struct ChunkFrame {
+    pub draws:Vec<rakt.spatial.ChunkDraw>
+    pub png:std.bytes.Bytes
+}
+
+priv fn submit_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64,target:u64,drawable:u64) -> Result<ChunkFrame,str> needs { Cocoa } {
+    if g.mesh == 0 || g.finish != 0 { return .Err("indexed_required") }
+    if target == 0 { return .Err("no_target") }
+    let width = view.lens.width
+    let height = view.lens.height
+    if width != Cocoa.send(target,Cocoa.sel(c"width")) || height != Cocoa.send(target,Cocoa.sel(c"height")) {
+        return .Err("view_extent")
+    }
+    let plan = rakt.spatial.chunk_pass(g.chunks,view)
+    if plan is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(pass) = plan else { return .Err("invalid_view") }
+    let depth_error = ensure_depth(mut g,width,height)
+    if !depth_error.is_empty() { return .Err(move depth_error) }
+    let camera = buffer(g.device,chunk_record(pass,seconds,view.water_y ?? 0.0))
+    defer drop_object(camera)
+    if camera == 0 { return .Err("camera_buffer") }
+    let cmd = Cocoa.send(g.queue,Cocoa.sel(c"commandBuffer"))
+    let frame = g.main
+    frame.color = target
+    let e = geometry_encoder(g,cmd,frame,camera)
+    if e == 0 { return .Err("draw_encoder") }
+    let bind = Cocoa.sel(c"setVertexBuffer:offset:atIndex:")
+    let draw = Cocoa.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:")
+    for d in pass.draws {
+        let pair = g.buffers[d.handle.slot]
+        let _ = Cocoa.three(e,bind,pair.vertices,0,0)
+        Cocoa.indexed_draw(e,draw,3,d.indices,1,pair.indices,0)
+    }
+    let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
+    let error = submit(mut g,cmd,drawable)
+    if !error.is_empty() { return .Err(move error) }
+    let png = if drawable == 0 { bgra_png(target,width,height) } else { std.bytes.Bytes.new() }
+    if drawable == 0 && png.len() == 0 { return .Err("chunk_readback") }
+    .Ok(.{draws:move pass.draws,png:move png})
+}
+
+// Chunk draws share the indexed depth targets. Check before acquiring a
+// drawable or creating a readback texture, even if just one slot is busy.
+priv fn chunk_admission(g:Renderer,view:rakt.spatial.ChunkView,capture:bool) -> str {
+    let error = admission(g,0)
+    if !error.is_empty() { return error }
+    if capture && g.device == 0 { return "no_metal_device" }
+    if !capture && (g.layer == 0 || g.view == 0) { return "no_layer" }
+    if !extent(view.lens.width,view.lens.height) { return "bad_dimensions" }
+    ""
+}
+
+/// Synchronous diagnostic pass. The visible list is rebuilt from all resident bounds.
+pub fn capture_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64) -> Result<ChunkFrame,str> needs { Cocoa } {
+    let error = chunk_admission(g,view,true)
+    if !error.is_empty() { return .Err(move error) }
+    let target = texture(g.device,80,view.lens.width,view.lens.height,true)
+    defer drop_object(target)
+    submit_chunks(mut g,view,seconds,target,0)
+}
+
+/// Present on the installed layer using the same geometry pass, without readback.
+pub fn present_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64) -> Result<ChunkFrame,str> needs { Cocoa } {
+    let error = chunk_admission(g,view,false)
+    if !error.is_empty() { return .Err(move error) }
+    let _ = Cocoa.one(g.view,Cocoa.sel(c"setHidden:"),0)
+    let drawable = Cocoa.send(g.layer,Cocoa.sel(c"nextDrawable"))
+    if drawable == 0 { return .Err("drawable") }
+    submit_chunks(mut g,view,seconds,Cocoa.send(drawable,Cocoa.sel(c"texture")),drawable)
+}
+
+test "indexed queue blocks synchronous chunks until collection" {
+    let g = Renderer {}
+    let view = rakt.spatial.ChunkView {lens:rakt.spatial.projection(.{eye:rakt.spatial.v(0.0,0.0,0.0)},320,180)}
+    track(mut g,.{command:1,id:10})
+    track(mut g,.{command:2,id:11})
+    assert chunk_admission(g,view,true) == "frames_pending"
+    assert chunk_admission(g,view,false) == "frames_pending"
+    assert retire(mut g,5,0.0,0.0).id == 10
+    assert chunk_admission(g,view,true) == "frames_pending"
+    assert chunk_admission(g,view,false) == "frames_pending"
+    assert retire(mut g,4,0.0,0.0).id == 11
+    assert chunk_admission(g,view,true) == "no_metal_device"
+    assert chunk_admission(g,view,false) == "no_layer"
+    g.device = 1
+    g.layer = 2
+    g.view = 3
+    assert chunk_admission(g,view,true).is_empty() && chunk_admission(g,view,false).is_empty()
 }

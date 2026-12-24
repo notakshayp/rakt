@@ -1,0 +1,389 @@
+namespace rakt.spatial
+
+/// How RGB bytes map to light. Alpha is always linear. Use Linear for normals,
+/// roughness and other data.
+@derive(Copy, Eq)
+pub enum AtlasSpace { Srgb, Linear }
+
+@derive(Copy, Eq)
+pub enum AtlasWrap { Clamp, Repeat, Mirror }
+
+/// Content rectangle in level-zero texels, without its gutter.
+@derive(Copy)
+pub struct AtlasIsland {
+    pub x:u64
+    pub y:u64
+    pub width:u64
+    pub height:u64
+    pub wrap:AtlasWrap = .Clamp
+    /// Zero filters alpha normally. Any other value keeps this island's
+    /// opacity coverage with cutout_mips, so it needs a power-of-two square.
+    pub cutoff:u8 = 0
+}
+
+@derive(Copy)
+pub struct AtlasPlan {
+    pub side:u64
+    pub levels:u64
+    /// Texels around every island at level zero. It halves with each level and
+    /// must still be a whole texel at the last one.
+    pub gutter:u64
+    pub space:AtlasSpace = .Srgb
+}
+
+@derive(Copy)
+pub struct AtlasLevel { pub side:u64, pub offset:u64 }
+
+/// Packed row-major RGBA8, largest level first. The chain stops while gutters
+/// still separate islands, so limit the sampler to levels.len()-1.
+pub struct TextureAtlas {
+    pub plan:AtlasPlan
+    pub islands:Vec<AtlasIsland>
+    pub levels:Vec<AtlasLevel>
+    pub data:std.bytes.Bytes
+}
+
+/// One filtered value. RGB is linear light for Srgb and plain data for Linear.
+@derive(Copy)
+pub struct AtlasColor { pub r:f64, pub g:f64, pub b:f64, pub a:f64 }
+
+@derive(Copy)
+pub struct AtlasUv { pub u:f64, pub v:f64 }
+
+priv fn atlas_tone(space:AtlasSpace,v:f64) -> f64 {
+    if space is .Linear { return v }
+    if v <= 0.04045 { v/12.92 } else { std.f64.pow((v+0.055)/1.055,2.4) }
+}
+
+/// Values on a 16-bit scale. Integer sums keep the output independent of the
+/// order in which texels are added.
+priv fn atlas_scale(space:AtlasSpace,byte:f64) -> u64 {
+    std.f64.round(atlas_tone(space,byte/255.0)*65535.0).to_u64()
+}
+
+/// Count the half-way steps at or below a value.
+priv fn atlas_byte(steps:Vec<u64>,value:u64) -> u8 {
+    let low:u64 = 0
+    let high = steps.len()
+    while low < high {
+        let mid = (low+high)/2
+        if value >= steps[mid] { low = mid+1 } else { high = mid }
+    }
+    low.to_u8()
+}
+
+/// Texel index inside an island of the given size, for any signed index.
+priv fn atlas_wrapped(i:i64,size:u64,wrap:AtlasWrap) -> u64 {
+    let n = size.to_i64()
+    if wrap is .Clamp { return std.num.clamp<i64>(i,0,n-1).to_u64() }
+    if wrap is .Repeat { return ((i%n+n)%n).to_u64() }
+    let k = (i%(2*n)+2*n)%(2*n)
+    (if k < n { k } else { 2*n-1-k }).to_u64()
+}
+
+priv fn atlas_layout(p:AtlasPlan,islands:[AtlasIsland]) -> str {
+    if !valid_opacity_side(p.side) { return "atlas_side" }
+    if p.levels == 0 || p.levels > 13 || (1u64<<(p.levels-1)) > p.side { return "atlas_levels" }
+    let unit = 1u64<<(p.levels-1)
+    if p.gutter == 0 || p.gutter > p.side || p.gutter%unit != 0 { return "atlas_gutter" }
+    if islands.is_empty() { return "atlas_islands" }
+    let g = p.gutter
+    for i in 0..islands.len() {
+        let a = islands[i]
+        if a.width == 0 || a.height == 0 || a.width > p.side || a.height > p.side ||
+           a.width%unit != 0 || a.height%unit != 0 || a.x%unit != 0 || a.y%unit != 0 { return "island_alignment" }
+        if a.width+2*g > p.side || a.height+2*g > p.side || a.x < g || a.y < g ||
+           a.x > p.side-a.width-g || a.y > p.side-a.height-g { return "island_bounds" }
+        if a.cutoff != 0 && (a.width != a.height || !valid_opacity_side(a.width)) { return "cutout_side" }
+        for j in 0..i {
+            let b = islands[j]
+            if a.x < b.x+b.width+2*g && b.x < a.x+a.width+2*g &&
+               a.y < b.y+b.height+2*g && b.y < a.y+a.height+2*g { return "island_overlap" }
+        }
+    }
+    ""
+}
+
+/// Build every level of an RGBA8 atlas from separate images, one per island.
+/// Each level averages original texels of its own island only, then rebuilds
+/// the gutter from that result. Srgb averages light weighted by alpha, so the
+/// hidden color of clear texels cannot tint an edge. Unused space stays zero.
+pub fn atlas_mips(plan:AtlasPlan,islands:[AtlasIsland],images:[std.bytes.Bytes]) -> Result<TextureAtlas,str> {
+    let issue = atlas_layout(plan,islands)
+    if !issue.is_empty() { return .Err(issue) }
+    if images.len() != islands.len() { return .Err("island_images") }
+    for i in 0..islands.len() {
+        if images[i].len() != islands[i].width*islands[i].height*4 { return .Err("island_bytes") }
+    }
+    let levels:Vec<AtlasLevel> = []
+    let total:u64 = 0
+    for n in 0..plan.levels {
+        let side = plan.side>>n
+        levels.push(.{side:side,offset:total})
+        total += side*side*4
+    }
+    let data = std.bytes.Bytes.new()
+    data.resize(total,0)
+    let light:Vec<u64> = []
+    let steps:Vec<u64> = []
+    for i in 0u64..256 {
+        light.push(atlas_scale(plan.space,i.to_f64()))
+        if i < 255 { steps.push(atlas_scale(plan.space,i.to_f64()+0.5)) }
+    }
+    let kept:Vec<AtlasIsland> = []
+    let plain = Vec.filled<u64>(3,0)
+    let seen = Vec.filled<u64>(3,0)
+    for k in 0..islands.len() {
+        let a = islands[k]
+        kept.push(a)
+        let source = images[k].view_of()
+        let mask:Option<OpacityMask> = .None
+        if a.cutoff != 0 {
+            let alpha = std.bytes.Bytes.with_capacity(a.width*a.height)
+            for i in 0..a.width*a.height { alpha.push_byte(source[i*4+3]) }
+            mask = cutout_mips(a.width,a.cutoff,alpha)
+            if mask is .None { return .Err("cutout_mask") }
+        }
+        for n in 0..plan.levels {
+            let level = levels[n]
+            let block = 1u64<<n
+            let area = block*block
+            let w = a.width>>n
+            let h = a.height>>n
+            let left = a.x>>n
+            let top = a.y>>n
+            for y in 0..h { for x in 0..w {
+                let at = level.offset+((top+y)*level.side+left+x)*4
+                if n == 0 {
+                    for c in 0u64..4 { data.set(at+c,source[(y*w+x)*4+c]) }
+                    continue
+                }
+                for c in 0u64..3 { plain[c] = 0; seen[c] = 0 }
+                let alpha:u64 = 0
+                for j in 0..block { for i in 0..block {
+                    let s = ((y*block+j)*a.width+x*block+i)*4
+                    let o = source[s+3].to_u64()
+                    alpha += o
+                    for c in 0u64..3 {
+                        let v = light[source[s+c].to_u64()]
+                        plain[c] += v
+                        seen[c] += v*o
+                    }
+                } }
+                for c in 0u64..3 {
+                    let mean = if plan.space is .Srgb && alpha > 0 { (seen[c]+alpha/2)/alpha } else { (plain[c]+area/2)/area }
+                    data.set(at+c,atlas_byte(steps,mean))
+                }
+                data.set(at+3,((alpha+area/2)/area).to_u8())
+                if mask is .Some(m) { data.set(at+3,m.data.view_of()[m.levels[n].offset+y*w+x]) }
+            } }
+            // Follow the island's own addressing past every edge and corner.
+            let g = plan.gutter>>n
+            for j in 0..h+2*g { for i in 0..w+2*g {
+                if i >= g && i < g+w && j >= g && j < g+h { continue }
+                let x = atlas_wrapped(i.to_i64()-g.to_i64(),w,a.wrap)
+                let y = atlas_wrapped(j.to_i64()-g.to_i64(),h,a.wrap)
+                let from = level.offset+((top+y)*level.side+left+x)*4
+                let to = level.offset+((top+j-g)*level.side+left+i-g)*4
+                for c in 0u64..4 {
+                    let value = data.view_of()[from+c]
+                    data.set(to+c,value)
+                }
+            } }
+        }
+    }
+    .Ok(.{plan:plan,islands:move kept,levels:move levels,data:move data})
+}
+
+priv fn atlas_fold(t:f64,wrap:AtlasWrap) -> f64 {
+    if wrap is .Clamp { return std.f64.clamp(t,0.0,1.0) }
+    if wrap is .Repeat { return t-std.f64.floor(t) }
+    let k = t-2.0*std.f64.floor(t*0.5)
+    if k > 1.0 { 2.0-k } else { k }
+}
+
+/// Turn an island's own UV into atlas UV. A shader does the same per pixel.
+/// It must take gradients or a level from the UV before this step, because
+/// the result jumps at a repeat seam.
+pub fn atlas_uv(atlas:TextureAtlas,island:u64,u:f64,v:f64) -> Option<AtlasUv> {
+    if island >= atlas.islands.len() || atlas.plan.side == 0 || !std.f64.is_finite(u) || !std.f64.is_finite(v) { return .None }
+    let a = atlas.islands[island]
+    let side = atlas.plan.side.to_f64()
+    .Some(.{u:(a.x.to_f64()+atlas_fold(u,a.wrap)*a.width.to_f64())/side,
+        v:(a.y.to_f64()+atlas_fold(v,a.wrap)*a.height.to_f64())/side})
+}
+
+/// Validate a cooked atlas before sending its bytes to a device.
+pub fn valid_atlas(atlas:TextureAtlas) -> bool {
+    valid_chain(atlas) && atlas_layout(atlas.plan,atlas.islands.view_of()).is_empty()
+}
+
+priv fn valid_chain(atlas:TextureAtlas) -> bool {
+    let p = atlas.plan
+    if !valid_opacity_side(p.side) || p.levels == 0 || p.levels > 13 ||
+       (1u64<<(p.levels-1)) > p.side || atlas.levels.len() != p.levels { return false }
+    let offset:u64 = 0
+    for i in 0..p.levels {
+        let side = p.side>>i
+        if atlas.levels[i].side != side || atlas.levels[i].offset != offset { return false }
+        offset += side*side*4
+    }
+    offset == atlas.data.len()
+}
+
+/// Reference bilinear sample at one level. Texels are decoded before they are
+/// mixed, as an sRGB texture format does. Invalid input returns None.
+pub fn atlas_sample(atlas:TextureAtlas,island:u64,level:u64,u:f64,v:f64) -> Option<AtlasColor> {
+    if level >= atlas.levels.len() || level >= 13 || !valid_opacity_side(atlas.plan.side) { return .None }
+    let .Some(q) = atlas_uv(atlas,island,u,v) else { return .None }
+    let m = atlas.levels[level]
+    if m.side == 0 || m.side != atlas.plan.side>>level || m.offset > atlas.data.len() ||
+       m.side*m.side*4 > atlas.data.len()-m.offset { return .None }
+    let side = m.side.to_f64()
+    let x = q.u*side-0.5
+    let y = q.v*side-0.5
+    let i = std.f64.floor(x)
+    let j = std.f64.floor(y)
+    let out = AtlasColor {r:0.0,g:0.0,b:0.0,a:0.0}
+    let bytes = atlas.data.view_of()
+    for b in 0u64..2 { for a in 0u64..2 {
+        let part = (if a == 1 { x-i } else { 1.0-x+i })*(if b == 1 { y-j } else { 1.0-y+j })
+        let px = std.f64.clamp(i+a.to_f64(),0.0,side-1.0).to_u64()
+        let py = std.f64.clamp(j+b.to_f64(),0.0,side-1.0).to_u64()
+        let at = m.offset+(py*m.side+px)*4
+        out.r += part*atlas_tone(atlas.plan.space,bytes[at].to_f64()/255.0)
+        out.g += part*atlas_tone(atlas.plan.space,bytes[at+1].to_f64()/255.0)
+        out.b += part*atlas_tone(atlas.plan.space,bytes[at+2].to_f64()/255.0)
+        out.a += part*bytes[at+3].to_f64()/255.0
+    } }
+    .Some(out)
+}
+
+priv fn atlas_flat(count:u64,r:u8,g:u8,b:u8,a:u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count { for c in [r,g,b,a] { out.push_byte(c) } }
+    out
+}
+
+test "checker mips average light for color and bytes for data" {
+    let image = std.bytes.Bytes.new()
+    for i in 0u64..16 {
+        let c:u8 = if (i%4+i/4)%2 == 0 { 255 } else { 0 }
+        for v in [c,c,c,255u8] { image.push_byte(v) }
+    }
+    let images:Vec<std.bytes.Bytes> = [image]
+    let place:Vec<AtlasIsland> = [.{x:4,y:4,width:4,height:4}]
+    for space in [AtlasSpace.Srgb,AtlasSpace.Linear] {
+        let made = atlas_mips(.{side:16,levels:3,gutter:4,space:space},place.view_of(),images.view_of())
+        let .Ok(atlas) = made else { assert false; return }
+        assert atlas.data.len() == (256+64+16)*4
+        for n in 1u64..3 {
+            let l = atlas.levels[n]
+            let at = l.offset+((4u64>>n)*l.side+(4u64>>n))*4
+            let expected:u8 = if space is .Srgb { 188 } else { 128 }
+            assert atlas.data.view_of()[at] == expected && atlas.data.view_of()[at+3] == 255
+        }
+    }
+}
+
+test "every byte keeps its exact value through a flat chain" {
+    let place:Vec<AtlasIsland> = [.{x:2,y:2,width:4,height:2,wrap:.Repeat}]
+    for space in [AtlasSpace.Srgb,AtlasSpace.Linear] {
+        for i in 0u64..256 {
+            let c = i.to_u8()
+            let images:Vec<std.bytes.Bytes> = [atlas_flat(8,c,255-c,c,c)]
+            let made = atlas_mips(.{side:8,levels:2,gutter:2,space:space},place.view_of(),images.view_of())
+            let .Ok(atlas) = made else { assert false; return }
+            let at = atlas.levels[1].offset+(1*4+1)*4
+            let b = atlas.data.view_of()
+            assert b[at] == c && b[at+1] == 255-c && b[at+2] == c && b[at+3] == c
+        }
+    }
+}
+
+test "gutters follow clamp, repeat and mirror past both edges" {
+    for i in -9i64..10 {
+        let turn = ((i+12)%4).to_u64()
+        assert atlas_wrapped(i,4,.Repeat) == turn
+        assert atlas_wrapped(i,4,.Clamp) == (if i < 0 { 0u64 } else if i > 3 { 3 } else { i.to_u64() })
+        let k = ((i+16)%8).to_u64()
+        assert atlas_wrapped(i,4,.Mirror) == (if k < 4 { k } else { 7-k })
+    }
+    assert atlas_fold(-0.25,.Repeat) == 0.75 && atlas_fold(-0.25,.Mirror) == 0.25 && atlas_fold(-0.25,.Clamp) == 0.0
+    assert atlas_fold(1.25,.Repeat) == 0.25 && atlas_fold(1.25,.Mirror) == 0.75 && atlas_fold(1.25,.Clamp) == 1.0
+    assert atlas_fold(-3.0,.Mirror) == 1.0 && atlas_fold(-2.0,.Mirror) == 0.0
+}
+
+test "clear texels cannot tint color but data channels stay independent" {
+    let image = atlas_flat(1,255,0,0,255)
+    image.push_bytes(atlas_flat(3,0,255,0,0).view_of())
+    let images:Vec<std.bytes.Bytes> = [image]
+    let place:Vec<AtlasIsland> = [.{x:2,y:2,width:2,height:2}]
+    let .Ok(color) = atlas_mips(.{side:8,levels:2,gutter:2},place.view_of(),images.view_of()) else { assert false; return }
+    let at = color.levels[1].offset+(1*4+1)*4
+    let c = color.data.view_of()
+    assert c[at] == 255 && c[at+1] == 0 && c[at+3] == 64
+    let .Ok(plain) = atlas_mips(.{side:8,levels:2,gutter:2,space:.Linear},place.view_of(),images.view_of()) else { assert false; return }
+    let d = plain.data.view_of()
+    assert d[at] == 64 && d[at+1] == 191 && d[at+3] == 64
+}
+
+test "each cutout island keeps the coverage that cutout_mips gives it alone" {
+    let leaf = std.bytes.Bytes.new()
+    let alpha = std.bytes.Bytes.new()
+    for i in 0u64..64 {
+        let a:u8 = if (i%8+i/8)%2 == 0 { 255 } else { 0 }
+        for v in [40u8,160,20,a] { leaf.push_byte(v) }
+        alpha.push_byte(a)
+    }
+    let images:Vec<std.bytes.Bytes> = [leaf,atlas_flat(64,90,90,90,255)]
+    let place:Vec<AtlasIsland> = [.{x:8,y:8,width:8,height:8,cutoff:128},.{x:8,y:40,width:8,height:8,cutoff:128}]
+    let .Ok(atlas) = atlas_mips(.{side:64,levels:4,gutter:8},place.view_of(),images.view_of()) else { assert false; return }
+    let .Some(mask) = cutout_mips(8,128,alpha) else { assert false; return }
+    for n in 0u64..4 {
+        let l = atlas.levels[n]
+        let s = 8u64>>n
+        for y in 0..s { for x in 0..s {
+            let b = atlas.data.view_of()
+            assert b[l.offset+((s+y)*l.side+s+x)*4+3] == mask.data.view_of()[mask.levels[n].offset+y*s+x]
+            assert b[l.offset+((5*s+y)*l.side+s+x)*4+3] == 255
+        } }
+    }
+}
+
+test "invalid atlas layouts and samples are rejected by name" {
+    let images:Vec<std.bytes.Bytes> = [atlas_flat(16,1,2,3,255)]
+    let good = AtlasPlan {side:16,levels:3,gutter:4}
+    let island = AtlasIsland {x:4,y:4,width:4,height:4}
+    let one:Vec<AtlasIsland> = [island]
+    let bad:Vec<(AtlasPlan,AtlasIsland,str)> = [
+        (.{side:12,levels:3,gutter:4},island,"atlas_side"),
+        (.{side:16,levels:0,gutter:4},island,"atlas_levels"),
+        (.{side:16,levels:6,gutter:4},island,"atlas_levels"),
+        (.{side:16,levels:3,gutter:2},island,"atlas_gutter"),
+        (.{side:16,levels:3,gutter:0},island,"atlas_gutter"),
+        (good,.{x:5,y:4,width:4,height:4},"island_alignment"),
+        (good,.{x:4,y:4,width:0,height:4},"island_alignment"),
+        (good,.{x:0,y:4,width:4,height:4},"island_bounds"),
+        (good,.{x:12,y:4,width:4,height:4},"island_bounds"),
+        (good,.{x:0xfffffffffffffffc,y:4,width:4,height:4},"island_bounds"),
+        (good,.{x:4,y:4,width:8,height:4,cutoff:9},"cutout_side"),
+        (good,.{x:4,y:4,width:8,height:4},"island_bytes")
+    ]
+    for (p,a,name) in bad {
+        let list:Vec<AtlasIsland> = [a]
+        let .Err(e) = atlas_mips(p,list.view_of(),images.view_of()) else { assert false; return }
+        assert e == name
+    }
+    let twice:Vec<AtlasIsland> = [island,island]
+    let .Err(overlap) = atlas_mips(good,twice.view_of(),images.view_of()) else { assert false; return }
+    assert overlap == "island_overlap"
+    let .Ok(atlas) = atlas_mips(good,one.view_of(),images.view_of()) else { assert false; return }
+    assert atlas_sample(atlas,0,3,0.0,0.0) is .None && atlas_sample(atlas,1,0,0.0,0.0) is .None
+    assert atlas_sample(atlas,0,0,std.f64.NAN,0.0) is .None && atlas_sample(atlas,0,0,0.5,0.5) is .Some(_)
+    assert valid_atlas(atlas)
+    atlas.levels[1].offset = 0xffffffffffffffff
+    assert !valid_atlas(atlas) && atlas_sample(atlas,0,1,0.0,0.0) is .None
+    atlas.data.resize(0,0)
+    assert atlas_sample(atlas,0,0,0.0,0.0) is .None
+}
