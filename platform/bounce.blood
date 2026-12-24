@@ -1,0 +1,83 @@
+namespace rakt.mac
+
+pub extern service ProbeCommands {
+    fn dispatch(e:u64,sel:u64,mut groups:MetalTriple,mut local:MetalTriple) = "objc_msgSend"
+}
+
+@derive(Copy,std.Json)
+pub struct ProbeTiming {
+    pub gpu_s:f64
+    pub max_error:f64
+    pub input_bytes:u64
+    pub output_bytes:u64
+    pub readback_bytes:u64
+}
+
+/// Blocking device verification. Compile and upload before timing. The
+/// command interval covers compute plus the result blit for readback.
+pub fn trace_probes(f:rakt.lighting.Field,source:str) -> Result<ProbeTiming,str> needs { Cocoa,ProbeCommands } {
+    let data = rakt.lighting.pack_probes(f) ?? return .Err("packet")
+    let pool = Cocoa.pool()
+    defer Cocoa.drain(pool)
+    let dev = Cocoa.default_gpu()
+    defer drop_object(dev)
+    if dev == 0 { return .Err("device") }
+    let code = native_text(source)
+    defer drop_object(code)
+    if code == 0 { return .Err("source") }
+    let library = Cocoa.three(dev,Cocoa.sel(c"newLibraryWithSource:options:error:"),code,0,0)
+    defer drop_object(library)
+    if library == 0 { return .Err("library") }
+    let kernel = Cocoa.one(library,Cocoa.sel(c"newFunctionWithName:"),string(c"tracePanel"))
+    defer drop_object(kernel)
+    if kernel == 0 { return .Err("kernel") }
+    let pipeline = Cocoa.two(dev,Cocoa.sel(c"newComputePipelineStateWithFunction:error:"),kernel,0)
+    defer drop_object(pipeline)
+    let queue = Cocoa.send(dev,Cocoa.sel(c"newCommandQueue"))
+    defer drop_object(queue)
+    if queue == 0 || pipeline == 0 { return .Err("pipeline") }
+    let count = rakt.lighting.budget_stats(f).sites
+    let rows = (count+63)/64
+    let input = buffer(dev,data)
+    defer drop_object(input)
+    let out = Cocoa.two(dev,Cocoa.sel(c"newBufferWithLength:options:"),rows*2048,0)
+    defer drop_object(out)
+    let result = texture(dev,70,512,rows,true)
+    defer drop_object(result)
+    if input == 0 || out == 0 || result == 0 { return .Err("allocation") }
+    let cmd = Cocoa.send(queue,Cocoa.sel(c"commandBuffer"))
+    if cmd == 0 { return .Err("command") }
+    let enc = Cocoa.send(cmd,Cocoa.sel(c"computeCommandEncoder"))
+    if enc == 0 { return .Err("compute") }
+    let _ = Cocoa.one(enc,Cocoa.sel(c"setComputePipelineState:"),pipeline)
+    let bind = Cocoa.sel(c"setBuffer:offset:atIndex:")
+    let _ = Cocoa.three(enc,bind,input,0,0)
+    let _ = Cocoa.three(enc,bind,out,0,1)
+    let groups = MetalTriple {x:rows,y:1,z:1}
+    let local = MetalTriple {x:64,y:1,z:1}
+    ProbeCommands.dispatch(enc,Cocoa.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),mut groups,mut local)
+    let _ = Cocoa.send(enc,Cocoa.sel(c"endEncoding"))
+    let blit = Cocoa.send(cmd,Cocoa.sel(c"blitCommandEncoder"))
+    if blit == 0 { return .Err("blit") }
+    let copy = Cocoa.sel(c"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:")
+    let size = MetalTriple {x:512,y:rows,z:1}
+    let origin = MetalTriple {x:0,y:0,z:0}
+    Cocoa.blit_level(blit,copy,out,0,2048,0,mut size,result,0,0,mut origin)
+    let _ = Cocoa.send(blit,Cocoa.sel(c"endEncoding"))
+    let _ = Cocoa.send(cmd,Cocoa.sel(c"commit"))
+    let _ = Cocoa.send(cmd,Cocoa.sel(c"waitUntilCompleted"))
+    if Cocoa.send(cmd,Cocoa.sel(c"status")) != 4 { return .Err("submission") }
+    let a = Cocoa.seconds(cmd,Cocoa.sel(c"GPUStartTime"))
+    let b = Cocoa.seconds(cmd,Cocoa.sel(c"GPUEndTime"))
+    if !std.f64.is_finite(b) || !(b > a && a > 0.0) { return .Err("timing") }
+    let readback = std.bytes.Bytes.with_capacity(rows*2048)
+    let line = std.bytes.Bytes.new()
+    line.resize(2048,0)
+    for i in 0..rows {
+        if !scanline(result,mut line,i) { return .Err("readback") }
+        readback.push_bytes(line.view_of())
+    }
+    let peak = rakt.lighting.verify_probes(f,readback.view_of()) ?? return .Err("samples")
+    if peak > 0.0005 { return .Err("tolerance") }
+    .Ok(.{gpu_s:b-a,max_error:peak,input_bytes:data.len(),output_bytes:rows*2048,readback_bytes:rows*2048})
+}
