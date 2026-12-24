@@ -89,3 +89,22 @@ The surface word is `0xd0` in the high byte, a six-bit island index, two bits fo
 From the [standalone consumer export](metal-consumer.md#render-a-scene-with-shadows-and-a-reflection), run `blood run prism.islands`. For the four levels, the expected checker counts are 32, 8, 2 and 1. The striped card retains 16, 4, 1 and 0. The [fixture](../examples/consumer/prism/islands.blood) uses alpha 200/201 at cutoff 201 on the first card and 63/64 at cutoff 64 on the second. The stripe texture repeats twice.
 
 For the Apple Silicon run, follow the scene example with `islands` in `scene-check.txt` before signing, or run `blood run rakt.bench -- --metal` from a clean checkout. [Prism](../examples/consumer/prism/islands_gpu.blood) compares the resolved PNG to an opaque mesh made only of the passing cells. Both draw orders, two sizes (200² and 400²), four resident mip choices and four views give 64 comparisons. Removing the cards or filling all holes must change each full-resolution view at level zero. In the mirror test only the reflected view includes the cards. In the shadow test only the light does. Inspect `prism-results/islands.json` and the `holes-*.png` and `filled-*.png` pairs from an individual run.
+
+### Apple Silicon verification
+
+The [Metal result](evidence/islands.json) matched all 64 physical references, **6,400,000 pixels** in total. The orange checker exposes the cyan stripes and blue cube. The controls in the second row close both cards.
+
+| Front | Rear | Mirror only | Shadow only |
+| --- | --- | --- | --- |
+| ![A checkerboard with a second card and cube visible](evidence/holes-0.png) | ![Two overlapping patterns viewed from behind](evidence/holes-1.png) | ![Gaps in the reflected cards reveal a blue cube](evidence/holes-2.png) | ![Both card patterns cast shadows on the wall](evidence/holes-3.png) |
+| ![Orange panel obscures the cube](evidence/filled-0.png) | ![An unbroken rear card](evidence/filled-1.png) | ![Solid cards reflected in the lake](evidence/filled-2.png) | ![Continuous shadow from both solid cards](evidence/filled-3.png) |
+
+After switching back to the full atlas, the 200 × 200 camera moved 240 m away from the cards. Twelve warmups preceded 120 captures. The renderer retained 21,760 bytes of RGBA texels, 32 bytes of island records, one byte for the legacy mask and 1,320 bytes of geometry. No new mesh or material bytes were uploaded during the move. These are logical payload sizes, excluding alignment, camera constants and render targets.
+
+| Offscreen GPU duration | p50 | p95 | p99 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| Camera, 500² light, mirror and resolve | 0.318 ms | 1.931 ms | 2.303 ms | 2.621 ms |
+
+Nearest-rank percentiles use the unrounded microsecond samples in `dolly_gpu_us`. The GPU duration excludes readback and PNG encoding. No drawable was presented.
+
+The [shared portable run](benchmarks.md) on [75b2c75](https://github.com/notakshayp/rakt/commit/75b2c75ed9dcc445760c1d82c5502fe79ad0fe68) passed 42 checks, including the original 128 ID, depth and color checks, with 11 hardware skips. Three signed apps exercised the relevant Metal paths separately. The [original R8 test](evidence/islands-legacy.json) matched all 819,200 pixels in 80 comparisons. Its 341-byte texture survived 120 camera moves and rejected an invalid replacement. GPU p50 was 0.368 ms and p95 was 2.079 ms. The [lake regression](evidence/islands-lake.json) matched nine offscreen pairs and restored its original view after resizing. All eight saved R8 images and both lake images matched their earlier PNGs byte for byte.
