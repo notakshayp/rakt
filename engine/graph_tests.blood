@@ -1,0 +1,85 @@
+namespace rakt.graph
+
+priv fn graph_pair() -> Graph {
+    .{resources:[.{id:5,format:.Bgra8,width:32,height:16,exported:true},
+                 .{id:6,format:.Depth32,width:32,height:16,transient:true}],
+      passes:[.{id:20,after:[10],color:.{id:5,begin:.Load},depth:.Some(.{id:6,begin:.Load,end:.Discard})},
+              .{id:10,color:.{id:5},depth:.Some(.{id:6})}]}
+}
+
+test "stable IDs, fused depth and logical stores survive a reversed declaration" {
+    let caps = Capabilities {backend:.Metal,fusion:true,tile:true}
+    let .Ok(split) = compile(graph_pair(),caps,false) else { assert false; return }
+    let .Ok(fused) = compile(graph_pair(),caps,true) else { assert false; return }
+    assert split.steps[0].id == 10 && fused.steps[0].id == 10 && fused.steps[1].id == 20
+    assert split.groups == 2 && !split.resources[1].local && split.attachment_bytes == 10240
+    assert fused.groups == 1 && fused.resources[1].local && fused.attachment_bytes == 2048
+    assert fused.peak_tile_bytes == 2048 && fused.peak_live_bytes == 2048
+    let g = graph_pair()
+    g.passes[0].depth = .Some(.{id:6,begin:.Load})
+    let .Ok(stored) = compile(g,caps,true) else { assert false; return }
+    assert !stored.resources[1].local && stored.peak_live_bytes == 4096
+}
+
+test "read, dependency and attachment hazards reject before scheduling" {
+    let caps = Capabilities {backend:.Cpu}
+    let g = graph_pair()
+    g.passes[1].after.push(20)
+    assert compile(g,caps,true) is .Err("cycle")
+    g.passes[1].after = []
+    g.passes[0].after = []
+    assert compile(g,caps,true) is .Err("unordered_hazard")
+    g.passes[0].after = [10]
+    g.passes[1].depth = .Some(.{id:6,end:.Discard})
+    assert compile(g,caps,true) is .Err("read_discarded")
+    g.passes[0].depth = .None
+    g.passes[0].reads = [6]
+    assert compile(g,caps,true) is .Err("read_discarded")
+    g.passes[0].reads = [5]
+    assert compile(g,caps,true) is .Err("feedback_hazard")
+    g.passes[0].reads = []
+    g.passes[1].color.begin = .Load
+    assert compile(g,caps,true) is .Err("read_uninitialized")
+    g.passes[1].color.begin = .Clear
+    g.passes[0].color.end = .Discard
+    assert compile(g,caps,true) is .Err("discarded_output")
+    g.resources[1].samples = 4
+    assert compile(g,caps,true) is .Err("sample_count")
+    assert compile(g,.{backend:.D3D12,msaa4:true},true) is .Err("depth_binding")
+    g.resources[1].samples = 1
+    g.resources[0].format = .Rgba16Float
+    assert compile(g,caps,true) is .Err("unsupported_format")
+}
+
+test "unsupported preferred features lower to named alternatives while requirements fail" {
+    let g = graph_pair()
+    g.resources.push(.{id:9,format:.Rgba8,width:8,height:8,layers:3,imported:true})
+    g.passes[0].reads = [9]
+    g.passes[0].fetch = .Prefer
+    g.passes[0].arrays = .Prefer
+    g.passes[0].indirect = .Prefer
+    let limited = Capabilities {backend:.D3D12,fusion:true}
+    let .Ok(a) = compile(g,limited,true) else { assert false; return }
+    let p = a.steps[1]
+    assert a.groups == 2 && p.fetch == .Snapshot && p.indirect == .Direct && p.arrays == .SplitSlices
+    assert p.snapshot_bytes == 2048 && a.peak_live_bytes == 6912
+    let native = Capabilities {backend:.Vulkan,fusion:true,tile:true,fetch:true,arrays:true,indirect:true}
+    let .Ok(b) = compile(g,native,true) else { assert false; return }
+    assert b.groups == 1 && b.steps[1].fetch == .Native && b.steps[1].arrays == .Native
+    assert b.steps[1].indirect == .Native
+    g.passes[0].arrays = .Require
+    assert compile(g,limited,true) is .Err("unsupported_arrays")
+    g.passes[0].indirect = .Require
+    assert compile(g,limited,true) is .Err("unsupported_indirect")
+    g.passes[0].fetch = .Require
+    assert compile(g,limited,true) is .Err("unsupported_fetch")
+}
+
+test "standard scene resolve preserves every later sampled target" {
+    let lens = rakt.spatial.projection(.{eye:rakt.spatial.v(0.0,1.0,0.0)},320,180)
+    let g = scene_graph(.{camera:lens,light:lens,water_y:0.0})
+    let .Ok(s) = compile(g,.{backend:.Metal,fusion:true,tile:true},true) else { assert false; return }
+    assert s.groups == 4 && s.resources[0].local && s.resources[3].local
+    for i in [1u64,2,4,5] { assert !s.resources[i].local && s.resources[i].last == 3 }
+    assert s.resources[6].last == 3 && s.peak_live_bytes == 1152000
+}
