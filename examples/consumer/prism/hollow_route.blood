@@ -1,0 +1,158 @@
+namespace prism
+
+@derive(Copy,std.Json)
+priv struct HollowTick {
+    tick:u64
+    camera:rakt.spatial.Camera
+    in_shelter:bool
+    in_reach:bool
+    active:bool
+    chime:bool
+    near:bool
+}
+
+priv struct HollowState {
+    step:u64 = 0
+    yaw:f64 = 0.0
+    active:bool = false
+    interact:bool = false
+}
+
+priv fn hollow_world(mut w:rakt.physics.World) -> bool {
+    rakt.physics.insert(mut w,[
+        .{id:10,center:.{x:0.12,y:1.1,z:5.4},half:.{x:0.39,y:0.91,z:0.26}},
+        .{id:6,center:.{x:-1.9,y:3.53,z:0.0},half:.{x:3.5,y:0.53,z:4.0}},
+        .{id:11,center:.{x:-0.52,y:1.39,z:5.03},half:.{x:0.145,y:0.218,z:0.145}}
+    ])
+}
+
+priv fn hollow_tick(mut state:HollowState,w:rakt.physics.World,tick:u64,automatic:bool) -> HollowTick {
+    let s = state.step.to_f64()
+    let z = std.f64.min(-18.0+s*0.030,4.56)
+    let x = 0.14*std.f64.sin(0.32*z)
+    let eye = rakt.spatial.v(x,hollow_floor(z)+1.56+0.018*std.f64.sin(s*0.31),z)
+    let reach = rakt.physics.ray(w,eye,.{x:0.12-x,y:1.77-eye.y,z:1.32},.{})
+    let roof = rakt.physics.ray(w,eye,.{x:0.0,y:8.0,z:0.0},.{})
+    let can = reach.hit is .Some(_)
+    let interact = if automatic { tick == 825 } else { state.interact }
+    if interact && can { state.active = !state.active }
+    state.interact = false
+    let window = std.f64.max(0.0,1.0-std.f64.abs(s-564.0)/92.0)
+    let turn = std.f64.clamp((s-878.0)/156.0,0.0,1.0)
+    let yaw = 0.77*window*window+1.39*turn*turn*(3.0-2.0*turn)+state.yaw
+    let pitch = -0.36*std.f64.clamp((-z-2.0)/6.0,0.0,1.0)-0.13*turn
+    let cam = rakt.spatial.Camera {eye:eye,yaw:yaw,pitch:pitch,focal_px:156.0}
+    let p = rakt.spatial.projection(cam,1280,720)
+    let px = rakt.spatial.view_size(p,rakt.spatial.v(0.12,1.77,5.4),0.20)
+    if automatic && state.step < 1079 { state.step += 1 }
+    .{tick:tick,camera:cam,in_shelter:roof.hit is .Some(_),in_reach:can,active:state.active,
+        chime:interact && can,near:px >= 64.0}
+}
+
+priv fn hollow_views(s:HollowTick) -> rakt.spatial.SceneViews {
+    let sun = rakt.spatial.Camera {eye:rakt.spatial.v(-9.0,18.0,-9.0),yaw:0.67,pitch:-0.87,focal_px:76.0}
+    .{camera:rakt.spatial.projection(s.camera,1280,720),light:rakt.spatial.projection(sun,768,768),water_y:0.0}
+}
+
+priv fn should_upload(i:u64,t:u64) -> bool {
+    t == 0 || i == 4 || i == 8 || i == 9 || i == 10
+}
+
+priv fn hollow_entries(keys:Vec<rakt.spatial.ChunkHandle>,s:HollowTick) -> Vec<rakt.spatial.SceneEntry> {
+    let inventory:Vec<rakt.spatial.SceneEntry> = []
+    for i in 0..keys.len() {
+        let channel:u64 = if i == 11 { 7 } else if i == 6 { 3 } else { 1 }
+        let required:u64 = if (i == 9 && s.tick >= 760 && s.tick < 878) ||
+            (i == 6 && s.tick > 1034) { 4 } else { 0 }
+        inventory.push(.{id:i+1,category:if i >= 1 && i <= 3 { 2 } else { i+1 },
+            handle:.Some(keys[i]),tier:if i == 9 && !s.near { 1 } else { 2 },
+            required_channels:channel,accepted_channels:channel,required_views:required})
+    }
+    inventory
+}
+
+@derive(std.Json)
+priv struct HollowReplay {
+    ok:bool = false
+    ticks:u64 = 0
+    sheltered:u64 = 0
+    reachable:u64 = 0
+    near_ticks:u64 = 0
+    events:Vec<u64> = []
+    off_camera:u64 = 0
+    excluded:u64 = 0
+    shadow_triangles:u64 = 0
+    reflection_triangles:u64 = 0
+    visible_triangles:u64 = 0
+    resident_bytes:u64 = 0
+    uploaded_bytes:u64 = 0
+    first_bytes:u64 = 0
+    elapsed_ns:u64 = 0
+    crc:str = ""
+}
+
+priv fn hollow_replay(save:bool) -> Option<HollowReplay> needs { std.sys.Fs,std.sys.Clock } {
+    let keys:Vec<rakt.spatial.ChunkHandle> = []
+    let store = rakt.spatial.ChunkStore {}
+    let r = HollowReplay {}
+    let world = rakt.physics.World {}
+    if !hollow_world(mut world) { return .None }
+    let motion = HollowState {}
+    let hasher = std.hash.Blake3.new()
+    let start = std.sys.Clock.now()
+    for t in 0u64..1080 {
+        let s = hollow_tick(mut motion,world,t,true)
+        if s.chime { r.events.push(t) }
+        if s.in_shelter { r.sheltered += 1 }
+        if s.in_reach { r.reachable += 1 }
+        if s.near { r.near_ticks += 1 }
+        hasher.update(std.json.encode(s))
+        for i in 0u64..12 {
+            if !should_upload(i,t) { continue }
+            let m = hollow_asset(i,t,s.near,s.active)
+            let shape = rakt.spatial.chunk_layout(m) ?? return .None
+            let old:Option<rakt.spatial.ChunkHandle> = if t == 0 { .None } else { .Some(keys[i]) }
+            let .Ok(handle) = rakt.spatial.commit_chunk(mut store,shape,old) else { return .None }
+            if t == 0 { keys.push(handle) } else if handle != keys[i] { return .None }
+        }
+        let inventory = hollow_entries(keys,s)
+        let v = hollow_views(s)
+        let .Ok(a) = rakt.spatial.audit_scene(store,v,inventory.view_of()) else { return .None }
+        if !a.ready || a.decisions.len() != 36 || a.geometry.live != 12 { return .None }
+        if t == 0 { r.first_bytes = a.geometry.resident_bytes }
+        for i in 0u64..12 {
+            let d = a.decisions[24+i]
+            if !d.submitted && (a.decisions[i].submitted || a.decisions[12+i].submitted) { r.off_camera += 1 }
+            if !d.submitted { r.excluded += 1 }
+            r.shadow_triangles += a.decisions[i].triangles
+            r.reflection_triangles += a.decisions[12+i].triangles
+            r.visible_triangles += d.triangles
+        }
+        if save && (t == 0 || t == 420 || t == 564 || t == 775 || t == 825 || t == 1079) {
+            let raw = "{\"state\":${std.json.encode(s)},\"inventory\":${std.json.encode(inventory)},\"audit\":${std.json.encode(a)}}"
+            std.sys.Fs.write_atomic("prism-results/mossfall/pose-$t.json",raw) ?? return .None
+        }
+        r.ticks += 1
+    }
+    r.elapsed_ns = std.sys.Clock.now()-start
+    let stats = rakt.spatial.chunk_stats(store)
+    r.crc = std.enc.hex_32(hasher.finish())
+    r.resident_bytes = stats.peak_bytes
+    r.uploaded_bytes = stats.uploaded_bytes
+    r.ok = r.ticks == 1080 && r.events.len() == 1 && r.events[0] == 825 &&
+        r.sheltered > 100 && r.reachable > 120 && r.near_ticks > 120 && r.near_ticks < 540 &&
+        r.off_camera > 0 && r.excluded > 0 && r.uploaded_bytes < r.first_bytes*r.ticks/2
+    .Some(move r)
+}
+
+pub fn mossfall() -> u8 needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock } {
+    provide { std.sys.SystemFs,std.sys.SystemStdio,std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("prism-results/mossfall") ?? return 3
+        let a = hollow_replay(true) ?? { std.sys.Stdio.eprintln("first replay"); return 1 }
+        let b = hollow_replay(false) ?? { std.sys.Stdio.eprintln("second replay"); return 1 }
+        std.sys.Stdio.write_out("${std.json.encode(a)}\n") ?? return 3
+        if a.ok && b.ok && a.crc == b.crc && a.uploaded_bytes == b.uploaded_bytes &&
+           a.shadow_triangles == b.shadow_triangles && a.visible_triangles == b.visible_triangles &&
+           a.reflection_triangles == b.reflection_triangles { 0 } else { 1 }
+    }
+}
