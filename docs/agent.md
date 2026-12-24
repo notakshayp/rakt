@@ -6,7 +6,7 @@ Build the project you trust first. The command and argument array below use abso
 {"mcpServers":{"rakt":{"command":"/path/to/rakt/rakt","args":["mcp","--project","/path/to/rakt"]}}}
 ```
 
-The compiled scenes live in the executable. The project argument checks the package marker. No project scripts are loaded. Each process owns one isolated simulation. IDs are process-local. EOF ends it. No sockets, accounts, model, external writes or capture permissions are required. Start a fresh server for a different build. Developer inspection and temporary mask and connection edits are available to the launching client. Never expose this development server to untrusted callers.
+The compiled scenes live in the executable. The server checks the project marker and snapshots two optional [timing reports](#query-a-recording-over-mcp). No project scripts are loaded. Each process owns one isolated simulation. IDs are process-local. EOF ends it. No sockets, accounts, model, external writes or capture permissions are required. Start a fresh server for a different build. Developer inspection and temporary mask and connection edits are available to the launching client. Never expose this development server to untrusted callers.
 
 Use [MCP over stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio). UTF-8, one JSON-RPC message per line, at most 65,536 bytes, nesting capped at 32. Only tools are advertised. For 2026-07-28 pass protocolVersion, clientInfo and clientCapabilities in params._meta under io.modelcontextprotocol/ on every request. Start with server/discover. For [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) send initialize, wait for the answer, send notifications/initialized and call tools/list. No subscriptions, background jobs or unsolicited chat delivery. The QA package is an independent native client for the legacy flow. Modern discovery is unit tested. Inspector and third-party host configuration remain unverified.
 
@@ -44,9 +44,22 @@ The first two commands should select the same row. Omitting the frame selects th
 
 Preparation, drawable wait and remaining work partition the work interval using the recorded integer microseconds. The remainder includes rounding. Do not add GPU time again. A zero GPU stamp becomes `null`. These are historical command completions. They cannot establish display cadence, input delay or which CPU job caused the stall.
 
-The CLI accepts a regular file up to 1 MiB from the four-lap Metal probe with 120 warmup frames and 2,160 measured frames. A bad frame, uneven columns or impossible CPU durations return exit 2. This CLI command adds no filesystem access to MCP.
+The CLI accepts a regular file up to 1 MiB from the four-lap Metal probe with 120 warmup frames and 2,160 measured frames. A bad frame, uneven columns or impossible CPU durations return exit 2.
 
 Other games can call [`rakt.timing.correlate`](../engine/timing.blood) with their own equal-length slices of completion intervals, work, preparation, drawable wait and GPU microseconds. Pass `.None` for the worst frame or `.Some(frame)` for a specific row. The [independent Prism test](../examples/consumer/prism/timing.blood) covers tied intervals and absent GPU timing.
+
+### Query a recording over MCP
+
+Call `trace_inspect` with `{"sample":{"profile":"paced"}}` to find the longest interval. Add `"frame":794` inside `sample` to request that row directly. For the same replay point with display sync, change the profile to `sync` and keep the frame number. These are two historical runs, so the longest interval can occur at a different tick in each.
+
+The nested `trace` matches the CLI result. In a fresh process the outer `tick` and `revision` stay at zero while `trace.tick` is 254 for frame 794. The probe works before or during a session. It never steps the simulation. Try the same registry through the shell from the checkout root.
+
+```sh
+echo '{"name":"trace_inspect","arguments":{"sample":{"profile":"paced"}}}' | ./rakt session --json
+./rakt trace docs/evidence/courtyard-paced.json 794
+```
+
+At startup MCP reads only the two fixed reports `docs/evidence/courtyard-{paced,sync}.json` for this tool under `--project`. The shell session uses the working directory. Each must be a regular file of at most 65,536 bytes. Restart to refresh. Missing or malformed data and a mismatched display sync flag return `trace_unavailable`. Unknown profiles, extra keys and frames outside 1–2,160 return `invalid_arguments`. Requests cannot supply a path.
 
 ## Test a frame budget
 
