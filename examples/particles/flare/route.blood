@@ -1,0 +1,106 @@
+namespace flare
+
+@derive(std.Json)
+priv struct Sweep {
+    requested:u64
+    effects:u64
+    setup_ns:u64
+    packet_bytes:u64
+    frames:Vec<rakt.particles.Counts> = []
+    ticks:Vec<u64> = []
+    draws:Vec<u64> = []
+    frame_times:Vec<u64> = []
+    draw_p95_ns:u64 = 0
+    frame_p95_ns:u64 = 0
+    fragments:u64 = 0
+    touched:u64 = 0
+    peak_layers:u64 = 0
+    peak_rss:u64 = 0
+    gpu_us:Option<u64> = .None
+}
+
+priv fn replay(n:u64,actual:Game,last:rakt.particles.Counters) -> bool {
+    let .Ok(hidden) = ignite(n) else { return false }
+    let silent = Game {}
+    for _ in 0u64..11 {
+        if !play(mut hidden,mut silent) { return false }
+    }
+    let end = rakt.particles.counters(hidden)
+    silent.events == actual.events && silent.sum == actual.sum && end.live == last.live &&
+        end.collisions == last.collisions && end.expired == last.expired && end.pending == 0
+}
+
+priv fn fill_view(n:u64) -> Result<rakt.particles.Counts,str> {
+    let .Ok(s) = populate(n,true) else { return .Err("dense_setup") }
+    let .Ok(f) = rakt.particles.reference(s,.{},shard()) else { return .Err("dense_view") }
+    if f.counts.live != n || f.counts.drawn != n || f.counts.fragments < n ||
+       f.counts.thinned != 0 || f.counts.hidden != 0 { return .Err("dense_count") }
+    .Ok(f.counts)
+}
+
+priv fn run(n:u64) -> str needs { std.sys.Clock,std.sys.Fs } {
+    let start = std.sys.Clock.now()
+    let .Ok(dense) = fill_view(n) else { return "fill" }
+    let dense_ns = std.sys.Clock.now()-start
+    let before = std.sys.Clock.now()
+    let .Ok(s) = ignite(n) else { return "setup" }
+    let setup = std.sys.Clock.now()-before
+    let sweep = Sweep {requested:n,effects:emitters(n),setup_ns:setup,packet_bytes:rakt.particles.packet(s).len()}
+    let game = Game {}
+    let first:u32 = 0
+    for tick in 0u64..12 {
+        let a = std.sys.Clock.now()
+        if tick != 0 && !play(mut s,mut game) { return "contacts_$tick" }
+        let b = std.sys.Clock.now()
+        let .Ok(f) = rakt.particles.reference(s,lens(tick),shard()) else { return "reference_$tick" }
+        let c = std.sys.Clock.now()
+        sweep.ticks.push(b-a)
+        sweep.draws.push(c-b)
+        sweep.frame_times.push(c-a)
+        let v = f.counts
+        let count = rakt.particles.counters(s)
+        if count.tick != tick || v.live != count.live || v.live+count.collisions+count.expired != n ||
+           v.drawn+v.hidden+v.thinned != v.live || v.drawn != v.sprites+v.meshes+v.trails+v.ribbons ||
+           v.fragments < v.pixels { return "account_$tick" }
+        if tick == 0 && (v.live != n || v.sprites == 0 || v.meshes == 0 || v.trails == 0 ||
+           v.ribbons == 0 || v.pixels == 0) { return "styles" }
+        if tick == 2 && (v.drawn != 0 || v.fragments != 0 || v.live == 0) { return "cut" }
+        if tick == 3 && (v.thinned == 0 || v.ribbons == 0 || v.drawn != v.ribbons) { return "priority" }
+        sweep.fragments += v.fragments
+        sweep.touched += v.pixels
+        sweep.peak_layers = std.num.max(sweep.peak_layers,v.peak_layers)
+        sweep.frames.push(v)
+        if tick == 0 || tick == 4 {
+            let png = rakt.particles.png(f)
+            let checksum = std.hash.crc32(png.view_of())
+            if tick == 0 { first = checksum }
+            if tick == 4 && (v.drawn == 0 || v.fragments == 0 || checksum == first || count.created != n) {
+                return "restart"
+            }
+            std.sys.Fs.write_atomic("flare-$n-$tick.png",png) ?? return "write"
+        }
+    }
+    sweep.draw_p95_ns = percentile(sweep.draws.view_of())
+    sweep.frame_p95_ns = percentile(sweep.frame_times.view_of())
+    sweep.peak_rss = std.perf.peak_rss_bytes() ?? 0
+    let last = rakt.particles.counters(s)
+    if last.pending != 0 || game.events == 0 || game.events != last.emitted_events ||
+       game.events != last.delivered || last.dropped_events != 0 || last.rejected != 3 ||
+       last.burst_overflow != 1 || last.pool_overflow != 1 || last.backpressure != game.blocked ||
+       last.expired == 0 || last.collisions == 0 || !replay(n,game,last) { return "delivery" }
+    if !rakt.particles.enqueue(mut s,0,32).is_empty() || !rakt.particles.publish(mut s).is_empty() ||
+       rakt.particles.counters(s).reused != 32 || rakt.particles.counters(s).slots != n { return "reuse" }
+    "{\"ok\":true,\"dense\":${std.json.encode(dense)},\"dense_ns\":$dense_ns,\"reuse\":32,\"control\":true,\"events\":${std.json.encode(game)},\"pool\":${std.json.encode(last)},\"cpu\":${std.json.encode(sweep)}}"
+}
+
+pub fn route() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    provide { std.sys.Clock.Live,std.sys.SystemEnv,std.sys.SystemFs,std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let n = std.num.parse_u64(args[0]) ?? return 2
+        if n != 10000 && n != 100000 && n != 1000000 { return 2 }
+        let raw = run(n)
+        std.sys.Stdio.write_out("$raw\n") ?? return 3
+        if raw.starts_with("{") { 0 } else { std.sys.Stdio.eprintln(raw); 1 }
+    }
+}

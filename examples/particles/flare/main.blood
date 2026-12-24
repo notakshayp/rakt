@@ -1,0 +1,126 @@
+namespace flare
+
+@derive(std.Json)
+priv struct Native {
+    requested:u64
+    effects:u64
+    initial_bytes:u64
+    restore_bytes:u64 = 0
+    checks:u64 = 0
+    timings:Vec<rakt.mac.ParticleTime> = []
+    frames:Vec<rakt.particles.Counts> = []
+    device_p95_us:u64 = 0
+    host_p95_ns:u64 = 0
+    frame_p95_ns:u64 = 0
+    fragments:u64 = 0
+    touched:u64 = 0
+}
+
+priv fn crowded(mut d:rakt.mac.ParticleRenderer,n:u64) -> str
+        needs { rakt.mac.Cocoa,rakt.mac.ParticleCommands,std.sys.Clock } {
+    let .Ok(s) = populate(n,true) else { return "dense_setup" }
+    let .Ok(bytes) = rakt.mac.install_particles(mut d,s) else { return "dense_upload" }
+    let .Ok(f) = rakt.particles.reference(s,.{},shard()) else { return "dense_view" }
+    if f.counts.drawn != n { return "dense_count" }
+    let .Ok(a) = rakt.mac.render_particles(mut d,s,.{},shard(),true) else { return "dense_audit" }
+    let status = rakt.particles.audit(f,a.header.view_of(),a.coverage.view_of())
+    if !status.is_empty() { return status }
+    if rakt.particles.png(f).view_of() != a.png.view_of() { return "dense_image" }
+    let .Ok(b) = rakt.mac.render_particles(mut d,s,.{},shard(),false) else { return "dense_draw" }
+    if b.time.gpu_us == 0 || b.time.commands != 4 { return "dense_timing" }
+    "{\"upload\":$bytes,\"counts\":${std.json.encode(f.counts)},\"time\":${std.json.encode(b.time)}}"
+}
+
+priv fn trial(source:str,n:u64,dir:str) -> str needs { rakt.mac.Cocoa,rakt.mac.ParticleCommands,
+        std.sys.Clock,std.sys.Fs } {
+    let .Ok(s) = ignite(n) else { return "emission" }
+    let game = Game {}
+    let caps = rakt.particles.Capabilities {compute:true,indirect:true,fragment_atomics:true}
+    let opened = rakt.mac.open_particles(source,caps)
+    if opened is .Err(e) { return e.clone() }
+    let .Ok(d) = opened else { return "device" }
+    defer rakt.mac.close_particles(mut d)
+    let dense = crowded(mut d,n)
+    if !dense.starts_with("{") { return dense }
+    let .Ok(bytes) = rakt.mac.install_particles(mut d,s) else { return "upload" }
+    if bytes != 16*n+64*emitters(n) { return "layout" }
+    let out = Native {requested:n,effects:emitters(n),initial_bytes:bytes}
+    let gpu:Vec<u64> = []
+    let cpu:Vec<u64> = []
+    let waits:Vec<u64> = []
+    for tick in 0u64..12 {
+        if tick != 0 && !play(mut s,mut game) { return "contact_$tick" }
+        let v = lens(tick)
+        let .Ok(f) = rakt.particles.reference(s,v,shard()) else { return "reference" }
+        if tick == 2 {
+            // Lose all render resources during the cut, leaving the clock
+            // and gameplay on their existing owner.
+            rakt.mac.close_particles(mut d)
+            if rakt.mac.render_particles(mut d,s,v,shard(),true) is .Ok(_) { return "lost_device" }
+            let .Ok(replacement) = rakt.mac.open_particles(source,caps) else { return "reopen" }
+            d = move replacement
+            let .Ok(upload) = rakt.mac.install_particles(mut d,s) else { return "restore" }
+            out.restore_bytes = upload
+        }
+        let capture = rakt.mac.render_particles(mut d,s,v,shard(),true)
+        if capture is .Err(why) { return why.clone() }
+        let .Ok(a) = capture else { return "capture" }
+        let error = rakt.particles.audit(f,a.header.view_of(),a.coverage.view_of())
+        if !error.is_empty() { return "${error}_$tick" }
+        let expected = rakt.particles.png(f)
+        if a.png.view_of() != expected.view_of() { return "color_$tick" }
+        if tick == 4 { std.sys.Fs.write_atomic("$dir/flare-$n.png",a.png) ?? return "png" }
+        out.frames.push(f.counts)
+        out.checks += 1
+        out.fragments += f.counts.fragments
+        out.touched += f.counts.pixels
+        let draw = rakt.mac.render_particles(mut d,s,v,shard(),false)
+        if draw is .Err(err) { return err.clone() }
+        let .Ok(t) = draw else { return "timing" }
+        if t.time.tick != tick || t.time.commands != 4 || t.time.upload != 320 ||
+           t.time.gpu_us == 0 || t.time.frame_ns == 0 || t.png.len() != 0 ||
+           t.header.len() != 0 || t.coverage.len() != 0 { return "measurement" }
+        out.timings.push(t.time)
+        gpu.push(t.time.gpu_us)
+        cpu.push(t.time.encode_ns)
+        waits.push(t.time.frame_ns)
+    }
+    let last = rakt.particles.counters(s)
+    if last.created != n || out.initial_bytes != out.restore_bytes ||
+       last.dropped_events != 0 || !replay(n,game,last) { return "native_delivery" }
+    out.device_p95_us = percentile(gpu.view_of())
+    out.host_p95_ns = percentile(cpu.view_of())
+    out.frame_p95_ns = percentile(waits.view_of())
+    "{\"dense\":$dense,\"device\":${std.json.encode(out)},\"events\":${std.json.encode(game)},\"pool\":${std.json.encode(last)}}"
+}
+
+priv fn sweep(source:str,dir:str) -> str needs { rakt.mac.Cocoa,rakt.mac.ParticleCommands,
+        std.sys.Clock,std.sys.Fs } {
+    if !(rakt.mac.open_particles(source,.{}) is .Err("particle_unsupported")) { return "capability" }
+    let rows:Vec<str> = []
+    for n in [10000u64,100000,1000000] {
+        let raw = trial(source,n,dir)
+        if !raw.starts_with("{") { return raw }
+        rows.push(move raw)
+    }
+    "{\"ok\":true,\"backend\":\"metal\",\"pairs\":39,\"trials\":[${std.text.join(rows,",")}]}"
+}
+
+pub fn main() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    let .Some(bytes) = std.os.argv0_bytes() else { return 2 }
+    let bin = std.path.parent(bytes.to_str() ?? return 2) ?? return 2
+    let contents = std.path.parent(bin) ?? return 2
+    let app = std.path.parent(contents) ?? return 2
+    let base = std.path.parent(app) ?? return 2
+    let dir = "$base/flare-results"
+    std.sys.Fs.make_dir_all(dir) ?? return 3
+    let log = "$dir/particles.json"
+    std.sys.Fs.write_atomic(log,r#"{"ok":false,"error":"in_progress"}"#) ?? return 3
+    let source = std.sys.Fs.read_text("$contents/Resources/particles.metal") ?? return 3
+    let result = provide { rakt.mac.Cocoa,rakt.mac.ParticleCommands } { sweep(source,dir) }
+    let ok = result.starts_with("{")
+    let report = if ok { result.clone() } else { "{\"ok\":false,\"error\":${std.json.encode(result)}}" }
+    std.sys.Fs.write_atomic(log,report) ?? return 3
+    std.sys.Stdio.eprintln(report)
+    if ok { 0 } else { 1 }
+}
