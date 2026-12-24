@@ -1,0 +1,139 @@
+namespace prism
+
+/// Independently remove an operation and wire both users of its ID back
+/// to the primary source. Compare this result with the compiler's bypass.
+priv fn excise(g:rakt.look.Graph,k:u64) -> rakt.look.Graph {
+    let removed = g.nodes[k]
+    let next = g.clone()
+    next.nodes = []
+    if next.output == removed.id { next.output = removed.source }
+    for node in g.nodes {
+        if node.id == removed.id { continue }
+        let copy_node = node.clone()
+        if copy_node.source == removed.id { copy_node.source = removed.source }
+        if copy_node.other == removed.id { copy_node.other = removed.source }
+        next.nodes.push(move copy_node)
+    }
+    next
+}
+
+priv fn check_bypass(g:rakt.look.Graph,f:rakt.look.Frame,next:rakt.look.Frame,expected:[u32]) -> Option<u64> {
+    let verified = 0u64
+    for k in 0..g.nodes.len() {
+        let a = g.clone()
+        a.nodes[k].on = false
+        let b = excise(g,k)
+        let ah = rakt.look.History {}
+        let bh = rakt.look.History {}
+        let .Ok(one) = rakt.look.render(a,f,mut ah) else { return .None }
+        let .Ok(two) = rakt.look.render(b,f,mut bh) else { return .None }
+        if one.rgb.view_of() != two.rgb.view_of() { return .None }
+        let .Ok(three) = rakt.look.render(a,next,mut ah) else { return .None }
+        let .Ok(four) = rakt.look.render(b,next,mut bh) else { return .None }
+        if three.rgb.view_of() != four.rgb.view_of() || three.rgb.view_of() == expected ||
+           three.stats.cost.pruned == 0 { return .None }
+        verified += 1
+    }
+    .Some(verified)
+}
+
+@derive(std.Json)
+priv struct LookRun {
+    name:str
+    frames:u64 = 0
+    pixels:u64 = 0
+    matched_off:u64 = 0
+    changed:u64 = 0
+    bypasses:u64 = 0
+    peak:f64 = 0.0
+    reset_frames:Vec<u64> = []
+    cost:rakt.look.Cost = .{}
+    transient_bytes:u64 = 0
+    elapsed_ns:u64 = 0
+    captures:Vec<str> = []
+    max_error:u64 = 0
+    gpu_us:u64 = 0
+}
+
+priv fn record_look(mut run:LookRun,tick:u64,scene:ArcFrame,image:rakt.look.Image,dir:str) -> bool needs { std.sys.Fs } {
+    let stats = image.stats
+    let inputs = scene.inputs
+    if image.rgb.len() != scene.original.len() || stats.elapsed_ns == 0 { return false }
+    for p in inputs.ui { if image.rgb[p.pixel] != p.rgb { return false } }
+    if stats.cost.needs.history && stats.reset { run.reset_frames.push(tick) }
+    if tick == 2 || tick == 6 {
+        let hash = look_capture("$dir/${run.name}-$tick.png",image,inputs) ?? return false
+        run.captures.push(move hash)
+    }
+    if run.name == "neutral" {
+        if image.rgb.view_of() != scene.original.view_of() { return false }
+    } else {
+        let changed = 0u64
+        for i in 0..image.rgb.len() { if image.rgb[i] != scene.original[i] { changed += 1 } }
+        if changed == 0 { return false }
+        run.changed += changed
+    }
+    run.frames += 1
+    run.peak = std.num.max(run.peak,stats.peak_linear)
+    run.pixels += image.rgb.len()
+    run.elapsed_ns += stats.elapsed_ns
+    run.transient_bytes = std.num.max(run.transient_bytes,stats.bytes)
+    run.gpu_us += stats.gpu_us
+    run.cost = stats.cost
+    true
+}
+
+priv fn portable_look(g:rakt.look.Graph,name:str,dir:str) -> Option<LookRun> needs { std.sys.Fs,std.sys.Stdio } {
+    let history = rakt.look.History {}
+    let off = g.clone()
+    off.enabled = false
+    let bypass = rakt.look.History {}
+    let row = LookRun {name:name.clone()}
+    for t in 0u64..7 {
+        let scene = arcade(t) ?? return .None
+        let .Ok(image) = rakt.look.render(g,scene.inputs,mut history) else { return .None }
+        let .Ok(raw) = rakt.look.render(off,scene.inputs,mut bypass) else { return .None }
+        if raw.rgb.view_of() != scene.original.view_of() || raw.stats.cost.passes != 0 ||
+           raw.stats.bytes != 0 || raw.stats.peak_linear < 3.5 { return .None }
+        row.matched_off += raw.rgb.len()
+        if !record_look(mut row,t,scene,image,dir) { return .None }
+        if t == 6 && name == "cinematic" {
+            let _ = look_capture("$dir/off.png",raw,scene.inputs) ?? return .None
+            let before = g.clone()
+            before.ui = "before"
+            let h = rakt.look.History {}
+            let .Ok(pre) = rakt.look.render(before,scene.inputs,mut h) else { return .None }
+            let first = scene.inputs.ui[0]
+            if pre.rgb[first.pixel] == first.rgb { return .None }
+        }
+        if image.stats.cost.needs.history {
+            let fresh = rakt.look.History {}
+            let .Ok(cold) = rakt.look.render(g,scene.inputs,mut fresh) else { return .None }
+            let reset = t == 0 || t == 3 || t == 5
+            if image.stats.reset != reset || (cold.rgb.view_of() == image.rgb.view_of()) != reset { return .None }
+        }
+        if t == 1 {
+            let initial = arcade(0) ?? return .None
+            row.bypasses = check_bypass(g,initial.inputs,scene.inputs,image.rgb.view_of()) ?? {
+                std.sys.Stdio.eprintln("Bypass mismatch in $name")
+                return .None
+            }
+        }
+    }
+    .Some(move row)
+}
+
+pub fn looks() -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    provide { std.sys.SystemFs,std.sys.SystemStdio } {
+        let dir = "prism-results/looks"
+        std.sys.Fs.make_dir_all(dir) ?? return 3
+        let rows:Vec<LookRun> = []
+        for name in look_names() {
+            let g = read_look("prism/looks.json",name) ?? { std.sys.Stdio.eprintln("Missing preset $name"); return 1 }
+            let row = portable_look(g,name,dir) ?? { std.sys.Stdio.eprintln("Look check failed for $name"); return 1 }
+            rows.push(move row)
+        }
+        std.sys.Stdio.write_out("{\"ok\":true,\"backend\":\"cpu\",\"rows\":${std.json.encode(rows)}}\n") ?? return 3
+        0
+    }
+}

@@ -1,0 +1,122 @@
+namespace yard
+
+priv fn release_sheet(app:rakt.bundles.Installed) -> Option<rakt.spatial.TextureAtlas> needs { std.sys.Fs } {
+    let raw = rakt.bundles.read(app,6) ?? return .None
+    rakt.assets.decode_color(raw.view_of())
+}
+
+priv fn release_ink(app:rakt.bundles.Installed) -> Option<u32> needs { std.sys.Fs } {
+    let atlas = release_sheet(app) ?? return .None
+    let c = rakt.spatial.atlas_sample(atlas,0,0,0.5,0.5) ?? return .None
+    if c.r > 0.99 && c.g < 0.01 { return .Some(0xff0000) }
+    if c.g > 0.99 && c.r < 0.01 { return .Some(0x00ff00) }
+    .None
+}
+
+@derive(std.Json)
+priv struct Recovery {
+    resume:rakt.bundles.Progress
+    missing:bool
+    colors:Vec<u32>
+    active_bytes:u64
+    retained_bytes:u64
+    resume_ns:u64
+    peak_rss:u64
+}
+
+priv fn recover_release() -> Option<Recovery> needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("yard/banner.gltf.json") ?? true) || (std.sys.Fs.exists("release-v1") ?? true) { return .None }
+    let json = std.sys.Fs.read_text("release-plan.json") ?? return .None
+    let plan = std.json.decode<Plan>(json) ?? return .None
+    let prior = rakt.bundles.open("installed") ?? return .None
+    if rakt.bundles.generation(prior) != 1 || rakt.bundles.activate("installed",plan.next,false) { return .None }
+    let colors:Vec<u32> = [release_ink(prior) ?? return .None]
+    let manifest = std.sys.Fs.read_text("offline-patch/manifest.json") ?? return .None
+    std.sys.Fs.make_dir_all("incomplete") ?? return .None
+    std.sys.Fs.write_atomic("incomplete/manifest.json",manifest) ?? return .None
+    let missing = rakt.bundles.stage("installed","incomplete",plan.next,false,512) is .Err("missing_chunk")
+    let still = rakt.bundles.open("installed") ?? return .None
+    colors.push(release_ink(still) ?? return .None)
+    let start = std.perf.now_ns()
+    let .Ok(resume) = rakt.bundles.stage("installed","offline-patch",plan.next,false,512) else { return .None }
+    if !resume.complete || !rakt.bundles.activate("installed",plan.next,false) { return .None }
+    let elapsed = std.perf.now_ns()-start
+    let live = rakt.bundles.open("installed") ?? return .None
+    if rakt.bundles.generation(live) != 2 || release_ink(prior) != .Some(0xff0000) { return .None }
+    colors.push(release_ink(live) ?? return .None)
+    if !rakt.bundles.rollback("installed") { return .None }
+    let back = rakt.bundles.open("installed") ?? return .None
+    colors.push(release_ink(back) ?? return .None)
+    if !rakt.bundles.rollback("installed") { return .None }
+    let again = rakt.bundles.open("installed") ?? return .None
+    colors.push(release_ink(again) ?? return .None)
+    if rakt.bundles.read(again,15) is .Some(_) || rakt.bundles.read(again,16) is .Some(_) ||
+       rakt.bundles.read(again,17) is .Some(_) { return .None }
+    let first = rakt.bundles.read(again,10) ?? return .None
+    let other = rakt.bundles.read(again,11) ?? return .None
+    if first.view_of() != other.view_of() || first.len() != 140044 { return .None }
+    .Some(.{resume:resume,missing:missing,colors:move colors,
+        active_bytes:rakt.bundles.installed_bytes("installed",false) ?? return .None,
+        retained_bytes:rakt.bundles.installed_bytes("installed",true) ?? return .None,
+        resume_ns:elapsed,peak_rss:std.perf.peak_rss_bytes() ?? 0})
+}
+
+pub fn bundle_resume() -> u8 needs { std.sys.Stdio,std.sys.Fs } {
+    provide { std.sys.SystemStdio,std.sys.SystemFs } {
+        let result = recover_release() ?? { std.sys.Stdio.eprintln("Offline installation failed"); return 1 }
+        std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? return 3
+        0
+    }
+}
+
+priv fn card(app:rakt.bundles.Installed) -> Option<rakt.spatial.Indexed> needs { std.sys.Fs } {
+    let scene = rakt.bundles.read(app,1) ?? return .None
+    let command = rakt.bundles.read(app,9) ?? return .None
+    if scene.view_of() != b"banner square" || command.view_of() != b"move_right" { return .None }
+    let mesh = rakt.bundles.read(app,5) ?? return .None
+    let raw = mesh.view_of()
+    if raw.len() != 440 || std.bytes.load_u32_le(raw,0) != 6 || std.bytes.load_u32_le(raw,4) != 6 { return .None }
+    rakt.assets.position_mesh(raw,0)
+}
+
+priv fn card_camera(right:bool) -> rakt.spatial.Camera {
+    .{eye:rakt.spatial.v(if right { 1.25 } else { 0.5 },1.0,-4.0),focal_px:120.0}
+}
+
+priv fn corner_at(v:[u8],index:u64) -> rakt.spatial.Point {
+    let i = 16*index
+    rakt.spatial.v(value(v,i),value(v,i+4),value(v,i+8))
+}
+
+priv fn hit(mesh:rakt.spatial.Indexed,color:u32,right:bool) -> u32 {
+    let f = rakt.spatial.begin(card_camera(right))
+    let indices = mesh.indices.view_of()
+    let v = mesh.vertices.view_of()
+    for i in 0u64..2 {
+        let a = std.bytes.load_u32_le(indices,12*i).to_u64()
+        let b = std.bytes.load_u32_le(indices,12*i+4).to_u64()
+        let c = std.bytes.load_u32_le(indices,12*i+8).to_u64()
+        rakt.spatial.triangle(mut f,corner_at(v,a),corner_at(v,b),corner_at(v,c),color,1)
+    }
+    f.canvas.rgb[90*320+160]
+}
+
+pub fn bundle_input() -> u8 needs { std.sys.Stdio,std.sys.Fs } {
+    provide { std.sys.SystemStdio,std.sys.SystemFs } {
+        let begin = std.perf.now_ns()
+        let app = rakt.bundles.open("playable") ?? return 1
+        let mesh = card(app) ?? return 1
+        let ink = release_ink(app) ?? return 1
+        if hit(mesh,ink,false) != 0xff0000 || hit(mesh,ink,true) != 0 { return 1 }
+        let response = std.perf.now_ns()-begin
+        if rakt.bundles.read(app,10) is .Some(_) || rakt.bundles.read(app,12) is .Some(_) ||
+           rakt.bundles.read(app,13) is .Some(_) { return 1 }
+        let next = rakt.bundles.open("installed") ?? return 1
+        let revised = card(next) ?? return 1
+        let color = release_ink(next) ?? return 1
+        if hit(revised,color,false) != 0x00ff00 || hit(revised,color,true) != 0 { return 1 }
+        let peak = std.perf.peak_rss_bytes() ?? return 1
+        std.sys.Stdio.write_out("{\"ok\":true,\"input_ns\":$response,\"peak_rss\":$peak}\n") ?? return 3
+        0
+    }
+}

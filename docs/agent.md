@@ -111,6 +111,10 @@ The first check fails (exit 1). Frames 765–794 contain three late completions 
 
 Call `rakt.timing.rolling_pacing(intervals,hz,width,allowed)` on one continuous segment. The width must fit the recording and be positive. The allowance cannot exceed the width. The scan counts misses in linear time, retains the earliest full window with the highest count and lists its late frames in order. Both endpoints are one-based and inclusive. The CLI scans across lap boundaries because the completion clock continues. A frame window has no fixed duration.
 
+## Audit a release
+
+Find **Release bundles** in the report. `audit.graph.entries` records the root, parent edge, group and raw and compressed bytes for each stable ID. Compare `audit.partial` with `install.resume` and check `install.colors` for red, red, green, red, green across interruption, rejection, installation, rollback and restoration. See [the offline procedure](bundles.md).
+
 ## Inspect an asset edit
 
 Use **Asset reload** in the benchmark JSON. Compare `edited` and `rejected` for identical revisions, compressed bytes and fingerprint. Compare `fixed` and `other` for changed compression and the same raw byte count. The [asset guide](assets.md) maps each changed bit to a record, including dependent material and model bindings.
@@ -119,9 +123,25 @@ Use **Asset reload** in the benchmark JSON. Compare `edited` and `rejected` for 
 
 Run [the independent cloth lab](flex.md) for the two budget reports. Compare the impact and fallen poses, solver times, clipping and maximum motion, including the distant hold and return.
 
+## Inspect pose budgets
+
+Compare the nine [pose budget trials](pose-budget.md) and four encodings of each clip. Read the joint and endpoint errors alongside contact drift, forced evaluations, missed markers and CPU skinning times.
+
 ## Inspect a character pose
 
 [Run the standalone courier](motion.md) to read selected clips, pose samples, contact ticks and crowd costs as JSON. The pose at tick 45 includes the physical jump height and the pose at tick 68 records the grip.
+
+## Inspect input and focus
+
+Run [Harbour Lights](inputs.md) with the scripted route to get the initial menu and one UI tree per action. Compare the final headings and focus with the five input routes in the shared report.
+
+## Check a game release
+
+Inspect **Standalone release** and **Standalone Apple Silicon** in the benchmark report. Compare `north.pin` and `south.pin` before reviewing the replay and resource digests. Check `sdk_drift`, `asset_drift` and the `platforms` array. A compiled app without a graphical launch has no measured Metal result. See [the clean export](standalone.md).
+
+## Edit a look
+
+Use [look graphs](looks.md) in `./rakt session --json` or MCP. Call `look_inspect` with `{}`. Supply a complete version-one graph as `graph` to `look_preview` for a private plan. `look_edit` also takes a fresh request ID and the expected session revision. In a live `bell` or `silent` scene, `look_capture` with `{}` applies the stored look to one surface image with fresh history. Use `frame_capture` for the game view. The standalone Prism workshop owns files and accepts the same graph.
 
 ## Inspect an independent scene
 
@@ -138,6 +158,10 @@ Read **World streaming** in the shared benchmark JSON. Compare `stream.last` wit
 ## Inspect weather and tracks
 
 Use the [rain path](runoff.md) to compare slow and fast digests, material gains, snow and ice depths, and the exact volume accumulated at each outlet. Inspect changes at ticks 13, 19, 31 and 117.
+
+## Inspect the atmosphere
+
+Read the [Tarn replay](atmosphere.md) in valley and shelter pairs. Compare visibility, wind, listener gains, shaft radiance and projected shadow direction. Verify the camera and weather cuts before comparing temporal stability.
 
 ## Inspect mesh detail
 

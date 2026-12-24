@@ -1,0 +1,201 @@
+namespace rakt.look
+
+/// The SDK's rakt.mac.Cocoa service supplies every selector used here. One pipeline
+/// per open device. The command stream keeps transient resources alive.
+pub struct Device { device:u64 = 0, queue:u64 = 0, pipeline:u64 = 0 }
+
+pub fn close_metal(mut d:Device) needs { rakt.mac.Cocoa } {
+    rakt.mac.drop_object(d.pipeline)
+    rakt.mac.drop_object(d.queue)
+    rakt.mac.drop_object(d.device)
+    d = Device {}
+}
+
+pub fn open_metal(mut d:Device,shader:str) -> str needs { rakt.mac.Cocoa } {
+    if d.device != 0 || shader.is_empty() { return "device" }
+    d.device = rakt.mac.Cocoa.default_gpu()
+    if d.device == 0 { return "metal_unavailable" }
+    d.queue = rakt.mac.Cocoa.send(d.device,rakt.mac.Cocoa.sel(c"newCommandQueue"))
+    if d.queue == 0 { close_metal(mut d); return "queue" }
+    let text = rakt.mac.native_text(shader)
+    defer rakt.mac.drop_object(text)
+    let lib = rakt.mac.Cocoa.three(d.device,rakt.mac.Cocoa.sel(c"newLibraryWithSource:options:error:"),text,0,0)
+    defer rakt.mac.drop_object(lib)
+    if lib == 0 { close_metal(mut d); return "look_shader" }
+    let entry = rakt.mac.Cocoa.sel(c"newFunctionWithName:")
+    let vertex = rakt.mac.Cocoa.one(lib,entry,rakt.mac.string(c"lookCover"))
+    let pixel = rakt.mac.Cocoa.one(lib,entry,rakt.mac.string(c"lookPass"))
+    defer rakt.mac.drop_object(vertex)
+    defer rakt.mac.drop_object(pixel)
+    if vertex == 0 || pixel == 0 { close_metal(mut d); return "look_functions" }
+    let desc = rakt.mac.Cocoa.send(rakt.mac.alloc(c"MTLRenderPipelineDescriptor"),rakt.mac.Cocoa.sel(c"init"))
+    defer rakt.mac.drop_object(desc)
+    let _ = rakt.mac.Cocoa.one(desc,rakt.mac.Cocoa.sel(c"setVertexFunction:"),vertex)
+    let _ = rakt.mac.Cocoa.one(desc,rakt.mac.Cocoa.sel(c"setFragmentFunction:"),pixel)
+    let _ = rakt.mac.Cocoa.one(rakt.mac.attachment(desc),rakt.mac.Cocoa.sel(c"setPixelFormat:"),125)
+    d.pipeline = rakt.mac.Cocoa.two(d.device,rakt.mac.Cocoa.sel(c"newRenderPipelineStateWithDescriptor:error:"),desc,0)
+    if d.pipeline == 0 { close_metal(mut d); return "look_pipeline" }
+    ""
+}
+
+priv fn push_float(mut raw:std.bytes.Bytes,x:f64) {
+    raw.push_u32_le(std.f32.to_bits(x.to_f32()))
+}
+
+priv fn push_pixel(mut raw:std.bytes.Bytes,c:RGB) {
+    push_float(mut raw,c.r)
+    push_float(mut raw,c.g)
+    push_float(mut raw,c.b)
+    push_float(mut raw,1.0)
+}
+
+priv fn fields(f:Frame,h:History,needs_data:Needs,reset:bool) -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.with_capacity(f.linear.len()*48)
+    for i in 0..f.linear.len() {
+        let normal = if needs_data.normals { f.normals[i] } else { rakt.spatial.v(0.0,0.0,0.0) }
+        let flow = if needs_data.motion { f.motion[i] } else { Motion {dx:0,dy:0} }
+        push_float(mut raw,if needs_data.depth { f.depth[i] } else { 0.0 })
+        push_float(mut raw,normal.x)
+        push_float(mut raw,normal.y)
+        push_float(mut raw,normal.z)
+        raw.push_u32_le(if needs_data.ids { f.ids[i] } else { 0 })
+        raw.push_u32_le((flow.dx+4096).to_u32())
+        raw.push_u32_le((flow.dy+4096).to_u32())
+        raw.push_u32_le(0)
+        push_pixel(mut raw,if needs_data.history && !reset { h.linear[i] } else { rgb(0.0,0.0,0.0) })
+    }
+    raw
+}
+
+priv fn settings(plan:Plan,pass:Pass,tick:u64,reset:bool) -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.with_capacity(16+pass.count*32)
+    raw.push_u32_le(pass.count.to_u32())
+    raw.push_u32_le(tick.to_u32())
+    raw.push_u32_le(if reset { 1 } else { 0 })
+    raw.push_u32_le(0)
+    for j in pass.first..pass.first+pass.count {
+        let o = plan.operations[j]
+        raw.push_u32_le(o.code.to_u32())
+        push_float(mut raw,o.strength)
+        push_float(mut raw,o.threshold)
+        raw.push_u32_le(o.radius.to_u32())
+        raw.push_u32_le(o.low)
+        raw.push_u32_le(o.mid)
+        raw.push_u32_le(o.high)
+        raw.push_u32_le(0)
+    }
+    raw
+}
+
+priv fn upload_colors(tex:u64,w:u64,h:u64,pixels:[RGB]) needs { rakt.mac.Cocoa } {
+    let line = std.bytes.Bytes.with_capacity(w*16)
+    let selector = rakt.mac.Cocoa.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+    for y in 0..h {
+        line.clear()
+        for x in 0..w { push_pixel(mut line,pixels[y*w+x]) }
+        let area = rakt.mac.MetalRegion {x:0,y:y,z:0,w:w,h:1,d:1}
+        rakt.mac.Cocoa.write_row(tex,selector,mut area,0,line.view_of())
+    }
+}
+
+priv fn read_colors(tex:u64,w:u64,h:u64) -> Vec<RGB> needs { rakt.mac.Cocoa } {
+    let data = std.bytes.Bytes.new()
+    data.resize(w*16,0)
+    let pixels = Vec.with_capacity<RGB>(w*h)
+    let selector = rakt.mac.Cocoa.sel(c"getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+    for y in 0..h {
+        let area = rakt.mac.MetalRegion {x:0,y:y,z:0,w:w,h:1,d:1}
+        rakt.mac.Cocoa.read_row(tex,selector,mut data.slice_mut(0,w*16),mut area,0)
+        let raw = data.view_of()
+        for x in 0..w {
+            pixels.push(rgb(std.f32.from_bits(std.bytes.load_u32_le(raw,x*16)).to_f64(),
+                std.f32.from_bits(std.bytes.load_u32_le(raw,x*16+4)).to_f64(),
+                std.f32.from_bits(std.bytes.load_u32_le(raw,x*16+8)).to_f64()))
+        }
+    }
+    pixels
+}
+
+priv fn encode_pass(d:Device,cmd:u64,aux:u64,plan:Plan,pass:Pass,targets:[u64],tick:u64,reset:bool) -> bool needs { rakt.mac.Cocoa } {
+    let constants = settings(plan,pass,tick,reset)
+    let params = rakt.mac.Cocoa.upload(d.device,rakt.mac.Cocoa.sel(c"newBufferWithBytes:length:options:"),constants.view_of(),0)
+    if params == 0 { return false }
+    defer rakt.mac.drop_object(params)
+    let desc = rakt.mac.Cocoa.send(rakt.mac.Cocoa.cls(c"MTLRenderPassDescriptor"),rakt.mac.Cocoa.sel(c"renderPassDescriptor"))
+    let out = rakt.mac.attachment(desc)
+    let _ = rakt.mac.Cocoa.one(out,rakt.mac.Cocoa.sel(c"setTexture:"),targets[pass.target])
+    let _ = rakt.mac.Cocoa.one(out,rakt.mac.Cocoa.sel(c"setLoadAction:"),0)
+    let _ = rakt.mac.Cocoa.one(out,rakt.mac.Cocoa.sel(c"setStoreAction:"),1)
+    let e = rakt.mac.Cocoa.one(cmd,rakt.mac.Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),desc)
+    if e == 0 { return false }
+    let _ = rakt.mac.Cocoa.one(e,rakt.mac.Cocoa.sel(c"setRenderPipelineState:"),d.pipeline)
+    let tex = rakt.mac.Cocoa.sel(c"setFragmentTexture:atIndex:")
+    let buf_slot = rakt.mac.Cocoa.sel(c"setFragmentBuffer:offset:atIndex:")
+    let _ = rakt.mac.Cocoa.two(e,tex,targets[pass.input],0)
+    let _ = rakt.mac.Cocoa.two(e,tex,targets[pass.extra],1)
+    let _ = rakt.mac.Cocoa.three(e,buf_slot,params,0,0)
+    let _ = rakt.mac.Cocoa.three(e,buf_slot,aux,0,1)
+    let _ = rakt.mac.Cocoa.three(e,rakt.mac.Cocoa.sel(c"drawPrimitives:vertexStart:vertexCount:"),3,0,3)
+    let _ = rakt.mac.Cocoa.send(e,rakt.mac.Cocoa.sel(c"endEncoding"))
+    true
+}
+
+priv fn release_targets(items:[u64]) needs { rakt.mac.Cocoa } {
+    for item in items { rakt.mac.drop_object(item) }
+}
+
+/// RGBA32Float working targets. Explicit readback makes output and history
+/// available to the same display conversion and UI as the CPU reference.
+pub fn render_metal(d:Device,g:Graph,f:Frame,mut h:History) -> Result<Image,str> needs { rakt.mac.Cocoa } {
+    let start = std.perf.now_ns()
+    if d.pipeline == 0 { return .Err("device") }
+    let compiled = compile(g)
+    if compiled is .Err(e) { return .Err(e.clone()) }
+    let .Ok(plan) = compiled else { return .Err("plan") }
+    let issue = validate(f,plan.cost)
+    if !issue.is_empty() { return .Err(issue.clone()) }
+    let stamp = std.enc.hex_32(std.hash.blake3(std.json.encode(g)))
+    let reset = reset_history(f,h,stamp)
+    let stats = Stats {cost:plan.cost,reset:reset,bytes:plan.cost.targets*f.linear.len()*16,elapsed_ns:0}
+    let linear = source_pixels(g,f)
+    if !plan.stages.is_empty() {
+        let pool = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(pool)
+        let targets:Vec<u64> = []
+        for _ in 0..plan.cost.targets+1 {
+            let tex = rakt.mac.texture(d.device,125,f.width,f.height,true)
+            if tex == 0 { release_targets(targets.view_of()); return .Err("float_target") }
+            targets.push(tex)
+        }
+        defer release_targets(targets.view_of())
+        upload_colors(targets[0],f.width,f.height,linear.view_of())
+        let data = fields(f,h,plan.cost.needs,reset)
+        let aux = rakt.mac.Cocoa.upload(d.device,rakt.mac.Cocoa.sel(c"newBufferWithBytes:length:options:"),data.view_of(),0)
+        if aux == 0 { return .Err("auxiliary_buffer") }
+        defer rakt.mac.drop_object(aux)
+        let cmd = rakt.mac.Cocoa.send(d.queue,rakt.mac.Cocoa.sel(c"commandBuffer"))
+        if cmd == 0 { return .Err("command") }
+        for pass in plan.stages {
+            if !encode_pass(d,cmd,aux,plan,pass,targets.view_of(),f.tick,reset) { return .Err("encoder") }
+        }
+        let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"commit"))
+        let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"waitUntilCompleted"))
+        if rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"status")) != 4 { return .Err("submission") }
+        let a = rakt.mac.Cocoa.seconds(cmd,rakt.mac.Cocoa.sel(c"GPUStartTime"))
+        let b = rakt.mac.Cocoa.seconds(cmd,rakt.mac.Cocoa.sel(c"GPUEndTime"))
+        if b > a && a > 0.0 { stats.gpu_us = ((b-a)*1000000.0).to_u64() }
+        linear = read_colors(targets[plan.result],f.width,f.height)
+    }
+    let .Ok(packed) = finish(g,f,mut h,move stamp,move linear,mut stats) else { return .Err("colour") }
+    stats.elapsed_ns = std.perf.now_ns()-start
+    .Ok(.{stats:stats,rgb:move packed})
+}
+
+test "packed look records match the fixed shader strides" {
+    let g = Graph {output:1,nodes:[.{id:1,kind:"grain",source:0}]}
+    let .Ok(p) = compile(g) else { assert false; return }
+    let bytes = settings(p,p.stages[0],19,true)
+    assert bytes.len() == 48 && std.bytes.load_u32_le(bytes.view_of(),16) == 3
+    let f = Frame {width:1,height:1,tick:1,linear:[rgb(0.0,0.0,0.0)]}
+    assert fields(f,.{},p.cost.needs,true).len() == 48
+}
