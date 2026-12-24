@@ -6,7 +6,7 @@ The [asset bank](assets.md) prepares a single skinned banner. The game supplies 
 
 ## Apple Silicon
 
-On a graphical Apple Silicon Mac run `blood run rakt.bench --metal` from a committed revision with Blood 0.0.19. Use the shared suite's desktop launch procedure when the shell has no graphical session. **Release on Metal** builds and locally signs the Yard check application. The [native route](../examples/consumer/yard/release_gpu.blood) reads the actual installed Metal source, packed texture and mesh, uploads their data and verifies four offscreen readbacks. With the banner centred, the middle pixel must be red for the core install and green for the patched install. The move-right input must shift the banner away from that pixel. Separate input times cover opening the installation, shader and renderer setup, upload, command handling and two completed readbacks. A skipped Metal row provides no hardware evidence.
+On a graphical Apple Silicon Mac run `blood run rakt.bench --metal` from a committed revision with Blood 0.0.19. Use the shared suite's desktop launch procedure when the shell has no graphical session. **Release on Metal** builds and locally signs the Depot check application. The [native route](../examples/consumer/depot/main.blood) reads the actual installed Metal source, packed texture and mesh, uploads their data and verifies four offscreen readbacks. With the banner centred, the middle pixel must be red for the core install and green for the patched install. The move-right input must shift the banner away from that pixel. Separate input times cover opening the installation, shader and renderer setup, upload, command handling and two completed readbacks. A skipped Metal row provides no hardware evidence.
 
 ## Portable contract
 
