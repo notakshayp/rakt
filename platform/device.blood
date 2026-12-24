@@ -568,6 +568,83 @@ priv fn present_frame(mut g:Renderer,cam:rakt.spatial.Camera,seconds:f64,id:u64)
     error_draw
 }
 
+/// The previous camera must describe the same output size. Pass None on
+/// first use, cuts, seeks and resizes. The shader decides what pass means.
+@derive(Copy)
+pub struct ReductionView {
+    pub camera:rakt.spatial.Camera
+    pub previous:Option<rakt.spatial.Camera> = .None
+    pub pass:f64 = 0.0
+}
+
+priv fn reduction_record(v:ReductionView,width:u64,height:u64,samples:u64,secondary:bool) -> std.bytes.Bytes {
+    let current = camera_record(v.camera,samples.to_f64(),if secondary { 1.0 } else { 0.0 })
+    let old = camera_record(v.previous ?? v.camera,if v.previous is .Some(_) { 1.0 } else { 0.0 },v.pass)
+    current.push_bytes(old.view_of())
+    vector(mut current,rakt.spatial.v(width.to_f64(),height.to_f64(),0.0),0.0)
+    current
+}
+
+/// Both draws share depth, indices and vertices. Only their 144-byte camera
+/// records differ. See engine/reduction.metal for the vertex buffer 1 ABI.
+priv fn draw_reduction(mut g:Renderer,d:rakt.spatial.ReductionDraw,v:ReductionView,target:u64,drawable:u64) -> str needs { Cocoa } {
+    if g.finish != 0 || g.mesh == 0 || g.fixed == 0 || g.indices == 0 || g.scene_mode { return "mesh_not_ready" }
+    if !rakt.spatial.valid_reduction_draw(d,g.fixed_count) { return "invalid_reduction_draw" }
+    if target == 0 { return "no_target" }
+    let w = Cocoa.send(target,Cocoa.sel(c"width"))
+    let h = Cocoa.send(target,Cocoa.sel(c"height"))
+    if !extent(w,h) { return "bad_dimensions" }
+    let depth = ensure_depth(mut g,w,h)
+    if !depth.is_empty() { return depth }
+    let first = buffer(g.device,reduction_record(v,w,h,d.coarse_samples,false))
+    defer drop_object(first)
+    let second = if d.secondary is .Some(_) { buffer(g.device,reduction_record(v,w,h,d.coarse_samples,true)) } else { 0u64 }
+    defer drop_object(second)
+    if first == 0 || (d.secondary is .Some(_) && second == 0) { return "camera_buffer" }
+    let cmd = Cocoa.send(g.queue,Cocoa.sel(c"commandBuffer"))
+    let frame = g.main
+    frame.color = target
+    let e = geometry_encoder(g,cmd,frame,first)
+    if e == 0 { return "draw_encoder" }
+    let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),g.fixed,0,0)
+    let draw = Cocoa.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:")
+    Cocoa.indexed_draw(e,draw,3,d.primary.count,1,g.indices,d.primary.first*4)
+    if d.secondary is .Some(b) {
+        let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),second,0,1)
+        Cocoa.indexed_draw(e,draw,3,b.count,1,g.indices,b.first*4)
+    }
+    let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
+    submit(mut g,cmd,drawable)
+}
+
+pub fn present_reduction(mut g:Renderer,d:rakt.spatial.ReductionDraw,v:ReductionView) -> str needs { Cocoa } {
+    if pending_indexed(g) != 0 { return "frames_pending" }
+    if g.layer == 0 || g.view == 0 { return "no_layer" }
+    let _ = Cocoa.one(g.view,Cocoa.sel(c"setHidden:"),0)
+    let drawable = Cocoa.send(g.layer,Cocoa.sel(c"nextDrawable"))
+    if drawable == 0 { return "drawable" }
+    draw_reduction(mut g,d,v,Cocoa.send(drawable,Cocoa.sel(c"texture")),drawable)
+}
+
+/// Top-down BGRA8, one contiguous row after another. No readback on the
+/// live path. last_gpu_us excludes the readback when profiling is enabled.
+pub fn capture_reduction(mut g:Renderer,d:rakt.spatial.ReductionDraw,v:ReductionView,w:u64,h:u64) -> Result<std.bytes.Bytes,str> needs { Cocoa } {
+    if pending_indexed(g) != 0 { return .Err("frames_pending") }
+    if !extent(w,h) || g.device == 0 { return .Err("invalid_capture") }
+    let target = texture(g.device,80,w,h,true)
+    defer drop_object(target)
+    let error = draw_reduction(mut g,d,v,target,0)
+    if !error.is_empty() { return .Err(error.clone()) }
+    let row = std.bytes.Bytes.new()
+    row.resize(w*4,0)
+    let out = std.bytes.Bytes.with_capacity(w*h*4)
+    for y in 0..h {
+        if !scanline(target,mut row,y) { return .Err("reduction_readback") }
+        out.push_bytes(row.view_of())
+    }
+    .Ok(move out)
+}
+
 /// Explicit diagnostic draw into shared BGRA8. Live presentation never reads back.
 pub fn capture_indexed(mut g:Renderer,cam:rakt.spatial.Camera,seconds:f64,width:u64,height:u64) -> std.bytes.Bytes needs { Cocoa } {
     if pending_indexed(g) != 0 || !extent(width,height) || g.device == 0 { return std.bytes.Bytes.new() }
@@ -575,6 +652,26 @@ pub fn capture_indexed(mut g:Renderer,cam:rakt.spatial.Camera,seconds:f64,width:
     defer drop_object(target)
     if !draw_indexed(mut g,cam,seconds,target,0,0).is_empty() { return std.bytes.Bytes.new() }
     bgra_png(target,width,height)
+}
+
+/// Synchronous, top row first, one 0xAARRGGBB word per BGRA8 pixel.
+/// Keep all four bytes so a game can also capture packed auxiliary passes.
+pub fn capture_indexed_words(mut g:Renderer,cam:rakt.spatial.Camera,seconds:f64,width:u64,height:u64) -> Result<Vec<u32>,str> needs { Cocoa } {
+    if pending_indexed(g) != 0 { return .Err("frames_pending") }
+    if !extent(width,height) || g.device == 0 { return .Err("capture_target") }
+    let target = texture(g.device,80,width,height,true)
+    defer drop_object(target)
+    let issue = draw_indexed(mut g,cam,seconds,target,0,0)
+    if !issue.is_empty() { return .Err(issue) }
+    let row = std.bytes.Bytes.new()
+    row.resize(width*4,0)
+    let pixels = Vec.with_capacity<u32>(width*height)
+    for y in 0..height {
+        if !scanline(target,mut row,y) { return .Err("capture_readback") }
+        let data = row.view_of()
+        for x in 0..width { pixels.push(std.bytes.load_u32_le(data,x*4)) }
+    }
+    .Ok(move pixels)
 }
 
 priv fn bgra_png(target:u64,width:u64,height:u64) -> std.bytes.Bytes needs { Cocoa } {
