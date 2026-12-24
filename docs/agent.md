@@ -113,6 +113,10 @@ The first check fails (exit 1). Frames 765–794 contain three late completions 
 
 Call `rakt.timing.rolling_pacing(intervals,hz,width,allowed)` on one continuous segment. The width must fit the recording and be positive. The allowance cannot exceed the width. The scan counts misses in linear time, retains the earliest full window with the highest count and lists its late frames in order. Both endpoints are one-based and inclusive. The CLI scans across lap boundaries because the completion clock continues. A frame window has no fixed duration.
 
+## Audit a release
+
+Find **Release bundles** in the report. `audit.graph.entries` records the root, parent edge, group and raw and compressed bytes for each stable ID. Compare `audit.partial` with `install.resume` and check `install.colors` for red, red, green, red, green across interruption, rejection, installation, rollback and restoration. See [the offline procedure](bundles.md).
+
 ## Inspect pose budgets
 
 Compare the nine [pose budget trials](pose-budget.md) and four encodings of each clip. Read the joint and endpoint errors alongside contact drift, forced evaluations, missed markers and CPU skinning times.
