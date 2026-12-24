@@ -27,7 +27,10 @@ struct Varying {
 };
 
 static uint roll(uint x) {
-    return (x ^ (x >> 16u)) * 1664525u + 1013904223u;
+    x += 2654435769u;
+    x = (x ^ (x >> 16u)) * 2246822507u;
+    x = (x ^ (x >> 13u)) * 3266489909u;
+    return x ^ (x >> 16u);
 }
 static int sample_offset(uint x, uint n) {
     return int(x % (n*2u+1u)) - int(n);
