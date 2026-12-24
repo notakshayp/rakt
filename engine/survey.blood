@@ -1,0 +1,159 @@
+namespace rakt.survey
+
+/// One survey is a rectangular set of seeds, routes and ticks. Refuse
+/// oversized requests before multiplication. The caller owns world state.
+@derive(Copy, std.Json)
+pub struct Plan {
+    pub seed:u64
+    pub seeds:u64
+    pub routes:u64
+    pub ticks:u64
+    pub limit:u64
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Key { pub seed:u64, pub route:u64, pub tick:u64 }
+
+pub fn size(p:Plan) -> Option<u64> {
+    if p.limit == 0 || p.limit > 1000000 || p.seeds == 0 || p.seeds > p.limit ||
+       p.routes == 0 || p.routes > p.limit/p.seeds || p.ticks == 0 || p.ticks > 256 ||
+       p.ticks > p.limit/(p.seeds*p.routes) || p.seed > std.u64.MAX-(p.seeds-1) { return .None }
+    .Some(p.seeds*p.routes*p.ticks)
+}
+
+pub fn visit(p:Plan,index:u64) -> Option<Key> {
+    let n = size(p) ?? return .None
+    if index >= n { return .None }
+    let sequence = index/p.ticks
+    .Some(.{seed:p.seed+sequence/p.routes,route:sequence%p.routes,tick:index%p.ticks})
+}
+
+/// A complete record for one object, view and input. Pass IDs, state tokens
+/// and the optional custom rule code belong to the game.
+@derive(Copy, Eq, std.Json)
+pub struct Observation {
+    pub key:Key
+    pub input:u64
+    pub state:u64
+    pub x_mm:i64
+    pub y_mm:i64
+    pub z_mm:i64
+    pub yaw_mdeg:i64
+    pub object_id:u64
+    pub pass_id:u64
+    pub support_gap_mm:u64
+    pub seam_mm:u64
+    pub reachable:bool
+    pub collider_required:bool
+    pub hit:bool
+    pub expected_visible:bool
+    pub selected:bool
+    pub bytes:u64
+    pub custom_failure:u64 = 0
+}
+
+@derive(Copy)
+pub struct Limits { pub support_mm:u64, pub seam_mm:u64, pub bytes:u64 }
+
+/// The low six bits correspond to the built-in checks in order. A nonzero
+/// game invariant code sets bit six. Simultaneous failures are preserved.
+pub fn failures(s:Observation,limits:Limits) -> u64 {
+    let f:u64 = 0
+    if s.support_gap_mm > limits.support_mm { f += 1 }
+    if s.seam_mm > limits.seam_mm { f += 2 }
+    if !s.reachable { f += 4 }
+    if s.collider_required && !s.hit { f += 8 }
+    if s.expected_visible != s.selected { f += 16 }
+    if s.bytes > limits.bytes { f += 32 }
+    if s.custom_failure != 0 { f += 64 }
+    f
+}
+
+@derive(Copy, std.Json)
+pub struct Change { pub previous:u64, pub current:u64, pub introduced:u64, pub cleared:u64 }
+
+/// Never classify a different camera, pass or object as a regression.
+pub fn compare(a:Observation,b:Observation,limits:Limits) -> Option<Change> {
+    if a.key != b.key || a.input != b.input || a.object_id != b.object_id || a.pass_id != b.pass_id ||
+       a.x_mm != b.x_mm || a.y_mm != b.y_mm || a.z_mm != b.z_mm || a.yaw_mdeg != b.yaw_mdeg {
+        return .None
+    }
+    let before = failures(a,limits)
+    let after = failures(b,limits)
+    let common = before & after
+    .Some(.{previous:before,current:after,introduced:after-common,cleared:before-common})
+}
+
+/// A bounded reducer for a recorded prefix ending in a failing tick.
+/// Replay each proposed suffix from reset, using the original inputs.
+/// First exact match is the shortest contiguous suffix. Nonmonotonic
+/// failures are allowed. At most 256 trials, no tick reordering.
+pub struct Reducer {
+    target:Observation
+    next:u64
+    done:bool
+}
+
+pub fn reduce(target:Observation,limits:Limits) -> Option<Reducer> {
+    if target.key.tick >= 256 || failures(target,limits) == 0 { return .None }
+    .Some(.{target:target,next:target.key.tick,done:false})
+}
+
+pub fn start(r:Reducer) -> Option<u64> {
+    if r.done { return .None }
+    .Some(r.next)
+}
+
+pub fn trial(mut r:Reducer,observed:Observation) -> bool {
+    if r.done { return false }
+    let exact = r.target == observed
+    if exact || r.next == 0 { r.done = true }
+    else { r.next -= 1 }
+    exact
+}
+
+test "invalid requests, over-budget products and wrapping seeds never run" {
+    let p = Plan {seed:2,seeds:3,routes:2,ticks:5,limit:30}
+    assert size(p) == .Some(30)
+    let .Some(last) = visit(p,29) else { assert false; return }
+    assert last.seed == 4 && last.route == 1 && last.tick == 4
+    assert visit(p,30) is .None
+    p.limit = 29
+    assert size(p) is .None
+    p.limit = 30
+    p.seed = std.u64.MAX
+    assert size(p) is .None
+    p.seed = 0
+    p.routes = std.u64.MAX
+    assert size(p) is .None
+    p.routes = 0
+    assert size(p) is .None
+    p.routes = 1
+    p.seeds = 1
+    p.limit = 512
+    p.ticks = 257
+    assert size(p) is .None
+}
+
+test "matched poses can regress and recover several checks at once" {
+    let good = Observation {key:.{seed:4,route:1,tick:2},input:0,state:40,x_mm:0,y_mm:0,z_mm:0,
+        yaw_mdeg:90,object_id:6,pass_id:1,support_gap_mm:2,seam_mm:1,reachable:true,collider_required:false,
+        hit:false,expected_visible:true,selected:true,bytes:32}
+    let limits = Limits {support_mm:2,seam_mm:1,bytes:32}
+    assert failures(good,limits) == 0 && reduce(good,limits) is .None
+    let bad = good
+    bad.collider_required = true
+    bad.selected = false
+    bad.custom_failure = 88
+    let .Some(change) = compare(bad,good,limits) else { assert false; return }
+    assert change.cleared == 88 && change.introduced == 0
+    let .Some(r) = reduce(bad,limits) else { assert false; return }
+    assert start(r) == .Some(2)
+    let wrong = bad
+    wrong.state = 42
+    assert !trial(mut r,wrong) && start(r) == .Some(1)
+    wrong.x_mm = 1
+    assert compare(bad,wrong,limits) is .None
+    assert !trial(mut r,wrong) && start(r) == .Some(0)
+    assert trial(mut r,bad) && start(r) is .None && !trial(mut r,bad)
+}
