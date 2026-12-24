@@ -1,0 +1,201 @@
+namespace rakt.fracture
+
+/// Half-open vertical spans in millimetres. The caller owns horizontal cells.
+/// A non-zero fracture group releases together. ID is the one-based index.
+@derive(Copy,Eq,std.Json)
+pub struct Piece {
+    pub cell:u64
+    pub bottom:u64
+    pub top:u64
+    pub surface:rakt.surface.Local
+    pub needed:u64 = 0
+    pub group:u64 = 0
+    pub protected:bool = false
+    pub walkable:bool = false
+}
+
+@derive(Copy,Eq,std.Json)
+pub struct Link { pub base:u64, pub load:u64 }
+
+@derive(Copy,Eq,std.Json)
+pub struct Limits { pub debris:u64, pub lifetime:u64 }
+
+@derive(Copy,Eq,std.Json)
+pub struct Impact { pub tick:u64, pub piece:u64, pub force:u64 }
+
+@derive(Copy,Eq,std.Json)
+pub struct Break {
+    pub tick:u64
+    pub piece:u64
+    pub cell:u64
+    pub group:u64
+    pub direct:bool
+    pub lost_support:bool
+}
+
+@derive(Copy,Eq,std.Json)
+pub struct Fragment { pub piece:u64, pub born:u64, pub expires:u64 }
+
+@derive(std.Json)
+priv struct Journal { version:u64, signature:str, tick:u64, hits:Vec<Impact> }
+
+pub struct Structure {
+    pieces:Vec<Piece>
+    links:Vec<Link>
+    limit:Limits
+    resistance:Vec<u64>
+    support:Vec<u64>
+    history:Journal
+    falling:Vec<Fragment> = []
+    events:Vec<Break> = []
+    overflow:u64 = 0
+}
+
+pub fn build(c:rakt.surface.Catalog,parts:[Piece],edges:[Link],limits:Limits) -> Option<Structure> {
+    if parts.is_empty() || parts.len() > 256 || edges.len() > 1024 || limits.debris > 256 ||
+       limits.lifetime == 0 || limits.lifetime > 65535 { return .None }
+    let links:Vec<Link> = []
+    let support = Vec.filled<u64>(parts.len(),0)
+    let pieces:Vec<Piece> = []
+    let health:Vec<u64> = []
+    let hash = std.hash.Blake3.new()
+    hash.update(std.json.encode(limits))
+    for edge in edges {
+        // Authoring in topological order prevents support cycles.
+        if edge.base == 0 || edge.base >= edge.load || edge.load > parts.len() { return .None }
+        for seen in links { if seen == edge { return .None } }
+        support[edge.load-1] += 1
+        links.push(edge)
+        hash.update(std.json.encode(edge))
+    }
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if p.bottom >= p.top || p.top > 1000000000 || p.needed > support[i] ||
+           (p.protected && (p.needed != 0 || p.group != 0)) { return .None }
+        for other in pieces {
+            if other.cell == p.cell && other.bottom < p.top && p.bottom < other.top { return .None }
+        }
+        let response = rakt.surface.resolve(c,p.surface) ?? return .None
+        if response.strength <= 0.0 { return .None }
+        let strength = std.f64.ceil(response.strength).to_u64()
+        health.push(strength)
+        pieces.push(p)
+        hash.update(std.json.encode(p))
+        hash.update(std.json.encode(strength))
+    }
+    let stamp = std.enc.hex_32(hash.finish())
+    .Some(.{pieces:move pieces,links:move links,limit:limits,resistance:move health,support:move support,
+        history:.{version:1,signature:stamp,tick:0,hits:[]}})
+}
+
+pub fn present(w:Structure,id:u64) -> bool { id > 0 && id <= w.pieces.len() && w.resistance[id-1] > 0 }
+pub fn remaining(w:Structure,id:u64) -> Option<u64> {
+    if id == 0 || id > w.pieces.len() { return .None }
+    .Some(w.resistance[id-1])
+}
+pub fn supports(w:Structure,id:u64) -> u64 {
+    if present(w,id) { w.support[id-1] } else { 0 }
+}
+pub fn events(w:Structure) -> Vec<Break> { w.events.clone() }
+pub fn debris(w:Structure) -> Vec<Fragment> { w.falling.clone() }
+pub fn discarded(w:Structure) -> u64 { w.overflow }
+
+pub fn collider(w:Structure,cell:u64,height:u64) -> Option<u64> {
+    for i in 0..w.pieces.len() {
+        let p = w.pieces[i]
+        if p.cell == cell && height >= p.bottom && height < p.top && w.resistance[i] > 0 { return .Some(i+1) }
+    }
+    .None
+}
+
+/// A floor needs both a surviving deck and room for the requested agent.
+pub fn traversable(w:Structure,cell:u64,floor:u64,clearance:u64) -> bool {
+    if clearance == 0 || clearance > 1000000000 || floor > 1000000000 { return false }
+    let deck = false
+    for i in 0..w.pieces.len() {
+        let p = w.pieces[i]
+        if p.cell != cell || w.resistance[i] == 0 { continue }
+        if p.walkable && p.top == floor { deck = true }
+        if p.top > floor && p.bottom < floor+clearance { return false }
+    }
+    deck
+}
+
+pub fn advance(mut w:Structure,tick:u64) -> bool {
+    if tick < w.history.tick || tick > 1000000000000 { return false }
+    let active:Vec<Fragment> = []
+    for f in w.falling { if f.expires > tick { active.push(f) } }
+    w.falling = move active
+    w.history.tick = tick
+    true
+}
+
+priv fn detach(mut w:Structure,i:u64,direct:bool,unsupported:bool) {
+    let p = w.pieces[i]
+    w.resistance[i] = 0
+    w.events.push(.{tick:w.history.tick,piece:i+1,cell:p.cell,group:p.group,direct:direct,lost_support:unsupported})
+    if w.falling.len() < w.limit.debris {
+        w.falling.push(.{piece:i+1,born:w.history.tick,expires:w.history.tick+w.limit.lifetime})
+    } else { w.overflow += 1 }
+}
+
+/// Remove the struck group, then propagate each lost outgoing link once.
+/// Neither the debris budget nor the renderer participates in this queue.
+pub fn strike(mut w:Structure,h:Impact) -> bool {
+    if !present(w,h.piece) || h.force == 0 || h.force > 1000000000 || w.history.hits.len() >= 4096 { return false }
+    let target = h.piece-1
+    if w.pieces[target].protected || !advance(mut w,h.tick) { return false }
+    w.history.hits.push(h)
+    if h.force < w.resistance[target] {
+        w.resistance[target] -= h.force
+        return true
+    }
+    let cursor = w.events.len()
+    detach(mut w,target,true,false)
+    while cursor < w.events.len() {
+        let e = w.events[cursor]
+        cursor += 1
+        if e.group != 0 {
+            for i in 0..w.pieces.len() {
+                if w.resistance[i] > 0 && w.pieces[i].group == e.group { detach(mut w,i,false,false) }
+            }
+        }
+        for i in 0..w.links.len() {
+            let edge = w.links[i]
+            if edge.base != e.piece { continue }
+            let child = edge.load-1
+            w.support[child] -= 1
+            if w.resistance[child] > 0 && w.support[child] < w.pieces[child].needed {
+                detach(mut w,child,false,true)
+            }
+        }
+    }
+    true
+}
+
+pub fn save(w:Structure) -> str { std.json.encode(w.history) }
+
+pub fn restore(c:rakt.surface.Catalog,parts:[Piece],edges:[Link],limits:Limits,raw:str) -> Option<Structure> {
+    if raw.len() > 524288 { return .None }
+    let data = std.json.decode<Journal>(raw) ?? return .None
+    let w = build(c,parts,edges,limits) ?? return .None
+    if data.version != 1 || data.signature != w.history.signature || data.hits.len() > 4096 { return .None }
+    for h in data.hits { if !strike(mut w,h) { return .None } }
+    if !advance(mut w,data.tick) { return .None }
+    .Some(move w)
+}
+
+test "cycles, duplicate links, overlapping spans and protected groups are rejected" {
+    let .Some(c) = rakt.surface.catalog([.{id:1}]) else { assert false; return }
+    let a = Piece {cell:5,bottom:0,top:10,surface:.{instance:1,surface:1}}
+    let b = a
+    b.cell = 6
+    let limits = Limits {debris:0,lifetime:4}
+    let edge = Link {base:1,load:2}
+    assert build(c,[a,a],[],limits) is .None
+    assert build(c,[a,b],[edge,edge],limits) is .None
+    assert build(c,[a,b],[.{base:2,load:1}],limits) is .None
+    b.protected = true
+    b.group = 1
+    assert build(c,[a,b],[],limits) is .None
+}
