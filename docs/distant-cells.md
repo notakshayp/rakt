@@ -14,8 +14,10 @@ root="$stage/examples/consumer"
 git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/kit"
 cd "$root"
 blood check
-blood run prism.distant_write
-blood run prism.distant_read
+blood build prism.distant_write -o valley-writer
+blood build prism.distant_read -o valley-reader
+./valley-writer
+./valley-reader
 ```
 
 Each command prints a JSON line. Compare both `trip` objects. They must match exactly, including a digest over every generated position, identity and property in visit order and another over the save state. The suite checks the two processes against one another.
@@ -33,6 +35,6 @@ Prism visits 4,096 distinct cells from (0, 0) to (900,000,000, −700,000,000), 
 
 ## What the check measures
 
-The writer publishes a baseline, then changes a post, harvests a tree, advances a clock twice and edits a rock. Four rows remain. Both runs must report `[-73,1,721,1050]`. The reader rejects a newer generator without changing live state before restoring generation two. `before`, `bytes` and `growth` measure the baseline, edited generation and difference. `disk` sums the lengths of both committed files. `peak_rss_bytes` measures each entire process, including runtime and rendering allocations. The incremental digest uses bounded memory. The journal scan is linear in the number of recorded properties.
+The writer publishes a baseline, then changes a post, harvests a tree, advances a clock twice and edits a rock. Four rows remain. Both runs must report `[-73,1,721,1050]`. The reader rejects a newer generator without changing live state before restoring generation two. `before`, `bytes` and `growth` measure the baseline, edited generation and difference. `disk` sums the lengths of both committed files. `peak_rss_bytes` measures each entire process, including runtime and rendering allocations. Build first and start each executable directly to exclude the compiler's high-water mark. The incremental digest uses bounded memory. The journal scan is linear in the number of recorded properties.
 
 For 33 poses, a camera crosses a cell boundary in 5 mm steps. The game submits the same pennant near the origin and at the summit to the CPU triangle rasterizer with camera-relative vertices rounded to float32. All 1,900,800 pairs of color, object ID and depth values must agree. The visible centroid must move eight pixels. With a 200-pixel focal length and a four-metre depth, each step should move the projected tip by 0.25 pixels. Jitter is the largest absolute deviation from this motion in millionths of a pixel. The control converts absolute X positions to float32 before subtraction and loses the movement. This is a CPU projection and raster test. It does not measure presentation or hardware frame pacing.
