@@ -32,3 +32,15 @@ blood run lantern.route
 ## Verify the device
 
 On an Apple silicon desktop run `blood run rakt.bench -- --metal` from the original checkout. The separate app compiles the kernel once per trial and tests both panel positions with 4, 64 and 1,024 samples per probe. CPU and GPU use the same float4 input layout and panel power. The GPU traces all indirect visibility rays. Every diffuse and glossy channel must match the equal-sample CPU result within 0.0005. A missing or nonpositive command time fails. Each record separates input, output and readback bytes. The GPU interval includes the blit into a verification texture and excludes compilation and CPU verification. A skipped device row supplies no GPU measurements.
+
+### Apple M5 verification
+
+The [desktop run](https://github.com/notakshayp/rakt/commit/f440e952a0d5e65a1ec993c77e005bb6d465d23e) used Blood 0.0.19 on Darwin arm64 and the same lighting implementation and Lantern consumer. All [six measured commands](evidence/lantern-m5.json) passed. The largest diffuse or specular difference was below 0.000001 against the equal-sample CPU reference, inside the 0.0005 limit.
+
+| Samples per probe | Panel at −1 m, GPU µs | Panel at +1 m, GPU µs |
+| ---: | ---: | ---: |
+| 4 | 381.875 | 710.250 |
+| 64 | 453.833 | 423.500 |
+| 1,024 | 1,122.250 | 1,121.625 |
+
+Each submission had 3,232 B of inputs, 2,048 B of output and 2,048 B for readback. These are logical buffer sizes. One timing per configuration does not establish a speedup at low sample counts. The separate CPU room test checked the thin wall and cave transition and reported no leakage.

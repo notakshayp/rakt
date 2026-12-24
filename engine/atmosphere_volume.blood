@@ -1,0 +1,149 @@
+namespace rakt.atmosphere
+
+/// Repeated squaring of a small-step Padé approximation to exp(-depth).
+/// Below 1e-14 transmission treat the sample as fully opaque.
+pub fn transmission(depth:f64) -> f64 {
+    if depth >= 32.0 { return 0.0 }
+    let x = std.num.max(0.0,depth)/512.0
+    let t = (1.0-x)/(1.0+x)
+    for i in 0u64..8 { t *= t }
+    t
+}
+
+pub fn cloud_density(a:State,p:rakt.spatial.Point) -> f64 {
+    if p.y <= 12.0 || p.y >= 28.0 { return 0.0 }
+    let cover = weather_at(a,p).cloud
+    if cover <= 0.0 { return 0.0 }
+    let x = p.x-a.drift.x
+    let z = p.z-a.drift.z
+    let broad = std.f64.sin(0.17*x+0.09*z+a.phase)*std.f64.cos(0.19*z-0.16*p.y)
+    let detail = std.f64.sin(0.31*x-0.27*z+0.43*p.y+0.41*a.phase)
+    let y = (p.y-20.0)/8.0
+    0.32*(1.0-y*y)*smooth(cover*1.45-0.54+0.49*broad+0.22*detail)
+}
+
+pub fn fog_density(a:State,p:rakt.spatial.Point) -> f64 {
+    let f = weather_at(a,p).haze_per_m
+    for g in a.field.fog {
+        let d = rakt.spatial.minus(p,g.center)
+        let u = 1.0-rakt.spatial.dot(d,d)/(g.radius_m*g.radius_m)
+        if u > 0.0 { f += g.extinction_per_m*smooth(u) }
+    }
+    f
+}
+
+/// Fraction of direct sunlight reaching a surface or volume sample. Roof
+/// intersection uses the inclined solar ray, independent of listener shelter.
+pub fn sun_path(a:State,p:rakt.spatial.Point) -> f64 {
+    if a.sun.y <= 0.0 { return 0.0 }
+    for b in a.field.roofs {
+        if p.y < b.center.y {
+            let q = add(p,mul(a.sun,(b.center.y-p.y)/a.sun.y))
+            if covered(b,q) { return 0.0 }
+        }
+    }
+    let start = std.num.max(12.0,p.y)
+    if start >= 28.0 { return 1.0 }
+    let step = (28.0-start)/(4.0*a.sun.y)
+    let distance = (start-p.y)/a.sun.y+step*0.5
+    let depth = 0.0
+    for i in 0u64..4 {
+        depth += cloud_density(a,add(p,mul(a.sun,distance)))*step
+        distance += step
+    }
+    transmission(depth)
+}
+
+/// Along a unit direction, estimate the first 2% contrast crossing to
+/// within one metre. None means clear beyond 256 m.
+pub fn range_m(a:State,eye:rakt.spatial.Point,direction:rakt.spatial.Point) -> Option<f64> {
+    let depth = 0.0
+    for i in 0u64..256 {
+        let p = add(eye,mul(direction,i.to_f64()+0.5))
+        let density = fog_density(a,p)+cloud_density(a,p)
+        if depth+density >= 3.912023005428146 {
+            return .Some(i.to_f64()+(3.912023005428146-depth)/density)
+        }
+        depth += density
+    }
+    .None
+}
+
+pub fn sky(a:State,dir:rakt.spatial.Point) -> rakt.spatial.Point {
+    let dome = mix(a.horizon,a.zenith,smooth(dir.y*1.5))
+    let cosine = rakt.spatial.dot(a.sun,dir)
+    let glow = smooth((cosine-0.87)/0.13)
+    let disk = smooth((cosine-0.99965)/0.0002)
+    add(dome,mul(a.direct,glow*glow*0.55+18.0*disk))
+}
+
+@derive(Copy)
+pub struct Layer {
+    pub source:rakt.spatial.Point
+    pub depth:f64
+    pub shaft:f64
+}
+
+pub fn layer(a:State,p:rakt.spatial.Point,dir:rakt.spatial.Point,step_m:f64) -> Layer {
+    let fog = fog_density(a,p)
+    let cloud = cloud_density(a,p)
+    let density = fog+cloud
+    if density <= 0.0 { return .{source:rakt.spatial.v(0.0,0.0,0.0),depth:0.0,shaft:0.0} }
+    let cosine = std.num.max(0.0,rakt.spatial.dot(a.sun,dir))
+    let alignment = cosine*cosine*cosine
+    let sky_fraction = cloud/density
+    let ambient = mix(mul(a.horizon,0.37),rakt.spatial.v(a.ambient,a.ambient,a.ambient),sky_fraction)
+    let direct = sun_path(a,p)*(0.22+0.49*sky_fraction+0.81*alignment*alignment)
+    .{source:add(ambient,mul(a.direct,direct)),depth:density*step_m,shaft:direct*a.direct.x}
+}
+
+@derive(Copy)
+pub struct Integral {
+    pub color:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}
+    pub transmission:f64 = 1.0
+    pub shaft:f64 = 0.0
+}
+
+pub fn composite(mut acc:Integral,s:Layer) {
+    let t = transmission(s.depth)
+    let w = acc.transmission*(1.0-t)
+    acc.color = add(acc.color,mul(s.source,w))
+    acc.shaft += s.shaft*w
+    acc.transmission *= t
+}
+
+/// Front-to-back over the first 96 m of the ray. Supply a unit direction,
+/// a positive distance, and linear surface radiance or sky(). Phase offsets
+/// samples inside each stratum. Use 0.5 for deterministic stills.
+pub fn integrate(a:State,eye:rakt.spatial.Point,dir:rakt.spatial.Point,distance:f64,
+        background:rakt.spatial.Point,phase:f64) -> Integral {
+    let step = std.f64.clamp(distance,0.0,96.0)/16.0
+    let acc = Integral {}
+    let offset = std.f64.clamp(phase,0.0,1.0)
+    for i in 0u64..16 {
+        let p = add(eye,mul(dir,step*(i.to_f64()+offset)))
+        composite(mut acc,layer(a,p,dir,step))
+    }
+    acc.color = add(acc.color,mul(background,acc.transmission))
+    acc
+}
+
+/// Fog starts at the water surface for a reflected ray. Ignore the
+/// virtual segment from the mirrored eye to the reflector.
+pub fn through(a:State,view:rakt.spatial.View,i:u64,water:Option<f64>,hdr:rakt.spatial.Point) -> rakt.spatial.Point {
+    let eye = view.camera.eye
+    let point = rakt.spatial.position(view,i%view.width,i/view.width,1.0)
+    let ray = rakt.spatial.minus(point,eye)
+    let length = std.f64.sqrt(rakt.spatial.dot(ray,ray))
+    let dir = mul(ray,1.0/length)
+    let start = 0.0
+    if water is .Some(height) {
+        if std.f64.abs(dir.y) < 0.000001 { return hdr }
+        start = (height-eye.y)/dir.y
+        if start < 0.0 { return hdr }
+    }
+    let clear = view.depth[i] == 0.0
+    let distance = if clear { 96.0 } else { length/view.depth[i]-start }
+    let back = if clear { sky(a,dir) } else { hdr }
+    integrate(a,add(eye,mul(dir,start)),dir,distance,back,0.5).color
+}

@@ -1,0 +1,235 @@
+namespace rakt.projects
+
+/// A project copies the game's authored files. Only the two Blood package
+/// descriptors, version lock and resource index are generated here.
+pub struct Spec {
+    pub game:str
+    pub revision:str
+    pub sources:Vec<str>
+    pub assets:Vec<str>
+}
+
+@derive(std.Json)
+pub struct Stamp { pub name:str, pub bytes:u64, pub digest:str }
+
+@derive(std.Json)
+pub struct Manifest { pub schema:u64 = 1, pub files:Vec<Stamp> = [] }
+
+@derive(std.Json)
+pub struct Pin {
+    pub schema:u64 = 1
+    pub game:str
+    pub toolchain:str
+    pub revision:str
+    pub sdk:str
+    pub sdk_files:u64
+    pub source:str
+    pub assets:str
+}
+
+priv fn hash(data:[u8]) -> str { std.enc.hex_32(std.hash.blake3(data)) }
+
+priv fn name_ok(value:str,package_name:bool) -> bool {
+    let s:[u8] = value
+    if s.is_empty() || s.len() > 96 || s[0] == 46 { return false }
+    for i in 0..s.len() {
+        let c = s[i]
+        if c >= 97 && c <= 122 { continue }
+        if package_name && i == 0 { return false }
+        if c == 95 || (c >= 48 && c <= 57) { continue }
+        if !package_name && (c == 45 || c == 46 || (c >= 65 && c <= 90)) { continue }
+        return false
+    }
+    true
+}
+
+priv fn revision_ok(value:str) -> bool {
+    let s:[u8] = value
+    if s.len() != 40 { return false }
+    for c in s { if (c < 48 || c > 57) && (c < 97 || c > 102) { return false } }
+    true
+}
+
+priv fn copy(src:str,to:str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(src,33554432) ?? return false
+    std.sys.Fs.write_atomic(to,raw.view_of()) ?? return false
+    true
+}
+
+priv fn listing(folder:str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) ?? return .None
+    let names:Vec<str> = []
+    for e in entries {
+        if !(e.kind is .File) || !name_ok(e.name,false) || names.len() >= 1024 { return .None }
+        names.push(e.name.clone())
+    }
+    names.sort()
+    .Some(move names)
+}
+
+priv fn kit_files(root:str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let names:Vec<str> = ["LICENSE","package.blood"]
+    for dir in ["engine","platform"] {
+        let files = listing("$root/$dir") ?? return .None
+        if files.is_empty() { return .None }
+        for s in files {
+            if !s.ends_with(".blood") && !s.ends_with(".metal") { return .None }
+            names.push("$dir/$s")
+        }
+    }
+    .Some(move names)
+}
+
+priv fn stamp(root:str,names:[str]) -> Option<Manifest> needs { std.sys.Fs } {
+    let report = Manifest {}
+    let total = 0u64
+    for name in names {
+        let raw = std.sys.Fs.read_regular_bounded("$root/$name",33554432) ?? return .None
+        total += raw.len()
+        if total > 134217728 { return .None }
+        report.files.push(.{name:name.clone(),bytes:raw.len(),digest:hash(raw.view_of())})
+    }
+    .Some(move report)
+}
+
+priv fn source_digest(root:str,game:str) -> Option<str> needs { std.sys.Fs } {
+    let files = listing("$root/$game") ?? return .None
+    let names:Vec<str> = ["workspace.blood","Info.plist"]
+    for file in files { names.push("$game/$file") }
+    let checked = stamp(root,names.view_of()) ?? return .None
+    .Some(hash(std.json.encode(checked)))
+}
+
+pub fn verify_assets(folder:str,expected:str) -> Option<Manifest> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded("$folder/assets.json",1048576) ?? return .None
+    if hash(data.view_of()) != expected { return .None }
+    let plan = std.json.decode<Manifest>(data.to_str() ?? return .None) ?? return .None
+    if plan.schema != 1 || plan.files.is_empty() || plan.files.len() > 128 { return .None }
+    let names:Vec<str> = []
+    for file in plan.files {
+        if !name_ok(file.name,false) || names.contains(file.name) { return .None }
+        names.push(file.name.clone())
+    }
+    let current = stamp(folder,names.view_of()) ?? return .None
+    if std.json.encode(current) != std.json.encode(plan) { return .None }
+    .Some(move plan)
+}
+
+pub fn lock(folder:str) -> Option<Pin> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded("$folder/sdk.lock.json",4096) ?? return .None
+    let p = std.json.decode<Pin>(raw.to_str() ?? return .None) ?? return .None
+    if p.schema != 1 || p.toolchain != "0.0.19" || !revision_ok(p.revision) ||
+       !name_ok(p.game,true) || p.sdk.len() != 64 || p.source.len() != 64 || p.assets.len() != 64 { return .None }
+    .Some(move p)
+}
+
+/// Detect drift in the exact SDK export, the game package and declared assets.
+pub fn pinned(folder:str,expected:Pin) -> bool needs { std.sys.Fs } {
+    let p = lock(folder) ?? return false
+    if std.json.encode(p) != std.json.encode(expected) { return false }
+    let paths = kit_files("$folder/kit") ?? return false
+    let code = stamp("$folder/kit",paths.view_of()) ?? return false
+    let local = source_digest(folder,p.game) ?? return false
+    p.sdk_files == paths.len() && p.sdk == hash(std.json.encode(code)) && p.source == local &&
+        verify_assets("$folder/assets",p.assets) is .Some(_)
+}
+
+pub fn generate(folder:str,kit:str,game:str,s:Spec) -> Result<Pin,str> needs { std.sys.Fs } {
+    if !name_ok(s.game,true) || s.game == "kit" || s.game == "rakt" || s.game == "assets" ||
+       !revision_ok(s.revision) || s.assets.is_empty() || s.assets.len() > 128 || s.sources.len() > 128 ||
+       !s.sources.contains("main.blood") || (std.sys.Fs.exists(folder) ?? true) { return .Err("project") }
+    let name = s.game.clone()
+    let paths = kit_files(kit) ?? return .Err("sdk")
+    let code = stamp(kit,paths.view_of()) ?? return .Err("sdk")
+    for d in ["kit/engine","kit/platform","assets",name.clone()] {
+        std.sys.Fs.make_dir_all("$folder/$d") ?? return .Err("directory")
+    }
+    for path in paths {
+        if !copy("$kit/$path","$folder/kit/$path") { return .Err("copy_sdk") }
+    }
+    let seen:Vec<str> = []
+    for src in s.sources {
+        if !name_ok(src,false) || !src.ends_with(".blood") || src == "package.blood" || seen.contains(src) ||
+           !copy("$game/$src","$folder/$name/$src") { return .Err("source") }
+        seen.push(src.clone())
+    }
+    for asset in s.assets {
+        if !name_ok(asset,false) || seen.contains(asset) || asset == "assets.json" || asset == "sdk.lock.json" ||
+           asset.ends_with(".blood") || asset == "LICENSE" || asset == name ||
+           !copy("$game/$asset","$folder/assets/$asset") { return .Err("asset") }
+        seen.push(asset.clone())
+    }
+    if !copy("$game/Info.plist","$folder/Info.plist") { return .Err("plist") }
+    let workspace = "Workspace { toolchain:\"0.0.19\", members:[\"kit\",\"$name\"] }\n"
+    let package_data = "Package { name:\"$name\", version:\"0.0.1\", entry:\"${name}.main\", deps:[Dep {name:\"rakt\",source:.Path {path:\"../kit\"},allow_ffi:true}] }\n"
+    std.sys.Fs.write_atomic("$folder/workspace.blood",workspace) ?? return .Err("workspace")
+    std.sys.Fs.write_atomic("$folder/$name/package.blood",package_data) ?? return .Err("package")
+    let manifest = stamp("$folder/assets",s.assets.view_of()) ?? return .Err("assets")
+    let json = std.json.encode(manifest)
+    std.sys.Fs.write_atomic("$folder/assets/assets.json",json) ?? return .Err("manifest")
+    let source = source_digest(folder,name) ?? return .Err("source")
+    let pin = Pin {game:name,toolchain:"0.0.19",revision:s.revision.clone(),sdk:hash(std.json.encode(code)),
+        sdk_files:paths.len(),source:source,assets:hash(json)}
+    std.sys.Fs.write_atomic("$folder/sdk.lock.json",std.json.encode(pin)) ?? return .Err("lock")
+    if !pinned(folder,pin) { return .Err("drift") }
+    .Ok(move pin)
+}
+
+@derive(Copy,Eq)
+pub enum Target { Console, AppleSilicon }
+
+/// Always start with a new release folder. The only executable invoked here
+/// is Blood's release compiler for the two fixed game entry names.
+pub fn release(folder:str,p:Pin,target:Target) -> Result<str,str> needs { std.sys.Fs,std.sys.Process } {
+    if !pinned(folder,p) { return .Err("drift") }
+    if std.sys.Fs.exists("$folder/release") ?? true { return .Err("exists") }
+    let success = std.sys.Exit.Code {code:0}
+    let checked = std.sys.Process.run_status(.{program:"blood",args:["check"],
+        cwd:folder.clone(),stdout:.Capture,stderr:.Capture,timeout_ns:180000000000}) ?? return .Err("check")
+    if checked.status != success { return .Err(checked.stderr.clone()) }
+    let mac = target == .AppleSilicon
+    let game = p.game.clone()
+    let base = "release/$game.app/Contents"
+    let dir = if mac { "$folder/$base/Resources" } else { "$folder/release" }
+    let binary = if mac { "$base/MacOS/$game" } else { "release/$game" }
+    let entry = if mac { "${game}.main" } else { "${game}.headless" }
+    std.sys.Fs.make_dir_all(dir) ?? return .Err("directory")
+    if mac {
+        std.sys.Fs.make_dir_all("$folder/$base/MacOS") ?? return .Err("directory")
+        if !copy("$folder/Info.plist","$folder/$base/Info.plist") { return .Err("plist") }
+    }
+    let assets = verify_assets("$folder/assets",p.assets) ?? return .Err("asset_drift")
+    for a in assets.files {
+        if !copy("$folder/assets/${a.name}","$dir/${a.name}") { return .Err("asset_copy") }
+    }
+    if !copy("$folder/assets/assets.json","$dir/assets.json") ||
+       !copy("$folder/sdk.lock.json","$dir/sdk.lock.json") ||
+       !copy("$folder/kit/LICENSE","$dir/LICENSE") { return .Err("bundle") }
+    let result = std.sys.Process.run_status(.{program:"blood",args:["build",entry,"--release","-o",binary.clone()],
+        cwd:folder.clone(),stdout:.Capture,stderr:.Capture,timeout_ns:180000000000}) ?? return .Err("compiler")
+    if result.status != success { return .Err(result.stderr.clone()) }
+    if verify_assets(dir,p.assets) is .None { return .Err("bundle_drift") }
+    .Ok(move binary)
+}
+
+pub fn bundle_bytes(folder:str,depth:u64) -> Option<u64> needs { std.sys.Fs } {
+    if depth > 8 { return .None }
+    let list = std.sys.Fs.list(folder) ?? return .None
+    let bytes = 0u64
+    for e in list {
+        let path = "$folder/${e.name}"
+        let n = if e.kind is .File { (std.sys.Fs.stat(path) ?? return .None).len }
+            else if e.kind is .Dir { bundle_bytes(path,depth+1) ?? return .None }
+            else { return .None }
+        if n > std.u64.MAX-bytes { return .None }
+        bytes += n
+    }
+    .Some(bytes)
+}
+
+test "project metadata cannot select a path or inject another package" {
+    assert !name_ok("../kit",false) && !name_ok("a/b",false) && !name_ok(".hidden",false)
+    assert !name_ok("x\"",true) && !name_ok("1game",true) && !name_ok("x.y",true)
+    assert name_ok("buoy",true) && name_ok("waypoints.json",false)
+    assert !revision_ok("main") && revision_ok("0123456789abcdef0123456789abcdef01234567")
+}
