@@ -127,6 +127,10 @@ Run [the independent cloth lab](flex.md) for the two budget reports. Compare the
 
 [Switchyard](entities.md) accepts one uppercase action per input byte in interactive mode. For a checked replay, run `./switchyard prism/switchyard.json RREEERRN` in the exported consumer. Inspect the JSON frames for sorted actors, local and world transforms, camera, tick and ordered lifecycle events.
 
+## Tune an authored world
+
+In the [packaged Ridge game](world-project.md), edit `ridge.json` and `clearing.json` in an isolated directory. Run `./ridge tune` and read `evidence.json`. Check `host`, `targets` and `comparison.outcomes` in order. Use `comparison.trials` for maximum image errors, the responsible pose and frame times. Keep `selection.json` with the two input files. Run `./ridge replay` in a new process to verify the 24 image hashes and restore the original detail setting.
+
 ## Inspect a streaming route
 
 Read **World streaming** in the shared benchmark JSON. Compare `stream.last` with `control.last` for residency, chunk bytes, failure recovery and worker replies. Check `bad_pixels`, `missing` and the final `end` counters before comparing frame timings. The [standalone route](streaming.md) includes a reverse and a teleport with pending work.
