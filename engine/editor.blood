@@ -1,0 +1,263 @@
+namespace rakt.editor
+
+/// Prefab IDs and entity IDs occupy separate spaces. All transforms are
+/// parent relative, in metres and radians. Zero parent means scene root.
+@derive(Copy,std.Json)
+pub struct Edit {
+    pub id:u64
+    pub related:u64 = 0
+    pub components:u64 = 0
+    pub pose:rakt.entities.Pose = .{}
+    pub value:i64 = 0
+}
+
+@derive(std.Json)
+priv struct Operation { kind:str, data:Edit }
+
+@derive(std.Json)
+priv struct History {
+    format:u64 = 1
+    level:u64 = 1
+    revision:u64 = 0
+    cursor:u64 = 0
+    actions:Vec<Operation> = []
+    take:Vec<Edit> = []
+}
+
+pub struct Project {
+    log:History = .{}
+    scene:rakt.entities.Level = .{id:1,prefabs:[],instances:[]}
+    playing:bool = false
+    frame:u64 = 0
+    preview:rakt.entities.World = .{}
+}
+
+pub fn revision(p:Project) -> u64 { p.log.revision }
+pub fn frames(p:Project) -> u64 { p.log.take.len() }
+pub fn position(p:Project) -> u64 { p.frame }
+pub fn playing(p:Project) -> bool { p.playing }
+pub fn authored(p:Project) -> str { std.json.encode(p.scene) }
+
+priv fn modify(mut l:rakt.entities.Level,k:str,e:Edit) -> str {
+    if e.id == 0 { return "id" }
+    if k == "prefab" {
+        let prefab = rakt.entities.Prefab {id:e.id,components:e.components,value:e.value,pose:e.pose}
+        for i in 0..l.prefabs.len() {
+            if l.prefabs[i].id == e.id { l.prefabs[i] = prefab; return "" }
+        }
+        l.prefabs.push(prefab)
+        return ""
+    }
+    if k == "place" {
+        l.instances.push(.{id:e.id,prefab:e.related})
+        return ""
+    }
+    for i in 0..l.instances.len() {
+        if l.instances[i].id != e.id { continue }
+        if k == "transform" { l.instances[i].pose = .Some(e.pose) }
+        else if k == "parent" { l.instances[i].parent = e.related }
+        else if k == "value" { l.instances[i].value = .Some(e.value) }
+        else if k == "inherit" { l.instances[i].pose = .None; l.instances[i].value = .None }
+        else if k == "erase" {
+            let kept:Vec<rakt.entities.Instance> = []
+            for item in l.instances { if item.id != e.id { kept.push(item) } }
+            l.instances = move kept
+        } else { return "operation" }
+        return ""
+    }
+    "entity"
+}
+
+priv fn check(l:rakt.entities.Level) -> str {
+    if l.prefabs.len() > 64 || l.instances.len() > 128 { return "size" }
+    let test_world = rakt.entities.World {}
+    rakt.entities.transition(mut test_world,l)
+}
+
+priv fn reconstruct(h:History,cursor:u64) -> Option<rakt.entities.Level> {
+    if cursor > h.actions.len() { return .None }
+    let level = rakt.entities.Level {id:h.level,prefabs:[],instances:[]}
+    for i in 0..cursor {
+        if !modify(mut level,h.actions[i].kind,h.actions[i].data).is_empty() { return .None }
+    }
+    if !check(level).is_empty() { return .None }
+    .Some(move level)
+}
+
+pub fn inspect(p:Project,id:u64) -> Option<rakt.entities.Entity> {
+    let w = world(p) ?? return .None
+    let h = rakt.entities.handle(w,id) ?? return .None
+    rakt.entities.read(w,h)
+}
+
+pub fn world(p:Project) -> Option<rakt.entities.World> {
+    if p.playing { return .Some(p.preview.clone()) }
+    let w = rakt.entities.World {}
+    if !rakt.entities.transition(mut w,p.scene).is_empty() { return .None }
+    .Some(move w)
+}
+
+/// Show effective properties beside the source instances and prefabs.
+pub fn overview(p:Project) -> str {
+    let w = world(p) ?? return "null"
+    let rows:Vec<rakt.entities.Entity> = []
+    for h in rakt.entities.query(w,0) {
+        let e = rakt.entities.read(w,h) ?? return "null"
+        rows.push(e)
+    }
+    let undo = p.log.cursor
+    let redo = p.log.actions.len()-undo
+    "{\"revision\":${p.log.revision},\"undo\":$undo,\"redo\":$redo,\"level\":${authored(p)},\"playing\":${p.playing},\"frame\":${p.frame},\"length\":${frames(p)},\"entities\":${std.json.encode(rows)}}"
+}
+
+priv fn tick(mut w:rakt.entities.World,e:Edit) -> str {
+    if e.id == 0 { return rakt.entities.step(mut w,.{}) }
+    let h = rakt.entities.handle(w,e.id) ?? return "entity"
+    rakt.entities.step(mut w,.{place:[.{handle:h,local:e.pose}]})
+}
+
+priv fn replay(l:rakt.entities.Level,take:[Edit],at:u64) -> Option<rakt.entities.World> {
+    if at > take.len() { return .None }
+    let w = rakt.entities.World {}
+    if !rakt.entities.transition(mut w,l).is_empty() { return .None }
+    for i in 0..at { if !tick(mut w,take[i]).is_empty() { return .None } }
+    .Some(move w)
+}
+
+priv fn control(mut p:Project,kind:str,e:Edit) -> str {
+    if kind == "stop" {
+        if !p.playing { return "not_playing" }
+        p.playing = false
+        p.frame = 0
+        p.preview = .{}
+        return ""
+    }
+    if kind == "play" || kind == "seek" {
+        if kind == "seek" && !p.playing { return "not_playing" }
+        let at = if kind == "play" { 0u64 } else { e.id }
+        let fresh = replay(p.scene,p.log.take.view_of(),at) ?? return "frame"
+        p.playing = true
+        p.frame = at
+        p.preview = move fresh
+        return ""
+    }
+    if kind == "record" {
+        if !p.playing { return "not_playing" }
+        if p.frame >= 512 { return "timeline_full" }
+        let error = tick(mut p.preview,e)
+        if !error.is_empty() { return error }
+        let tape:Vec<Edit> = []
+        for i in 0..p.frame { tape.push(p.log.take[i]) }
+        tape.push(e)
+        p.log.take = move tape
+        p.frame += 1
+        return ""
+    }
+    if p.playing { return "playing" }
+    if kind == "undo" || kind == "redo" {
+        let n = p.log.cursor
+        if kind == "undo" {
+            if n == 0 { return "no_undo" }
+            n -= 1
+        } else {
+            if n >= p.log.actions.len() { return "no_redo" }
+            n += 1
+        }
+        let loaded = reconstruct(p.log,n) ?? return "history"
+        p.scene = move loaded
+        p.log.cursor = n
+    } else {
+        if p.log.cursor >= 256 { return "history_full" }
+        let next = p.scene.clone()
+        let error = modify(mut next,kind,e)
+        if !error.is_empty() { return error }
+        let reason = check(next)
+        if !reason.is_empty() { return reason }
+        if p.log.cursor < p.log.actions.len() {
+            let actions:Vec<Operation> = []
+            for i in 0..p.log.cursor { actions.push(p.log.actions[i].clone()) }
+            p.log.actions = move actions
+        }
+        p.log.actions.push(.{kind:kind.clone(),data:e})
+        p.log.cursor += 1
+        p.scene = move next
+    }
+    p.log.take = []
+    ""
+}
+
+pub fn apply(mut p:Project,expected:u64,kind:str,e:Edit) -> str {
+    if revision(p) != expected { return "stale_revision" }
+    if expected == std.u64.MAX { return "revision" }
+    let error = control(mut p,kind,e)
+    if error.is_empty() { p.log.revision += 1 }
+    error
+}
+
+pub fn snapshot(p:Project) -> str { std.json.encode(p.log) }
+
+pub fn reopen(raw:str) -> Option<Project> {
+    if raw.len() > 393216 { return .None }
+    let h = std.json.decode<History>(raw) ?? return .None
+    if h.format != 1 || h.level != 1 || h.actions.len() > 256 || h.take.len() > 512 ||
+       h.cursor > h.actions.len() || h.revision < h.actions.len() { return .None }
+    let check_level = rakt.entities.Level {id:h.level,prefabs:[],instances:[]}
+    for a in h.actions {
+        if !modify(mut check_level,a.kind,a.data).is_empty() || !check(check_level).is_empty() { return .None }
+    }
+    let level = reconstruct(h,h.cursor) ?? return .None
+    if replay(level,h.take.view_of(),h.take.len()) is .None { return .None }
+    .Some(.{log:move h,scene:move level})
+}
+
+test "editing, replay and failed writes keep the asset hierarchy independent" {
+    let p = Project {}
+    assert apply(mut p,0,"prefab",.{id:1,components:3,value:8}).is_empty()
+    assert apply(mut p,1,"place",.{id:7,related:1}).is_empty()
+    assert apply(mut p,2,"place",.{id:8,related:1}).is_empty()
+    assert apply(mut p,3,"parent",.{id:8,related:7}).is_empty()
+    let before = snapshot(p)
+    assert !apply(mut p,4,"parent",.{id:7,related:8}).is_empty() && snapshot(p) == before
+    assert apply(mut p,3,"erase",.{id:7}) == "stale_revision"
+    assert apply(mut p,4,"play",.{id:0}).is_empty()
+    assert apply(mut p,5,"record",.{id:7,pose:.{x:4.0}}).is_empty()
+    let .Some(child) = inspect(p,8) else { assert false; return }
+    assert child.pose.x == 4.0 && apply(mut p,6,"undo",.{id:0}) == "playing"
+    let .Some(opened) = reopen(snapshot(p)) else { assert false; return }
+    let .Some(a) = inspect(opened,8) else { assert false; return }
+    assert a.pose.x == 0.0 && frames(opened) == 1
+    assert apply(mut opened,6,"play",.{id:0}).is_empty()
+    assert apply(mut opened,7,"seek",.{id:1}).is_empty()
+    let .Some(b) = inspect(opened,8) else { assert false; return }
+    assert b.pose.x == child.pose.x
+}
+
+pub fn origin(p:Project,id:u64) -> str {
+    let row = inspect(p,id) ?? return "null"
+    let original:u64 = 0
+    let prefab:u64 = 0
+    let changes:Vec<u64> = []
+    for i in 0..p.log.cursor {
+        let target_id = p.log.actions[i].data.id
+        let kind = p.log.actions[i].kind
+        if kind == "prefab" {
+            if row.prefab == target_id { prefab = i+1 }
+        } else if target_id == id {
+            if kind == "place" { original = i+1; changes = [] }
+            else { changes.push(i+1) }
+        }
+    }
+    "{\"level\":${p.log.level},\"prefab\":${row.prefab},\"definition\":$prefab,\"placement\":$original,\"overrides\":${std.json.encode(changes)},\"frame\":${p.frame}}"
+}
+
+/// Restore authored state and its take while retaining monotonic edit revisions.
+/// Resume stopped, then use play and seek to inspect individual frames.
+pub fn rewind(mut p:Project,expected:u64,raw:str) -> str {
+    if expected != revision(p) { return "stale_revision" }
+    let loaded = reopen(raw) ?? return "snapshot"
+    let last = std.num.max(expected,revision(loaded))
+    if last >= std.u64.MAX-1 { return "revision" }
+    loaded.log.revision = last+1
+    p = move loaded
+    ""
+}

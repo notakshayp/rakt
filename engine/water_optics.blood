@@ -1,0 +1,82 @@
+namespace rakt.water
+
+@derive(Copy,Eq,std.Json)
+pub enum Event { Dry, Entered, Submerged, Exited }
+
+pub struct Probe { inside:bool = false }
+
+/// The sample and the trigger use the same wet volume. A finite-radius
+/// listener blends audio smoothly while its centre crosses the waterline.
+pub fn observe(mut probe:Probe,s:Sample) -> Event {
+    let was = probe.inside
+    probe.inside = s.underwater
+    if s.underwater { if was { .Submerged } else { .Entered } }
+    else if was { .Exited } else { .Dry }
+}
+
+@derive(Copy,std.Json)
+pub struct Optics {
+    pub through:Option<rakt.spatial.Point>
+    pub reflection:f64
+    pub transmittance:rakt.spatial.Point
+    pub gain:f64
+    pub lowpass_hz:f64
+}
+
+priv fn attenuation(a:f64,d:f64) -> f64 {
+    // Repeated squaring of the first-order rational approximation to exp.
+    let x = std.num.min(40.0,d*a)/65536.0
+    let b = (1.0-0.5*x)/(1.0+0.5*x)
+    for _ in 0u64..16 { b *= b }
+    b
+}
+
+/// Incoming rays point toward the interface. Return a refracted direction
+/// when one exists. The caller supplies water path length and absorption/m.
+pub fn optics(s:Sample,incoming:rakt.spatial.Point,water_m:f64,absorption:rakt.spatial.Point) -> Option<Optics> {
+    let n2 = rakt.spatial.dot(incoming,incoming)
+    if s.depth <= 0.0 || !between(n2,0.000000001,1.0e12) || !between(water_m,0.0,100000.0) { return .None }
+    for k in [absorption.x,absorption.y,absorption.z] { if !between(k,0.0,100.0) { return .None } }
+    let ray = scale(incoming,1.0/std.f64.sqrt(n2))
+    let n = if s.underwater { scale(s.normal,-1.0) } else { s.normal }
+    let eta = if s.underwater { 1.333 } else { 1.0/1.333 }
+    let cosine = -rakt.spatial.dot(n,ray)
+    if cosine < 0.0 { return .None }
+    let radicand = 1.0-eta*eta*(1.0-cosine*cosine)
+    let through:Option<rakt.spatial.Point> = .None
+    let reflectance = 1.0
+    if radicand >= 0.0 {
+        through = .Some(rakt.spatial.minus(scale(ray,eta),scale(n,std.f64.sqrt(radicand)-eta*cosine)))
+        let f = (1.0-eta)/(1.0+eta)
+        let edge = 1.0-sat(cosine)
+        reflectance = f*f+(1.0-f*f)*edge*edge*edge*edge*edge
+    }
+    let rgb = rakt.spatial.v(attenuation(absorption.x,water_m),attenuation(absorption.y,water_m),
+        attenuation(absorption.z,water_m))
+    .Some(.{through:through,reflection:reflectance,transmittance:rgb,
+        gain:mix(1.0,0.32,s.fraction),lowpass_hz:mix(20000.0,780.0,s.fraction)})
+}
+
+/// Two water levels always start with independent queries of the entire store.
+pub fn reflected(store:rakt.spatial.ChunkStore,p:rakt.spatial.Projection,s:Sample) -> Result<rakt.spatial.ChunkPass,str> {
+    if s.depth <= 0.0 || s.kind == .Waterfall { return .Err("no_planar_surface") }
+    rakt.spatial.chunk_pass(store,.{lens:p,water_y:.Some(s.level)})
+}
+
+test "a ray from below can be totally reflected and dry banks emit one exit" {
+    let i = Inlet {level:1.0,depth:2.0,speed:0.0,width:4.0}
+    let lake = Reach {id:11,kind:.Lake,length:5.0,end_level:1.0,end_depth:2.0,end_speed:0.0,width:4.0}
+    let .Some(c) = channel(i,[lake]) else { assert false; return }
+    let .Some(s) = sample(c,2.0,0.0,0.0,0.1,0.0) else { assert false; return }
+    let .Some(bank) = sample(c,2.0,0.0,2.2,0.1,0.0) else { assert false; return }
+    let probe = Probe {}
+    assert observe(mut probe,s) == .Entered && observe(mut probe,s) == .Submerged
+    assert observe(mut probe,bank) == .Exited && observe(mut probe,bank) == .Dry
+    let .Some(o) = optics(s,rakt.spatial.v(1.0,0.05,0.0),2.0,rakt.spatial.v(1.0,0.4,0.1)) else { assert false; return }
+    assert o.through is .None && o.reflection == 1.0 && o.gain < 0.4
+    assert std.f64.abs(o.transmittance.x-0.13533528) < 0.000001
+    let bad = lake
+    bad.kind = .Waterfall
+    assert channel(i,[bad]) is .None
+    assert sample(c,-1.0,0.0,0.0,0.1,0.0) is .None
+}

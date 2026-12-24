@@ -1,0 +1,263 @@
+namespace rakt.assets
+
+@derive(Copy,Eq)
+pub enum Target { Compact, Fast }
+
+@derive(Copy,Eq)
+pub enum Kind { Rig, Clip, Mesh, Color, Material, Sound, Model }
+
+@derive(Copy,Eq)
+pub struct Handle {
+    kind:Kind
+    generation:u64
+    owner:u64
+}
+
+pub struct Sources {
+    pub document:str
+    pub buffer_uri:str
+    pub binary:std.bytes.Bytes
+    pub image_uri:str
+    pub image:std.bytes.Bytes
+    pub recording:std.bytes.Bytes
+}
+
+priv struct Page { bytes:Vec<u8>, raw:u64 }
+priv struct Record {
+    revision:u64 = 0
+    hash:str = ""
+    raw:u64 = 0
+    size:u64 = 0
+    parts:Vec<Page> = []
+}
+
+/// Use a distinct stable positive owner for each live model bank.
+pub struct Bank {
+    owner:u64
+    target:Target
+    epoch:u64 = 0
+    records:Vec<Record>
+    model_key:str = ""
+    image_key:str = ""
+    sound_key:str = ""
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    pub epoch:u64
+    pub changed:u64
+    pub raw_bytes:u64
+    pub resident_bytes:u64
+    pub pages:u64
+    pub fingerprint:str
+    pub revisions:Vec<u64>
+}
+
+pub fn bank(owner:u64,target:Target) -> Option<Bank> {
+    if owner == 0 { return .None }
+    let rows:Vec<Record> = []
+    for _ in 0u64..7 { rows.push(.{}) }
+    .Some(.{owner:owner,target:target,records:move rows})
+}
+
+priv fn slot(k:Kind) -> u64 {
+    if k == .Rig { return 0 }
+    if k == .Clip { return 1 }
+    if k == .Mesh { return 2 }
+    if k == .Color { return 3 }
+    if k == .Material { return 4 }
+    if k == .Sound { return 5 }
+    6
+}
+
+pub fn handle(b:Bank,kind:Kind) -> Option<Handle> {
+    let n = b.records[slot(kind)].revision
+    if n == 0 { return .None }
+    .Some(.{owner:b.owner,generation:n,kind:kind})
+}
+
+pub fn kind(h:Handle) -> Kind { h.kind }
+pub fn revision(h:Handle) -> u64 { h.generation }
+
+pub fn valid(b:Bank,h:Handle,expected:Kind) -> bool {
+    expected == h.kind && handle(b,expected) == .Some(h)
+}
+
+pub fn pages(b:Bank,h:Handle) -> u64 {
+    if !valid(b,h,h.kind) { return 0 }
+    b.records[slot(h.kind)].parts.len()
+}
+
+/// Independent, bounded RFC 1950 pages permit random access without
+/// inflating the rest of the asset. Verify the zlib checksum on every read.
+pub fn page(b:Bank,h:Handle,index:u64) -> Option<Vec<u8>> {
+    if index >= pages(b,h) { return .None }
+    let part = b.records[slot(h.kind)].parts[index]
+    let decoded = std.compress.deflate.inflate_zlib(part.bytes.view_of(),.{max_out:part.raw}) ?? return .None
+    if decoded.len() != part.raw { return .None }
+    .Some(move decoded)
+}
+
+priv fn digest(raw:[u8]) -> str { std.enc.hex_32(std.hash.blake3(raw)) }
+
+pub fn read(b:Bank,h:Handle,expected:Kind) -> Option<std.bytes.Bytes> {
+    if !valid(b,h,expected) { return .None }
+    let item = b.records[slot(h.kind)]
+    let raw = std.bytes.Bytes.with_capacity(item.raw)
+    for i in 0..item.parts.len() {
+        let bytes = page(b,h,i) ?? return .None
+        raw.push_bytes(bytes.view_of())
+    }
+    if raw.len() != item.raw || digest(raw.view_of()) != item.hash { return .None }
+    .Some(move raw)
+}
+
+pub fn motion(b:Bank,h:Handle) -> Option<rakt.motion.Library> {
+    let data = read(b,h,.Clip) ?? return .None
+    let text = data.view_of().to_str() ?? return .None
+    let lib = std.json.decode<rakt.motion.Library>(text) ?? return .None
+    .Some(move lib)
+}
+
+pub fn material(b:Bank,h:Handle) -> Option<rakt.surface.Material> {
+    if !valid(b,h,.Material) { return .None }
+    .Some(.{id:b.owner,revision:h.generation,textured:true,tint_r:1000,tint_g:1000,tint_b:1000,
+        roughness:1000,metalness:1000})
+}
+
+pub fn color(b:Bank,h:Handle) -> Option<rakt.spatial.TextureAtlas> {
+    let raw = read(b,h,.Color) ?? return .None
+    let bytes = raw.view_of()
+    if bytes.len() < 4 { return .None }
+    let n = std.bytes.load_u32_le(bytes,0).to_u64()
+    if n == 0 || n > 1024 || (n&(n-1)) != 0 { return .None }
+    let levels:Vec<rakt.spatial.AtlasLevel> = []
+    let side = n*4
+    let size = 0u64
+    while side >= 4 {
+        levels.push(.{side:side,offset:size})
+        size += 4*side*side
+        side /= 2
+    }
+    if bytes.len() != size+4 { return .None }
+    let data = std.bytes.Bytes.with_capacity(size)
+    data.push_bytes(bytes[4..])
+    let plan = rakt.spatial.AtlasPlan {side:n*4,gutter:n,levels:levels.len(),space:.Srgb,role:.Color}
+    .Some(.{plan:plan,islands:[.{x:n,y:n,width:n,height:n,wrap:.Repeat}],levels:move levels,data:move data})
+}
+
+pub fn inspect(b:Bank) -> Snapshot {
+    let hash = std.hash.Blake3.new()
+    hash.update(if b.target == .Compact { "compact-v1" } else { "fast-v1" })
+    let s = Snapshot {epoch:b.epoch,changed:0,raw_bytes:0,resident_bytes:0,pages:0,fingerprint:"",revisions:[]}
+    for item in b.records {
+        s.raw_bytes += item.raw
+        s.resident_bytes += item.size
+        s.pages += item.parts.len()
+        s.revisions.push(item.revision)
+        hash.update(item.hash)
+        for part in item.parts {
+            hash.update("${part.raw}/${part.bytes.len()}/")
+            hash.update(part.bytes.view_of())
+        }
+    }
+    s.fingerprint = std.enc.hex_32(hash.finish())
+    s
+}
+
+priv struct Change { index:u64, record:Record }
+
+priv fn stage(b:Bank,mut changes:Vec<Change>,kind:Kind,raw:[u8]) {
+    let index = slot(kind)
+    let hash = digest(raw)
+    if hash == b.records[index].hash { return }
+    let item = Record {revision:b.records[index].revision+1,hash:hash,raw:raw.len()}
+    let span:u64 = if b.target == .Compact { 4096 } else { 16384 }
+    let level:u8 = if b.target == .Compact { 9 } else { 1 }
+    let at = 0u64
+    while at < raw.len() {
+        let end = std.num.min(at+span,raw.len())
+        let bytes = std.compress.deflate.deflate_zlib_level(raw[at..end],level)
+        item.size += bytes.len()
+        item.parts.push(.{raw:end-at,bytes:move bytes})
+        at = end
+    }
+    changes.push(.{index:index,record:move item})
+}
+
+priv fn key(b:Bank,changes:[Change],kind:Kind) -> str {
+    let index = slot(kind)
+    for c in changes { if c.index == index { return c.record.hash.clone() } }
+    b.records[index].hash.clone()
+}
+
+/// Validate changed inputs and cook their dependency closure before replacing
+/// a single live record. Dependency identities use content, never edit order.
+pub fn reload(mut b:Bank,s:Sources) -> Result<Snapshot,str> {
+    if b.epoch == std.u64.MAX || s.buffer_uri.len() > 1024 || s.image_uri.len() > 1024 ||
+       s.document.len() > 1048576 || s.image.len() > 16777216 || s.binary.len() > 33554432 ||
+       s.recording.len() > 33554432 { return .Err("asset_limit") }
+    let image = digest(s.image.view_of())
+    let audio = digest(s.recording.view_of())
+    let model = "${digest(s.document)}${digest(s.buffer_uri)}${digest(s.binary.view_of())}${digest(s.image_uri)}"
+    let changes:Vec<Change> = []
+    if model != b.model_key {
+        let mesh = gltf(s.document,s.buffer_uri,s.binary.view_of(),s.image_uri) ?? return .Err("model_reference")
+        let rig_data = std.json.encode(mesh.motion.source)
+        let lib = std.json.encode(mesh.motion)
+        if !(rakt.motion.compile(lib,mesh.motion.source.view_of(),1.0) is .Ok(_)) { return .Err("motion") }
+        stage(b,mut changes,.Rig,rig_data)
+        stage(b,mut changes,.Clip,lib)
+        stage(b,mut changes,.Mesh,mesh.mesh.view_of())
+    }
+    if image != b.image_key {
+        let atlas = png(s.image.view_of(),.Color) ?? return .Err("texture")
+        let data = std.bytes.Bytes.with_capacity(atlas.data.len()+4)
+        data.push_u32_le(atlas.plan.gutter.to_u32())
+        data.push_bytes(atlas.data.view_of())
+        stage(b,mut changes,.Color,data.view_of())
+        let binding = "base-color/srgb/repeat/${key(b,changes.view_of(),.Color)}"
+        stage(b,mut changes,.Material,binding)
+    }
+    if audio != b.sound_key {
+        if wav(s.recording.view_of()) is .None { return .Err("wav") }
+        stage(b,mut changes,.Sound,s.recording.view_of())
+    }
+    if model != b.model_key || image != b.image_key {
+        let manifest = std.bytes.Bytes.new()
+        manifest.push_str("model-v1")
+        for k in [Kind.Rig,Kind.Clip,Kind.Mesh,Kind.Material] {
+            manifest.push_str(key(b,changes.view_of(),k))
+        }
+        stage(b,mut changes,.Model,manifest.view_of())
+    }
+    if !changes.is_empty() { b.epoch += 1 }
+    let mask = 0u64
+    for change in move changes {
+        let i = change.index
+        mask |= 1u64<<i
+        b.records[i] = move change.record
+    }
+    b.image_key = image
+    b.sound_key = audio
+    b.model_key = model
+    let report = inspect(b)
+    report.changed = mask
+    .Ok(move report)
+}
+
+test "empty asset banks expose no page or live handle" {
+    assert bank(0,.Fast) is .None
+    let b = bank(1,.Compact) ?? { assert false; return }
+    assert handle(b,.Model) is .None && inspect(b).resident_bytes == 0
+    let h = Handle {owner:1,kind:.Color,generation:0}
+    assert !valid(b,h,.Color) && !valid(b,h,.Mesh) && page(b,h,0) is .None
+    assert gltf("{}", "missing.bin", [], "missing.png") is .None
+}
+
+test "strided accessors may not cross view boundaries or become misaligned" {
+    let raw = r#"{"accessors":[{"bufferView":0,"count":2,"componentType":5126,"type":"VEC3"},{"bufferView":0,"byteOffset":1,"count":1,"componentType":5126,"type":"VEC3"}],"bufferViews":[{"buffer":0,"byteLength":27,"byteStride":16}]}"#
+    let doc = std.json.Value.parse(raw) ?? { assert false; return }
+    assert span(doc,32,0,5126,"VEC3",12) is .None
+    assert span(doc,32,1,5126,"VEC3",12) is .None
+}

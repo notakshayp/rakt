@@ -1,0 +1,286 @@
+namespace rakt.forest
+
+/// One plant slot per square site. Values for sunlight, retention,
+/// moisture and competition are integer thousandths.
+@derive(Copy,Eq,std.Json)
+pub struct Species {
+    pub surface:u64
+    pub revision:u64 = 1
+    pub growth:u64
+    pub adult:u64
+    pub competition:u64
+    pub dormancy:u64
+}
+
+@derive(Copy,Eq,std.Json)
+pub struct Site {
+    pub species:u64
+    pub light:u64
+    pub soil:u64
+    pub wet:u64
+    pub initial:u64
+}
+
+@derive(Copy,Eq,std.Json)
+pub struct Layout {
+    pub width:u64
+    pub height:u64
+    pub spacing_m:u64
+    pub seed:u64
+    pub spread_limit:u64
+}
+
+@derive(Copy,Eq,std.Json)
+pub struct Weather {
+    pub tick:u64
+    pub rain:u64
+    pub drying:u64
+    pub sun:u64
+    pub ignite:Option<u64> = .None
+    pub cut:Option<u64> = .None
+}
+
+@derive(Copy,Eq,std.Json)
+priv struct Plant {
+    mass:u64
+    moisture:u64
+    flame:u64 = 0
+    rest:u64 = 0
+    burnt:bool = false
+    recovered:bool = false
+    felled:bool = false
+}
+
+@derive(Copy,Eq,std.Json)
+pub struct Stage {
+    pub site:u64
+    pub species:u64
+    pub visual:u64
+    pub solid:bool
+    pub cost:u64
+}
+
+@derive(Copy,Eq,std.Json)
+pub struct Census {
+    pub tick:u64
+    pub area_m2:u64
+    pub burnt_m2:u64 = 0
+    pub survivors:u64 = 0
+    pub regrown:u64 = 0
+    pub active:u64 = 0
+    pub mature:u64 = 0
+    pub mass:u64 = 0
+}
+
+@derive(std.Json)
+priv struct State {
+    format:u64
+    digest:str
+    tick:u64
+    plants:Vec<Plant>
+}
+
+pub struct Stand {
+    surfaces:rakt.surface.Catalog
+    grid:Layout
+    species:Vec<Species>
+    habitat:Vec<Site>
+    plants:State
+    updates:Vec<Stage> = []
+}
+
+pub fn plant(move c:rakt.surface.Catalog,g:Layout,rules:[Species],sites:[Site]) -> Option<Stand> {
+    if g.width == 0 || g.width > 128 || g.height == 0 || g.height > 128 || g.spacing_m == 0 ||
+       g.spacing_m > 100 || sites.len() != g.width*g.height || rules.len() > 64 ||
+       rules.is_empty() || g.spread_limit == 0 || g.spread_limit > 16384 { return .None }
+    let digest = std.hash.Blake3.new()
+    digest.update(std.json.encode(g))
+    let list:Vec<Species> = []
+    let cells:Vec<Site> = []
+    let growth:Vec<Plant> = []
+    for r in rules {
+        let m = rakt.surface.lookup(c,r.surface) ?? return .None
+        if m.revision != r.revision || r.adult == 0 || r.adult > 1000000 ||
+            r.growth == 0 || r.growth > r.adult || r.competition > 1000 || r.dormancy > 10000 { return .None }
+        digest.update(std.json.encode(r))
+        digest.update(std.json.encode(m))
+        list.push(r)
+    }
+    for s in sites {
+        if s.species >= rules.len() || s.initial > rules[s.species].adult ||
+           s.light > 1000 || s.soil > 1000 || s.wet > 1000 { return .None }
+        digest.update(std.json.encode(s))
+        cells.push(s)
+        growth.push(.{mass:s.initial,moisture:s.wet})
+    }
+    .Some(.{surfaces:move c,grid:g,species:move list,habitat:move cells,
+        plants:.{format:1,digest:std.enc.hex_32(digest.finish()),tick:0,plants:move growth}})
+}
+
+priv fn classify(i:u64,kind:u64,r:Species,p:Plant) -> Stage {
+    let visual:u64 = if p.flame > 0 { 4 } else if p.mass == 0 { 0 }
+        else if p.mass == r.adult { 3 } else if p.mass*2 >= r.adult { 2 } else { 1 }
+    let solid = visual == 3
+    .{site:i,species:kind,visual:visual,solid:solid,
+        cost:if solid || visual == 4 { 0 } else if visual == 2 { 3 } else { 1 }}
+}
+
+pub fn stage(w:Stand,i:u64) -> Option<Stage> {
+    if i >= w.habitat.len() { return .None }
+    let kind = w.habitat[i].species
+    .Some(classify(i,kind,w.species[kind],w.plants.plants[i]))
+}
+
+pub fn changes(w:Stand) -> Vec<Stage> { w.updates.clone() }
+
+priv fn neighbour(g:Layout,i:u64,way:u64) -> Option<u64> {
+    let x = i%g.width
+    if way == 0 && x > 0 { return .Some(i-1) }
+    if way == 1 && x+1 < g.width { return .Some(i+1) }
+    if way == 2 && i >= g.width { return .Some(i-g.width) }
+    if way == 3 && i+g.width < g.width*g.height { return .Some(i+g.width) }
+    .None
+}
+
+priv fn valid_day(day:Weather,tick:u64,n:u64) -> bool {
+    if day.tick != tick+1 || day.tick > 1000000000 || day.sun > 1000 || day.rain > 1000 ||
+       day.drying > 1000 { return false }
+    if day.ignite is .Some(i) { if i >= n || day.cut == .Some(i) { return false } }
+    if day.cut is .Some(i) { if i >= n { return false } }
+    true
+}
+
+/// One synchronous tick. All spread and canopy queries use the unchanged
+/// previous tick. A rotating start site distributes the daily ignition cap.
+pub fn step(mut w:Stand,day:Weather) -> bool {
+    let n = w.habitat.len()
+    if !valid_day(day,w.plants.tick,n) { return false }
+    let next = w.plants.plants.clone()
+    let out:Vec<Stage> = []
+    let starts:u64 = 0
+    let offset = (w.grid.seed%n+day.tick*17)%n
+    for j in 0..n {
+        let i = (offset+j)%n
+        let site = w.habitat[i]
+        let r = w.species[site.species]
+        let p = next[i]
+        let before = classify(i,site.species,r,p)
+        let supply = p.moisture+day.rain
+        p.moisture = std.num.min<u64>(1000,supply-std.num.min(supply,day.drying))
+        let hot = false
+        let shade:u64 = 0
+        for way in 0u64..4 {
+            let k = neighbour(w.grid,i,way) ?? continue
+            let other = w.plants.plants[k]
+            if other.flame > 0 { hot = true }
+            if other.mass == w.species[w.habitat[k].species].adult { shade += 1 }
+        }
+        let spread = false
+        if hot && p.mass*2 >= r.adult && starts < w.grid.spread_limit {
+            let local = rakt.surface.Local {instance:i+1,surface:r.surface,revision:r.revision,wet:p.moisture}
+            let material = rakt.surface.resolve(w.surfaces,local) ?? return false
+            let roll = (w.grid.seed%1000+i*137+day.tick*283)%1000
+            spread = roll < std.f64.round(material.flammability*1000.0).to_u64()
+        }
+        if day.cut == .Some(i) {
+            p.mass = 0
+            p.flame = 0
+            p.rest = r.dormancy
+            p.felled = true
+            p.recovered = false
+        } else if p.flame > 0 {
+            p.flame -= 1
+            if p.flame == 0 { p.rest = r.dormancy }
+        } else if p.mass > 0 && (day.ignite == .Some(i) || spread) {
+            if day.ignite != .Some(i) { starts += 1 }
+            p.flame = 3
+            p.mass = 0
+            p.burnt = true
+            p.recovered = false
+        } else if p.rest > 0 {
+            p.rest -= 1
+        } else if p.mass < r.adult {
+            let sun = site.light*day.sun/1000
+            let open = 1000-shade*r.competition/4
+            let gain = r.growth*sun*site.soil*p.moisture*open/1000000000000
+            p.mass = std.num.min(r.adult,p.mass+gain)
+            if p.burnt && p.mass == r.adult { p.recovered = true }
+        }
+        next[i] = p
+        let after = classify(i,site.species,r,p)
+        if before != after { out.push(after) }
+    }
+    w.plants.tick = day.tick
+    w.plants.plants = move next
+    w.updates = move out
+    true
+}
+
+pub fn census(w:Stand) -> Census {
+    let square = w.grid.spacing_m*w.grid.spacing_m
+    let report = Census {tick:w.plants.tick,area_m2:square*w.habitat.len()}
+    for i in 0..w.habitat.len() {
+        let p = w.plants.plants[i]
+        if p.burnt { report.burnt_m2 += square }
+        if !p.burnt && !p.felled && p.mass > 0 && w.habitat[i].initial > 0 { report.survivors += 1 }
+        if p.flame > 0 { report.active += 1 }
+        if p.mass == w.species[w.habitat[i].species].adult { report.mature += 1 }
+        if p.recovered && p.mass > 0 { report.regrown += 1 }
+        report.mass += p.mass
+    }
+    report
+}
+
+pub fn save(w:Stand) -> str { std.json.encode(w.plants) }
+
+pub fn restore(move c:rakt.surface.Catalog,g:Layout,rules:[Species],sites:[Site],raw:str) -> Option<Stand> {
+    if raw.len() > 4194304 { return .None }
+    let w = plant(move c,g,rules,sites) ?? return .None
+    let data = std.json.decode<State>(raw) ?? return .None
+    if data.format != 1 || data.digest != w.plants.digest || data.tick > 1000000000 ||
+       data.plants.len() != sites.len() { return .None }
+    for i in 0..sites.len() {
+        let p = data.plants[i]
+        let r = rules[sites[i].species]
+        if p.mass > r.adult || p.moisture > 1000 || p.flame > 3 || p.rest > r.dormancy ||
+            (p.flame > 0 && (!p.burnt || p.rest > 0 || p.mass > 0)) ||
+            (p.rest > 0 && p.mass > 0) || (p.recovered && (!p.burnt || p.mass != r.adult)) { return .None }
+    }
+    w.plants = move data
+    .Some(move w)
+}
+
+/// Replay calendar inputs in order after unloading. Bound CPU work per
+/// call and return every transition, including those in intermediate ticks.
+@derive(std.Json)
+pub struct Transition { pub tick:u64, pub stage:Stage }
+
+pub fn catch_up(mut w:Stand,days:[Weather]) -> Option<Vec<Transition>> {
+    if days.is_empty() || days.len() > 32 || days.len()*w.habitat.len() > 65536 { return .None }
+    for i in 0..days.len() {
+        if !valid_day(days[i],w.plants.tick+i,w.habitat.len()) { return .None }
+    }
+    let log:Vec<Transition> = []
+    for day in days {
+        if !step(mut w,day) { return .None }
+        for s in w.updates { log.push(.{tick:day.tick,stage:s}) }
+    }
+    .Some(move log)
+}
+
+test "reject nonconsecutive weather before applying a partial catch-up" {
+    let .Some(c) = rakt.surface.catalog([.{id:1,flammability:900}]) else { assert false; return }
+    let g = Layout {width:2,height:1,spacing_m:5,seed:4,spread_limit:1}
+    let r = Species {surface:1,growth:25,adult:100,competition:100,dormancy:1}
+    let t = Site {species:0,light:900,soil:850,wet:0,initial:100}
+    let .Some(w) = plant(move c,g,[r],[t,t]) else { assert false; return }
+    let before = save(w)
+    let a = Weather {tick:1,rain:0,drying:0,sun:1000,ignite:.Some(0)}
+    let b = Weather {tick:3,rain:0,drying:0,sun:1000}
+    assert catch_up(mut w,[a,b]) is .None && save(w) == before
+    assert step(mut w,a) && census(w).active == 1
+    assert !step(mut w,a)
+    b.tick = 2
+    b.rain = 1000
+    assert step(mut w,b) && census(w).burnt_m2 == 25
+}

@@ -1,0 +1,249 @@
+namespace rakt.motion
+
+@derive(Copy,std.Json)
+pub struct Key { pub at:u64, pub rotation:Q }
+
+@derive(std.Json)
+pub struct Track { pub role:u64, pub keys:Vec<Key> }
+
+@derive(Copy,std.Json)
+pub struct RootKey { pub at:u64, pub p:rakt.spatial.Point, pub yaw:f64 }
+
+@derive(Copy,std.Json)
+pub struct Marker { pub at:u64, pub code:u64 }
+
+@derive(std.Json)
+pub struct Clip {
+    pub id:u64
+    pub group:u64
+    pub ticks:u64
+    pub root:Vec<RootKey>
+    pub tracks:Vec<Track>
+    pub markers:Vec<Marker>
+}
+
+@derive(std.Json)
+pub struct Library { pub source:Vec<Joint>, pub clips:Vec<Clip> }
+
+pub struct Graph {
+    pub rig:Vec<Joint>
+    clips:Vec<Clip>
+    /// Track order to target-joint index, one row per source clip.
+    indices:Vec<Vec<u64>>
+}
+
+priv fn clip_valid(c:Clip) -> bool {
+    if c.id == 0 || c.ticks == 0 || c.ticks > 100000 || c.root.len() < 2 ||
+       c.root[0].at != 0 || c.root[c.root.len()-1].at != c.ticks { return false }
+    for i in 0..c.root.len() {
+        let k = c.root[i]
+        if !finite(k.p) || !std.f64.is_finite(k.yaw) || (i > 0 && k.at <= c.root[i-1].at) { return false }
+    }
+    for i in 0..c.tracks.len() {
+        let t = c.tracks[i]
+        if t.keys.is_empty() { return false }
+        for j in 0..i { if c.tracks[j].role == t.role { return false } }
+        for j in 0..t.keys.len() {
+            let k = t.keys[j]
+            if k.at > c.ticks || !valid_rotation(k.rotation) || (j > 0 && k.at <= t.keys[j-1].at) { return false }
+        }
+    }
+    for i in 0..c.markers.len() {
+        let m = c.markers[i]
+        if m.at == 0 || m.at > c.ticks || m.code == 0 || (i > 0 && m.at < c.markers[i-1].at) { return false }
+    }
+    true
+}
+
+/// Retarget by semantic role across aligned bind axes. Keep the destination
+/// limb offsets. Check the source parent role before accepting a track.
+pub fn compile(raw:str,rig:[Joint],stride_scale:f64) -> Result<Graph,str> {
+    if raw.len() > 1048576 || !valid_rig(rig) || !std.f64.is_finite(stride_scale) || stride_scale <= 0.0 {
+        return .Err("rig")
+    }
+    let lib = std.json.decode<Library>(raw) ?? return .Err("library")
+    if !valid_rig(lib.source.view_of()) || lib.clips.is_empty() || lib.clips.len() > 128 { return .Err("library") }
+    let graph = Graph {rig:[],clips:[],indices:[]}
+    for j in rig { graph.rig.push(j) }
+    for i in 0..lib.clips.len() {
+        let c = lib.clips[i].clone()
+        if !clip_valid(c) { return .Err("clip") }
+        for j in 0..i { if lib.clips[j].id == c.id { return .Err("duplicate_clip") } }
+        let indices:Vec<u64> = []
+        for track in c.tracks {
+            let a = joint(lib.source.view_of(),track.role) ?? return .Err("source_role")
+            let b = joint(rig,track.role) ?? return .Err("target_role")
+            let x = lib.source[a].parent
+            let y = rig[b].parent
+            if (x == 0) != (y == 0) || (x != 0 && lib.source[x-1].role != rig[y-1].role) { return .Err("parent_role") }
+            indices.push(b)
+        }
+        for j in 0..c.root.len() {
+            let p = scale(c.root[j].p,stride_scale)
+            if !finite(p) { return .Err("root") }
+            c.root[j].p = p
+        }
+        graph.clips.push(move c)
+        graph.indices.push(move indices)
+    }
+    .Ok(move graph)
+}
+
+priv fn lookup(g:Graph,id:u64) -> Option<u64> {
+    for i in 0..g.clips.len() { if g.clips[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn root_at(c:Clip,t:u64) -> RootKey {
+    for i in 1..c.root.len() {
+        let b = c.root[i]
+        if t > b.at { continue }
+        let a = c.root[i-1]
+        let k = (t-a.at).to_f64()/(b.at-a.at).to_f64()
+        return .{at:t,p:mix(a.p,b.p,k),yaw:a.yaw+(b.yaw-a.yaw)*k}
+    }
+    c.root[c.root.len()-1]
+}
+
+priv fn angle_at(t:Track,at:u64) -> Q {
+    if at <= t.keys[0].at { return normalized(t.keys[0].rotation) }
+    for i in 1..t.keys.len() {
+        let b = t.keys[i]
+        if at > b.at { continue }
+        let a = t.keys[i-1]
+        return blend(a.rotation,b.rotation,(at-a.at).to_f64()/(b.at-a.at).to_f64())
+    }
+    normalized(t.keys[t.keys.len()-1].rotation)
+}
+
+priv fn local_at(g:Graph,index:u64,at:u64) -> Vec<Q> {
+    let v = Vec.filled<Q>(g.rig.len(),.{})
+    for i in 0..g.indices[index].len() {
+        v[g.indices[index][i]] = angle_at(g.clips[index].tracks[i],at)
+    }
+    v
+}
+
+@derive(Copy,std.Json)
+pub struct Choice {
+    pub clip:u64
+    pub frame:u64 = 0
+    pub comparisons:u64 = 0
+    pub score:f64 = 0.0
+}
+
+/// Match local root displacement and turn per tick plus the current
+/// joint rotations. Round-robin phases ensure clip starts compete first.
+pub fn choose(g:Graph,p:Pose,group:u64,velocity:rakt.spatial.Point,turn:f64,budget:u64) -> Option<Choice> {
+    if p.local.len() != g.rig.len() || !finite(velocity) || !std.f64.is_finite(turn) ||
+       budget == 0 || budget > 128 { return .None }
+    let best = Choice {clip:0}
+    let at = 0u64
+    while best.comparisons < budget {
+        let previous = best.comparisons
+        for index in 0..g.clips.len() {
+            let c = g.clips[index]
+            if c.group != group || at >= c.ticks { continue }
+            let a = root_at(c,at)
+            let b = root_at(c,at+1)
+            let error = delta(delta(b.p,a.p),velocity)
+            let yaw_error = b.yaw-a.yaw-turn
+            let score = 100.0*rakt.spatial.dot(error,error)+yaw_error*yaw_error
+            let pose = local_at(g,index,at)
+            for i in 0..pose.len() { score += 1.0-std.f64.abs(scalar(pose[i],p.local[i])) }
+            best.comparisons += 1
+            if best.clip == 0 || score < best.score {
+                best.clip = c.id
+                best.frame = at
+                best.score = score
+            }
+            if best.comparisons == budget { break }
+        }
+        if best.comparisons == previous { break }
+        at += 4
+    }
+    if best.clip == 0 { return .None }
+    .Some(best)
+}
+
+pub struct Player {
+    pub pose:Pose
+    pub tick:u64 = 0
+    index:u64 = 0
+    cursor:u64 = 0
+    prior:Vec<Q> = []
+    fade:u64 = 0
+    elapsed:u64 = 0
+    chosen:Choice = .{clip:0}
+}
+
+@derive(std.Json)
+pub struct Sample {
+    pub tick:u64
+    pub selection:Choice
+    pub frame:u64
+    pub evaluated:bool
+    pub markers:Vec<u64>
+}
+
+pub fn player(g:Graph) -> Player { .{pose:rest(g.rig.view_of())} }
+
+pub fn transition(g:Graph,mut p:Player,next:Choice,fade:u64) -> bool {
+    let index = lookup(g,next.clip) ?? return false
+    if next.frame >= g.clips[index].ticks || p.pose.local.len() != g.rig.len() { return false }
+    p.chosen = next
+    p.index = index
+    p.cursor = next.frame
+    p.fade = fade
+    p.elapsed = 0
+    p.prior = p.pose.local.clone()
+    true
+}
+
+/// Root and event clocks always advance. Hold visual rotations between
+/// samples but evaluate the first tick, every marker and the final pose.
+pub fn advance(g:Graph,mut p:Player,cadence:u64) -> Option<Sample> {
+    if cadence == 0 || cadence > 16 || p.tick == std.u64.MAX || p.index >= g.clips.len() ||
+       p.chosen.clip != g.clips[p.index].id || p.prior.len() != g.rig.len() { return .None }
+    let c = g.clips[p.index]
+    if p.cursor >= c.ticks { return .None }
+    let a = root_at(c,p.cursor)
+    let b = root_at(c,p.cursor+1)
+    let shift = rotate(yaw(-a.yaw),delta(b.p,a.p))
+    let root = plus(p.pose.root,rotate(p.pose.facing,shift))
+    let facing = product(p.pose.facing,yaw(b.yaw-a.yaw))
+    p.pose.root = root
+    p.pose.facing = facing
+    p.tick += 1
+    p.elapsed += 1
+    p.cursor += 1
+    let markers:Vec<u64> = []
+    for m in c.markers { if m.at == p.cursor { markers.push(m.code) } }
+    let full = p.elapsed == 1 || p.cursor == c.ticks || !markers.is_empty() || p.tick%cadence == 0
+    if full {
+        let local = local_at(g,p.index,p.cursor)
+        if p.elapsed < p.fade {
+            let t = p.elapsed.to_f64()/p.fade.to_f64()
+            for i in 0..local.len() {
+                let q = blend(p.prior[i],local[i],t)
+                local[i] = q
+            }
+        }
+        p.pose.local = move local
+    }
+    .Some(.{tick:p.tick,selection:p.chosen,frame:p.cursor,evaluated:full,markers:move markers})
+}
+
+/// Override only tracked roles. Untouched limbs keep their base pose.
+pub fn layer(g:Graph,mut pose:Pose,id:u64,frame:u64,weight:f64) -> bool {
+    let index = lookup(g,id) ?? return false
+    let c = g.clips[index]
+    if frame > c.ticks || !std.f64.is_finite(weight) || weight < 0.0 || weight > 1.0 ||
+       pose.local.len() != g.rig.len() { return false }
+    for i in 0..c.tracks.len() {
+        let j = g.indices[index][i]
+        let q = blend(pose.local[j],angle_at(c.tracks[i],frame),weight)
+        pose.local[j] = q
+    }
+    true
+}
