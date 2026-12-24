@@ -1,0 +1,167 @@
+namespace rakt.plants
+
+/// Rows in the cutout run upwards from the foot. The game supplies a
+/// ground color, highlight and alpha texture for each species.
+pub struct Card {
+    pub mask:rakt.spatial.OpacityMask
+    pub base:u32
+    pub tip:u32
+    pub mark:u64 = 90
+}
+
+@derive(Copy,std.Json)
+pub struct Cover {
+    pub level:u64 = 0
+    pub next:u64 = 0
+    pub samples:u64 = 0
+    pub density:u64 = 64
+}
+
+priv fn ramp(p:f64,a:f64,b:f64) -> u64 {
+    let t = std.num.clamp<f64>((p-a)/(b-a),0.0,1.0)
+    (64.0*t*t*(3.0-2.0*t)+0.5).to_u64()
+}
+
+/// Crossfade adjacent alpha and shading levels by projected plant height.
+/// Distance thinning is reserved for small, purely decorative growth.
+pub fn cover(pixels:f64,protected:bool) -> Cover {
+    let c = Cover {}
+    if !protected { c.density = ramp(pixels,1.0,5.0) }
+    if pixels < 12.0 {
+        c.level = 1
+        c.next = 2
+        c.samples = 64-ramp(pixels,6.0,12.0)
+    } else if pixels < 24.0 {
+        c.next = 1
+        c.samples = 64-ramp(pixels,14.0,24.0)
+    }
+    c
+}
+
+@derive(Copy,std.Json)
+pub struct DrawStats {
+    pub visible:u64 = 0
+    pub submitted:u64 = 0
+    pub batches:u64 = 0
+    pub mixed:u64 = 0
+    pub thinned:u64 = 0
+    pub bent:u64 = 0
+    pub pixels:u64 = 0
+    pub wind_um:u64 = 0
+}
+
+priv fn edge(x:f64,end:u64) -> u64 {
+    std.num.clamp<f64>(std.f64.floor(x),0.0,end.to_f64()).to_u64()
+}
+
+priv fn shade(t:Species,card:Card,p:Root,level:u64,u:f64,v:f64) -> u32 {
+    let m = card.mask.levels[level].side.to_f64()
+    let column = (u*m).to_u64()
+    let row = (v*m).to_u64()
+    let light = (column*19+row*11+p.id*7)%41
+    if v*100.0 >= card.mark.to_f64() { return rakt.pixels.mix(card.tip,t.ink,light.to_u32()) }
+    let gain = (66.0+v*145.0+light.to_f64()).to_u32()
+    rakt.pixels.mix(card.base,t.ink,gain)
+}
+
+priv fn paint_card(mut f:rakt.spatial.View,t:Species,card:Card,p:Root,w:Weather,
+        full:bool,mut stats:DrawStats) {
+    let h = t.height_cm.to_f64()/100.0
+    let base = position(p)
+    let q = rakt.spatial.camera_space(f,base)
+    if q.z < std.f64.max(f.camera.near_m,0.001) { return }
+    let lens = f.camera.focal_px
+    let scale = f.scale.to_f64()
+    let foot = rakt.spatial.screen(q,lens,scale)
+    let size = lens*scale/q.z
+    let height = size*h
+    let width = size*t.width_cm.to_f64()/100.0
+    let locked = p.hand || t.trunk_cm > 0
+    let c = if full { Cover {} } else { cover(height,locked) }
+    if c.density == 0 { return }
+    let d = motion(p,t,w)
+    let drift = (d.x*f.side.x+d.z*f.side.z)*size
+    let x0 = edge(foot.x-width*0.5+std.f64.min(drift,0.0),f.width)
+    let x1 = edge(foot.x+width*0.5+std.f64.max(drift,0.0)+1.0,f.width)
+    let y0 = edge(foot.y,f.height)
+    let y1 = edge(foot.y+height+1.0,f.height)
+    if x0 == x1 || y0 == y1 { return }
+    stats.submitted += 1
+    if d.bent { stats.bent += 1 }
+    if c.samples > 0 && c.samples < 64 { stats.mixed += 1 }
+    if c.density < 64 { stats.thinned += 1 }
+    if w.strength > 0.0 && !d.bent { stats.wind_um += (std.f64.abs(d.x)*1000000.0).to_u64() }
+    for y in y0..y1 {
+        let v = (y.to_f64()+0.5-foot.y)/height
+        if v < 0.0 || v >= 1.0 { continue }
+        let center = foot.x+drift*v*v
+        for x in x0..x1 {
+            let u = (x.to_f64()+0.5-center)/width+0.5
+            if u < 0.0 || u >= 1.0 { continue }
+            let i = y*f.width+x
+            if foot.z < f.depth[i] || (foot.z == f.depth[i] && p.id >= f.objects[i].to_u64()) { continue }
+            let col = x+p.id%8
+            let row = y+(p.id/8)%8
+            if c.density < 64 && !rakt.spatial.reduction_coarse(row+3,col+5,c.density) { continue }
+            let level = if rakt.spatial.reduction_coarse(col,row,c.samples) { c.next } else { c.level }
+            // Keep the finest silhouette of authored and solid plants even
+            // when shading is coarse. Reject holes before the depth write.
+            let alpha = if locked { 0u64 } else { level }
+            let side = card.mask.levels[alpha].side.to_f64()
+            if !rakt.spatial.cutout_sample(card.mask,alpha,(u*side).to_u64(),(v*side).to_u64()) { continue }
+            f.canvas.rgb[i] = shade(t,card,p,level,u,v)
+            f.depth[i] = foot.z
+            f.objects[i] = p.id.to_u32()
+            stats.pixels += 1
+        }
+    }
+}
+
+/// Draw the selected dense slots in nonempty species and detail batches.
+/// The camera-facing cards share a reciprocal root depth. Equal-depth
+/// pixels resolve by persistent ID independent of insertion order.
+pub fn draw(mut f:rakt.spatial.View,s:Stand,cards:[Card],w:Weather,full:bool) -> Result<DrawStats,str> {
+    if cards.len() != s.field.data.species.len() || !std.f64.is_finite(w.seconds) ||
+       !std.f64.is_finite(w.strength) || f.collect || f.world_stream { return .Err("plant_view") }
+    for card in cards {
+        if card.mask.levels.len() < 3 || card.mark > 100 { return .Err("plant_image") }
+    }
+    let p = rakt.spatial.projection(f.camera,f.width,f.height)
+    let .Ok(view) = rakt.instances.prepare(.{lens:p},.{medium_px:30,fine_px:60}) else {
+        return .Err("plant_projection")
+    }
+    let visible = rakt.instances.select(s.pool,view)
+    let stats = DrawStats {visible:visible.visible}
+    for group in visible.groups {
+        let bins:Vec<Vec<u64>> = []
+        for _ in cards { bins.push([]) }
+        for member in group {
+            if member.slot >= s.roots.len() || member.id != s.roots[member.slot].id { return .Err("plant_slot") }
+            bins[s.roots[member.slot].kind].push(member.slot)
+        }
+        for k in 0..cards.len() {
+            if bins[k].is_empty() { continue }
+            stats.batches += 1
+            for slot in bins[k] {
+                paint_card(mut f,s.field.data.species[k],cards[k],s.roots[slot],w,full,mut stats)
+            }
+        }
+    }
+    .Ok(stats)
+}
+
+test "coverage and detail blend continuously in both directions" {
+    let last:u64 = 0
+    let previous:u64 = 128
+    for step in 0u64..1001 {
+        let pixels = step.to_f64()/40.0
+        let c = cover(pixels,false)
+        let coarse = c.level*64+c.samples
+        assert c.density >= last && c.density-last <= 1
+        assert coarse <= previous && previous-coarse <= 1
+        assert cover(pixels,true).density == 64
+        last = c.density
+        previous = coarse
+    }
+    assert last == 64 && previous == 0
+}
