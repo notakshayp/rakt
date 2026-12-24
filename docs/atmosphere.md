@@ -63,7 +63,7 @@ Each stability test jitters the sample locations inside the sixteen strata for t
 
 ## Read a replay
 
-These measurements come from the [Linux replay at 433a070](https://github.com/notakshayp/rakt/actions/runs/51534689314/job/159269051449). The original daylight check failed because it assumed the valley observer always saw the sun. At 07 the eye is at X = 0 and the sun ray crosses the roof height at X = 7.76, Z = 1.04. That point falls inside the roof rectangle. The observer under the eaves looks along a parallel ray crossing the same height at X = 17.76, outside the rectangle. Check this geometry against the triangles before interpreting the shaft values.
+These measurements come from the [Linux replay at 433a070](https://github.com/notakshayp/rakt/actions/runs/51534689314/job/159269051449). The [geometry-aware check at ad7529f](https://github.com/notakshayp/rakt/actions/runs/51535935967/job/159273099030) passed the full route with these observations. The original daylight check failed because it assumed the valley observer always saw the sun. At 07 the eye is at X = 0 and the sun ray crosses the roof height at X = 7.76, Z = 1.04. That point falls inside the roof rectangle. The observer under the eaves looks along a parallel ray crossing the same height at X = 17.76, outside the rectangle. Check this geometry against the triangles before interpreting the shaft values.
 
 | Hour | Valley / shelter range, m | Shadow X, m | East wind, m/s | Valley / shelter shaft |
 | --- | --- | --- | --- | --- |
@@ -76,6 +76,6 @@ At noon the valley mean luminance change fell from 0.02992 to 0.01099. Under the
 
 ## Measure on Metal
 
-On a graphical Apple Silicon Mac, coordinate a single timed run of `blood run rakt.bench --metal`. **Sky integration on Metal** builds a separate SkyCheck app. Each camera and time uses a matched sky-only control and a volume draw. The app checks one warm-up and three measured readbacks per case against full-precision CPU colours to within two display codes per channel. Inspect the three `sky_us` and `volume_us` command-buffer durations for each pair.
+On a graphical Apple Silicon Mac, coordinate a single timed run of `blood run rakt.bench -- --metal`. **Sky integration on Metal** builds a separate SkyCheck app. Each camera and time uses a matched sky-only control and a volume draw. The app checks one warm-up and three measured readbacks per case against full-precision CPU colours to within two display codes per channel. Inspect the three `sky_us` and `volume_us` command-buffer durations for each pair.
 
 The [diagnostic shader](../examples/consumer/prism/tarn-volume.metal) draws one triangle per 64 × 36 sample, evaluating the same ray at all three vertices. It measures transfer through the sixteen prepared layers and display mapping. The CPU prepares cloud density, lighting, geometry and upload buffers. GPU durations exclude that work and readback. Portable runs check the packed inputs and explicitly skip the hardware measurement.
