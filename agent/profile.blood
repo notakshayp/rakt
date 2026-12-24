@@ -1,0 +1,110 @@
+namespace rakt.host
+
+priv fn profile_filter(sample:std.json.Value) -> Option<rakt.timing.Filter> {
+    if !sample.is_object() { return .None }
+    let q = rakt.timing.Filter {}
+    let used = 0u64
+    for key in ["frame","baseline","tick","object","asset","exclude_wait","job"] {
+        let v = sample.get(key) ?? continue
+        used += 1
+        if key == "exclude_wait" { q.exclude_wait = v.as_bool() ?? return .None; continue }
+        if key == "job" {
+            let name = v.as_str() ?? return .None
+            if !rakt.timing.trace_name(name) { return .None }
+            q.job = .Some(name.clone())
+            continue
+        }
+        let n = v.as_u64() ?? return .None
+        if key != "tick" && n == 0 { return .None }
+        match key {
+            "frame" => q.frame = .Some(n)
+            "baseline" => q.baseline = .Some(n)
+            "object" => q.object = .Some(n)
+            "asset" => q.asset = .Some(n)
+            _ => q.tick = .Some(n)
+        }
+    }
+    if used != sample.len() { return .None }
+    .Some(move q)
+}
+
+pub fn recording(raw:str) -> Option<rakt.timing.Recording> {
+    let data = std.json.decode_value_bytes(raw,32) ?? return .None
+    if field(data,"ok").as_bool() != .Some(true) { return .None }
+    let r = std.json.decode<rakt.timing.Recording>(field(data,"recording").encode()) ?? return .None
+    if !rakt.timing.valid_recording(r) { return .None }
+    .Some(move r)
+}
+
+priv fn result_row(r:rakt.timing.Recording,q:rakt.timing.Filter) -> Option<str> {
+    let pick = rakt.timing.select_job(r,q) ?? return .None
+    let timeline = "null"
+    let baseline = "null"
+    for f in r.frames {
+        if f.frame == pick.frame { timeline = std.json.encode(f) }
+        if pick.baseline == .Some(f.frame) { baseline = std.json.encode(f) }
+    }
+    .Some("{\"ok\":true,\"replay\":${std.json.encode(r.replay)},\"seed\":${r.seed},\"selection\":${std.json.encode(pick)},\"timeline\":$timeline,\"baseline\":$baseline}")
+}
+
+pub fn frame_profile(raw:str,query:str) -> Option<str> {
+    let sample = std.json.decode_value_bytes(query,4) ?? return .None
+    let q = profile_filter(sample) ?? return .None
+    let r = recording(raw) ?? return .None
+    result_row(r,q)
+}
+
+priv fn inspect_profile(s:Session,sample:std.json.Value) -> str {
+    let q = profile_filter(sample) ?? return reject(s,"invalid_arguments")
+    let r = recording(s.traces.prism) ?? return reject(s,"trace_unavailable")
+    let row = result_row(r,q) ?? return reject(s,"no_match")
+    reply(s,"\"ok\":true,\"profile\":$row")
+}
+
+test "profile selectors cannot read paths or mutate live state" {
+    let s = session()
+    for bad in [r#"{"file":"x"}"#,r#"{"tick":null}"#,r#"{"frame":"1"}"#,r#"{"job":"<svg>"}"#,
+                r#"{"baseline":0}"#,r#"{"asset":-1}"#,r#"{"object":0}"#,r#"{"job":"a","job":"b"}"#] {
+        let args = std.json.Value.parse("{\"sample\":$bad}") ?? .Null
+        assert call(mut s,"frame_profile",args).contains("invalid_arguments")
+    }
+    let q = std.json.Value.parse(r#"{"sample":{"tick":0,"job":"upload","object":2}}"#) ?? .Null
+    assert call(mut s,"frame_profile",q).contains("trace_unavailable")
+    assert !s.live && s.revision == 0 && s.generation == 0
+}
+
+/// Editor import for the same serial timeline. Numeric coordinates and
+/// restricted recording names only. No linked resources or script.
+pub fn profile_timeline(raw:str) -> Option<str> {
+    let r = recording(raw) ?? return .None
+    let peak = 0u64
+    let h = 126u64
+    for f in r.frames {
+        peak = std.num.max<u64>(peak,f.elapsed_ns)
+        h += 52+f.jobs.len()*28
+    }
+    let parts:Vec<str> = []
+    parts.push("<svg xmlns='http://www.w3.org/2000/svg' width='1160' height='$h' viewBox='0 0 1160 $h'>")
+    parts.push(r#"<style>text{font:14px monospace;fill:#c5d3e7}.head{font:bold 20px sans-serif;fill:white}.dim{fill:#9eb0cb}.level:hover rect{stroke:white;stroke-width:2}</style><rect width="100%" height="100%" fill='#0b1524'/>"#)
+    parts.push("<text x='26' y='35' class='head'>${r.replay} / seed ${r.seed}</text><text x='26' y='62' class='dim'>Common wall scale 0 to $peak ns. GPU and drawable times overlap wall time. Dash means unknown. Hover for bindings.</text>")
+    parts.push("<text y='94' x='26'>Job</text><text y='94' x='232'>Frame timeline</text><text y='94' x='620'>Wall ns</text><text y='94' x='740'>GPU ns</text><text y='94' x='850'>Wait ns</text><text y='94' x='960'>Allocs / bytes</text>")
+    let y = 106u64
+    for f in r.frames {
+        parts.push("<rect x='16' y='$y' width='1128' height='29' rx='4' fill='#1e3247'/><text x='26' y='${y+20}'>Frame ${f.frame}   /   tick ${f.tick}   /   ${f.elapsed_ns} ns</text>")
+        y += 51
+        for i in 0..f.jobs.len() {
+            let j = f.jobs[i]
+            let x = 232+j.start_ns*360/peak
+            let w = std.num.max<u64>(1,j.duration_ns*360/peak)
+            let color = if i%3 == 0 { "#f6b368" } else if i%3 == 1 { "#6ed5c2" } else { "#9eacff" }
+            let gpu = if j.gpu is .Some(span) { "${span.end_ns-span.start_ns}" } else { "-" }
+            let wait = if j.drawable_wait_ns is .Some(ns) { "$ns" } else { "-" }
+            let info = std.json.encode(j)
+            parts.push("<g class='level'><title>$info</title><text x='26' y='$y'>${j.name}</text><rect x='232' width='360' y='${y-13}' height='14' fill='#1b2a3f'/><rect x='$x' y='${y-13}' width='$w' height='14' fill='$color'/><text x='620' y='$y'>${j.duration_ns}</text><text x='740' y='$y'>$gpu</text><text x='850' y='$y'>$wait</text><text x='960' y='$y'>${j.allocations} / ${j.heap_bytes}</text></g>")
+            y += 28
+        }
+        y += 1
+    }
+    parts.push("</svg>")
+    .Some(std.text.join(parts,"\n"))
+}

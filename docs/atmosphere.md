@@ -79,3 +79,16 @@ At noon the valley mean luminance change fell from 0.02992 to 0.01099. Under the
 On a graphical Apple Silicon Mac, coordinate a single timed run of `blood run rakt.bench -- --metal`. **Sky integration on Metal** builds a separate SkyCheck app. Each camera and time uses a matched sky-only control and a volume draw. The app checks one warm-up and three measured readbacks per case against full-precision CPU colours to within two display codes per channel. Inspect the three `sky_us` and `volume_us` command-buffer durations for each pair.
 
 The [diagnostic shader](../examples/consumer/prism/tarn-volume.metal) draws one triangle per 64 × 36 sample, evaluating the same ray at all three vertices. It measures transfer through the sixteen prepared layers and display mapping. The CPU prepares cloud density, lighting, geometry and upload buffers. GPU durations exclude that work and readback. Portable runs check the packed inputs and explicitly skip the hardware measurement.
+
+### Apple M5 comparison
+
+The [standalone desktop run](https://github.com/notakshayp/rakt/commit/f440e952a0d5e65a1ec993c77e005bb6d465d23e) on Darwin arm64 with Blood 0.0.19 used the same atmospheric model, SkyCheck client, preparation and shader. All 110,592 pixel comparisons passed. The largest per-channel difference from the CPU reference was one code. Each table cell gives the median of three GPU commands from the [eight pairs](evidence/tarn-m5.json), in microseconds.
+
+| Hour | Valley sky | Valley volume | Shelter sky | Shelter volume |
+| ---: | ---: | ---: | ---: | ---: |
+| 07 | 504 | 311 | 347 | 700 |
+| 12 | 114 | 279 | 225 | 221 |
+| 17 | 582 | 648 | 742 | 647 |
+| 22 | 668 | 69 | 951 | 26 |
+
+These are small 64 × 36 diagnostic draws. The volume path was slower at noon in the valley and at dawn under shelter. The three samples per cell vary substantially. Use them to confirm measured coverage of both paths. Estimating a frame budget requires a longer test at game resolution with preparation included.

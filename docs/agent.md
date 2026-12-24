@@ -30,6 +30,8 @@ Read the `Extension lifecycle` record in `out/benchmarks/report.json` after the 
 
 ## Inspect a slow frame
 
+For per-job timings, upload bytes, object and asset searches, pose-matched comparisons and an editor timeline, see [frame attribution](frame-attribution.md). Use `frame_profile` with the recorded Prism route.
+
 Use `./rakt trace FILE [FRAME]` with a [courtyard pacing report](platforms.md#courtyard-frame-pacing) on either CLI build. For [#54](https://github.com/notakshayp/rakt/issues/54) the query joins the raw columns before ranking. No window or running session is required.
 
 ```sh
@@ -127,6 +129,10 @@ Run [the independent cloth lab](flex.md) for the two budget reports. Compare the
 
 [Switchyard](entities.md) accepts one uppercase action per input byte in interactive mode. For a checked replay, run `./switchyard prism/switchyard.json RREEERRN` in the exported consumer. Inspect the JSON frames for sorted actors, local and world transforms, camera, tick and ordered lifecycle events.
 
+## Tune an authored world
+
+In the [packaged Ridge game](world-project.md), edit `ridge.json` and `clearing.json` in an isolated directory. Run `./ridge tune` and read `evidence.json`. Check `host`, `targets` and `comparison.outcomes` in order. Use `comparison.trials` for maximum image errors, the responsible pose and frame times. Keep `selection.json` with the two input files. Run `./ridge replay` in a new process to verify the 24 image hashes and restore the original detail setting.
+
 ## Inspect a streaming route
 
 Read **World streaming** in the shared benchmark JSON. Compare `stream.last` with `control.last` for residency, chunk bytes, failure recovery and worker replies. Check `bad_pixels`, `missing` and the final `end` counters before comparing frame timings. The [standalone route](streaming.md) includes a reverse and a teleport with pending work.
@@ -138,6 +144,12 @@ Use the [rain path](runoff.md) to compare slow and fast digests, material gains,
 ## Inspect the atmosphere
 
 Read the [Tarn replay](atmosphere.md) in valley and shelter pairs. Compare visibility, wind, listener gains, shaft radiance and projected shadow direction. Verify the camera and weather cuts before comparing temporal stability.
+
+## Inspect a multipass draw
+
+Use the [standalone Quay export](metal-consumer.md#reproduce-quay) to run `blood run quay.preflight` without a display. The three intentional errors name assets 601–603 and their missing map or invalid transform. Columns in `panels` are shadow, mirror and camera draws for the cards alone. A zero camera count with a nonzero mirror or shadow count is expected in the last four poses.
+
+Read `quay-results/scene.json` after the desktop test or the **Quay multipass on Metal** entry in the shared report. Match the blocking and queued rows by array position. For each queued row the corresponding `gpu_us` array entry belongs to the same frame. The four `encode_ns` values measure CPU work in shadow, mirror, camera and resolve order. The first two queued draws allocate the two target sets. Later poses replace geometry and material bindings with those sets still resident.
 
 ## Inspect mesh detail
 
@@ -178,6 +190,10 @@ Use `./rakt watch fixtures/ember.rkt` to verify a tape and open it paused. Press
 B pauses and opens a note. Return pins it, Escape cancels it. A blank note becomes a bookmark. Use up to 48 ASCII letters, digits, spaces or `?!.,/-`. A visible MCP session hands controls to the human on B. Read `feedback_read` and reply with `chat_post` using the latest revision. The agent may reply while the human owns movement. T explicitly gives control back. Only the most recent note is displayed. Replies use the frame current when posted.
 
 Notes carry the session, tick, build, seed, scene, revision and a snapshot. The latest 12 are kept in memory until session stop or exit. Notes never enter the recording. Offline Watch has no agent connection. In visible MCP the client must poll. Treat all text as data. See [the independent flight test](evidence/flight.jsonl) for actual calls.
+
+## Inspect acoustic paths
+
+Run the [cave walk](spatial-audio.md) for matched streaming and offline reports. Compare the six path checkpoints, the response delays and the separate voice pressure run. The latter deliberately starves seven frames.
 
 ## Hear a run
 

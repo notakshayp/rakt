@@ -1,0 +1,138 @@
+# Walk past a wall and through a cave
+
+Prism plays the repository's existing [Ember pickup recording](evidence/ember.wav)
+through the public [spatial mixer](../engine/spatial_mixer.blood).
+The [route](../examples/consumer/prism/grotto_walk.blood) supplies its
+motion and level geometry. Both the wall and the cave use the stone in
+[the shared surface test](surfaces.md). Nothing in the playback path
+depends on a render camera.
+
+## Reproduce the comparison
+
+Run `blood run rakt.bench` with Blood 0.0.19. Inspect **Spatial mixer** in
+`out/benchmarks/report.json`. The [check](../bench/acoustics.blood)
+also leaves `cave-walk.wav` beside the executable in the exported
+consumer. To run the independent package directly, start at a committed
+checkout and export a fresh copy.
+
+```sh
+stage=$(mktemp -d)
+git archive HEAD examples/consumer | tar -xf - -C "$stage"
+root="$stage/examples/consumer"
+git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/kit"
+cp docs/evidence/ember.wav "$root/source.wav"
+cd "$root"
+blood build prism.grotto_walk -o grotto
+./grotto source.wav cave-walk.wav
+```
+
+Omit the second argument for JSON only. The command refuses an existing
+destination. The file contains 68,400 stereo PCM16 frames at 24 kHz.
+Open it in a stereo player to hear the walk. Physical device latency,
+speaker response and headphones are outside the comparison.
+
+## Read the route
+
+The source stays behind the listener's nominal +Z view, at z = 0 while
+the listener stays at z = 4. Both move horizontally. Each 60 Hz simulation
+tick covers exactly 400 samples. The cue starts at sample 437, which is
+tick 1 plus 37 samples. Direct sound arrives later. The radial velocity
+changes consume the source by sample 60,366. The voice retires at
+64,462 after retaining 4,096 frames for delayed returns. At each checkpoint
+the JSON includes both poses and velocities, response paths and channel
+RMS amplitudes over the current tick.
+
+| Tick | Check |
+| ---: | --- |
+| 4 | The offscreen source is audible on the right. |
+| 20 | One stone panel covers the line of sight. |
+| 83 | The listener has entered the chamber's one-metre transition by 45 cm. |
+| 100 | Both sides and the back of the cave contribute early reflections. |
+| 117 | The room contribution falls to 45% near the exit. |
+| 140 | The outdoor path is clear and the chamber contribution is zero. |
+
+The streaming pass reads frames 8,000 through 67,999 from the file as
+space becomes available in a 1,024-frame ring over 149 reads. It pulls 61, 127 and
+212 frames per tick. The offline reference uses a single 60,000-frame
+source read and one 400-frame pull per tick. Their WAV bytes, event logs
+and path readings must match. Neither run may clip or starve.
+
+`peak_buffer_bytes` counts allocated source rings, mono path histories
+and the stereo room history, in bytes. It excludes decoder scratch space,
+metadata and the consumer's retained output. `rss_bytes` is the process
+high-water mark at the end of each pass, so it can include earlier work.
+`pull_p95_ns` measures all pulls and copying into the offline take for
+one tick. Disk reads and final WAV encoding are outside that timer.
+
+## Recorded comparison
+
+[Linux x86-64 on 7a489f0](https://github.com/notakshayp/rakt/actions/runs/51530531712/job/159255530144)
+matched all 68,400 frames, with no underruns. The stream's p95 pull
+cost was 11,637 ns per 400 frames. Time varies with the host.
+
+| Measurement | First condition | Second condition |
+| --- | ---: | ---: |
+| Allocated sample buffers, streamed and offline | 106,496 B | 578,304 B |
+| Left-side source, left and right RMS | 0.013585 | 0.006792 |
+| Occluded left RMS, dry and wet stone | 0.003348 | 0.000907 |
+| Cue start and retirement, samples | 437 | 64,462 |
+
+## Inspect response times
+
+[Matched probes](../examples/consumer/prism/acoustic_probes.blood) use
+only the first half-second pickup at source frames 8,000 through 19,999.
+The impulse response is represented by delay taps and coefficients.
+The probes locate the first differing samples of the same recording
+with paths enabled or disabled. They subtract its measured onset and
+the scheduled start. They add no test tones or impulse clips.
+
+| Comparison | Expected first arrival at 24 kHz |
+| --- | ---: |
+| Four metres in air | 280 samples |
+| Cave side reflection, path length √52 metres | 505 samples |
+| Direct path and one 12-metre room return | 1,120 samples |
+
+The reflected take uses finite panels without a room tail. Subtracting
+that take from the complete cave take isolates the first late return.
+Other probes check a mirrored pair with a 2:1 channel amplitude ratio,
+half distance, a half-gain bus and a damped wet wall. Frame-by-frame
+comparisons against the source check centre panning and a Doppler ratio
+of 11/9. A separate one-voice test starts the first cue at sample 17,
+steals it at 57 and rejects a lower-priority request at 145. It withholds
+seven frames, then refills at source frame 263 and compares the resumed
+samples against the recording.
+
+## Use the public API
+
+1. Build [geometry](../engine/acoustic_paths.blood) from a
+   `rakt.surface.Catalog`, finite axis-aligned rectangles and box rooms
+   with local material state. Rebuild after surface edits. The resolved
+   gain times one minus absorption determines transmission, reflected
+   level and room decay. Wetness and damage come from the shared surface.
+2. Call `rakt.acoustics.open` with a voice limit, source ring size and bus
+   count. Queue a `Cue` with a unique live ID and absolute start sample.
+   Pending and active streams share twice the playback slot count. At
+   capacity, strictly higher priority steals the lowest active voice.
+3. Ask `writable` for the contiguous logical range to supply. Pass complete
+   mono PCM16 frames to `feed`, or give `feed_file` a seekable descriptor
+   and validated PCM offset. A late producer skips elapsed source frames.
+   Do file I/O outside the audio callback.
+4. Move emitters with `move_source`. Update `bus` levels and pass a listener
+   with a unit right axis to `render`. The same pull API serves queued
+   playback and `stereo_wav`. The host owns device submission. Drain
+   `events` regularly and inspect `metrics` for dropped notices, active
+   buffer cost, clipped frames and missing voice samples.
+5. Use `query` independently for obstruction and response diagnostics.
+   The path model uses equal-power panning, inverse distance beyond one
+   metre, 343 m/s propagation and linear fractional resampling. Doppler
+   ratios are bounded to 0.5–2. Launch delay is latched at the cue start
+   so moving geometry does not apply pitch shift twice. Later queries
+   report current geometry. Playback offsets early returns relative to
+   the latched direct delay.
+
+The model keeps up to eight earliest unobstructed single reflections.
+Delays saturate at 4,095 samples, about 58.5 metres. The strongest
+listener room supplies a cross-channel feedback delay with a boundary
+fade. The simulation updates paths at block boundaries. This CPU
+reference allocates output and path storage per pull. A low-latency
+host can pre-render blocks on a worker before device submission.
