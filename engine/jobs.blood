@@ -1,0 +1,401 @@
+namespace rakt.jobs
+
+/// A queue belongs to one simulation. Generation 0 is never a live owner.
+@derive(Copy,Eq,std.Json)
+pub struct Owner { pub scene:u64, pub slot:u64, pub generation:u64 }
+
+@derive(Copy)
+pub struct Request {
+    pub owner:Owner
+    pub key:u64
+    pub bytes:u64
+    pub priority:u64 = 0
+}
+
+@derive(Copy,Eq)
+pub enum State { Waiting, Running, Ready, Failed, Cancelled, Retired, Blocked }
+
+priv struct Node {
+    request:Request
+    dependencies:u64
+    state:State = .Waiting
+    flight:bool = false
+    value:u64 = 0
+    payload:Vec<u8> = []
+}
+
+@derive(Copy,std.Json)
+pub struct Stats {
+    pub admitted:u64 = 0
+    pub max_jobs:u64 = 0
+    pub reserved_bytes:u64 = 0
+    pub peak_reserved_bytes:u64 = 0
+    pub allocated_bytes:u64 = 0
+    pub released_bytes:u64 = 0
+    pub live_bytes:u64 = 0
+    pub peak_bytes:u64 = 0
+    pub in_flight:u64 = 0
+    pub peak_in_flight:u64 = 0
+    pub full:u64 = 0
+    pub over_budget:u64 = 0
+    pub saturated:u64 = 0
+    pub dependency_stalls:u64 = 0
+    pub late:u64 = 0
+    pub off_thread:u64 = 0
+    pub waits:u64 = 0
+    pub wait_ns:u64 = 0
+    pub max_wait_ns:u64 = 0
+    pub early_boundaries:u64 = 0
+}
+
+pub struct Queue {
+    capacity:u64
+    lanes:u64
+    budget:u64
+    scene:u64 = 1
+    slots:Vec<u64>
+    first:u64 = 1
+    nodes:Vec<Node> = []
+    sealed:bool = false
+    published:bool = false
+    tick:u64 = 0
+    totals:Stats = .{}
+    empty:Vec<u8> = []
+}
+
+pub fn queue(capacity:u64,lanes:u64,budget:u64,buffers:u64) -> Option<Queue> {
+    if capacity == 0 || capacity > 64 || lanes == 0 || lanes > capacity ||
+       budget == 0 || buffers == 0 || buffers > 65536 { return .None }
+    .Some(.{capacity:capacity,lanes:lanes,budget:budget,slots:Vec.filled<u64>(buffers,1)})
+}
+
+pub fn stats(q:Queue) -> Stats { q.totals }
+
+pub fn owner(q:Queue,slot:u64) -> Option<Owner> {
+    if slot >= q.slots.len() { return .None }
+    .Some(.{scene:q.scene,slot:slot,generation:q.slots[slot]})
+}
+
+pub fn current(q:Queue,ref:Owner) -> bool { owner(q,ref.slot) == .Some(ref) }
+
+priv fn index(q:Queue,id:u64) -> Option<u64> {
+    if id < q.first || id-q.first >= q.nodes.len() { return .None }
+    .Some(id-q.first)
+}
+
+/// Dependencies name prior tickets in this batch, so cycles cannot form.
+/// Reserve all output bytes at admission, including retained prerequisites.
+pub fn enqueue(mut q:Queue,r:Request,after:[u64]) -> Result<u64,str> {
+    if q.sealed || q.published { return .Err("batch_sealed") }
+    if !current(q,r.owner) { return .Err("stale_owner") }
+    let n = q.nodes.len()
+    if n == q.capacity { q.totals.full += 1; return .Err("queue_full") }
+    if r.bytes == 0 || r.bytes > q.budget-q.totals.reserved_bytes {
+        q.totals.over_budget += 1
+        return .Err("byte_budget")
+    }
+    if n >= std.u64.MAX-q.first { return .Err("ticket_exhausted") }
+    let bits:u64 = 0
+    for id in after {
+        let i = index(q,id) ?? return .Err("dependency")
+        bits |= 1u64<<i
+    }
+    q.nodes.push(.{request:r,dependencies:bits})
+    q.totals.admitted += 1
+    q.totals.reserved_bytes += r.bytes
+    q.totals.peak_reserved_bytes = std.num.max(q.totals.peak_reserved_bytes,q.totals.reserved_bytes)
+    q.totals.max_jobs = std.num.max(q.totals.max_jobs,n+1)
+    .Ok(q.first+n)
+}
+
+/// The simulation never lends its scene or destination buffer to a worker.
+/// Fill exactly the engine-owned staging buffer. The scalar value of each
+/// prerequisite contributes to input, in ticket order.
+pub struct Work {
+    id:u64
+    pub request:Request
+    pub input:u64
+    pub payload:Vec<u8>
+    bit:u64
+}
+
+priv struct Reply { id:u64, value:u64, ok:bool, thread:u64, payload:Vec<u8> }
+
+/// One channel pair per queue, borrowed by scoped native workers.
+pub linear struct Ports {
+    inbox:std.sync.Channel<Work>
+    outbox:std.sync.Channel<Reply>
+    stopped:std.sync.Atomic<u64>
+}
+
+pub fn ports(q:Queue) -> Ports {
+    .{inbox:std.sync.Channel.new<Work>(q.lanes),outbox:std.sync.Channel.new<Reply>(q.lanes),
+      stopped:std.sync.Atomic.new<u64>(0)}
+}
+
+pub fn receive(p:Ports) -> Option<Work> {
+    let w = p.inbox.recv() ?? return .None
+    .Some(move w)
+}
+
+pub fn cancelled(p:Ports,w:Work) -> bool { (p.stopped.load(.Acquire)&w.bit) != 0 }
+
+/// Return one response per dispatch, even on cancellation or failure.
+pub fn finish(p:Ports,move w:Work,ok:bool,value:u64) {
+    let result = Reply {id:w.id,value:value,ok:ok,thread:std.perf.thread_id(),payload:move w.payload}
+    let _ = p.outbox.send(move result)
+}
+
+/// Wake blocked workers before joining them, including on early shutdown.
+pub fn stop(p:Ports) {
+    p.stopped.store(std.u64.MAX,.Release)
+    p.inbox.close()
+    p.outbox.close()
+}
+
+pub fn close(move p:Ports) {
+    let Ports { inbox,outbox,stopped } = move p
+    inbox.release()
+    outbox.release()
+    let _ = std.sync.Atomic.into_inner(move stopped)
+}
+
+priv fn release_bytes(mut q:Queue,i:u64) {
+    let n = q.nodes[i].request.bytes
+    q.nodes[i].payload = []
+    q.totals.live_bytes -= n
+    q.totals.released_bytes += n
+}
+
+priv fn abortable(s:State) -> bool { s == .Waiting || s == .Running || s == .Ready }
+
+priv fn invalidate(mut q:Queue,p:Ports,i:u64,s:State) {
+    if !abortable(q.nodes[i].state) { return }
+    if q.nodes[i].state == .Ready { release_bytes(mut q,i) }
+    if q.nodes[i].flight {
+        let mask = p.stopped.load(.Acquire)
+        p.stopped.store(mask|(1u64<<i),.Release)
+    }
+    q.nodes[i].state = s
+    q.nodes[i].value = 0
+}
+
+/// Earlier tickets are always visited first. A retired parent also revokes
+/// descendants that were already staged or running for another buffer.
+priv fn propagate(mut q:Queue,p:Ports) {
+    let invalid:u64 = 0
+    for i in 0..q.nodes.len() {
+        if !current(q,q.nodes[i].request.owner) { invalidate(mut q,p,i,.Retired) }
+        if (q.nodes[i].dependencies&invalid) != 0 { invalidate(mut q,p,i,.Blocked) }
+        if !abortable(q.nodes[i].state) { invalid |= 1u64<<i }
+    }
+}
+
+pub fn retire_scene(mut q:Queue,p:Ports) -> bool {
+    if q.scene == std.u64.MAX { return false }
+    q.scene += 1
+    propagate(mut q,p)
+    true
+}
+
+pub fn retire_buffer(mut q:Queue,p:Ports,ref:Owner) -> bool {
+    if !current(q,ref) || ref.generation == std.u64.MAX { return false }
+    q.slots[ref.slot] += 1
+    propagate(mut q,p)
+    true
+}
+
+pub fn cancel(mut q:Queue,p:Ports,id:u64) -> bool {
+    let i = index(q,id) ?? return false
+    if q.published || !abortable(q.nodes[i].state) { return false }
+    invalidate(mut q,p,i,.Cancelled)
+    propagate(mut q,p)
+    true
+}
+
+priv fn ready_mask(q:Queue) -> u64 {
+    let mask:u64 = 0
+    for i in 0..q.nodes.len() { if q.nodes[i].state == .Ready { mask |= 1u64<<i } }
+    mask
+}
+
+/// Dispatch one highest-priority runnable ticket. Ties retain admission order.
+/// This call never waits for a worker and never mutates game state.
+pub fn dispatch(mut q:Queue,p:Ports) -> Option<u64> {
+    if q.published || q.nodes.is_empty() { return .None }
+    q.sealed = true
+    propagate(mut q,p)
+    if q.totals.in_flight >= q.lanes { q.totals.saturated += 1; return .None }
+    let mask = ready_mask(q)
+    let n = q.nodes.len()
+    let best = n
+    let waiting = false
+    for i in 0..n {
+        if q.nodes[i].state != .Waiting { continue }
+        let deps = q.nodes[i].dependencies
+        if (deps&mask) != deps { waiting = true; continue }
+        if best == n || q.nodes[i].request.priority > q.nodes[best].request.priority { best = i }
+    }
+    if best == n {
+        if waiting { q.totals.dependency_stalls += 1 }
+        return .None
+    }
+    let input:u64 = 0
+    for i in 0..best {
+        if (q.nodes[best].dependencies&(1u64<<i)) != 0 { input ^= q.nodes[i].value }
+    }
+    let r = q.nodes[best].request
+    let id = q.first+best
+    let w = Work {id:id,request:r,input:input,bit:1u64<<best,payload:Vec.filled<u8>(r.bytes,0)}
+    if !(p.inbox.try_send(move w) is .Ok(_)) { return .None }
+    q.nodes[best].state = .Running
+    q.nodes[best].flight = true
+    q.totals.allocated_bytes += r.bytes
+    q.totals.live_bytes += r.bytes
+    q.totals.in_flight += 1
+    q.totals.peak_in_flight = std.num.max(q.totals.peak_in_flight,q.totals.in_flight)
+    q.totals.peak_bytes = std.num.max(q.totals.peak_bytes,q.totals.live_bytes)
+    .Some(id)
+}
+
+priv fn accept(mut q:Queue,p:Ports,move reply:Reply) -> bool {
+    let i = index(q,reply.id) ?? return false
+    if !q.nodes[i].flight { return false }
+    q.nodes[i].flight = false
+    q.totals.in_flight -= 1
+    if reply.thread != std.perf.thread_id() { q.totals.off_thread += 1 }
+    if q.nodes[i].state != .Running || !current(q,q.nodes[i].request.owner) {
+        q.totals.late += 1
+        release_bytes(mut q,i)
+    } else if !reply.ok || reply.payload.len() != q.nodes[i].request.bytes {
+        q.nodes[i].state = .Failed
+        release_bytes(mut q,i)
+    } else {
+        q.nodes[i].value = reply.value
+        q.nodes[i].payload = move reply.payload
+        q.nodes[i].state = .Ready
+    }
+    propagate(mut q,p)
+    true
+}
+
+/// Reap one result. Only the explicit wait path parks the simulation thread.
+pub fn collect(mut q:Queue,p:Ports,wait:bool) -> bool {
+    if q.totals.in_flight == 0 { return false }
+    let item = p.outbox.try_recv()
+    if item is .Ok(_) {
+        let .Ok(reply) = move item else { return false }
+        return accept(mut q,p,move reply)
+    }
+    if !wait { return false }
+    let start = std.perf.now_ns()
+    let reply = p.outbox.recv() ?? return false
+    let elapsed = std.perf.now_ns()-start
+    q.totals.waits += 1
+    q.totals.wait_ns += elapsed
+    q.totals.max_wait_ns = std.num.max(q.totals.max_wait_ns,elapsed)
+    accept(mut q,p,move reply)
+}
+
+pub fn state(q:Queue,id:u64) -> Option<State> {
+    let i = index(q,id) ?? return .None
+    .Some(q.nodes[i].state)
+}
+
+/// One deterministic publication per sealed batch at an increasing tick.
+/// No partial results are visible to the simulation before this succeeds.
+pub fn boundary(mut q:Queue,tick:u64) -> bool {
+    if !q.sealed || q.published || tick <= q.tick { return false }
+    if q.totals.in_flight != 0 { q.totals.early_boundaries += 1; return false }
+    for node in q.nodes { if node.state == .Waiting || node.state == .Running { return false } }
+    q.tick = tick
+    q.published = true
+    true
+}
+
+pub fn result(q:Queue,id:u64) -> Option<u64> {
+    let i = index(q,id) ?? return .None
+    if !q.published || q.nodes[i].state != .Ready || !current(q,q.nodes[i].request.owner) { return .None }
+    .Some(q.nodes[i].value)
+}
+
+/// Borrow the submitted bytes only while the owner remains current.
+pub fn payload(q:Queue,id:u64) -> [u8] {
+    let i = index(q,id) ?? return q.empty.view_of()
+    if result(q,id) is .None { return q.empty.view_of() }
+    q.nodes[i].payload.view_of()
+}
+
+pub fn release(mut q:Queue,p:Ports) -> bool {
+    if !q.published || q.totals.in_flight != 0 { return false }
+    for i in 0..q.nodes.len() {
+        if q.nodes[i].state == .Ready { release_bytes(mut q,i) }
+    }
+    q.first += q.nodes.len()
+    q.nodes.truncate(0)
+    q.totals.reserved_bytes = 0
+    q.published = false
+    q.sealed = false
+    p.stopped.store(0,.Release)
+    true
+}
+
+test "queue bounds, priority, failure and cancellation propagate before publication" {
+    assert queue(65,1,1024,1) is .None && queue(2,3,1024,1) is .None
+    let .Some(q) = queue(4,1,16,2) else { assert false; return }
+    let .Some(a) = owner(q,0) else { assert false; return }
+    let p = ports(q)
+    let low = Request {owner:a,key:17,bytes:4}
+    let high = Request {owner:a,key:28,bytes:4,priority:4}
+    assert enqueue(mut q,low,[1]) is .Err("dependency")
+    assert enqueue(mut q,low,[]) is .Ok(1)
+    assert enqueue(mut q,high,[]) is .Ok(2)
+    assert enqueue(mut q,high,[2]) is .Ok(3)
+    assert enqueue(mut q,low,[1,3]) is .Ok(4)
+    assert enqueue(mut q,low,[]) is .Err("queue_full")
+    assert dispatch(mut q,p) == .Some(2) && dispatch(mut q,p) is .None
+    if receive(p) is .Some(work) {
+        assert work.request.key == 28 && !cancelled(p,work)
+        finish(p,move work,false,0)
+    } else { assert false }
+    assert collect(mut q,p,false) && state(q,2) == .Some(.Failed)
+    assert state(q,3) == .Some(.Blocked) && state(q,4) == .Some(.Blocked)
+    assert dispatch(mut q,p) == .Some(1)
+    assert cancel(mut q,p,1) && !cancel(mut q,p,1)
+    if receive(p) is .Some(work) {
+        assert cancelled(p,work)
+        finish(p,move work,true,88)
+    } else { assert false }
+    assert collect(mut q,p,false) && boundary(mut q,5)
+    assert result(q,1) is .None && stats(q).late == 1 && stats(q).live_bytes == 0
+    assert release(mut q,p) && !release(mut q,p)
+    stop(p)
+    close(move p)
+}
+
+test "replacing a ready buffer revokes downstream data and frees all staging" {
+    let .Some(q) = queue(2,1,16,2) else { assert false; return }
+    let .Some(a) = owner(q,0) else { assert false; return }
+    let .Some(b) = owner(q,1) else { assert false; return }
+    let p = ports(q)
+    assert enqueue(mut q,.{owner:a,key:4,bytes:8},[]) is .Ok(1)
+    assert enqueue(mut q,.{owner:b,key:5,bytes:9},[1]) is .Err("byte_budget")
+    assert enqueue(mut q,.{owner:b,key:5,bytes:8},[1]) is .Ok(2)
+    for id in 1u64..3 {
+        assert dispatch(mut q,p) == .Some(id)
+        if receive(p) is .Some(work) {
+            assert work.input == (id-1)*7
+            finish(p,move work,true,7)
+        } else { assert false }
+        assert collect(mut q,p,false)
+    }
+    assert stats(q).peak_bytes == 16 && payload(q,1).is_empty()
+    assert retire_buffer(mut q,p,a) && !retire_buffer(mut q,p,a)
+    assert boundary(mut q,8) && state(q,1) == .Some(.Retired) && state(q,2) == .Some(.Blocked)
+    assert payload(q,2).is_empty() && stats(q).released_bytes == 16
+    assert release(mut q,p)
+    assert enqueue(mut q,.{owner:a,key:4,bytes:8},[]) is .Err("stale_owner")
+    assert enqueue(mut q,.{owner:b,key:4,bytes:8},[1]) is .Err("dependency")
+    stop(p)
+    close(move p)
+}
