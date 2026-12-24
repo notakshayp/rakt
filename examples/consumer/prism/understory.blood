@@ -1,0 +1,121 @@
+namespace prism
+
+priv fn orchard(wake:bool,raw:str) -> Option<rakt.forest.Stand> {
+    let a = rakt.surface.Material {id:55,flammability:830}
+    let b = rakt.surface.Material {id:62,flammability:940}
+    let c = rakt.surface.catalog([a,b]) ?? return .None
+    let grid = rakt.forest.Layout {width:20,height:20,spacing_m:5,seed:43,spread_limit:9}
+    let species:Vec<rakt.forest.Species> = [
+        .{surface:55,growth:12,adult:100,competition:260,dormancy:4},
+        .{surface:62,growth:8,adult:100,competition:450,dormancy:7}]
+    let sites:Vec<rakt.forest.Site> = []
+    for i in 0u64..400 {
+        sites.push(.{species:if i%3 == 0 { 0 } else { 1 },light:630+(i*71)%371,
+            soil:710+(i*47)%291,wet:260,initial:if i%13 == 0 { 60 } else { 100 }})
+    }
+    if wake { return rakt.forest.restore(move c,grid,species.view_of(),sites.view_of(),raw) }
+    rakt.forest.plant(move c,grid,species.view_of(),sites.view_of())
+}
+
+priv fn rainfall(day:u64,wet:bool) -> rakt.forest.Weather {
+    let dry = !wet && day < 41
+    .{tick:day,sun:if dry { 970 } else { 850 },rain:if dry { 0 } else { 740 },
+      drying:if dry { 300 } else { 0 },ignite:if day == 2 { .Some(210) } else { .None },
+      cut:if day == 6 { .Some(3) } else { .None }}
+}
+
+@derive(std.Json)
+priv struct Season {
+    climate:bool
+    first:rakt.forest.Census
+    last:rakt.forest.Census
+    stages:u64
+    peak_fire:u64
+    ns_per_ha_tick:u64
+    catch_up_ns:u64
+    save_bytes:u64
+    digest:str
+    updates:u64
+}
+
+priv fn season_trial(wet:bool) -> Option<Season> needs { std.sys.Clock,std.sys.Fs } {
+    let forest = orchard(false,"") ?? return .None
+    let mirror:Vec<rakt.forest.Stage> = []
+    for i in 0u64..400 {
+        let v = rakt.forest.stage(forest,i) ?? return .None
+        mirror.push(v)
+    }
+    let file = if wet { "prism-results/rain-v1.json" } else { "prism-results/dry-v1.json" }
+    let exists = std.sys.Fs.exists(file) ?? return .None
+    if exists { return .None }
+    let first = rakt.forest.census(forest)
+    let elapsed:u64 = 0
+    let stages:u64 = 0
+    let peak:u64 = 0
+    let bytes:u64 = 0
+    let events = std.hash.Blake3.new()
+    let updates:u64 = 0
+    for tick in 1u64..91 {
+        let start = std.sys.Clock.now()
+        if !rakt.forest.step(mut forest,rainfall(tick,wet)) { return .None }
+        elapsed += std.sys.Clock.now()-start
+        let summary = rakt.forest.census(forest)
+        if summary.active > 27 || summary.tick != tick || summary.area_m2 != 10000 { return .None }
+        peak = std.num.max(peak,summary.active)
+        let changes = rakt.forest.changes(forest)
+        for s in changes {
+            if mirror[s.site] == s || s.solid != (s.visual == 3) ||
+               (s.cost == 0) != (s.solid || s.visual == 4) { return .None }
+            if mirror[s.site].solid != s.solid { updates += 1 }
+            mirror[s.site] = s
+            stages += 1
+            if tick > 6 { events.update(std.json.encode(rakt.forest.Transition {tick:tick,stage:s})) }
+        }
+        for i in 0u64..400 {
+            if rakt.forest.stage(forest,i) != .Some(mirror[i]) { return .None }
+        }
+        if tick == 6 {
+            let checkpoint = rakt.forest.save(forest)
+            bytes = checkpoint.len()
+            std.sys.Fs.write_atomic(file,checkpoint) ?? return .None
+        }
+        if tick == 40 { first = summary }
+    }
+    let last = rakt.forest.census(forest)
+    let state = rakt.forest.save(forest)
+    let raw = std.sys.Fs.read_text(file) ?? return .None
+    let restored = orchard(true,raw) ?? return .None
+    if rakt.forest.census(restored).tick != 6 || rakt.forest.save(restored) != raw { return .None }
+    let replay = std.hash.Blake3.new()
+    let catch_time:u64 = 0
+    // The game renders one out of every seven updates on the resumed route.
+    // Collision and navigation still receive every intermediate transition.
+    let drawn:u64 = 0
+    for batch in 0u64..12 {
+        let days:Vec<rakt.forest.Weather> = []
+        for k in 0u64..7 { days.push(rainfall(7+batch*7+k,wet)) }
+        let start = std.sys.Clock.now()
+        let log = rakt.forest.catch_up(mut restored,days.view_of()) ?? return .None
+        catch_time += std.sys.Clock.now()-start
+        for event in log { replay.update(std.json.encode(event)) }
+        for i in 0u64..400 {
+            let s = rakt.forest.stage(restored,i) ?? return .None
+            if s.visual > 0 { drawn += 1 }
+        }
+    }
+    let digest = std.enc.hex_32(events.finish())
+    if drawn == 0 || digest != std.enc.hex_32(replay.finish()) || rakt.forest.save(restored) != state ||
+       rakt.forest.census(restored) != last || last.active != 0 { return .None }
+    .Some(.{climate:wet,first:first,last:last,stages:stages,peak_fire:peak,ns_per_ha_tick:elapsed/90,
+        catch_up_ns:catch_time,save_bytes:bytes,digest:move digest,updates:updates})
+}
+
+pub fn understory() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    provide { std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemStdio } {
+        std.sys.Fs.make_dir_all("prism-results") ?? return 1
+        let dry = season_trial(false) ?? { std.sys.Stdio.eprintln("Dry forest replay failed"); return 1 }
+        let wet = season_trial(true) ?? { std.sys.Stdio.eprintln("Wet forest replay failed"); return 1 }
+        std.sys.Stdio.write_out("{\"ok\":true,\"dry\":${std.json.encode(dry)},\"wet\":${std.json.encode(wet)}}\n") ?? return 3
+        0
+    }
+}
