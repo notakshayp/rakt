@@ -1,0 +1,98 @@
+namespace rakt.checks
+
+priv fn trace_distribution(d:std.json.Value) -> bool {
+    let a = std.json.decode<Vec<u64>>(obj(d,"samples").encode()) ?? return false
+    if a.len() != 100 { return false }
+    a.sort()
+    a[0] != 0 && num(d,"p50") == a[49] && num(d,"p95") == a[94] && num(d,"p99") == a[98]
+}
+
+/// Recompute both rankings from the raw job triplets, independently of the
+/// consumer's selection API. The third column includes drawable acquisition.
+priv fn job_ranks(data:std.json.Value,base:std.json.Value,index:u64,metal:bool) -> bool {
+    let samples = std.json.decode<Vec<u64>>(obj(obj(data,"on_ns"),"samples").encode()) ?? return false
+    let jobs = std.json.decode<Vec<Vec<u64>>>(obj(data,"job_ns").encode()) ?? return false
+    let waits = std.json.decode<Vec<Option<u64>>>(obj(data,"wait_ns").encode()) ?? return false
+    let old = std.json.decode<Vec<Vec<u64>>>(obj(base,"job_ns").encode()) ?? return false
+    let old_waits = std.json.decode<Vec<Option<u64>>>(obj(base,"wait_ns").encode()) ?? return false
+    if samples.len() != 100 || jobs.len() != 100 || waits.len() != 100 || old.len() != 100 || old_waits.len() != 100 { return false }
+    let counts:Vec<u64> = [0,0]
+    for i in 0u64..100 {
+        if jobs[i].len() != 3 || old[i].len() != 3 || samples[i] > 3600000000000 ||
+           (waits[i] is .Some(_)) != metal || (waits[i] ?? 0) > jobs[i][2] { return false }
+        let sum = 0u64
+        for t in jobs[i] {
+            if t > samples[i]-sum { return false }
+            sum += t
+        }
+        if index == 0 { continue }
+        for mode in 0u64..2 {
+            let best = 0u64
+            let delta = 0i64
+            for j in 0u64..3 {
+                let d = jobs[i][j].to_i64()-old[i][j].to_i64()
+                if mode == 1 && j == 2 { d += (old_waits[i] ?? 0).to_i64()-(waits[i] ?? 0).to_i64() }
+                if d > delta { delta = d; best = j+1 }
+            }
+            if best == index { counts[mode] += 1 }
+        }
+    }
+    counts[0] == rakt.host.number(data,"raw_attributed") && counts[1] == rakt.host.number(data,"attributed") &&
+        (index == 0 || counts[1] >= 90)
+}
+
+priv fn profile_valid(data:std.json.Value,metal:bool) -> bool {
+    let r = rakt.host.recording(data.encode()) ?? return false
+    if r.replay != "prism-post" || r.frames.len() != 6 ||
+       rakt.host.string(data,"backend") != (if metal { "metal" } else { "cpu" }) { return false }
+    let keys = ["baseline","upload","reflection"]
+    for i in 0u64..3 {
+        let d = obj(data,keys[i])
+        let on = obj(d,"on_ns")
+        let off = obj(d,"off_ns")
+        if !trace_distribution(on) || !trace_distribution(off) || num(d,"peak_rss_bytes") == 0 ||
+           rakt.host.number(d,"gpu_spans") != (if metal { 200 } else { 0 }) ||
+           obj(d,"delta_p50_ns").as_i64() != .Some(num(on,"p50").to_i64()-num(off,"p50").to_i64()) ||
+           !job_ranks(d,obj(data,"baseline"),i,metal) { return false }
+    }
+    for i in 0u64..6 {
+        let f = r.frames[i]
+        if f.frame != i+1 || f.tick != i/3 || f.jobs.len() != 3 || f.jobs[0].name != "upload" ||
+           f.jobs[1].name != "reflection" || f.jobs[2].name != "camera" { return false }
+        let .Some(u) = f.jobs[0].upload else { return false }
+        if u.asset != 102 || u.object != 2 || u.bytes != (if i%3 == 1 { 8389008 } else { 528 }) ||
+           f.resident_bytes != .Some(u.bytes+2112) || f.jobs[0].gpu is .Some(_) { return false }
+        for j in 1u64..3 {
+            let .Some(list) = f.jobs[j].candidates else { return false }
+            if list.len() != 5 || list[1].object != 2 || list[1].asset != 102 ||
+               list[1].indices != (if j == 1 { 36 } else { 0 }) || (f.jobs[j].gpu is .Some(_)) != metal ||
+               (f.jobs[j].drawable_wait_ns is .Some(_)) != (metal && j == 2) { return false }
+        }
+    }
+    true
+}
+
+priv fn profile_metric(mut r:Run,data:std.json.Value,metal:bool) needs { std.sys.Stdio } {
+    let a = num(obj(data,"upload"),"attributed")
+    let b = num(obj(data,"reflection"),"attributed")
+    let name = if metal { "Frame attribution on Metal" } else { "Frame attribution" }
+    metric(mut r,name,profile_valid(data,metal),"100 paired rounds · $a uploads and $b reflections identified after drawable wait removal",data)
+}
+
+priv fn profile_checks(mut r:Run,consumer:str) needs { std.sys.Clock,std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let proof = std.sys.Fs.read_text("${r.src}/docs/evidence/prism-trace.json") ?? ""
+    let svg = output(r.src,"./rakt",["timeline","docs/evidence/prism-trace.json"]) ?? ""
+    let matched = !svg.is_empty() && svg == (std.sys.Fs.read_text("${r.src}/docs/evidence/prism-timeline.svg") ?? "").trim()
+    checked(mut r,"Frame timeline",matched && profile_valid(parse(proof),true),"Recomputed saved Metal attributions and matched the editor SVG")
+    profile_metric(mut r,parse(output(consumer,"blood",["run","prism.trace"]) ?? ""),false)
+    if !r.metal || r.platform != "Darwin arm64" {
+        report(mut r,"Frame attribution on Metal",if r.metal { "fail" } else { "skip" },"Requires --metal on an Apple Silicon desktop","null")
+    } else if package_app(consumer,"TraceCheck","prism","prism.main","prism/Info.plist","prism/chunks.metal") {
+        profile_metric(mut r,launch(r.desktop,consumer,"TraceCheck","trace-check","yes","prism-results/trace.json"),true)
+    } else { report(mut r,"Frame attribution on Metal","fail","Build failed","null") }
+}
+
+test "profile validation rejects an incomplete trace and unverified percentiles" {
+    assert !profile_valid(parse(r#"{"ok":true,"backend":"metal","upload":{"attributed":100}}"#),true)
+    assert !trace_distribution(parse(r#"{"samples":[1],"p50":1,"p95":1,"p99":1}"#))
+}
