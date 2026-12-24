@@ -1,0 +1,172 @@
+namespace quay
+
+priv fn bind(mut g:rakt.mac.Renderer,alt:bool,solid:bool,matte:bool) -> str needs { rakt.mac.Cocoa } {
+    let items = materials()
+    let .Ok(color) = albedo(alt,solid) else { return "albedo" }
+    let .Ok(data) = roughness(matte) else { return "roughness" }
+    rakt.mac.upload_scene_materials(mut g,items.view_of(),color,data)
+}
+
+priv fn replace(mut g:rakt.mac.Renderer,key:rakt.spatial.ChunkHandle,i:u64) -> bool needs { rakt.mac.Cocoa } {
+    let alt = i%2 == 1
+    if !bind(mut g,alt,false,false).is_empty() { return false }
+    let .Ok(next) = rakt.mac.upload_chunk(mut g,panels(false,alt),.Some(key)) else { return false }
+    key == next
+}
+
+/// Change only the color, alpha coverage or roughness while looking at
+/// isolated views. The camera cannot see the panels in either of them.
+priv fn controls(mut g:rakt.mac.Renderer,expected:Vec<std.bytes.Bytes>,dir:str) -> str
+        needs { rakt.mac.Cocoa,std.sys.Clock,std.sys.Fs } {
+    for mode in 0u64..4 {
+        let i = if mode == 3 { 6u64 } else { 4u64 }
+        let err = bind(mut g,mode == 0,mode > 1,mode == 1)
+        if !err.is_empty() { return err }
+        let .Ok(a) = rakt.mac.capture_scene(mut g,lens(i),0.0) else { return "controls" }
+        if a.png.view_of() == expected[i].view_of() { return "missing_control_$mode" }
+        std.sys.Fs.write_atomic("$dir/control-$mode.png",a.png) ?? return "save_control"
+    }
+    let items = materials()
+    let .Ok(tex) = albedo(false,false) else { return "color" }
+    let .Ok(data) = roughness(false) else { return "data" }
+    items[0].offset.u += 1.0
+    if !rakt.mac.upload_scene_materials(mut g,items.view_of(),tex,data).is_empty() { return "offset" }
+    let .Ok(shift) = rakt.mac.capture_scene(mut g,lens(4),0.0) else { return "shift" }
+    if shift.png.view_of() == expected[4].view_of() { return "roughness_chart" }
+    let before = rakt.mac.scene_material_stats(g)
+    if rakt.mac.upload_scene_materials(mut g,items.view_of()[0..2],tex,data) != "material_in_use" ||
+       rakt.mac.remove_scene_materials(mut g) || rakt.mac.upload_atlas(mut g,tex,0) != "scene_materials_bound" {
+        return "live_materials"
+    }
+    items[0].roughness = 100
+    if rakt.mac.upload_scene_materials(mut g,items.view_of(),tex,data) != "roughness_map" ||
+       rakt.mac.scene_material_stats(g).revision != before.revision { return "invalid_material" }
+    let .Ok(old) = rakt.mac.capture_scene(mut g,lens(4),0.0) else { return "rescue" }
+    if old.png.view_of() != shift.png.view_of() { return "invalid_replacement" }
+    ""
+}
+
+priv fn receipt(mut g:rakt.mac.Renderer,id:u64,expected:std.bytes.Bytes,path:str) -> bool
+        needs { rakt.mac.Cocoa,std.sys.Fs } {
+    let .Ok(received) = rakt.mac.collect_display(mut g,true) else { return false }
+    if received.frame != id || received.png.view_of() != expected.view_of() { return false }
+    std.sys.Fs.write_atomic(path,received.png) ?? return false
+    true
+}
+
+priv fn verify(shader:str,dir:str,live:bool) -> str needs { rakt.mac.Cocoa,std.sys.Clock,std.sys.Fs } {
+    if plan().is_empty() { return "preflight" }
+    let g = rakt.mac.Renderer {profile:true}
+    defer rakt.mac.shutdown(mut g)
+    let opened = rakt.mac.open_scene(mut g,shader)
+    if !opened.is_empty() { return opened }
+    if !(rakt.mac.upload_chunk(mut g,panels(true,false),.None) is .Err("unbound_material")) { return "unbound" }
+    let initial = bind(mut g,false,false,false)
+    if !initial.is_empty() { return initial }
+    let .Ok(room) = rakt.mac.upload_chunk(mut g,props(),.None) else { return "props" }
+    let .Ok(water) = rakt.mac.upload_chunk(mut g,panels(true,false),.None) else { return "water" }
+    let .Ok(cards) = rakt.mac.upload_chunk(mut g,panels(false,false),.None) else { return "cards" }
+    let bad = panels(true,false)
+    bad.vertices.set(14,4)
+    if !(rakt.mac.upload_chunk(mut g,bad,.Some(water)) is .Err("mixed_material")) { return "mixed" }
+    let refs:Vec<std.bytes.Bytes> = []
+    for i in 0u64..8 {
+        if !replace(mut g,cards,i) { return "reference_setup" }
+        let v = lens(i)
+        let .Ok(a) = rakt.mac.capture_scene(mut g,v,0.0) else { return "selected_$i" }
+        v.unculled = true
+        let .Ok(b) = rakt.mac.capture_scene(mut g,v,0.0) else { return "full_$i" }
+        if a.png.len() == 0 || a.png.view_of() != b.png.view_of() || b.report.draws[2] != 3 ||
+           b.report.allocated_bytes != 0 || a.report.materials.count != 3 { return "reference_$i" }
+        std.sys.Fs.write_atomic("$dir/capture-$i.png",a.png) ?? return "save_capture"
+        refs.push(move a.png)
+    }
+    if !replace(mut g,cards,0) { return "reset" }
+    let issue = controls(mut g,refs,dir)
+    if !issue.is_empty() { return issue }
+    if !live { return r#"{"ok":true,"captures":8,"controls":5,"live":false}"# }
+    let window = rakt.mac.scene_window(mut g,"Rakt  /  Quay")
+    if !window.is_empty() { return window }
+    if !rakt.mac.enable_display_copies(mut g) { return "proof" }
+    if !(rakt.mac.queue_scene(mut g,lens(0),0.0,0) is .Err("invalid_frame")) { return "frame" }
+    let blocking:Vec<rakt.mac.SceneReport> = []
+    let queued:Vec<rakt.mac.SceneReport> = []
+    let gpu:Vec<u64> = []
+    for i in 0u64..8 {
+        if !replace(mut g,cards,i) { return "blocking_setup" }
+        let .Ok(a) = rakt.mac.observe_scene(mut g,lens(i),0.0,i+1,false) else { return "blocking_$i" }
+        if a.png.len() != 0 || a.report.pending != 0 || a.report.queued || !a.report.presented ||
+           !receipt(mut g,i+1,refs[i],"$dir/blocking-$i.png") { return "blocking_pixels_$i" }
+        blocking.push(move a.report)
+    }
+    for i in 0u64..8 {
+        if !replace(mut g,cards,i) { return "queued_setup" }
+        let v = lens(i)
+        v.target_limit = 7608576
+        let result = rakt.mac.observe_scene(mut g,v,0.0,i+11,true)
+        if result is .Err(why) { return why.clone() }
+        let .Ok(a) = result else { return "queued_$i" }
+        if !a.report.queued || !a.report.presented || a.report.pending != i%2+1 ||
+           a.report.gpu_us is .Some(_) || a.report.draws.view_of() != blocking[i].draws.view_of() ||
+           a.report.target_bytes != (if i == 0 { 4560000 } else { 7608576 }) ||
+           (i >= 2 && (a.report.allocated_bytes != 0 || a.report.retired_bytes != 0)) { return "report_$i" }
+        queued.push(move a.report)
+        if i%2 == 0 {
+            let next = lens(i+1)
+            next.target_limit = 7608575
+            if !(rakt.mac.queue_scene(mut g,next,0.0,i+12) is .Err("target_budget")) ||
+               !(rakt.mac.queue_scene(mut g,v,0.0,i+11) is .Err("duplicate_frame")) ||
+               !(rakt.mac.present_scene(mut g,v,0.0) is .Err("frames_pending")) ||
+               !(rakt.mac.capture_scene(mut g,v,0.0) is .Err("frames_pending")) { return "pending_guards" }
+            continue
+        }
+        if !(rakt.mac.queue_scene(mut g,v,0.0,1000) is .Err("queue_full")) ||
+           !(rakt.mac.collect_display(mut g,true) is .Err("frames_pending")) { return "backpressure" }
+        for j in i-1..i+1 {
+            let done = rakt.mac.collect_indexed(mut g,true)
+            if done.id != j+11 || !done.error.is_empty() { return "completion" }
+            gpu.push(done.gpu_us)
+        }
+        for j in i-1..i+1 {
+            if !receipt(mut g,j+11,refs[j],"$dir/queued-$j.png") { return "queued_pixels_$j" }
+        }
+    }
+    if !replace(mut g,cards,0) { return "restore" }
+    let .Ok(first) = rakt.mac.capture_scene(mut g,lens(0),0.0) else { return "restore_capture" }
+    if first.png.view_of() != refs[0].view_of() || first.report.target_bytes != 4560000 ||
+       first.report.retired_bytes != 3048576 { return "restored" }
+    // No proof copies. Release the game handles before the two GPU results.
+    for i in 0u64..2 {
+        if rakt.mac.queue_scene(mut g,lens(i),0.0,i+31) is .Err(_) { return "final_queue" }
+    }
+    for key in [cards,room,water] {
+        if !rakt.mac.remove_chunk(mut g,key) { return "remove" }
+    }
+    if !rakt.mac.remove_scene_materials(mut g) { return "unbind" }
+    let end = rakt.mac.shutdown_indexed(mut g)
+    if end.first.id != 31 || end.second.id != 32 || !end.first.error.is_empty() || !end.second.error.is_empty() ||
+       rakt.mac.pending_indexed(g) != 0 || rakt.mac.resident_stats(g).live != 0 ||
+       rakt.mac.scene_material_stats(g).color_bytes != 0 ||
+       !(rakt.mac.capture_scene(mut g,lens(0),0.0) is .Err("scene_required")) { return "shutdown" }
+    "{\"ok\":true,\"live\":true,\"captures\":8,\"controls\":5,\"triplets\":8,\"shutdown\":[31,32],\"gpu_us\":${std.json.encode(gpu)},\"blocking\":${std.json.encode(blocking)},\"queued\":${std.json.encode(queued)}}"
+}
+
+pub fn main() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    let .Some(bytes) = std.os.argv0_bytes() else { return 2 }
+    let bin = std.path.parent(bytes.to_str() ?? return 2) ?? return 2
+    let contents = std.path.parent(bin) ?? return 2
+    let app = std.path.parent(contents) ?? return 2
+    let base = std.path.parent(app) ?? return 2
+    let dir = "$base/quay-results"
+    std.sys.Fs.make_dir_all(dir) ?? return 3
+    let file = "$dir/scene.json"
+    std.sys.Fs.write_atomic(file,r#"{"ok":false,"error":"in_progress"}"#) ?? return 3
+    let shader = std.sys.Fs.read_text("$contents/Resources/scene.metal") ?? return 3
+    let live = (std.sys.Fs.read_text("$contents/Resources/live.txt") ?? "").trim() == "yes"
+    let result = provide { rakt.mac.Cocoa } { verify(shader,dir,live) }
+    let ok = result.starts_with(r#"{"ok":true"#)
+    let report = if ok { result.clone() } else { "{\"ok\":false,\"error\":${std.json.encode(result)}}" }
+    std.sys.Fs.write_atomic(file,report) ?? return 3
+    std.sys.Stdio.eprintln(report)
+    if ok { 0 } else { 1 }
+}

@@ -1,0 +1,157 @@
+namespace prism
+
+@derive(std.Json)
+priv struct CavePriority {
+    events:Vec<rakt.acoustics.Event>
+    metrics:rakt.acoustics.Metrics
+    resumed:u64
+}
+
+priv fn cave_pressures(raw:[u8]) -> Option<CavePriority> {
+    let world = grotto(false,0,false,false) ?? return .None
+    let ear = rakt.acoustics.Listener {motion:.{position:.{}}}
+    let mixer = rakt.acoustics.open(1,256,2) ?? return .None
+    let c = rakt.acoustics.Cue {id:1,at:17,frames:12000,source:.{position:.{}},priority:1}
+    if !rakt.acoustics.queue(mut mixer,c) || !cave_refill(mut mixer,1,raw) { return .None }
+    c.id = 2
+    c.priority = 9
+    c.at = 57
+    if !rakt.acoustics.queue(mut mixer,c) || !cave_refill(mut mixer,2,raw) { return .None }
+    let _ = rakt.acoustics.render(mut mixer,world,ear,128) ?? return .None
+    c.at = 145
+    c.id = 3
+    c.priority = 3
+    if !rakt.acoustics.queue(mut mixer,c) || !cave_refill(mut mixer,3,raw) { return .None }
+    // Intentionally withhold seven frames after cue 2 exhausts its page.
+    let late = rakt.acoustics.render(mut mixer,world,ear,192) ?? return .None
+    for i in 185u64..192 { if late[i].left != 0.0 || late[i].right != 0.0 { return .None } }
+    let w = rakt.acoustics.writable(mixer,2) ?? return .None
+    if w.first != 263 || !cave_refill(mut mixer,2,raw) { return .None }
+    let fresh = rakt.acoustics.render(mut mixer,world,ear,32) ?? return .None
+    for i in 0u64..32 {
+        let expected = cave_pcm(raw,w.first+i)*std.f64.sqrt(0.5)
+        if std.f64.abs(fresh[i].left-expected) > 0.000001 { return .None }
+    }
+    let events = rakt.acoustics.events(mut mixer)
+    .Some(.{events:move events,metrics:rakt.acoustics.metrics(mixer),resumed:w.first})
+}
+
+@derive(std.Json)
+priv struct CaveStop {
+    tick:u64
+    listener:rakt.acoustics.Listener
+    source:rakt.acoustics.Motion
+    paths:rakt.acoustics.Response
+    rms:CaveLevels
+}
+
+@derive(std.Json)
+priv struct CaveReport {
+    metrics:rakt.acoustics.Metrics
+    events:Vec<rakt.acoustics.Event>
+    checkpoints:Vec<CaveStop>
+    reads:u64
+    fed:u64
+    wall_ticks:u64
+    inside_ticks:u64
+    fading_ticks:u64
+    pull_p95_ns:u64
+    rss_bytes:u64
+}
+
+priv struct CaveWalk { report:CaveReport, wave:std.bytes.Bytes }
+
+priv fn cave_motion(t:u64) -> rakt.acoustics.Motion {
+    let x = if t >= 110 { 12.0+(t-110).to_f64()*0.2 } else { std.num.clamp((t.to_f64()-30.0)*0.2,0.0,12.0) }
+    .{position:.{x:x,y:1.0},velocity:.{x:if (t >= 30 && t < 90) || t >= 110 { 12.0 } else { 0.0 }}}
+}
+
+/// Render one route from disk. The reference makes one read of the
+/// entire excerpt. The streaming pass can retain only 1,024 source frames.
+/// Neither pass uses a camera, render list or graphics visibility test.
+priv fn walk_cave(path:str,stream:bool) -> Option<CaveWalk> needs { std.sys.Fs,std.sys.Clock } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlock) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(stat.kind is .File) || stat.len != 140044 { return .None }
+    let header = std.sys.Fs.read_exact_at(fd,0,44) ?? return .None
+    let data = header.view_of()
+    if data[0..4] != b"RIFF" || data[8..16] != b"WAVEfmt " || data[36..40] != b"data" ||
+       std.bytes.load_u32_le(data,16) != 16 || std.bytes.load_u16_le(data,20) != 1 ||
+       std.bytes.load_u16_le(data,22) != 1 || std.bytes.load_u32_le(data,24) != 24000 ||
+       std.bytes.load_u16_le(data,34) != 16 || std.bytes.load_u32_le(data,40) != 140000 { return .None }
+    let geometry = grotto(true,0,true,true) ?? return .None
+    let m = rakt.acoustics.open(2,if stream { 1024 } else { 60000 },2) ?? return .None
+    let c = rakt.acoustics.Cue {id:90,at:437,frames:60000,bus:1,source:cave_motion(0)}
+    if !rakt.acoustics.queue(mut m,c) || !rakt.acoustics.bus(mut m,1,0.8) { return .None }
+    let pulls:Vec<u64> = if stream { [61,127,212] } else { [400] }
+    let times:Vec<u64> = []
+    let result = Vec.with_capacity<rakt.acoustics.Stereo>(68400)
+    let points:Vec<CaveStop> = []
+    let reads = 0u64
+    let fed = 0u64
+    let blocked = 0u64
+    let inside = 0u64
+    let fading = 0u64
+    for t in 0u64..171 {
+        let ear = rakt.acoustics.Listener {motion:.{position:.{x:t.to_f64()*0.15-3.0,y:1.0,z:4.0},velocity:.{x:9.0}}}
+        let s = cave_motion(t)
+        if rakt.acoustics.writable(m,90) is .Some(_) {
+            if !rakt.acoustics.move_source(mut m,90,s) { return .None }
+            let loaded = rakt.acoustics.feed_file(mut m,90,fd,44+8000*2,60000) ?? return .None
+            if loaded > 0 { reads += 1; fed += loaded }
+        }
+        let start = std.sys.Clock.now()
+        for n in pulls {
+            let frames = rakt.acoustics.render(mut m,geometry,ear,n) ?? return .None
+            for frame in frames { result.push(frame) }
+        }
+        times.push(std.sys.Clock.now()-start)
+        let paths = rakt.acoustics.query(geometry,ear,s) ?? return .None
+        if paths.barriers > 0 { blocked += 1 }
+        if paths.zone.weight > 0.0 { inside += 1 }
+        if paths.zone.weight > 0.0 && paths.zone.weight < 1.0 { fading += 1 }
+        if t == 4 || t == 20 || t == 83 || t == 100 || t == 117 || t == 140 {
+            let rms = cave_levels(result.view_of()[t*400..(t+1)*400])
+            points.push(.{tick:t,listener:ear,source:s,paths:move paths,rms:rms})
+        }
+    }
+    times.sort()
+    let wave = rakt.acoustics.stereo_wav(result.view_of()) ?? return .None
+    let events = rakt.acoustics.events(mut m)
+    let report = CaveReport {metrics:rakt.acoustics.metrics(m),events:move events,checkpoints:move points,
+        reads:reads,fed:fed,wall_ticks:blocked,inside_ticks:inside,fading_ticks:fading,
+        pull_p95_ns:times[162],rss_bytes:std.perf.peak_rss_bytes() ?? 0}
+    .Some(.{report:move report,wave:move wave})
+}
+
+pub fn grotto_walk() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env } {
+    provide { std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemStdio,std.sys.SystemEnv } {
+        let args = std.os.args()
+        if args.len() != 1 && args.len() != 2 { return 2 }
+        let live = walk_cave(args[0],true) ?? { std.sys.Stdio.eprintln("stream_walk"); return 1 }
+        let reference = walk_cave(args[0],false) ?? { std.sys.Stdio.eprintln("reference_walk"); return 1 }
+        if live.wave.view_of() != reference.wave.view_of() ||
+           std.json.encode(live.report.events) != std.json.encode(reference.report.events) ||
+           std.json.encode(live.report.checkpoints) != std.json.encode(reference.report.checkpoints) {
+            std.sys.Stdio.eprintln("stream_mismatch")
+            return 1
+        }
+        let file = std.sys.Fs.read_regular_bounded(args[0],140044) ?? return 1
+        let info = rakt.assets.wav(file.view_of()) ?? return 1
+        if info.offset != 44 || info.frames != 70000 || info.rate != 24000 { return 1 }
+        let pickup = file.view_of()[16044..40044]
+        let impulse = cave_measures(pickup) ?? { std.sys.Stdio.eprintln("path_comparison"); return 1 }
+        let pressure = cave_pressures(pickup) ?? { std.sys.Stdio.eprintln("cave_pressures"); return 1 }
+        if args.len() == 2 {
+            let exists = std.sys.Fs.exists(args[1]) ?? return 1
+            if exists { return 2 }
+            std.sys.Fs.write_atomic(args[1],live.wave) ?? return 3
+        }
+        let crc = std.hash.crc32(live.wave.view_of())
+        let stream = std.json.encode(live.report)
+        let offline = std.json.encode(reference.report)
+        std.sys.Stdio.write_out("{\"ok\":true,\"identical\":true,\"bytes\":${live.wave.len()},\"crc32\":$crc,\"paths\":${std.json.encode(impulse)},\"pressure\":${std.json.encode(pressure)},\"stream\":$stream,\"offline\":$offline}\n") ?? return 3
+        0
+    }
+}
