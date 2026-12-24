@@ -6,7 +6,7 @@ The [asset bank](assets.md) prepares a single skinned banner. The game supplies 
 
 ## Apple Silicon
 
-On a graphical Apple Silicon Mac run `blood run rakt.bench --metal` from a committed revision with Blood 0.0.19. Use the shared suite's desktop launch procedure when the shell has no graphical session. **Release on Metal** builds and locally signs the Depot check application. The [native route](../examples/consumer/depot/main.blood) reads the actual installed Metal source, packed texture and mesh, uploads their data and verifies four offscreen readbacks. With the banner centred, the middle pixel must be red for the core install and green for the patched install. The move-right input must shift the banner away from that pixel. Separate input times cover opening the installation, shader and renderer setup, upload, command handling and two completed readbacks. A skipped Metal row provides no hardware evidence.
+On a graphical Apple Silicon Mac run `blood run rakt.bench -- --metal` from a committed revision with Blood 0.0.19. Use `blood run rakt.bench -- --desktop` when applications require a manual launch from Finder. **Release on Metal** builds and locally signs the Depot check application. The [native route](../examples/consumer/depot/main.blood) reads the actual installed Metal source, packed texture and mesh, uploads their data and verifies four offscreen readbacks. With the banner centred, the middle pixel must be red for the core install and green for the patched install. The move-right input must shift the banner away from that pixel. Separate input times cover opening the installation, shader and renderer setup, upload, command handling and two completed readbacks. A skipped Metal row provides no hardware evidence.
 
 ## Portable contract
 
@@ -55,3 +55,20 @@ The builder imports and cooks twice. Both manifests and every chunk digest must 
 The first process exits after staging one of those three chunks. A fresh process receives only the two installations, patch, release identity and client programs. It checks that premature activation and a patch missing its payloads fail. It resumes with two copied and ten reused chunks. The sampled colors must be red after interruption and after failed validation, green after installation, red after rollback and green after switching back. An already-open reader retains the old red version. The third process loads the core game, handles the move-right input and checks both versions with the software rasterizer.
 
 The report gives data download bytes including the manifest, the exact patch payload and total patch transfer, and file lengths for the active and rollback sets including their pointer. Installed sizes exclude filesystem block rounding, any older cache entries and the executable. Source bytes refer to the distribution inputs produced by the asset bank. Peak RSS is recorded separately for the installer and the fresh input process. `input_ns` measures from entry into the game through the first verified response, excluding OS process launch. `resume_ns` includes revalidation, remaining chunk writes and activation.
+
+## Check just the Metal consumer
+
+After the three-process test above, the shell is in the offline directory. On a graphical Mac, build and sign the native test harness from the parent package and inspect its result.
+
+```sh
+cd ..
+mkdir -p Depot.app/Contents/MacOS
+cp depot/Info.plist Depot.app/Contents/
+blood build depot.main -o Depot.app/Contents/MacOS/depot
+codesign --force --sign - Depot.app
+codesign --verify --strict Depot.app
+open -n -W Depot.app
+cat offline/metal.json
+```
+
+Expect `ok` to be true and both `input_ns` and `patched_ns` to be positive. The native process loads its shader from release record 2.
