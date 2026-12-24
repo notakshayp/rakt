@@ -1,0 +1,128 @@
+namespace rakt.checks
+
+@derive(std.Json)
+priv struct SkyView {
+    hour:f64
+    exposure:f64
+    shadow_x:f64
+    shadow_z:f64
+    wind:rakt.spatial.Point
+    audio:rakt.atmosphere.Listener
+    visibility_m:f64
+    light_path:f64
+    shaft:f64
+    primary_checked:u64
+    reflected_checked:u64
+    water_pixels:u64
+    cpu_ns:u64
+}
+
+@derive(std.Json)
+priv struct SkyStability {
+    raw_delta:f64
+    resolved_delta:f64
+    reused:u64
+    max_age:f64
+    camera_cut:u64
+    weather_cut:u64
+}
+
+@derive(std.Json)
+priv struct SkyEntry {
+    view:SkyView
+    stability:SkyStability
+    packet_pixels:u64
+    shadow_min:f64
+    shadow_max:f64
+}
+
+priv fn sky_id(v:SkyEntry,hour:f64,inside:bool) -> bool {
+    let s = v.stability
+    let p = v.view
+    if p.hour != hour || p.audio.sheltered != inside || !(p.exposure > 0.0 && p.visibility_m > 0.0 &&
+        p.visibility_m <= 256.0 && p.audio.wind_gain > 0.0 && p.audio.wind_gain <= 1.0 &&
+        p.audio.rain_gain > 0.0 && p.audio.rain_gain <= 1.0) || p.cpu_ns == 0 ||
+        p.primary_checked == 0 || p.reflected_checked == 0 || p.water_pixels == 0 ||
+        v.packet_pixels != 4608 || s.reused != 25344 || s.camera_cut != 2304 || s.weather_cut != 2304 ||
+        !(s.max_age >= 2.0 && s.max_age <= 4.0 && s.raw_delta > s.resolved_delta && s.resolved_delta >= 0.0) {
+        return false
+    }
+    if hour == 22.0 {
+        return p.shadow_x == 0.0 && p.shadow_z == 0.0 && p.shaft == 0.0 && p.light_path == 0.0 &&
+            p.exposure > 3.0 && v.shadow_min == 0.0 && v.shadow_max == 0.0
+    }
+    if !(v.shadow_min >= 0.0 && v.shadow_min < v.shadow_max && v.shadow_max <= 1.0 &&
+        p.shadow_z < -0.5 && p.shadow_z > -0.6 && p.exposure < 3.0) { return false }
+    if !inside && !(p.light_path > 0.0 && p.shaft > 0.0) { return false }
+    if hour == 7.0 { return p.shadow_x < -4.0 }
+    if hour == 17.0 { return p.shadow_x > 4.0 }
+    std.f64.abs(p.shadow_x) < 0.00001 && (!inside || (p.shaft == 0.0 && p.light_path == 0.0))
+}
+
+priv fn sky_valid(value:std.json.Value) -> bool {
+    let rows = obj(value,"rows")
+    if !yes(value,"ok") || rows.len() != 8 { return false }
+    let previous = 257.0
+    for k in 0u64..4 {
+        let hour = 7.0+5.0*k.to_f64()
+        let a = std.json.decode<SkyEntry>((rows.at(k*2) ?? .Null).encode()) ?? return false
+        let b = std.json.decode<SkyEntry>((rows.at(k*2+1) ?? .Null).encode()) ?? return false
+        if !sky_id(a,hour,false) || !sky_id(b,hour,true) || a.view.exposure != b.view.exposure ||
+           a.view.shadow_x != b.view.shadow_x || a.view.shadow_z != b.view.shadow_z ||
+           a.view.wind.x <= b.view.wind.x || a.view.audio.wind_gain <= b.view.audio.wind_gain ||
+           a.view.visibility_m >= b.view.visibility_m || a.view.visibility_m >= previous { return false }
+        previous = a.view.visibility_m
+    }
+    true
+}
+
+priv fn sky_gpu(mut r:Run,consumer:str) needs { std.sys.Clock,std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    if !r.metal || r.platform != "Darwin arm64" {
+        report(mut r,"Sky integration on Metal",if r.metal { "fail" } else { "skip" },"Requires --metal on an Apple Silicon desktop","null")
+        return
+    }
+    if !package_app(consumer,"SkyCheck","prism","skycheck.main","prism/Info.plist","prism/tarn-volume.metal") {
+        report(mut r,"Sky integration on Metal","fail","Could not package probe","null")
+        return
+    }
+    let result = launch(r.desktop,consumer,"SkyCheck","","","prism-results/tarn-volume.json")
+    let rows = obj(result,"rows")
+    let valid = yes(result,"ok") && rows.len() == 8
+    for i in 0u64..8 {
+        let row = rows.at(i) ?? .Null
+        if num(row,"compared") != 13824 || num(row,"max_error") > 2 ||
+            obj(row,"sky_us").len() != 3 || obj(row,"volume_us").len() != 3 { valid = false }
+    }
+    metric(mut r,"Sky integration on Metal",valid,"Eight sky and volume pairs at 64 × 36 · 110,592 pixel checks",result)
+}
+
+priv fn atmosphere_checks(mut r:Run,consumer:str) needs { std.sys.Clock,std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let v = parse(output(consumer,"blood",["run","prism.tarn"]) ?? "")
+    if !sky_valid(v) {
+        std.sys.Stdio.eprintln(v.encode())
+        report(mut r,"Tarn atmosphere","fail","Invalid valley, shelter or history trace",v.encode())
+        return
+    }
+    let rows = obj(v,"rows")
+    let start = obj(rows.at(0) ?? .Null,"view")
+    let noon = obj(rows.at(2) ?? .Null,"view")
+    let shelter = obj(rows.at(3) ?? .Null,"view")
+    let dusk = obj(rows.at(4) ?? .Null,"view")
+    let night = obj(rows.at(6) ?? .Null,"view")
+    let delta = obj(rows.at(2) ?? .Null,"stability")
+    let near = obj(night,"visibility_m").encode()
+    let far = obj(start,"visibility_m").encode()
+    let left = obj(start,"shadow_x").encode()
+    let right = obj(dusk,"shadow_x").encode()
+    let open = obj(obj(noon,"wind"),"x").encode()
+    let covered = obj(obj(shelter,"wind"),"x").encode()
+    let raw = obj(delta,"raw_delta").encode()
+    let stable = obj(delta,"resolved_delta").encode()
+    let sun = obj(noon,"shaft").encode()
+    report(mut r,"Tarn atmosphere","pass","8 view pairs · range $far to $near m · shadow $left/$right m · wind $open/$covered m/s · shafts $sun/0 · jitter $raw to $stable · 36,864 packed samples",v.encode())
+    sky_gpu(mut r,consumer)
+}
+
+test "a single sky measurement cannot demonstrate the valley and shelter replay" {
+    assert !sky_valid(parse(r#"{"ok":true,"rows":[{}]}"#))
+}
