@@ -1,0 +1,322 @@
+namespace rakt.nav
+
+/// One shared destination field per grid. Terrain edits invalidate it before
+/// the next steering query. Cell IDs are row-major, zero based.
+pub struct Grid {
+    width:u64
+    height:u64
+    tile:u64
+    climb:i64
+    floor:Vec<i64>
+    loaded:Vec<bool>
+    blocked:Vec<bool>
+    links:Vec<u64>
+    goal:u64 = std.u64.MAX
+    distance:Vec<u64> = []
+    frontier:Vec<u64> = []
+    head:u64 = 0
+    builds:u64 = 0
+}
+
+pub fn grid(width:u64,height:u64,tile:u64,climb:i64) -> Option<Grid> {
+    if width == 0 || height == 0 || width > 1048576/height || tile == 0 ||
+       width%tile != 0 || height%tile != 0 || climb < 0 { return .None }
+    let n = width*height
+    .Some(.{width:width,height:height,tile:tile,climb:climb,
+        floor:Vec.filled<i64>(n,0),loaded:Vec.filled<bool>(n,false),blocked:Vec.filled<bool>(n,false),
+        links:Vec.filled<u64>(n,std.u64.MAX)})
+}
+
+pub fn cell(g:Grid,x:u64,y:u64) -> Option<u64> {
+    if x >= g.width || y >= g.height { return .None }
+    .Some(y*g.width+x)
+}
+
+pub fn open(g:Grid,i:u64) -> bool { i < g.floor.len() && g.loaded[i] && !g.blocked[i] }
+
+priv fn invalidate(mut g:Grid) {
+    g.goal = std.u64.MAX
+    g.frontier.truncate(0)
+    g.head = 0
+}
+
+/// A complete square patch replaces one tile. An empty patch unloads it.
+/// Obstacles and authored links survive unloading, but endpoints must be live.
+pub fn patch(mut g:Grid,tx:u64,ty:u64,heights:[i64]) -> bool {
+    if tx >= g.width/g.tile || ty >= g.height/g.tile ||
+       (!heights.is_empty() && heights.len() != g.tile*g.tile) { return false }
+    for z in heights { if z < -2147483648 || z > 2147483647 { return false } }
+    for y in 0..g.tile {
+        for x in 0..g.tile {
+            let i = (ty*g.tile+y)*g.width+tx*g.tile+x
+            g.loaded[i] = !heights.is_empty()
+            if !heights.is_empty() { g.floor[i] = heights[y*g.tile+x] }
+        }
+    }
+    invalidate(mut g)
+    true
+}
+
+pub fn obstacle(mut g:Grid,i:u64,on:bool) -> bool {
+    if i >= g.floor.len() { return false }
+    if g.blocked[i] != on { g.blocked[i] = on; invalidate(mut g) }
+    true
+}
+
+/// A paired traversal costs one step and can cross an otherwise impassable
+/// ledge. Neither endpoint may already belong to a different pair.
+pub fn link(mut g:Grid,a:u64,b:u64,on:bool) -> bool {
+    if a == b || a >= g.floor.len() || b >= g.floor.len() { return false }
+    if on {
+        if g.links[a] != std.u64.MAX || g.links[b] != std.u64.MAX { return false }
+        g.links[a] = b
+        g.links[b] = a
+    } else {
+        if g.links[a] != b || g.links[b] != a { return false }
+        g.links[a] = std.u64.MAX
+        g.links[b] = std.u64.MAX
+    }
+    invalidate(mut g)
+    true
+}
+
+priv fn neighbour(g:Grid,i:u64,dir:u64) -> Option<u64> {
+    let j = i
+    if dir == 0 && i%g.width+1 < g.width { j += 1 }
+    if dir == 1 && i/g.width+1 < g.height { j += g.width }
+    if dir == 2 && i%g.width > 0 { j -= 1 }
+    if dir == 3 && i/g.width > 0 { j -= g.width }
+    if dir == 4 { j = g.links[i] }
+    if i == j || !open(g,j) { return .None }
+    if dir != 4 && (g.floor[i]-g.floor[j] > g.climb || g.floor[j]-g.floor[i] > g.climb) { return .None }
+    .Some(j)
+}
+
+@derive(Copy,std.Json)
+pub struct Progress { pub builds:u64, pub expanded:u64, pub frontier:u64, pub complete:bool }
+
+/// Breadth-first expansion from the goal, resumable across ticks. Each
+/// expansion checks at most four adjacent cells and one paired link.
+pub fn solve(mut g:Grid,goal:u64,budget:u64) -> Option<Progress> {
+    if !open(g,goal) { invalidate(mut g); return .None }
+    if goal != g.goal {
+        invalidate(mut g)
+        g.goal = goal
+        g.builds += 1
+        g.distance = Vec.filled<u64>(g.floor.len(),std.u64.MAX)
+        g.distance[goal] = 0
+        g.frontier.push(goal)
+    }
+    let n = 0u64
+    while n < budget && g.head < g.frontier.len() {
+        let i = g.frontier[g.head]
+        let cost = g.distance[i]+1
+        g.head += 1
+        n += 1
+        for d in 0u64..5 {
+            let j = neighbour(g,i,d) ?? continue
+            if g.distance[j] != std.u64.MAX { continue }
+            g.distance[j] = cost
+            g.frontier.push(j)
+        }
+    }
+    let left = g.frontier.len()-g.head
+    .Some(.{builds:g.builds,expanded:n,frontier:left,complete:left == 0})
+}
+
+pub fn distance(g:Grid,i:u64) -> Option<u64> {
+    if g.goal == std.u64.MAX || !open(g,i) || g.distance[i] == std.u64.MAX { return .None }
+    .Some(g.distance[i])
+}
+
+@derive(Copy,Eq)
+pub enum State { Walk, Traverse, Yield, Pending, Unreachable, Arrived }
+
+@derive(Copy)
+pub struct Step { pub start:u64, pub next:u64, pub state:State }
+
+/// Choose a strictly descending edge, trying every equal-cost alternative
+/// before waiting. Pass an empty reservation slice for an individual.
+pub fn steer(g:Grid,i:u64,reserved:[bool]) -> Option<Step> {
+    if i >= g.floor.len() || (!reserved.is_empty() && reserved.len() != g.floor.len()) { return .None }
+    let cost = distance(g,i) ?? {
+        let pending = g.goal == std.u64.MAX || g.head < g.frontier.len()
+        return .Some(.{start:i,next:i,state:if pending { .Pending } else { .Unreachable }})
+    }
+    if cost == 0 { return .Some(.{start:i,next:i,state:.Arrived}) }
+    for d in 0u64..5 {
+        let j = neighbour(g,i,d) ?? continue
+        if g.distance[j] >= cost || (!reserved.is_empty() && reserved[j]) { continue }
+        return .Some(.{start:i,next:j,state:if d == 4 { .Traverse } else { .Walk }})
+    }
+    .Some(.{start:i,next:i,state:.Yield})
+}
+
+@derive(Copy,std.Json)
+pub struct Person { pub cell:u64, pub waiting:u64 = 0, pub arrived:bool = false }
+
+/// Reserve every current position, then every accepted destination in stable
+/// order, longest wait first and slot index for ties. Arrivals leave on the
+/// next tick. This forbids swaps and collisions and prioritizes long waits.
+pub fn crowd(g:Grid,mut people:Vec<Person>) -> Option<Vec<Step>> {
+    if people.len() > g.floor.len() { return .None }
+    let busy = Vec.filled<bool>(g.floor.len(),false)
+    let order:Vec<u64> = []
+    let actions:Vec<Step> = []
+    for k in 0..people.len() {
+        let a = people[k]
+        actions.push(.{start:a.cell,next:a.cell,state:.Arrived})
+        if a.arrived { continue }
+        if !open(g,a.cell) || busy[a.cell] { return .None }
+        busy[a.cell] = true
+        let rank = 0xffffffffu64-std.num.min<u64>(a.waiting,0xffffffff)
+        order.push((rank<<32)|k)
+    }
+    order.sort()
+    for key in order {
+        let k = key&0xffffffff
+        let a = people[k]
+        let action = steer(g,a.cell,busy.view_of()) ?? return .None
+        busy[action.next] = true
+        people[k].cell = action.next
+        people[k].arrived = action.state == .Arrived
+        if action.next != action.start || action.state == .Arrived { people[k].waiting = 0 }
+        else if a.waiting < std.u64.MAX { people[k].waiting += 1 }
+        actions[k] = action
+    }
+    .Some(move actions)
+}
+
+priv fn gap(a:u64,b:u64) -> u64 { if a > b { a-b } else { b-a } }
+
+/// Supercover ray between cell centres. Either occupied side of an exact
+/// corner blocks sight. Visibility of a renderer is never an input.
+pub fn sight(g:Grid,a:u64,b:u64,radius:u64) -> bool {
+    if !open(g,a) || !open(g,b) { return false }
+    let dx = gap(a%g.width,b%g.width)
+    let dy = gap(a/g.width,b/g.width)
+    if radius < 2097152 && dx*dx+dy*dy > radius*radius { return false }
+    let i = a
+    let x = 0u64
+    let y = 0u64
+    while x < dx || y < dy {
+        let ax = (2*x+1)*dy
+        let ay = (2*y+1)*dx
+        let j = i
+        if ax <= ay {
+            if b%g.width > a%g.width { j += 1 } else { j -= 1 }
+            if !open(g,j) { return false }
+            x += 1
+        }
+        if ay <= ax {
+            let k = i
+            if b/g.width > a/g.width { k += g.width; j += g.width }
+            else { k -= g.width; j -= g.width }
+            if !open(g,k) || !open(g,j) { return false }
+            y += 1
+        }
+        i = j
+    }
+    true
+}
+
+@derive(Copy,std.Json)
+pub struct Sound { pub id:u64, pub tick:u64, pub cell:u64, pub strength:u64 }
+
+/// Unit loss per Manhattan step. The caller schedules each event once.
+pub fn hearing(g:Grid,listener:u64,tick:u64,s:Sound) -> u64 {
+    if s.tick != tick || !open(g,listener) || !open(g,s.cell) { return 0 }
+    let cost = gap(listener%g.width,s.cell%g.width)+gap(listener/g.width,s.cell/g.width)
+    if cost >= s.strength { return 0 }
+    s.strength-cost
+}
+
+@derive(Copy,Eq)
+pub enum Kind { Condition, Action, Sequence, Selector }
+
+@derive(Copy)
+pub struct Node { pub kind:Kind, pub value:u64 = 0, pub left:u64 = 0, pub right:u64 = 0 }
+
+@derive(Copy,std.Json)
+pub struct Decision {
+    pub success:bool = false
+    pub action:u64 = 0
+    pub visited:u64 = 0
+}
+
+/// Pure behaviour tree, root last. Condition values are required fact bits.
+/// Both children must precede their parent. Only the selected action executes
+/// in the game. The trace includes exactly the short-circuit traversal.
+pub fn decide(nodes:[Node],facts:u64) -> Option<Decision> {
+    if nodes.is_empty() || nodes.len() > 64 { return .None }
+    let results:Vec<Decision> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let result = Decision {}
+        if node.kind == .Condition {
+            result.success = (facts&node.value) == node.value
+        } else if node.kind == .Action {
+            result.success = true
+            result.action = node.value
+        } else {
+            if node.left >= i || node.right >= i { return .None }
+            let a = results[node.left]
+            let b = results[node.right]
+            result = a
+            if (node.kind == .Sequence) == a.success {
+                result = b
+                result.visited |= a.visited
+            }
+        }
+        result.visited |= 1u64<<i
+        results.push(result)
+    }
+    .Some(results[nodes.len()-1])
+}
+
+test "partial fields reject stale goals, unloaded tiles and invalid links" {
+    assert grid(0,2,2,1) is .None && grid(3,2,2,1) is .None
+    let .Some(g) = grid(4,2,2,1) else { assert false; return }
+    assert patch(mut g,0,0,[0,0,0,0]) && patch(mut g,1,0,[3,3,3,3])
+    assert !patch(mut g,1,0,[2]) && !patch(mut g,1,0,[0,0,0,2147483648])
+    let start = solve(mut g,3,1) ?? { assert false; return }
+    assert start.expanded == 1 && !start.complete && distance(g,0) is .None
+    let step = steer(g,0,[]) ?? { assert false; return }
+    assert step.state == .Pending
+    let done = solve(mut g,3,8) ?? { assert false; return }
+    assert done.complete && done.builds == 1 && distance(g,0) is .None
+    let no = steer(g,0,[]) ?? { assert false; return }
+    assert no.state == .Unreachable
+    assert link(mut g,1,2,true) && !link(mut g,1,3,true) && distance(g,3) is .None
+    assert solve(mut g,3,8) is .Some(_) && distance(g,0) == .Some(3)
+    assert patch(mut g,1,0,[]) && solve(mut g,3,8) is .None && distance(g,1) is .None
+    assert patch(mut g,1,0,[0,0,0,0]) && link(mut g,1,2,false)
+    let next = solve(mut g,0,8) ?? { assert false; return }
+    assert next.builds == 3 && next.expanded == 8 && distance(g,3) == .Some(3)
+    assert solve(mut g,7,0) is .Some(_) && distance(g,0) is .None && distance(g,7) == .Some(0)
+}
+
+test "sound and guarded actions stay independent of sight and render state" {
+    let .Some(g) = grid(2,2,2,0) else { assert false; return }
+    assert patch(mut g,0,0,[0,0,0,0]) && sight(g,0,3,2) && !sight(g,0,3,1)
+    assert obstacle(mut g,1,true) && !sight(g,0,3,5) && !sight(g,3,0,5)
+    let sound = Sound {id:7,tick:3,cell:3,strength:4}
+    assert hearing(g,0,3,sound) == 2 && hearing(g,0,4,sound) == 0
+    let tree:Vec<Node> = [.{kind:.Condition,value:1},.{kind:.Action,value:8},
+        .{kind:.Sequence,left:0,right:1},.{kind:.Action,value:9},.{kind:.Selector,left:2,right:3}]
+    let found = decide(tree.view_of(),1) ?? { assert false; return }
+    let fallback = decide(tree.view_of(),0) ?? { assert false; return }
+    assert found.success && found.action == 8 && found.visited == 23
+    assert fallback.success && fallback.action == 9 && fallback.visited == 29
+    assert decide([.{kind:.Selector}],0) is .None
+}
+
+test "local reservations take an equal path and reject duplicate positions" {
+    let .Some(g) = grid(2,2,2,0) else { assert false; return }
+    assert patch(mut g,0,0,[0,0,0,0]) && solve(mut g,3,4) is .Some(_)
+    let a:Vec<Person> = [.{cell:0},.{cell:1}]
+    let moves = crowd(g,mut a) ?? { assert false; return }
+    assert moves[0].next == 2 && moves[1].next == 3
+    a[1].cell = 2
+    assert crowd(g,mut a) is .None
+}
