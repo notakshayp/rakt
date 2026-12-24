@@ -34,9 +34,10 @@ blood build yard.stream_world -o stream-world
 blood build yard.resident_world -o resident-world
 BLOOD_THREADS=4 ./stream-world
 BLOOD_THREADS=4 ./resident-world
+BLOOD_THREADS=2 ./stream-world
 ```
 
-The two fresh processes traverse 192 eight-metre cells. They walk for 48 frames, fly two cells per frame for 48 frames, reverse for 32 frames and teleport with a pending batch before walking another 64 frames. A second moving source requests detail independently. Each cell groups sixteen terrace panels into a single proxy quad. Asset 4 fails once and asset 5 returns an out-of-range index once. Both must recover.
+The streamed run needs two runnable tokens and four carrier slots, including the waiting coordinator. Each CPU ceiling uses three real worker tasks. The resident control runs without a worker pool requirement. All fresh processes traverse 192 eight-metre cells. They walk for 48 frames, fly two cells per frame for 48 frames, reverse for 32 frames and teleport with a pending batch before walking another 64 frames. A second moving source requests detail independently. Each cell groups sixteen terrace panels into a single proxy quad. Asset 4 fails once and asset 5 returns an out-of-range index once. Both must recover.
 
 Both routes must report 3,456 exact floor probes and zero mismatches across 11,059,200 rendered object-ID pixels. A geometric oracle checks the expected projected terrace at each pixel centre, including empty background. The streamed run permits eight detail cells, 28,160 resident geometry bytes, 4,224 upload and staging bytes per batch, three workers and three retirements per tick. The all-resident control keeps the same proxies plus all 192 detail meshes for 287,232 geometry bytes. Both must end with all handles retired and all staging bytes released.
 
