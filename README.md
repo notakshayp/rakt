@@ -4,7 +4,9 @@
 
 # Rakt Engine
 
-A game engine written in Blood. Play a scene, give an agent the same controls, rewind a bug and verify the fix.
+A game engine written in [Blood](https://github.com/anomalyco/blood), with Metal shaders on Apple Silicon. Play a scene, give an agent the same controls, rewind a bug and verify the fix.
+
+GitHub’s [language detector](https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml) currently skips `.blood` files. The [engine](engine), [agent tools](agent) and [platform bindings](platform) use Blood. The `.rkt` files in [fixtures](fixtures) contain JSON replays.
 
 **Pre-alpha** · [MIT](LICENSE) · [Benchmarks and checks](docs/benchmarks.md) · [Engine checklist](ROADMAP.md#engine-checklist) · [Agent guide](docs/agent.md) · [Verification journal](docs/status.md)
 
