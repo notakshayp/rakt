@@ -1,0 +1,227 @@
+namespace rakt.world_project
+
+/// Terrain uses the watershed recipe and its metre / centimetre conventions.
+/// Exclusions reject vegetation centres inside or on the authored disk.
+@derive(Copy,std.Json)
+pub struct Exclusion { pub x:i64, pub z:i64, pub radius_m:u64 }
+
+@derive(Copy,std.Json)
+pub struct Biome {
+    pub ground:u32
+    pub alpine:u32
+    pub canopy:u32
+    pub sky:u32
+    pub density:u64
+    pub tree_m:u64
+    pub treeline_cm:u64
+}
+
+@derive(Copy,std.Json)
+pub struct Bounds {
+    pub max_level:u64
+    pub max_changed_px:u64
+    pub max_lost_px:u64
+}
+
+@derive(std.Json)
+pub struct Target {
+    pub platform:str
+    pub cpu:str
+    pub backend:str
+    pub width:u64
+    pub height:u64
+    pub p95_ns:u64
+    pub rss_bytes:u64
+}
+
+@derive(std.Json)
+pub struct Spec {
+    pub version:u64
+    pub terrain:rakt.terrain.Recipe
+    pub biome:Biome
+    pub exclusions:Vec<Exclusion>
+    pub bounds:Bounds
+    pub targets:Vec<Target>
+}
+
+@derive(Copy,std.Json)
+pub struct Edit {
+    pub brush:rakt.terrain.Brush
+    pub clear:Exclusion
+}
+
+pub fn digest(s:Spec) -> str { std.enc.hex_32(std.hash.blake3(std.json.encode(s))) }
+
+priv fn valid(s:Spec) -> bool {
+    let t = s.terrain.settings
+    let b = s.biome
+    let q = s.bounds
+    if s.version != 1 || t.cells < 2 || t.cells > 256 || t.step_m == 0 || t.step_m > 128 ||
+       t.x < -1000000 || t.x > 1000000 || t.z < -1000000 || t.z > 1000000 ||
+       b.density > 100 || b.tree_m == 0 || b.tree_m > 100 || b.treeline_cm > 1000000 ||
+       b.ground > 0xffffff || b.alpine > 0xffffff || b.canopy > 0xffffff || b.sky > 0xffffff ||
+       q.max_level < 1 || q.max_level > 3 || q.max_changed_px > 57600 || q.max_lost_px > 57600 ||
+       s.exclusions.len() > 128 || s.targets.is_empty() || s.targets.len() > 16 { return false }
+    let span = (t.cells*t.step_m).to_i64()
+    for disk in s.exclusions {
+        if disk.radius_m == 0 || disk.radius_m > 65536 || disk.x < t.x || disk.x > t.x+span ||
+           disk.z < t.z || disk.z > t.z+span { return false }
+    }
+    for h in s.targets {
+        if h.platform.is_empty() || h.backend.is_empty() || h.width == 0 || h.height == 0 ||
+           h.p95_ns == 0 || h.rss_bytes == 0 { return false }
+    }
+    true
+}
+
+/// Make a separate candidate. The caller keeps the original specification
+/// until the whole edited region has generated successfully.
+pub fn edit(s:Spec,change:Edit) -> Option<Spec> {
+    if !valid(s) || s.terrain.masks.len() >= 256 { return .None }
+    let next = std.json.decode<Spec>(std.json.encode(s)) ?? return .None
+    next.terrain.masks.push(change.brush)
+    next.exclusions.push(change.clear)
+    if !valid(next) { return .None }
+    let recipe = std.json.decode<rakt.terrain.Recipe>(std.json.encode(next.terrain)) ?? return .None
+    if rakt.terrain.open_region(move recipe) is .Err(_) { return .None }
+    .Some(move next)
+}
+
+@derive(Copy)
+priv struct Vertex { p:rakt.spatial.Point, ink:u32, tree:bool, rank:u64 }
+
+@derive(Copy)
+priv struct Block { start:u64, center:rakt.spatial.Point, radius:f64 }
+
+@derive(Copy,std.Json)
+pub struct Inventory {
+    pub area_m2:u64
+    pub tiles:u64
+    pub vertices:u64
+    pub trees:u64 = 0
+    pub excluded:u64 = 0
+}
+
+pub struct World {
+    settings:rakt.terrain.Settings
+    biome:Biome
+    bounds:Bounds
+    identity:str
+    pub inventory:Inventory
+    points:Vec<Vertex> = []
+    blocks:Vec<Block> = []
+}
+
+priv fn cleared(s:Spec,x:i64,z:i64) -> bool {
+    for d in s.exclusions {
+        let dx = x-d.x
+        let dz = z-d.z
+        if (dx*dx+dz*dz).to_u64() <= d.radius_m*d.radius_m { return true }
+    }
+    false
+}
+
+priv fn block(w:World,id:u64) -> Block {
+    let t = w.settings
+    let n = t.cells+1
+    let a = t.tile_cells
+    let side = t.cells/a
+    let start = id/side*a*n+id%side*a
+    let low = w.points[start].p.y
+    let high = low
+    for z in 0..a+1 { for x in 0..a+1 {
+        let y = w.points[start+z*n+x].p.y
+        low = std.num.min(low,y)
+        high = std.num.max(high,y)
+    } }
+    high += w.biome.tree_m.to_f64()
+    let half = (a*t.step_m).to_f64()*0.5
+    let p = w.points[start].p
+    let center = rakt.spatial.v(p.x+half,(low+high)*0.5,p.z+half)
+    let reach = half+w.biome.tree_m.to_f64()*0.25
+    .{start:start,center:center,radius:std.f64.sqrt(2.0*reach*reach+(high-low)*(high-low)*0.25)+0.01}
+}
+
+pub fn generate(s:Spec) -> Result<World,str> {
+    if !valid(s) { return .Err("world_spec") }
+    let t = s.terrain.settings
+    let b = s.biome
+    let recipe = std.json.decode<rakt.terrain.Recipe>(std.json.encode(s.terrain)) ?? return .Err("recipe")
+    let .Ok(field) = rakt.terrain.open_region(move recipe) else { return .Err("terrain") }
+    let ids:Vec<u64> = []
+    for i in 0..rakt.terrain.tiles(t) { ids.push(i) }
+    let error = rakt.terrain.generate(mut field,ids.view_of())
+    if !error.is_empty() { return .Err(error.clone()) }
+    let n = t.cells+1
+    let side = t.cells*t.step_m
+    let w = World {settings:t,biome:b,bounds:s.bounds,identity:digest(s),
+        inventory:.{area_m2:side*side,tiles:ids.len(),vertices:n*n}}
+    for i in 0..n*n {
+        let c = rakt.terrain.vertex(field,i) ?? return .Err("sample")
+        let x = t.x+(i%n*t.step_m).to_i64()
+        let z = t.z+(i/n*t.step_m).to_i64()
+        let p = rakt.spatial.v(x.to_f64(),c.height_cm.to_f64()*0.01,z.to_f64())
+        let key = std.rand.splitmix_mix(t.seed^i)
+        let tree = i%n < t.cells && i/n < t.cells && key%100 < b.density && c.height_cm < b.treeline_cm
+        if tree && cleared(s,x,z) { tree = false; w.inventory.excluded += 1 }
+        if tree { w.inventory.trees += 1 }
+        let band = std.num.min<u64>(256,256*c.height_cm/t.relief_cm)
+        let color = rakt.pixels.mix(b.ground,b.alpine,band.to_u32())
+        let shade = std.num.clamp<i64>(55+(c.dx_cm-c.dz_cm)*24/(t.step_m*100).to_i64(),8,170)
+        let ink = rakt.pixels.mix(color,0x13243b,shade.to_u32())
+        w.points.push(.{p:p,ink:ink,tree:tree,rank:(key>>24)&3})
+    }
+    for id in ids {
+        let region = block(w,id)
+        w.blocks.push(region)
+    }
+    .Ok(move w)
+}
+
+pub fn sample(w:World,i:u64) -> Option<(rakt.spatial.Point,bool)> {
+    if i >= w.points.len() { return .None }
+    .Some((w.points[i].p,w.points[i].tree))
+}
+
+priv fn canopy(mut f:rakt.spatial.View,p:rakt.spatial.Point,size:f64,color:u32) {
+    let d = size*0.25
+    let apex = rakt.spatial.v(p.x,p.y+size,p.z)
+    let a = rakt.spatial.v(p.x-d,p.y,p.z-d)
+    let b = rakt.spatial.v(p.x+d,p.y,p.z-d)
+    let c = rakt.spatial.v(p.x+d,p.y,p.z+d)
+    let e = rakt.spatial.v(p.x-d,p.y,p.z+d)
+    let shade = rakt.pixels.mix(color,0x12213a,90)
+    rakt.spatial.triangle(mut f,a,b,apex,color,2)
+    rakt.spatial.triangle(mut f,b,c,apex,shade,2)
+    rakt.spatial.triangle(mut f,c,e,apex,color,2)
+    rakt.spatial.triangle(mut f,e,a,apex,shade,2)
+}
+
+/// Level 0 submits every primitive. Level 1 uses conservative tile bounds.
+/// Levels 2 and 3 additionally thin half and three quarters of the trees.
+pub fn render(w:World,camera:rakt.spatial.Camera,level:u64) -> Option<rakt.spatial.View> {
+    if level > w.bounds.max_level || !rakt.spatial.projection_valid(rakt.spatial.projection(camera,320,180)) { return .None }
+    let f = rakt.spatial.begin(camera)
+    for y in 0..f.height {
+        let sky = rakt.pixels.mix(w.biome.sky,0xf8dab8,((f.height-y)*200/f.height).to_u32())
+        for x in 0..f.width { f.canvas.rgb[y*f.width+x] = sky }
+    }
+    let n = w.settings.cells+1
+    let m = w.settings.tile_cells
+    for tile in w.blocks {
+        if level > 0 && !rakt.spatial.visible(f,tile.center,tile.radius) { continue }
+        for z in 0..m { for x in 0..m {
+            let i = tile.start+z*n+x
+            let v = w.points[i]
+            let b = w.points[i+1].p
+            let c = w.points[i+n+1].p
+            let d = w.points[i+n].p
+            rakt.spatial.triangle(mut f,v.p,b,d,v.ink,1)
+            rakt.spatial.triangle(mut f,b,c,d,w.points[i+n+1].ink,1)
+            if v.tree && (level < 2 || v.rank == 0 || (level == 2 && v.rank == 1)) {
+                canopy(mut f,v.p,w.biome.tree_m.to_f64(),w.biome.canopy)
+            }
+        } }
+    }
+    .Some(move f)
+}
