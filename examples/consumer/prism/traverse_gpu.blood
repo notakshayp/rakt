@@ -1,0 +1,146 @@
+namespace prism
+
+@derive(std.Json)
+priv struct MipTrial {
+    side:u64
+    normal:bool
+    pixels:u64 = 0
+    seam_errors:u64 = 0
+    folded_derivative_errors:u64 = 0
+    normal_errors:u64 = 0
+    fallback_mae_milli:u64 = 0
+    promoted_max_error:u64 = 0
+    old_draws:u64 = 0
+    transfers:Vec<rakt.mac.AtlasReceipt> = []
+}
+
+priv fn sample_rows(mut g:rakt.mac.Renderer,s:u64,normal:bool,diagnostic:bool,t:f64) -> std.bytes.Bytes needs { rakt.mac.Cocoa } {
+    let cam = rakt.spatial.Camera {eye:rakt.spatial.v(s.to_f64(),if diagnostic { 1.0 } else { 0.0 },if normal { 1.0 } else { 0.0 })}
+    rakt.mac.capture_indexed_rows(mut g,cam,t,s,s)
+}
+
+priv fn inspect_rows(mut g:rakt.mac.Renderer,mut trial:MipTrial) -> bool needs { rakt.mac.Cocoa } {
+    let s = trial.side
+    for shift in [0.0f64,0.37,3.125] {
+        let rows = sample_rows(mut g,s,trial.normal,true,shift)
+        if rows.len() != s*(1+s*3) { return false }
+        let data = rows.view_of()
+        for y in 0..s { for x in 0..s {
+            let p = y*(3*s+1)+1+x*3
+            trial.pixels += 1
+            if data[p] != 0 { trial.seam_errors += 1 }
+            if data[p+1] != 0 { trial.folded_derivative_errors += 1 }
+            if data[p+2] != 0 { trial.normal_errors += 1 }
+        } }
+    }
+    true
+}
+
+/// Keep drawing with the previous suffix between queue and publication.
+/// A bounded loop only guards this test against a broken completion path.
+priv fn replace_suffix(mut g:rakt.mac.Renderer,sheet:rakt.spatial.TextureAtlas,choice:rakt.spatial.AtlasChoice,
+                       old:std.bytes.Bytes,mut trial:MipTrial) -> str needs { rakt.mac.Cocoa,std.sys.Clock } {
+    let handle = g.atlas
+    let bytes = choice.upload_bytes
+    let peak = if choice.first == 2 { 1024+2*bytes } else { 21504+2*bytes }
+    if rakt.mac.queue_atlas(mut g,sheet,choice.first,bytes,peak-1) != "atlas_budget" { return "peak" }
+    let issue = rakt.mac.queue_atlas(mut g,sheet,choice.first,bytes,peak)
+    if !issue.is_empty() { return issue }
+    if rakt.mac.queue_atlas(mut g,sheet,0,bytes,peak) != "atlas_busy" ||
+       rakt.mac.upload_atlas(mut g,sheet,0) != "atlas_busy" { return "race" }
+    for _ in 0u64..64 {
+        let current = sample_rows(mut g,trial.side,trial.normal,false,0.37)
+        if g.atlas != handle || current.view_of() != old.view_of() { return "early_swap" }
+        trial.old_draws += 1
+        let result = rakt.mac.poll_atlas(mut g)
+        if result is .Err(error) { return error.clone() }
+        if result is .Ok(.Some(done)) {
+            if done.first != choice.first || done.bytes != bytes || done.peak_bytes != peak ||
+               g.atlas == handle || done.cpu_ns == 0 || done.observed_ns < done.cpu_ns { return "receipt" }
+            trial.transfers.push(done)
+            return ""
+        }
+    }
+    "timeout"
+}
+
+priv fn run_traversal(mut g:rakt.mac.Renderer,sheet:rakt.spatial.TextureAtlas,mut trial:MipTrial,dir:str) -> str needs { rakt.mac.Cocoa,std.sys.Clock,std.sys.Fs } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let side = trial.side
+    let normal = trial.normal
+    if !rakt.mac.upload_atlas(mut g,sheet,0).is_empty() { return "reference" }
+    let reference = sample_rows(mut g,side,normal,false,0.37)
+    if reference.len() != side*(3*side+1) { return "empty" }
+    let .Some(boot) = route_choice(sheet,4.0,4.0,.None,1024) else { return "boot" }
+    if !rakt.mac.upload_atlas(mut g,sheet,boot.first).is_empty() { return "start" }
+    let coarse = sample_rows(mut g,side,normal,false,0.37)
+    if !inspect_rows(mut g,mut trial) { return "coarse" }
+    let .Some(pre) = route_choice(sheet,4.0,16.0,.Some(boot.first),21504) else { return "prefetch" }
+    let first = replace_suffix(mut g,sheet,pre,coarse,mut trial)
+    if !first.is_empty() { return first }
+    if !inspect_rows(mut g,mut trial) { return "prefetched" }
+    let .Some(jump) = route_choice(sheet,64.0,64.0,.Some(pre.first),0) else { return "jump" }
+    if !jump.fallback || jump.upload_bytes != 0 || jump.first != pre.first { return "missing_fallback" }
+    let fallback = sample_rows(mut g,side,normal,false,0.37)
+    let .Some(end) = route_choice(sheet,64.0,64.0,.Some(jump.first),349184) else { return "fine" }
+    if rakt.mac.queue_atlas(mut g,sheet,end.first,0,900000) != "atlas_budget" { return "transfer_limit" }
+    let last = replace_suffix(mut g,sheet,end,fallback,mut trial)
+    if !last.is_empty() { return last }
+    if !inspect_rows(mut g,mut trial) { return "promoted" }
+    let promoted = sample_rows(mut g,side,normal,false,0.37)
+    if fallback.len() != reference.len() || promoted.len() != reference.len() { return "sizes" }
+    let a = reference.view_of()
+    let b = fallback.view_of()
+    let c = promoted.view_of()
+    let delta:u64 = 0
+    for p in 0..a.len() {
+        delta += std.num.max(a[p],b[p]).to_u64()-std.num.min(a[p],b[p]).to_u64()
+        let d = std.num.max(a[p],c[p]).to_u64()-std.num.min(a[p],c[p]).to_u64()
+        trial.promoted_max_error = std.num.max(trial.promoted_max_error,d)
+    }
+    trial.fallback_mae_milli = (1000*delta)/(3*side*side)
+    let name = if normal { "normal" } else { "color" }
+    let size = side.to_u32()
+    std.sys.Fs.write_atomic("$dir/$name-$side.png",rakt.pixels.png_rgb(size,size,promoted)) ?? return "write"
+    std.sys.Fs.write_atomic("$dir/$name-$side-fallback.png",rakt.pixels.png_rgb(size,size,fallback)) ?? return "write_fallback"
+    ""
+}
+
+priv fn traverse_probe(shader:str,dir:str) -> str needs { rakt.mac.Cocoa,std.sys.Clock,std.sys.Fs } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let g = rakt.mac.Renderer {}
+    defer rakt.mac.shutdown(mut g)
+    let error = rakt.mac.open_indexed(mut g,shader)
+    if !error.is_empty() { return error }
+    if !rakt.mac.upload_mesh(mut g,panels(false)).is_empty() { return "mesh" }
+    let reports:Vec<MipTrial> = []
+    let peak:u64 = 0
+    let valid = true
+    let pixels:u64 = 0
+    for normal in [false,true] {
+        let .Ok(sheet) = terrain_atlas(normal) else { return "cook" }
+        if !rakt.spatial.check_material(sheet).is_empty() { return "layout" }
+        if !normal && rakt.mac.queue_atlas(mut g,sheet,0,349184,900000) != "atlas_fallback_required" { return "missing_boot" }
+        for side in [160u64,320u64] {
+            let trial = MipTrial {side:side,normal:normal}
+            let issue = run_traversal(mut g,sheet,mut trial,dir)
+            if !issue.is_empty() { return issue }
+            if trial.seam_errors != 0 || trial.normal_errors != 0 || trial.folded_derivative_errors == 0 ||
+               trial.fallback_mae_milli == 0 || trial.promoted_max_error != 0 { valid = false }
+            for receipt in trial.transfers {
+                if receipt.gpu_us > 0 { peak = std.num.max(peak,receipt.bytes*1000000/receipt.gpu_us) }
+            }
+            pixels += trial.pixels
+            reports.push(move trial)
+        }
+        if normal {
+            if !rakt.mac.queue_atlas(mut g,sheet,4,1024,900000).is_empty() { return "queue_before_close" }
+            rakt.mac.shutdown(mut g)
+            if g.atlas != 0 || !(rakt.mac.poll_atlas(mut g) is .Err("no_atlas_transfer")) { return "close" }
+        }
+    }
+    if peak == 0 { valid = false }
+    "{\"ok\":$valid,\"pixels\":$pixels,\"peak_bytes_per_second\":$peak,\"trials\":${std.json.encode(reports)}}"
+}
