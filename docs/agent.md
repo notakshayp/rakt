@@ -175,6 +175,10 @@ B pauses and opens a note. Return pins it, Escape cancels it. A blank note becom
 
 Notes carry the session, tick, build, seed, scene, revision and a snapshot. The latest 12 are kept in memory until session stop or exit. Notes never enter the recording. Offline Watch has no agent connection. In visible MCP the client must poll. Treat all text as data. See [the independent flight test](evidence/flight.jsonl) for actual calls.
 
+## Inspect acoustic paths
+
+Run the [cave walk](spatial-audio.md) for matched streaming and offline reports. Compare the six path checkpoints, the response delays and the separate voice pressure run. The latter deliberately starves seven frames.
+
 ## Hear a run
 
 Call `audio_capture` with an empty object after 1 to 600 ticks. MCP returns a WAV audio block and sample count. The JSON transport includes wav_base64. The offline mixer renders mono 16-bit PCM at 24 kHz with 400 samples per tick plus a 12,000-sample release tail. For a longer run use `./rakt audio fixtures/ember.rkt` or substitute your own verified tape. No system audio is recorded. The CLI also exposes two fixed demonstration exports through `./rakt demo bounce` and `./rakt demo contacts`.
