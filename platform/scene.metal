@@ -1,0 +1,115 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct Lens {
+    float4 eye, side, up, forward, lens, water, settings;
+};
+
+struct SurfaceVertex {
+    float4 clip [[position]];
+    float3 world;
+    float2 uv;
+    float2 cuts;
+    float3 tint;
+    uint flags [[flat]];
+    float2 settings [[flat]];
+};
+
+// Surface word high byte: 0x80 mapped, 0x40 alpha-tested, 0x20 reflector.
+// Mapped vertices use the low two bytes as UNORM8 UVs in the packed sheet.
+vertex SurfaceVertex drawWorld(uint index [[vertex_id]], device const uint4 *mesh [[buffer(0)]],
+                               constant Lens &c [[buffer(1)]]) {
+    const uint4 v = mesh[index];
+    const float3 world = as_type<float3>(v.xyz);
+    const float3 q = world-c.eye.xyz;
+    const float z = dot(q,c.forward.xyz);
+    const float2 xy = float2(dot(q,c.side.xyz),dot(q,c.up.xyz)) + c.lens.xy*z;
+    const float4 clip = float4(xy*c.side.w/float2(c.lens.z,90.f),c.forward.w,z);
+    const float2 cuts = float2((world.y-c.water.x)*c.water.y,c.lens.w > 0.f ? c.lens.w-z : 1.f);
+    const float3 color = float3((v.w>>16)&255u,(v.w>>8)&255u,v.w&255u)/255.f;
+    return {clip,world,color.yz,cuts,color,v.w>>24,c.settings.xy};
+}
+
+#ifndef RAKT_MATERIAL
+#define RAKT_MATERIAL(sample, world, flags) (sample)
+#endif
+
+fragment float4 recordSurface(SurfaceVertex v [[stage_in]], texture2d<float> mask [[texture(0)]],
+                              texture2d<float> atlas [[texture(1)]]) {
+    constexpr sampler linearMap(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+    constexpr sampler coverage(coord::normalized, address::repeat, filter::nearest, mip_filter::nearest);
+    const bool wet = (v.flags & 32u) != 0;
+    const float4 texel = atlas.sample(linearMap,v.uv);
+    const float alpha = mask.sample(coverage,v.uv).r;
+    const float3 n = cross(dfdx(v.world),dfdy(v.world));
+    const float3 normal = n * rsqrt(max(dot(n,n),1.e-20f));
+    if (any(v.cuts < 0.f) || (wet && v.settings.y < 1.5f)) discard_fragment();
+    if ((v.flags & 64u) && alpha < v.settings.x) discard_fragment();
+    const float4 base = (v.flags & 128u) ? texel : float4(v.tint,0.25f);
+    const float4 m = saturate(RAKT_MATERIAL(base,v.world,v.flags));
+    const float diffuse = 0.5f+0.5f*abs(dot(normal,normalize(float3(-0.35f,0.86f,0.45f))));
+    // Preserve zero alpha for a clear texel. Wet pixels carry roughness.
+    return float4(diffuse*m.rgb,wet ? 0.5f+0.5f*m.a : 0.25f);
+}
+
+struct Screen { float4 clip [[position]]; };
+
+vertex Screen coverScreen(uint id [[vertex_id]]) {
+    const float2 uv = float2((id << 1u) & 2u, id & 2u);
+    return {float4(uv*2.f-1.f,0.f,1.f)};
+}
+
+static float visibility(float3 world,float3 normal,constant Lens &l,depth2d<float, access::read> shadow) {
+    const float3 d = world-l.eye.xyz;
+    const float z = dot(d,l.forward.xyz);
+    if (z <= l.forward.w || (l.lens.w > 0.f && z > l.lens.w)) return 1.f;
+    const float2 xy = float2(dot(d,l.side.xyz),dot(d,l.up.xyz))/z + l.lens.xy;
+    const float2 uv = 0.5f+xy*l.side.w/float2(2.f*l.lens.z,-180.f);
+    if (any(uv < 0.f) || any(uv >= 1.f)) return 1.f;
+    const int2 size = int2(shadow.get_width(),shadow.get_height());
+    const float2 pixel = uv*float2(size)-0.5f;
+    const int2 base = int2(floor(pixel));
+    // Project the receiver plane onto each shadow texel centre. Comparing the
+    // same z at every tap causes stripes on faces nearly parallel to the rays.
+    const float plane = dot(normal,d);
+    float amount = 0.f;
+    for (int y=0;y<2;y++) for (int x=0;x<2;x++) {
+        const int2 tap = clamp(base+int2(x,y),int2(0),size-1);
+        const float2 delta = (float2(tap)-pixel)/float2(size)*float2(2.f*l.lens.z,-180.f)/l.side.w;
+        const float change = dot(normal,delta.x*l.side.xyz+delta.y*l.up.xyz);
+        const float slope = abs(plane)>1.e-6f ? clamp(change/plane,-0.05f/z,0.05f/z) : 0.f;
+        const float wanted = l.forward.w*(1.f/z+slope);
+        const float2 f = fract(pixel);
+        const float weight = (x ? f.x : 1.f-f.x)*(y ? f.y : 1.f-f.y);
+        amount += weight*(shadow.read(uint2(tap)) > wanted*1.0015f ? 0.42f : 1.f);
+    }
+    return amount;
+}
+
+fragment float4 developScene(Screen v [[stage_in]], constant Lens &c [[buffer(0)]],
+    constant Lens &light [[buffer(1)]],texture2d<float,access::read> material [[texture(0)]],
+    depth2d<float,access::read> depth [[texture(1)]],texture2d<float,access::read> mirror [[texture(2)]],
+    depth2d<float,access::read> shadow [[texture(3)]]) {
+    const uint2 pixel = uint2(v.clip.xy);
+    const float2 uv = v.clip.xy/float2(depth.get_width(),depth.get_height());
+    const float3 sky = mix(float3(0.12f,0.32f,0.55f),float3(0.92f,0.79f,0.55f),smoothstep(0.f,0.75f,uv.y));
+    const float rz = depth.read(pixel);
+    const float2 xy = (uv-0.5f)*float2(2.f*c.lens.z,-180.f)/c.side.w - c.lens.xy;
+    const float3 ray = c.forward.xyz+c.side.xyz*xy.x+c.up.xyz*xy.y;
+    const float3 world = c.eye.xyz+ray*(c.forward.w/max(rz,1.e-6f));
+    const float3 n = cross(dfdx(world),dfdy(world));
+    const float3 normal = n*rsqrt(max(1.e-24f,dot(n,n)));
+    if (rz <= 0.f) return float4(sqrt(sky),1.f);
+    const float4 base = material.read(pixel);
+    float3 rgb = base.rgb*visibility(world,normal,light,shadow);
+    if (base.a >= 0.5f) {
+        // Eye and basis reflected together. A point on the plane maps to the same pixel.
+        const float4 reflection = mirror.read(pixel);
+        const float roughness = saturate(2.f*base.a-1.f);
+        const float grazing = 1.f-abs(normalize(ray).y);
+        const float weight = (0.38f+0.6f*grazing*grazing)*(1.f-roughness);
+        rgb = mix(rgb,reflection.a > 0.f ? reflection.rgb : sky,weight);
+        rgb = mix(rgb,sky,0.52f*smoothstep(0.83f,1.f,grazing));
+    }
+    return float4(sqrt(saturate(rgb)),1.f);
+}

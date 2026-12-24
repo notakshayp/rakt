@@ -58,7 +58,7 @@ set -e
 stage=$(mktemp -d)
 git archive HEAD examples/consumer | tar -xf - -C "$stage"
 root="$stage/examples/consumer"
-git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood | tar -xf - -C "$root/kit"
+git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/kit"
 cd "$root"
 mkdir -p Prism.app/Contents/MacOS Prism.app/Contents/Resources
 cp prism/Info.plist Prism.app/Contents/

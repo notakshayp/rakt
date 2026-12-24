@@ -162,3 +162,7 @@ This local build uses ad-hoc signing. No distribution signature or notarization.
 ## Last Light and sustained Metal runs
 
 The [paired capture](last-light.md) completed 192 frames per lighting mode at 1280 × 720. The read-only course returns six checkpoints and the rescue fires on tick 390. The Mac app accepted arrow look and switched to night while range stayed at 34 m. [Courtyard pacing](platforms.md#courtyard-frame-pacing) covers another 2,160 frames per setting after warm-up.
+
+## Standalone scene rendering · 2026-12-24
+
+On Apple Silicon with Blood 0.0.19 the [resident chunk probe](visibility.md#resident-chunks) at [2328dff](https://github.com/notakshayp/rakt/commit/2328dff5bc614482fa684b9d802fe34484c113f3) matched 40 full-draw references. The [Prism lake](metal-consumer.md#render-a-scene-with-shadows-and-a-reflection) adds an engine-managed resolve. Its [desktop run](evidence/prism-lake.json) matched nine selected and full image pairs, moved a reflected gem without a shadow contribution, presented three frames and restored the capture after resizing. Run `blood run rakt.bench` for portable selection and budget checks. Use `blood run rakt.bench -- --metal` on a Mac desktop for the graphical checks. The targeted scene run leaves sustained pacing and queued submission unmeasured.
