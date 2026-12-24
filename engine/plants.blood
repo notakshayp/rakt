@@ -1,0 +1,250 @@
+namespace rakt.plants
+
+/// One terrain vertex per metre. Biome and moisture belong to the cell
+/// northeast of the vertex. Slopes use the same two triangles as drawing.
+@derive(Copy,std.Json)
+pub struct Node { pub cm:i64, pub moisture:u64, pub biome:u64 }
+
+@derive(Copy,std.Json)
+pub struct Species {
+    pub biomes:u64
+    /// Probability per 50 cm square, in parts per thousand.
+    pub density:u64
+    /// Minimum horizontal centre distance, including across patch seams.
+    pub spacing_cm:u64
+    pub low_cm:i64 = -40000
+    pub high_cm:i64 = 40000
+    pub grade_pct:u64 = 100
+    pub dry:u64 = 0
+    pub wet:u64 = 100
+    pub height_cm:u64
+    pub width_cm:u64
+    pub trunk_cm:u64 = 0
+    pub wind_pct:u64 = 0
+    pub bend_pct:u64 = 0
+    pub ink:u32
+}
+
+@derive(Copy,std.Json)
+pub struct Exclusion { pub x_cm:u64, pub z_cm:u64, pub radius_cm:u64 }
+
+@derive(Copy,std.Json)
+pub struct Pin { pub id:u64, pub kind:u64, pub x_cm:u64, pub z_cm:u64 }
+
+pub struct Garden {
+    pub seed:u64
+    pub width:u64
+    pub depth:u64
+    pub terrain:Vec<Node>
+    pub species:Vec<Species>
+    pub clear:Vec<Exclusion> = []
+    pub authored:Vec<Pin> = []
+}
+
+pub struct Field { data:Garden, halo:u64 }
+
+pub fn open(move g:Garden) -> Result<Field,str> {
+    if g.width < 8 || g.depth < 8 || g.width > 400 || g.depth > 400 ||
+       g.width%8 != 0 || g.depth%8 != 0 || g.terrain.len() != (g.width+1)*(g.depth+1) ||
+       g.species.is_empty() || g.species.len() > 8 || g.authored.len() > 1024 ||
+       g.clear.len() > 256 { return .Err("plant_grid") }
+    for n in g.terrain {
+        if n.cm < -40000 || n.cm > 40000 || n.moisture > 100 || n.biome == 0 {
+            return .Err("plant_soil")
+        }
+    }
+    let halo:u64 = 1
+    for s in g.species {
+        if s.biomes == 0 || s.density > 1000 || s.spacing_cm == 0 || s.spacing_cm > 300 ||
+           s.low_cm > s.high_cm || s.grade_pct > 1000 || s.dry > s.wet || s.wet > 100 ||
+           s.height_cm < 5 || s.height_cm > 3200 || s.width_cm == 0 || s.width_cm > s.height_cm ||
+           s.trunk_cm > s.spacing_cm/2 || s.wind_pct > 20 || s.bend_pct > 45 {
+            return .Err("plant_species")
+        }
+        halo = std.num.max(halo,(s.spacing_cm+49)/50)
+    }
+    for a in g.clear {
+        if a.x_cm > g.width*100 || a.z_cm > g.depth*100 || a.radius_cm > 60000 {
+            return .Err("plant_exclusion")
+        }
+    }
+    for i in 0..g.authored.len() {
+        let p = g.authored[i]
+        if p.id == 0 || p.id > 0x7fffffff || p.x_cm >= g.width*100 || p.z_cm >= g.depth*100 ||
+           p.kind >= g.species.len() { return .Err("plant_pin") }
+        for j in 0..i {
+            if g.authored[j].id == p.id { return .Err("duplicate_plant") }
+        }
+    }
+    .Ok(.{data:move g,halo:halo})
+}
+
+pub fn patch_count(f:Field) -> u64 { f.data.width*f.data.depth/64 }
+pub fn species(f:Field,k:u64) -> Option<Species> {
+    if k >= f.data.species.len() { return .None }
+    .Some(f.data.species[k])
+}
+
+@derive(Copy)
+pub struct Soil { pub y:f64, pub grade_pct:f64, pub moisture:u64, pub biome:u64 }
+
+priv fn terrain_at(g:Garden,x:u64,z:u64) -> Soil {
+    let stride = g.width+1
+    let i = (z/100)*stride+x/100
+    let a = g.terrain[i]
+    let b = g.terrain[i+1].cm
+    let c = g.terrain[i+stride].cm
+    let d = g.terrain[i+stride+1].cm
+    let u = (x%100).to_i64()
+    let v = (z%100).to_i64()
+    let lower = u+v <= 100
+    let dx = if lower { b-a.cm } else { d-c }
+    let dz = if lower { c-a.cm } else { d-b }
+    let h = if lower { a.cm*100+u*dx+v*dz } else { d*100+(u-100)*dx+(v-100)*dz }
+    .{y:h.to_f64()/10000.0,grade_pct:std.f64.sqrt((dx*dx+dz*dz).to_f64()),
+        biome:a.biome,moisture:a.moisture}
+}
+
+pub fn ground(f:Field,x_cm:u64,z_cm:u64) -> Option<Soil> {
+    if x_cm >= f.data.width*100 || z_cm >= f.data.depth*100 { return .None }
+    .Some(terrain_at(f.data,x_cm,z_cm))
+}
+
+@derive(Copy,std.Json)
+pub struct Root {
+    pub id:u64
+    pub kind:u64
+    pub x_cm:u64
+    pub z_cm:u64
+    pub y:f64
+    pub hand:bool = false
+}
+
+pub fn position(r:Root) -> rakt.spatial.Point {
+    rakt.spatial.v(r.x_cm.to_f64()/100.0,r.y,r.z_cm.to_f64()/100.0)
+}
+
+priv fn near(x:u64,z:u64,u:u64,v:u64,r:u64) -> bool {
+    let dx = x.to_i64()-u.to_i64()
+    let dz = z.to_i64()-v.to_i64()
+    dx*dx+dz*dz < (r*r).to_i64()
+}
+
+pub fn conflict(f:Field,a:Root,b:Root) -> bool {
+    if a.kind >= f.data.species.len() || b.kind >= f.data.species.len() ||
+       a.x_cm >= f.data.width*100 || b.x_cm >= f.data.width*100 ||
+       a.z_cm >= f.data.depth*100 || b.z_cm >= f.data.depth*100 { return true }
+    near(a.x_cm,a.z_cm,b.x_cm,b.z_cm,std.num.max(f.data.species[a.kind].spacing_cm,
+        f.data.species[b.kind].spacing_cm))
+}
+
+@derive(Copy,std.Json)
+pub struct Counts {
+    pub proposed:u64 = 0
+    pub biome:u64 = 0
+    pub height:u64 = 0
+    pub moisture:u64 = 0
+    pub slope:u64 = 0
+    pub excluded:u64 = 0
+    pub pinned:u64 = 0
+    pub spacing:u64 = 0
+    pub seams:u64 = 0
+}
+
+/// Placement diagnostics count the owning patch only. Neighbor candidates
+/// are regenerated from their addresses and never counted twice.
+pub struct Patch {
+    pub id:u64
+    pub roots:Vec<Root> = []
+    pub counts:Counts = .{}
+    pub digest:u32 = 0
+}
+
+@derive(Copy)
+priv struct Offer { plant:Root, rank:u64, local:bool }
+
+priv fn noise(n:u64) -> u64 {
+    let v = ((n%2147483647)*48271+7919)%2147483647
+    ((v*v+17*v+317)%2147483647)
+}
+
+priv fn suitable(g:Garden,k:u64,x:u64,z:u64,h:Soil,mut c:Counts) -> bool {
+    let s = g.species[k]
+    c.proposed += 1
+    if (s.biomes&h.biome) == 0 { c.biome += 1; return false }
+    if h.y*100.0 < s.low_cm.to_f64() || h.y*100.0 > s.high_cm.to_f64() { c.height += 1; return false }
+    if h.moisture < s.dry || h.moisture > s.wet { c.moisture += 1; return false }
+    if h.grade_pct > s.grade_pct.to_f64() { c.slope += 1; return false }
+    for a in g.clear {
+        if near(x,z,a.x_cm,a.z_cm,a.radius_cm) { c.excluded += 1; return false }
+    }
+    for p in g.authored {
+        if near(x,z,p.x_cm,p.z_cm,std.num.max(s.spacing_cm,g.species[p.kind].spacing_cm)) {
+            c.pinned += 1
+            return false
+        }
+    }
+    true
+}
+
+/// A local minimum wins. A suppressed neighbor still participates, so
+/// competition stops at the largest spacing and needs no traversal order.
+pub fn scatter(f:Field,id:u64) -> Result<Patch,str> {
+    if id >= patch_count(f) { return .Err("patch_index") }
+    let g = f.data
+    let side = g.width/8
+    let x0 = id%side*16
+    let z0 = id/side*16
+    let a = x0-std.num.min(x0,f.halo)
+    let b = z0-std.num.min(z0,f.halo)
+    let end_x = std.num.min(g.width*2,x0+16+f.halo)
+    let end_z = std.num.min(g.depth*2,z0+16+f.halo)
+    let out = Patch {id:id}
+    for p in g.authored {
+        if p.x_cm/800+side*(p.z_cm/800) != id { continue }
+        let soil = terrain_at(g,p.x_cm,p.z_cm)
+        out.roots.push(.{id:p.id+0x80000000,kind:p.kind,x_cm:p.x_cm,z_cm:p.z_cm,y:soil.y,hand:true})
+    }
+    let list:Vec<Offer> = []
+    let other = Counts {}
+    let salt = noise(g.seed)
+    for j in b..end_z {
+        for i in a..end_x {
+            let local = i >= x0 && i < x0+16 && j >= z0 && j < z0+16
+            for k in 0..g.species.len() {
+                let key = 1+(j*800+i)*8+k
+                let h = noise(noise(key)+salt)
+                if h%1000 >= g.species[k].density { continue }
+                let x = i*50+noise(h+1)%50
+                let z = j*50+noise(h+2)%50
+                let soil = terrain_at(g,x,z)
+                if local {
+                    if !suitable(g,k,x,z,soil,mut out.counts) { continue }
+                } else if !suitable(g,k,x,z,soil,mut other) { continue }
+                list.push(.{plant:.{id:key,kind:k,x_cm:x,z_cm:z,y:soil.y},rank:noise(h+3)+
+                    (if g.species[k].trunk_cm > 0 { 0u64 } else { 2147483647u64 }),local:local})
+            }
+        }
+    }
+    for p in list {
+        if !p.local { continue }
+        let keep = true
+        for q in list {
+            if q.rank > p.rank || (q.rank == p.rank && q.plant.id >= p.plant.id) { continue }
+            if !conflict(f,p.plant,q.plant) { continue }
+            keep = false
+            out.counts.spacing += 1
+            if !q.local { out.counts.seams += 1 }
+            break
+        }
+        if keep { out.roots.push(p.plant) }
+    }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(id.to_u32())
+    for p in out.roots {
+        for n in [p.id,p.kind,p.x_cm,p.z_cm] { bytes.push_u32_le(n.to_u32()) }
+        bytes.push_u64_le(std.f64.to_bits(p.y))
+    }
+    out.digest = std.hash.crc32(bytes.view_of())
+    .Ok(move out)
+}

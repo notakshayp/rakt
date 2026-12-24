@@ -1,0 +1,217 @@
+namespace rakt.pages
+
+/// Each cluster has a covering root and one to eight child pages. Refinement
+/// replaces the whole root, so the visible cut never contains a partial set.
+@derive(Copy,std.Json)
+pub struct Cluster {
+    pub asset:u64
+    pub low:rakt.spatial.Point
+    pub high:rakt.spatial.Point
+    pub error_m:f64
+    pub root:u64
+    pub children:u64
+}
+
+@derive(Copy,std.Json)
+pub struct Page {
+    pub vertices:u64
+    pub indices:u64
+    pub crc:u32
+}
+
+@derive(std.Json)
+pub struct Catalog {
+    pub version:u64 = 1
+    pub clusters:Vec<Cluster> = []
+    pub pages:Vec<Page> = []
+}
+
+/// Offline builder only. Persist the catalog and each binary separately.
+pub struct Archive {
+    pub catalog:Catalog = .{}
+    pub data:Vec<std.bytes.Bytes> = []
+}
+
+pub fn size(p:Page) -> u64 { p.vertices*16+p.indices*4 }
+
+pub fn position(vertices:[u8],i:u64) -> rakt.spatial.Point {
+    let at = 16*i
+    rakt.spatial.v(std.f32.from_bits(std.bytes.load_u32_le(vertices,at)).to_f64(),
+        std.f32.from_bits(std.bytes.load_u32_le(vertices,at+4)).to_f64(),
+        std.f32.from_bits(std.bytes.load_u32_le(vertices,at+8)).to_f64())
+}
+
+priv fn cell(x:f64,a:f64,b:f64,n:u64) -> u64 {
+    if b == a { return 0 }
+    std.f64.clamp((x-a)*n.to_f64()/(b-a),0.0,(n-1).to_f64()).to_u64()
+}
+
+priv fn box(p:rakt.spatial.Point,b:rakt.spatial.Aabb,n:u64) -> u64 {
+    cell(p.x,b.low.x,b.high.x,n)+n*(cell(p.y,b.low.y,b.high.y,n)+n*cell(p.z,b.low.z,b.high.z,n))
+}
+
+priv fn edge(i:u64,j:u64) -> u64 { (std.num.min(i,j)<<32)|std.num.max(i,j) }
+
+priv fn bounds(geometry:rakt.spatial.Indexed) -> Option<rakt.spatial.Aabb> {
+    let layout = rakt.spatial.chunk_layout(geometry) ?? return .None
+    let store = rakt.spatial.ChunkStore {}
+    let .Ok(h) = rakt.spatial.commit_chunk(mut store,layout,.None) else { return .None }
+    rakt.spatial.chunk_bounds(store,h)
+}
+
+priv fn write_page(mut archive:Archive,vertices:[u8],ids:[u64]) {
+    let packed = std.bytes.Bytes.new()
+    let indices = std.bytes.Bytes.new()
+    let lookup:Map<u64,u32> = Map.new()
+    for i in ids {
+        let .Some(at) = lookup.lookup(i) else {
+            let next = (packed.len()/16).to_u32()
+            lookup.insert(i,next)
+            packed.push_bytes(vertices[16*i..16*i+16])
+            indices.push_u32_le(next)
+            continue
+        }
+        indices.push_u32_le(at)
+    }
+    let n = packed.len()/16
+    packed.push_bytes(indices.view_of())
+    archive.catalog.pages.push(.{vertices:n,indices:ids.len(),crc:std.hash.crc32(packed.view_of())})
+    archive.data.push(move packed)
+}
+
+priv struct Batch {
+    ids:Vec<u64> = []
+    octants:Vec<u64> = []
+}
+
+// Shared edges cancel in opposite directions. The residual directed
+// boundary of a parent must equal the boundary of its complete child set.
+priv fn boundary(mut sums:Map<u64,i64>,ids:[u64],sign:i64) {
+    for t in 0..ids.len()/3 {
+        for k in 0u64..3 {
+            let a = ids[t*3+k]
+            let b = ids[t*3+(k+1)%3]
+            let key = edge(a,b)
+            let old = sums.lookup(key) ?? 0
+            sums.insert(key,old+(if a < b { sign } else { -sign }))
+        }
+    }
+}
+
+priv fn closed(sums:Map<u64,i64>,ids:[u64]) -> bool {
+    for t in 0..ids.len()/3 {
+        for k in 0u64..3 {
+            if (sums.lookup(edge(ids[t*3+k],ids[t*3+(k+1)%3])) ?? 0) != 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn build_cluster(mut archive:Archive,asset:u64,b:rakt.spatial.Aabb,batch:Batch,
+                      pinned:[bool],vertices:[u8],resolution:u64) {
+    let groups:Map<u64,u64> = Map.new()
+    let simple:Vec<u64> = []
+    let low = b.high
+    let high = b.low
+    let error = 0.0f64
+    for t in 0..batch.octants.len() {
+        let tri = [0u64,0,0]
+        for j in 0u64..3 {
+            let i = batch.ids[3*t+j]
+            let p = position(vertices,i)
+            low = rakt.spatial.v(std.f64.min(low.x,p.x),std.f64.min(low.y,p.y),std.f64.min(low.z,p.z))
+            high = rakt.spatial.v(std.f64.max(high.x,p.x),std.f64.max(high.y,p.y),std.f64.max(high.z,p.z))
+            tri[j] = i
+            if pinned[i] { continue }
+            let word = std.bytes.load_u32_le(vertices,16*i+12)
+            let key = (word.to_u64()<<32)|box(p,b,resolution)
+            if groups.lookup(key) is .Some(k) {
+                tri[j] = k
+                let d = rakt.spatial.minus(p,position(vertices,k))
+                error = std.f64.max(error,std.f64.sqrt(rakt.spatial.dot(d,d)))
+            } else { groups.insert(key,i) }
+        }
+        if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+            for i in tri { simple.push(i) }
+        }
+    }
+    let root = archive.data.len()
+    let sums:Map<u64,i64> = Map.new()
+    boundary(mut sums,batch.ids.view_of(),1)
+    boundary(mut sums,simple.view_of(),-1)
+    if simple.is_empty() || !closed(sums,batch.ids.view_of()) || !closed(sums,simple.view_of()) {
+        write_page(mut archive,vertices,batch.ids.view_of())
+        error = 0.0
+    } else { write_page(mut archive,vertices,simple.view_of()) }
+    for octant in 0u64..8 {
+        let ids:Vec<u64> = []
+        for t in 0..batch.octants.len() {
+            if batch.octants[t] == octant {
+                for k in 0u64..3 { ids.push(batch.ids[t*3+k]) }
+            }
+        }
+        if !ids.is_empty() { write_page(mut archive,vertices,ids.view_of()) }
+    }
+    archive.catalog.clusters.push(.{asset:asset,low:low,high:high,error_m:error,root:root,
+        children:archive.data.len()-root-1})
+}
+
+/// Partition the world-space indexed mesh by triangle centroid. Lock all
+/// shared vertices, open edges and nonmanifold edges before binning interior
+/// vertices by position and surface word. Child pages use the original faces.
+pub fn append(mut archive:Archive,asset:u64,source:rakt.spatial.Indexed,side:u64,resolution:u64) -> str {
+    if asset == 0 || side == 0 || side > 16 || resolution < side || resolution > 1024 { return "partition" }
+    for c in archive.catalog.clusters { if c.asset == asset { return "asset" } }
+    let b = bounds(source) ?? return "mesh"
+    let vertices = source.vertices.view_of()
+    let indices = source.indices.view_of()
+    let count = side*side*side
+    let batches:Vec<Batch> = []
+    for _ in 0..count { batches.push(.{}) }
+    let owner = Vec.filled<u64>(vertices.len()/16,count)
+    let pinned = Vec.filled<bool>(owner.len(),false)
+    let incidence:Map<u64,u64> = Map.new()
+    for t in 0..indices.len()/12 {
+        let tri = [0u64,0,0]
+        let center = rakt.spatial.v(0.0,0.0,0.0)
+        for j in 0u64..3 {
+            let i = std.bytes.load_u32_le(indices,12*t+4*j).to_u64()
+            let p = position(vertices,i)
+            tri[j] = i
+            center.x += p.x/3.0
+            center.y += p.y/3.0
+            center.z += p.z/3.0
+        }
+        let id = box(center,b,side)
+        let half = side*2
+        let fine = box(center,b,half)
+        batches[id].octants.push(fine%2+2*(fine/half%2)+4*(fine/(half*half)%2))
+        for j in 0u64..3 {
+            let i = tri[j]
+            batches[id].ids.push(i)
+            if owner[i] != count && owner[i] != id { pinned[i] = true }
+            owner[i] = id
+            let key = edge(i,tri[(j+1)%3])
+            let old = incidence.lookup(key) ?? 0
+            incidence.insert(key,old+1)
+        }
+    }
+    for batch in batches {
+        for t in 0..batch.octants.len() {
+            for j in 0u64..3 {
+                let i = batch.ids[t*3+j]
+                let other = batch.ids[t*3+(j+1)%3]
+                if (incidence.lookup(edge(i,other)) ?? 0) != 2 {
+                    pinned[i] = true
+                    pinned[other] = true
+                }
+            }
+        }
+    }
+    for batch in batches {
+        if !batch.ids.is_empty() {
+            build_cluster(mut archive,asset,b,batch,pinned.view_of(),vertices,resolution)
+        }
+    }
+    ""
+}

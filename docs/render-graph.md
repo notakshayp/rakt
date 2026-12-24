@@ -88,3 +88,16 @@ cat graph-metal/report.json
 ```
 
 `timestamps` are CPU monotonic nanoseconds spent executing software draws or encoding Metal work. The Metal proof also requires valid command-buffer GPU start and end timestamps in seconds. It does not infer individual GPU pass times. `attachment_bytes` counts logical loads and stores across physical groups, plus explicit snapshot copies. `peak_live_bytes` and `peak_tile_bytes` sum full declared attachment payloads over overlapping groups. Tile bytes are a full-image equivalent. These estimates exclude allocator overhead, physical tile dimensions, driver compression, temporary CPU copies and unrelated resources.
+
+### Apple M5 capture
+
+The [combined standalone run](https://github.com/notakshayp/rakt/commit/f440e952a0d5e65a1ec993c77e005bb6d465d23e) used the same graph compiler, Dusk source and Metal encoder. Blood 0.0.19 ran the desktop suite on Darwin arm64. The [device report](evidence/dusk-metal.json) includes the declared lifetimes, CPU encoding spans by pass and whole-command GPU timestamps. Both paths drew passes 42, 71 and 93 in that order. All 57,600 linear pixels matched exactly at a tolerance of 1/255.
+
+| Split into three groups | Fused into one group |
+| --- | --- |
+| ![Split Metal lighthouse](evidence/dusk-metal-split.png) | ![Fused Metal lighthouse](evidence/dusk-metal-fused.png) |
+| 2,073,600 logical attachment bytes | 230,400 logical attachment bytes |
+| 460,800 B live, zero tile-local | 230,400 B live, 230,400 B tile-local |
+| 63.875 µs GPU | 18.375 µs GPU |
+
+The optimized encoder verified memoryless storage on the depth texture. These timings cover one command per schedule, split first. They do not establish a sustained speedup. Vulkan and D3D12 remain capability plans.

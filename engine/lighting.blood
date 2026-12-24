@@ -1,0 +1,151 @@
+namespace rakt.lighting
+
+/// Directional lights point along the emitted rays. Local lights take a
+/// finite radius in metres and optional cosine limits around the same axis.
+@derive(Copy,std.Json)
+pub struct Light {
+    pub direction:rakt.spatial.Point
+    pub radiance:rakt.spatial.Point
+    pub origin:Option<rakt.spatial.Point> = .None
+    pub range_m:f64 = 0.0
+    pub outer:f64 = -1.0
+    pub inner:f64 = -1.0
+}
+
+@derive(Copy)
+pub struct Incident {
+    pub toward:rakt.spatial.Point
+    pub color:rakt.spatial.Point
+    pub distance:f64
+}
+
+priv fn scale(p:rakt.spatial.Point,k:f64) -> rakt.spatial.Point { .{x:p.x*k,y:p.y*k,z:p.z*k} }
+priv fn plus(p:rakt.spatial.Point,q:rakt.spatial.Point) -> rakt.spatial.Point { .{x:p.x+q.x,y:p.y+q.y,z:p.z+q.z} }
+priv fn finite(p:rakt.spatial.Point) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z)
+}
+priv fn unit(p:rakt.spatial.Point) -> Option<rakt.spatial.Point> {
+    let length = std.f64.sqrt(rakt.spatial.dot(p,p))
+    if !std.f64.is_finite(length) || length < 0.0000001 { return .None }
+    .Some(scale(p,1.0/length))
+}
+
+pub fn valid(l:Light) -> bool {
+    let c = l.radiance
+    if unit(l.direction) is .None || !finite(c) || c.x < 0.0 || c.y < 0.0 || c.z < 0.0 ||
+       c.x > 1000000.0 || c.y > 1000000.0 || c.z > 1000000.0 ||
+       !std.f64.is_finite(l.outer) || !std.f64.is_finite(l.inner) || l.outer < -1.0 ||
+       l.outer > l.inner || l.inner > 1.0 { return false }
+    if l.origin is .Some(p) { return finite(p) && l.range_m > 0.0 && l.range_m <= 1000000.0 }
+    l.range_m == 0.0 && l.inner == -1.0 && l.outer == -1.0
+}
+
+pub fn incident(l:Light,point:rakt.spatial.Point) -> Option<Incident> {
+    if !valid(l) || !finite(point) { return .None }
+    let axis = unit(l.direction) ?? return .None
+    if l.origin is .Some(source) {
+        let delta = rakt.spatial.minus(source,point)
+        let d2 = rakt.spatial.dot(delta,delta)
+        let limit = l.range_m*l.range_m
+        if d2 >= limit { return .None }
+        let ray = unit(delta) ?? return .None
+        let cosine = std.f64.clamp(-rakt.spatial.dot(ray,axis),-1.0,1.0)
+        if cosine < l.outer { return .None }
+        let cone = if cosine >= l.inner { 1.0 } else { (cosine-l.outer)/(l.inner-l.outer) }
+        let window = 1.0-d2/limit
+        let gain = window*window*cone*cone*(3.0-2.0*cone)/std.num.max(0.01,d2)
+        .Some(.{toward:ray,color:scale(l.radiance,gain),distance:std.f64.sqrt(d2)})
+    } else {
+        .Some(.{toward:scale(axis,-1.0),color:l.radiance,distance:1.0e15})
+    }
+}
+
+/// Linear light to a display code, with bounded exposure and a soft shoulder.
+priv fn display(x:f64,k:f64) -> u32 {
+    let t = x*k
+    std.f64.round(255.0*std.f64.sqrt(t/(1.0+t))).to_u32()
+}
+pub fn tonemap(rgb:rakt.spatial.Point,exposure:f64) -> Option<u32> {
+    if !finite(rgb) || rgb.x < 0.0 || rgb.y < 0.0 || rgb.z < 0.0 ||
+       rgb.x > 1.0e25 || rgb.y > 1.0e25 || rgb.z > 1.0e25 ||
+       !std.f64.is_finite(exposure) || exposure <= 0.0 || exposure > 65536.0 { return .None }
+    .Some((display(rgb.x,exposure)<<16)|(display(rgb.y,exposure)<<8)|display(rgb.z,exposure))
+}
+
+@derive(Copy)
+pub struct Face { pub a:rakt.spatial.Point, pub b:rakt.spatial.Point, pub c:rakt.spatial.Point }
+
+@derive(Copy)
+pub struct Surface {
+    pub id:u32
+    pub albedo:rakt.spatial.Point
+    pub casts:bool = true
+}
+
+priv struct Mesh {
+    key:rakt.spatial.ChunkHandle
+    surface:Surface
+    faces:Vec<Face>
+}
+
+pub struct Scene {
+    store:rakt.spatial.ChunkStore = .{}
+    meshes:Vec<Mesh> = []
+}
+
+/// Insert or replace by game ID. Use the same resident layout for every
+/// view. Keep triangle positions for the software contact reference.
+pub fn put(mut s:Scene,surface:Surface,move faces:Vec<Face>) -> bool {
+    let a = surface.albedo
+    if surface.id == 0 || !finite(a) || a.x < 0.0 || a.y < 0.0 || a.z < 0.0 ||
+       a.x > 1.0 || a.y > 1.0 || a.z > 1.0 || faces.is_empty() || faces.len() > 65536 { return false }
+    let raw = std.bytes.Bytes.new()
+    for f in faces {
+        if unit(rakt.spatial.cross(rakt.spatial.minus(f.b,f.a),rakt.spatial.minus(f.c,f.a))) is .None { return false }
+        for p in [f.a,f.b,f.c] { rakt.spatial.append_world(mut raw,p,surface.id) }
+    }
+    let layout = rakt.spatial.chunk_layout(rakt.spatial.indexed(raw)) ?? return false
+    let old:Option<rakt.spatial.ChunkHandle> = .None
+    for m in s.meshes { if m.surface.id == surface.id { old = .Some(m.key); break } }
+    let .Ok(h) = rakt.spatial.commit_chunk(mut s.store,layout,old) else { return false }
+    let m = Mesh {key:h,surface:surface,faces:move faces}
+    if h.slot == s.meshes.len() { s.meshes.push(move m) } else { s.meshes[h.slot] = move m }
+    true
+}
+
+priv fn blocks(f:Face,p:rakt.spatial.Point,l:Incident) -> bool {
+    let ab = rakt.spatial.minus(f.b,f.a)
+    let ac = rakt.spatial.minus(f.c,f.a)
+    let h = rakt.spatial.cross(l.toward,ac)
+    let det = rakt.spatial.dot(ab,h)
+    if std.f64.abs(det) < 0.00000001 { return false }
+    let offset = rakt.spatial.minus(p,f.a)
+    let u = rakt.spatial.dot(offset,h)/det
+    if u < 0.0 || u > 1.0 { return false }
+    let q = rakt.spatial.cross(offset,ab)
+    let v = rakt.spatial.dot(l.toward,q)/det
+    if v < 0.0 || u+v > 1.0 { return false }
+    let t = rakt.spatial.dot(ac,q)/det
+    t > 0.00001 && t < l.distance-0.00001
+}
+
+pub fn shadowed(s:Scene,point:rakt.spatial.Point,ray:Incident) -> bool {
+    for m in s.meshes {
+        if !m.surface.casts { continue }
+        for f in m.faces { if blocks(f,point,ray) { return true } }
+    }
+    false
+}
+
+test "a finite cone and exposure have independently enforced bounds" {
+    let l = Light {origin:.Some(.{x:0.0,y:0.0,z:0.0}),direction:.{x:0.0,y:0.0,z:1.0},
+        radiance:.{x:40.0,y:30.0,z:25.0},outer:0.75,inner:0.95,range_m:6.0}
+    assert incident(l,rakt.spatial.v(0.0,0.0,1.0)) is .Some(_)
+    assert incident(l,rakt.spatial.v(0.0,0.0,6.0)) is .None
+    assert incident(l,rakt.spatial.v(2.0,0.0,1.0)) is .None
+    l.inner = 0.6
+    assert !valid(l) && tonemap(l.radiance,0.0) is .None
+    let .Some(bright) = tonemap(l.radiance,2.0) else { assert false; return }
+    let .Some(dark) = tonemap(l.radiance,0.1) else { assert false; return }
+    assert bright > dark
+}

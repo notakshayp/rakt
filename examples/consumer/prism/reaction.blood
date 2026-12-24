@@ -1,0 +1,99 @@
+namespace prism
+
+/// Courier body choices live entirely in the game. Angular limits are
+/// relative to the animated frame, so elbows and knees remain articulated.
+priv fn courier_parts() -> Vec<rakt.flex.Part> {
+    let parts:Vec<rakt.flex.Part> = []
+    for i in 0u64..15 {
+        let b = rakt.flex.Part {center:.{y:-0.03},mass:0.6,radius:0.055,cone:0.45,return_rate:16.0,damping:5.0}
+        if i == 0 { b = .{center:.{y:0.14},mass:3.0,radius:0.12,cone:1.55,return_rate:0.5,damping:1.0} }
+        if i == 1 || i == 4 || i == 2 || i == 5 { b.center.y = -0.20; b.mass = 1.2; b.radius = 0.085 }
+        if i == 7 { b.center.y = 0.14; b.mass = 2.0; b.radius = 0.12; b.cone = 0.55 }
+        if i == 8 { b.center.y = 0.08; b.radius = 0.11 }
+        if i == 9 || i == 10 || i == 12 || i == 13 {
+            b.center.y = -0.15
+            b.radius = 0.065
+            b.cone = 0.80
+            b.return_rate = 32.0
+        }
+        parts.push(b)
+    }
+    parts
+}
+
+priv fn walk_tick(g:rakt.motion.Graph,mut player:rakt.motion.Player,t:u64) -> bool {
+    if (t-1)%48 == 0 && !rakt.motion.transition(g,mut player,.{clip:7},2) { return false }
+    if t%2 == 1 && rakt.motion.advance(g,mut player,1) is .None { return false }
+    true
+}
+
+@derive(std.Json)
+priv struct Reaction {
+    impulses:u64 = 0
+    angular_stops:u64 = 0
+    contacts:u64 = 0
+    maximum_angle_excess:f64 = 0.0
+    penetration_m:f64 = 0.0
+    travel_m:f64 = 0.0
+    changed_m:f64 = 0.0
+    opposite_m:f64 = 0.0
+    drop_m:f64 = 0.0
+    return_error_m:f64 = 0.0
+    solver_ns:u64 = 0
+}
+
+priv fn reaction_trial(g:rakt.motion.Graph,budget:rakt.flex.Budget,fall:bool,mut history:Vec<str>,repeat:bool) -> str needs { std.sys.Clock } {
+    let stage = rakt.physics.World {}
+    let ground:Vec<rakt.physics.Body> = [.{id:1,center:.{y:-0.5},half:.{x:4.0,y:0.5,z:6.0}}]
+    if !rakt.physics.insert(mut stage,ground.view_of()) { return "floor" }
+    let parts = courier_parts()
+    let player = rakt.motion.player(g)
+    player.pose.root.y = 0.25
+    let p = rakt.flex.puppet(g.rig.view_of(),parts.view_of(),player.pose) ?? return "parts"
+    let report = Reaction {}
+    let count:u64 = if fall { 180 } else { 96 }
+    let mask = Vec.filled<f64>(15,if fall { 1.0 } else { 0.0 })
+    mask[12] = 1.0
+    let gravity = rakt.physics.V {y:if fall { -9.81 } else { 0.0 }}
+    let release:u64 = if fall { 108 } else { 60 }
+    for t in 1u64..(count+1) {
+        if !fall && !walk_tick(g,mut player,t) { return "walk" }
+        if (fall && t == 1) || (!fall && t == 24) {
+            let id:u64 = if fall { 0 } else { 12 }
+            let force = rakt.physics.V {x:if fall { 8.0 } else { 3.0 }}
+            if !rakt.flex.strike(mut p,id,force,fall) { return "strike" }
+            report.impulses += 1
+        }
+        let blend_in = if fall { std.num.min(t,8).to_f64()/8.0 } else { 1.0 }
+        let weight = if t <= release { blend_in } else { (count-t).to_f64()/(count-release).to_f64() }
+        let start = std.sys.Clock.now()
+        let r = rakt.flex.react(mut p,player.pose,stage,.{},gravity,fall,weight,mask.view_of(),budget) ?? return "solver"
+        report.solver_ns += std.sys.Clock.now()-start
+        report.angular_stops += r.corrections
+        report.contacts += r.contacts
+        report.maximum_angle_excess = std.num.max(report.maximum_angle_excess,r.cone_excess)
+        report.penetration_m = std.num.max(report.penetration_m,r.penetration_m)
+        report.travel_m = std.num.max(report.travel_m,r.travel_m)
+        let base = rakt.motion.world(g.rig.view_of(),player.pose) ?? return "base"
+        let bones = rakt.motion.world(g.rig.view_of(),p.pose) ?? return "output"
+        report.changed_m = std.num.max(report.changed_m,rakt.motion.distance(base[14].p,bones[14].p))
+        report.opposite_m = std.num.max(report.opposite_m,rakt.motion.distance(base[11].p,bones[11].p))
+        report.drop_m = std.num.max(report.drop_m,base[0].p.y-bones[0].p.y)
+        if t == count {
+            for i in 0..bones.len() {
+                report.return_error_m = std.num.max(report.return_error_m,rakt.motion.distance(bones[i].p,base[i].p))
+            }
+        }
+        if t == 30 && rakt.flex.park(mut p,player.pose) { return "early_sleep" }
+        let raw = std.json.encode(p.pose)
+        if repeat {
+            if history.len() != count || history[t-1] != raw { return "nonrepeatable_$t" }
+        } else { history.push(raw.clone()) }
+    }
+    if !rakt.flex.park(mut p,player.pose) || std.json.encode(p.pose) != std.json.encode(player.pose) { return "recover" }
+    if report.impulses != 1 || report.angular_stops == 0 || report.maximum_angle_excess > 0.000001 ||
+       report.return_error_m > 0.000001 || report.penetration_m > 0.0001 || report.travel_m > 0.24 ||
+       report.changed_m < 0.1 || (!fall && report.opposite_m > 0.000001) ||
+       (fall && (report.contacts == 0 || report.drop_m < 0.25)) { return "reaction_$fall-${std.json.encode(report)}" }
+    std.json.encode(report)
+}
