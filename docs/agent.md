@@ -135,6 +135,10 @@ Read **World streaming** in the shared benchmark JSON. Compare `stream.last` wit
 
 Use the [rain path](runoff.md) to compare slow and fast digests, material gains, snow and ice depths, and the exact volume accumulated at each outlet. Inspect changes at ticks 13, 19, 31 and 117.
 
+## Inspect the atmosphere
+
+Read the [Tarn replay](atmosphere.md) in valley and shelter pairs. Compare visibility, wind, listener gains, shaft radiance and projected shadow direction. Verify the camera and weather cuts before comparing temporal stability.
+
 ## Inspect mesh detail
 
 Call `detail_inspect` with `{"sample":{"pose":0,"instance":5400}}`. It replays the [10,000-sphere benchmark](detail.md) from its initial camera through the requested pose so the result includes the same history as the benchmark. It leaves any running session untouched. The pose range is 0–299 and the instance range is 0–9999.
