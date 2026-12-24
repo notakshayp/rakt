@@ -1,0 +1,222 @@
+namespace rakt.netplay
+
+/// Transport-independent replication of a bounded integer coordinate.
+/// One host stream per authenticated peer. The game validates movement.
+@derive(Copy, Eq, std.Json)
+pub struct Unit { pub id:u64, pub x:i64 }
+
+@derive(std.Json)
+priv struct Commands { version:u64, peer:u64, epoch:u64, first:u64, values:Vec<i64> }
+
+@derive(Copy, std.Json)
+priv struct Snapshot {
+    version:u64
+    tick:u64
+    epoch:u64
+    applied:u64
+    local:Unit
+    nearby:Option<Unit>
+}
+
+pub struct Authority {
+    unit:Unit
+    epoch:u64 = 1
+    applied:u64 = 0
+    intake:u64 = 0
+    sent:u64 = 0
+}
+
+pub struct Client {
+    unit:Unit
+    epoch:u64
+    received:u64 = 0
+    applied:u64 = 0
+    outgoing:u64 = 0
+    predicted:i64
+    pending:Vec<i64> = []
+    earlier:Option<Unit> = .None
+    latest:Option<Unit> = .None
+}
+
+pub struct Accepted { pub count:u64, pub first:u64 }
+
+priv fn inside(x:i64) -> bool { x >= -1000000000 && x <= 1000000000 }
+
+pub fn authority(u:Unit) -> Option<Authority> {
+    if u.id == 0 || !inside(u.x) { return .None }
+    .Some(.{unit:u})
+}
+
+pub fn client(peer:u64,epoch:u64) -> Option<Client> {
+    if peer == 0 || epoch == 0 { return .None }
+    .Some(.{unit:.{id:peer,x:0},epoch:epoch,predicted:0})
+}
+
+pub fn actor(host:Authority) -> Unit { host.unit }
+pub fn applied(host:Authority) -> u64 { host.applied }
+pub fn predicted(c:Client) -> i64 { c.predicted }
+pub fn pending(c:Client) -> u64 { c.pending.len() }
+pub fn nearby(c:Client) -> Option<Unit> { c.latest }
+
+/// Retain unacknowledged inputs across a transport reconnect. An initial
+/// snapshot in the new epoch must arrive before new movement or sends.
+pub fn renew(mut h:Authority) -> Option<u64> {
+    if h.epoch == std.u64.MAX { return .None }
+    h.epoch += 1
+    .Some(h.epoch)
+}
+
+pub fn reconnect(mut c:Client,epoch:u64) -> bool {
+    if epoch <= c.epoch { return false }
+    c.epoch = epoch
+    c.received = 0
+    c.earlier = .None
+    c.latest = .None
+    true
+}
+
+pub fn predict(mut c:Client,step:i64) -> bool {
+    if c.received == 0 || step < -4 || step > 4 || c.pending.len() >= 64 ||
+       c.applied >= 4294967295-c.pending.len() || !inside(c.predicted+step) { return false }
+    c.pending.push(step)
+    c.predicted += step
+    true
+}
+
+/// Send the oldest eight outstanding commands, including unacknowledged
+/// ones. This bounds the packet and recovers lost or reordered batches.
+pub fn input_packet(mut c:Client,tick:u64) -> Option<str> {
+    if c.received == 0 || tick <= c.outgoing || c.pending.is_empty() { return .None }
+    let values:Vec<i64> = []
+    for i in 0..std.num.min<u64>(8,c.pending.len()) { values.push(c.pending[i]) }
+    let wire = std.json.encode(Commands {version:1,peer:c.unit.id,epoch:c.epoch,first:c.applied+1,values:move values})
+    if wire.len() > 256 { return .None }
+    c.outgoing = tick
+    .Some(move wire)
+}
+
+/// The transport supplies sender identity and the host supplies time.
+/// One bounded batch can be applied per tick. Validate before publishing.
+pub fn receive(mut h:Authority,sender:u64,tick:u64,wire:str,
+               step:|i64,i64| -> i64 from {step}) -> Result<Accepted,str> {
+    if sender != h.unit.id { return .Err("owner") }
+    if tick <= h.intake || tick <= h.sent { return .Err("tick") }
+    if wire.len() > 256 { return .Err("size") }
+    let data = std.json.decode<Commands>(wire) ?? return .Err("packet")
+    if data.version != 1 || data.peer != sender { return .Err("peer") }
+    if data.epoch != h.epoch { return .Err("epoch") }
+    let count = data.values.len()
+    if count == 0 || count > 8 || data.first == 0 || data.first > 4294967296-count ||
+       data.first > h.applied+1 || data.first+count <= h.applied+1 { return .Err("sequence") }
+    for v in data.values { if v < -4 || v > 4 { return .Err("step") } }
+    let first = h.applied+1
+    let x = h.unit.x
+    for i in first-data.first..count {
+        x = step(x,data.values[i])
+        if !inside(x) { return .Err("range") }
+    }
+    h.unit.x = x
+    h.applied = data.first+count-1
+    h.intake = tick
+    .Ok(.{count:h.applied+1-first,first:first})
+}
+
+pub fn snapshot(mut h:Authority,tick:u64,other:Option<Unit>,radius:u64) -> Option<str> {
+    if tick <= h.sent || tick < h.intake { return .None }
+    let visible:Option<Unit> = .None
+    if other is .Some(u) {
+        if u.id == 0 || u.id == h.unit.id || !inside(u.x) { return .None }
+        let dx = if u.x >= h.unit.x { u.x-h.unit.x } else { h.unit.x-u.x }
+        if dx.to_u64() <= radius { visible = .Some(u) }
+    }
+    let encoded = std.json.encode(Snapshot {version:1,tick:tick,epoch:h.epoch,
+        applied:h.applied,local:h.unit,nearby:visible})
+    if encoded.len() > 256 { return .None }
+    h.sent = tick
+    .Some(move encoded)
+}
+
+/// Apply a newer authoritative state then replay the local, unacknowledged
+/// suffix. Returns the absolute prediction error at this reconciliation.
+pub fn correct(mut c:Client,wire:str) -> Result<u64,str> {
+    if wire.len() > 256 { return .Err("size") }
+    let s = std.json.decode<Snapshot>(wire) ?? return .Err("snapshot")
+    if s.version != 1 || s.local.id != c.unit.id || !inside(s.local.x) { return .Err("identity") }
+    if s.epoch != c.epoch || s.tick <= c.received { return .Err("stale") }
+    if s.applied < c.applied || s.applied > 4294967295 { return .Err("ack") }
+    let discard = s.applied-c.applied
+    if discard > c.pending.len() && !(c.received == 0 && c.applied == 0 && c.pending.is_empty()) { return .Err("future") }
+    if s.nearby is .Some(other) {
+        if other.id == c.unit.id || other.id == 0 || !inside(other.x) { return .Err("nearby") }
+    }
+    let next = s.local.x
+    let remaining:Vec<i64> = []
+    if discard < c.pending.len() {
+        for i in discard..c.pending.len() {
+            next += c.pending[i]
+            if !inside(next) { return .Err("range") }
+            remaining.push(c.pending[i])
+        }
+    }
+    let error = if next >= c.predicted { next-c.predicted } else { c.predicted-next }
+    c.pending = move remaining
+    c.unit = s.local
+    c.predicted = next
+    c.applied = s.applied
+    c.received = s.tick
+    c.earlier = c.latest
+    c.latest = s.nearby
+    .Ok(error.to_u64())
+}
+
+/// Interpolate only consecutive observations of the same remote unit.
+/// No extrapolation or blending across a disappearance or replacement.
+pub fn interpolate(c:Client,alpha:f64) -> Option<f64> {
+    if !std.f64.is_finite(alpha) || alpha < 0.0 || alpha > 1.0 { return .None }
+    let a = c.earlier ?? return .None
+    let b = c.latest ?? return .None
+    if a.id != b.id { return .None }
+    .Some(a.x.to_f64()+(b.x-a.x).to_f64()*alpha)
+}
+
+test "ownership, tick bounds, malformed packets and replay across reconnect" {
+    let .Some(h) = authority(.{id:3,x:7}) else { assert false; return }
+    let .Some(c) = client(3,1) else { assert false; return }
+    assert !predict(mut c,1)
+    let .Some(init) = snapshot(mut h,1,.Some(.{id:4,x:10}),5) else { assert false; return }
+    assert correct(mut c,init) is .Ok(7)
+    assert correct(mut c,init) is .Err("stale")
+    assert !predict(mut c,5) && predict(mut c,-2)
+    let .Some(packet) = input_packet(mut c,2) else { assert false; return }
+    assert input_packet(mut c,2) is .None
+    assert receive(mut h,4,2,packet,|x,v| { x+v }) is .Err("owner")
+    assert receive(mut h,3,2,"{}",|x,v| { x+v }) is .Err(_)
+    assert receive(mut h,3,2,packet,|x,v| { x+v }) is .Ok(_)
+    assert receive(mut h,3,2,packet,|x,v| { x+v }) is .Err("tick")
+    assert actor(h).x == 5 && applied(h) == 1
+    let .Some(second) = snapshot(mut h,2,.Some(.{id:4,x:6}),5) else { assert false; return }
+    assert snapshot(mut h,2,.None,0) is .None
+    assert correct(mut c,second) is .Ok(0) && interpolate(c,0.5) == .Some(8.0)
+    assert interpolate(c,1.1) is .None
+    let .Some(gone) = snapshot(mut h,3,.Some(.{id:4,x:40}),5) else { assert false; return }
+    assert correct(mut c,gone) is .Ok(0) && nearby(c) is .None && interpolate(c,0.5) is .None
+    let .Some(epoch) = renew(mut h) else { assert false; return }
+    assert reconnect(mut c,epoch) && !reconnect(mut c,epoch)
+    assert receive(mut h,3,4,packet,|x,v| { x+v }) is .Err("epoch")
+    assert correct(mut c,second) is .Err("stale")
+    assert actor(h).x == 5 && predicted(c) == 5
+}
+
+test "a blocked receiver cannot grow prediction indefinitely" {
+    let .Some(h) = authority(.{id:1,x:0}) else { assert false; return }
+    let .Some(c) = client(1,1) else { assert false; return }
+    let .Some(init) = snapshot(mut h,1,.None,0) else { assert false; return }
+    assert correct(mut c,init) is .Ok(0)
+    for _ in 0u64..64 { assert predict(mut c,1) }
+    assert !predict(mut c,1) && pending(c) == 64
+    let .Some(wire) = input_packet(mut c,2) else { assert false; return }
+    assert wire.len() <= 256
+    assert receive(mut h,1,2,wire,|x,v| { x+v }) is .Ok(_)
+    assert receive(mut h,1,3,wire,|x,v| { x+v }) is .Err("sequence")
+    assert applied(h) == 8
+}
