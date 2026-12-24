@@ -1,0 +1,149 @@
+namespace prism
+
+@derive(Copy,std.Json)
+priv struct OrbitFrame {
+    row:rakt.timing.Presentation
+    present_us:u64
+    cost:rakt.mac.DrawCost
+    replaced:bool
+}
+
+@derive(Copy,std.Json)
+priv struct OrbitSummary {
+    queued:bool
+    frames:u64
+    replacements:u64
+    peak_pending:u64
+    unavailable:u64
+    interval:rakt.timing.TimingRange
+    camera_to_display:rakt.timing.TimingRange
+    present:rakt.timing.TimingRange
+    completion_wait:rakt.timing.TimingRange
+    acquire:rakt.timing.TimingRange
+    gpu:rakt.timing.TimingRange
+    over_25ms:u64
+}
+
+priv fn summarize_orbit(rows:[OrbitFrame],queued:bool) -> Option<OrbitSummary> {
+    let stamps:Vec<rakt.timing.Presentation> = []
+    let gpu:Vec<u64> = []
+    let waits:Vec<u64> = []
+    let acquire:Vec<u64> = []
+    let call:Vec<u64> = []
+    let depth:u64 = 0
+    let swaps:u64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.row.frame != i+1 || r.row.tick != i || r.row.input_us is .None { return .None }
+        if r.cost.pending != (if queued { if i == 0 { 1 } else { 2 } } else { 0 }) { return .None }
+        if r.cost.pending > depth { depth = r.cost.pending }
+        if r.replaced { swaps += 1 }
+        stamps.push(r.row)
+        if r.cost.gpu_us != 0 { gpu.push(r.cost.gpu_us) }
+        waits.push(r.cost.wait_us)
+        acquire.push(r.cost.acquire_us)
+        call.push(r.present_us)
+    }
+    let .Some(display) = rakt.timing.presented_route(stamps.view_of(),60) else { return .None }
+    let .Some(input) = display.input else { return .None }
+    if gpu.is_empty() { return .None }
+    let late:u64 = 0
+    for s in display.samples {
+        if s.interval_us is .Some(dt) && dt > 25000 { late += 1 }
+    }
+    .Some(.{queued:queued,frames:rows.len(),replacements:swaps,peak_pending:depth,unavailable:display.skipped,
+        interval:display.intervals,camera_to_display:input,present:rakt.timing.timing_range(mut call),
+        completion_wait:rakt.timing.timing_range(mut waits),acquire:rakt.timing.timing_range(mut acquire),
+        gpu:rakt.timing.timing_range(mut gpu),over_25ms:late})
+}
+
+// Always attribute wait and GPU cost to the command that was retired.
+priv fn finish_orbit_frame(mut g:rakt.mac.Renderer,mut rows:Vec<OrbitFrame>,i:u64,queued:bool) -> str needs { rakt.mac.Cocoa } {
+    if queued {
+        let start = rakt.mac.host_us()
+        let done = rakt.mac.collect_indexed(mut g,true)
+        let elapsed = rakt.mac.host_us()-start
+        if !done.error.is_empty() { return done.error }
+        if done.id != i+1 { return "retirement_order" }
+        rows[i].cost.wait_us = elapsed
+        rows[i].cost.gpu_us = done.gpu_us
+    }
+    let .Ok(display) = rakt.mac.collect_display(mut g,true) else { return "display" }
+    if display.frame != i+1 || display.png.len() != 0 { return "display_order" }
+    rows[i].row.presented_us = display.presented_us
+    ""
+}
+
+priv fn orbit_run(mut g:rakt.mac.Renderer,win:u64,dir:str,mode:u64,n:u64) -> Result<OrbitSummary,str> needs { rakt.mac.Cocoa,std.sys.Clock,std.sys.Fs } {
+    let queued = mode == 1 || mode == 2
+    let replace = mode >= 2
+    let high = shape(true)
+    let low = shape(false)
+    if !rakt.mac.upload_mesh(mut g,high).is_empty() { return .Err("upload") }
+    let rows = Vec.with_capacity<OrbitFrame>(n)
+    // Warm the actual submission mode and both depth slots before taking data.
+    for i in 0u64..60 {
+        let pool = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(pool)
+        if !rakt.mac.poll_window(win) { return .Err("closed") }
+        if rakt.mac.pending_indexed(g) == 2 && !rakt.mac.collect_indexed(mut g,true).error.is_empty() { return .Err("warm_wait") }
+        let issue = if queued { rakt.mac.queue_indexed(mut g,orbit(0.0),1.0,i+1) }
+            else { rakt.mac.present_indexed(mut g,orbit(0.0),1.0) }
+        if !issue.is_empty() { return .Err(move issue) }
+        std.sys.Clock.sleep(.{ns:16666667})
+    }
+    while rakt.mac.pending_indexed(g) != 0 {
+        if !rakt.mac.collect_indexed(mut g,true).error.is_empty() { return .Err("warm_drain") }
+    }
+    let begin = std.sys.Clock.now()
+    for i in 0..n {
+        let pool = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(pool)
+        let due = begin+i*1000000000/60
+        let now = std.sys.Clock.now()
+        if due > now { std.sys.Clock.sleep(.{ns:(due-now).to_i64()}) }
+        if !rakt.mac.poll_window(win) { return .Err("closed") }
+        if i >= 2 {
+            let retired = finish_orbit_frame(mut g,mut rows,i-2,queued)
+            if !retired.is_empty() { return .Err(move retired) }
+        }
+        let input = rakt.mac.host_us()
+        let phase = i.to_f64()/n.to_f64()
+        let camera = orbit(phase)
+        let swapped = replace && i > 0 && i%60 == 0
+        if swapped {
+            let issue = if i%120 == 60 { rakt.mac.upload_mesh(mut g,low) } else { rakt.mac.upload_mesh(mut g,high) }
+            if !issue.is_empty() { return .Err(move issue) }
+        }
+        let start = rakt.mac.host_us()
+        let issued = rakt.mac.observe_indexed(mut g,camera,1.0+phase*4.0,i+1,queued)
+        let elapsed = rakt.mac.host_us()-start
+        if issued is .Err(why) { return .Err(why.clone()) }
+        let .Ok(cost) = issued else { return .Err("submit") }
+        rows.push(.{row:.{frame:i+1,tick:i,input_us:.Some(input),presented_us:.None},cost:cost,present_us:elapsed,replaced:swapped})
+    }
+    std.sys.Clock.sleep(.{ns:50000000})
+    for i in n-2..n {
+        let retired = finish_orbit_frame(mut g,mut rows,i,queued)
+        if !retired.is_empty() { return .Err(move retired) }
+    }
+    std.sys.Fs.write_atomic("$dir/route-$mode.json",std.json.encode(rows)) ?? return .Err("write_route")
+    let .Some(summary) = summarize_orbit(rows.view_of(),queued) else { return .Err("display_clock") }
+    .Ok(summary)
+}
+
+test "orbit measurements preserve missing stamps and reject wrong retirement order and queue depth" {
+    let frames:Vec<OrbitFrame> = []
+    for i in 0u64..5 {
+        frames.push(.{row:.{frame:i+1,tick:i,presented_us:.Some(40000+i*16000),input_us:.Some(28000+i*16000)},
+            cost:.{acquire_us:20,wait_us:2,gpu_us:400,pending:if i == 0 { 1 } else { 2 }},replaced:i == 2,present_us:30})
+    }
+    frames[2].row.presented_us = .None
+    frames[3].cost.gpu_us = 0
+    let .Some(s) = summarize_orbit(frames.view_of(),true) else { assert false; return }
+    assert s.interval.count == 2 && s.camera_to_display.p95_us == 12000 && s.unavailable == 1 && s.over_25ms == 0
+    assert s.gpu.count == 4 && s.peak_pending == 2 && s.replacements == 1
+    assert summarize_orbit(frames.view_of(),false) is .None
+    frames[3].row.frame = 5
+    assert summarize_orbit(frames.view_of(),true) is .None
+}

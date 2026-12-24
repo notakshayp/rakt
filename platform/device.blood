@@ -18,6 +18,7 @@ pub struct Renderer {
     pub atlas:u64 = 0
     pub main:Surface = .{}
     spare:Surface = .{}
+    display:DisplayQueue = .{}
     oldest:Flight = .{}
     newest:Flight = .{}
     pub mirror:Surface = .{}
@@ -82,6 +83,8 @@ pub fn shutdown_indexed(mut g:Renderer) -> ShutdownReport needs { Cocoa } {
     while pending_indexed(g) != 0 {
         record_completion(mut report,collect_indexed(mut g,true))
     }
+    release_watch(g.display.front)
+    release_watch(g.display.back)
     release_surface(g.spare)
     release_surface(g.main)
     release_surface(g.mirror)
@@ -382,7 +385,9 @@ priv fn commit_draw(cmd:u64,drawable:u64) needs { Cocoa } {
 
 priv fn submit(mut g:Renderer,cmd:u64,drawable:u64) -> str needs { Cocoa } {
     commit_draw(cmd,drawable)
+    let before = if g.display.tracing { host_us() } else { 0 }
     let _ = Cocoa.send(cmd,Cocoa.sel(c"waitUntilCompleted"))
+    if g.display.tracing { g.display.wait_us = host_us()-before }
     if Cocoa.send(cmd,Cocoa.sel(c"status")) != 4 { return "command_failed" }
     if g.profile {
         g.last_gpu_us = gpu_duration(Cocoa.seconds(cmd,Cocoa.sel(c"GPUStartTime")),
@@ -470,6 +475,12 @@ priv fn draw_indexed(mut g:Renderer,cam:rakt.spatial.Camera,t:f64,target:u64,dra
     let frame = g.main
     frame.color = target
     if !draw_mesh(g,cmd,frame,camera,0,0) { return "draw_encoder" }
+    if g.display.tracing && g.display.copy != 0 {
+        let blit = Cocoa.send(cmd,Cocoa.sel(c"blitCommandEncoder"))
+        if blit == 0 { return "display_copy" }
+        let _ = Cocoa.two(blit,Cocoa.sel(c"copyFromTexture:toTexture:"),target,g.display.copy)
+        let _ = Cocoa.send(blit,Cocoa.sel(c"endEncoding"))
+    }
     if id == 0 { return submit(mut g,cmd,drawable) }
     // commandBuffer retains the encoded buffers. Keep the command itself
     // alive across the caller's per-frame autorelease pool until collection.
@@ -506,9 +517,28 @@ priv fn present_frame(mut g:Renderer,cam:rakt.spatial.Camera,seconds:f64,id:u64)
     if !error.is_empty() { return error }
     if g.layer == 0 || g.view == 0 { return "no_layer" }
     let _ = Cocoa.one(g.view,Cocoa.sel(c"setHidden:"),0)
+    let before = if g.display.tracing { host_us() } else { 0 }
     let drawable = Cocoa.send(g.layer,Cocoa.sel(c"nextDrawable"))
     if drawable == 0 { return "drawable" }
-    draw_indexed(mut g,cam,seconds,Cocoa.send(drawable,Cocoa.sel(c"texture")),drawable,id)
+    let target = Cocoa.send(drawable,Cocoa.sel(c"texture"))
+    if g.display.tracing {
+        g.display.acquire_us = host_us()-before
+        let w = Cocoa.send(target,Cocoa.sel(c"width"))
+        let h = Cocoa.send(target,Cocoa.sel(c"height"))
+        if w != g.drawable_width || h != g.drawable_height { return "display_extent" }
+        if g.display.proof {
+            g.display.copy = texture(g.device,80,w,h,true)
+            if g.display.copy == 0 { return "display_texture" }
+        }
+    }
+    let error_draw = draw_indexed(mut g,cam,seconds,target,drawable,id)
+    if g.display.tracing && error_draw.is_empty() {
+        let item = Watch {frame:g.display.tracing_id,drawable:Cocoa.send(drawable,Cocoa.sel(c"retain")),copy:g.display.copy,
+            width:g.drawable_width,height:g.drawable_height}
+        if g.display.front.frame == 0 { g.display.front = item } else { g.display.back = item }
+        g.display.copy = 0
+    }
+    error_draw
 }
 
 /// Explicit diagnostic draw into shared BGRA8. Live presentation never reads back.
@@ -891,4 +921,123 @@ test "indexed queue blocks synchronous chunks until collection" {
     g.layer = 2
     g.view = 3
     assert chunk_admission(g,view,true).is_empty() && chunk_admission(g,view,false).is_empty()
+}
+
+/// Presentation and command completion have independent lifetimes. Hold at
+/// most two drawables, leaving the third CAMetalLayer slot available.
+@derive(Copy)
+priv struct Watch {
+    frame:u64 = 0
+    drawable:u64 = 0
+    copy:u64 = 0
+    width:u64 = 0
+    height:u64 = 0
+}
+
+priv struct DisplayQueue {
+    front:Watch = .{}
+    back:Watch = .{}
+    proof:bool = false
+    tracing:bool = false
+    tracing_id:u64 = 0
+    copy:u64 = 0
+    acquire_us:u64 = 0
+    wait_us:u64 = 0
+}
+
+priv fn release_watch(w:Watch) needs { Cocoa } {
+    drop_object(w.copy)
+    drop_object(w.drawable)
+}
+
+pub fn host_us() -> u64 needs { Cocoa } {
+    (Cocoa.host_seconds()*1000000.0+0.5).to_u64()
+}
+
+/// Set on a separate verification renderer before its first resize or draw.
+/// Copies the actual drawable in the same command. Never enable during timing.
+pub fn enable_display_copies(mut g:Renderer) -> bool needs { Cocoa } {
+    if g.layer == 0 || g.drawable_width != 0 || pending_indexed(g) != 0 || g.display.front.frame != 0 { return false }
+    let _ = Cocoa.one(g.layer,Cocoa.sel(c"setFramebufferOnly:"),0)
+    g.display.proof = Cocoa.flag(g.layer,Cocoa.sel(c"framebufferOnly")) == 0
+    g.display.proof
+}
+
+@derive(Copy,std.Json)
+pub struct DrawCost {
+    pub acquire_us:u64
+    pub wait_us:u64
+    pub gpu_us:u64
+    pub pending:u64
+}
+
+priv fn can_observe(g:Renderer,frame:u64) -> str {
+    if frame == 0 { return "invalid_frame" }
+    if g.display.back.frame != 0 { return "display_full" }
+    if g.display.front.frame == frame { return "duplicate_frame" }
+    ""
+}
+
+/// Submit via the normal indexed API. Queued GPU time is only available
+/// through collect_indexed, with the original frame ID.
+pub fn observe_indexed(mut g:Renderer,cam:rakt.spatial.Camera,t:f64,frame:u64,queued:bool) -> Result<DrawCost,str> needs { Cocoa } {
+    let error = can_observe(g,frame)
+    if !error.is_empty() { return .Err(move error) }
+    let profile = g.profile
+    g.profile = true
+    g.display.tracing = true
+    g.display.tracing_id = frame
+    g.display.wait_us = 0
+    let draw = present_frame(mut g,cam,t,if queued { frame } else { 0 })
+    g.profile = profile
+    g.display.tracing = false
+    if !draw.is_empty() {
+        drop_object(g.display.copy)
+        g.display.copy = 0
+        return .Err(move draw)
+    }
+    .Ok(.{acquire_us:g.display.acquire_us,wait_us:g.display.wait_us,
+        gpu_us:if queued { 0 } else { g.last_gpu_us },pending:pending_indexed(g)})
+}
+
+pub struct DisplayReceipt {
+    pub frame:u64
+    pub presented_us:Option<u64>
+    pub png:std.bytes.Bytes
+}
+
+priv fn pop_watch(mut q:DisplayQueue) -> Watch {
+    let item = q.front
+    q.front = q.back
+    q.back = .{}
+    item
+}
+
+/// Poll in FIFO order. A zero stamp is ambiguous, never a completion time.
+/// Expire only at the caller's sampling deadline. Never read an in-flight copy.
+pub fn collect_display(mut g:Renderer,expire:bool) -> Result<DisplayReceipt,str> needs { Cocoa } {
+    let front = g.display.front
+    if front.frame == 0 { return .Err("empty_display") }
+    if front.copy != 0 && pending_indexed(g) != 0 { return .Err("frames_pending") }
+    let stamp = Cocoa.seconds(front.drawable,Cocoa.sel(c"presentedTime"))
+    if !(stamp > 0.0) && !expire { return .Err("pending") }
+    let item = pop_watch(mut g.display)
+    defer release_watch(item)
+    let png = if item.copy == 0 { std.bytes.Bytes.new() } else { bgra_png(item.copy,item.width,item.height) }
+    if item.copy != 0 && png.len() == 0 { return .Err("display_readback") }
+    let time:Option<u64> = if stamp > 0.0 { .Some((stamp*1000000.0+0.5).to_u64()) } else { .None }
+    .Ok(.{frame:item.frame,presented_us:time,png:move png})
+}
+
+test "display observation bounds drawable retention independently of command retirement" {
+    let g = Renderer {}
+    assert can_observe(g,0) == "invalid_frame"
+    g.display.front = .{frame:41}
+    assert can_observe(g,41) == "duplicate_frame"
+    assert can_observe(g,42).is_empty()
+    g.display.back = .{frame:42}
+    assert pending_indexed(g) == 0 && can_observe(g,43) == "display_full"
+    assert pop_watch(mut g.display).frame == 41
+    assert can_observe(g,43).is_empty() && g.display.front.frame == 42
+    assert pop_watch(mut g.display).frame == 42 && g.display.front.frame == 0
 }
