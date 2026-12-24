@@ -1,0 +1,65 @@
+namespace rakt.checks
+
+priv fn valid_archive_route(data:std.json.Value,mode:str) -> bool {
+    let load = obj(data,"warmup")
+    let walk = obj(data,"walk")
+    let stats = obj(walk,"stats")
+    let log = obj(walk,"audit")
+    let timing = obj(walk,"timing")
+    let hits = if mode == "cold" { 0u64 } else { 2u64 }
+    if !yes(data,"ok") || rakt.host.string(data,"mode") != mode || !yes(data,"matched") ||
+       num(data,"base_ns") == 0 || num(data,"load_ns") == 0 || num(load,"worker_ns") == 0 ||
+       !yes(load,"background") || obj(load,"rejected").as_bool() != .Some(false) ||
+       rakt.host.number(load,"archive_hits") != hits || rakt.host.number(load,"compiled") != 2-hits ||
+       num(load,"libraries") != 2 || num(load,"disk_bytes") <= 128 || num(load,"disk_bytes") > 1048576 ||
+       num(load,"source_bytes") == 0 || num(load,"source_bytes") > 16384 ||
+       num(stats,"entries") != 3 || num(stats,"requests") != 120 || num(stats,"misses") != 60 ||
+       num(log,"deferred") == 0 || rakt.host.number(log,"unexpected") != 0 ||
+       num(timing,"frames") != 120 || num(obj(timing,"present"),"count") != 120 ||
+       num(obj(timing,"interval"),"count") == 0 || num(walk,"lookup_max_ns") == 0 { return false }
+    for lap in 0u64..2 {
+        let samples = obj(walk,if lap == 0 { "first" } else { "repeated" })
+        if samples.len() != 4 { return false }
+        for i in 0u64..4 {
+            let e = samples.at(i) ?? return false
+            let slot = if i < 2 { i+1 } else { 0u64 }
+            if num(e,"frame") != 1+60*lap+i*15 || obj(e,"slot").as_u64() != .Some(slot) || num(e,"present_us") == 0 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn program_routes(mut r:Run,consumer:str) needs { std.sys.Clock,std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let plan = output(consumer,"blood",["run","prism.archive_plan"]) ?? ""
+    let expected = r#"{"ok":true,"slots":3,"stripped":1,"missing":1,"over_budget":1,"stamp_bytes":128}"#
+    metric(mut r,"Program archive plan",plan == expected,"Device cache identity, integrity and byte caps",parse(plan))
+    let label = "Program archives on Metal"
+    if !r.metal || r.platform != "Darwin arm64" {
+        report(mut r,label,if r.metal { "fail" } else { "skip" },"Requires --metal on an Apple Silicon desktop","null")
+        return
+    }
+    if !package_app(consumer,"Cache","prism","prism.main","prism/Info.plist","prism/prism.metal") ||
+       output(consumer,"cp",["prism/material.metal","prism/elevation.metal","Cache.app/Contents/Resources/"]) is .None {
+        report(mut r,label,"fail","Build failed","null")
+        return
+    }
+    let cold = launch(r.desktop,consumer,"Cache","program-profile","cold","prism-results/program-cold.json")
+    let warm = launch(r.desktop,consumer,"Cache","program-profile","warm","prism-results/program-warm.json")
+    let guard = launch(r.desktop,consumer,"Cache","program-profile","guard","prism-results/program-guard.json")
+    let control = obj(guard,"control")
+    let ok = valid_archive_route(cold,"cold") && valid_archive_route(warm,"warm") &&
+        num(obj(cold,"warmup"),"disk_bytes") == num(obj(warm,"warmup"),"disk_bytes") &&
+        yes(guard,"ok") && yes(guard,"source_refused") && yes(guard,"stale_rejected") && yes(guard,"corrupt_rejected") &&
+        yes(guard,"rollback") && yes(guard,"cancelled") && rakt.host.number(guard,"disk_bytes") == 0 &&
+        num(control,"build") == 13 && num(control,"sequence") == 1 && num(obj(control,"key"),"material") == 3
+    let data = "{\"cold\":${cold.encode()},\"warm\":${warm.encode()},\"guards\":${guard.encode()}}"
+    report(mut r,label,if ok { "pass" } else { "fail" },
+        if ok { "240 live frames · two strict disk hits · fallback, cancellation and invalidation" }
+        else { "Missing or invalid program cache measurements" },data)
+}
+
+test "a timing sample without a confirmed archive hit cannot pass the warm route" {
+    assert !valid_archive_route(parse(r#"{"ok":true,"mode":"warm","matched":true,"warmup":{"libraries":2}}"#),"warm")
+}

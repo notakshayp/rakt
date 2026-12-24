@@ -6,6 +6,13 @@ pub struct Renderer {
     pub queue:u64 = 0
     pub mesh:u64 = 0
     programs:ProgramCache = .{}
+    fallback_id:str = ""
+    warming:bool = false
+    warming_id:str = ""
+    warm_serial:u64 = 0
+    previous_slot:u64 = 0
+    audit:ProgramAudit = .{}
+    encounters:Vec<CompileAttempt> = []
     pub finish:u64 = 0
     pub compare:u64 = 0
     vertex_count:u64 = 0
@@ -40,6 +47,10 @@ pub struct Renderer {
     scene_mode:bool = false
     scene_window:u64 = 0
     mask_cutoff:u8 = 0
+    mask_bytes:u64 = 0
+    materials:SceneBindings = .{}
+    spare_mirror:Surface = .{}
+    spare_light:Surface = .{}
 }
 
 @derive(Copy)
@@ -95,6 +106,9 @@ pub fn shutdown_indexed(mut g:Renderer) -> ShutdownReport needs { Cocoa } {
     release_watch(g.display.front)
     release_watch(g.display.back)
     release_surface(g.spare)
+    release_surface(g.spare_mirror)
+    release_surface(g.spare_light)
+    release_bindings(g.materials)
     release_transfer(g.pending_atlas)
     drop_object(g.transfer_queue)
     release_surface(g.main)
@@ -251,6 +265,7 @@ pub fn upload_opacity(mut g:Renderer,mask:rakt.spatial.OpacityMask) -> str needs
     drop_object(g.opacity)
     g.opacity = replacement
     g.mask_cutoff = mask.cutoff
+    g.mask_bytes = mask.data.len()
     ""
 }
 
@@ -279,7 +294,7 @@ priv fn accepts_slots(g:Renderer,slots:u64) -> bool {
     true
 }
 
-priv fn atlas_target(g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64,shared:bool) -> Result<AtlasTransfer,str> needs { Cocoa } {
+priv fn atlas_target(g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64,shared:bool,color:bool) -> Result<AtlasTransfer,str> needs { Cocoa } {
     if g.device == 0 { return .Err("no_metal_device") }
     if g.pending_atlas.command != 0 { return .Err("atlas_busy") }
     if !rakt.spatial.valid_atlas(atlas) || first >= atlas.levels.len() { return .Err("invalid_atlas") }
@@ -300,7 +315,7 @@ priv fn atlas_target(g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64,shared
         return .Err("atlas_texture")
     }
     let t = AtlasTransfer {texture:next,first:first,bytes:atlas.data.len()-atlas.levels[first].offset}
-    if g.scene_mode {
+    if g.scene_mode && color {
         let records = scene_islands(atlas,first)
         t.slots = records.slots
         if !accepts_slots(g,t.slots) { drop_object(next); return .Err("cutout_in_use") }
@@ -322,9 +337,16 @@ priv fn publish_atlas(mut g:Renderer,t:AtlasTransfer) needs { Cocoa } {
 /// Replace a resident RGBA8 chain with a contiguous suffix of cooked levels.
 /// Texture level zero corresponds to first. Never bind uninitialized levels.
 pub fn upload_atlas(mut g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64) -> str needs { Cocoa } {
-    let target = atlas_target(g,atlas,first,true)
+    if g.materials.count != 0 { return "scene_materials_bound" }
+    let target = atlas_target(g,atlas,first,true,true)
     if target is .Err(error) { return error.clone() }
     let .Ok(t) = target else { return "atlas_texture" }
+    fill_atlas(t,atlas,first)
+    publish_atlas(mut g,t)
+    ""
+}
+
+priv fn fill_atlas(t:AtlasTransfer,atlas:rakt.spatial.TextureAtlas,first:u64) needs { Cocoa } {
     let data = atlas.data.view_of()
     let put = Cocoa.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
     for i in first..atlas.levels.len() {
@@ -336,13 +358,13 @@ pub fn upload_atlas(mut g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64) ->
             Cocoa.write_row(t.texture,put,mut area,i-first,data[at..at+stride])
         }
     }
-    publish_atlas(mut g,t)
-    ""
 }
 
 /// One BGRA8 color pass, reverse depth and a caller-owned shader.
 pub fn open_indexed(mut g:Renderer, shader:str) -> str needs { Cocoa } {
-    configure(mut g,shader,true)
+    let issue = configure(mut g,shader,true)
+    if issue.is_empty() { g.fallback_id = rakt.variants.source_id(shader) }
+    issue
 }
 
 pub fn install(mut g:Renderer, parent:u64) -> bool needs { Cocoa } {
@@ -414,6 +436,13 @@ priv fn geometry_encoder(g:Renderer,commands:u64,target:Surface,camera:u64) -> u
     if g.opacity != 0 { let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.opacity,0) }
     if g.atlas != 0 { let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.atlas,1) }
     if g.island_table != 0 { let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),g.island_table,0,2) }
+    if g.scene_mode {
+        // Legacy draws leave the new slots unused but still bind valid resources.
+        let rough = if g.materials.count == 0 { g.atlas } else { g.materials.rough }
+        let table = if g.materials.count == 0 { camera } else { g.materials.table }
+        let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),rough,2)
+        let _ = Cocoa.three(e,Cocoa.sel(c"setFragmentBuffer:offset:atIndex:"),table,0,0)
+    }
     e
 }
 
@@ -489,6 +518,14 @@ priv fn track(mut g:Renderer,f:Flight) {
     let used = g.main
     g.main = g.spare
     g.spare = used
+    if g.scene_mode {
+        let mirror = g.mirror
+        let light = g.light
+        g.mirror = g.spare_mirror
+        g.light = g.spare_light
+        g.spare_mirror = mirror
+        g.spare_light = light
+    }
 }
 
 priv fn retire(mut g:Renderer,status:u64,start:f64,end:f64) -> Completion {
@@ -525,6 +562,7 @@ priv fn ensure_depth(mut g:Renderer,width:u64,height:u64) -> str needs { Cocoa }
 }
 
 priv fn draw_indexed(mut g:Renderer,cam:rakt.spatial.Camera,t:f64,target:u64,drawable:u64,id:u64) -> str needs { Cocoa } {
+    g.audit.started = true
     if g.finish != 0 || g.mesh == 0 || g.fixed_count == 0 { return "mesh_not_ready" }
     if target == 0 { return "no_target" }
     let width = Cocoa.send(target,Cocoa.sel(c"width"))
@@ -819,6 +857,42 @@ test "validate triangle count and indices before GPU upload" {
 /// Programs must use the fallback's indexed ABI and attachment formats.
 pub struct Program { pub key:rakt.variants.Key, pub source:str }
 
+/// Lifetime counters survive cache replacements. A synchronous compilation
+/// after the first indexed draw is an unexpected encounter. Selection and
+/// the declared asynchronous warmup path never compile on that thread.
+@derive(Copy,std.Json)
+pub struct ProgramAudit {
+    pub started:bool = false
+    pub unexpected:u64 = 0
+    pub last_compile:Option<rakt.variants.Key> = .None
+    pub misses:u64 = 0
+    pub last_missing:Option<rakt.variants.Key> = .None
+    pub deferred:u64 = 0
+}
+
+pub fn program_audit(g:Renderer) -> ProgramAudit { g.audit }
+
+@derive(Copy,std.Json)
+pub struct CompileAttempt {
+    pub sequence:u64
+    pub build:u64
+    pub key:rakt.variants.Key
+}
+
+/// Retain the latest 64 attempts. Sequence numbers expose overwrites.
+pub fn unexpected_programs(g:Renderer) -> [CompileAttempt] from {g} {
+    g.encounters.view_of()
+}
+
+priv fn runtime_compile(mut g:Renderer,build:u64,key:rakt.variants.Key) {
+    if !g.audit.started { return }
+    let n = g.audit.unexpected
+    let entry = CompileAttempt {sequence:n+1,build:build,key:key}
+    if n < 64 { g.encounters.push(entry) } else { g.encounters[n%64] = entry }
+    g.audit.unexpected += 1
+    g.audit.last_compile = .Some(key)
+}
+
 priv struct ProgramCache {
     build:u64 = 0
     active:u64 = 0
@@ -859,11 +933,7 @@ priv fn indexed_program(device:u64,code:str) -> u64 needs { Cocoa } {
     pipeline(device,lib,true,true)
 }
 
-/// Load between routes on the renderer's owner thread. Reuse an exact
-/// manifest and source match. A failed replacement preserves the previous
-/// states, counters and active selection. The fallback belongs to open_indexed.
-pub fn warm_indexed(mut g:Renderer,m:rakt.variants.Manifest,programs:[Program]) -> Result<u64,str> needs { Cocoa } {
-    if g.device == 0 || g.mesh == 0 || g.finish != 0 { return .Err("indexed_required") }
+priv fn retained_programs(m:rakt.variants.Manifest,programs:[Program]) -> Result<Vec<u64>,str> {
     if programs.len() > 65536 { return .Err("variant_count") }
     let keys:Vec<rakt.variants.Key> = []
     for entry in programs { keys.push(entry.key) }
@@ -871,22 +941,54 @@ pub fn warm_indexed(mut g:Renderer,m:rakt.variants.Manifest,programs:[Program]) 
     if planned is .Err(problem) { return .Err(problem.clone()) }
     let .Ok(plan) = planned else { return .Err("invalid_manifest") }
     let ids:Vec<u64> = []
-    let same = g.programs.build == m.build && g.programs.keys.len() == plan.keys.len()
     for i in 0..plan.keys.len() {
         let key = plan.keys[i]
         for j in 0..programs.len() {
             if programs[j].key != key { continue }
-            if same && (g.programs.keys[i] != key || g.programs.sources[i] != programs[j].source) { same = false }
             ids.push(j)
             break
         }
     }
-    if same {
+    .Ok(move ids)
+}
+
+priv fn same_programs(cache:ProgramCache,build:u64,programs:[Program],ids:Vec<u64>) -> bool {
+    if cache.build != build || cache.keys.len() != ids.len() { return false }
+    for i in 0..ids.len() {
+        let index = ids[i]
+        if cache.keys[i] != programs[index].key || cache.sources[i] != programs[index].source { return false }
+    }
+    true
+}
+
+priv fn retained_bytes(programs:[Program],ids:Vec<u64>,cap:rakt.variants.Limits) -> Option<u64> {
+    let bytes:u64 = 0
+    for i in ids {
+        let n = programs[i].source.len()
+        if !rakt.variants.source_fits(cap,bytes,n) { return .None }
+        bytes += n
+    }
+    .Some(bytes)
+}
+
+/// Load between routes on the renderer's owner thread. Reuse an exact
+/// manifest and source match. A failed replacement preserves the previous
+/// states, counters and active selection. The fallback belongs to open_indexed.
+pub fn warm_indexed(mut g:Renderer,m:rakt.variants.Manifest,programs:[Program]) -> Result<u64,str> needs { Cocoa } {
+    if g.device == 0 || g.mesh == 0 || g.finish != 0 { return .Err("indexed_required") }
+    if g.warming { return .Err("variant_busy") }
+    let retained = retained_programs(m,programs)
+    if retained is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(ids) = retained else { return .Err("invalid_manifest") }
+    let cap = rakt.variants.Limits {source_bytes:rakt.variants.PROGRAM_BYTES,disk_bytes:0}
+    if retained_bytes(programs,ids,cap) is .None { return .Err("source_budget") }
+    if same_programs(g.programs,m.build,programs,ids) {
         g.programs.active = 0
         return .Ok(0)
     }
     let next = ProgramCache {build:m.build}
     for index in ids {
+        if !programs[index].source.is_empty() { runtime_compile(mut g,m.build,programs[index].key) }
         let state = indexed_program(g.device,programs[index].source)
         if state == 0 {
             discard_programs(next)
@@ -904,10 +1006,19 @@ pub fn warm_indexed(mut g:Renderer,m:rakt.variants.Manifest,programs:[Program]) 
 /// No shader source, allocation or compilation in the draw-time lookup.
 /// A miss returns zero and selects the original fallback immediately.
 pub fn select_program(mut g:Renderer,build:u64,key:rakt.variants.Key) -> u64 {
+    if g.warming {
+        g.audit.deferred += 1
+        g.programs.active = 0
+        return 0
+    }
     let slot = rakt.variants.slot(build,g.programs.build,g.programs.keys.view_of(),key)
     g.programs.active = slot
     g.programs.requests += 1
-    if slot == 0 { g.programs.misses += 1 }
+    if slot == 0 {
+        g.programs.misses += 1
+        g.audit.misses += 1
+        g.audit.last_missing = .Some(key)
+    }
     slot
 }
 
@@ -953,7 +1064,7 @@ test "indexed queue shutdown preserves both IDs after a failed first draw" {
 }
 
 @derive(Copy)
-priv struct ChunkBuffers { vertices:u64 = 0, indices:u64 = 0, slots:u64 = 0 }
+priv struct ChunkBuffers { vertices:u64 = 0, indices:u64 = 0, slots:u64 = 0, materials:u64 = 0 }
 
 priv fn free_pair(b:ChunkBuffers) needs { Cocoa } {
     drop_object(b.vertices)
@@ -973,12 +1084,16 @@ pub fn upload_chunk(mut g:Renderer,data:rakt.spatial.Indexed,replace:Option<rakt
     if replace is .Some(h) && !rakt.spatial.chunk_exists(g.chunks,h) { return .Err("stale_chunk") }
     let .Some(layout) = rakt.spatial.chunk_layout(data) else { return .Err("invalid_indexed_mesh") }
     let slots:u64 = 0
+    let materials:u64 = 0
     if g.scene_mode {
         let .Some(refs) = rakt.spatial.cutout_slots(data) else { return .Err("mixed_cutout") }
         if (refs & g.island_slots) != refs { return .Err("unbound_cutout") }
         slots = refs
+        let .Some(ids) = rakt.spatial.scene_slots(data) else { return .Err("mixed_material") }
+        if !bound_materials(g.materials.count,ids) { return .Err("unbound_material") }
+        materials = ids
     }
-    let pair = ChunkBuffers {vertices:buffer(g.device,data.vertices),indices:buffer(g.device,data.indices),slots:slots}
+    let pair = ChunkBuffers {vertices:buffer(g.device,data.vertices),indices:buffer(g.device,data.indices),slots:slots,materials:materials}
     if pair.vertices == 0 || pair.indices == 0 {
         free_pair(pair)
         return .Err("mesh_buffer")
@@ -1017,6 +1132,8 @@ priv fn chunk_record(pass:rakt.spatial.ChunkPass,seconds:f64,water:f64) -> std.b
 pub struct ChunkFrame {
     pub draws:Vec<rakt.spatial.ChunkDraw>
     pub png:std.bytes.Bytes
+    pub gpu:Option<rakt.timing.GpuSpan> = .None
+    pub drawable_wait_ns:Option<u64> = .None
 }
 
 priv fn encode_chunks(g:Renderer,cmd:u64,frame:Surface,camera:u64,pass:rakt.spatial.ChunkPass) -> bool needs { Cocoa } {
@@ -1033,7 +1150,7 @@ priv fn encode_chunks(g:Renderer,cmd:u64,frame:Surface,camera:u64,pass:rakt.spat
     true
 }
 
-priv fn submit_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64,target:u64,drawable:u64) -> Result<ChunkFrame,str> needs { Cocoa } {
+priv fn submit_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64,target:u64,drawable:u64,readback:bool,wait:Option<u64>) -> Result<ChunkFrame,str> needs { Cocoa } {
     if g.mesh == 0 || g.finish != 0 { return .Err("indexed_required") }
     if target == 0 { return .Err("no_target") }
     let width = view.lens.width
@@ -1055,9 +1172,17 @@ priv fn submit_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64,tar
     if !encode_chunks(g,cmd,frame,camera,pass) { return .Err("draw_encoder") }
     let error = submit(mut g,cmd,drawable)
     if !error.is_empty() { return .Err(move error) }
-    let png = if drawable == 0 { bgra_png(target,width,height) } else { std.bytes.Bytes.new() }
-    if drawable == 0 && png.len() == 0 { return .Err("chunk_readback") }
-    .Ok(.{draws:move pass.draws,png:move png})
+    let gpu:Option<rakt.timing.GpuSpan> = .None
+    if g.profile {
+        let a = Cocoa.seconds(cmd,Cocoa.sel(c"GPUStartTime"))
+        let b = Cocoa.seconds(cmd,Cocoa.sel(c"GPUEndTime"))
+        if a > 0.0 && b > a {
+            gpu = .Some(.{start_ns:(a*1000000000.0).to_u64(),end_ns:(b*1000000000.0).to_u64()})
+        }
+    }
+    let png = if readback { bgra_png(target,width,height) } else { std.bytes.Bytes.new() }
+    if readback && png.len() == 0 { return .Err("chunk_readback") }
+    .Ok(.{draws:move pass.draws,png:move png,gpu:gpu,drawable_wait_ns:wait})
 }
 
 // Chunk draws share the indexed depth targets. Check before acquiring a
@@ -1071,13 +1196,18 @@ priv fn chunk_admission(g:Renderer,view:rakt.spatial.ChunkView,capture:bool) -> 
     ""
 }
 
-/// Synchronous diagnostic pass. The visible list is rebuilt from all resident bounds.
-pub fn capture_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64) -> Result<ChunkFrame,str> needs { Cocoa } {
+/// Render a synchronous offscreen pass, rebuilding visibility from all
+/// resident bounds. Skip CPU transfer and PNG encoding for timing.
+pub fn offscreen_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64,readback:bool) -> Result<ChunkFrame,str> needs { Cocoa } {
     let error = chunk_admission(g,view,true)
     if !error.is_empty() { return .Err(move error) }
     let target = texture(g.device,80,view.lens.width,view.lens.height,true)
     defer drop_object(target)
-    submit_chunks(mut g,view,seconds,target,0)
+    submit_chunks(mut g,view,seconds,target,0,readback,.None)
+}
+
+pub fn capture_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64) -> Result<ChunkFrame,str> needs { Cocoa } {
+    offscreen_chunks(mut g,view,seconds,true)
 }
 
 /// Present on the installed layer using the same geometry pass, without readback.
@@ -1085,9 +1215,11 @@ pub fn present_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64) ->
     let error = chunk_admission(g,view,false)
     if !error.is_empty() { return .Err(move error) }
     let _ = Cocoa.one(g.view,Cocoa.sel(c"setHidden:"),0)
+    let before = if g.profile { Cocoa.host_seconds() } else { 0.0 }
     let drawable = Cocoa.send(g.layer,Cocoa.sel(c"nextDrawable"))
+    let wait:Option<u64> = if g.profile { .Some(((Cocoa.host_seconds()-before)*1000000000.0).to_u64()) } else { .None }
     if drawable == 0 { return .Err("drawable") }
-    submit_chunks(mut g,view,seconds,Cocoa.send(drawable,Cocoa.sel(c"texture")),drawable)
+    submit_chunks(mut g,view,seconds,Cocoa.send(drawable,Cocoa.sel(c"texture")),drawable,false,wait)
 }
 
 test "indexed queue blocks synchronous chunks until collection" {
@@ -1228,6 +1360,317 @@ test "display observation bounds drawable retention independently of command ret
     assert pop_watch(mut g.display).frame == 42 && g.display.front.frame == 0
 }
 
+/// A dedicated, single-writer directory for a single route. Bump compiler
+/// when changing the toolchain or other pipeline options between releases.
+pub struct ProgramArchive {
+    pub directory:str
+    pub compiler:u64
+    pub limits:rakt.variants.Limits
+}
+
+@derive(Copy,std.Json)
+pub struct Warmup {
+    pub source_bytes:u64 = 0
+    pub disk_bytes:u64 = 0
+    pub libraries:u64 = 0
+    pub archive_hits:u64 = 0
+    pub compiled:u64 = 0
+    pub rejected:bool = false
+    pub worker_ns:u64 = 0
+    pub background:bool = false
+}
+
+priv struct BuiltPrograms {
+    states:Vec<u64> = []
+    info:Warmup = .{}
+    error:str = ""
+}
+
+priv fn worker_drop(obj:u64) needs { ProgramMetal } {
+    let _ = ProgramMetal.send(obj,ProgramMetal.sel(c"release"))
+}
+
+priv fn worker_string(text:str) -> u64 needs { ProgramMetal } {
+    let s = ProgramMetal.send(ProgramMetal.cls(c"NSString"),ProgramMetal.sel(c"alloc"))
+    ProgramMetal.source(s,ProgramMetal.sel(c"initWithBytes:length:encoding:"),text,4)
+}
+
+priv fn file_url(path:str) -> u64 needs { ProgramMetal } {
+    let s = worker_string(path)
+    defer worker_drop(s)
+    if s == 0 { return 0 }
+    ProgramMetal.one(ProgramMetal.cls(c"NSURL"),ProgramMetal.sel(c"fileURLWithPath:"),s)
+}
+
+priv fn metal_archive(device:u64,path:str) -> u64 needs { ProgramMetal } {
+    let box = ProgramMetal.send(ProgramMetal.cls(c"MTLBinaryArchiveDescriptor"),ProgramMetal.sel(c"alloc"))
+    let desc = ProgramMetal.send(box,ProgramMetal.sel(c"init"))
+    defer worker_drop(desc)
+    if desc == 0 { return 0 }
+    if !path.is_empty() {
+        let url = file_url(path)
+        if url == 0 { return 0 }
+        let _ = ProgramMetal.one(desc,ProgramMetal.sel(c"setUrl:"),url)
+    }
+    ProgramMetal.two(device,ProgramMetal.sel(c"newBinaryArchiveWithDescriptor:error:"),desc,0)
+}
+
+priv fn program_descriptor(device:u64,code:str) -> u64 needs { ProgramMetal } {
+    if code.is_empty() { return 0 }
+    let text = worker_string(code)
+    defer worker_drop(text)
+    let lib = ProgramMetal.three(device,ProgramMetal.sel(c"newLibraryWithSource:options:error:"),text,0,0)
+    defer worker_drop(lib)
+    if lib == 0 { return 0 }
+    let v = worker_string("drawWorld")
+    let f = worker_string("recordSurface")
+    defer worker_drop(v)
+    defer worker_drop(f)
+    let vert = ProgramMetal.one(lib,ProgramMetal.sel(c"newFunctionWithName:"),v)
+    let frag = ProgramMetal.one(lib,ProgramMetal.sel(c"newFunctionWithName:"),f)
+    defer worker_drop(vert)
+    defer worker_drop(frag)
+    if vert == 0 || frag == 0 { return 0 }
+    let obj = ProgramMetal.send(ProgramMetal.cls(c"MTLRenderPipelineDescriptor"),ProgramMetal.sel(c"alloc"))
+    let d = ProgramMetal.send(obj,ProgramMetal.sel(c"init"))
+    let _ = ProgramMetal.one(d,ProgramMetal.sel(c"setVertexFunction:"),vert)
+    let _ = ProgramMetal.one(d,ProgramMetal.sel(c"setFragmentFunction:"),frag)
+    let colors = ProgramMetal.send(d,ProgramMetal.sel(c"colorAttachments"))
+    let first = ProgramMetal.one(colors,ProgramMetal.sel(c"objectAtIndexedSubscript:"),0)
+    let _ = ProgramMetal.one(first,ProgramMetal.sel(c"setPixelFormat:"),80)
+    let _ = ProgramMetal.one(d,ProgramMetal.sel(c"setDepthAttachmentPixelFormat:"),252)
+    d
+}
+
+/// MTLPipelineOptionFailOnBinaryArchiveMiss = 4. Count only strict hits.
+/// A stale archive cannot silently trigger a synchronous driver fallback.
+priv fn archived_state(device:u64,desc:u64,archive:u64) -> u64 needs { ProgramMetal } {
+    if archive == 0 { return 0 }
+    let list = ProgramMetal.one(ProgramMetal.cls(c"NSArray"),ProgramMetal.sel(c"arrayWithObject:"),archive)
+    let set = ProgramMetal.sel(c"setBinaryArchives:")
+    let _ = ProgramMetal.one(desc,set,list)
+    let sel = ProgramMetal.sel(c"newRenderPipelineStateWithDescriptor:options:reflection:error:")
+    let state = ProgramMetal.state(device,sel,desc,4,0,0)
+    let _ = ProgramMetal.one(desc,set,0)
+    state
+}
+
+priv fn archive_bytes(file:str,limits:rakt.variants.Limits) -> Vec<u8> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(file) ?? return []
+    if !(stat.kind is .File) || !rakt.variants.archive_fits(limits,stat.len) { return [] }
+    let data = std.sys.Fs.read(file) ?? return []
+    if data.len() != stat.len { return [] }
+    data
+}
+
+priv fn clear_piece(file:str) needs { std.sys.Fs } {
+    if std.sys.Fs.exists(file) ?? false { std.sys.Fs.remove(file) ?? return }
+}
+
+priv fn load_archive(device:u64,config:ProgramArchive,id:str,mut info:Warmup) -> u64 needs { ProgramMetal,std.sys.Fs } {
+    let bin = "${config.directory}/pipelines.bin"
+    let tag = "${config.directory}/pipelines.id"
+    if !(std.sys.Fs.exists(bin) ?? false) && !(std.sys.Fs.exists(tag) ?? false) { return 0 }
+    let data = archive_bytes(bin,config.limits)
+    let size = (std.sys.Fs.stat(tag) ?? { info.rejected = true; clear_piece(bin); return 0 }).len
+    if !data.is_empty() && size == rakt.variants.STAMP_BYTES {
+        let stamp = std.sys.Fs.read_text(tag) ?? ""
+        if stamp == rakt.variants.archive_stamp(id,data.view_of()) {
+            let archive = metal_archive(device,bin)
+            if archive != 0 {
+                info.disk_bytes = data.len()+size
+                return archive
+            }
+        }
+    }
+    info.rejected = true
+    clear_piece(tag)
+    clear_piece(bin)
+    0
+}
+
+/// Replace the fixed entry only after validating the size. Write its stamp
+/// last. A partial swap or corrupt file becomes a cold load on restart.
+priv fn save_archive(archive:u64,config:ProgramArchive,id:str) -> u64 needs { ProgramMetal,std.sys.Fs } {
+    let path = config.directory.clone()
+    std.sys.Fs.make_dir_all(path) ?? return 0
+    let temp = "$path/pipelines.next"
+    clear_piece(temp)
+    defer clear_piece(temp)
+    let url = file_url(temp)
+    if url == 0 || ProgramMetal.flag(archive,ProgramMetal.sel(c"serializeToURL:error:"),url,0) == 0 { return 0 }
+    let data = archive_bytes(temp,config.limits)
+    if data.is_empty() { return 0 }
+    let stamp = rakt.variants.archive_stamp(id,data.view_of())
+    std.sys.Fs.rename(temp,"$path/pipelines.bin") ?? return 0
+    std.sys.Fs.write_atomic("$path/pipelines.id",stamp) ?? { clear_piece("$path/pipelines.bin"); return 0 }
+    data.len()+stamp.len()
+}
+
+priv fn compile_route(device:u64,config:ProgramArchive,id:str,sources:Vec<str>,mut built:BuiltPrograms)
+                   needs { ProgramMetal,std.sys.Fs } {
+    let pool = ProgramMetal.pool()
+    defer ProgramMetal.drain(pool)
+    let archive = load_archive(device,config,id,mut built.info)
+    defer worker_drop(archive)
+    let writing = archive == 0 && config.limits.disk_bytes > rakt.variants.STAMP_BYTES
+    let fresh = if writing { metal_archive(device,"") } else { 0u64 }
+    defer worker_drop(fresh)
+    let complete = fresh != 0
+    for code in sources {
+        let d = program_descriptor(device,code)
+        if d == 0 { built.error = "variant_library"; return }
+        defer worker_drop(d)
+        built.info.libraries += 1
+        let state = archived_state(device,d,archive)
+        if state != 0 {
+            built.info.archive_hits += 1
+        } else {
+            if archive != 0 { built.info.rejected = true }
+            if complete {
+                let add = ProgramMetal.sel(c"addRenderPipelineFunctionsWithDescriptor:error:")
+                complete = ProgramMetal.flag(fresh,add,d,0) != 0
+                if complete { state = archived_state(device,d,fresh) }
+            }
+            if state == 0 { state = ProgramMetal.two(device,ProgramMetal.sel(c"newRenderPipelineStateWithDescriptor:error:"),d,0) }
+            if state == 0 { built.error = "variant_pipeline"; return }
+            built.info.compiled += 1
+        }
+        built.states.push(state)
+    }
+    if archive != 0 && built.info.rejected {
+        clear_piece("${config.directory}/pipelines.id")
+        clear_piece("${config.directory}/pipelines.bin")
+        built.info.disk_bytes = 0
+    }
+    if complete && !sources.is_empty() { built.info.disk_bytes = save_archive(fresh,config,id) }
+}
+
+/// A request contains source and identity data only. The compiler worker
+/// obtains its own device reference and never borrows a renderer.
+pub struct ProgramRequest {
+    id:str
+    serial:u64
+    renderer:u64
+    target:rakt.variants.Target
+    config:ProgramArchive
+    owner:u64
+    keys:Vec<rakt.variants.Key>
+    sources:Vec<str>
+    bytes:u64
+}
+
+/// Each worker result must be consumed exactly once on the owner.
+pub linear struct PreparedPrograms {
+    id:str
+    serial:u64
+    result:BuiltPrograms
+}
+
+pub fn prepare_programs(request:ProgramRequest,ready:std.sync.WaitFlag)
+                    -> PreparedPrograms needs { ProgramMetal,std.sys.Fs,std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let result = BuiltPrograms {}
+    result.info.background = std.perf.thread_id() != request.owner
+    if !result.info.background {
+        // An immediate blocking join can execute an unstarted job inline.
+        // Refuse it before touching the compiler on the render thread.
+        result.error = "variant_owner"
+        ready.notify_all()
+        return .{id:request.id.clone(),serial:request.serial,result:move result}
+    }
+    let device = ProgramMetal.default_gpu()
+    if device == 0 || ProgramMetal.send(device,ProgramMetal.sel(c"registryID")) != request.target.device {
+        result.error = "archive_device"
+    } else { compile_route(device,request.config,request.id,request.sources,mut result) }
+    worker_drop(device)
+    result.info.source_bytes = request.bytes
+    result.info.worker_ns = std.sys.Clock.now()-start
+    ready.notify_all()
+    .{id:request.id.clone(),serial:request.serial,result:move result}
+}
+
+/// Plan on the owner. Run prepare_programs in a scoped PoolTasks fork
+/// while the main thread pumps events and draws the validated fallback.
+pub fn begin_programs(mut g:Renderer,m:rakt.variants.Manifest,programs:[Program],config:ProgramArchive)
+                -> Result<ProgramRequest,str> needs { Cocoa } {
+    if g.device == 0 || g.mesh == 0 || g.finish != 0 || g.fallback_id.is_empty() { return .Err("indexed_required") }
+    if g.warming { return .Err("variant_busy") }
+    if config.directory.is_empty() || config.compiler == 0 || config.limits.disk_bytes > rakt.variants.PROGRAM_BYTES ||
+       config.limits.source_bytes > rakt.variants.PROGRAM_BYTES { return .Err("archive_config") }
+    let retained = retained_programs(m,programs)
+    if retained is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(ids) = retained else { return .Err("invalid_manifest") }
+    let .Some(bytes) = retained_bytes(programs,ids,config.limits) else { return .Err("source_budget") }
+    let keys:Vec<rakt.variants.Key> = []
+    let sources:Vec<str> = []
+    for i in ids {
+        keys.push(programs[i].key)
+        sources.push(programs[i].source.clone())
+    }
+    let process = Cocoa.send(Cocoa.cls(c"NSProcessInfo"),Cocoa.sel(c"processInfo"))
+    let system = Cocoa.send(process,Cocoa.sel(c"operatingSystemVersionString"))
+    let target = rakt.variants.Target {device:Cocoa.send(g.device,Cocoa.sel(c"registryID")),compiler:config.compiler,
+        system:Cocoa.send(system,Cocoa.sel(c"hash")),build:m.build}
+    let .Some(id) = rakt.variants.archive_id(target,g.fallback_id,keys.view_of(),sources.view_of())
+        else { return .Err("archive_identity") }
+    g.previous_slot = g.programs.active
+    g.programs.active = 0
+    g.warming = true
+    g.warm_serial += 1
+    g.warming_id = id.clone()
+    .Ok(.{id:id.clone(),serial:g.warm_serial,renderer:g.mesh,target:target,config:config.clone(),owner:std.perf.thread_id(),
+        keys:move keys,sources:move sources,bytes:bytes})
+}
+
+pub fn cancel_programs(mut g:Renderer) {
+    if !g.warming { return }
+    g.warming = false
+    g.warming_id = ""
+    g.programs.active = g.previous_slot
+}
+
+/// Publish all states together. A cancelled request, device change or
+/// failed shader leaves the previous program cache intact.
+pub fn finish_programs(mut g:Renderer,move request:ProgramRequest,move prepared:PreparedPrograms)
+                -> Result<Warmup,str> needs { Cocoa } {
+    let PreparedPrograms {id,serial,result} = move prepared
+    if !g.warming || g.warming_id != request.id || request.id != id || request.owner != std.perf.thread_id() ||
+       g.warm_serial != serial || request.serial != serial || request.renderer != g.mesh {
+        for state in result.states { drop_object(state) }
+        return .Err("renderer_changed")
+    }
+    cancel_programs(mut g)
+    if !result.error.is_empty() {
+        for state in result.states { drop_object(state) }
+        return .Err(result.error.clone())
+    }
+    let ProgramRequest {id:_,serial:_,renderer:_,target,config:_,owner:_,keys,sources,bytes:_} = move request
+    discard_programs(g.programs)
+    g.programs = .{build:target.build,keys:move keys,sources:move sources,states:move result.states}
+    .Ok(result.info)
+}
+
+test "a deferred selection cannot accidentally bind a stale program" {
+    let g = Renderer {}
+    let k = rakt.variants.Key {material:3,pass_id:1}
+    g.programs.keys.push(k)
+    g.programs.build = 12
+    assert select_program(mut g,12,k) == 1
+    g.warming = true
+    assert select_program(mut g,12,k) == 0 && program_stats(g).active == 0
+    g.warming = false
+    assert select_program(mut g,13,k) == 0
+    let log = program_audit(g)
+    assert log.deferred == 1 && log.misses == 1 && log.last_missing == .Some(k) && log.unexpected == 0
+    runtime_compile(mut g,12,k)
+    assert unexpected_programs(g).is_empty()
+    g.audit.started = true
+    for i in 0u64..65 { runtime_compile(mut g,i+1,k) }
+    assert unexpected_programs(g).len() == 64 && unexpected_programs(g)[0].sequence == 65
+    assert unexpected_programs(g)[1].build == 2 && g.audit.unexpected == 65
+}
+
 /// Four non-overlapping views share one color and depth target. The game
 /// shader applies the final NDC scale and translation from camera slot 1.
 pub struct SheetFrame {
@@ -1340,6 +1783,7 @@ pub struct AtlasReceipt {
 pub fn queue_atlas(mut g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64,
                    transfer_limit:u64,peak_limit:u64) -> str needs { Cocoa,std.sys.Clock } {
     let start = std.sys.Clock.now()
+    if g.materials.count != 0 { return "scene_materials_bound" }
     if g.device == 0 || g.atlas == 0 { return "atlas_fallback_required" }
     if g.pending_atlas.command != 0 { return "atlas_busy" }
     if first >= atlas.levels.len() || atlas.levels[first].offset > atlas.data.len() { return "invalid_atlas" }
@@ -1352,7 +1796,7 @@ pub fn queue_atlas(mut g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64,
     defer Cocoa.drain(pool)
     if g.transfer_queue == 0 { g.transfer_queue = Cocoa.send(g.device,Cocoa.sel(c"newCommandQueue")) }
     if g.transfer_queue == 0 { return "atlas_queue" }
-    let target = atlas_target(g,atlas,first,false)
+    let target = atlas_target(g,atlas,first,false,true)
     if target is .Err(why) { return why.clone() }
     let .Ok(t) = target else { return "atlas_texture" }
     let staging = Cocoa.upload(g.device,Cocoa.sel(c"newBufferWithBytes:length:options:"),atlas.data.view_of()[base..],0)

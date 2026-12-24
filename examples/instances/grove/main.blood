@@ -1,0 +1,119 @@
+namespace grove
+
+@derive(std.Json)
+priv struct Trial {
+    frames:u64 = 0
+    draws:u64 = 0
+    upload_bytes:u64 = 0
+    frame_p95_ns:u64 = 0
+    gpu_p95_us:u64 = 0
+    samples:Vec<u64> = []
+    device:Vec<u64> = []
+}
+
+priv fn observe(mut t:Trial,r:rakt.mac.InstanceReport) {
+    t.frames += 1
+    t.draws += r.draws
+    t.upload_bytes += r.control_bytes+r.row_bytes
+    t.samples.push(r.frame_ns)
+    t.device.push(r.gpu_us)
+}
+
+priv fn finish_trial(mut t:Trial) {
+    t.frame_p95_ns = rank95(t.samples.view_of())
+    t.gpu_p95_us = rank95(t.device.view_of())
+}
+
+priv fn trial(source:str,n:u64,dir:str) -> str needs { rakt.mac.Cocoa,rakt.mac.InstanceCommands,
+        std.sys.Clock,std.sys.Fs } {
+    let model = shapes()
+    let opened = rakt.mac.open_instances(source,model.view_of(),n,.{width:320,height:180},true)
+    if opened is .Err(reason) { return reason.clone() }
+    let .Ok(s) = opened else { return "device" }
+    defer rakt.mac.close_instances(mut s)
+    if !rakt.mac.has_indirect(s) { return "indirect_unavailable" }
+    if !plant(mut s.items,n) { return "device_plant" }
+    let geometry = rakt.mac.instance_geometry(s)
+    if geometry.live != 3 { return "geometry" }
+    let proofs:u64 = 0
+    let edit_bytes:u64 = 0
+    let before_edit:u32 = 0
+    for frame in 0u64..6 {
+        if frame == 3 && !edit(mut s.items,n) { return "device_edit" }
+        let view = lens(frame%3)
+        let .Ok(prepared) = rakt.instances.prepare(view,.{}) else { return "device_view" }
+        let picked = rakt.instances.select(s.items,prepared)
+        if !oracle(s.items,view,picked) { return "device_reference" }
+        let host = rakt.mac.render_instances(mut s,view,.{},false,true)
+        if host is .Err(e) { return e.clone() }
+        let .Ok(a) = host else { return "direct" }
+        let device = rakt.mac.render_instances(mut s,view,.{},true,true)
+        if device is .Err(e) { return e.clone() }
+        let .Ok(b) = device else { return "indirect" }
+        if a.report.draws != picked.draws || b.report.draws != 3 || !b.report.checked ||
+           b.report.row_bytes != 0 || a.png.view_of() != b.png.view_of() { return "device_mismatch_$frame" }
+        if frame == 0 {
+            if a.report.row_bytes != 48*n { return "initial_bytes" }
+            before_edit = std.hash.crc32(a.png.view_of())
+        }
+        if frame == 3 {
+            if std.hash.crc32(a.png.view_of()) == before_edit { return "unchanged_camera" }
+            edit_bytes = a.report.row_bytes
+            std.sys.Fs.write_atomic("$dir/direct-$n.png",a.png) ?? return "direct_image"
+            std.sys.Fs.write_atomic("$dir/indirect-$n.png",b.png) ?? return "indirect_image"
+        } else if frame != 0 && a.report.row_bytes != 0 { return "redundant_upload" }
+        proofs += 1
+    }
+    if edit_bytes != (if n == 1 { 48u64 } else { 144u64 }) { return "edit_bytes" }
+    let direct = Trial {}
+    let indirect = Trial {}
+    for i in 0u64..36 {
+        let view = lens(i%3)
+        for round in 0u64..2 {
+            let gpu = i%2 == round
+            let draw = rakt.mac.render_instances(mut s,view,.{},gpu,false)
+            if draw is .Err(reason) { return reason.clone() }
+            let .Ok(f) = draw else { return "device_frame" }
+            if f.report.gpu_us == 0 || f.report.row_bytes != 0 || f.report.indirect != gpu ||
+               f.report.checked || f.png.len() != 0 { return "timing" }
+            if gpu { observe(mut indirect,f.report) } else { observe(mut direct,f.report) }
+        }
+    }
+    finish_trial(mut direct)
+    finish_trial(mut indirect)
+    if rakt.mac.instance_geometry(s).uploaded_bytes != geometry.uploaded_bytes || indirect.draws != 108 {
+        return "geometry_motion"
+    }
+    let reserved = rakt.instances.indirect_bytes(n)
+    "{\"instances\":$n,\"matched\":$proofs,\"mesh_bytes\":${geometry.uploaded_bytes},\"initial_bytes\":${48*n},\"edit_bytes\":$edit_bytes,\"indirect_reserved\":$reserved,\"direct\":${std.json.encode(direct)},\"indirect\":${std.json.encode(indirect)}}"
+}
+
+priv fn sweep(source:str,dir:str) -> str needs { rakt.mac.Cocoa,rakt.mac.InstanceCommands,
+        std.sys.Clock,std.sys.Fs } {
+    let rows:Vec<str> = []
+    for n in [1u64,1000,100000] {
+        let result = trial(source,n,dir)
+        if !result.starts_with("{") { return result }
+        rows.push(move result)
+    }
+    "{\"ok\":true,\"backend\":\"metal\",\"pairs\":18,\"trials\":[${std.text.join(rows,",")}]}"
+}
+
+pub fn main() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    let .Some(bytes) = std.os.argv0_bytes() else { return 2 }
+    let bin = std.path.parent(bytes.to_str() ?? return 2) ?? return 2
+    let contents = std.path.parent(bin) ?? return 2
+    let app = std.path.parent(contents) ?? return 2
+    let base = std.path.parent(app) ?? return 2
+    let dir = "$base/grove-results"
+    std.sys.Fs.make_dir_all(dir) ?? return 3
+    let log = "$dir/instances.json"
+    std.sys.Fs.write_atomic(log,r#"{"ok":false,"error":"in_progress"}"#) ?? return 3
+    let source = std.sys.Fs.read_text("$contents/Resources/instances.metal") ?? return 3
+    let result = provide { rakt.mac.Cocoa,rakt.mac.InstanceCommands } { sweep(source,dir) }
+    let ok = result.starts_with("{")
+    let report = if ok { result.clone() } else { "{\"ok\":false,\"error\":${std.json.encode(result)}}" }
+    std.sys.Fs.write_atomic(log,report) ?? return 3
+    std.sys.Stdio.eprintln(report)
+    if ok { 0 } else { 1 }
+}
