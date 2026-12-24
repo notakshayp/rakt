@@ -1,0 +1,235 @@
+namespace rakt.timing
+
+/// Timestamps from a single completed command, on its own GPU clock.
+@derive(Copy,std.Json)
+pub struct GpuSpan { pub start_ns:u64, pub end_ns:u64 }
+
+@derive(Copy,std.Json)
+pub struct Upload {
+    pub object:u64
+    pub asset:u64
+    pub bytes:u64
+}
+
+@derive(std.Json)
+pub struct Candidate {
+    pub object:u64
+    pub asset:u64
+    pub indices:u64
+    /// None means drawn. Rejected candidates carry a reason and zero indices.
+    pub rejection:Option<str> = .None
+}
+
+/// Serial wall spans on the submitting thread. GPU execution and drawable
+/// acquisition are included in a synchronous span. Never sum all three.
+@derive(std.Json)
+pub struct Work {
+    pub name:str
+    pub start_ns:u64
+    pub duration_ns:u64
+    pub allocations:u64
+    pub heap_bytes:u64
+    pub gpu:Option<GpuSpan> = .None
+    pub drawable_wait_ns:Option<u64> = .None
+    pub upload:Option<Upload> = .None
+    pub candidates:Option<Vec<Candidate>> = .None
+}
+
+@derive(std.Json)
+pub struct FrameProfile {
+    pub frame:u64
+    pub tick:u64
+    pub camera:rakt.spatial.Camera
+    pub elapsed_ns:u64
+    pub peak_rss_bytes:Option<u64>
+    pub resident_bytes:Option<u64>
+    pub jobs:Vec<Work> = []
+}
+
+@derive(std.Json)
+pub struct Recording {
+    pub replay:str
+    pub seed:u64
+    pub frames:Vec<FrameProfile> = []
+}
+
+@derive(Copy)
+pub struct JobStart { when:u64 = 0, calls:u64 = 0, bytes:u64 = 0 }
+
+/// The disabled path does not sample the clock or counters. The outer frame
+/// clock belongs to the caller, so it can also measure an untraced run.
+pub fn start_job(enabled:bool) -> JobStart needs { std.sys.Clock } {
+    if !enabled { return .{} }
+    .{when:std.sys.Clock.now(),calls:std.perf.heap_allocs(),bytes:std.perf.heap_bytes()}
+}
+
+/// Capture before appending trace metadata. Counters measure cumulative
+/// Blood heap traffic, independently of live resident geometry or peak RSS.
+pub fn finish_job(start_ns:u64,mark:JobStart,name:str) -> Work needs { std.sys.Clock } {
+    let end = std.sys.Clock.now()
+    let calls = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    .{name:name.clone(),start_ns:mark.when-start_ns,duration_ns:end-mark.when,
+      allocations:calls-mark.calls,heap_bytes:bytes-mark.bytes}
+}
+
+pub fn trace_name(name:str) -> bool {
+    if name.is_empty() || name.len() > 48 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c < 97 || c > 122) && (c < 48 || c > 57) && c != 95 && c != 45 { return false }
+    }
+    true
+}
+
+priv fn valid_job(job:Work) -> bool {
+    if !trace_name(job.name) || (job.drawable_wait_ns ?? 0) > job.duration_ns { return false }
+    if job.gpu is .Some(g) && (g.start_ns == 0 || g.end_ns <= g.start_ns) { return false }
+    if job.upload is .Some(u) && (u.object == 0 || u.asset == 0 || u.bytes == 0) { return false }
+    if job.candidates is .Some(items) {
+        if items.len() > 4096 { return false }
+        for c in items {
+            if c.object == 0 || c.asset == 0 { return false }
+            if c.rejection is .Some(reason) {
+                if !trace_name(reason) || c.indices != 0 { return false }
+            } else if c.indices == 0 { return false }
+        }
+    }
+    true
+}
+
+pub fn valid_recording(r:Recording) -> bool {
+    if !trace_name(r.replay) || r.frames.is_empty() || r.frames.len() > 4096 { return false }
+    let last = 0u64
+    for f in r.frames {
+        if f.frame <= last || f.elapsed_ns == 0 || f.elapsed_ns > 3600000000000 ||
+           f.jobs.is_empty() || f.jobs.len() > 64 ||
+           !rakt.spatial.projection_valid(rakt.spatial.projection(f.camera,320,180)) { return false }
+        let end = 0u64
+        for i in 0..f.jobs.len() {
+            let j = f.jobs[i]
+            if j.start_ns < end || j.start_ns > f.elapsed_ns || j.duration_ns > f.elapsed_ns-j.start_ns ||
+               !valid_job(j) { return false }
+            for k in 0..i { if f.jobs[k].name == j.name { return false } }
+            end = j.start_ns+j.duration_ns
+        }
+        last = f.frame
+    }
+    true
+}
+
+pub struct Filter {
+    pub exclude_wait:bool = false
+    pub frame:Option<u64> = .None
+    pub baseline:Option<u64> = .None
+    pub tick:Option<u64> = .None
+    pub job:Option<str> = .None
+    pub object:Option<u64> = .None
+    pub asset:Option<u64> = .None
+}
+
+priv fn asset_match(q:Filter,object:u64,asset:u64) -> bool {
+    (q.object ?? object) == object && (q.asset ?? asset) == asset
+}
+
+priv fn matches_job(q:Filter,j:Work) -> bool {
+    if q.job is .Some(name) && name != j.name { return false }
+    if q.object is .None && q.asset is .None { return true }
+    if j.upload is .Some(u) && asset_match(q,u.object,u.asset) { return true }
+    if j.candidates is .Some(items) {
+        for c in items { if asset_match(q,c.object,c.asset) { return true } }
+    }
+    false
+}
+
+priv fn same_pose(a:FrameProfile,b:FrameProfile) -> bool {
+    let x = a.camera
+    let y = b.camera
+    a.tick == b.tick && x.eye.x == y.eye.x && x.eye.y == y.eye.y && x.eye.z == y.eye.z &&
+        x.yaw == y.yaw && x.pitch == y.pitch && x.near_m == y.near_m && x.focal_px == y.focal_px
+}
+
+@derive(std.Json)
+pub struct Selection {
+    pub frame:u64
+    pub job:str
+    pub wall_ns:u64
+    pub exclude_wait:bool
+    pub ranked_ns:u64
+    pub baseline:Option<u64>
+    pub baseline_wall_ns:Option<u64>
+    pub change_ns:Option<i64>
+    pub matches:u64 = 0
+}
+
+/// Return the longest matching job, or the largest signed wall-time change
+/// at a matched pose. An absent job has unknown cost and cannot be compared.
+/// The caller must validate the recording once before repeated lookups.
+pub fn select_job(r:Recording,q:Filter) -> Option<Selection> {
+    let base = 0u64
+    if q.baseline is .Some(id) {
+        while base < r.frames.len() && r.frames[base].frame != id { base += 1 }
+        if base == r.frames.len() { return .None }
+    }
+    let best = Selection {frame:0,job:"",wall_ns:0,exclude_wait:q.exclude_wait,ranked_ns:0,baseline:q.baseline,baseline_wall_ns:.None,change_ns:.None}
+    for f in r.frames {
+        if (q.frame ?? f.frame) != f.frame || (q.tick ?? f.tick) != f.tick || q.baseline == .Some(f.frame) { continue }
+        if q.baseline is .Some(_) && !same_pose(f,r.frames[base]) { continue }
+        for j in f.jobs {
+            if !matches_job(q,j) { continue }
+            let previous:Option<u64> = .None
+            let delta:Option<i64> = .None
+            let ranked = j.duration_ns-(if q.exclude_wait { j.drawable_wait_ns ?? 0 } else { 0 })
+            if q.baseline is .Some(_) {
+                for old in r.frames[base].jobs {
+                    if old.name == j.name && matches_job(q,old) {
+                        previous = .Some(old.duration_ns)
+                        let prior = old.duration_ns-(if q.exclude_wait { old.drawable_wait_ns ?? 0 } else { 0 })
+                        delta = .Some(ranked.to_i64()-prior.to_i64())
+                        break
+                    }
+                }
+                if previous is .None { continue }
+            }
+            best.matches += 1
+            if best.frame != 0 && (delta ?? ranked.to_i64()) <= (best.change_ns ?? best.ranked_ns.to_i64()) { continue }
+            best.frame = f.frame
+            best.job = j.name.clone()
+            best.wall_ns = j.duration_ns
+            best.ranked_ns = ranked
+            best.baseline_wall_ns = previous
+            best.change_ns = delta
+        }
+    }
+    if best.frame == 0 { return .None }
+    .Some(move best)
+}
+
+test "job comparisons require matched poses, aligned assets and one clock per job" {
+    let r = Recording {replay:"route",seed:5}
+    for i in 1u64..4 {
+        let jobs:Vec<Work> = [
+            .{name:"camera",start_ns:1,duration_ns:10,allocations:0,heap_bytes:0,drawable_wait_ns:.Some(5),
+              candidates:.Some([.{object:3,asset:5,indices:6},.{object:4,asset:8,indices:0,rejection:.Some("frustum")}])},
+            .{name:"stream",start_ns:11,duration_ns:i*2,allocations:1,heap_bytes:8,upload:.Some(.{object:3,asset:5,bytes:64})}
+        ]
+        r.frames.push(.{frame:i,tick:i/3,camera:.{eye:rakt.spatial.v(0.0,0.0,2.0)},elapsed_ns:20,peak_rss_bytes:.None,resident_bytes:.None,jobs:move jobs})
+    }
+    assert valid_recording(r)
+    let .Some(active) = select_job(r,.{exclude_wait:true}) else { assert false; return }
+    assert active.job == "stream" && active.ranked_ns == 6
+    let .Some(change) = select_job(r,.{baseline:.Some(1)}) else { assert false; return }
+    assert change.frame == 2 && change.job == "stream" && change.change_ns == .Some(2)
+    let .Some(negative) = select_job(r,.{frame:.Some(1),baseline:.Some(2),job:.Some("stream")}) else { assert false; return }
+    assert negative.change_ns == .Some(-2)
+    assert select_job(r,.{object:.Some(3),asset:.Some(8)}) is .None
+    assert select_job(r,.{object:.Some(4),asset:.Some(8)}) is .Some(_)
+    assert select_job(r,.{frame:.Some(3),baseline:.Some(1)}) is .None
+    r.frames[1].camera.pitch = 0.2
+    assert select_job(r,.{baseline:.Some(1)}) is .None
+    r.frames[2].jobs[1].start_ns = 5
+    assert !valid_recording(r)
+    r.frames[2].jobs[1].start_ns = 11
+    r.frames[2].jobs[0].gpu = .Some(.{start_ns:70,end_ns:1})
+    assert !valid_recording(r)
+}

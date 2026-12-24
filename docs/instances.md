@@ -77,4 +77,23 @@ open -n -W Grove.app
 cat grove-results/instances.json
 ```
 
-The device trial times 36 frames per mode per size in alternating order. It records command-buffer GPU durations in microseconds, blocking frame times in nanoseconds, draw counts and uploaded bytes, including per-view constants. The audit frames and initial geometry and row uploads are reported separately. Apple GPU execution and timing are pending. Portable results cannot establish an indirect speedup.
+The device trial times 36 frames per mode per size in alternating order. It records command-buffer GPU durations in microseconds, blocking frame times in nanoseconds, draw counts and uploaded bytes, including per-view constants. The audit frames and initial geometry and row uploads are reported separately.
+
+### Apple M5 sweep
+
+Blood 0.0.19 on Darwin arm64 ran the [combined desktop export](https://github.com/notakshayp/rakt/commit/f440e952a0d5e65a1ec993c77e005bb6d465d23e) with the same instance implementation, shaders and game. The 18 reference views agreed in both image bytes and selected membership. [Raw frame times and GPU samples](evidence/grove-metal/instances.json) cover 216 blocking frames. The table shows totals per 36 frames followed by p95. GPU time covers the command. Frame time includes the wait for completion.
+
+| Instances | Path | Draw calls | Uploaded B | GPU ms | Frame ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Direct | 24 | 3,840 | 0.974 | 1.476 |
+| 1 | Indirect | 108 | 12,672 | 1.583 | 2.705 |
+| 1,000 | Direct | 108 | 144,000 | 0.863 | 1.499 |
+| 1,000 | Indirect | 108 | 12,672 | 2.009 | 2.587 |
+| 100,000 | Direct | 108 | 14,060,352 | 4.763 | 6.675 |
+| 100,000 | Indirect | 108 | 12,672 | 21.386 | 22.239 |
+
+| 100,000 direct | 100,000 indirect |
+| --- | --- |
+| ![Direct](evidence/grove-metal/direct-100000.png) | ![Indirect](evidence/grove-metal/indirect-100000.png) |
+
+The largest population took a 4,800,000 B initial row upload and a 144 B edit. Indirect selection cut per-frame transfer traffic substantially at this size, but p95 frame time grew by 15.564 ms. Even for one instance this path issues the three possible draws each frame. Use direct submission by default for this fixture and profile the tradeoff on each target.
