@@ -61,6 +61,7 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | [Kiln transparency](transparency.md) | Track coverage, overdraw, weighted blend error and half-size smoke near a moving depth edge. Add Metal p95 and resource allocations with `--metal`. |
 | [Slab response](surfaces.md) | Wet one slab, compare filtered PBR samples, sliding and impact filter gains with its dry twin, then reload in a separate process. |
 | [Asset reload](assets.md) | Draw a skinned glTF banner, replace its texture, lose a binary reference and recover. Check dependent revisions, PCM and mip data, cooked fingerprints, resident bytes and reload latency. |
+| [Release bundles](bundles.md) | Compare two clean builds and a three-chunk offline patch. Interrupt and resume across processes, roll back and measure the first playable bytes, installation size, RSS and input latency. Add four actual readbacks with `--metal`. |
 | [3D physics](physics.md) | Replay 638 impacts, a swinging chain, stairs, slope and a moving platform at three fixed render rates and one jittered rate. Bound drift and penetration, check 12,800 rays and report nanoseconds. |
 | Games, physics and audio | [Last Light](last-light.md) must match the six poses and rescue at tick 390. Gate, Ember, Bell and Panorama replay recorded ticks. The suite also exercises contacts, bounce, audio and the intentionally broken bell. |
 | Camera and renderer | Five inspection passes, reference PNGs, a focus error, distinct pinhole and lens shots, and Watch and Takeover captures. |

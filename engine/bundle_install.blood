@@ -1,0 +1,196 @@
+namespace rakt.bundles
+
+@derive(std.Json)
+pub struct Delivery {
+    pub digest:str
+    pub manifest_bytes:u64
+    pub payload_bytes:u64 = 0
+    pub changed:Vec<u64> = []
+}
+
+priv fn present(entries:[Entry],chunk:str,core:bool) -> bool {
+    for e in entries { if e.chunk == chunk && (!core || e.group == 0) { return true } }
+    false
+}
+
+priv fn emit(folder:str,p:Package,old:[Entry]) -> Result<Delivery,str> needs { std.sys.Fs } {
+    if (std.sys.Fs.exists(folder) ?? true) || !valid(p.manifest) || p.data.len() != p.manifest.entries.len() {
+        return .Err("export")
+    }
+    let raw = std.json.encode(p.manifest)
+    let out = Delivery {digest:hash(raw),manifest_bytes:raw.len()}
+    for group in 0u64..4 { std.sys.Fs.make_dir_all("$folder/group-$group") ?? return .Err("directory") }
+    for i in 0..p.manifest.entries.len() {
+        let e = p.manifest.entries[i]
+        if e.owner != e.id || present(old,e.chunk,e.group == 0) { continue }
+        let data = p.data[i].view_of()
+        if data.len() != e.packed || hash(data) != e.chunk { return .Err("bad_chunk") }
+        std.sys.Fs.write_atomic("$folder/group-${e.group}/${e.chunk}.z",data) ?? return .Err("write")
+        out.payload_bytes += e.packed
+        out.changed.push(e.id)
+    }
+    std.sys.Fs.write_atomic("$folder/manifest.json",raw) ?? return .Err("manifest")
+    .Ok(move out)
+}
+
+pub fn full(folder:str,p:Package) -> Result<Delivery,str> needs { std.sys.Fs } { emit(folder,p,[]) }
+
+pub fn patch(folder:str,p:Package,prior:Manifest) -> Result<Delivery,str> needs { std.sys.Fs } {
+    if !valid(prior) || p.manifest.base != fingerprint(prior) ||
+       p.manifest.generation <= prior.generation { return .Err("base") }
+    emit(folder,p,prior.entries.view_of())
+}
+
+priv fn manifest(path:str,expected:str) -> Option<Manifest> needs { std.sys.Fs } {
+    if !key(expected) { return .None }
+    let raw = std.sys.Fs.read_regular_bounded(path,1048576) ?? return .None
+    if hash(raw.view_of()) != expected { return .None }
+    let m = std.json.decode<Manifest>(raw.to_str() ?? return .None) ?? return .None
+    if !valid(m) || fingerprint(m) != expected { return .None }
+    .Some(move m)
+}
+
+priv fn unpack(e:Entry,data:[u8]) -> Option<Vec<u8>> {
+    if data.len() != e.packed || hash(data) != e.chunk { return .None }
+    let decoded = std.compress.deflate.inflate_zlib(data,.{max_out:e.original}) ?? return .None
+    if decoded.len() != e.original || hash(decoded.view_of()) != e.raw_hash { return .None }
+    .Some(move decoded)
+}
+
+priv fn file(folder:str,e:Entry) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let payload = std.sys.Fs.read_regular_bounded("$folder/${e.chunk}.z",e.packed) ?? return .None
+    unpack(e,payload.view_of())
+}
+
+@derive(std.Json)
+priv struct Pointer { current:str, previous:str, core:bool }
+
+priv fn pointer(folder:str) -> Option<Pointer> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded("$folder/active.json",1024) ?? return .None
+    let p = std.json.decode<Pointer>(raw.to_str() ?? return .None) ?? return .None
+    if !key(p.current) || (!p.previous.is_empty() && !key(p.previous)) { return .None }
+    .Some(move p)
+}
+
+priv fn prior(folder:str,m:Manifest,core:bool) -> bool needs { std.sys.Fs } {
+    if m.base.is_empty() { return !(std.sys.Fs.exists("$folder/active.json") ?? true) }
+    let p = pointer(folder) ?? return false
+    if p.current != m.base || p.core != core { return false }
+    let old = manifest("$folder/${p.current}.json",p.current) ?? return false
+    old.generation < m.generation
+}
+
+@derive(Copy,std.Json)
+pub struct Progress {
+    pub copied:u64 = 0
+    pub bytes:u64 = 0
+    pub reused:u64 = 0
+    pub complete:bool = false
+}
+
+/// One writer per install directory. Resumption trusts no prior progress
+/// counter. Revalidate cached chunks under the same expansion limits.
+pub fn stage(folder:str,source:str,expected:str,core:bool,limit:u64) -> Result<Progress,str> needs { std.sys.Fs } {
+    let m = manifest("$source/manifest.json",expected) ?? return .Err("manifest")
+    std.sys.Fs.make_dir_all(folder) ?? return .Err("directory")
+    if !prior(folder,m,core) { return .Err("base") }
+    std.sys.Fs.write_atomic("$folder/$expected.json",std.json.encode(m)) ?? return .Err("write")
+    let progress = Progress {}
+    for e in m.entries {
+        if e.id != e.owner || (core && e.group != 0) { continue }
+        if file(folder,e) is .Some(_) { progress.reused += 1; continue }
+        if progress.copied >= limit { return .Ok(progress) }
+        let data = std.sys.Fs.read_regular_bounded("$source/group-${e.group}/${e.chunk}.z",e.packed) ?? return .Err("missing_chunk")
+        if unpack(e,data.view_of()) is .None { return .Err("bad_chunk") }
+        std.sys.Fs.write_atomic("$folder/${e.chunk}.z",data.view_of()) ?? return .Err("write")
+        progress.copied += 1
+        progress.bytes += e.packed
+    }
+    progress.complete = true
+    .Ok(progress)
+}
+
+priv fn complete(folder:str,m:Manifest,core:bool) -> bool needs { std.sys.Fs } {
+    for e in m.entries {
+        if e.id != e.owner || (core && e.group != 0) { continue }
+        if file(folder,e) is .None { return false }
+    }
+    true
+}
+
+priv fn select(folder:str,p:Pointer) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic("$folder/active.json",std.json.encode(p)) ?? return false
+    true
+}
+
+pub fn activate(folder:str,expected:str,core:bool) -> bool needs { std.sys.Fs } {
+    if !key(expected) { return false }
+    let m = manifest("$folder/$expected.json",expected) ?? return false
+    if !prior(folder,m,core) || !complete(folder,m,core) { return false }
+    select(folder,.{current:expected.clone(),previous:m.base.clone(),core:core})
+}
+
+pub fn rollback(folder:str) -> bool needs { std.sys.Fs } {
+    let p = pointer(folder) ?? return false
+    if p.previous.is_empty() { return false }
+    let m = manifest("$folder/${p.previous}.json",p.previous) ?? return false
+    if !complete(folder,m,p.core) { return false }
+    select(folder,.{current:p.previous.clone(),previous:p.current.clone(),core:p.core})
+}
+
+/// A read session pins one manifest even when a later process publishes.
+pub struct Installed { folder:str, core:bool, release:Manifest }
+
+pub fn open(folder:str) -> Option<Installed> needs { std.sys.Fs } {
+    let p = pointer(folder) ?? return .None
+    let m = manifest("$folder/${p.current}.json",p.current) ?? return .None
+    .Some(.{folder:folder.clone(),core:p.core,release:move m})
+}
+
+pub fn generation(v:Installed) -> u64 { v.release.generation }
+
+pub fn read(v:Installed,id:u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let i = locate(v.release,id) ?? return .None
+    let e = v.release.entries[i]
+    if v.core && e.group != 0 { return .None }
+    file(v.folder,e)
+}
+
+/// Logical file sizes in the active set, optionally including the rollback
+/// image. Count the atomic pointer once and shared payloads once.
+pub fn installed_bytes(folder:str,backup:bool) -> Option<u64> needs { std.sys.Fs } {
+    let p = pointer(folder) ?? return .None
+    let current = manifest("$folder/${p.current}.json",p.current) ?? return .None
+    let total = (std.sys.Fs.stat("$folder/active.json") ?? return .None).len
+    total += (std.sys.Fs.stat("$folder/${p.current}.json") ?? return .None).len
+    for e in current.entries {
+        if e.id != e.owner || (p.core && e.group != 0) { continue }
+        total += (std.sys.Fs.stat("$folder/${e.chunk}.z") ?? return .None).len
+    }
+    if backup && !p.previous.is_empty() {
+        let previous = manifest("$folder/${p.previous}.json",p.previous) ?? return .None
+        total += (std.sys.Fs.stat("$folder/${p.previous}.json") ?? return .None).len
+        for e in previous.entries {
+            if e.id != e.owner || (p.core && e.group != 0) { continue }
+            let shared = false
+            for now in current.entries {
+                if (!p.core || now.group == 0) && now.chunk == e.chunk { shared = true; break }
+            }
+            if !shared { total += (std.sys.Fs.stat("$folder/${e.chunk}.z") ?? return .None).len }
+        }
+    }
+    .Some(total)
+}
+
+test "reject an output size smaller than the payload even with a matching chunk digest" {
+    let raw = b"bounded decompression"
+    let wire = std.compress.deflate.deflate_zlib(raw)
+    let e = Entry {id:1,refs:[],group:0,root:1,parent:0,original:raw.len(),packed:wire.len(),
+        raw_hash:hash(raw),chunk:hash(wire.view_of()),owner:1}
+    assert unpack(e,wire.view_of()) is .Some(_)
+    e.original -= 1
+    assert unpack(e,wire.view_of()) is .None
+    e.original += 1
+    wire[0] = 0
+    assert unpack(e,wire.view_of()) is .None
+}
