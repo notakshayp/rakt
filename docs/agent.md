@@ -141,6 +141,12 @@ Read **World streaming** in the shared benchmark JSON. Compare `stream.last` wit
 
 Use the [rain path](runoff.md) to compare slow and fast digests, material gains, snow and ice depths, and the exact volume accumulated at each outlet. Inspect changes at ticks 13, 19, 31 and 117.
 
+## Inspect a multipass draw
+
+Use the [standalone Quay export](metal-consumer.md#reproduce-quay) to run `blood run quay.preflight` without a display. The three intentional errors name assets 601–603 and their missing map or invalid transform. Columns in `panels` are shadow, mirror and camera draws for the cards alone. A zero camera count with a nonzero mirror or shadow count is expected in the last four poses.
+
+Read `quay-results/scene.json` after the desktop test or the **Quay multipass on Metal** entry in the shared report. Match the blocking and queued rows by array position. For each queued row the corresponding `gpu_us` array entry belongs to the same frame. The four `encode_ns` values measure CPU work in shadow, mirror, camera and resolve order. The first two queued draws allocate the two target sets. Later poses replace geometry and material bindings with those sets still resident.
+
 ## Inspect mesh detail
 
 Call `detail_inspect` with `{"sample":{"pose":0,"instance":5400}}`. It replays the [10,000-sphere benchmark](detail.md) from its initial camera through the requested pose so the result includes the same history as the benchmark. It leaves any running session untouched. The pose range is 0–299 and the instance range is 0–9999.

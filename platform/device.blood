@@ -47,6 +47,10 @@ pub struct Renderer {
     scene_mode:bool = false
     scene_window:u64 = 0
     mask_cutoff:u8 = 0
+    mask_bytes:u64 = 0
+    materials:SceneBindings = .{}
+    spare_mirror:Surface = .{}
+    spare_light:Surface = .{}
 }
 
 @derive(Copy)
@@ -102,6 +106,9 @@ pub fn shutdown_indexed(mut g:Renderer) -> ShutdownReport needs { Cocoa } {
     release_watch(g.display.front)
     release_watch(g.display.back)
     release_surface(g.spare)
+    release_surface(g.spare_mirror)
+    release_surface(g.spare_light)
+    release_bindings(g.materials)
     release_transfer(g.pending_atlas)
     drop_object(g.transfer_queue)
     release_surface(g.main)
@@ -258,6 +265,7 @@ pub fn upload_opacity(mut g:Renderer,mask:rakt.spatial.OpacityMask) -> str needs
     drop_object(g.opacity)
     g.opacity = replacement
     g.mask_cutoff = mask.cutoff
+    g.mask_bytes = mask.data.len()
     ""
 }
 
@@ -286,7 +294,7 @@ priv fn accepts_slots(g:Renderer,slots:u64) -> bool {
     true
 }
 
-priv fn atlas_target(g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64,shared:bool) -> Result<AtlasTransfer,str> needs { Cocoa } {
+priv fn atlas_target(g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64,shared:bool,color:bool) -> Result<AtlasTransfer,str> needs { Cocoa } {
     if g.device == 0 { return .Err("no_metal_device") }
     if g.pending_atlas.command != 0 { return .Err("atlas_busy") }
     if !rakt.spatial.valid_atlas(atlas) || first >= atlas.levels.len() { return .Err("invalid_atlas") }
@@ -307,7 +315,7 @@ priv fn atlas_target(g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64,shared
         return .Err("atlas_texture")
     }
     let t = AtlasTransfer {texture:next,first:first,bytes:atlas.data.len()-atlas.levels[first].offset}
-    if g.scene_mode {
+    if g.scene_mode && color {
         let records = scene_islands(atlas,first)
         t.slots = records.slots
         if !accepts_slots(g,t.slots) { drop_object(next); return .Err("cutout_in_use") }
@@ -329,9 +337,16 @@ priv fn publish_atlas(mut g:Renderer,t:AtlasTransfer) needs { Cocoa } {
 /// Replace a resident RGBA8 chain with a contiguous suffix of cooked levels.
 /// Texture level zero corresponds to first. Never bind uninitialized levels.
 pub fn upload_atlas(mut g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64) -> str needs { Cocoa } {
-    let target = atlas_target(g,atlas,first,true)
+    if g.materials.count != 0 { return "scene_materials_bound" }
+    let target = atlas_target(g,atlas,first,true,true)
     if target is .Err(error) { return error.clone() }
     let .Ok(t) = target else { return "atlas_texture" }
+    fill_atlas(t,atlas,first)
+    publish_atlas(mut g,t)
+    ""
+}
+
+priv fn fill_atlas(t:AtlasTransfer,atlas:rakt.spatial.TextureAtlas,first:u64) needs { Cocoa } {
     let data = atlas.data.view_of()
     let put = Cocoa.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
     for i in first..atlas.levels.len() {
@@ -343,8 +358,6 @@ pub fn upload_atlas(mut g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64) ->
             Cocoa.write_row(t.texture,put,mut area,i-first,data[at..at+stride])
         }
     }
-    publish_atlas(mut g,t)
-    ""
 }
 
 /// One BGRA8 color pass, reverse depth and a caller-owned shader.
@@ -423,6 +436,13 @@ priv fn geometry_encoder(g:Renderer,commands:u64,target:Surface,camera:u64) -> u
     if g.opacity != 0 { let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.opacity,0) }
     if g.atlas != 0 { let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.atlas,1) }
     if g.island_table != 0 { let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),g.island_table,0,2) }
+    if g.scene_mode {
+        // Legacy draws leave the new slots unused but still bind valid resources.
+        let rough = if g.materials.count == 0 { g.atlas } else { g.materials.rough }
+        let table = if g.materials.count == 0 { camera } else { g.materials.table }
+        let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),rough,2)
+        let _ = Cocoa.three(e,Cocoa.sel(c"setFragmentBuffer:offset:atIndex:"),table,0,0)
+    }
     e
 }
 
@@ -498,6 +518,14 @@ priv fn track(mut g:Renderer,f:Flight) {
     let used = g.main
     g.main = g.spare
     g.spare = used
+    if g.scene_mode {
+        let mirror = g.mirror
+        let light = g.light
+        g.mirror = g.spare_mirror
+        g.light = g.spare_light
+        g.spare_mirror = mirror
+        g.spare_light = light
+    }
 }
 
 priv fn retire(mut g:Renderer,status:u64,start:f64,end:f64) -> Completion {
@@ -1036,7 +1064,7 @@ test "indexed queue shutdown preserves both IDs after a failed first draw" {
 }
 
 @derive(Copy)
-priv struct ChunkBuffers { vertices:u64 = 0, indices:u64 = 0, slots:u64 = 0 }
+priv struct ChunkBuffers { vertices:u64 = 0, indices:u64 = 0, slots:u64 = 0, materials:u64 = 0 }
 
 priv fn free_pair(b:ChunkBuffers) needs { Cocoa } {
     drop_object(b.vertices)
@@ -1056,12 +1084,16 @@ pub fn upload_chunk(mut g:Renderer,data:rakt.spatial.Indexed,replace:Option<rakt
     if replace is .Some(h) && !rakt.spatial.chunk_exists(g.chunks,h) { return .Err("stale_chunk") }
     let .Some(layout) = rakt.spatial.chunk_layout(data) else { return .Err("invalid_indexed_mesh") }
     let slots:u64 = 0
+    let materials:u64 = 0
     if g.scene_mode {
         let .Some(refs) = rakt.spatial.cutout_slots(data) else { return .Err("mixed_cutout") }
         if (refs & g.island_slots) != refs { return .Err("unbound_cutout") }
         slots = refs
+        let .Some(ids) = rakt.spatial.scene_slots(data) else { return .Err("mixed_material") }
+        if !bound_materials(g.materials.count,ids) { return .Err("unbound_material") }
+        materials = ids
     }
-    let pair = ChunkBuffers {vertices:buffer(g.device,data.vertices),indices:buffer(g.device,data.indices),slots:slots}
+    let pair = ChunkBuffers {vertices:buffer(g.device,data.vertices),indices:buffer(g.device,data.indices),slots:slots,materials:materials}
     if pair.vertices == 0 || pair.indices == 0 {
         free_pair(pair)
         return .Err("mesh_buffer")
@@ -1751,6 +1783,7 @@ pub struct AtlasReceipt {
 pub fn queue_atlas(mut g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64,
                    transfer_limit:u64,peak_limit:u64) -> str needs { Cocoa,std.sys.Clock } {
     let start = std.sys.Clock.now()
+    if g.materials.count != 0 { return "scene_materials_bound" }
     if g.device == 0 || g.atlas == 0 { return "atlas_fallback_required" }
     if g.pending_atlas.command != 0 { return "atlas_busy" }
     if first >= atlas.levels.len() || atlas.levels[first].offset > atlas.data.len() { return "invalid_atlas" }
@@ -1763,7 +1796,7 @@ pub fn queue_atlas(mut g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64,
     defer Cocoa.drain(pool)
     if g.transfer_queue == 0 { g.transfer_queue = Cocoa.send(g.device,Cocoa.sel(c"newCommandQueue")) }
     if g.transfer_queue == 0 { return "atlas_queue" }
-    let target = atlas_target(g,atlas,first,false)
+    let target = atlas_target(g,atlas,first,false,true)
     if target is .Err(why) { return why.clone() }
     let .Ok(t) = target else { return "atlas_texture" }
     let staging = Cocoa.upload(g.device,Cocoa.sel(c"newBufferWithBytes:length:options:"),atlas.data.view_of()[base..],0)
