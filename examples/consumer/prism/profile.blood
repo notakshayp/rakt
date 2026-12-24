@@ -1,0 +1,189 @@
+namespace prism
+
+/// The same five Prism objects, including the post that is visible only in
+/// the mirror. Replacing its buffer keeps the draw count and pixels fixed.
+priv fn padded_post() -> rakt.spatial.Indexed {
+    let post = box_mesh(view_boxes()[1])
+    let copy = box_mesh(view_boxes()[1])
+    for _ in 1u64..21846 { post.vertices.push_bytes(copy.vertices.view_of()) }
+    post
+}
+
+priv fn profile_view(round:u64,mirror:bool,expensive:bool) -> rakt.spatial.ChunkView {
+    let v = chunk_view(if mirror { 1 } else { 0 })
+    let camera = v.lens.camera
+    if round%2 == 1 { camera.eye.x += 0.01 }
+    let w:u64 = if mirror && expensive { 4096 } else { 320 }
+    v.lens = rakt.spatial.projection(camera,w,w*9/16)
+    v.lens.far_m = .Some(20.0)
+    v
+}
+
+priv fn profile_frame(round:u64,variant:u64) -> rakt.timing.FrameProfile {
+    .{frame:round*3+variant+1,tick:round%2,camera:profile_view(round,false,false).lens.camera,
+      elapsed_ns:0,peak_rss_bytes:.None,resident_bytes:.None}
+}
+
+priv fn record_upload(mut f:rakt.timing.FrameProfile,begin:u64,mark:rakt.timing.JobStart,
+                      before:u64,after:rakt.spatial.ChunkStats) needs { std.sys.Clock } {
+    let j = rakt.timing.finish_job(begin,mark,"upload")
+    j.upload = .Some(.{object:2,asset:102,bytes:after.uploaded_bytes-before})
+    f.resident_bytes = .Some(after.resident_bytes)
+    f.jobs.push(move j)
+}
+
+/// IDs are game bindings, not renderer slot numbers. The probe never
+/// retires a chunk, so the five serials equal the original box IDs.
+priv fn record_view(mut f:rakt.timing.FrameProfile,begin:u64,mark:rakt.timing.JobStart,
+                    mirror:bool,draws:[rakt.spatial.ChunkDraw],gpu:Option<rakt.timing.GpuSpan>,
+                    wait:Option<u64>) needs { std.sys.Clock } {
+    let j = rakt.timing.finish_job(begin,mark,if mirror { "reflection" } else { "camera" })
+    j.gpu = gpu
+    j.drawable_wait_ns = wait
+    let list:Vec<rakt.timing.Candidate> = []
+    for id in 1u64..6 {
+        let c = rakt.timing.Candidate {object:id,asset:id+100,indices:0}
+        for d in draws { if d.handle.serial == id { c.indices = d.indices } }
+        if c.indices == 0 {
+            c.rejection = .Some(if mirror { "outside_reflected_frustum" } else { "outside_camera_frustum" })
+        }
+        list.push(move c)
+    }
+    j.candidates = .Some(move list)
+    f.jobs.push(move j)
+}
+
+priv struct Trial {
+    on:Vec<u64> = []
+    off:Vec<u64> = []
+    peak:u64 = 0
+    winners:u64 = 0
+    wall_winners:u64 = 0
+    job_ns:Vec<Vec<u64>> = []
+    wait_ns:Vec<Option<u64>> = []
+    gpu:u64 = 0
+}
+
+priv struct ProfileRun {
+    samples:Vec<Trial> = [.{},.{},.{}]
+    saved:rakt.timing.Recording = .{replay:"prism-post",seed:0}
+}
+
+priv fn append_sample(mut run:ProfileRun,mut group:rakt.timing.Recording,move f:rakt.timing.FrameProfile,enabled:bool) -> bool {
+    let v = (f.frame-1)%3
+    if f.elapsed_ns == 0 { return false }
+    if !enabled {
+        run.samples[v].off.push(f.elapsed_ns)
+        return f.jobs.is_empty()
+    }
+    if f.jobs.len() != 3 || (f.peak_rss_bytes ?? 0) == 0 { return false }
+    let .Some(change) = f.jobs[0].upload else { return false }
+    if change.object != 2 || change.asset != 102 ||
+       change.bytes != (if v == 1 { 8389008 } else { 528 }) || f.resident_bytes != .Some(change.bytes+2112) { return false }
+    for i in 1u64..3 {
+        let .Some(items) = f.jobs[i].candidates else { return false }
+        if items.len() != 5 || items[1].object != 2 || items[1].asset != 102 ||
+           items[1].indices != (if i == 1 { 36 } else { 0 }) { return false }
+        if f.jobs[i].gpu is .Some(_) { run.samples[v].gpu += 1 }
+    }
+    run.samples[v].on.push(f.elapsed_ns)
+    run.samples[v].job_ns.push([f.jobs[0].duration_ns,f.jobs[1].duration_ns,f.jobs[2].duration_ns])
+    run.samples[v].wait_ns.push(f.jobs[2].drawable_wait_ns)
+    run.samples[v].peak = std.num.max<u64>(run.samples[v].peak,f.peak_rss_bytes ?? 0)
+    group.frames.push(move f)
+    true
+}
+
+/// Classify measured spans before inspecting the expected injected case.
+priv fn check_group(mut run:ProfileRun,group:rakt.timing.Recording) -> bool {
+    if group.frames.len() != 3 || !rakt.timing.valid_recording(group) { return false }
+    let base = group.frames[0].frame
+    for i in 1u64..3 {
+        let .Some(wall) = rakt.timing.select_job(group,.{frame:.Some(base+i),baseline:.Some(base)}) else { return false }
+        let .Some(pick) = rakt.timing.select_job(group,.{frame:.Some(base+i),baseline:.Some(base),exclude_wait:true}) else { return false }
+        let target = if i == 1 { "upload" } else { "reflection" }
+        if pick.job == target && (pick.change_ns ?? 0) > 0 { run.samples[i].winners += 1 }
+        if wall.job == target && (wall.change_ns ?? 0) > 0 { run.samples[i].wall_winners += 1 }
+    }
+    // Bound the saved timeline without sorting, filtering or re-numbering.
+    if base <= 4 {
+        for f in group.frames { run.saved.frames.push(f.clone()) }
+    }
+    true
+}
+
+priv fn trial_summary(trial:Trial) -> str {
+    let on = trial.on.clone()
+    let off = trial.off.clone()
+    on.sort()
+    off.sort()
+    let delta = on[49].to_i64()-off[49].to_i64()
+    "{\"on_ns\":{\"p50\":${on[49]},\"p95\":${on[94]},\"p99\":${on[98]},\"samples\":${std.json.encode(trial.on)}},\"off_ns\":{\"p50\":${off[49]},\"p95\":${off[94]},\"p99\":${off[98]},\"samples\":${std.json.encode(trial.off)}},\"delta_p50_ns\":$delta,\"peak_rss_bytes\":${trial.peak},\"gpu_spans\":${trial.gpu},\"attributed\":${trial.winners},\"raw_attributed\":${trial.wall_winners},\"job_ns\":${std.json.encode(trial.job_ns)},\"wait_ns\":${std.json.encode(trial.wait_ns)}}"
+}
+
+priv fn profile_report(run:ProfileRun,metal:bool) -> str {
+    let backend = if metal { "metal" } else { "cpu" }
+    for t in run.samples {
+        if t.on.len() != 100 || t.off.len() != 100 || t.gpu != (if metal { 200 } else { 0 }) { return "counts" }
+    }
+    let ok = run.samples[1].winners >= 90 && run.samples[2].winners >= 90
+    "{\"ok\":$ok,\"backend\":\"$backend\",\"baseline\":${trial_summary(run.samples[0])},\"upload\":${trial_summary(run.samples[1])},\"reflection\":${trial_summary(run.samples[2])},\"recording\":${std.json.encode(run.saved)}}"
+}
+
+priv fn cpu_profile(mut store:rakt.spatial.ChunkStore,post:rakt.spatial.ChunkHandle,mesh:rakt.spatial.Indexed,
+                    enabled:bool,round:u64,v:u64) -> Option<rakt.timing.FrameProfile> needs { std.sys.Clock } {
+    let f = profile_frame(round,v)
+    let before = rakt.spatial.chunk_stats(store).uploaded_bytes
+    let begin = std.sys.Clock.now()
+    let upload = rakt.timing.start_job(enabled)
+    let layout = rakt.spatial.chunk_layout(mesh) ?? return .None
+    let .Ok(key) = rakt.spatial.commit_chunk(mut store,layout,.Some(post)) else { return .None }
+    if key != post { return .None }
+    if enabled { record_upload(mut f,begin,upload,before,rakt.spatial.chunk_stats(store)) }
+    for mirror in [true,false] {
+        let view = profile_view(round,mirror,v == 2)
+        let mark = rakt.timing.start_job(enabled)
+        // Additional mirror queries are real CPU culls, with no device or simulated GPU stamps.
+        if mirror && v == 2 {
+            for _ in 0u64..255 {
+                let .Ok(repeat) = rakt.spatial.chunk_pass(store,view) else { return .None }
+                if repeat.draws.len() != 2 { return .None }
+            }
+        }
+        let .Ok(pass) = rakt.spatial.chunk_pass(store,view) else { return .None }
+        if enabled { record_view(mut f,begin,mark,mirror,pass.draws.view_of(),.None,.None) }
+    }
+    if enabled { f.peak_rss_bytes = std.perf.peak_rss_bytes() }
+    f.elapsed_ns = std.sys.Clock.now()-begin
+    .Some(move f)
+}
+
+pub fn trace() -> u8 needs { std.sys.Stdio,std.sys.Clock } {
+    provide { std.sys.SystemStdio,std.sys.Clock.Live } {
+        let store = rakt.spatial.ChunkStore {}
+        let keys:Vec<rakt.spatial.ChunkHandle> = []
+        for b in view_boxes() {
+            let layout = rakt.spatial.chunk_layout(box_mesh(b)) ?? return 1
+            let .Ok(h) = rakt.spatial.commit_chunk(mut store,layout,.None) else { return 1 }
+            keys.push(h)
+        }
+        let normal = box_mesh(view_boxes()[1])
+        let big = padded_post()
+        let run = ProfileRun {}
+        for round in 0u64..100 {
+            let group = rakt.timing.Recording {replay:"prism-post",seed:0}
+            for v in 0u64..3 {
+                for enabled in [round%2 == 0,round%2 != 0] {
+                    let f = if v == 1 { cpu_profile(mut store,keys[1],big,enabled,round,v) }
+                        else { cpu_profile(mut store,keys[1],normal,enabled,round,v) }
+                    let item = f ?? return 1
+                    if !append_sample(mut run,mut group,move item,enabled) { return 1 }
+                }
+            }
+            if !check_group(mut run,group) { return 1 }
+        }
+        let report = profile_report(run,false)
+        std.sys.Stdio.write_out("$report\n") ?? return 3
+        if report.starts_with(r#"{"ok":true"#) { 0 } else { 1 }
+    }
+}

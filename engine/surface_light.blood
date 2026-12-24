@@ -1,0 +1,138 @@
+namespace rakt.surface
+
+/// Shared color, tangent-space normal and ambient occlusion / roughness /
+/// metalness sheets. Bind once at load. All three use the same chart indices.
+pub struct Maps {
+    color:rakt.spatial.TextureAtlas
+    normals:rakt.spatial.TextureAtlas
+    orm:rakt.spatial.TextureAtlas
+}
+
+pub fn bind(move colors:rakt.spatial.TextureAtlas,move normals:rakt.spatial.TextureAtlas,
+            move orm:rakt.spatial.TextureAtlas) -> Option<Maps> {
+    if colors.plan.role != .Color || normals.plan.role != .Tangent || orm.plan.role != .Mask ||
+       colors.plan.space != .Srgb || normals.plan.space != .Linear || orm.plan.space != .Linear ||
+       colors.islands.len() != normals.islands.len() || colors.islands.len() != orm.islands.len() ||
+       colors.levels.len() != normals.levels.len() || colors.levels.len() != orm.levels.len() ||
+       !rakt.spatial.check_material(colors).is_empty() || !rakt.spatial.check_material(normals).is_empty() ||
+       !rakt.spatial.check_material(orm).is_empty() { return .None }
+    for i in 0..colors.islands.len() {
+        let a = colors.islands[i]
+        for b in [normals.islands[i],orm.islands[i]] {
+            if a.wrap != b.wrap || a.width != b.width || a.height != b.height { return .None }
+        }
+    }
+    .Some(.{color:move colors,normals:move normals,orm:move orm})
+}
+
+@derive(Copy)
+pub struct Sample {
+    pub albedo:rakt.spatial.Point
+    pub normal:rakt.spatial.Point
+    pub roughness:f64
+    pub metalness:f64
+    pub occlusion:f64
+    pub alpha:f64
+}
+
+priv fn clamp01(x:f64) -> f64 { std.f64.clamp(x,0.0,1.0) }
+
+priv fn normalized(x:rakt.spatial.Point) -> Option<rakt.spatial.Point> {
+    let d = x.x*x.x+x.y*x.y+x.z*x.z
+    if !std.f64.is_finite(d) || d < 0.0000000001 { return .None }
+    let k = 1.0/std.f64.sqrt(d)
+    .Some(.{x:x.x*k,y:x.y*k,z:x.z*k})
+}
+
+pub fn plain(c:Catalog,s:Local) -> Option<Sample> {
+    let m = lookup(c,s.surface) ?? return .None
+    if m.textured { return .None }
+    let p = resolve(c,s) ?? return .None
+    .Some(.{albedo:p.tint,normal:.{x:0.0,y:0.0,z:1.0},roughness:p.roughness,
+        metalness:p.metalness,occlusion:p.occlusion,alpha:p.opacity})
+}
+
+priv fn mix(a:f64,b:f64,t:f64) -> f64 { a+(b-a)*t }
+
+/// Explicit fractional LOD in texel octaves. The atlas handles the wrap,
+/// color conversion and mirrored tangent axes at each level.
+pub fn sample(c:Catalog,s:Local,maps:Maps,u:f64,v:f64,lod:f64) -> Option<Sample> {
+    let m = lookup(c,s.surface) ?? return .None
+    if !m.textured { return plain(c,s) }
+    if !std.f64.is_finite(lod) || maps.color.levels.is_empty() { return .None }
+    let p = resolve(c,s) ?? return .None
+    let last = maps.color.levels.len()-1
+    let level = std.f64.clamp(lod,0.0,last.to_f64())
+    let a = std.f64.floor(level).to_u64()
+    let b = std.num.min(a+1,last)
+    let t = level-a.to_f64()
+    let i = m.island
+    let x = rakt.spatial.atlas_sample(maps.color,i,a,u,v) ?? return .None
+    let y = rakt.spatial.atlas_sample(maps.color,i,b,u,v) ?? return .None
+    let h = rakt.spatial.atlas_normal(maps.normals,i,a,u,v) ?? return .None
+    let k = rakt.spatial.atlas_normal(maps.normals,i,b,u,v) ?? return .None
+    let q = rakt.spatial.atlas_sample(maps.orm,i,a,u,v) ?? return .None
+    let r = rakt.spatial.atlas_sample(maps.orm,i,b,u,v) ?? return .None
+    let n = normalized(.{x:mix(h.x,k.x,t),y:mix(h.y,k.y,t),z:mix(h.z,k.z,t)}) ?? return .None
+    .Some(.{albedo:.{x:p.tint.x*mix(x.r,y.r,t),y:p.tint.y*mix(x.g,y.g,t),z:p.tint.z*mix(x.b,y.b,t)},
+        normal:n,roughness:std.num.max(0.05,p.roughness*mix(q.g,r.g,t)),
+        metalness:p.metalness*mix(q.b,r.b,t),occlusion:p.occlusion*mix(q.r,r.r,t),
+        alpha:p.opacity*mix(x.a,y.a,t)})
+}
+
+priv fn dot3(a:rakt.spatial.Point,b:rakt.spatial.Point) -> f64 {
+    clamp01(a.x*b.x+a.y*b.y+a.z*b.z)
+}
+
+priv fn valid_light(c:rakt.spatial.Point) -> bool {
+    for k in [c.x,c.y,c.z] {
+        if !std.f64.is_finite(k) || k < 0.0 || k > 65504.0 { return false }
+    }
+    true
+}
+
+@derive(Copy)
+pub struct Light {
+    pub eye:rakt.spatial.Point
+    pub source:rakt.spatial.Point
+    pub radiance:rakt.spatial.Point
+    pub ambient:rakt.spatial.Point
+    pub behind:rakt.spatial.Point
+}
+
+priv fn band(s:Sample,reflectance:f64,light:f64,ambient:f64,behind:f64,cosine:f64,spec:f64,grazing:f64) -> f64 {
+    let f0 = mix(0.04,reflectance,s.metalness)
+    let f = mix(f0,1.0,grazing)
+    let diffuse = (1.0-f)*(1.0-s.metalness)*reflectance/3.141592653589793
+    let lit = light*cosine*(diffuse+spec*f)+ambient*s.occlusion*reflectance*(1.0-s.metalness)
+    mix(behind,lit,s.alpha)
+}
+
+/// Linear HDR output over an opaque background. Eye and source point away
+/// from the surface in the same tangent space as the sampled normal.
+pub fn shade(s:Sample,l:Light) -> Option<rakt.spatial.Point> {
+    if !valid_light(l.radiance) || !valid_light(l.ambient) || !valid_light(l.behind) ||
+       !valid_light(s.albedo) || s.roughness < 0.05 { return .None }
+    for k in [s.albedo.x,s.albedo.y,s.albedo.z,s.roughness,s.occlusion,s.metalness,s.alpha] {
+        if !std.f64.is_finite(k) || k < 0.0 || k > 1.0 { return .None }
+    }
+    let n = normalized(s.normal) ?? return .None
+    let v = normalized(l.eye) ?? return .None
+    let d = normalized(l.source) ?? return .None
+    let h = normalized(.{x:v.x+d.x,y:v.y+d.y,z:v.z+d.z}) ?? n
+    let nv = dot3(n,v)
+    let nl = dot3(n,d)
+    let nh = dot3(n,h)
+    let b = 1.0-dot3(v,h)
+    let a = s.roughness*s.roughness
+    let f = nh*nh*(a*a-1.0)+1.0
+    let ggx = a*a/(3.141592653589793*f*f)
+    let k = (s.roughness+1.0)*(s.roughness+1.0)/8.0
+    let visibility = 0.25/((nv*(1.0-k)+k)*(nl*(1.0-k)+k))
+    let spec = if nv > 0.0 { ggx*visibility } else { 0.0 }
+    let grazing = b*b*b*b*b
+    .Some(.{
+        x:band(s,s.albedo.x,l.radiance.x,l.ambient.x,l.behind.x,nl,spec,grazing),
+        y:band(s,s.albedo.y,l.radiance.y,l.ambient.y,l.behind.y,nl,spec,grazing),
+        z:band(s,s.albedo.z,l.radiance.z,l.ambient.z,l.behind.z,nl,spec,grazing)})
+}

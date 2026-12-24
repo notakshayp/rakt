@@ -1,0 +1,199 @@
+namespace rakt.acoustics
+
+pub const RATE:u64 = 24000
+pub const HISTORY:u64 = 4096
+const SPEED:f64 = 343.0
+
+@derive(Copy,std.Json)
+pub struct Motion { pub position:rakt.physics.V, pub velocity:rakt.physics.V = .{} }
+
+@derive(Copy,std.Json)
+pub struct Listener { pub motion:Motion, pub right:rakt.physics.V = .{x:1.0} }
+
+/// Finite two-sided rectangle. axis is the fixed coordinate (0, 1, 2).
+/// The other two components of half are positive half-extents in metres.
+@derive(Copy,std.Json)
+pub struct Panel {
+    pub axis:u64
+    pub center:rakt.physics.V
+    pub half:rakt.physics.V
+    pub material:rakt.surface.Local
+}
+
+@derive(Copy,std.Json)
+pub struct Room {
+    pub center:rakt.physics.V
+    pub half:rakt.physics.V
+    pub fade_m:f64
+    pub material:rakt.surface.Local
+}
+
+@derive(Copy)
+priv struct Wall { panel:Panel, amplitude:f64, absorption:f64 }
+
+@derive(Copy)
+priv struct Chamber { room:Room, amplitude:f64 }
+
+pub struct Geometry { walls:Vec<Wall> = [], chambers:Vec<Chamber> = [] }
+
+priv fn bounded(p:rakt.physics.V) -> bool {
+    std.f64.abs(p.x) <= 1000000.0 && std.f64.abs(p.y) <= 1000000.0 && std.f64.abs(p.z) <= 1000000.0
+}
+
+priv fn valid_motion(m:Motion) -> bool {
+    bounded(m.position) && bounded(m.velocity) && rakt.physics.length(m.velocity) < SPEED
+}
+
+priv fn coordinate(p:rakt.physics.V,axis:u64) -> f64 {
+    if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z }
+}
+
+/// Snapshot the resolved local coefficients once per environment revision.
+/// Rebuild after an edit to wetness, damage or a shared material.
+pub fn geometry(c:rakt.surface.Catalog,panels:[Panel],rooms:[Room]) -> Option<Geometry> {
+    if panels.len() > 128 || rooms.len() > 32 { return .None }
+    let g = Geometry {}
+    for p in panels {
+        if p.axis > 2 || !bounded(p.center) || !bounded(p.half) || coordinate(p.half,p.axis) != 0.0 ||
+           coordinate(p.half,(p.axis+1)%3) <= 0.0 || coordinate(p.half,(p.axis+2)%3) <= 0.0 { return .None }
+        for w in g.walls { if w.panel.material.instance == p.material.instance { return .None } }
+        let r = rakt.surface.resolve(c,p.material) ?? return .None
+        g.walls.push(.{panel:p,amplitude:r.gain*(1.0-r.absorption),absorption:r.absorption})
+    }
+    for room in rooms {
+        let h = room.half
+        if !bounded(room.center) || !bounded(h) ||
+           !(room.fade_m > 0.0 && room.fade_m <= std.num.min(h.x,std.num.min(h.y,h.z))) { return .None }
+        for other in g.chambers { if other.room.material.instance == room.material.instance { return .None } }
+        let r = rakt.surface.resolve(c,room.material) ?? return .None
+        g.chambers.push(.{room:room,amplitude:r.gain*(1.0-r.absorption)})
+    }
+    .Some(move g)
+}
+
+@derive(Copy,std.Json)
+pub struct Tap {
+    pub instance:u64 = 0
+    pub delay:u64 = 0
+    pub left:f64 = 0.0
+    pub right:f64 = 0.0
+}
+
+@derive(Copy,std.Json)
+pub struct Zone {
+    pub instance:u64 = 0
+    pub weight:f64 = 0.0
+    pub delay:u64 = 0
+    pub feedback:f64 = 0.0
+    pub wet:f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Response {
+    pub direct:Tap = .{}
+    pub reflected:Vec<Tap> = []
+    pub barriers:u64 = 0
+    pub smoothing:f64 = 0.0
+    pub ratio:f64 = 1.0
+    pub zone:Zone = .{}
+}
+
+priv fn delay(metres:f64) -> u64 {
+    std.num.min(HISTORY-1,(metres*RATE.to_f64()/SPEED+0.5).to_u64())
+}
+
+priv fn zone_at(g:Geometry,p:rakt.physics.V) -> Zone {
+    let zone = Zone {}
+    for c in g.chambers {
+        let r = c.room
+        let d = rakt.physics.sub(p,r.center)
+        let depth = std.num.min(r.half.x-std.f64.abs(d.x),
+            std.num.min(r.half.y-std.f64.abs(d.y),r.half.z-std.f64.abs(d.z)))
+        if depth <= 0.0 { continue }
+        let w = std.num.min(1.0,depth/r.fade_m)
+        if w <= zone.weight { continue }
+        zone.instance = r.material.instance
+        zone.weight = w
+        zone.delay = std.num.max(1u64,delay(2.0*(r.half.x+r.half.z)))
+        zone.feedback = 0.72*c.amplitude
+        zone.wet = 0.35*w*c.amplitude
+    }
+    zone
+}
+
+priv fn crossing(p:Panel,a:rakt.physics.V,b:rakt.physics.V) -> Option<rakt.physics.V> {
+    let span = rakt.physics.sub(b,a)
+    let denom = coordinate(span,p.axis)
+    if std.f64.abs(denom) < 0.00000001 { return .None }
+    let t = coordinate(rakt.physics.sub(p.center,a),p.axis)/denom
+    if t <= 0.000001 || t >= 0.999999 { return .None }
+    let hit = rakt.physics.add(a,rakt.physics.mul(span,t))
+    let local = rakt.physics.sub(hit,p.center)
+    for k in 0u64..3 {
+        if k != p.axis && std.f64.abs(coordinate(local,k)) > coordinate(p.half,k) { return .None }
+    }
+    .Some(hit)
+}
+
+priv fn clear(g:Geometry,a:rakt.physics.V,b:rakt.physics.V,skip:u64) -> bool {
+    for w in g.walls {
+        if w.panel.material.instance != skip && crossing(w.panel,a,b) is .Some(_) { return false }
+    }
+    true
+}
+
+priv fn locate(right:rakt.physics.V,delta:rakt.physics.V,metres:f64,amplitude:f64,id:u64) -> Tap {
+    let d = std.num.max(0.000001,rakt.physics.length(delta))
+    let p = std.num.clamp(rakt.physics.dot(right,delta)/d,-1.0,1.0)
+    let gain = amplitude/std.num.max(1.0,metres)
+    .{instance:id,delay:delay(metres),left:gain*std.f64.sqrt(0.5*(1.0-p)),right:gain*std.f64.sqrt(0.5*(1.0+p))}
+}
+
+priv fn reflect(p:Panel,point:rakt.physics.V) -> rakt.physics.V {
+    let image = point
+    if p.axis == 0 { image.x = 2.0*p.center.x-point.x }
+    else if p.axis == 1 { image.y = 2.0*p.center.y-point.y }
+    else { image.z = 2.0*p.center.z-point.z }
+    image
+}
+
+/// Sample a moving pair without consulting the render camera. Direct
+/// attenuation and the earliest eight single-bounce image paths are
+/// queryable without rendering any PCM.
+pub fn query(g:Geometry,l:Listener,s:Motion) -> Option<Response> {
+    if !valid_motion(l.motion) || !valid_motion(s) || !bounded(l.right) ||
+       std.f64.abs(rakt.physics.length(l.right)-1.0) > 0.000001 { return .None }
+    let ear = l.motion.position
+    let v = rakt.physics.sub(s.position,ear)
+    let d = rakt.physics.length(v)
+    let n = rakt.physics.mul(v,1.0/std.num.max(0.000001,d))
+    let ratio = (SPEED+rakt.physics.dot(l.motion.velocity,n))/(SPEED+rakt.physics.dot(s.velocity,n))
+    let r = Response {ratio:std.num.clamp(ratio,0.5,2.0),zone:zone_at(g,ear)}
+    let transmission = 1.0
+    for wall in g.walls {
+        let p = wall.panel
+        if crossing(p,ear,s.position) is .Some(_) {
+            r.barriers += 1
+            transmission *= 0.30*wall.amplitude
+            r.smoothing = std.num.max(r.smoothing,0.4+0.55*wall.absorption)
+            continue
+        }
+        let image = reflect(p,s.position)
+        let hit = crossing(p,ear,image) ?? continue
+        let id = p.material.instance
+        if !clear(g,ear,hit,id) || !clear(g,hit,s.position,id) { continue }
+        let path = rakt.physics.length(rakt.physics.sub(image,ear))
+        let tap = locate(l.right,rakt.physics.sub(hit,ear),path,0.65*wall.amplitude,id)
+        let i = r.reflected.len()
+        r.reflected.push(tap)
+        while i > 0 && r.reflected[i-1].delay > tap.delay {
+            let prior = r.reflected[i-1]
+            r.reflected[i] = prior
+            i -= 1
+        }
+        r.reflected[i] = tap
+        if r.reflected.len() > 8 { r.reflected.truncate(8) }
+    }
+    r.direct = locate(l.right,v,d,transmission,0)
+    .Some(move r)
+}

@@ -1,0 +1,99 @@
+# Indexed instances
+
+[Grove](../examples/instances/grove/forest.blood) shares three indexed tree meshes across a field of different transforms and materials. The camera, water reflection and reverse-facing light each select their own IDs and detail tiers. The game supplies placement rules, colors, views and geometry.
+
+## Store and edit
+
+1. Create a [`rakt.instances.Pool`](../engine/instance_buffer.blood) with `open_pool(capacity)`. The accepted range is 1 to 1,000,000. IDs are unique nonzero u64 values. An insertion beyond the limit returns `instance_overflow`, increments `stats(pool).overflow` and preserves existing entries.
+2. Use `insert`, `update` and `remove` with stable IDs. Removing a record can move the last slot into the hole. Hold IDs between frames. Resolve a slot only within the selection revision that produced it.
+3. Each instance has a position in metres, a yaw angle in radians, a uniform scale given by `radius` and a material word. All three meshes must fit the unit sphere. The packed center and radius use 1/256 m increments, with position components within ±512 m and radius from 1/256 through 64 m. The example interprets the material as RGB and the low byte of each vertex's surface word as brightness.
+4. `changes(pool,false)` returns contiguous dirty spans and 48 bytes per changed slot. These bytes carry quantized bounds, rotation and scale, both ID halves and material. Pass `true` for a full snapshot. After successful submission call `acknowledge(mut pool,revision)`. A stale acknowledgment fails and leaves edits pending. The Metal renderer performs its own acknowledgments.
+
+## Select a view
+
+Call [`prepare`](../engine/instance_selection.blood) with a `rakt.spatial.ChunkView` and medium and fine diameter thresholds. Use `select` to get three lists of slot and ID pairs and `direct` to encode the 16-byte members. The software path consumes these actual bytes through [`raster`](../engine/instance_raster.blood). Pass the current pool snapshot and a matching selection. The diagnostic raster supports integral multiples of 320 × 180 up to 1920 × 1080. It clips individual triangles against the near plane. Reflection and far-plane clipping are at instance granularity on the CPU.
+
+The [scene view contract](../engine/scene_passes.blood) supplies the three lenses. Visibility conservatively tests the axis-aligned cube of each instance against the [chunk frustum](visibility.md#resident-chunks). Normals are quantized to 1,024 steps and the plane offset expands outwards by a bound on the rounding error. The fixed-point representation makes CPU and compute decisions reproducible. Plane origins share the position limit. Projected diameter uses rounded focal pixels over axial depth. Near crossings use the finest tier. Grove sets thresholds of 4 and 20 pixels. Each view starts independently, without hysteresis.
+
+## Execute on Metal
+
+[Open the renderer](../platform/instances.blood) with the [instance shader](../platform/instances.metal), three meshes, capacity, target extent and the host's indirect capability preference. The renderer uploads one [resident chunk](../engine/chunks.blood) for each mesh. Edit the returned renderer's `items` pool in place. Keep that pool attached and let `render_instances` handle acknowledgments. Use `has_indirect` after initialization to choose the route. `close_instances` releases the compute pipeline, rows, membership buffer, targets, queue and chunks.
+
+[Render one view](../platform/instance_submission.blood) with `render_instances`. Direct mode performs CPU selection and one indexed instanced draw per nonempty tier. A missing compute pipeline or indirect buffer leaves the direct route available. An explicit indirect call on such a renderer returns `indirect_unavailable`. When combining this with the render graph, expose `has_indirect` as the target's indirect feature bit. A preferred request can use the direct fallback. Grove requires both routes for its device comparison.
+
+Indirect mode resets three 32-byte draw records and dispatches one compute thread per live row. Each visible thread atomically reserves at most one slot in its tier. The [Metal argument layout](https://developer.apple.com/documentation/metal/mtldrawindexedprimitivesindirectarguments) occupies the first five words of each record. The sixth is an overflow counter. The renderer issues three indexed indirect commands, including empty tiers. Each tier has space for every slot, so the GPU member buffer reserves `96 + 48 × capacity` bytes rounded up to 4,096. Rows separately reserve `48 × capacity` bytes. These limits exclude staging, mesh buffers, render targets, driver overhead and diagnostic readback.
+
+Audit mode blits the actual GPU arguments and members into a readback texture. It checks every stable ID, slot and assigned tier against the CPU reference, allowing arbitrary atomic append order. Duplicate, stale, missing and overflowing results fail. Six audited views per size cover all lenses before and after edits. Each also requires byte-identical direct and indirect PNGs. Grove rejects an unchanged camera image after the edits. Equal-depth overlapping surfaces can be order-sensitive, so the fixture uses separated trees.
+
+## Reproduce
+
+Use Blood 0.0.19 and run `blood run rakt.bench` from the committed checkout. The **Instance sweep** row includes the three CPU reports. To reproduce the separate game export run the following commands.
+
+```sh
+set -e
+stage=$(mktemp -d)
+git archive HEAD examples/instances examples/consumer/kit | tar -xf - -C "$stage"
+game="$stage/examples/instances"
+cp -R "$stage/examples/consumer/kit" "$game/kit"
+git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal platform/instances.blood platform/instance_submission.blood platform/instances.metal | tar -xf - -C "$game/kit"
+cd "$game"
+blood check
+blood test
+blood build grove.route -o grove-cpu
+for n in 1 1000 100000; do ./grove-cpu "$n"; done
+```
+
+Each run uses a fresh process and 36 frames. The game checks every selected stable ID and tier against independent floating-point box intersections for all three views before and after edits. Frame 18 changes slots 0, 1 and the last slot where present. It compares the patched buffer against a full rebuild. A camera move alone must leave every row clean. CPU p95 uses nearest rank and includes view preparation, visibility, membership packing, rasterization and the edit frame. The verification walk, rebuild and PNG writes are outside that timer. The draw counts describe direct and unbatched submission lists. CPU upload sizes are the actual packed payload lengths.
+
+## Portable results
+
+[Linux x86-64 run](https://github.com/notakshayp/rakt/actions/runs/51528065447/job/159247490828) at `e3eb420`, with [full CPU measurements](evidence/grove.json). Visible counts are camera, reflection and light, unchanged after the edits. The draw and membership payload totals span all 36 frames per size. Geometry added 1,800 bytes once per process. Each size rejected one attempted insertion beyond the configured capacity.
+
+| Instances | Visible per view | Batched / individual draws | Initial / edit bytes | Member bytes | Selection p95 (ms) | Frame p95 (ms) | Peak RSS (bytes) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 / 1 / 0 | 24 / 24 | 48 / 48 | 384 | 0.0017 | 0.206 | 4,751,360 |
+| 1,000 | 249 / 221 / 262 | 108 / 8,784 | 48,000 / 144 | 140,544 | 0.0159 | 0.282 | 4,882,432 |
+| 100,000 | 25,222 / 22,411 / 25,580 | 108 / 878,556 | 4,800,000 / 144 | 14,056,896 | 1.011 | 8.242 | 23,822,336 |
+
+These 320 × 180 CPU images capture the camera just after the edits. The foreground tree shifts right and turns coral.
+
+| 1 | 1,000 | 100,000 |
+| --- | --- | --- |
+| ![One tree](evidence/grove-1.png) | ![Sparse forest](evidence/grove-1000.png) | ![Dense forest](evidence/grove-100000.png) |
+
+## Apple silicon trial
+
+Run `blood run rakt.bench -- --metal` on an Apple silicon desktop. To run just Grove, continue from the exported game directory.
+
+```sh
+app=Grove.app/Contents
+mkdir -p "$app/MacOS" "$app/Resources"
+cp grove/Info.plist "$app"
+cp kit/platform/instances.metal "$app/Resources"
+blood build grove.main -o "$app/MacOS/grove"
+codesign --force --sign - Grove.app
+codesign --verify --strict Grove.app
+open -n -W Grove.app
+cat grove-results/instances.json
+```
+
+The device trial times 36 frames per mode per size in alternating order. It records command-buffer GPU durations in microseconds, blocking frame times in nanoseconds, draw counts and uploaded bytes, including per-view constants. The audit frames and initial geometry and row uploads are reported separately.
+
+### Apple M5 sweep
+
+Blood 0.0.19 on Darwin arm64 ran the [combined desktop export](https://github.com/notakshayp/rakt/commit/f440e952a0d5e65a1ec993c77e005bb6d465d23e) with the same instance implementation, shaders and game. The 18 reference views agreed in both image bytes and selected membership. [Raw frame times and GPU samples](evidence/grove-metal/instances.json) cover 216 blocking frames. The table shows totals per 36 frames followed by p95. GPU time covers the command. Frame time includes the wait for completion.
+
+| Instances | Path | Draw calls | Uploaded B | GPU ms | Frame ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Direct | 24 | 3,840 | 0.974 | 1.476 |
+| 1 | Indirect | 108 | 12,672 | 1.583 | 2.705 |
+| 1,000 | Direct | 108 | 144,000 | 0.863 | 1.499 |
+| 1,000 | Indirect | 108 | 12,672 | 2.009 | 2.587 |
+| 100,000 | Direct | 108 | 14,060,352 | 4.763 | 6.675 |
+| 100,000 | Indirect | 108 | 12,672 | 21.386 | 22.239 |
+
+| 100,000 direct | 100,000 indirect |
+| --- | --- |
+| ![Direct](evidence/grove-metal/direct-100000.png) | ![Indirect](evidence/grove-metal/indirect-100000.png) |
+
+The largest population took a 4,800,000 B initial row upload and a 144 B edit. Indirect selection cut per-frame transfer traffic substantially at this size, but p95 frame time grew by 15.564 ms. Even for one instance this path issues the three possible draws each frame. Use direct submission by default for this fixture and profile the tradeoff on each target.

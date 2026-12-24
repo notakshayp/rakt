@@ -118,3 +118,15 @@ The portable suite replays 48,552 positions from the same upload format
 at tick 10, including three planted errors. That proves packet addressing
 and the CPU reference path. Only a passing **Pose skinning on Metal** row
 establishes device execution. A skipped row leaves hardware validation open.
+
+### Apple M5 comparison
+
+[PoseSkin on the combined export](https://github.com/notakshayp/rakt/commit/f440e952a0d5e65a1ec993c77e005bb6d465d23e) with Blood 0.0.19 verified 72,828 vertex positions and rejected all three planted errors. The [raw report](evidence/pose-skin-m5.json) comes from the same packet implementation and diagnostic shader. Each cell gives one GPU duration in microseconds.
+
+| Rigs | Positions checked | Tick 10 | Tick 14 | Tick 23 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 252 | 125 | 396 | 167 |
+| 32 | 8,064 | 2,252 | 7,930 | 127 |
+| 256 | 64,512 | 12,314 | 7,806 | 15,161 |
+
+Timing varied across ticks, especially with 32 rigs. These three commands per size verify the skinning comparison. They do not measure sustained character rendering.
