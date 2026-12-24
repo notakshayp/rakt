@@ -154,3 +154,7 @@ Call `signal_inspect` with `{}` with or without a session. It replays the fixed 
 ## Inspect a local save
 
 Use the [Prism save probe](saves.md) in a fresh consumer export. After the interrupted writer exits, run `blood run prism.inspect_save -- prism-results/save-check 1` for a read-only JSON report. The file remains pending. Loading slot 1 still selects the published first generation.
+
+## Inspect a distant world
+
+Run the [two Prism processes](distant-cells.md) in order or read the `Distant cells` record in `out/benchmarks/report.json`. Compare `writer.trip` with `reader.trip`. Their digests cover regenerated entities and the persisted snapshot independently. The reader deliberately checks a different generator first. Its `fields.generator` refusal must preserve the empty host before the compatible restore. Inspect `writer.projection` for paired frame counts, visible samples, mismatches and worst motion error in millionths of a pixel.
