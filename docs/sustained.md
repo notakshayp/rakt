@@ -1,6 +1,6 @@
 # A controlled presentation trial
 
-This trial measures a foreground 720p Metal window running [Prism](../examples/consumer/prism/profile.blood) on a 16 GB M5 MacBook Air. Its small procedural island is a test of submission, presentation and telemetry. Use scene-specific trials for more expensive artwork. No device result follows from compiling the code.
+This trial measures a foreground 720p Metal window running [Prism](../examples/consumer/prism/air_trial.blood) on a 16 GB M5 MacBook Air. Its small procedural island is a test of submission, presentation and telemetry. Use scene-specific trials for more expensive artwork. No device result follows from compiling the code.
 
 ## Run
 
@@ -19,7 +19,7 @@ Each lap advances a horizontal collision ray through a crystal collider and move
 | 3–4 | 600 each | Reversed order | B then A |
 | 5 | 18,001 | Continuous traversal over 30 laps | B |
 
-The profile waits up to 30 seconds for keyboard focus after launch. A command may finish before its drawable has a display timestamp. When retiring the oldest of two outstanding frames, the sampler waits up to 100 ms for Metal to stamp it. This wait can limit throughput. Missing values stay missing. The sampler saves the raw observations when it cannot compute intervals. For the image comparison only, the app rebuilds the Metal layer with texture copies enabled.
+The profile waits up to 120 seconds for keyboard focus after launch. A command may finish before its drawable has a display timestamp. When retiring the oldest of two outstanding frames, the sampler waits up to 100 ms for Metal to stamp it. This wait can limit throughput. Missing values stay missing. The sampler saves the raw observations when it cannot compute intervals. For the image comparison only, the app rebuilds the Metal layer with texture copies enabled.
 
 The first delay starts at entry to the Blood game and includes setup and pipeline creation. It excludes launch services and the loader. OS and driver caches remain untouched. Later first delays start just before scheduling a pass. Passes share the pipeline, mesh, window and renderer. There is a gap for retirement and reporting between passes. The final pass must span at least 299 seconds of display timestamps.
 
