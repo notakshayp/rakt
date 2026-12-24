@@ -20,6 +20,10 @@ Each mutation takes the current expected_revision and a unique request_id of 1â€
 
 For shell clients run `./rakt session --json < fixtures/investigate.jsonl`. Output is one object per line. [Recorded responses](evidence/investigation.jsonl) pair the actual MCP results with their inputs. Agent errors in a session are per-request. The CLI exits 0 for completion, 1 for a failed scenario or replay, 2 for invalid use and 3 for I/O failure.
 
+## Check an optional extension
+
+Read the `Extension lifecycle` record in `out/benchmarks/report.json` after the portable suite. The [separate host](extensions.md) also prints the same diagnostic payload as one JSON line with `blood run extension_host.main`. Inspect `counts`, `values`, `errors` and `released`. The expected failed upgrade preserves the first two values at 10, then the accepted revision advances the next value to 15. After shutdown expect `closed` true, `active` zero and one cleanup per successful initialization. The agent server never executes a supplied module.
+
 ## Inspect a slow frame
 
 Use `./rakt trace FILE [FRAME]` with a [courtyard pacing report](platforms.md#courtyard-frame-pacing) on either CLI build. For [#54](https://github.com/notakshayp/rakt/issues/54) the query joins the raw columns before ranking. No window or running session is required.
