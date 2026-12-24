@@ -21,10 +21,13 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 
 | Check | Evidence and pass criteria |
 | --- | --- |
+| [Extension lifecycle](extensions.md) | Load an independent Blood component, reject incompatible and failed upgrades, verify the previous behavior, replace its revision and account for all four cleanups after shutdown. |
 | [Prism preflight](metal-consumer.md#check-assets-before-opening-metal) | Accept one masked asset and check seven ordered diagnostics across three other assets in the isolated SDK, without a GPU. |
 | [Texture atlas](mips.md) | Check 48,600 samples against an independent wrap reference and catch 144 leaks in the control. With Metal, require 96 matching diagnostic images, including coarse fallback with a zero-byte transfer budget. |
 | [Mip residency and traversal](mips.md#traversal-and-transfer-measurements) | Verify predictive loading and a zero-transfer teleport. On Metal, check 2,304,000 oblique, warped and mirrored samples across two sizes, preserve the previous binding during eight asynchronous uploads and require exact agreement after promotion. Record bytes, timings, peak rate and transition error. |
+| [Save recovery](saves.md) | Verify cancellation, a restart between stage and publication, corruption fallback and a v1 migration. Compare four events, v1 and v2 bytes and synchronous wall times in ns. |
 | [Prism visibility](visibility.md) | Compare the camera, two reflected views and a light using the same five boxes in the standalone SDK. The report includes each ordered ID list. |
+| [Headless bank survey](survey.md) | Compare 4,608 seeded poses with a clean generator. Require seven distinct findings, exact four-input replays twice each and a passing reflection probe from a separate process. Report elapsed ns. |
 | [Resident chunks](visibility.md#resident-chunks) | Rebuild 270 moving view lists with zero geometry uploads and replace 528 bytes. On Metal, match 40 pairs of ID and depth images against full draws. The camera-only control must lose content in both reflections and the light. |
 | [Scene plan and Prism scene](metal-consumer.md#render-a-scene-with-shadows-and-a-reflection) | Verify per-view selection and reject a budget one byte too small. On Metal, require nine byte-exact comparisons, three live presentations and unchanged geometry uploads across a resize. Record CPU encoding in ns and whole-command GPU duration in µs when available. |
 | [Prism display queue](metal-consumer.md#measure-the-live-frame-queue) | Four matched 30-second runs at 720p with Metal. Check presentation and input timing, queue depth, replacement counts, 24 image triplets and shutdown. |
@@ -150,3 +153,19 @@ Run `blood run prism.surface_route` in the [standalone export](visibility.md) or
 Call [`rakt.temporal.check_surfaces`](../engine/surface_check.blood) with two adjacent clean frames and the candidate at the second pose and jitter. Split at skips. The control supplies motion and previous depth so a broken candidate cannot hide a hole. The nearest reprojected opaque sample must match the control ID and expected previous depth within 5%. Each eligible pixel counts once, testing ID or opacity first, then relative depth error (here 1%), then absolute error per linear RGB channel (0.1). A value exactly at the tolerance passes. Use a different ID or zero opacity with finite positive depth for missing coverage.
 
 Treat `None` as insufficient evidence. Cuts, resizes, invalid buffers and zero stable samples cannot pass. These synthetic checks require matched controls and do not measure GPU speed, identify a wrong mip or detect repeated display frames.
+
+## Check texture detail, held images and camera jitter
+
+From the same standalone export run `blood run prism.route_faults`. The [moving fence](../examples/consumer/prism/route_faults.blood) uses 56 frames at 64 × 48 and the same 16-phase offset sequence. The test runs all 55 clean pairs before making three independent changes to frame 25. The `stable` array gives the number of eligible pixels per pair, starting with frames 0 and 1. Replay from `replay_from` through `frame` inclusive.
+
+| Change at frame 25 | Expected result for frames 24–25 |
+| --- | --- |
+| Report atlas mip 3 where the footprint selected 2 | One wrong mip at pixel 1,334 |
+| Copy every RGB channel from frame 24 while advancing the simulation | `repeated` is true |
+| Resample a quarter pixel away from the scheduled horizontal offset | `jitter` is true at a 0.1 px tolerance |
+
+Use [`check_route_pair`](../engine/route_check.blood) with two consecutive clean views and a candidate matching the second frame and tick. Supply camera pose, axial depth in metres, motion in pixels, offsets and optional presentation interval in microseconds. Record texture probes in increasing pixel order with the same asset, mesh tier, projected footprint and atlas level count. Levels are absolute, starting at zero. A fallback belongs in the clean control if intentional. A missing resident level or a different sampled level counts as a fault on a stable, matching opaque surface. Read `expected_probe` and `actual_probe` to inspect the first mismatch.
+
+The camera check reprojects stable control pixels through the measured pose and compares the maximum horizontal or vertical deviation to tolerance. Y increases upward. Exact RGB repetition counts only when a stable control pixel changed. A static scene can remain identical. Use the surface check above for holes, depth and brightness. A skip, cut into the target frame, invalid data, mismatched probes or no stable surfaces returns `None`. Zero comparable probes leaves mip selection unverified.
+
+This portable CPU fixture uses the atlas planner and synthetic frame metadata. Its mip probe represents a recorded sampling decision. It cannot verify hardware texture reads, clock accuracy, or repeats introduced by the display compositor.

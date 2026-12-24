@@ -1,0 +1,40 @@
+# Find and replay a defect in a seeded world
+
+The [survey API](../engine/survey.blood) inspects a bounded series of observations supplied by a game. It has no graphics, clock or file dependency. The [bank fixture](../examples/consumer/prism/survey.blood) is a separate Blood consumer with two paths over stepping stones and a post visible only in a reflection.
+
+## Reproduce
+
+Run `blood run rakt.bench` at the repository root with Blood 0.0.19. The **Headless bank survey** and **Bank replay** rows include the coverage, elapsed nanoseconds and a replay check. For raw JSON, use the [export instructions](visibility.md) through the change to the standalone directory, then run
+
+```sh
+blood run prism.survey_bank
+blood run prism.survey_case -- 45 2 37 6 2 7 3
+```
+
+The second command takes a seed, route, final tick and the reduced list of inputs. It reproduces a missing reflection on the lower plane. Look for state 6273 at x = −1759 mm, pass 1, object 2, `expected_visible=true`, `selected=false` and `introduced=16`. Change the first input to 8 to check rejection with exit code 2.
+
+The survey visits 24 seeds × 4 routes × 48 ticks, with 2,304 camera observations and 2,304 reflected observations. It compares a clean generator and a generator with seven asset defects at matched poses. The clean generator must produce zero findings. Each planted failure occurs on route 2 at tick 37. The reducer tries suffixes starting at tick 37, then 36, then 35 and 34. The game starts each replay from rest. It remembers its last four movement inputs and uses them to position the camera. Only the last attempt reproduces the entire observation. The test then repeats it twice.
+
+| Seed | What changes | Failure bit | Inputs at ticks 34–37 |
+| ---: | --- | ---: | --- |
+| 41 | Prop sits 80 mm above its support | 1 | 2 7 3 8 |
+| 42 | Adjacent tile edge is 7 mm higher | 2 | 3 8 4 9 |
+| 43 | Both lanes lose a crossing | 4 | 4 9 5 1 |
+| 44 | Missing collider under the probe | 8 | 5 1 6 2 |
+| 45 | Camera list used for the reflection | 16 | 6 2 7 3 |
+| 46 | Nine target layers exceed 700,000 bytes | 32 | 7 3 8 4 |
+| 47 | Required game marker is absent, code 701 | 64 | 8 4 9 5 |
+
+## Integrate a game
+
+1. Validate a `rakt.survey.Plan` with `size`. Use `visit` for each index. Seeds vary slowest, ticks fastest. The maximum is one million probes with up to 256 ticks per route. A zero dimension, overflow, exhausted index or excessive request returns `.None`.
+2. Record `Observation` for each probe. Supply the actual game input and state token plus camera position, yaw, pass, object, geometry gaps, reachability, collision, expected and selected visibility, resource use and an optional custom error code. Use fixed units and stable IDs across builds. Only submit complete observations. Generate the visibility reference independently of the optimized selection.
+3. Call `failures` with the tolerances and byte budget. More than one bit can be set. The threshold comparison is strict. Code zero means no custom violation. A nonzero code identifies a game-owned invariant. All custom codes share bit 64, so inspect the recorded code to distinguish them.
+4. Compare a saved observation from the previous build with a current one using `compare`. A key, input, camera, pass or object mismatch returns `.None`. Inspect the introduced and cleared masks. Keep previously failing samples as regression tests, including their generated inputs.
+5. Use `reduce` on a failing observation, get the first tick to try with `start`, replay the suffix from the same reset state and call `trial` with the resulting observation. Stop on the first match. Exhaustion without a match marks a failure to reproduce. This finds the shortest contiguous suffix ending at the recorded failure, with no assumption that increasing input length preserves a match.
+
+The fixture checks a small deterministic bank, a vertical probe through disjoint columns and a known camera range. It measures logical target bytes. It cannot certify arbitrary terrain, general collision accuracy, GPU rendering or physical device memory. Elapsed time spans the two generators, checks, reduction and repeats, excluding compilation, process startup and JSON output.
+
+## Recorded regression
+
+[Linux run on 817e080](https://github.com/notakshayp/rakt/actions/runs/51514209232/job/159202553944) completed 4,608 pose pairs, seven reductions and fourteen repeats in 17,012,243 ns. The independent replay process emitted state 6273 with the expected post missing. The consumer now holds that exact observation as a previous-build fixture. It checks every field against the replay, then compares the independent-list generator to that recording and requires only bit 16 to clear. The sweep time is one Linux runner sample.
