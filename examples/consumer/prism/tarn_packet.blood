@@ -1,0 +1,85 @@
+namespace prism
+
+/// Header per ray followed by sixteen linear source and optical depth rows.
+/// Front-to-back transfer and display mapping run on the GPU in the probe.
+/// The CPU computes density and illumination once for a fair comparison.
+priv struct TarnPacket {
+    mesh:rakt.spatial.Indexed
+    expected:Vec<u32>
+}
+
+priv fn tarn_packet(a:rakt.atmosphere.State,inside:bool,volume:bool) -> Option<TarnPacket> {
+    let data = rakt.spatial.Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+    let expected:Vec<u32> = []
+    let eye = tarn_lens(inside).eye
+    for k in 0u64..2304 {
+        let dir = tarn_ray(k)
+        let sky = rakt.atmosphere.sky(a,dir)
+        let code = if volume { a.exposure } else { -a.exposure }
+        rakt.spatial.append_world(mut data.vertices,sky,std.f32.to_bits(code.to_f32()))
+        for j in 0u64..16 {
+            let t = (j.to_f64()+0.5)*6.0
+            let p = rakt.spatial.v(eye.x+t*dir.x,eye.y+t*dir.y,eye.z+t*dir.z)
+            let b = rakt.atmosphere.layer(a,p,dir,6.0)
+            rakt.spatial.append_world(mut data.vertices,b.source,std.f32.to_bits(b.depth.to_f32()))
+        }
+        for j in 0u64..3 { data.indices.push_u32_le((17*k+j).to_u32()) }
+        let color = if volume { rakt.atmosphere.integrate(a,eye,dir,96.0,sky,0.5).color } else { sky }
+        let reference = rakt.lighting.tonemap(color,a.exposure) ?? return .None
+        expected.push(reference)
+    }
+    if !rakt.mac.valid_mesh(data) { return .None }
+    .Some(.{mesh:move data,expected:move expected})
+}
+
+priv fn tarn_error(a:u32,b:u32) -> u64 {
+    let e:u64 = 0
+    for n in [0u32,8,16] {
+        let x = ((a>>n)&255).to_u64()
+        let y = ((b>>n)&255).to_u64()
+        e = std.num.max(e,std.num.max(x,y)-std.num.min(x,y))
+    }
+    e
+}
+
+priv fn tarn_value(rows:[u8],at:u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(rows,at)).to_f64()
+}
+
+priv fn tarn_rgb(rows:[u8],at:u64) -> rakt.spatial.Point {
+    rakt.spatial.v(tarn_value(rows,at),tarn_value(rows,at+4),tarn_value(rows,at+8))
+}
+
+/// Decode the exact upload bytes on every portable run. Compare both
+/// control paths to the independent full-precision reference.
+priv fn tarn_packet_check(a:rakt.atmosphere.State,inside:bool) -> Option<u64> {
+    let count:u64 = 0
+    for volume in [false,true] {
+        let packet = tarn_packet(a,inside,volume) ?? return .None
+        let rows = packet.mesh.vertices.view_of()
+        let ids = packet.mesh.indices.view_of()
+        if rows.len() != 2304*17*16 || ids.len() != 2304*12 || packet.expected.len() != 2304 { return .None }
+        for k in 0u64..2304 {
+            for j in 0u64..3 {
+                if std.bytes.load_u32_le(ids,12*k+4*j).to_u64() != 17*k+j { return .None }
+            }
+            let at = 17*k*16
+            let sky = tarn_rgb(rows,at)
+            let exposure = tarn_value(rows,at+12)
+            if (exposure > 0.0) != volume { return .None }
+            let acc = rakt.atmosphere.Integral {}
+            if exposure > 0.0 {
+                for j in 1u64..17 {
+                    let row = at+j*16
+                    rakt.atmosphere.composite(mut acc,.{source:tarn_rgb(rows,row),depth:tarn_value(rows,row+12),shaft:0.0})
+                }
+            }
+            let rgb = rakt.spatial.v(acc.color.x+acc.transmission*sky.x,
+                acc.color.y+acc.transmission*sky.y,acc.color.z+acc.transmission*sky.z)
+            let code = rakt.lighting.tonemap(rgb,std.f64.abs(exposure)) ?? return .None
+            if tarn_error(code,packet.expected[k]) > 1 { return .None }
+            count += 1
+        }
+    }
+    .Some(count)
+}

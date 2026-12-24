@@ -129,6 +129,10 @@ Run [the independent cloth lab](flex.md) for the two budget reports. Compare the
 
 Use [look graphs](looks.md) in `./rakt session --json` or MCP. Call `look_inspect` with `{}`. Supply a complete version-one graph as `graph` to `look_preview` for a private plan. `look_edit` also takes a fresh request ID and the expected session revision. In a live `bell` or `silent` scene, `look_capture` with `{}` applies the stored look to one surface image with fresh history. Use `frame_capture` for the game view. The standalone Prism workshop owns files and accepts the same graph.
 
+## Check a game release
+
+Inspect **Standalone release** and **Standalone Apple Silicon** in the benchmark report. Compare `north.pin` and `south.pin` before reviewing the replay and resource digests. Check `sdk_drift`, `asset_drift` and the `platforms` array. A compiled app without a graphical launch has no measured Metal result. See [the clean export](standalone.md).
+
 ## Inspect an independent scene
 
 [Switchyard](entities.md) accepts one uppercase action per input byte in interactive mode. For a checked replay, run `./switchyard prism/switchyard.json RREEERRN` in the exported consumer. Inspect the JSON frames for sorted actors, local and world transforms, camera, tick and ordered lifecycle events.
@@ -144,6 +148,10 @@ Read **World streaming** in the shared benchmark JSON. Compare `stream.last` wit
 ## Inspect weather and tracks
 
 Use the [rain path](runoff.md) to compare slow and fast digests, material gains, snow and ice depths, and the exact volume accumulated at each outlet. Inspect changes at ticks 13, 19, 31 and 117.
+
+## Inspect the atmosphere
+
+Read the [Tarn replay](atmosphere.md) in valley and shelter pairs. Compare visibility, wind, listener gains, shaft radiance and projected shadow direction. Verify the camera and weather cuts before comparing temporal stability.
 
 ## Inspect a multipass draw
 
