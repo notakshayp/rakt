@@ -1,0 +1,103 @@
+namespace prism
+
+/// Three rows per test point. Follow all points with a shared palette of
+/// relative rotations and translations. Each palette index addresses a row.
+priv fn skin_packet(src:PoseSources,n:u64,tick:u64,control:bool) -> Option<rakt.spatial.Indexed> needs { std.sys.Clock } {
+    if n == 0 || n > 256 || tick == 0 || tick > 24 || src.packed.mesh.len() != 84 ||
+       src.packed.rest.len() != 15 { return .None }
+    let data = rakt.spatial.Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+    let palette = std.bytes.Bytes.new()
+    let trial = PoseTrial {rigs:n,hz:60}
+    for i in 0..n {
+        let a = crowd_runner(src,i) ?? return .None
+        for t in 1u64..(tick+1) {
+            if !crowd_tick(src,mut a,t,crowd_camera(n,t),mut trial) { return .None }
+        }
+        let pose = rakt.motion.render_pose(a.after,1.0) ?? return .None
+        let stance = a.current ?? return .None
+        let bones = stair_pose(src.packed.animation,mut pose,stance,tick == 10) ?? return .None
+        let rest = src.packed.rest.view_of()
+        let reference = rakt.motion.skin(rest,bones.view_of(),src.packed.mesh.view_of()) ?? return .None
+        let offset = n*84*3+palette.len()/16
+        for j in 0..bones.len() {
+            let q = rakt.motion.product(bones[j].q,rakt.motion.inverse(rest[j].q))
+            let shift = rakt.spatial.minus(bones[j].p,rakt.motion.rotate(q,rest[j].p))
+            rakt.spatial.append_world(mut palette,rakt.spatial.v(q.x,q.y,q.z),std.f32.to_bits(q.w.to_f32()))
+            rakt.spatial.append_world(mut palette,shift,0)
+        }
+        for j in 0..reference.len() {
+            let v = src.packed.mesh[j]
+            let expected = reference[j].p
+            if control && i == 0 && j == 0 { expected.x += 0.25 }
+            rakt.spatial.append_world(mut data.vertices,v.bind,std.f32.to_bits(v.weight.to_f32()))
+            data.vertices.push_u32_le((offset+2*v.a).to_u32())
+            data.vertices.push_u32_le((offset+2*v.b).to_u32())
+            data.vertices.push_u64_le(0)
+            rakt.spatial.append_world(mut data.vertices,expected,0)
+            let first = (i*84+j)*3
+            data.indices.push_u32_le(first.to_u32())
+            data.indices.push_u32_le((first+1).to_u32())
+            data.indices.push_u32_le((first+2).to_u32())
+        }
+    }
+    data.vertices.push_bytes(palette.view_of())
+    if !rakt.mac.valid_mesh(data) { return .None }
+    .Some(move data)
+}
+
+priv fn skin_packet_valid(data:rakt.spatial.Indexed,n:u64) -> bool {
+    if n == 0 || n > 256 || data.indices.len() != n*84*12 || data.vertices.len() != n*(84*3+30)*16 ||
+       !rakt.mac.valid_mesh(data) { return false }
+    let rows = data.vertices.view_of()
+    for i in 0..n {
+        let start = n*84*3+i*30
+        for j in 0u64..84 {
+            let offset = (i*84+j)*48
+            for field in [16u64,20] {
+                let address = std.bytes.load_u32_le(rows,offset+field).to_u64()
+                if address < start || address >= start+30 || address%2 != 0 { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn skin_scalar(rows:[u8],at:u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(rows,at)).to_f64()
+}
+
+priv fn skin_point(rows:[u8],at:u64) -> rakt.spatial.Point {
+    rakt.spatial.v(skin_scalar(rows,at),skin_scalar(rows,at+4),skin_scalar(rows,at+8))
+}
+
+priv fn skin_transform(rows:[u8],field:u64,p:rakt.spatial.Point) -> rakt.spatial.Point {
+    let at = std.bytes.load_u32_le(rows,field).to_u64()*16
+    let q = rakt.motion.Q {x:skin_scalar(rows,at),y:skin_scalar(rows,at+4),
+                           z:skin_scalar(rows,at+8),w:skin_scalar(rows,at+12)}
+    rakt.motion.plus(skin_point(rows,at+16),rakt.motion.rotate(q,p))
+}
+
+/// Exercise the actual upload bytes on hosts without Metal. These checks
+/// establish the row contract and palette indices, not driver execution.
+priv fn packet_replay(src:PoseSources) -> Option<u64> needs { std.sys.Clock } {
+    let checked = 0u64
+    for n in [1u64,32,256] {
+        for control in [false,true] {
+            let m = skin_packet(src,n,10,control) ?? return .None
+            if !skin_packet_valid(m,n) { return .None }
+            let rows = m.vertices.view_of()
+            for i in 0u64..(n*84) {
+                let k = i*48
+                let p = skin_point(rows,k)
+                let w = skin_scalar(rows,k+12)
+                let a = skin_transform(rows,k+16,p)
+                let b = skin_transform(rows,k+20,p)
+                let v = rakt.motion.plus(a,rakt.motion.scale(rakt.spatial.minus(b,a),w))
+                let error = rakt.motion.distance(v,skin_point(rows,k+32))
+                if !std.f64.is_finite(error) || (error > 0.0002) != (control && i == 0) { return .None }
+                checked += 1
+            }
+        }
+    }
+    .Some(checked)
+}
