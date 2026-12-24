@@ -1,0 +1,146 @@
+namespace prism
+
+@derive(std.Json)
+priv struct Switchyard { yard:rakt.entities.Level, station:rakt.entities.Level }
+
+priv fn single_component(w:rakt.entities.World,bit:u64) -> Option<rakt.entities.Entity> {
+    let list = rakt.entities.query(w,bit)
+    if list.len() != 1 { return .None }
+    rakt.entities.read(w,list[0])
+}
+
+/// The game owns bit meanings, interaction radius, switch wiring rules
+/// and the indicator's runtime instance. Engine code knows none of them.
+priv fn yard_rules(w:rakt.entities.World,key:u8) -> Option<rakt.entities.Commands> {
+    let c = rakt.entities.Commands {}
+    let player = single_component(w,1) ?? return .None
+    let in_yard = rakt.entities.level(w) == 1
+    if key == 82 || key == 76 {
+        let local = player.local
+        local.x += if key == 82 { 1.0 } else { -1.0 }
+        if in_yard {
+            let gate = single_component(w,4) ?? return .None
+            if local.x < 0.0 || local.x > gate.pose.x || (gate.value == 0 && local.x >= gate.pose.x) {
+                return .Some(move c)
+            }
+        }
+        c.place.push(.{handle:player.handle,local:local})
+    } else if key == 69 && in_yard {
+        let button = single_component(w,2) ?? return .None
+        if std.f64.abs(player.pose.x-button.pose.x) > 0.25 { return .Some(move c) }
+        let link = rakt.entities.handle(w,button.link) ?? return .None
+        let door = rakt.entities.read(w,link) ?? return .None
+        if door.components != 4 { return .None }
+        let power:i64 = if button.value == 0 { 1 } else { 0 }
+        c.assign.push(.{handle:button.handle,value:power})
+        c.assign.push(.{handle:link,value:power})
+        if power == 1 {
+            c.spawn.push(.{id:40,prefab:button.prefab,parent:door.handle.id,components:.Some(32),
+                pose:.Some(.{y:1.5}),value:.Some(1)})
+        } else {
+            let lamp = single_component(w,32) ?? return .None
+            c.remove.push(lamp.handle)
+        }
+    }
+    .Some(move c)
+}
+
+@derive(std.Json)
+priv struct YardFrame {
+    level:u64
+    tick:u64
+    camera:rakt.spatial.Camera
+    actors:Vec<rakt.entities.Entity>
+    events:Vec<rakt.entities.Event>
+}
+
+priv fn yard_frame(w:rakt.entities.World) -> Option<YardFrame> {
+    let rig = single_component(w,8) ?? return .None
+    let cam = rakt.entities.camera(w,rig.handle) ?? return .None
+    let actors:Vec<rakt.entities.Entity> = []
+    for h in rakt.entities.query(w,0) {
+        let item = rakt.entities.read(w,h) ?? return .None
+        actors.push(item)
+    }
+    .Some(.{level:rakt.entities.level(w),tick:rakt.entities.tick(w),camera:cam,
+        actors:move actors,events:rakt.entities.events(w)})
+}
+
+priv fn yard_input(mut w:rakt.entities.World,game:Switchyard,key:u8) -> bool {
+    if key != 82 && key != 76 && key != 69 && key != 78 { return false }
+    let pending = yard_rules(w,key) ?? return false
+    if !rakt.entities.step(mut w,pending).is_empty() { return false }
+    if key == 78 && rakt.entities.level(w) == 1 {
+        let gate = single_component(w,4) ?? return false
+        let player = single_component(w,1) ?? return false
+        if gate.value != 0 && player.pose.x == gate.pose.x {
+            if !rakt.entities.transition(mut w,game.station).is_empty() ||
+               rakt.entities.read(w,player.handle) is .Some(_) { return false }
+        }
+    }
+    true
+}
+
+priv fn play_yard(raw:str) -> u8 needs { std.sys.Stdio } {
+    if raw.len() > 1048576 { return 2 }
+    let game = std.json.decode<Switchyard>(raw) ?? return 2
+    let w = rakt.entities.World {}
+    if !rakt.entities.transition(mut w,game.yard).is_empty() { return 2 }
+    let first = yard_frame(w) ?? return 1
+    std.sys.Stdio.write_out("${std.json.encode(first)}\n") ?? return 3
+    while true {
+        let bytes = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in_max(mut bytes,1) ?? return 3
+        if n == 0 { return 0 }
+        let key = bytes.view_of()[0]
+        if key == 81 { return 0 }
+        if key == 10 || key == 13 { continue }
+        if !yard_input(mut w,game,key) { return 2 }
+        let row = yard_frame(w) ?? return 1
+        std.sys.Stdio.write_out("${std.json.encode(row)}\n") ?? return 3
+    }
+    0
+}
+
+priv fn yard_route(raw:str,keys:str) -> Option<Vec<YardFrame>> {
+    if raw.len() > 1048576 || keys.len() > 128 { return .None }
+    let game = std.json.decode<Switchyard>(raw) ?? return .None
+    let w = rakt.entities.World {}
+    if !rakt.entities.transition(mut w,game.yard).is_empty() { return .None }
+    let rows:Vec<YardFrame> = []
+    let initial = yard_frame(w) ?? return .None
+    rows.push(move initial)
+    let lamp:Option<rakt.entities.Handle> = .None
+    for i in 0..keys.len() {
+        let key = keys.byte(i)
+        if !yard_input(mut w,game,key) { return .None }
+        let current = rakt.entities.handle(w,40)
+        if lamp is .Some(old) && current != .Some(old) && rakt.entities.read(w,old) is .Some(_) { return .None }
+        if current is .Some(h) { lamp = .Some(h) }
+        let row = yard_frame(w) ?? return .None
+        rows.push(move row)
+    }
+    .Some(move rows)
+}
+
+/// Run the supplied controls, reread the data and compare the complete
+/// ordered state after every input, including lifecycle events.
+pub fn switchyard() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    provide { std.sys.SystemEnv,std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() == 1 { return play_yard(std.sys.Fs.read_text(args[0]) ?? return 1) }
+        if args.len() != 2 { std.sys.Stdio.eprintln("Use switchyard LEVEL.json RREEERRN"); return 2 }
+        let a = std.sys.Fs.read_text(args[0]) ?? return 1
+        let start = std.sys.Clock.now()
+        let first = yard_route(a,args[1]) ?? return 1
+        let elapsed = std.sys.Clock.now()-start
+        let b = std.sys.Fs.read_text(args[0]) ?? return 1
+        let before = std.sys.Clock.now()
+        let second = yard_route(b,args[1]) ?? return 1
+        let replay = std.sys.Clock.now()-before
+        let rows = std.json.encode(first)
+        if rows != std.json.encode(second) { return 1 }
+        std.sys.Stdio.write_out("{\"ok\":true,\"equal\":true,\"route_ns\":$elapsed,\"replay_ns\":$replay,\"frames\":$rows}\n") ?? return 3
+        0
+    }
+}
