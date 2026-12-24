@@ -1,0 +1,102 @@
+namespace rakt.mac
+
+/// A blit to an ordinary shared texture exposes the GPU's actual argument
+/// words and IDs without exporting a device pointer to the game.
+priv fn instance_probe(s:InstanceRenderer,cmd:u64,height:u64) -> u64 needs { Cocoa } {
+    let target = texture(s.renderer.device,70,1024,height,true)
+    if target == 0 { return 0 }
+    let e = Cocoa.send(cmd,Cocoa.sel(c"blitCommandEncoder"))
+    if e == 0 { drop_object(target); return 0 }
+    let copy = Cocoa.sel(c"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:")
+    let size = MetalTriple {x:1024,y:height,z:1}
+    let origin = MetalTriple {x:0,y:0,z:0}
+    Cocoa.blit_level(e,copy,s.commands,0,4096,0,mut size,target,0,0,mut origin)
+    let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
+    target
+}
+
+priv fn audit_instances(s:InstanceRenderer,view:rakt.instances.View,height:u64,target:u64) -> str needs { Cocoa } {
+    let bytes = std.bytes.Bytes.with_capacity(height*4096)
+    let row = std.bytes.Bytes.new()
+    row.resize(4096,0)
+    for y in 0..height {
+        if !scanline(target,mut row,y) { return "instance_readback" }
+        bytes.push_bytes(row.view_of())
+    }
+    let expected = rakt.instances.select(s.items,view)
+    rakt.instances.verify(s.items,expected,s.indices.view_of(),bytes.view_of())
+}
+
+@derive(Copy,std.Json)
+pub struct InstanceReport {
+    pub indirect:bool
+    pub checked:bool
+    pub draws:u64
+    pub row_bytes:u64
+    pub control_bytes:u64
+    pub ranges:u64
+    pub frame_ns:u64
+    pub gpu_us:u64
+}
+
+pub struct InstanceFrame { pub report:InstanceReport, pub png:std.bytes.Bytes }
+
+/// Compute selection on the GPU only for indirect draws. The direct path
+/// uploads just the visible members. Audit frames copy IDs back and capture
+/// the image for comparison. Exclude them from device timing measurements.
+pub fn render_instances(mut s:InstanceRenderer,view:rakt.spatial.ChunkView,policy:rakt.instances.Tiers,
+        indirect:bool,audit:bool) -> Result<InstanceFrame,str> needs { Cocoa,InstanceCommands,std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    if s.renderer.device == 0 || s.renderer.finish != 0 || s.rows == 0 ||
+       pending_indexed(s.renderer) != 0 { return .Err("instance_renderer") }
+    if indirect && !has_indirect(s) { return .Err("indirect_unavailable") }
+    if view.lens.width != s.size.width || view.lens.height != s.size.height ||
+       rakt.instances.stats(s.items).capacity != s.capacity { return .Err("instance_dimensions") }
+    let .Ok(prepared) = rakt.instances.prepare(view,policy) else { return .Err("instance_view") }
+    let .Ok(pass) = rakt.spatial.chunk_pass(s.renderer.chunks,view) else { return .Err("chunk_view") }
+    let pool = Cocoa.pool()
+    defer Cocoa.drain(pool)
+    let cmd = Cocoa.send(s.renderer.queue,Cocoa.sel(c"commandBuffer"))
+    if cmd == 0 { return .Err("instance_command") }
+    let update = rakt.instances.changes(s.items,false)
+    if !stage_instances(s,cmd,update,indirect) { return .Err("instance_blit") }
+    let counts:Vec<u64> = [0,0,0]
+    let direct:u64 = 0
+    let controls:u64 = 96
+    if indirect {
+        if !dispatch_instances(s,cmd,prepared) { return .Err("instance_compute") }
+        controls += 96
+        if rakt.instances.stats(s.items).count > 0 { controls += 160 }
+    } else {
+        let selected = rakt.instances.select(s.items,prepared)
+        for k in 0u64..3 { counts[k] = selected.groups[k].len() }
+        if selected.visible > 0 {
+            let ids = rakt.instances.direct(selected)
+            controls += ids.len()
+            direct = buffer(s.renderer.device,ids)
+            if direct == 0 { return .Err("instance_members") }
+        }
+    }
+    defer drop_object(direct)
+    let camera = buffer(s.renderer.device,chunk_record(pass,0.0,view.water_y ?? 0.0))
+    defer drop_object(camera)
+    if camera == 0 { return .Err("instance_camera") }
+    let draws = draw_instances(s,cmd,camera,direct,counts.view_of(),indirect) ?? return .Err("instance_draw")
+    let height = rakt.instances.indirect_bytes(s.capacity)/4096
+    let probe = if audit && indirect { instance_probe(s,cmd,height) } else { 0u64 }
+    defer drop_object(probe)
+    if audit && indirect && probe == 0 { return .Err("instance_probe") }
+    let error = submit(mut s.renderer,cmd,0)
+    if !error.is_empty() { return .Err(move error) }
+    let elapsed = std.sys.Clock.now()-start
+    let gpu = gpu_duration(Cocoa.seconds(cmd,Cocoa.sel(c"GPUStartTime")),Cocoa.seconds(cmd,Cocoa.sel(c"GPUEndTime")))
+    if !rakt.instances.acknowledge(mut s.items,update.revision) { return .Err("instance_revision") }
+    if audit && indirect {
+        let status = audit_instances(s,prepared,height,probe)
+        if !status.is_empty() { return .Err(move status) }
+    }
+    let png = if audit { bgra_png(s.renderer.main.color,s.size.width,s.size.height) } else { std.bytes.Bytes.new() }
+    if audit && png.len() == 0 { return .Err("instance_image") }
+    .Ok(.{png:move png,report:.{indirect:indirect,checked:audit && indirect,draws:draws,row_bytes:update.data.len(),
+        control_bytes:controls,ranges:update.ranges.len(),frame_ns:elapsed,gpu_us:gpu}})
+}
