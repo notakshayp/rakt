@@ -92,13 +92,22 @@ priv fn classify_box(p:Projection,levels:[DepthMip],b:Aabb) -> OcclusionReason {
     .Uncertain
 }
 
-/// Supply one view's current opaque 1/z samples, bottom row first. Zero
-/// denotes an uncovered pixel. Submit everything except .Occluded in order.
-/// This is an occlusion stage only. Frustum selection is independent.
-pub fn occlusion(p:Projection,depth:[f64],bounds:[Aabb],reference:bool) -> OcclusionReport {
+/// Use a fresh epoch whenever the camera, mask or scene changes. Mirror,
+/// light and camera passes have independent view IDs, even at the same lens.
+@derive(Copy)
+pub struct OcclusionView { pub epoch:u64, pub view_id:u64, pub lens:Projection }
+
+pub struct OcclusionHierarchy {
+    source:OcclusionView
+    levels:Vec<DepthMip>
+}
+
+/// Own a reduced snapshot, so the source depth buffer can be reused.
+/// Invalid input never supplies proof that an object is hidden.
+pub fn occlusion_hierarchy(view:OcclusionView,depth:[f64]) -> OcclusionHierarchy {
+    let p = view.lens
     let levels:Vec<DepthMip> = []
-    if !reference && !bounds.is_empty() && projection_valid(p) &&
-       p.width <= depth.len()/p.height && depth.len() == p.width*p.height {
+    if projection_valid(p) && p.width <= depth.len()/p.height && depth.len() == p.width*p.height {
         levels.push(reduce_depth(depth,p.width,p.height))
         loop {
             let i = levels.len()-1
@@ -109,14 +118,85 @@ pub fn occlusion(p:Projection,depth:[f64],bounds:[Aabb],reference:bool) -> Occlu
             levels.push(move next)
         }
     }
+    .{source:view,levels:move levels}
+}
+
+priv fn same_axis(a:Point,b:Point) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+/// Do not silently reuse a depth hierarchy in another frame or pass.
+pub fn occlusion_matches(h:OcclusionHierarchy,v:OcclusionView) -> bool {
+    let a = h.source.lens
+    let b = v.lens
+    !h.levels.is_empty() && v.epoch == h.source.epoch && v.view_id == h.source.view_id &&
+    a.width == b.width && a.height == b.height && a.shift_x == b.shift_x && a.shift_y == b.shift_y &&
+    a.far_m == b.far_m && a.camera.near_m == b.camera.near_m && a.camera.focal_px == b.camera.focal_px &&
+    same_axis(a.camera.eye,b.camera.eye) && same_axis(a.side,b.side) && same_axis(a.up,b.up) &&
+    same_axis(a.forward,b.forward) && a.camera.yaw == b.camera.yaw && a.camera.pitch == b.camera.pitch
+}
+
+priv fn classify_batch(p:Projection,levels:[DepthMip],bounds:[Aabb],reference:bool) -> OcclusionReport {
     let decisions:Vec<OcclusionDecision> = []
     let rejected:u64 = 0
     for b in bounds {
-        let reason = if reference { OcclusionReason.Reference } else { classify_box(p,levels.view_of(),b) }
+        let reason = if reference { OcclusionReason.Reference } else { classify_box(p,levels,b) }
         if reason is .Occluded { rejected += 1 }
         decisions.push(.{id:b.id,reason:reason})
     }
     .{candidates:bounds.len(),submitted:bounds.len()-rejected,rejected:rejected,decisions:move decisions}
+}
+
+/// Query any number of batches against the same immutable current view.
+/// If the epoch, view or projection has changed every decision is Uncertain.
+pub fn occlusion_batch(h:OcclusionHierarchy,v:OcclusionView,bounds:[Aabb],reference:bool) -> OcclusionReport {
+    if reference || !occlusion_matches(h,v) { return classify_batch(v.lens,[],bounds,reference) }
+    classify_batch(v.lens,h.levels.view_of(),bounds,false)
+}
+
+/// Supply one view's current opaque 1/z samples, bottom row first. Zero
+/// denotes an uncovered pixel. Submit everything except .Occluded in order.
+/// This is an occlusion stage only. Frustum selection is independent.
+pub fn occlusion(p:Projection,depth:[f64],bounds:[Aabb],reference:bool) -> OcclusionReport {
+    if reference || bounds.is_empty() { return classify_batch(p,[],bounds,reference) }
+    let h = occlusion_hierarchy(.{epoch:0,view_id:0,lens:p},depth)
+    classify_batch(p,h.levels.view_of(),bounds,false)
+}
+
+pub fn occlusion_reason(r:OcclusionReason) -> str {
+    if r is .Reference { return "reference" }
+    if r is .Uncertain { return "uncertain" }
+    if r is .Near { return "near" }
+    if r is .Exposed { return "exposed" }
+    "occluded"
+}
+
+test "a second batch reuses the same depth snapshot while stale and mismatched passes submit all" {
+    let p = projection(.{eye:v(0.0,0.0,0.0)},17,11)
+    let v0 = OcclusionView {epoch:10,view_id:5,lens:p}
+    let points:Vec<Aabb> = [.{id:1,low:v(-0.1,-0.1,6.0),high:v(0.1,0.1,7.0)},
+        .{id:2,low:v(0.0,0.0,0.0),high:v(0.1,0.1,9.0)}]
+    let src = Vec.filled<f64>(187,0.5)
+    let h = occlusion_hierarchy(v0,src.view_of())
+    src[93] = 0.0
+    assert occlusion_matches(h,v0)
+    assert occlusion_batch(h,v0,points.view_of()[0..1],false).rejected == 1
+    let next = occlusion_batch(h,v0,points.view_of()[1..],false)
+    assert next.submitted == 1 && occlusion_reason(next.decisions[0].reason) == "near"
+    assert occlusion_batch(h,v0,points.view_of(),true).decisions[0].reason is .Reference
+    for i in 0u64..7 {
+        let changed = v0
+        if i == 0 { changed.epoch += 1 }
+        if i == 1 { changed.view_id += 1 }
+        if i == 2 { changed.lens = reflection_frustum(p,0.0).lens }
+        if i == 3 { changed.lens.shift_x = 0.01 }
+        if i == 4 { changed.lens.camera.eye.x += 0.01 }
+        if i == 5 { changed.lens.width = 18 }
+        if i == 6 { changed.lens.far_m = .Some(6.0) }
+        let report = occlusion_batch(h,changed,points.view_of(),false)
+        assert !occlusion_matches(h,changed) && report.submitted == 2
+        for decision in report.decisions { assert occlusion_reason(decision.reason) == "uncertain" }
+    }
+    let fresh = occlusion_hierarchy(v0,src.view_of())
+    assert occlusion_batch(fresh,v0,points.view_of(),false).rejected == 0
 }
 
 test "one uncovered pixel anywhere survives odd depth reductions and camera cuts" {
