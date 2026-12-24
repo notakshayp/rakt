@@ -69,3 +69,11 @@ Run `blood run rakt.bench` on a committed checkout. Add `-- --metal` for the nat
 | Android | No mobile lifecycle, input and distribution adapter |
 
 This test cannot establish physical keyboard, gamepad or speaker operation, display timing or mobile support. Consult the [host record](platforms.md) for earlier device-specific checks.
+
+### Paired release probes
+
+The [Linux x86-64 run](https://github.com/notakshayp/rakt/actions/runs/51530334886/job/159254894554) built the headless sample twice at 476,551 B. Measured entry time was 515,363 ns and process time was 1,073,774 ns. Reversing the first input changed the replay as expected.
+
+The [combined desktop export](https://github.com/notakshayp/rakt/commit/f440e952a0d5e65a1ec993c77e005bb6d465d23e) ran the same standalone generator, probe, starter and harness with Blood 0.0.19 on an Apple M5. Two clean CLI builds measured 493,561 B each, with 3,308,750 ns to entry and 358,040,542 ns for the process. The ad hoc signed app measured 546,219 B and reported 323,949,500 ns at startup. The [native report](evidence/buoy-m5.json) records the revision, SDK lock and eight replay states. It covered 2,048 software pixels and 512 Metal pixels, checked 70,000 PCM frames at 24 kHz and round-tripped 17 B of storage.
+
+The recorded-input replay and asset digests agreed across Linux, macOS CLI and the signed app. Dependency locks include the SDK revision and can differ. These are individual startup observations. Signing here supports local testing only.

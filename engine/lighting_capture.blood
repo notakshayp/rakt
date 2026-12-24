@@ -1,0 +1,180 @@
+namespace rakt.lighting
+
+@derive(Copy,std.Json)
+pub struct Reflector {
+    pub id:u64
+    pub water_y:f64
+    pub roughness:f64 = 0.0
+}
+
+pub struct Settings {
+    pub camera:rakt.spatial.Camera
+    pub lights:Vec<Light>
+    pub mirrors:Vec<Reflector>
+    pub ambient:f64 = 0.05
+    pub exposure:f64 = 1.0
+    pub target_bytes:u64 = 16777216
+    pub full:bool = false
+}
+
+@derive(Copy,std.Json)
+pub struct Stats {
+    pub id:u64
+    pub draws:u64 = 0
+    pub pixels:u64 = 0
+    pub contact_pixels:u64 = 0
+    pub filter_pixels:u64 = 0
+    pub raster_ns:u64 = 0
+    pub lighting_ns:u64 = 0
+    pub filter_ns:u64 = 0
+}
+
+pub struct Target { pub view:rakt.spatial.View, pub stats:Stats }
+pub struct Frame {
+    pub camera:Target
+    pub mirrors:Vec<Target>
+    pub peak_target_bytes:u64
+    pub geometry_bytes:u64
+}
+
+priv fn paint(mut v:rakt.spatial.View,face:Face,key:u32,plane:Option<Reflector>,sign:f64) {
+    if plane is .Some(m) {
+        let points:Vec<rakt.spatial.Point> = []
+        let prior = face.c
+        for p in [face.a,face.b,face.c] {
+            let old = (prior.y-m.water_y)*sign
+            let next = (p.y-m.water_y)*sign
+            if (old < 0.0) != (next < 0.0) {
+                let t = old/(old-next)
+                points.push(plus(prior,scale(rakt.spatial.minus(p,prior),t)))
+            }
+            if next >= 0.0 { points.push(p) }
+            prior = p
+        }
+        if points.len() >= 3 {
+            for i in 2..points.len() { rakt.spatial.triangle(mut v,points[0],points[i-1],points[i],0,key) }
+        }
+    } else { rakt.spatial.triangle(mut v,face.a,face.b,face.c,0,key) }
+}
+
+@derive(Copy)
+priv struct Fragment { surface:Surface, normal:rakt.spatial.Point }
+
+priv fn illuminate(s:Scene,c:Settings,mut frame:Target,items:[Fragment]) -> bool {
+    for i in 0..frame.view.depth.len() {
+        let k = frame.view.objects[i]
+        if k == 0 { continue }
+        let item = items[k.to_u64()-1]
+        let a = item.surface.albedo
+        let p = rakt.spatial.position(frame.view,i%320,i/320,1.0/frame.view.depth[i])
+        let eye = rakt.spatial.minus(frame.view.camera.eye,p)
+        let n = if rakt.spatial.dot(item.normal,eye) >= 0.0 { item.normal } else { scale(item.normal,-1.0) }
+        let light = rakt.spatial.v(c.ambient,c.ambient,c.ambient)
+        let hit = false
+        for l in c.lights {
+            let .Some(ray) = incident(l,p) else { continue }
+            let cosine = rakt.spatial.dot(n,ray.toward)
+            if cosine <= 0.0 { continue }
+            if shadowed(s,p,ray) { hit = true; continue }
+            light = plus(light,scale(ray.color,cosine))
+        }
+        let hdr = rakt.spatial.v(a.x*light.x,a.y*light.y,a.z*light.z)
+        let code = tonemap(hdr,c.exposure) ?? return false
+        frame.view.canvas.rgb[i] = code
+        frame.view.objects[i] = item.surface.id
+        frame.stats.pixels += 1
+        if hit { frame.stats.contact_pixels += 1 }
+    }
+    true
+}
+
+/// Approximate linear space by squaring each display channel. Leave the
+/// sharp depth and stable IDs in place so picking is independent of blur.
+priv fn soften(mut frame:Target,k:f64) {
+    if k == 0.0 { return }
+    let source = frame.view.canvas.rgb.clone()
+    let radius:u64 = 1+std.f64.floor(k*4.0).to_u64()
+    for y in 0u64..180 {
+        for x in 0u64..320 {
+            let i = y*320+x
+            let result:u32 = 0
+            for shift in [0u32,8,16] {
+                let sum:u64 = 0
+                let total:u64 = 0
+                for d in 0..(2*radius+1) {
+                    let a = std.num.min(319u64,std.num.max(x+d,radius)-radius)
+                    let b = std.num.min(179u64,std.num.max(y+d,radius)-radius)
+                    for j in [y*320+a,b*320+x] {
+                        let code = ((source[j]>>shift)&255).to_u64()
+                        sum += code*code
+                        total += 1
+                    }
+                }
+                let raw = ((source[i]>>shift)&255).to_f64()
+                let v = std.f64.sqrt(raw*raw*(1.0-k)+k*sum.to_f64()/total.to_f64())
+                result = result | (std.f64.round(v).to_u32()<<shift)
+            }
+            if source[i] != result { frame.stats.filter_pixels += 1 }
+            frame.view.canvas.rgb[i] = result
+        }
+    }
+}
+
+priv fn target(s:Scene,c:Settings,plane:Option<Reflector>) -> Option<Target> needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let q = rakt.spatial.ChunkView {lens:rakt.spatial.projection(c.camera,320,180),unculled:c.full}
+    let id:u64 = 0
+    if plane is .Some(m) { q.water_y = .Some(m.water_y); id = m.id }
+    let .Ok(pass) = rakt.spatial.chunk_pass(s.store,q) else { return .None }
+    let v = rakt.spatial.begin(pass.lens.camera)
+    v.up = pass.lens.up
+    v.side = pass.lens.side
+    v.forward = pass.lens.forward
+    let items:Vec<Fragment> = []
+    for d in pass.draws {
+        let m = s.meshes[d.handle.slot]
+        if d.handle != m.key { return .None }
+        for f in m.faces {
+            let normal = unit(rakt.spatial.cross(rakt.spatial.minus(f.b,f.a),rakt.spatial.minus(f.c,f.a))) ?? return .None
+            items.push(.{surface:m.surface,normal:normal})
+            paint(mut v,f,items.len().to_u32(),plane,pass.clip_sign)
+        }
+    }
+    let shade = std.sys.Clock.now()
+    let frame = Target {view:move v,stats:.{id:id,draws:pass.draws.len(),raster_ns:shade-start}}
+    if !illuminate(s,c,mut frame,items.view_of()) { return .None }
+    let filter = std.sys.Clock.now()
+    frame.stats.lighting_ns = filter-shade
+    if plane is .Some(m) {
+        soften(mut frame,m.roughness)
+        frame.stats.filter_ns = std.sys.Clock.now()-filter
+    }
+    .Some(move frame)
+}
+
+/// One software RGBA8 + ID32 + reciprocal Depth64 triple per view. A single
+/// color scratch buffer suffices because reflection filters execute serially.
+pub fn capture(s:Scene,c:Settings) -> Result<Frame,str> needs { std.sys.Clock } {
+    if c.mirrors.len() > 8 || c.lights.len() > 32 ||
+       !std.f64.is_finite(c.ambient) || c.ambient < 0.0 || c.ambient > 65536.0 ||
+       tonemap(rakt.spatial.v(0.0,0.0,0.0),c.exposure) is .None { return .Err("settings") }
+    for l in c.lights { if !valid(l) { return .Err("light") } }
+    let scratch:u64 = 0
+    for i in 0..c.mirrors.len() {
+        let m = c.mirrors[i]
+        if m.id == 0 || !std.f64.is_finite(m.water_y) || !std.f64.is_finite(m.roughness) ||
+           m.roughness < 0.0 || m.roughness > 1.0 { return .Err("mirror") }
+        for j in 0..i { if m.id == c.mirrors[j].id { return .Err("mirror_id") } }
+        if m.roughness > 0.0 { scratch = 57600*4 }
+    }
+    let bytes = (1+c.mirrors.len())*57600*16+scratch
+    if bytes > c.target_bytes { return .Err("target_budget") }
+    let main_view = target(s,c,.None) ?? return .Err("camera")
+    let outputs:Vec<Target> = []
+    for m in c.mirrors {
+        let view = target(s,c,.Some(m)) ?? return .Err("reflection")
+        outputs.push(move view)
+    }
+    .Ok(.{camera:move main_view,mirrors:move outputs,peak_target_bytes:bytes,
+        geometry_bytes:rakt.spatial.chunk_stats(s.store).resident_bytes})
+}

@@ -1,0 +1,143 @@
+namespace prism
+
+/// One weather tick is 100 ms of play. The storm itself is accelerated.
+priv fn storm(t:u64) -> rakt.runoff.Weather {
+    if t <= 20 { return .{precipitation:2000,celsius:12} }
+    if t <= 50 { return .{precipitation:1000,celsius:-6,phase_limit:800} }
+    if t <= 90 { return .{celsius:6,phase_limit:1000,evaporation:20} }
+    .{celsius:25,phase_limit:3000,evaporation:1200}
+}
+
+@derive(std.Json)
+priv struct PassLog {
+    fine:u64 = 0
+    coarse:u64 = 0
+    hidden:u64 = 0
+    frames:u64 = 0
+    balance:rakt.runoff.Balance = .{}
+    peak_um:u64 = 0
+    snow_um:u64 = 0
+    ice_um:u64 = 0
+    rises:u64 = 0
+    falls:u64 = 0
+    foot:u64 = 0
+    wheel:u64 = 0
+    dry_grip:f64 = 0.0
+    frozen_grip:f64 = 0.0
+    dry_gain:f64 = 0.0
+    frozen_gain:f64 = 0.0
+    changes:Vec<rakt.runoff.Crossing> = []
+    duration_ns:u64 = 0
+    digest:str = ""
+}
+
+priv fn draw_tracks(g:rakt.runoff.Ground,detail:bool) -> u64 {
+    let frame = rakt.pixels.blank()
+    let scale:i64 = if detail { 64 } else { 8 }
+    rakt.pixels.rect(mut frame,0,0,scale,scale,0xf3f3ff)
+    for mark in [g.foot,g.wheel] {
+        if mark.tick == 0 { continue }
+        let x = mark.x_mm.to_i64()*scale/1000
+        let z = mark.z_mm.to_i64()*scale/1000
+        let radius:i64 = if detail { 3 } else { 1 }
+        rakt.pixels.circle(mut frame,x,z,radius,0x7e8a99)
+    }
+    let count:u64 = 0
+    for pix in frame.rgb { if pix == 0x7e8a99 { count += 1 } }
+    count
+}
+
+priv fn snow_pass(hz:u64) -> Option<PassLog> needs { std.sys.Clock } {
+    let c = rakt.surface.catalog([.{id:16,friction:800,gain:900,impact_clip:2}]) ?? return .None
+    let patches:Vec<rakt.runoff.Patch> = []
+    for i in 0u64..4 {
+        let cover:u64 = if i == 1 { 1000 } else if i == 3 { 500 } else { 0 }
+        let basin:u64 = if i == 3 { 1 } else { 2 }
+        patches.push(.{material:.{instance:i+1,surface:16},cover:cover,capacity:5000,drain:100,basin:basin})
+    }
+    let w = rakt.runoff.open(c,patches.view_of(),[
+        .{area_m2:2,bed_mm:500,bank_um:12000,discharge:1200},
+        .{area_m2:1,bed_mm:2500,bank_um:20000,discharge:1800,downstream:1}
+    ]) ?? return .None
+    let result = PassLog {}
+    let trail = std.hash.Blake3.new()
+    let dry = rakt.runoff.response(w,c,0) ?? return .None
+    result.dry_grip = dry.traction
+    result.dry_gain = dry.gain
+    let counter:u64 = 0
+    for _ in 0u64..(hz*18) {
+        result.frames += 1
+        counter += 10
+        if counter < hz { continue }
+        counter -= hz
+        let t = rakt.runoff.tick(w)+1
+        let begin = std.sys.Clock.now()
+        if !rakt.runoff.step(mut w,storm(t)) { return .None }
+        result.duration_ns += std.sys.Clock.now()-begin
+        if t == 35 {
+            if !rakt.runoff.mark(mut w,0,180,270,false,6000) ||
+               !rakt.runoff.mark(mut w,0,610,900,true,10000) ||
+               rakt.runoff.mark(mut w,1,230,290,false,40) { return .None }
+        }
+        // Only the 30 Hz run drops visual cells and the live simulation.
+        // Reconstruct from encoded state while the track is out of view.
+        if hz == 30 && (t == 36 || t == 75) {
+            let raw = rakt.runoff.snapshot(w)
+            let restarted = rakt.runoff.restore(c,raw) ?? return .None
+            if rakt.runoff.snapshot(restarted) != raw { return .None }
+            w = move restarted
+        }
+        let shelter = rakt.runoff.ground(w,1) ?? return .None
+        if shelter.pond+shelter.snow+shelter.ice != 0 || shelter.foot.tick != 0 { return .None }
+        let path = rakt.runoff.ground(w,0) ?? return .None
+        let height = rakt.runoff.height_m(w,1) ?? return .None
+        result.peak_um = std.num.max(result.peak_um,std.f64.round((height-0.5)*1000000.0).to_u64())
+        for e in rakt.runoff.events(w) {
+            if e.flooding { result.rises += 1 } else { result.falls += 1 }
+            result.changes.push(e)
+        }
+        if hz == 30 && t >= 36 && t < 45 { result.hidden += 1 }
+        else if t >= 35 && t <= 50 {
+            let fine = hz == 60 || t >= 48
+            let drawn = draw_tracks(path,fine)
+            if fine { result.fine = drawn } else { result.coarse = drawn }
+        }
+        if t == 50 {
+            result.snow_um = path.snow
+            result.ice_um = path.ice
+            result.foot = path.foot.impression_um
+            result.wheel = path.wheel.impression_um
+            if path.foot.tick != 35 || path.wheel.tick != 35 || path.foot.x_mm != 180 || path.wheel.z_mm != 900 { return .None }
+            let frozen = rakt.runoff.response(w,c,0) ?? return .None
+            if frozen.impact_clip != 2 || frozen.absorption <= dry.absorption { return .None }
+            result.frozen_grip = frozen.traction
+            result.frozen_gain = frozen.gain
+        }
+        result.balance = rakt.runoff.balance(w)
+        if !rakt.runoff.conserved(result.balance) { return .None }
+        trail.update(rakt.runoff.snapshot(w))
+        trail.update(std.json.encode(rakt.runoff.events(w)))
+    }
+    result.digest = std.enc.hex_32(trail.finish())
+    let final_ground = rakt.runoff.ground(w,0) ?? return .None
+    let final_surface = rakt.runoff.response(w,c,0) ?? return .None
+    if rakt.runoff.tick(w) != 180 || final_ground.foot.tick != 0 || final_ground.wheel.tick != 0 ||
+       final_surface.traction != dry.traction || final_surface.gain != dry.gain ||
+       result.frozen_grip >= dry.traction || result.frozen_gain >= dry.gain { return .None }
+    .Some(move result)
+}
+
+pub fn rain_path() -> u8 needs { std.sys.Clock,std.sys.Stdio } {
+    provide { std.sys.Clock.Live,std.sys.SystemStdio } {
+        let a = snow_pass(30) ?? return 1
+        let b = snow_pass(60) ?? return 1
+        let ok = a.digest == b.digest && a.balance == b.balance && std.json.encode(a.changes) == std.json.encode(b.changes) &&
+            a.hidden == 9 && b.hidden == 0 && a.fine == b.fine && a.fine > a.coarse && a.coarse > 0 &&
+            a.balance.input_ml == 280000 && a.balance.blocked_ml == 105000 &&
+            a.balance.vapor_ml > 0 && a.balance.outlet_ml > 0 && a.balance.ground_ml == 0 &&
+            a.balance.basin_ml == 0 && a.rises >= 2 && a.rises == a.falls && a.peak_um > 12000 &&
+            a.snow_um == 30000 && a.ice_um > 0 && a.foot == 6000 && a.wheel == 10000
+        std.sys.Stdio.write_out("{\"ok\":$ok,\"slow\":${std.json.encode(a)},\"fast\":${std.json.encode(b)}}\n") ?? return 3
+        if ok { 0 } else { 1 }
+    }
+}
