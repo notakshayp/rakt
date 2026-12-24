@@ -1,5 +1,7 @@
 # Connect your agent
 
+Use the [scene workshop](workshop.md) to inspect, preview and apply edits with the same project API as the standalone editor. Session tools keep changes in memory. The local game controls save slots.
+
 Build the project you trust first. The command and argument array below use absolute paths. Replace both occurrences of /path/to/rakt.
 
 ```json
