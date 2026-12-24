@@ -1,0 +1,118 @@
+namespace prism
+
+priv fn walk_draw(mut g:rakt.mac.Renderer,d:rakt.spatial.ReductionDraw,v:rakt.mac.ReductionView) -> Option<Vec<u32>> needs { rakt.mac.Cocoa } {
+    let .Ok(bytes) = rakt.mac.capture_reduction(mut g,d,v,320,180) else { return .None }
+    if bytes.len() != 230400 || g.last_gpu_us == 0 { return .None }
+    let rgb:Vec<u32> = []
+    let data = bytes.view_of()
+    for i in 0u64..57600 { rgb.push(std.bytes.load_u32_le(data,i*4)&0xffffff) }
+    .Some(move rgb)
+}
+
+/// Compare a real two-draw render to its two separate full-coverage renders.
+/// The CPU rank must predict every winning pixel, including background.
+priv fn walk_coverage(mut g:rakt.mac.Renderer,mut row:WalkReport,d:rakt.spatial.ReductionDraw,v:rakt.mac.ReductionView,
+                      actual:[u32],mix_time:u64,reverse:bool) -> bool needs { rakt.mac.Cocoa } {
+    let .Some(b) = d.secondary else { return true }
+    let fine = rakt.spatial.ReductionDraw {primary:d.primary,triangles:d.primary.count/3}
+    let coarse = rakt.spatial.ReductionDraw {primary:b,triangles:b.count/3}
+    let .Some(first) = walk_draw(mut g,if reverse { coarse } else { fine },v) else { return false }
+    let t = g.last_gpu_us
+    let .Some(second) = walk_draw(mut g,if reverse { fine } else { coarse },v) else { return false }
+    if v.pass == 1.0 {
+        row.mix_us.push(mix_time)
+        row.fine_us.push(if reverse { g.last_gpu_us } else { t })
+        row.coarse_us.push(if reverse { t } else { g.last_gpu_us })
+    }
+    for i in 0..actual.len() {
+        let pick = rakt.spatial.reduction_coarse(i%320,i/320,d.coarse_samples)
+        let expected = if pick == reverse { first[i] } else { second[i] }
+        if actual[i] != expected { return false }
+    }
+    row.verified_coverage += actual.len()
+    true
+}
+
+/// Matched source and selected geometry, with the two light silhouettes
+/// directly below them. Produce these separately from the timed route.
+priv fn walk_gallery(mut g:rakt.mac.Renderer,table:rakt.spatial.ReductionTable,r:rakt.spatial.Reduction,dir:str) -> bool needs { rakt.mac.Cocoa,std.sys.Fs } {
+    let .Some(source) = rakt.spatial.reduction_draw(table,.{}) else { return false }
+    for frame in 0..WALK_COUNT*2+1 {
+        let pool = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(pool)
+        let i = walk_pose(frame)
+        let .Some(d) = rakt.spatial.reduction_draw(table,walk_mix(i,r)) else { return false }
+        let pixels = std.bytes.Bytes.with_capacity(360*1921)
+        for light in [false,true] {
+            let v = rakt.mac.ReductionView {camera:walk_camera(i,light),pass:if light { 2.0 } else { 0.0 }}
+            let .Some(a) = walk_draw(mut g,source,v) else { return false }
+            let .Some(b) = walk_draw(mut g,d,v) else { return false }
+            for y in 0u64..180 {
+                pixels.push_byte(0)
+                for ref in [true,false] { for x in 0u64..320 {
+                    let k = y*320+x
+                    let word = if ref { a[k] } else { b[k] }
+                    let color = if light { if word == 0 { 0xe4e8ed } else { 0x273246 } }
+                        else if word == 0 { 0x131f30 } else { word }
+                    pixels.push_u24_be(color)
+                } }
+            }
+        }
+        std.sys.Fs.write_atomic("$dir/lod-$frame.png",rakt.pixels.png_rgb(640,360,pixels)) ?? return false
+    }
+    true
+}
+
+priv fn walk_probe(shader:str,dir:str) -> str needs { rakt.mac.Cocoa,std.sys.Fs } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let g = rakt.mac.Renderer {profile:true}
+    defer rakt.mac.shutdown(mut g)
+    let ready = rakt.mac.open_indexed(mut g,shader)
+    if !ready.is_empty() { return ready }
+    let m = walk_mesh()
+    let .Some(r) = walk_tiers(m) else { return "bake" }
+    let .Some(table) = rakt.spatial.reduction_table(m,r) else { return "layout" }
+    let reason = rakt.mac.upload_mesh(mut g,table.mesh)
+    if !reason.is_empty() { return reason }
+    let vertices = g.fixed
+    let indices = g.indices
+    let .Some(source) = rakt.spatial.reduction_draw(table,.{}) else { return "source" }
+    let row = walk_report(r)
+    let hashes:Vec<u32> = []
+    for i in 0u64..6 {
+        let view = rakt.mac.ReductionView {camera:walk_camera(i,false),pass:1.0}
+        if walk_draw(mut g,source,view) is .None { return "warmup" }
+    }
+    for frame in 0..WALK_COUNT*2+1 {
+        let scope = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(scope)
+        let i = walk_pose(frame)
+        let q = walk_mix(i,r)
+        if q.max_error_px > 0.85 { return "projected_error" }
+        let .Some(d) = rakt.spatial.reduction_draw(table,q) else { return "draw_ranges" }
+        log_pose(mut row,frame,q,d)
+        for shadow in [false,true] {
+            let v = rakt.mac.ReductionView {camera:walk_camera(i,shadow),pass:if shadow { 2.0 } else { 1.0 }}
+            if !walk_cut(frame) { v.previous = .Some(walk_camera(walk_pose(frame-1),shadow)) }
+            let reverse = frame%2 == 1
+            let .Some(a) = walk_draw(mut g,if reverse { d } else { source },v) else { return "first_$frame" }
+            let t = g.last_gpu_us
+            let .Some(b) = walk_draw(mut g,if reverse { source } else { d },v) else { return "second_$frame" }
+            let mix_time = if reverse { t } else { g.last_gpu_us }
+            if !shadow {
+                row.full_us.push(if reverse { g.last_gpu_us } else { t })
+                row.selected_us.push(mix_time)
+            }
+            let ref = if reverse { b.view_of() } else { a.view_of() }
+            let selected = if reverse { a.view_of() } else { b.view_of() }
+            let .Some(hash) = walk_compare(mut row,ref,selected,frame,shadow) else { return "compare_$frame" }
+            if !walk_repeat(mut hashes,mut row,frame,shadow,hash) { return "reverse_$frame" }
+            if !walk_coverage(mut g,mut row,d,v,selected,mix_time,reverse) { return "coverage_${frame}_$shadow" }
+        }
+    }
+    let ok = walk_passes(row) && row.verified_coverage == row.two_draw_frames*115200 &&
+        row.mix_us.len() == row.two_draw_frames && g.fixed == vertices && g.indices == indices
+    if !walk_gallery(mut g,table,r,dir) { return "gallery" }
+    "{\"ok\":$ok,\"route\":${std.json.encode(row)}}"
+}
