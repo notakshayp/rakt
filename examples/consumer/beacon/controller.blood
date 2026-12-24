@@ -1,0 +1,183 @@
+namespace beacon
+
+/// Counts only. Controller handles are used in this process for the duration
+/// of the current autorelease pool, never written to a report.
+priv struct Pads {
+    count:u64 = 0
+    extended:u64 = 0
+    haptic:u64 = 0
+    profile:u64 = 0
+    actuator:u64 = 0
+}
+
+priv fn consider_pad(mut pads:Pads,current:u64,profile:u64,actuator:u64) {
+    pads.count += 1
+    if profile == 0 { return }
+    pads.extended += 1
+    if actuator != 0 { pads.haptic += 1 }
+    // Keep an attached controller through reordering. On unplug, fall
+    // back to the first extended controller, skipping unsupported profiles.
+    if pads.profile == 0 || profile == current {
+        pads.profile = profile
+        pads.actuator = actuator
+    }
+}
+
+priv fn scan_pads(current:u64) -> Pads needs { rakt.mac.Cocoa } {
+    let pads = Pads {}
+    let all = rakt.mac.Cocoa.send(rakt.mac.Cocoa.cls(c"GCController"),rakt.mac.Cocoa.sel(c"controllers"))
+    let count = rakt.mac.Cocoa.send(all,rakt.mac.Cocoa.sel(c"count"))
+    for i in 0..count {
+        let controller = rakt.mac.Cocoa.one(all,rakt.mac.Cocoa.sel(c"objectAtIndexedSubscript:"),i)
+        let profile = rakt.mac.Cocoa.send(controller,rakt.mac.Cocoa.sel(c"extendedGamepad"))
+        let actuator = rakt.mac.Cocoa.send(controller,rakt.mac.Cocoa.sel(c"haptics"))
+        consider_pad(mut pads,current,profile,actuator)
+    }
+    pads
+}
+
+priv fn make_actuator(actuator:u64) -> u64 needs { rakt.mac.Cocoa } {
+    if actuator == 0 { return 0 }
+    let localities = rakt.mac.Cocoa.send(actuator,rakt.mac.Cocoa.sel(c"supportedLocalities"))
+    let names = rakt.mac.Cocoa.send(localities,rakt.mac.Cocoa.sel(c"allObjects"))
+    let ordered = rakt.mac.Cocoa.one(names,rakt.mac.Cocoa.sel(c"sortedArrayUsingSelector:"),rakt.mac.Cocoa.sel(c"compare:"))
+    let location = rakt.mac.Cocoa.send(ordered,rakt.mac.Cocoa.sel(c"firstObject"))
+    if location == 0 { return 0 }
+    let engine = rakt.mac.Cocoa.one(actuator,rakt.mac.Cocoa.sel(c"createEngineWithLocality:"),location)
+    if engine == 0 { return 0 }
+    let _ = rakt.mac.Cocoa.one(engine,rakt.mac.Cocoa.sel(c"setPlaysHapticsOnly:"),1)
+    rakt.mac.Cocoa.send(engine,rakt.mac.Cocoa.sel(c"retain"))
+}
+
+priv fn stop_actuator(engine:u64) needs { rakt.mac.Cocoa } {
+    if engine == 0 { return }
+    let _ = rakt.mac.Cocoa.one(engine,rakt.mac.Cocoa.sel(c"stopWithCompletionHandler:"),0)
+    rakt.mac.drop_object(engine)
+}
+
+/// The same bounded intensity/duration pair that passed the map. The
+/// controller path has no audio events and never routes to the trackpad.
+priv fn pad_pattern(p:rakt.input.Pulse) -> Option<str> {
+    if p.device != 4 || p.ms == 0 || p.ms > 500 || p.percent == 0 || p.percent > 100 { return .None }
+    let intensity = p.percent.to_f64()/100.0
+    let duration = p.ms.to_f64()/1000.0
+    .Some("{\"Version\":1.0,\"Pattern\":[{\"Event\":{\"Time\":0,\"EventType\":\"HapticContinuous\",\"EventDuration\":$duration,\"EventParameters\":[{\"ParameterID\":\"HapticIntensity\",\"ParameterValue\":$intensity}]}}]}")
+}
+
+priv fn pad_data(p:rakt.input.Pulse) -> u64 needs { rakt.mac.Cocoa } {
+    let pattern = pad_pattern(p) ?? return 0
+    let bytes:[u8] = pattern
+    rakt.mac.Cocoa.bytes(rakt.mac.Cocoa.cls(c"NSData"),rakt.mac.Cocoa.sel(c"dataWithBytes:length:"),bytes)
+}
+
+priv fn vibrate(engine:u64,p:rakt.input.Pulse) -> bool needs { rakt.mac.Cocoa,Native } {
+    if engine == 0 { return false }
+    let data = pad_data(p)
+    data != 0 && Native.play(engine,rakt.mac.Cocoa.sel(c"playPatternFromData:error:"),data,0) != 0
+}
+
+/// A new or unfocused controller supplies the baseline only. A held
+/// button must be released and pressed again before it can activate UI.
+priv fn sample_pad(mut g:Game,mut previous:Vec<bool>,current:[bool],live:bool) -> bool {
+    if current.len() != 4 || previous.len() != 4 { return false }
+    let changed = false
+    for i in 0u64..4 {
+        if live && previous[i] != current[i] && raw(mut g,4,i+1,current[i]) { changed = true }
+        previous[i] = current[i]
+    }
+    changed
+}
+
+priv fn pad_events(mut g:Game,mut p:Panel) -> bool needs { rakt.mac.Cocoa } {
+    let pads = scan_pads(p.pad)
+    let pad = pads.profile
+    let swapped = pad != p.pad
+    if swapped {
+        let released = rakt.input.unplug(mut g.map,4)
+        for e in released { if e.action == USE { g.remap = false } }
+        stop_actuator(p.engine)
+        rakt.mac.drop_object(p.pad)
+        p.pad = 0
+        p.engine = 0
+        if pad != 0 {
+            let engine = make_actuator(pads.actuator)
+            if !rakt.input.plug(mut g.map,.{id:4,kind:.Gamepad,feedback:engine != 0}) {
+                stop_actuator(engine)
+                return false
+            }
+            p.pad = rakt.mac.Cocoa.send(pad,rakt.mac.Cocoa.sel(c"retain"))
+            p.engine = engine
+        }
+    }
+    if pad == 0 { return false }
+    let dpad = rakt.mac.Cocoa.send(pad,rakt.mac.Cocoa.sel(c"dpad"))
+    let inputs:Vec<u64> = [
+        rakt.mac.Cocoa.send(dpad,rakt.mac.Cocoa.sel(c"down")),
+        rakt.mac.Cocoa.send(dpad,rakt.mac.Cocoa.sel(c"up")),
+        rakt.mac.Cocoa.send(pad,rakt.mac.Cocoa.sel(c"buttonA")),
+        rakt.mac.Cocoa.send(pad,rakt.mac.Cocoa.sel(c"buttonB"))]
+    let current:Vec<bool> = []
+    for button in inputs {
+        current.push(rakt.mac.Cocoa.flag(button,rakt.mac.Cocoa.sel(c"isPressed")) != 0)
+    }
+    sample_pad(mut g,mut p.previous,current.view_of(),!swapped && p.active)
+}
+
+/// Device inventory never starts a discovery session or actuates a motor.
+/// Parse the same pattern as a supported controller even on a Mac with none.
+priv fn inspect_pads() -> u8 needs { rakt.mac.Cocoa,std.sys.Stdio } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let pads = scan_pads(0)
+    let data = pad_data(.{device:4,percent:35,ms:40})
+    if data == 0 { return 1 }
+    let dict = rakt.mac.Cocoa.three(rakt.mac.Cocoa.cls(c"NSJSONSerialization"),rakt.mac.Cocoa.sel(c"JSONObjectWithData:options:error:"),data,0,0)
+    if dict == 0 { return 1 }
+    let pattern = rakt.mac.Cocoa.two(rakt.mac.alloc(c"CHHapticPattern"),rakt.mac.Cocoa.sel(c"initWithDictionary:error:"),dict,0)
+    defer rakt.mac.drop_object(pattern)
+    let valid = pattern != 0
+    std.sys.Stdio.write_out("{\"controllers\":${pads.count},\"extended\":${pads.extended},\"with_haptics\":${pads.haptic},\"pattern_valid\":$valid,\"actuated\":false}\n") ?? return 3
+    if valid { 0 } else { 1 }
+}
+
+test "unsupported and reordered controllers do not hide an active extended profile" {
+    let pads = Pads {}
+    consider_pad(mut pads,22,0,1)
+    assert pads.count == 1 && pads.extended == 0 && pads.haptic == 0 && pads.profile == 0
+    consider_pad(mut pads,22,11,0)
+    assert pads.profile == 11 && pads.actuator == 0
+    consider_pad(mut pads,22,22,44)
+    consider_pad(mut pads,22,33,0)
+    assert pads.count == 4 && pads.extended == 3 && pads.haptic == 1
+    assert pads.profile == 22 && pads.actuator == 44
+}
+
+test "controller reconnect and blur require a fresh button press" {
+    let g = setup(true) ?? { assert false; return }
+    let previous:Vec<bool> = [false,false,false,false]
+    let pressed:Vec<bool> = [false,false,true,false]
+    let up:Vec<bool> = [false,false,false,false]
+    assert !sample_pad(mut g,mut previous,pressed.view_of(),false)
+    assert !sample_pad(mut g,mut previous,pressed.view_of(),true) && g.phase == 0
+    assert !sample_pad(mut g,mut previous,up.view_of(),true)
+    assert sample_pad(mut g,mut previous,pressed.view_of(),true) && g.phase == 1
+    assert rakt.input.gate(mut g.map,.{focused:false}).len() == 1 && clean(g.map)
+    assert !sample_pad(mut g,mut previous,up.view_of(),false)
+    assert !sample_pad(mut g,mut previous,pressed.view_of(),false)
+    let _ = rakt.input.gate(mut g.map,.{})
+    assert !sample_pad(mut g,mut previous,pressed.view_of(),true) && g.moves == 0
+    assert !sample_pad(mut g,mut previous,up.view_of(),true)
+    assert sample_pad(mut g,mut previous,pressed.view_of(),true) && g.moves == 1
+    assert rakt.input.unplug(mut g.map,4).len() == 1 && clean(g.map)
+    assert rakt.input.feedback(mut g.map).is_empty()
+}
+
+test "controller pattern is haptic only and cannot play pointer feedback" {
+    let p = pad_pattern(.{device:4,ms:40,percent:35}) ?? { assert false; return }
+    let decoded = std.json.Value.parse(p) ?? { assert false; return }
+    assert (decoded.get("Pattern") ?? .Null).len() == 1 && !p.contains("Audio")
+    assert p.contains("HapticContinuous") && p.contains("HapticIntensity")
+    assert p.contains("\"EventDuration\":0.04") && p.contains("\"ParameterValue\":0.35")
+    assert pad_pattern(.{device:2,ms:40,percent:35}) is .None
+    assert pad_pattern(.{device:4,ms:501,percent:35}) is .None
+}

@@ -51,7 +51,9 @@ screen with the first lantern facing east. No server or signing is
 required for either terminal mode.
 
 The [shared check](../bench/inputs.blood) runs the second command and
-independently verifies the first. The audit replays synthetic keyboard,
+independently verifies all 12 frames of the first. On an Apple silicon
+Mac it also runs the controller check below and records its JSON result.
+The audit replays synthetic keyboard,
 pointer, touch and gamepad events followed by headless actions. Each
 route starts 24 new games and alternates English and German at different
 sizes. Compare `runs[].ids` for the chosen controls and `runs[].states`
@@ -77,8 +79,16 @@ mkdir -p Harbour.app/Contents/MacOS
 cp beacon/Info.plist Harbour.app/Contents/
 blood build beacon.main -o Harbour.app/Contents/MacOS/beacon
 codesign --force --sign - Harbour.app
+./Harbour.app/Contents/MacOS/beacon --devices
 open Harbour.app
 ```
+
+The [controller check](../examples/consumer/beacon/controller.blood)
+reports how many controllers GameController exposes, how many support
+the extended profile and how many of those advertise haptics. It asks
+Core Haptics to parse the 40 ms alignment cue without playing it. A
+successful check reports `pattern_valid=true` and `actuated=false`.
+Zero reported controllers still permits keyboard and pointer play.
 
 Use Up and Down, Return and Escape, or click the buttons. The Select key
 setting switches between Return and Space. The mouse wheel scrolls the
@@ -94,10 +104,15 @@ The Mac host uses AppKit labels, buttons, event characters and accessibility
 labels. Its declared native signatures and the extra selectors are in
 [the package manifest](../examples/consumer/beacon/package.blood).
 Text editing handles committed key characters and grapheme deletion.
-Full IME composition, direct touchscreen input and controller vibration
-remain outside this example. The first extended controller supplies
-navigation. The host maps alignment cues to the system trackpad effect.
-The portable tests do not establish physical-device delivery.
+The first extended controller supplies navigation. It remains selected
+if the device list changes order. On replacement, held buttons must
+come up before they can trigger an action. If an extended controller
+supports haptics, its own alignments request a 35% pulse on a supported
+actuator. The host uses a haptic-only engine for that controller and
+AppKit alignment feedback for pointer and trackpad input. Neither a
+parsed pattern nor an event replay proves physical vibration.
+Full IME composition and direct touchscreen input remain outside
+this example.
 
 ## Integrate another game
 
