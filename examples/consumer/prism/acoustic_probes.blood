@@ -1,0 +1,164 @@
+namespace prism
+
+/// The same stone and 24 kHz Ember pickup as the shared surface trial.
+/// Panels stand on the route, offscreen relative to a +Z view direction.
+priv fn grotto(wall:bool,wet:u64,cave:bool,tail:bool) -> Option<rakt.acoustics.Geometry> {
+    let catalog = slab_catalog() ?? return .None
+    let panels:Vec<rakt.acoustics.Panel> = []
+    if wall {
+        panels.push(.{axis:2,center:.{y:1.0,z:2.0},half:.{x:0.75,y:2.0},
+            material:.{instance:1,surface:73,wet:wet}})
+    }
+    if cave {
+        panels.push(.{axis:0,center:.{x:9.0,y:1.0,z:4.0},half:.{y:3.0,z:3.0},material:.{instance:2,surface:73}})
+        panels.push(.{axis:0,center:.{x:15.0,y:1.0,z:4.0},half:.{y:3.0,z:3.0},material:.{instance:3,surface:73}})
+        panels.push(.{axis:2,center:.{x:12.0,y:1.0,z:7.0},half:.{x:3.0,y:3.0},material:.{instance:4,surface:73}})
+    }
+    let rooms:Vec<rakt.acoustics.Room> = []
+    if tail {
+        rooms.push(.{center:.{x:12.0,y:1.0,z:4.0},half:.{x:3.0,y:3.0,z:3.0},fade_m:1.0,
+            material:.{instance:10,surface:73}})
+    }
+    rakt.acoustics.geometry(catalog,panels.view_of(),rooms.view_of())
+}
+
+priv fn cave_refill(mut m:rakt.acoustics.Mixer,id:u64,raw:[u8]) -> bool {
+    let w = rakt.acoustics.writable(m,id) ?? return true
+    if w.count == 0 { return true }
+    if w.first+w.count > raw.len()/2 { return false }
+    rakt.acoustics.feed(mut m,id,w.first,raw[2*w.first..2*(w.first+w.count)])
+}
+
+@derive(Copy,std.Json)
+priv struct CaveLevels { left:f64, right:f64 }
+
+priv fn cave_levels(frames:[rakt.acoustics.Stereo]) -> CaveLevels {
+    let a = 0.0
+    let b = 0.0
+    for v in frames { a += v.left*v.left; b += v.right*v.right }
+    .{left:std.f64.sqrt(a/frames.len().to_f64()),right:std.f64.sqrt(b/frames.len().to_f64())}
+}
+
+priv struct CaveProbe {
+    path:rakt.acoustics.Response
+    block:Vec<rakt.acoustics.Stereo>
+    rms:CaveLevels
+}
+
+priv fn cave_take(raw:[u8],g:rakt.acoustics.Geometry,l:rakt.acoustics.Listener,
+             s:rakt.acoustics.Motion,volume:f64) -> Option<CaveProbe> {
+    let paths = rakt.acoustics.query(g,l,s) ?? return .None
+    let mixer = rakt.acoustics.open(1,12000,2) ?? return .None
+    if !rakt.acoustics.bus(mut mixer,1,volume) ||
+       !rakt.acoustics.queue(mut mixer,.{id:90,at:437,frames:12000,source:s,bus:1}) ||
+       !cave_refill(mut mixer,90,raw) { return .None }
+    let pcm:Vec<rakt.acoustics.Stereo> = []
+    for _ in 0u64..4 {
+        let part = rakt.acoustics.render(mut mixer,g,l,3500) ?? return .None
+        for frame in part { pcm.push(frame) }
+    }
+    if rakt.acoustics.metrics(mixer).underruns != 0 { return .None }
+    let rms = cave_levels(pcm.view_of())
+    .Some(.{path:move paths,block:move pcm,rms:rms})
+}
+
+priv fn cave_pcm(raw:[u8],k:u64) -> f64 {
+    let v = std.bytes.load_u16_le(raw,k*2).to_i64()
+    if v >= 32768 { v -= 65536 }
+    v.to_f64()/32768.0
+}
+
+priv fn cave_difference(a:CaveProbe,b:CaveProbe) -> Option<u64> {
+    for i in 0..a.block.len() {
+        if a.block[i].left != b.block[i].left || a.block[i].right != b.block[i].right { return .Some(i) }
+    }
+    .None
+}
+
+@derive(std.Json)
+priv struct AcousticReading {
+    from_left:CaveLevels
+    from_right:CaveLevels
+    unobstructed:CaveLevels
+    blocked:CaveLevels
+    soaked:CaveLevels
+    reflected:CaveLevels
+    room:CaveLevels
+    pickup_onset:u64
+    direct_delay:u64
+    first_reflection:u64
+    first_room_return:u64
+    direct_error:f64
+    doppler_error:f64
+    half_bus_ratio:f64
+    half_distance_ratio:f64
+    cave:rakt.acoustics.Response
+    dry:rakt.acoustics.Response
+    wet:rakt.acoustics.Response
+}
+
+/// Independent time-domain reference for centre panning at four metres.
+/// Check both channels and the entire excerpt after fractional resampling.
+priv fn cave_centre_error(raw:[u8],p:CaveProbe,ratio:f64) -> f64 {
+    let maximum = 0.0
+    for i in 0..p.block.len() {
+        let expected = 0.0
+        if i >= 717 {
+            let index = (i-717).to_f64()*ratio
+            if index < 12000.0 {
+                let k = index.to_u64()
+                let t = index-k.to_f64()
+                let a = cave_pcm(raw,k)
+                let b = cave_pcm(raw,std.num.min(k+1,11999u64))
+                expected = (a+(b-a)*t)*std.f64.sqrt(0.5)/4.0
+            }
+        }
+        maximum = std.num.max(maximum,std.f64.abs(expected-p.block[i].left))
+        maximum = std.num.max(maximum,std.f64.abs(expected-p.block[i].right))
+    }
+    maximum
+}
+
+/// Compare the first differing samples of matched takes. The recording
+/// itself provides the onset. No additional excitation is mixed in.
+priv fn cave_measures(raw:[u8]) -> Option<AcousticReading> {
+    let air = grotto(false,0,false,false) ?? return .None
+    let stone = grotto(true,0,false,false) ?? return .None
+    let wet = grotto(true,900,false,false) ?? return .None
+    let early = grotto(false,0,true,false) ?? return .None
+    let chamber = grotto(false,0,true,true) ?? return .None
+    let ear = rakt.acoustics.Listener {motion:.{position:.{x:3.0,y:1.0,z:4.0}}}
+    let s = rakt.acoustics.Motion {position:.{y:1.0}}
+    let left = cave_take(raw,air,ear,s,1.0) ?? return .None
+    ear.motion.position.x = -3.0
+    let right = cave_take(raw,air,ear,s,1.0) ?? return .None
+    ear.motion.position = .{y:1.0,z:2.0}
+    let near = cave_take(raw,air,ear,s,1.0) ?? return .None
+    ear.motion.position.z = 4.0
+    let full = cave_take(raw,air,ear,s,1.0) ?? return .None
+    let half = cave_take(raw,air,ear,s,0.5) ?? return .None
+    let behind = cave_take(raw,stone,ear,s,1.0) ?? return .None
+    let soaked = cave_take(raw,wet,ear,s,1.0) ?? return .None
+    ear.motion.velocity.z = -34.3
+    s.velocity.z = 34.3
+    let moving = cave_take(raw,air,ear,s,1.0) ?? return .None
+    ear.motion.velocity.z = 0.0
+    s.velocity.z = 0.0
+    ear.motion.position.x = 12.0
+    s.position.x = 12.0
+    let reflected = cave_take(raw,early,ear,s,1.0) ?? return .None
+    let room = cave_take(raw,chamber,ear,s,1.0) ?? return .None
+    let onset = 0u64
+    while onset < 12000 && cave_pcm(raw,onset) == 0.0 { onset += 1 }
+    let arrival = 0u64
+    while arrival < full.block.len() && full.block[arrival].left == 0.0 { arrival += 1 }
+    let first = cave_difference(full,reflected) ?? return .None
+    let tail = cave_difference(reflected,room) ?? return .None
+    let offset = 437+onset
+    if onset == 12000 || arrival < offset || first < offset || tail < offset || full.rms.left <= 0.0 { return .None }
+    .Some(.{from_left:left.rms,from_right:right.rms,unobstructed:full.rms,blocked:behind.rms,soaked:soaked.rms,
+        reflected:reflected.rms,room:room.rms,pickup_onset:onset,direct_delay:arrival-offset,
+        first_reflection:first-offset,first_room_return:tail-offset,direct_error:cave_centre_error(raw,full,1.0),
+        doppler_error:cave_centre_error(raw,moving,11.0/9.0),half_bus_ratio:half.rms.left/full.rms.left,
+        half_distance_ratio:near.rms.left/full.rms.left,cave:room.path.clone(),dry:behind.path.clone(),wet:soaked.path.clone()})
+}

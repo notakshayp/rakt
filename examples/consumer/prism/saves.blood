@@ -1,0 +1,171 @@
+namespace prism
+
+/// Last resident cell just exited. The destination and its post are not
+/// loaded yet. Neither the engine nor the save file owns a live pointer.
+priv fn post_departure() -> rakt.saves.State {
+    let s = rakt.saves.State {schema:2,content:"post-v2",tick:40,seed:7,cell:8,target:.None,
+        references:[],changes:[],fields:[.{name:"fuel",value:"4"}]}
+    s.changes.push(.{cell:s.cell,seed:s.seed*101+s.cell,object:23,value:2})
+    s.references.push(.{cell:9,entity:13,incarnation:2})
+    s.target = .Some(9)
+    s.tick += 1
+    s
+}
+
+priv fn post_rules() -> rakt.saves.Contract {
+    .{schema:2,content:"post-v2",seed:7,required:["fuel"]}
+}
+
+priv fn post_problem(s:rakt.saves.State) -> str {
+    if s.tick != 41 { return "tick" }
+    if s.cell != 8 { return "cell" }
+    if s.target != .Some(9) { return "target" }
+    if s.references.len() != 1 || s.references[0].cell != 9 || s.references[0].entity != 13 ||
+       s.references[0].incarnation != 2 { return "references[0]" }
+    if s.changes.len() != 1 || s.changes[0].cell != 8 || s.changes[0].seed != 715 ||
+       s.changes[0].object != 23 || s.changes[0].value != 2 { return "changes[0]" }
+    let n = std.num.parse_u64(rakt.saves.value(s,"fuel") ?? "") ?? return "fields.fuel"
+    if n == 0 || n > 10 { return "fields.fuel" }
+    ""
+}
+
+priv fn post_events(move s:rakt.saves.State) -> Vec<str> {
+    let events:Vec<str> = []
+    if !post_problem(s).is_empty() { return events }
+    let fuel = std.num.parse_u64(rakt.saves.value(s,"fuel") ?? "") ?? return events
+    let destination = s.target ?? return events
+    s.tick += 1
+    s.cell = destination
+    s.target = .None
+    events.push("${s.tick}/load/${s.cell}")
+    for h in s.references {
+        if h.cell == s.cell { events.push("${s.tick}/post/${h.entity}/${h.incarnation}") }
+    }
+    s.tick += 1
+    s.cell -= 1
+    for edit in s.changes {
+        if edit.cell == s.cell && edit.seed == s.seed*101+s.cell {
+            events.push("${s.tick}/restore/${edit.object}/${edit.value}")
+        }
+    }
+    events.push("${s.tick}/fuel/${fuel-1}")
+    events
+}
+
+priv fn migrate_post(mut old:rakt.saves.Candidate) -> str {
+    if old.state.schema != 1 { return "schema" }
+    if old.state.content != "post-v1" { return "content" }
+    let next = old.state.clone()
+    if next.fields.len() != 1 || next.fields[0].name != "oil" { return "fields.oil" }
+    next.fields[0].name = "fuel"
+    next.schema = 2
+    next.content = "post-v2"
+    rakt.saves.migrate(mut old,move next)
+}
+
+/// Frozen schema-one fixture. No v2 constructor or rename is used here.
+priv fn legacy_post() -> str {
+    r#"{"schema":1,"content":"post-v1","tick":41,"seed":7,"cell":8,"target":9,"references":[{"cell":9,"entity":13,"incarnation":2}],"changes":[{"cell":8,"seed":715,"object":23,"value":2}],"fields":[{"name":"oil","value":"4"}]}"#
+}
+
+priv fn post_root() -> str { "prism-results/save-check" }
+
+/// Process A exits with a complete pending write and no publish call.
+pub fn save_interrupted() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    provide { std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemStdio } {
+        let folder = post_root()
+        let exists = std.sys.Fs.exists(folder) ?? return 1
+        if exists {
+            std.sys.Stdio.eprintln("Use a fresh consumer export for the save fixture")
+            return 1
+        }
+        let s = post_departure()
+        let begin = std.sys.Clock.now()
+        let .Ok(w) = rakt.saves.stage(folder,1,0,s) else { return 1 }
+        let staged = std.sys.Clock.now()
+        let .Ok(receipt) = rakt.saves.publish(mut w) else { return 1 }
+        let done = std.sys.Clock.now()
+        if receipt.generation != 1 || rakt.saves.publish(mut w) is .Ok(_) { return 1 }
+        let old = std.json.decode<rakt.saves.State>(legacy_post()) ?? return 1
+        let .Ok(first) = rakt.saves.stage(folder,2,0,old) else { return 1 }
+        let .Ok(legacy) = rakt.saves.publish(mut first) else { return 1 }
+        let next = post_departure()
+        next.tick += 1
+        next.target = .None
+        next.cell = 9
+        let .Ok(cancelled) = rakt.saves.stage(folder,1,1,next) else { return 1 }
+        if !rakt.saves.cancel(mut cancelled) || rakt.saves.publish(mut cancelled) is .Ok(_) { return 1 }
+        if !(rakt.saves.stage(folder,1,0,next) is .Err("generation")) { return 1 }
+        let .Ok(pending) = rakt.saves.stage(folder,1,1,next) else { return 1 }
+        let events = post_events(move s)
+        std.sys.Stdio.write_out("{\"ok\":true,\"cancelled\":true,\"bytes\":${receipt.bytes},\"legacy_bytes\":${legacy.bytes},\"stage_ns\":${staged-begin},\"publish_ns\":${done-staged},\"save_ns\":${done-begin},\"events\":${std.json.encode(events)}}\n") ?? return 3
+        0
+    }
+}
+
+priv fn backup_check(folder:str) -> bool needs { std.sys.Fs } {
+    let s = post_departure()
+    let .Ok(first) = rakt.saves.stage(folder,3,0,s) else { return false }
+    if rakt.saves.publish(mut first) is .Err(_) { return false }
+    s.tick += 1
+    let .Ok(next) = rakt.saves.stage(folder,3,1,s) else { return false }
+    if rakt.saves.publish(mut next) is .Err(_) { return false }
+    let .Ok(second) = rakt.saves.load(folder,3) else { return false }
+    if second.generation != 2 || second.state.tick != 42 { return false }
+    std.sys.Fs.write_atomic("$folder/slot-3-0.json","{") ?? return false
+    let .Ok(previous) = rakt.saves.load(folder,3) else { return false }
+    previous.generation == 1 && previous.state.tick == 41 && (previous.recovery ?? "") == "envelope"
+}
+
+/// Process B has no in-memory access to process A's world or ticket.
+pub fn save_recovery() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    provide { std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemStdio } {
+        let folder = post_root()
+        let rules = post_rules()
+        let live = post_departure()
+        live.tick = 0
+        let begin = std.sys.Clock.now()
+        let .Ok(file) = rakt.saves.load(folder,1) else { return 1 }
+        if !rakt.saves.restore(mut live,file,rules,post_problem(file.state)).is_empty() { return 1 }
+        let recovered = std.sys.Clock.now()
+        if file.generation != 1 || (file.recovery ?? "") != "interrupted" { return 1 }
+        let current = post_events(live.clone())
+        let before = std.json.encode(live)
+        let migration = std.sys.Clock.now()
+        let .Ok(old) = rakt.saves.load(folder,2) else { return 1 }
+        if !migrate_post(mut old).is_empty() ||
+           !rakt.saves.restore(mut live,old,rules,post_problem(old.state)).is_empty() { return 1 }
+        let migrated = std.sys.Clock.now()
+        let events = post_events(live.clone())
+        if std.json.encode(events) != std.json.encode(current) || events.len() != 4 || std.json.encode(live) != before { return 1 }
+        old.state.tick = 42
+        if rakt.saves.restore(mut live,old,rules,post_problem(old.state)) != "tick" { return 1 }
+        old.state.tick = 41
+        old.state.fields[0].value = "empty"
+        let rejected = rakt.saves.restore(mut live,old,rules,post_problem(old.state))
+        if rejected != "fields.fuel" || std.json.encode(live) != before || !backup_check(folder) { return 1 }
+        std.sys.Stdio.write_out("{\"ok\":true,\"recovery\":\"interrupted\",\"generation\":${file.generation},\"bytes\":${file.bytes},\"legacy_bytes\":${old.bytes},\"restore_ns\":${recovered-begin},\"migration_ns\":${migrated-migration},\"rejected\":\"$rejected\",\"unchanged\":true,\"backup\":true,\"restored\":${std.json.encode(current)},\"migrated\":${std.json.encode(events)}}\n") ?? return 3
+        0
+    }
+}
+
+test "unloaded post references resolve and seeded edits replay after migration" {
+    let s = post_departure()
+    let events = post_events(move s)
+    assert std.json.encode(events) == r#"["42/load/9","42/post/13/2","43/restore/23/2","43/fuel/3"]"#
+    let old = std.json.decode<rakt.saves.State>(legacy_post()) ?? { assert false; return }
+    let candidate = rakt.saves.Candidate {state:move old,generation:1,bytes:0,recovery:.None}
+    assert migrate_post(mut candidate).is_empty()
+    assert std.json.encode(candidate.state) == std.json.encode(post_departure())
+}
+
+pub fn inspect_save() -> u8 needs { std.sys.Fs,std.sys.Env,std.sys.Stdio } {
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let slot = std.num.parse_u64(args[1]) ?? return 2
+        let data = rakt.saves.inspect(args[0],slot)
+        std.sys.Stdio.write_out("$data\n") ?? return 3
+        if data.starts_with(r#"{"ok":true"#) { 0 } else { 1 }
+    }
+}

@@ -1,0 +1,233 @@
+namespace rakt.extensions
+
+pub const API_MAJOR:u64 = 1
+pub const API_MINOR:u64 = 1
+pub const MAX_MODULES:u64 = 64
+
+@derive(Copy, Eq)
+pub enum Feature { Gameplay, Editor, Import }
+
+@derive(Copy, Eq)
+pub struct Access {
+    pub gameplay:bool = false
+    pub editor:bool = false
+    pub import_assets:bool = false
+}
+
+@derive(Copy, Eq)
+pub struct Module {
+    pub id:u64
+    pub revision:u64
+    pub api_major:u64 = API_MAJOR
+    pub api_minor:u64 = 0
+    pub needs_access:Access
+}
+
+@derive(Copy)
+pub struct Event { pub feature:Feature, pub value:u64 }
+
+/// Host IDs must be unique among concurrently reachable registries.
+/// A successful replacement always issues a fresh generation.
+@derive(Copy, Eq)
+pub struct Handle { owner:u64, id:u64, generation:u64 }
+
+@derive(Copy,std.Json)
+pub struct Counts {
+    pub attempts:u64 = 0
+    pub initialized:u64 = 0
+    pub failed_init:u64 = 0
+    pub reloaded:u64 = 0
+    pub cleaned:u64 = 0
+    pub active:u64 = 0
+    pub peak:u64 = 0
+    pub delivered:u64 = 0
+    pub closed:bool = false
+}
+
+priv struct Entry<T> {
+    module:Module
+    handle:Handle
+    state:T
+}
+
+pub struct Registry<T> {
+    owner:u64
+    grants:Access
+    capacity:u64
+    entries:Vec<Entry<T>>
+    stats:Counts
+}
+
+pub fn registry<T>(owner:u64,grants:Access,capacity:u64) -> Result<Registry<T>,str> {
+    if owner == 0 { return .Err("invalid_host") }
+    if capacity == 0 || capacity > MAX_MODULES { return .Err("invalid_capacity") }
+    .Ok(.{owner:owner,grants:grants,capacity:capacity,entries:[],stats:.{}})
+}
+
+pub fn counts<T>(r:Registry<T>) -> Counts { r.stats }
+
+pub fn compatible(m:Module,grants:Access) -> str {
+    if m.id == 0 || m.revision == 0 { return "invalid_module" }
+    if m.api_major != API_MAJOR { return "api_major" }
+    if m.api_minor > API_MINOR { return "api_minor" }
+    let a = m.needs_access
+    if !a.gameplay && !a.editor && !a.import_assets { return "no_features" }
+    if a.gameplay && !grants.gameplay { return "gameplay_required" }
+    if a.editor && !grants.editor { return "editor_required" }
+    if a.import_assets && !grants.import_assets { return "import_required" }
+    ""
+}
+
+priv fn locate<T>(r:Registry<T>,handle:Handle) -> Option<u64> {
+    for i in 0..r.entries.len() { if r.entries[i].handle == handle { return .Some(i) } }
+    .None
+}
+
+priv fn preflight<T>(r:Registry<T>,m:Module) -> str {
+    if r.stats.closed { return "registry_closed" }
+    if r.stats.attempts == std.u64.MAX { return "generation_exhausted" }
+    compatible(m,r.grants)
+}
+
+/// The factory returns an owned state on success. A refused initialization
+/// must release its own temporary resources before returning None.
+pub fn register<T>(mut r:Registry<T>,m:Module,start:|Module| -> Option<T> from {start}) -> Result<Handle,str> {
+    let reason = preflight(r,m)
+    if !reason.is_empty() { return .Err(move reason) }
+    for entry in r.entries {
+        if entry.module.id == m.id { return .Err("already_registered") }
+    }
+    if r.entries.len() == r.capacity { return .Err("registry_full") }
+    r.stats.attempts += 1
+    let .Some(state) = start(m) else {
+        r.stats.failed_init += 1
+        return .Err("init_failed")
+    }
+    let handle = Handle {owner:r.owner,id:m.id,generation:r.stats.attempts}
+    r.entries.push(.{module:m,handle:handle,state:move state})
+    r.stats.initialized += 1
+    r.stats.active += 1
+    r.stats.peak = std.num.max(r.stats.peak,r.stats.active)
+    .Ok(handle)
+}
+
+/// Preflight and initialize the candidate before retiring the old state.
+/// The same module can change its declared features on an upgrade.
+pub fn reload<T>(mut r:Registry<T>,old:Handle,m:Module,start:|Module| -> Option<T> from {start},
+                 cleanup:|mut T| -> () from {cleanup}) -> Result<Handle,str> {
+    let reason = preflight(r,m)
+    if !reason.is_empty() { return .Err(move reason) }
+    let .Some(i) = locate(r,old) else { return .Err("stale_handle") }
+    if m.id != old.id { return .Err("wrong_module") }
+    if m.revision <= r.entries[i].module.revision { return .Err("revision_not_newer") }
+    r.stats.attempts += 1
+    let .Some(state) = start(m) else {
+        r.stats.failed_init += 1
+        return .Err("init_failed")
+    }
+    let handle = Handle {owner:r.owner,id:m.id,generation:r.stats.attempts}
+    cleanup(mut r.entries[i].state)
+    r.entries[i] = .{module:m,handle:handle,state:move state}
+    r.stats.cleaned += 1
+    r.stats.initialized += 1
+    r.stats.reloaded += 1
+    .Ok(handle)
+}
+
+priv fn allows(a:Access,feature:Feature) -> bool {
+    match feature {
+        .Gameplay => a.gameplay
+        .Editor => a.editor
+        .Import => a.import_assets
+    }
+}
+
+pub fn dispatch<T>(mut r:Registry<T>,handle:Handle,event:Event,
+                    run:|mut T,Event| -> u64 from {run}) -> Result<u64,str> {
+    if r.stats.closed { return .Err("registry_closed") }
+    let .Some(i) = locate(r,handle) else { return .Err("stale_handle") }
+    if !allows(r.entries[i].module.needs_access,event.feature) { return .Err("feature_not_declared") }
+    let answer = run(mut r.entries[i].state,event)
+    r.stats.delivered += 1
+    .Ok(answer)
+}
+
+pub fn unregister<T>(mut r:Registry<T>,handle:Handle,cleanup:|mut T| -> () from {cleanup}) -> str {
+    if r.stats.closed { return "registry_closed" }
+    let .Some(i) = locate(r,handle) else { return "stale_handle" }
+    cleanup(mut r.entries[i].state)
+    let _ = r.entries.swap_remove(i) ?? return "registry_inconsistent"
+    r.stats.cleaned += 1
+    r.stats.active -= 1
+    ""
+}
+
+/// Close is idempotent. Previously unregistered entries are never revisited.
+pub fn shutdown<T>(mut r:Registry<T>,cleanup:|mut T| -> () from {cleanup}) {
+    while !r.entries.is_empty() {
+        let i = r.entries.len()-1
+        cleanup(mut r.entries[i].state)
+        let _ = r.entries.swap_remove(i) ?? return
+        r.stats.cleaned += 1
+        r.stats.active -= 1
+    }
+    r.stats.closed = true
+}
+
+test "capabilities and API compatibility are checked before initialization" {
+    let m = Module {id:4,revision:1,needs_access:.{gameplay:true}}
+    let a = Access {gameplay:true}
+    assert compatible(m,a).is_empty()
+    assert compatible(m,.{}) == "gameplay_required"
+    m.api_minor = API_MINOR+1
+    assert compatible(m,a) == "api_minor"
+    m.api_minor = 0
+    m.api_major = 0
+    assert compatible(m,a) == "api_major"
+    m.api_major = API_MAJOR
+    m.needs_access = .{import_assets:true}
+    assert compatible(m,a) == "import_required"
+    m.needs_access = .{editor:true}
+    assert compatible(m,a) == "editor_required"
+    m.needs_access = .{}
+    assert compatible(m,a) == "no_features"
+    m.id = 0
+    assert compatible(m,a) == "invalid_module"
+}
+
+test "handles belong to one registry and survive another slot's removal" {
+    let access = Access {gameplay:true}
+    let .Ok(one) = registry<u64>(1,access,2) else { assert false; return }
+    let .Ok(two) = registry<u64>(2,access,1) else { assert false; return }
+    let m = Module {id:2,revision:1,needs_access:access}
+    let .Ok(a) = register(mut one,m,|d| { .Some(d.id) }) else { assert false; return }
+    let .Ok(b) = register(mut two,m,|d| { .Some(d.id) }) else { assert false; return }
+    assert a != b && unregister(mut one,b,|mut n| { n = 0 }) == "stale_handle"
+    m.id = 3
+    assert register(mut two,m,|d| { .Some(d.id) }) is .Err("registry_full")
+    let .Ok(c) = register(mut one,m,|d| { .Some(d.id) }) else { assert false; return }
+    assert unregister(mut one,a,|mut n| { n = 0 }).is_empty()
+    let event = Event {feature:.Gameplay,value:6}
+    assert dispatch(mut one,c,event,|mut n,e| { n += e.value; n }) is .Ok(9)
+    shutdown(mut one,|mut n| { n = 0 })
+    shutdown(mut two,|mut n| { n = 0 })
+    assert counts(one).peak == 2 && counts(one).cleaned == 2 && counts(two).cleaned == 1
+}
+
+test "import callbacks run only for declared assets and wrong-ID replacement is inert" {
+    let grants = Access {import_assets:true}
+    assert registry<u64>(0,grants,1) is .Err("invalid_host")
+    assert registry<u64>(8,grants,65) is .Err("invalid_capacity")
+    let .Ok(r) = registry<u64>(8,grants,1) else { assert false; return }
+    let descriptor = Module {id:77,revision:2,needs_access:grants}
+    let .Ok(h) = register(mut r,descriptor,|d| { .Some(d.id) }) else { assert false; return }
+    descriptor.id = 78
+    descriptor.revision = 3
+    assert reload(mut r,h,descriptor,|d| { .Some(d.id) },|mut n| { n = 0 }) is .Err("wrong_module")
+    let request = Event {feature:.Import,value:10}
+    assert dispatch(mut r,h,request,|mut n,e| { n += e.value; n }) is .Ok(87)
+    assert counts(r).attempts == 1 && counts(r).cleaned == 0
+    shutdown(mut r,|mut n| { n = 0 })
+    assert register(mut r,descriptor,|d| { .Some(d.id) }) is .Err("registry_closed")
+    assert counts(r).cleaned == 1 && counts(r).active == 0
+}

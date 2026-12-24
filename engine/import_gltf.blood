@@ -1,0 +1,237 @@
+namespace rakt.assets
+
+/// Canonical interleaved mesh followed by UInt32 indices. The two leading
+/// UInt32 words give vertex and index count. Preserve distinct seam vertices.
+pub struct Model { pub mesh:std.bytes.Bytes, pub motion:rakt.motion.Library }
+
+@derive(Copy)
+priv struct Span { at:u64, stride:u64, count:u64 }
+
+priv fn item(v:std.json.Value,key:str) -> Option<std.json.Value> {
+    let data = v.get(key) ?? return .None
+    .Some(move data)
+}
+
+priv fn field(v:std.json.Value,key:str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn num(v:std.json.Value,key:str) -> u64 { field(v,key).as_u64() ?? std.u64.MAX }
+priv fn text(v:std.json.Value,key:str) -> str { field(v,key).as_str() ?? "" }
+priv fn optional(v:std.json.Value,key:str,fallback:u64) -> u64 {
+    if item(v,key) is .None { return fallback }
+    num(v,key)
+}
+priv fn one(v:std.json.Value,key:str) -> std.json.Value {
+    let items = field(v,key)
+    if items.len() != 1 { return .Null }
+    items.at(0) ?? .Null
+}
+
+priv fn span(doc:std.json.Value,length:u64,index:u64,component:u64,shape:str,size:u64) -> Option<Span> {
+    let a = field(doc,"accessors").at(index) ?? return .None
+    let view = field(doc,"bufferViews").at(num(a,"bufferView")) ?? return .None
+    let count = num(a,"count")
+    let start = optional(view,"byteOffset",0)
+    let extra = optional(a,"byteOffset",0)
+    let n = num(view,"byteLength")
+    let stride = optional(view,"byteStride",size)
+    let align:u64 = if component == 5123 { 2 } else { 4 }
+    if num(view,"buffer") != 0 || num(a,"componentType") != component || text(a,"type") != shape ||
+       item(a,"sparse") is .Some(_) || (field(a,"normalized").as_bool() ?? false) ||
+       count == 0 || count > 1048576 || start > length || n > length-start ||
+       extra > n || stride < size || stride > 252 || stride%align != 0 ||
+       (start+extra)%align != 0 || extra%align != 0 || (count-1)*stride+size > n-extra { return .None }
+    .Some(.{at:start+extra,stride:stride,count:count})
+}
+
+priv fn scalar(bin:[u8],base:u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(bin,base)).to_f64()
+}
+
+priv fn point(bin:[u8],start:u64) -> rakt.spatial.Point {
+    rakt.spatial.v(scalar(bin,start),scalar(bin,start+4),scalar(bin,start+8))
+}
+
+priv fn unit(p:rakt.spatial.Point) -> bool {
+    std.f64.abs(rakt.spatial.dot(p,p)-1.0) < 0.0001
+}
+
+priv fn vector(v:std.json.Value) -> Option<rakt.spatial.Point> {
+    let xyz = std.json.decode<Vec<f64>>(v.encode()) ?? return .None
+    if xyz.len() != 3 { return .None }
+    .Some(rakt.spatial.v(xyz[0],xyz[1],xyz[2]))
+}
+
+priv fn geometry(doc:std.json.Value,bin:[u8],joints:u64) -> Option<std.bytes.Bytes> {
+    let p = one(one(doc,"meshes"),"primitives")
+    let attr = field(p,"attributes")
+    if optional(p,"mode",4) != 4 || num(p,"material") != 0 || item(p,"targets") is .Some(_) { return .None }
+    let n = bin.len()
+    let pos = span(doc,n,num(attr,"POSITION"),5126,"VEC3",12) ?? return .None
+    let normal = span(doc,n,num(attr,"NORMAL"),5126,"VEC3",12) ?? return .None
+    let tangent = span(doc,n,num(attr,"TANGENT"),5126,"VEC4",16) ?? return .None
+    let uv = span(doc,n,num(attr,"TEXCOORD_0"),5126,"VEC2",8) ?? return .None
+    let ids = span(doc,n,num(attr,"JOINTS_0"),5121,"VEC4",4) ?? return .None
+    let weights = span(doc,n,num(attr,"WEIGHTS_0"),5126,"VEC4",16) ?? return .None
+    let index = num(p,"indices")
+    let ix = field(doc,"accessors").at(index) ?? return .None
+    let component = num(ix,"componentType")
+    if component != 5123 && component != 5125 { return .None }
+    let indices = span(doc,n,index,component,"SCALAR",if component == 5123 { 2 } else { 4 }) ?? return .None
+    if indices.count%3 != 0 || pos.count > 262144 || item(attr,"JOINTS_1") is .Some(_) ||
+       item(attr,"WEIGHTS_1") is .Some(_) { return .None }
+    for s in [normal,tangent,uv,ids,weights] { if s.count != pos.count { return .None } }
+    let position = field(doc,"accessors").at(num(attr,"POSITION")) ?? return .None
+    let low = vector(field(position,"min")) ?? return .None
+    let high = vector(field(position,"max")) ?? return .None
+    let data = std.bytes.Bytes.with_capacity(8+68*pos.count+4*indices.count)
+    data.push_u32_le(pos.count.to_u32())
+    data.push_u32_le(indices.count.to_u32())
+    for i in 0..pos.count {
+        let a = pos.at+i*pos.stride
+        let b = normal.at+i*normal.stride
+        let c = tangent.at+i*tangent.stride
+        let d = uv.at+i*uv.stride
+        let e = ids.at+i*ids.stride
+        let f = weights.at+i*weights.stride
+        let xyz = point(bin,a)
+        let up = point(bin,b)
+        let side = point(bin,c)
+        if !std.f64.is_finite(xyz.x) || !std.f64.is_finite(xyz.y) || !std.f64.is_finite(xyz.z) ||
+           xyz.x < low.x || xyz.y < low.y || xyz.z < low.z || xyz.x > high.x || xyz.y > high.y || xyz.z > high.z ||
+           !unit(up) || !unit(side) || std.f64.abs(rakt.spatial.dot(up,side)) > 0.0001 ||
+           std.f64.abs(scalar(bin,c+12)) != 1.0 || !std.f64.is_finite(scalar(bin,d)) ||
+           !std.f64.is_finite(scalar(bin,d+4)) { return .None }
+        let total = 0.0
+        for j in 0u64..4 {
+            let w = scalar(bin,f+4*j)
+            if !std.f64.is_finite(w) || w < 0.0 || w > 1.0 || bin[e+j].to_u64() >= joints { return .None }
+            if w > 0.0 {
+                for k in 0..j { if bin[e+k] == bin[e+j] && scalar(bin,f+4*k) > 0.0 { return .None } }
+            }
+            total += w
+        }
+        if std.f64.abs(total-1.0) > 0.00001 { return .None }
+        data.push_bytes(bin[a..a+12])
+        data.push_bytes(bin[b..b+12])
+        data.push_bytes(bin[c..c+16])
+        data.push_bytes(bin[d..d+8])
+        data.push_bytes(bin[e..e+4])
+        data.push_bytes(bin[f..f+16])
+    }
+    for i in 0..indices.count {
+        let at = indices.at+i*indices.stride
+        let v = if component == 5123 { std.bytes.load_u16_le(bin,at).to_u32() } else { std.bytes.load_u32_le(bin,at) }
+        if v.to_u64() >= pos.count || (component == 5123 && v == 65535) { return .None }
+        data.push_u32_le(v)
+    }
+    .Some(move data)
+}
+
+/// Aligned bind axes. Roles follow the skin's joint order, parents before
+/// children. Validate any inverse bind against the accumulated translations.
+priv fn rig(doc:std.json.Value,bin:[u8],nodes:[u64]) -> Option<Vec<rakt.motion.Joint>> {
+    let all = field(doc,"nodes")
+    let skin = one(doc,"skins")
+    let roots = std.json.decode<Vec<u64>>(field(one(doc,"scenes"),"nodes").encode()) ?? return .None
+    if nodes.is_empty() || nodes.len() > 256 || all.len() != nodes.len()+1 || roots.len() != 2 ||
+       roots[0] != nodes[0] || optional(skin,"skeleton",nodes[0]) != nodes[0] { return .None }
+    let mesh = all.at(roots[1]) ?? return .None
+    if num(mesh,"mesh") != 0 || num(mesh,"skin") != 0 || item(mesh,"children") is .Some(_) { return .None }
+    let parents = Vec.filled<u64>(nodes.len(),0)
+    let joints:Vec<rakt.motion.Joint> = []
+    for i in 0..nodes.len() {
+        let node = all.at(nodes[i]) ?? return .None
+        if nodes[i] == roots[1] || item(node,"mesh") is .Some(_) || item(node,"skin") is .Some(_) ||
+           item(node,"matrix") is .Some(_) || item(node,"scale") is .Some(_) || item(node,"rotation") is .Some(_) ||
+           (i > 0 && parents[i] == 0) { return .None }
+        for k in 0..i { if nodes[k] == nodes[i] { return .None } }
+        let pos = rakt.spatial.v(0.0,0.0,0.0)
+        if item(node,"translation") is .Some(v) { pos = vector(v) ?? return .None }
+        joints.push(.{role:i+1,parent:parents[i],offset:pos})
+        if item(node,"children") is .Some(v) {
+            let children = std.json.decode<Vec<u64>>(v.encode()) ?? return .None
+            for id in children {
+                let found = false
+                for j in i+1..nodes.len() {
+                    if nodes[j] != id { continue }
+                    if parents[j] != 0 { return .None }
+                    parents[j] = i+1
+                    found = true
+                }
+                if !found { return .None }
+            }
+        }
+    }
+    if !rakt.motion.valid_rig(joints.view_of()) { return .None }
+    let bind = rakt.motion.world(joints.view_of(),rakt.motion.rest(joints.view_of())) ?? return .None
+    let inverse = item(skin,"inverseBindMatrices")
+    let matrices = Span {at:0,stride:0,count:0}
+    if inverse is .Some(id) {
+        matrices = span(doc,bin.len(),id.as_u64() ?? return .None,5126,"MAT4",64) ?? return .None
+        if matrices.count != nodes.len() { return .None }
+    }
+    for i in 0..nodes.len() {
+        let p = bind[i].p
+        let values:Vec<f64> = [1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,-p.x,-p.y,-p.z,1.0]
+        for k in 0u64..16 {
+            let expected = if k%5 == 0 { 1.0 } else { 0.0 }
+            if matrices.count > 0 { expected = scalar(bin,matrices.at+i*matrices.stride+k*4) }
+            if !std.f64.is_finite(expected) || std.f64.abs(expected-values[k]) > 0.00001 { return .None }
+        }
+    }
+    .Some(move joints)
+}
+
+priv fn rotation(doc:std.json.Value,bin:[u8],nodes:[u64]) -> Option<rakt.motion.Clip> {
+    let anim = one(doc,"animations")
+    let channel = one(anim,"channels")
+    let target = field(channel,"target")
+    let sampler = one(anim,"samplers")
+    if num(channel,"sampler") != 0 || text(target,"path") != "rotation" ||
+       (item(sampler,"interpolation") is .Some(_) && text(sampler,"interpolation") != "LINEAR") { return .None }
+    let role = 0u64
+    for i in 0..nodes.len() { if nodes[i] == num(target,"node") { role = i+1 } }
+    let t = span(doc,bin.len(),num(sampler,"input"),5126,"SCALAR",4) ?? return .None
+    let q = span(doc,bin.len(),num(sampler,"output"),5126,"VEC4",16) ?? return .None
+    if role == 0 || t.count < 2 || t.count > 4096 || t.count != q.count { return .None }
+    let keys:Vec<rakt.motion.Key> = []
+    let end = 0u64
+    for i in 0..t.count {
+        let seconds = scalar(bin,t.at+i*t.stride)
+        if !std.f64.is_finite(seconds) || seconds < 0.0 || seconds > 1666.6667 { return .None }
+        let tick = (seconds*60.0+0.5).to_u64()
+        if std.f64.abs(seconds*60.0-tick.to_f64()) > 0.01 || (i == 0 && tick != 0) || (i > 0 && tick <= end) { return .None }
+        let at = q.at+i*q.stride
+        let a = point(bin,at)
+        let w = scalar(bin,at+12)
+        if !std.f64.is_finite(w) || !std.f64.is_finite(rakt.spatial.dot(a,a)) ||
+           std.f64.abs(rakt.spatial.dot(a,a)+w*w-1.0) > 0.0001 { return .None }
+        keys.push(.{at:tick,rotation:.{x:a.x,y:a.y,z:a.z,w:w}})
+        end = tick
+    }
+    let origin = rakt.spatial.v(0.0,0.0,0.0)
+    .Some(.{id:1,group:1,ticks:end,root:[.{at:0,p:origin,yaw:0.0},.{at:end,p:origin,yaw:0.0}],
+        tracks:[.{role:role,keys:move keys}],markers:[]})
+}
+
+/// Resolve only the exact resources supplied by the caller. No document URI
+/// is opened, fetched or interpreted as a filesystem path.
+pub fn gltf(raw:str,buffer_uri:str,bin:[u8],image_uri:str) -> Option<Model> {
+    if raw.len() > 1048576 || bin.len() > 33554432 || buffer_uri.is_empty() || image_uri.is_empty() { return .None }
+    let doc = std.json.Value.parse(raw) ?? return .None
+    let buffer = one(doc,"buffers")
+    let texture = one(doc,"textures")
+    let material = one(doc,"materials")
+    let pbr = field(material,"pbrMetallicRoughness")
+    let map = field(pbr,"baseColorTexture")
+    if text(field(doc,"asset"),"version") != "2.0" || optional(doc,"scene",0) != 0 ||
+       field(doc,"extensionsRequired").len() != 0 || text(buffer,"uri") != buffer_uri ||
+       num(buffer,"byteLength") != bin.len() || num(map,"index") != 0 || optional(map,"texCoord",0) != 0 ||
+       num(texture,"source") != 0 || item(texture,"sampler") is .Some(_) || text(one(doc,"images"),"uri") != image_uri ||
+       item(material,"normalTexture") is .Some(_) || item(pbr,"metallicRoughnessTexture") is .Some(_) ||
+       item(material,"occlusionTexture") is .Some(_) || item(material,"emissiveTexture") is .Some(_) { return .None }
+    let nodes = std.json.decode<Vec<u64>>(field(one(doc,"skins"),"joints").encode()) ?? return .None
+    let joints = rig(doc,bin,nodes.view_of()) ?? return .None
+    let track = rotation(doc,bin,nodes.view_of()) ?? return .None
+    let mesh = geometry(doc,bin,joints.len()) ?? return .None
+    .Some(.{mesh:move mesh,motion:.{source:move joints,clips:[track]}})
+}

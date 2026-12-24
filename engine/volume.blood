@@ -1,0 +1,221 @@
+namespace rakt.volume
+
+/// Eight cells along each tile axis. The game chooses materials and
+/// supplies a versioned, immutable base in x-fastest order.
+@derive(Copy, Eq, std.Json)
+pub struct Layout {
+    pub width:u64
+    pub height:u64
+    pub depth:u64
+    pub generator:u64
+    pub seed:u64
+}
+
+@derive(Copy, std.Json)
+pub struct Edit {
+    pub x:u64
+    pub y:u64
+    pub z:u64
+    pub w:u64
+    pub h:u64
+    pub d:u64
+    pub solid:bool
+}
+
+@derive(std.Json)
+priv struct History { format:u64, base:Layout, operations:Vec<Edit> }
+
+pub struct World {
+    layout:Layout
+    rock:Vec<bool>
+    stamps:Vec<u64>
+    log:Vec<Edit> = []
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Stamp { pub tile:u64, pub revision:u64 }
+
+@derive(std.Json)
+pub struct Change {
+    pub cells:u64
+    pub dirty:Vec<Stamp>
+}
+
+pub fn create(layout:Layout,move field:Vec<bool>) -> Option<World> {
+    for n in [layout.width,layout.height,layout.depth] {
+        if n == 0 || n > 128 || n%8 != 0 { return .None }
+    }
+    if layout.generator == 0 || field.len() != layout.width*layout.height*layout.depth { return .None }
+    .Some(.{layout:layout,rock:move field,stamps:Vec.filled<u64>(layout.width*layout.height*layout.depth/512,0)})
+}
+
+priv fn address(a:Layout,x:u64,y:u64,z:u64) -> u64 {
+    x+a.width*(y+a.height*z)
+}
+
+priv fn tile(a:Layout,x:u64,y:u64,z:u64) -> u64 {
+    x/8+(a.width/8)*(y/8+(a.height/8)*(z/8))
+}
+
+pub fn sample(w:World,x:u64,y:u64,z:u64) -> Option<bool> {
+    let a = w.layout
+    if x >= a.width || y >= a.height || z >= a.depth { return .None }
+    .Some(w.rock[address(a,x,y,z)])
+}
+
+pub fn tiles(w:World) -> u64 { w.stamps.len() }
+
+pub fn stamp(w:World,id:u64) -> Option<Stamp> {
+    if id >= tiles(w) { return .None }
+    .Some(.{tile:id,revision:w.stamps[id]})
+}
+
+/// Dirty stamps also invalidate navigation, vegetation and water caches.
+/// Stamps are local to this loaded world. Drop all cache entries on reload.
+pub fn current(w:World,token:Stamp) -> bool {
+    stamp(w,token.tile) == .Some(token)
+}
+
+priv fn mark(mut w:World,mut change:Change,id:u64,version:u64) {
+    if w.stamps[id] == version { return }
+    w.stamps[id] = version
+    change.dirty.push(.{tile:id,revision:version})
+}
+
+priv fn extent(start:u64,n:u64,end:u64) -> bool {
+    start < end && n > 0 && n <= end-start
+}
+
+/// Half-open additive or subtractive box. Reject the whole edit before any
+/// mutation. Mark each affected tile and just its face-sharing seam owners.
+pub fn apply(mut w:World,e:Edit) -> Result<Change,str> {
+    let a = w.layout
+    if !extent(e.x,e.w,a.width) || !extent(e.y,e.h,a.height) || !extent(e.z,e.d,a.depth) { return .Err("bounds") }
+    if e.w*e.h*e.d > 4096 { return .Err("brush_limit") }
+    if w.log.len() >= 1024 { return .Err("history_limit") }
+    let version = w.log.len()+1
+    let change = Change {cells:0,dirty:[]}
+    for z in e.z..e.z+e.d { for y in e.y..e.y+e.h { for x in e.x..e.x+e.w {
+        let index = address(a,x,y,z)
+        if w.rock[index] == e.solid { continue }
+        w.rock[index] = e.solid
+        change.cells += 1
+        mark(mut w,mut change,tile(a,x,y,z),version)
+        if x%8 == 0 && x > 0 { mark(mut w,mut change,tile(a,x-1,y,z),version) }
+        if x%8 == 7 && x+1 < a.width { mark(mut w,mut change,tile(a,x+1,y,z),version) }
+        if y%8 == 0 && y > 0 { mark(mut w,mut change,tile(a,x,y-1,z),version) }
+        if y%8 == 7 && y+1 < a.height { mark(mut w,mut change,tile(a,x,y+1,z),version) }
+        if z%8 == 0 && z > 0 { mark(mut w,mut change,tile(a,x,y,z-1),version) }
+        if z%8 == 7 && z+1 < a.depth { mark(mut w,mut change,tile(a,x,y,z+1),version) }
+    } } }
+    if change.cells > 0 { w.log.push(e) }
+    .Ok(move change)
+}
+
+pub fn edits(w:World) -> str {
+    std.json.encode(History {format:1,base:w.layout,operations:w.log.clone()})
+}
+
+pub fn replay(layout:Layout,move field:Vec<bool>,raw:str) -> Result<World,str> {
+    if raw.len() > 262144 { return .Err("size") }
+    let history = std.json.decode<History>(raw) ?? return .Err("decode")
+    if history.format != 1 || history.base != layout { return .Err("generator") }
+    if history.operations.len() > 1024 { return .Err("history_limit") }
+    let w = create(layout,move field) ?? return .Err("base")
+    for e in history.operations {
+        let .Ok(change) = apply(mut w,e) else { return .Err("operation") }
+        if change.cells == 0 { return .Err("base_mismatch") }
+    }
+    .Ok(move w)
+}
+
+/// Each face is the common boundary of one solid and one empty cell.
+/// Corners are ordered with outward winding. The game owns its material.
+@derive(Copy)
+pub struct Face {
+    pub a:rakt.spatial.Point
+    pub b:rakt.spatial.Point
+    pub c:rakt.spatial.Point
+    pub d:rakt.spatial.Point
+}
+
+priv fn corner(axis:u64,plane:f64,u:f64,v:f64) -> rakt.spatial.Point {
+    if axis == 0 { return rakt.spatial.v(plane,u,v) }
+    if axis == 1 { return rakt.spatial.v(v,plane,u) }
+    rakt.spatial.v(u,v,plane)
+}
+
+pub struct Skin { pub source:Stamp, pub faces:Vec<Face> }
+
+/// Rebuild at most 512 cells. Read neighbours from the same volume so
+/// touching solids in different tiles never produce internal polygons.
+pub fn mesh(w:World,id:u64) -> Option<Skin> {
+    let token = stamp(w,id) ?? return .None
+    let a = w.layout
+    let start_x = (id%(a.width/8))*8
+    let start_y = ((id/(a.width/8))%(a.height/8))*8
+    let start_z = id/((a.width/8)*(a.height/8))*8
+    let result:Vec<Face> = []
+    let sizes:Vec<u64> = [a.width,a.height,a.depth]
+    let strides:Vec<u64> = [1,a.width,a.width*a.height]
+    for z in start_z..start_z+8 { for y in start_y..start_y+8 { for x in start_x..start_x+8 {
+        let i = address(a,x,y,z)
+        if !w.rock[i] { continue }
+        let loc:Vec<u64> = [x,y,z]
+        for axis in 0u64..3 {
+            let u = loc[(axis+1)%3].to_f64()
+            let v = loc[(axis+2)%3].to_f64()
+            for side in 0u64..2 {
+                if side == 0 && loc[axis] > 0 && w.rock[i-strides[axis]] { continue }
+                if side == 1 && loc[axis]+1 < sizes[axis] && w.rock[i+strides[axis]] { continue }
+                let plane = (loc[axis]+side).to_f64()
+                let b = corner(axis,plane,u+1.0,v)
+                let d = corner(axis,plane,u,v+1.0)
+                result.push(.{a:corner(axis,plane,u,v),b:if side == 1 { b } else { d },
+                    c:corner(axis,plane,u+1.0,v+1.0),d:if side == 1 { d } else { b }})
+            }
+        }
+    } } }
+    .Some(.{source:token,faces:move result})
+}
+
+test "a shared face is emitted once after carving and stale boundary owners expire" {
+    let layout = Layout {width:16,height:8,depth:8,seed:0,generator:1}
+    let field = Vec.filled<bool>(1024,false)
+    field[7] = true
+    field[8] = true
+    let .Some(w) = create(layout,move field) else { assert false; return }
+    let .Some(left) = mesh(w,0) else { assert false; return }
+    let .Some(right) = mesh(w,1) else { assert false; return }
+    assert left.faces.len() == 5 && right.faces.len() == 5
+    let cut = Edit {x:7,y:0,z:0,w:1,h:1,d:1,solid:false}
+    let .Ok(change) = apply(mut w,cut) else { assert false; return }
+    assert change.dirty.len() == 2 && !current(w,left.source) && !current(w,right.source)
+    let .Some(open) = mesh(w,1) else { assert false; return }
+    assert open.faces.len() == 6
+    let .Ok(noop) = apply(mut w,cut) else { assert false; return }
+    assert noop.dirty.is_empty() && current(w,open.source)
+    let bad = cut
+    bad.w = std.u64.MAX
+    assert apply(mut w,bad) is .Err("bounds") && current(w,open.source)
+    assert sample(w,16,0,0) is .None && mesh(w,2) is .None
+}
+
+/// Save a dependency set with a cached query. Include halo tiles used by
+/// clearance, drainage or placement tests, even when the result is empty.
+pub struct Dependencies { sources:Vec<Stamp> }
+
+pub fn watch(w:World,ids:[u64]) -> Option<Dependencies> {
+    if ids.is_empty() || ids.len() > tiles(w) { return .None }
+    let tracked:Vec<Stamp> = []
+    for id in ids {
+        let token = stamp(w,id) ?? return .None
+        tracked.push(token)
+    }
+    .Some(.{sources:move tracked})
+}
+
+pub fn fresh(w:World,d:Dependencies) -> bool {
+    for s in d.sources { if !current(w,s) { return false } }
+    !d.sources.is_empty()
+}

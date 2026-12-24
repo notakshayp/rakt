@@ -1,0 +1,189 @@
+namespace rakt.world_project
+
+@derive(std.Json)
+pub struct Host {
+    pub platform:str
+    pub cpu:str
+    pub logical:str
+    pub kernel:str
+    pub backend:str = "cpu"
+    pub width:u64 = 320
+    pub height:u64 = 180
+}
+
+priv fn cpu_value(data:std.json.Value,key:str) -> str {
+    let entries = data.get("lscpu") ?? return ""
+    for i in 0..entries.len() {
+        let row = entries.at(i) ?? continue
+        if ((row.get("field") ?? .Null).as_str() ?? "") == key {
+            return (row.get("data") ?? .Null).as_str() ?? ""
+        }
+    }
+    ""
+}
+
+/// Only fixed host queries. A target name never selects a process.
+pub fn probe() -> Option<Host> needs { std.sys.Process } {
+    let system = std.sys.Process.run_status(.{program:"uname",args:["-sm"],cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
+    let release = std.sys.Process.run_status(.{program:"uname",args:["-r"],cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
+    let ok = std.sys.Exit.Code {code:0}
+    if system.status != ok || release.status != ok { return .None }
+    let h = Host {platform:system.stdout.trim().clone(),cpu:"",logical:"",kernel:release.stdout.trim().clone()}
+    if h.platform == "Linux x86_64" {
+        let cpu = std.sys.Process.run_status(.{program:"env",args:["LC_ALL=C","lscpu","--json"],cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
+        if cpu.status != ok { return .None }
+        let desc = std.json.Value.parse(cpu.stdout) ?? return .None
+        h.cpu = cpu_value(desc,"Model name:")
+        h.logical = cpu_value(desc,"CPU(s):")
+    } else if h.platform == "Darwin arm64" {
+        let cpu = std.sys.Process.run_status(.{program:"/usr/sbin/sysctl",args:["-n","machdep.cpu.brand_string"],cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
+        let logical = std.sys.Process.run_status(.{program:"/usr/sbin/sysctl",args:["-n","hw.logicalcpu"],cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
+        if cpu.status != ok || logical.status != ok { return .None }
+        h.cpu = cpu.stdout.trim().clone()
+        h.logical = logical.stdout.trim().clone()
+    } else { return .None }
+    if h.cpu.is_empty() || h.logical.is_empty() || h.kernel.is_empty() { return .None }
+    .Some(move h)
+}
+
+pub fn verdict(h:Host,t:Target,p95:u64,rss:u64) -> str {
+    if h.platform != t.platform || h.backend != t.backend || h.width != t.width || h.height != t.height ||
+       h.cpu.is_empty() || (!t.cpu.is_empty() && h.cpu != t.cpu) || p95 == 0 || rss == 0 { return "skipped" }
+    if p95 > t.p95_ns || rss > t.rss_bytes { "missed" } else { "met" }
+}
+
+@derive(Copy,std.Json)
+pub struct Trial {
+    pub level:u64
+    pub frames:u64 = 0
+    pub p50_ns:u64 = 0
+    pub p95_ns:u64 = 0
+    pub p99_ns:u64 = 0
+    pub worst_ns:u64 = 0
+    pub worst_pose:u64 = 0
+    pub compared_px:u64 = 0
+    pub changed_px:u64 = 0
+    pub max_changed_px:u64 = 0
+    pub max_lost_px:u64 = 0
+    pub defect_pose:u64 = 0
+    pub accepted:bool = false
+}
+
+@derive(std.Json)
+pub struct Choice {
+    pub world:str
+    pub prior:u64
+    pub best:u64
+}
+
+@derive(std.Json)
+pub struct Comparison {
+    pub choice:Choice
+    pub poses:u64
+    pub trials:Vec<Trial>
+    pub peak_rss_bytes:u64
+    pub outcomes:Vec<str>
+}
+
+/// Keep an explicit prior setting. Refuse stale worlds and stale active levels.
+pub fn apply(w:World,c:Choice,active:u64,undo:bool) -> Option<u64> {
+    if w.identity != c.world || c.prior > w.bounds.max_level || c.best > w.bounds.max_level { return .None }
+    if undo && active == c.best { return .Some(c.prior) }
+    if !undo && active == c.prior { return .Some(c.best) }
+    .None
+}
+
+priv fn compare_frame(mut t:Trial,pose:u64,ns:u64,a:rakt.spatial.View,b:rakt.spatial.View) -> bool {
+    let changed = 0u64
+    let lost = 0u64
+    let visible = 0u64
+    for i in 0..a.objects.len() {
+        if a.objects[i] != 0 { visible += 1 }
+        if a.objects[i] != 0 && b.objects[i] == 0 { lost += 1 }
+        if a.objects[i] != b.objects[i] || a.depth[i] != b.depth[i] || a.canvas.rgb[i] != b.canvas.rgb[i] { changed += 1 }
+    }
+    if visible == 0 || ns == 0 { return false }
+    t.compared_px += a.objects.len()
+    t.changed_px += changed
+    t.max_lost_px = std.num.max(t.max_lost_px,lost)
+    if changed > t.max_changed_px { t.max_changed_px = changed; t.defect_pose = pose }
+    if ns > t.worst_ns { t.worst_ns = ns; t.worst_pose = pose }
+    t.frames += 1
+    true
+}
+
+priv fn finish(mut t:Trial,b:Bounds,move sorted:Vec<u64>) {
+    sorted.sort()
+    t.p50_ns = sorted[(t.frames*50+99)/100-1]
+    t.p95_ns = sorted[(t.frames*95+99)/100-1]
+    t.p99_ns = sorted[(t.frames*99+99)/100-1]
+    t.accepted = t.max_changed_px <= b.max_changed_px && t.max_lost_px <= b.max_lost_px
+}
+
+/// One warmup, then two measured laps. Reverse level order on lap two.
+/// The reference draw, comparison, file I/O and host probe are outside
+/// each measured interval. All candidates see exactly the same cameras.
+pub fn tune(w:World,s:Spec,h:Host,cameras:[rakt.spatial.Camera]) -> Option<Comparison> {
+    if cameras.is_empty() || cameras.len() > 512 || digest(s) != w.identity ||
+       h.width != 320 || h.height != 180 || h.backend != "cpu" { return .None }
+    let end = w.bounds.max_level
+    let trials:Vec<Trial> = []
+    for level in 0..end+1 {
+        if render(w,cameras[0],level) is .None { return .None }
+        trials.push(.{level:level})
+    }
+    let times = Vec.filled<u64>(2*cameras.len()*(end+1),0)
+    for lap in 0u64..2 { for i in 0..cameras.len() {
+        let clean = render(w,cameras[i],0) ?? return .None
+        for k in 0..end+1 {
+            let level = if lap == 0 { k } else { end-k }
+            let start = std.perf.now_ns()
+            let frame = render(w,cameras[i],level) ?? return .None
+            let ns = std.perf.now_ns()-start
+            let item = trials[level]
+            if !compare_frame(mut item,i,ns,clean,frame) { return .None }
+            trials[level] = item
+            times[(lap*cameras.len()+i)*(end+1)+level] = ns
+        }
+    } }
+    let best = 0u64
+    for i in 0..trials.len() {
+        let item = trials[i]
+        let series:Vec<u64> = []
+        for k in 0..item.frames { series.push(times[k*(end+1)+i]) }
+        finish(mut item,w.bounds,move series)
+        trials[i] = item
+        if trials[i].accepted && trials[i].p95_ns < trials[best].p95_ns { best = i }
+    }
+    if !trials[0].accepted { return .None }
+    let rss = std.perf.peak_rss_bytes() ?? return .None
+    let outcomes:Vec<str> = []
+    for t in s.targets { outcomes.push(verdict(h,t,trials[best].p95_ns,rss)) }
+    .Some(.{choice:.{world:w.identity.clone(),prior:0,best:best},poses:cameras.len(),
+        trials:move trials,peak_rss_bytes:rss,outcomes:move outcomes})
+}
+
+test "a missed hardware budget or absent observation cannot become a pass" {
+    let t = Target {platform:"Linux x86_64",cpu:"",backend:"cpu",width:320,height:180,p95_ns:100,rss_bytes:1000}
+    let h = Host {platform:"Linux x86_64",cpu:"processor",logical:"4",kernel:"test"}
+    assert verdict(h,t,100,1000) == "met"
+    assert verdict(h,t,101,1000) == "missed" && verdict(h,t,100,1001) == "missed"
+    assert verdict(h,t,0,1000) == "skipped" && verdict(h,t,10,0) == "skipped"
+    t.cpu = "other"
+    assert verdict(h,t,10,1) == "skipped"
+    t.cpu = ""
+    t.backend = "metal"
+    assert verdict(h,t,10,1) == "skipped"
+}
+
+test "strict bounds reject one changed pixel even at a lower frame time" {
+    let t = Trial {level:2,frames:3,max_changed_px:1}
+    finish(mut t,.{max_level:3,max_changed_px:0,max_lost_px:0},[3,1,2])
+    assert !t.accepted && t.p50_ns == 2 && t.p95_ns == 3 && t.p99_ns == 3
+}
+
+test "host model and visible processors come from separate observations" {
+    let cpu = std.json.Value.parse(r#"{"lscpu":[{"field":"CPU(s):","data":"4"},{"field":"Model name:","data":"host"}]}"#) ?? .Null
+    assert cpu_value(cpu,"CPU(s):") == "4" && cpu_value(cpu,"Model name:") == "host"
+    assert cpu_value(cpu,"missing").is_empty()
+}

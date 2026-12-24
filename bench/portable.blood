@@ -91,6 +91,50 @@ priv fn pacing_checks(mut r:Run,root:str) needs { std.sys.Process,std.sys.Stdio 
     }
 }
 
+/// Replay every recorded interval. The captures contain peak sampled Metal
+/// bytes only. Use that as a conservative constant, never as a memory curve.
+priv fn quality_recording(root:str,name:str,sync:bool) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("$root/docs/evidence/courtyard-$name.json") ?? return .None
+    let data = parse(raw)
+    if !yes(data,"ok") || yes(data,"display_sync") != sync || num(data,"frames") != 2160 ||
+        num(data,"width") != 1280 || num(data,"height") != 720 { return .None }
+    let intervals = std.json.decode<Vec<u64>>(obj(obj(data,"interval_us"),"values").encode()) ?? return .None
+    let cpu = std.json.decode<Vec<u64>>(obj(obj(data,"prepare_us"),"values").encode()) ?? return .None
+    let gpu = std.json.decode<Vec<u64>>(obj(obj(data,"gpu_us"),"values").encode()) ?? return .None
+    let peak = num(data,"peak_sampled_metal_bytes")
+    if peak == 0 || intervals.len() != 2160 || cpu.len() != 2160 || gpu.len() != 2160 { return .None }
+    let result:Vec<u64> = []
+    for hz in [30u64,60u64] {
+        let b = rakt.quality.Budget {output:.{width:1280,height:720},hz:hz,memory_bytes:67108864,
+            shading:[.{pixel_limit:921600,shadow_side:1024,effects_permille:1000},
+                     .{pixel_limit:518400,shadow_side:512,effects_permille:750}],
+            geometry:[.{lod_percent:100,foliage_permille:1000},.{lod_percent:150,foliage_permille:600}]}
+        let .Some(c) = rakt.quality.controller(move b) else { return .None }
+        let misses:u64 = 0
+        let spikes:u64 = 0
+        for i in 0..intervals.len() {
+            let s = rakt.quality.Load {frame_us:intervals[i],cpu_us:cpu[i],gpu_us:.Some(gpu[i]),bytes:peak}
+            let .Some(d) = rakt.quality.observe(mut c,s) else { return .None }
+            if d.missed { misses += 1 }
+            if d.cpu_bound { spikes += 1 }
+            if d.changed || d.gpu_bound || d.memory_bound { return .None }
+        }
+        result.push(misses)
+        result.push(spikes)
+    }
+    .Some(std.json.encode(result))
+}
+
+priv fn recorded_quality(mut r:Run,root:str) needs { std.sys.Fs,std.sys.Stdio } {
+    let paced = quality_recording(root,"paced",false) ?? "null"
+    let sync = quality_recording(root,"sync",true) ?? "null"
+    let ok = paced == "[8,2,1163,2]" && sync == "[873,1,2131,5]"
+    let data = "{\"paced\":$paced,\"sync\":$sync}"
+    report(mut r,"Recorded quality",if ok { "pass" } else { "fail" },
+        if ok { "Two 2,160-frame Metal traces at 30 and 60 Hz · zero unwarranted quality drops" }
+        else { "Recorded timing or quality decisions changed" },data)
+}
+
 priv fn portable(mut r:Run) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
     let root = r.src.clone()
     tests(mut r,root,"Engine")
@@ -103,6 +147,7 @@ priv fn portable(mut r:Run) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
     }
     trace_checks(mut r,root)
     pacing_checks(mut r,root)
+    recorded_quality(mut r,root)
     let route = expect(root,"./rakt",["scenario","run","signal","--json"],0) ?? ""
     let expected = std.sys.Fs.read_text("$root/docs/evidence/signal-route.json") ?? ""
     let signal = parse(route)

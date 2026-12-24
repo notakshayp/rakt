@@ -1,0 +1,121 @@
+namespace rakt.assets
+
+/// Count PCM frames and identify the payload without synthesizing or playing it.
+@derive(Copy,std.Json)
+pub struct Wave { pub rate:u64, pub frames:u64, pub offset:u64 }
+
+pub fn wav(data:[u8]) -> Option<Wave> {
+    if data.len() < 44 || data.len() > 33554432 || data[0..4] != b"RIFF" || data[8..12] != b"WAVE" ||
+       std.bytes.load_u32_le(data,4).to_u64()+8 != data.len() { return .None }
+    let at = 12u64
+    let rate = 0u64
+    let offset = 0u64
+    let frames = 0u64
+    while at < data.len() {
+        if data.len()-at < 8 { return .None }
+        let size = std.bytes.load_u32_le(data,at+4).to_u64()
+        let tag = data[at..at+4]
+        at += 8
+        if size+size%2 > data.len()-at { return .None }
+        if tag == b"fmt " {
+            if rate != 0 || size != 16 || std.bytes.load_u16_le(data,at) != 1 ||
+               std.bytes.load_u16_le(data,at+2) != 1 || std.bytes.load_u16_le(data,at+12) != 2 ||
+               std.bytes.load_u16_le(data,at+14) != 16 { return .None }
+            rate = std.bytes.load_u32_le(data,at+4).to_u64()
+            if rate < 8000 || rate > 192000 || std.bytes.load_u32_le(data,at+8).to_u64() != rate*2 { return .None }
+        } else if tag == b"data" {
+            if rate == 0 || frames > 0 || size == 0 || size%2 != 0 { return .None }
+            offset = at
+            frames = size/2
+        }
+        at += size+size%2
+    }
+    if frames == 0 { return .None }
+    .Some(.{rate:rate,frames:frames,offset:offset})
+}
+
+priv fn delta(a:u64,b:u64) -> u64 { if a >= b { a-b } else { b-a } }
+
+priv fn predict(mode:u8,a:u64,b:u64,c:u64) -> u64 {
+    if mode == 0 { return 0 }
+    if mode == 1 { return a }
+    if mode == 2 { return b }
+    if mode == 3 { return (a+b)/2 }
+    let pa = delta(b,c)
+    let pb = delta(a,c)
+    let pc = delta(a+b,2*c)
+    if pa <= pb && pa <= pc { return a }
+    if pb <= pc { return b }
+    c
+}
+
+/// Read non-interlaced RGB8 or RGBA8, with CRC and bounded zlib checks.
+/// The glTF usage selects the encoding. PNG display metadata cannot retag a
+/// normal or roughness map as color.
+pub fn png(data:[u8],role:rakt.spatial.AtlasRole) -> Option<rakt.spatial.TextureAtlas> {
+    if data.len() < 57 || data.len() > 16777216 || std.bytes.load_u32_be(data,0) != 0x89504e47 ||
+       std.bytes.load_u32_be(data,4) != 0x0d0a1a0a || role == .Generic { return .None }
+    let side = 0u64
+    let channels = 0u64
+    let payload = std.bytes.Bytes.new()
+    let at = 8u64
+    let complete = false
+    while at < data.len() {
+        if data.len()-at < 12 { return .None }
+        let n = std.bytes.load_u32_be(data,at).to_u64()
+        if n > data.len()-at-12 { return .None }
+        let tag = data[at+4..at+8]
+        let part = data[at+8..at+8+n]
+        if std.hash.crc32(data[at+4..at+8+n]) != std.bytes.load_u32_be(data,at+8+n) { return .None }
+        at += n+12
+        if tag == b"IHDR" {
+            if side != 0 || n != 13 || part[8] != 8 || (part[9] != 2 && part[9] != 6) ||
+               part[10] != 0 || part[11] != 0 || part[12] != 0 { return .None }
+            side = std.bytes.load_u32_be(part,0).to_u64()
+            if side == 0 || side > 1024 || (side&(side-1)) != 0 || std.bytes.load_u32_be(part,4).to_u64() != side { return .None }
+            channels = if part[9] == 2 { 3 } else { 4 }
+        } else if side == 0 { return .None }
+        else if tag == b"IDAT" { payload.push_bytes(part) }
+        else if tag == b"IEND" {
+            if n != 0 || at != data.len() { return .None }
+            complete = true
+        } else if (tag[0]&32) == 0 || tag == b"tRNS" { return .None }
+    }
+    if !complete || payload.len() == 0 { return .None }
+    let row = side*channels+1
+    let raw = std.compress.deflate.inflate_zlib(payload.view_of(),.{max_out:row*side}) ?? return .None
+    if raw.len() != row*side { return .None }
+    let rgba = std.bytes.Bytes.with_capacity(side*side*4)
+    for y in 0..side {
+        let filter = raw[y*row]
+        if filter > 4 { return .None }
+        for x in 0..side*channels {
+            let i = y*row+x+1
+            let a = if x >= channels { raw[i-channels].to_u64() } else { 0u64 }
+            let b = if y > 0 { raw[i-row].to_u64() } else { 0u64 }
+            let c = if y > 0 && x >= channels { raw[i-row-channels].to_u64() } else { 0u64 }
+            raw[i] = ((raw[i].to_u64()+predict(filter,a,b,c))%256).to_u8()
+            rgba.push_byte(raw[i])
+            if channels == 3 && x%3 == 2 { rgba.push_byte(255) }
+        }
+    }
+    let levels = 1u64
+    while (side>>levels) != 0 { levels += 1 }
+    let plan = rakt.spatial.AtlasPlan {side:side*4,levels:levels,gutter:side,role:role,
+        space:if role == .Color { .Srgb } else { .Linear }}
+    let charts:Vec<rakt.spatial.AtlasIsland> = [.{x:side,y:side,width:side,height:side,wrap:.Repeat}]
+    let images:Vec<std.bytes.Bytes> = [rgba]
+    let .Ok(sheet) = rakt.spatial.atlas_mips(plan,charts.view_of(),images.view_of()) else { return .None }
+    .Some(move sheet)
+}
+
+test "PNG validation and filtering respect the consumer's color role" {
+    let rows:Vec<u8> = [0,0,0,0,255,255,255,0,0,0,0,255,255,255]
+    let image = rakt.pixels.png_rgb(2,2,rows.view_of())
+    let color = png(image.view_of(),.Color) ?? { assert false; return }
+    let mask = png(image.view_of(),.Mask) ?? { assert false; return }
+    assert color.levels.len() == 2 && mask.levels.len() == 2
+    assert color.data.view_of()[276] == 188 && mask.data.view_of()[276] == 128
+    image.set(15,1)
+    assert png(image.view_of(),.Color) is .None && wav(image.view_of()) is .None
+}

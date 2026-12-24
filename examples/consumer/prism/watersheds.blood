@@ -1,0 +1,181 @@
+namespace prism
+
+/// Two regional recipes. All assets and terrain choices belong to the game.
+priv fn watershed_recipe(which:u64) -> rakt.terrain.Recipe {
+    let north = which == 0
+    let s = rakt.terrain.Settings {seed:if north { 37 } else { 911 },x:-384,z:-384,step_m:8,cells:96,tile_cells:24,
+        relief_cm:if north { 22400 } else { 34100 },erosion:if north { 80 } else { 32 },
+        stream_area:36,waterfall_cm:if north { 470 } else { 820 },snow_cm:if north { 15700 } else { 19000 }}
+    let coast = rakt.terrain.Outlet {x:if north { -240 } else { 264 },z:-384}
+    let lake = rakt.terrain.Outlet {x:if north { 216 } else { -208 },z:208,level_cm:if north { 1200 } else { 2600 }}
+    .{settings:s,outlets:[coast,lake],pins:[.{x:0,z:0,height_cm:if north { 16800 } else { 37500 }}],
+        masks:[.{x:0,z:0,radius_m:120,raise_cm:3100,protect:85},
+               .{x:coast.x,z:-200,radius_m:144,raise_cm:-1500},
+               .{x:lake.x,z:lake.z,radius_m:112,raise_cm:-2100}]}
+}
+
+priv fn route_order(mode:u64) -> Vec<u64> {
+    let ids:Vec<u64> = []
+    for i in 0u64..16 {
+        ids.push(if mode == 0 { i } else if mode == 1 { 15-i } else { (i*13+7)%16 })
+    }
+    ids
+}
+
+/// Validate every link against the actual neighboring height and recompute
+/// catchment membership separately from the upstream area accumulation.
+priv fn basins(w:rakt.terrain.Region,r:rakt.terrain.Recipe) -> Option<Vec<u64>> {
+    let counts:Vec<u64> = [0,0]
+    for i in 0u64..9409 {
+        let c = rakt.terrain.vertex(w,i) ?? return .None
+        if c.outlet == 0 || c.outlet > 2 { return .None }
+        counts[c.outlet-1] += 1
+        let o = r.outlets[c.outlet-1]
+        let sink = ((o.z+384)/8*97+(o.x+384)/8).to_u64()
+        if i == c.downstream {
+            if sink != i || o.level_cm != c.height_cm || c.drop_cm != 0 { return .None }
+        } else {
+            let next = rakt.terrain.vertex(w,c.downstream) ?? return .None
+            if c.drop_cm == 0 || c.height_cm != next.height_cm+c.drop_cm || c.outlet != next.outlet ||
+               c.area >= next.area { return .None }
+        }
+    }
+    for i in 0u64..2 {
+        let o = r.outlets[i]
+        let c = rakt.terrain.vertex(w,((o.z+384)/8*97+(o.x+384)/8).to_u64()) ?? return .None
+        if counts[i] != c.area || counts[i] < 2 { return .None }
+    }
+    .Some(move counts)
+}
+
+priv fn seam(a:rakt.terrain.Tile,b:rakt.terrain.Tile,x:i64,z:i64,across:bool) -> bool {
+    for k in 0u64..49 {
+        let d = (k*4).to_i64()
+        let px = (x+if across { 192 } else { d }).to_f64()
+        let pz = (z+if across { d } else { 192 }).to_f64()
+        let .Some(l) = rakt.terrain.sample(a,px,pz) else { return false }
+        let .Some(r) = rakt.terrain.contact(b,px,pz,l.height_m+1.0,l.height_m-1.0) else { return false }
+        if l.height_m != r.height_m || l.normal.x != r.normal.x || l.normal.y != r.normal.y ||
+           l.normal.z != r.normal.z || l.slope != r.slope || l.drainage != r.drainage || l.biome != r.biome ||
+           l.stream != r.stream || l.waterfall != r.waterfall { return false }
+        if rakt.terrain.contact(a,px,pz,l.height_m+2.0,l.height_m+0.1) is .Some(_) { return false }
+    }
+    true
+}
+
+/// A triangle's centroid is the arithmetic mean of its packed vertices.
+/// Use the actual index buffer, independently of the height sampler.
+priv fn collisions(t:rakt.terrain.Tile) -> bool {
+    let mesh = rakt.terrain.mesh(t,0x01257371)
+    if mesh.indices.len() != 13824 || mesh.vertices.len() != 10000 { return false }
+    let points = mesh.vertices.view_of()
+    let indices = mesh.indices.view_of()
+    for i in 0u64..1152 {
+        let x = 0.0f64
+        let y = 0.0f64
+        let z = 0.0f64
+        for j in 0u64..3 {
+            let p = std.bytes.load_u32_le(indices,i*12+j*4).to_u64()*16
+            x += std.f32.from_bits(std.bytes.load_u32_le(points,p)).to_f64()
+            y += std.f32.from_bits(std.bytes.load_u32_le(points,p+4)).to_f64()
+            z += std.f32.from_bits(std.bytes.load_u32_le(points,p+8)).to_f64()
+        }
+        let .Some(hit) = rakt.terrain.contact(t,x/3.0,z/3.0,y/3.0+0.001,y/3.0-0.001) else { return false }
+        if std.f64.abs(hit.height_m-y/3.0) > 0.001 { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct WatershedSurvey {
+    seed:u64
+    mode:u64
+    generate_ns:u64
+    live_ns:u64 = 0
+    baked_ns:u64 = 0
+    peak_rss_bytes:u64 = 0
+    tile_bytes:u64 = 0
+    checksum:u32 = 0
+    streams:u64 = 0
+    falls:u64 = 0
+    edges:u64 = 0
+    triangles:u64 = 0
+    catchments:Vec<u64>
+}
+
+priv fn watershed_survey(which:u64,mode:u64) -> str needs { std.sys.Clock,std.sys.Fs } {
+    let r = watershed_recipe(which)
+    let .Ok(world) = rakt.terrain.open_region(watershed_recipe(which)) else { return "recipe" }
+    let .Ok(book) = rakt.terrain.open_region(watershed_recipe(which)) else { return "baked" }
+    let .Ok(other) = rakt.terrain.open_region(watershed_recipe(1-which)) else { return "other" }
+    let order = route_order(mode)
+    let start = std.sys.Clock.now()
+    let err = rakt.terrain.generate(mut world,order.view_of())
+    let elapsed = std.sys.Clock.now()-start
+    if !err.is_empty() { return err }
+    let .Some(counts) = basins(world,r) else { return "drainage" }
+    let stats = WatershedSurvey {seed:r.settings.seed,mode:mode,generate_ns:elapsed,catchments:move counts}
+    let checksums = Vec.filled<u32>(16,0)
+    for id in order {
+        let before = std.sys.Clock.now()
+        let .Ok(tile) = rakt.terrain.request(world,id,[]) else { return "runtime" }
+        stats.live_ns += std.sys.Clock.now()-before
+        let bytes = rakt.terrain.bake(tile)
+        stats.tile_bytes += bytes.len()
+        checksums[id] = std.bytes.load_u32_le(bytes.view_of(),bytes.len()-4)
+        let load = std.sys.Clock.now()
+        let .Ok(saved) = rakt.terrain.request(book,id,bytes.view_of()) else { return "decode" }
+        stats.baked_ns += std.sys.Clock.now()-load
+        let encoded = rakt.terrain.bake(saved)
+        if encoded.view_of() != bytes.view_of() ||
+           !(rakt.terrain.request(other,id,bytes.view_of()) is .Err("tile_header")) { return "persistence" }
+        if !collisions(saved) { return "collision" }
+        stats.triangles += 1152
+        let x = (id%4*192).to_i64()-384
+        let z = (id/4*192).to_i64()-384
+        if id%4 != 3 {
+            let .Ok(right) = rakt.terrain.request(world,id+1,[]) else { return "right" }
+            if !seam(saved,right,x,z,true) { return "vertical_edge" }
+            stats.edges += 49
+        }
+        if id/4 != 3 {
+            let .Ok(front) = rakt.terrain.request(world,id+4,[]) else { return "front" }
+            if !seam(saved,front,x,z,false) { return "horizontal_edge" }
+            stats.edges += 49
+        }
+        if id == 10 {
+            let .Some(pin) = rakt.terrain.sample(saved,0.0,0.0) else { return "pin" }
+            if pin.drainage.height_cm != r.pins[0].height_cm { return "moved_pin" }
+        }
+    }
+    let list = std.bytes.Bytes.new()
+    for crc in checksums { list.push_u32_le(crc) }
+    stats.checksum = std.hash.crc32(list.view_of())
+    for i in 0u64..9409 {
+        let .Some(c) = rakt.terrain.vertex(world,i) else { return "node" }
+        if c.area < r.settings.stream_area || c.drop_cm == 0 { continue }
+        stats.streams += 1
+        if c.drop_cm >= r.settings.waterfall_cm { stats.falls += 1 }
+    }
+    if stats.falls == 0 || stats.edges != 1176 || stats.triangles != 18432 { return "coverage" }
+    stats.peak_rss_bytes = std.perf.peak_rss_bytes() ?? 0
+    if mode == 0 {
+        let png = relief_map(world,r,stats)
+        if png.len() == 0 { return "image" }
+        std.sys.Fs.write_atomic("watershed-$which.png",png) ?? return "save"
+    }
+    "{\"ok\":true,\"stats\":${std.json.encode(stats)}}"
+}
+
+pub fn watersheds() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    provide { std.sys.SystemEnv,std.sys.SystemStdio,std.sys.Clock.Live,std.sys.SystemFs } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let which = std.num.parse_u64(args[0]) ?? return 2
+        let mode = std.num.parse_u64(args[1]) ?? return 2
+        if which > 1 || mode > 2 { return 2 }
+        let out = watershed_survey(which,mode)
+        std.sys.Stdio.write_out("$out\n") ?? return 3
+        if out.starts_with("{") { 0 } else { 1 }
+    }
+}

@@ -1,0 +1,200 @@
+namespace yard
+
+priv fn hall(x:u64,y:u64) -> u64 { y*28+x }
+
+priv fn market() -> Option<rakt.nav.Grid> {
+    let g = rakt.nav.grid(28,16,4,1) ?? return .None
+    let floor = Vec.filled<i64>(16,0)
+    for ty in 0u64..4 {
+        for tx in 0u64..7 {
+            if !rakt.nav.patch(mut g,tx,ty,floor.view_of()) { return .None }
+        }
+    }
+    for y in 0u64..16 {
+        if y != 6 && !rakt.nav.obstacle(mut g,hall(12,y),true) { return .None }
+    }
+    if !rakt.nav.link(mut g,hall(11,13),hall(13,13),true) { return .None }
+    .Some(move g)
+}
+
+priv fn change_market(mut g:rakt.nav.Grid,t:u64) -> bool {
+    if t == 6 { return rakt.nav.obstacle(mut g,hall(12,6),true) }
+    if t == 7 {
+        let ridge = Vec.filled<i64>(16,0)
+        ridge[6] = 3
+        return rakt.nav.patch(mut g,2,3,ridge.view_of())
+    }
+    if t == 8 { return rakt.nav.patch(mut g,3,3,[]) }
+    if t == 10 {
+        let flat = Vec.filled<i64>(16,0)
+        return rakt.nav.patch(mut g,3,3,flat.view_of())
+    }
+    true
+}
+
+/// Hearing takes precedence over pursuit, then fall back to searching.
+priv fn orders() -> Vec<rakt.nav.Node> {
+    [.{kind:.Condition,value:1},.{kind:.Action,value:3},.{kind:.Sequence,left:0,right:1},
+     .{kind:.Condition,value:2},.{kind:.Action,value:2},.{kind:.Sequence,left:3,right:4},
+     .{kind:.Action,value:1},.{kind:.Selector,left:5,right:6},.{kind:.Selector,left:2,right:7}]
+}
+
+@derive(Copy,std.Json)
+priv struct Event {
+    tick:u64
+    actor:u64
+    cell:u64
+    goal:u64
+    sound:u64
+    level:u64
+    seen:bool
+    choice:rakt.nav.Decision
+}
+
+@derive(std.Json)
+priv struct Route {
+    builds:u64 = 0
+    expanded:u64 = 0
+    peak_slice:u64 = 0
+    slices:u64 = 0
+    decisions:u64 = 0
+    heard:u64 = 0
+    pursuit:u64 = 0
+    searches:u64 = 0
+    door:u64 = 0
+    bypass:u64 = 0
+    yields:u64 = 0
+    no_route:u64 = 0
+    longest_wait:u64 = 0
+    stuck:u64 = 0
+    moved:u64 = 0
+    arrivals:Vec<u64> = []
+    alarm:Vec<Event> = []
+    digest:str = ""
+}
+
+@derive(std.Json)
+priv struct CrowdRun {
+    route:Route
+    hidden_heard:u64
+    hidden_decisions:u64
+    cpu_ns:u64
+    p95_ns:u64
+    peak_ns:u64
+}
+
+priv fn simulate_market(culled:bool) -> Option<CrowdRun> {
+    let g = market() ?? return .None
+    let people:Vec<rakt.nav.Person> = [.{cell:hall(7,6)}]
+    for y in 4u64..8 {
+        for x in 2u64..8 {
+            if x != 7 || y != 6 { people.push(.{cell:hall(x,y)}) }
+        }
+    }
+    let tree = orders()
+    let bell = rakt.nav.Sound {id:71,tick:9,cell:hall(24,13),strength:48}
+    let trace = std.hash.Blake3.new()
+    let r = Route {}
+    let target = hall(24,6)
+    let hidden = 0u64
+    let heard = 0u64
+    let cpu = 0u64
+    let times:Vec<u64> = []
+    for t in 0u64..80 {
+        let begin = std.perf.now_ns()
+        if !change_market(mut g,t) { return .None }
+        if t == 15 { target = hall(26,6) }
+        if t == 16 { target = hall(26,9) }
+        let events:Vec<Event> = []
+        let investigate = false
+        for k in 0..people.len() {
+            if people[k].arrived { continue }
+            let i = people[k].cell
+            let level = rakt.nav.hearing(g,i,t,bell)
+            let seen = rakt.nav.sight(g,i,target,28)
+            let facts:u64 = if level > 0 { 1 } else { 0 }
+            if seen { facts |= 2 }
+            let choice = rakt.nav.decide(tree.view_of(),facts) ?? return .None
+            if !choice.success { return .None }
+            let sound = if level > 0 { bell.id } else { 0u64 }
+            let event = Event {tick:t,actor:k,cell:i,goal:target,sound:sound,level:level,seen:seen,choice:choice}
+            events.push(event)
+            r.decisions += 1
+            let offscreen = culled && (i%28 > 8 || i/28 > 7)
+            if offscreen { hidden += 1 }
+            if choice.action == 3 {
+                if level == 0 || t != bell.tick { return .None }
+                investigate = true
+                r.alarm.push(event)
+                r.heard += 1
+                if offscreen { heard += 1 }
+            } else if choice.action == 2 && seen { r.pursuit += 1 }
+            else if choice.action == 1 && !seen { r.searches += 1 }
+            else { return .None }
+        }
+        if investigate { target = bell.cell }
+        let complete = false
+        for _ in 0u64..7 {
+            let progress = rakt.nav.solve(mut g,target,64) ?? return .None
+            r.builds = progress.builds
+            r.expanded += progress.expanded
+            r.slices += 1
+            r.peak_slice = std.num.max(r.peak_slice,progress.expanded)
+            if progress.expanded > 64 { return .None }
+            if progress.complete { complete = true; break }
+        }
+        if !complete { return .None }
+        let moves = rakt.nav.crowd(g,mut people) ?? return .None
+        let elapsed = std.perf.now_ns()-begin
+        times.push(elapsed)
+        cpu += elapsed
+        // Inspect occupancy and steps after the timed region. Neither the
+        // viewport nor the replay hash can influence the next decision.
+        let used = Vec.filled<bool>(448,false)
+        for e in events {
+            let move_step = moves[e.actor]
+            let person = people[e.actor]
+            if move_step.start != e.cell || move_step.next != person.cell ||
+               used[person.cell] || !rakt.nav.open(g,person.cell) { return .None }
+            used[person.cell] = true
+            if t >= 7 && person.cell == hall(10,13) { return .None }
+            if person.cell == hall(12,6) {
+                if t >= 6 { return .None }
+                r.door += 1
+            }
+            if move_step.state == .Traverse {
+                if t < 10 || e.cell != hall(11,13) || person.cell != hall(13,13) { return .None }
+                r.bypass += 1
+            }
+            if person.cell != e.cell { r.moved += 1 }
+            if move_step.state == .Yield { r.yields += 1 }
+            if move_step.state == .Unreachable {
+                if t != 8 && t != 9 { return .None }
+                r.no_route += 1
+            }
+            if person.waiting == 16 { r.stuck += 1 }
+            r.longest_wait = std.num.max(r.longest_wait,person.waiting)
+            if person.arrived {
+                if person.cell != hall(26,9) { return .None }
+                r.arrivals.push(t)
+            }
+        }
+        trace.update(std.json.encode(events))
+        trace.update(std.json.encode(people))
+    }
+    times.sort()
+    r.digest = std.enc.hex_32(trace.finish())
+    .Some(.{route:move r,hidden_heard:heard,hidden_decisions:hidden,cpu_ns:cpu,
+        p95_ns:times[75],peak_ns:times[79]})
+}
+
+pub fn crowd_route() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.SystemStdio } {
+        let narrow = simulate_market(true) ?? { std.sys.Stdio.eprintln("Market route failed"); return 1 }
+        let full = simulate_market(false) ?? return 1
+        let same = std.json.encode(narrow.route) == std.json.encode(full.route)
+        let data = "{\"ok\":${std.json.encode(same)},\"narrow\":${std.json.encode(narrow)},\"full\":${std.json.encode(full)}}\n"
+        std.sys.Stdio.write_out(data) ?? return 3
+        if same { 0 } else { 1 }
+    }
+}

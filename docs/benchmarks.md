@@ -21,21 +21,47 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 
 | Check | Evidence and pass criteria |
 | --- | --- |
+| [Extension lifecycle](extensions.md) | Load an independent Blood component, reject incompatible and failed upgrades, verify the previous behavior, replace its revision and account for all four cleanups after shutdown. |
 | [Prism preflight](metal-consumer.md#check-assets-before-opening-metal) | Accept one masked asset and check seven ordered diagnostics across three other assets in the isolated SDK, without a GPU. |
+| [Watersheds](watersheds.md) | Compare two terrain recipes in forward, reverse and shuffled tile order. Validate drainage, catchments, normals, contacts, baked tiles and image pairs. Record generation and request times in ns and process peak RSS in bytes. |
+| [Runoff and tracks](runoff.md) | Compare all 180 weather ticks at 30 and 60 Hz. Verify shelter, ice, track persistence at two detail levels, material response, flood crossings, stream rise, exact mass and CPU step time. |
 | [Texture atlas](mips.md) | Check 48,600 samples against an independent wrap reference and catch 144 leaks in the control. With Metal, require 96 matching diagnostic images, including coarse fallback with a zero-byte transfer budget. |
 | [Mip residency and traversal](mips.md#traversal-and-transfer-measurements) | Verify predictive loading and a zero-transfer teleport. On Metal, check 2,304,000 oblique, warped and mirrored samples across two sizes, preserve the previous binding during eight asynchronous uploads and require exact agreement after promotion. Record bytes, timings, peak rate and transition error. |
+| [Distant cells](distant-cells.md) | Regenerate 32,784 entities after restart, verify four durable deltas and compare 33 near and distant color, ID and depth frames. Report projection jitter, slot growth and process peak RSS. |
+| [Save recovery](saves.md) | Verify cancellation, a restart between stage and publication, corruption fallback and a v1 migration. Compare four events, v1 and v2 bytes and synchronous wall times in ns. |
 | [Prism visibility](visibility.md) | Compare the camera, two reflected views and a light using the same five boxes in the standalone SDK. The report includes each ordered ID list. |
+| [Spillway and immersion](spillway.md) | Trace a marker through five reaches and two lake levels, count immersion and shoreline events, verify mirror IDs, and time CPU samples and 55 cross sections. |
+| [Headless bank survey](survey.md) | Compare 4,608 seeded poses with a clean generator. Require seven distinct findings, exact four-input replays twice each and a passing reflection probe from a separate process. Report elapsed ns. |
+| [Mesh pages](mesh-pages.md) | Fly 128 matched software-rendered frames from the valley to two scanned boulders. Check coverage through delayed reads and teleports. Record resident payloads, process RSS, per-asset evictions, CPU page service stalls, silhouette distance, depth error and p95. |
 | [Resident chunks](visibility.md#resident-chunks) | Rebuild 270 moving view lists with zero geometry uploads and replace 528 bytes. On Metal, match 40 pairs of ID and depth images against full draws. The camera-only control must lose content in both reflections and the light. |
 | [Four-view presentation](visibility.md#four-view-presentation) | Check 96 ID and depth pairs and three 900-frame Metal runs at 720p. Require two 528-byte replacements, matching independent draws and measured display intervals. |
 | [Scene plan and Prism scene](metal-consumer.md#render-a-scene-with-shadows-and-a-reflection) | Verify per-view selection and reject a budget one byte too small. On Metal, require nine byte-exact comparisons, three live presentations and unchanged geometry uploads across a resize. Record CPU encoding in ns and whole-command GPU duration in µs when available. |
+| [Quay lighting](quay-lighting.md) | Compare nine software targets against full geometry, measure nearby lamp response and ridge isolation, move a blocker, track a post in two mirrors and report pass timings and live target bytes. |
+| [Cloth and articulation](flex.md) | Repeat a partial-body impact, recover a free root and pull a cape through a doorway. Compare solver budgets, contact, angular limits, pinning, stretch and clipping. |
+| [Courier animation](motion.md) | At 1, 32 and 256 rigs, verify eleven markers, a physics landing, hand contact and sub-millimetre placement limits across a turn, uphill sprint, jump and reach. Record CPU cost in ns. |
+| [Scene workshop](workshop.md) | Build from blank, inspect and edit a prefab, undo and redo, reject stale edits and reopen 24 frames in a second process. Compare entity states and plan images and record edit time. |
+| [World inspector](world-inspector.md) | Trace an offscreen object to a prefab, change its transform, reload a checkpoint and repeat. Verify two pairs of images, cell, material, body, motion, per-view pixels, edit time and input release. |
+| [Scene entities](entities.md) | Replay Switchyard with two prefabs, a moving character, a linked switch, camera follow and a level transition. Compare nine active and six blocked snapshots including event order, entity counts and replay time. |
+| [Peer replay](netplay.md) | Drive two prediction clients for 200 headless ticks with variable delay, loss, a late join and a reconnect. Check packet caps, immediate input, interest, corrections and exact convergence to local replay. |
 | [Prism display queue](metal-consumer.md#measure-the-live-frame-queue) | Four matched 30-second runs at 720p with Metal. Check presentation and input timing, queue depth, replacement counts, 24 image triplets and shutdown. |
 | [Ridge occlusion](visibility.md#occlusion-after-the-opaque-pass) | Match full depth, IDs and color for 24 CPU poses. Record selection and draw totals in ns for 12 blocked and 12 open views. With Metal, compare all 48 pairs of ID and depth images and time the ID draws in µs. |
+| [Tunnel restart](tunnels.md) | Carve, fill and reopen a tile seam. Require ten exact image pairs, bidirectional collision checks, nine invalidated queries, a clean restart and update times. |
+| [Crowd navigation](navigation.md) | Close a market door, unload a crossing and move the goal. Check both visibility runs for identical events, 24 arrivals, bounded searches, waiting and CPU time. |
 | [Masked ridge views and inspection](visibility.md#masked-ridge-views) | Match all 72 camera, mirror and light views, retain every stale query and explain one tree across a cut. With Metal, compare 144 pairs of ID and depth images and record 24 live full and selected draws through completion, including selection and index updates. |
+| [Bounded tile preparation](jobs.md) | Compare one and three native workers. Test late scene and buffer retirement, cancellation, dependencies and failure, then verify staging lifetimes and record owner wait in ns. |
+| [World project](world-project.md) | Launch a packaged 64 km² game, tune four levels at 24 CPU poses over two laps, verify six matched captures and replay the retained setting in a fresh process. Report per-level pixel errors, p50/p95/p99 in ns, peak RSS, host and resolution. Check each hardware target separately. |
+| [World streaming](streaming.md) | Compare two sources and eight detail slots with a 192-cell resident control. Check collision, rendered IDs, failures, cancellation and release. Record proxy draws, peak bytes, cold load and p95/p99 CPU frame time. |
+| [Instance sweep](instances.md) | Sweep 1, 1,000 and 100,000 indexed instances across camera, reflection and light. Verify stable IDs, incremental ranges, overflow, packed uploads and 36 CPU raster frames per size. |
 | Engine and SDK | Blood check and tests in the root and stand-alone consumer workspace, platform build and source policy. Mac also builds Prism and Alpine. |
+| [Spatial mixer](spatial-audio.md) | Compare streamed and offline stereo, measure wall and room arrivals and check event timing, voice priority, underruns and buffer cost. |
+| [Slab response](surfaces.md) | Wet one slab, compare filtered PBR samples, sliding and impact filter gains with its dry twin, then reload in a separate process. |
+| [Asset reload](assets.md) | Draw a skinned glTF banner, replace its texture, lose a binary reference and recover. Check dependent revisions, PCM and mip data, cooked fingerprints, resident bytes and reload latency. |
+| [3D physics](physics.md) | Replay 638 impacts, a swinging chain, stairs, slope and a moving platform at three fixed render rates and one jittered rate. Bound drift and penetration, check 12,800 rays and report nanoseconds. |
 | Games, physics and audio | [Last Light](last-light.md) must match the six poses and rescue at tick 390. Gate, Ember, Bell and Panorama replay recorded ticks. The suite also exercises contacts, bounce, audio and the intentionally broken bell. |
 | Camera and renderer | Five inspection passes, reference PNGs, a focus error, distinct pinhole and lens shots, and Watch and Takeover captures. |
 | Agent | The independent [wire client](../qa/client.blood) compares three CLI and MCP transcripts. It checks the Last Light route and [inspects a disappearing instance](agent.md#inspect-mesh-detail) without starting a game. |
 | [Mesh detail](detail.md) | A 300-pose warmup and four measured laps over 10,000 bounds. Timing in ns covers one entire selection call. All 12 million classifications must be accounted for with zero selection allocations. History setup is separate. The approach and retreat must match the published sweep. |
+| [Vegetation](vegetation.md) | Walk from grass to the summit and reverse tile arrivals. Verify 32 placement hashes, 27 paired CPU poses, ground contacts, hand placements, collisions, bend and wind. Measure silhouette loss, draw batches, memory and p95 draw time. |
 | [Visible indices](detail.md#submit-visible-triangles) | Run `blood run rakt.measure_visibility` on the same 10,000 bounds. Look forward from (0, 12, 270) and turn 180° at 1920 × 1080. Each coarse, medium or fine marker has 1, 2 or 4 triangles. Resident, culled and adaptive byte counts must match the selector totals in both views, with zero allocations for pre-sized appends. The reversed view must submit fewer markers. Counts measure CPU submission work, not frame time. |
 | [Presentation clock](#presentation-clock) | Synthetic timestamps in an independent consumer. A cut and a skipped presentation break the timeline. Only the injected hitch exceeds one 60 Hz period. |
 | [Shot export](film.md) | Resume a ten-frame range spanning a burst and a cut at 24 and 30 fps. Require all 80 PNGs and 20 clock files to match uninterrupted exports byte for byte. Report render and output time in ns and process peak RSS in bytes. Repeat on Metal with `--metal`. |
@@ -45,9 +71,12 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | [Moving mesh detail](reduction.md#render-the-transition) | Compare full and adaptive camera velocity, silhouettes and light depth across 83 poses. Require 84 matched returns, two history resets and no lost feature beyond one pixel. On Metal, test 2,073,600 coverage choices against isolated tiers, report GPU microseconds and retain paired images under `mesh/` in the run directory. |
 | [Recorded frame trace](agent.md#inspect-a-slow-frame) | Join both stored 2,160-frame completion traces by frame, check worst and explicit lookups, lap rollover and invalid inputs. The independent QA client compares [MCP](agent.md#query-a-recording-over-mcp) with the CLI for paced peak, paced 794 and sync 541, and checks rejection at 2161. No live GPU measurement. |
 | [Stable surfaces](#check-stable-surfaces) | Follow opaque surfaces through the moving fence route. Reject one lost surface, one depth jump and one flash without flagging the clean route. Synthetic CPU data. |
+| [Reproduction windows](replay-windows.md) | Record 56 offline frames and extract two-tick examples for a hole, depth jump, wrong mip, held RGB, jitter and a flash. Verify deterministic replay and the clean control. |
+| [Bridge and timber](fracture.md) | Remove a pier, break a trunk at two heights, replay in a fresh process and measure worst update time. Compare supports, collision, walkable spans, events and fragment limits. |
 | [Temporal fence](temporal.md) | 56 frames at three speeds with a four-frame pan. Compare native and reconstructed light against 64 samples per pixel. Require less error and shimmer in fast motion with trails on fewer than 2% of uncovered pixels. CPU reference only. |
 | [Temporal fence on Metal](temporal.md#reproduce-the-gpu-check) | At two speeds and two input sizes, require less shimmer than both the native and matched spatial controls, lower pre-pan and pan error than native, and trails on fewer than 2% of uncovered pixels. Check 12 history transitions, 56 presentations and GPU p50 and p95 in µs. The portable suite validates the saved report only. |
 | Courtyard CPU and geometry | 30 frames at each software render size, exact indexed reconstruction and 30 upload samples. Resident and per-frame bytes are separate. |
+| [Forest seasons](seasons.md) | Compare dry and wet forest growth, spread limits, harvest and regrowth per hectare. Verify exact catch-up after 84 unloaded ticks. |
 | [Prism opacity](cutout.md) | Preserve nearest-sample opacity coverage and compare IDs, color and depth on two masked planes in front of a cube in both draw orders. |
 | [Prism](metal-consumer.md#switch-detail-while-keeping-vertices-on-the-gpu) | Swap indices while keeping vertices, draw only the sky, reject invalid indices and restore the original image byte for byte. |
 | [Indexed program warmup](variants.md) | Deduplicate a four-use route in two slots. On Metal, compare the first load to a cache hit, verify eight frames and test both source replacement and build invalidation. |
@@ -100,6 +129,42 @@ On an Apple Silicon Mac, run `blood run rakt.bench`. Copy the **Play with** comm
 
 Extend the [portable checks](../bench/portable.blood), [fixtures](../bench/fixtures.blood) or [Metal checks](../bench/metal.blood) in Blood. Include a deterministic input, the units and sample count, validation for missing data and a row in this guide. Use the common report writer. Link the CI summary or a revision-specific report from the pull request and state which hardware checks were skipped. Keep raw outputs under `out` and only publish reviewed evidence. Older individual experiments are in the [verification journal](status.md).
 
+## Adaptive quality
+
+The [Valley route](valley.md) compares 640 live software frames, 16 paired captures, gameplay probes and target memory with the controller enabled and disabled. See **Measured quality** in the shared report.
+
+Run `blood run prism.quality_route` in the standalone export or `blood run rakt.bench` at the root. The [fixture](../examples/consumer/prism/quality.blood) replays the same 360 ticks with fixed and adaptive settings at both 30 and 60 Hz. It models 60 frames of shading pressure, 60 light frames, then the same pattern for CPU work and for a 48 MiB streaming burst.
+
+These are deterministic **model predictions**. Neither duration nor residency comes from the host. Use the fixed mode for a reference and compare matched device captures before picking a shipping profile.
+
+| Profile | Missed deadlines | Frames over 160 MiB | Frames to recover after GPU, CPU and memory pressure |
+| --- | ---: | ---: | --- |
+| Fixed, both rates | 120 | 60 | No change |
+| Adaptive, 30 Hz | 6 | 6 | 12, 12, 28 |
+| Adaptive, 60 Hz | 20 | 6 | 28, 28, 28 |
+
+Read `p95_us`, `peak_bytes`, zero-based change ticks, and `reversals` in each result. A reversal here means dropping quality in the light phase or raising it during a heavy phase. The first burst frame can exceed the byte limit before the next decision. Peak usage can stay the same even if fewer frames exceed the limit. At tick 240 the incoming settings take 183,975,936 bytes. The next tier takes 170,168,320 bytes on ticks 241–245. After four settling ticks the controller takes its second step at 245. Tick 246 is the first under budget at 157,679,616 bytes.
+
+### Check the decision against recorded Metal intervals
+
+The portable suite also replays both 2,160-frame courtyard captures. It passes CPU preparation, GPU time and the completion interval separately. Memory stays fixed at each recording's sampled Metal peak against a 64 MiB limit. This tests a decision with historical inputs. No frames are re-rendered.
+
+| Recording | Target | Late intervals | CPU preparation over target | GPU over target | Quality drops |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Paced | 30 Hz | 8 | 2 | 0 | 0 |
+| Sync | 30 Hz | 873 | 1 | 0 | 0 |
+| Paced | 60 Hz | 1,163 | 2 | 0 | 0 |
+| Sync | 60 Hz | 2,131 | 5 | 0 | 0 |
+
+The CPU spikes are isolated and the GPU never exceeds the frame period. The controller reports the misses and leaves quality alone. The test cannot explain all remaining wait time. Each JSON row lists late intervals and CPU spikes at 30 Hz, followed by the same two counts at 60 Hz.
+
+### Using the controller
+
+1. Give [`rakt.quality.controller`](../engine/quality.blood) shading and geometry lists from best to minimum. Pixel limits are fitted to the output aspect ratio. Resolution, shadow width, effect amount and visual foliage density may decrease. Higher LOD percentages raise the screen size needed for a finer mesh. A one-entry list locks that group.
+2. Start with `settings`. After each completed frame pass `observe` measured frame duration, CPU work excluding sleep and GPU waits, optional GPU execution time and tracked bytes. Costs can overlap. Use `None` for unknown GPU timing. Missing timing prevents recovery. A zero frame duration or an explicit zero GPU time returns `None` without changing state.
+3. Apply `next` to future rendering only. `visual_detail` scales a visual mesh policy. Use the same simulation, world, input and collision meshes for every tier. The game owns the render targets and transitions. Validate peak overlap before allocating or replacing resources. The controller is reactive and cannot prevent allocation failure.
+4. Inspect the three pressure flags, `missed`, `at_limit`, `changed`, `restoring` and `cooldown`. By default three consecutive overruns lower one tier. Memory pressure gets the first eligible step, shading first. Four settling frames follow any change. Twelve consecutive on-time frames at or below 80% CPU and GPU budgets and about 90% memory restore one tier. Fixed mode reports pressure without changing the authored reference.
+
 ## Presentation clock
 
 Run `blood run rakt.bench` or `blood run prism.presented` in the [exported SDK](visibility.md). The [eight-frame control](../examples/consumer/prism/presented.blood) has zero misses. Delaying only frame 38 by 48,000 µs leaves four usable intervals, one miss and a 64,000 µs peak at tick 4. Input delay p95 is 56,000 µs across five known samples. These are synthetic checks for [#67](https://github.com/notakshayp/rakt/issues/67). The recorded courtyard reports measure completion and cannot supply these clocks.
@@ -117,3 +182,19 @@ Run `blood run prism.surface_route` in the [standalone export](visibility.md) or
 Call [`rakt.temporal.check_surfaces`](../engine/surface_check.blood) with two adjacent clean frames and the candidate at the second pose and jitter. Split at skips. The control supplies motion and previous depth so a broken candidate cannot hide a hole. The nearest reprojected opaque sample must match the control ID and expected previous depth within 5%. Each eligible pixel counts once, testing ID or opacity first, then relative depth error (here 1%), then absolute error per linear RGB channel (0.1). A value exactly at the tolerance passes. Use a different ID or zero opacity with finite positive depth for missing coverage.
 
 Treat `None` as insufficient evidence. Cuts, resizes, invalid buffers and zero stable samples cannot pass. These synthetic checks require matched controls and do not measure GPU speed, identify a wrong mip or detect repeated display frames.
+
+## Check texture detail, held images and camera jitter
+
+From the same standalone export run `blood run prism.route_faults`. The [moving fence](../examples/consumer/prism/route_faults.blood) uses 56 frames at 64 × 48 and the same 16-phase offset sequence. The test runs all 55 clean pairs before making three independent changes to frame 25. The `stable` array gives the number of eligible pixels per pair, starting with frames 0 and 1. Replay from `replay_from` through `frame` inclusive.
+
+| Change at frame 25 | Expected result for frames 24–25 |
+| --- | --- |
+| Report atlas mip 3 where the footprint selected 2 | One wrong mip at pixel 1,334 |
+| Copy every RGB channel from frame 24 while advancing the simulation | `repeated` is true |
+| Resample a quarter pixel away from the scheduled horizontal offset | `jitter` is true at a 0.1 px tolerance |
+
+Use [`check_route_pair`](../engine/route_check.blood) with two consecutive clean views and a candidate matching the second frame and tick. Supply camera pose, axial depth in metres, motion in pixels, offsets and optional presentation interval in microseconds. Record texture probes in increasing pixel order with the same asset, mesh tier, projected footprint and atlas level count. Levels are absolute, starting at zero. A fallback belongs in the clean control if intentional. A missing resident level or a different sampled level counts as a fault on a stable, matching opaque surface. Read `expected_probe` and `actual_probe` to inspect the first mismatch.
+
+The camera check reprojects stable control pixels through the measured pose and compares the maximum horizontal or vertical deviation to tolerance. Y increases upward. Exact RGB repetition counts only when a stable control pixel changed. A static scene can remain identical. Use the surface check above for holes, depth and brightness. A skip, cut into the target frame, invalid data, mismatched probes or no stable surfaces returns `None`. Zero comparable probes leaves mip selection unverified.
+
+This portable CPU fixture uses the atlas planner and synthetic frame metadata. Its mip probe represents a recorded sampling decision. It cannot verify hardware texture reads, clock accuracy, or repeats introduced by the display compositor.

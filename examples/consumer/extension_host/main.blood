@@ -1,0 +1,97 @@
+namespace extension_host
+
+@derive(std.Json)
+priv struct Proof {
+    ok:bool
+    api_major:u64
+    api_minor:u64
+    counts:rakt.extensions.Counts
+    values:Vec<u64>
+    released:Vec<u64>
+    errors:Vec<str>
+}
+
+priv fn failure<T>(outcome:Result<T,str>) -> str {
+    if outcome is .Err(reason) { return reason.clone() }
+    "unexpected_success"
+}
+
+// Early exits must also release every published marker. The explicit
+// shutdown in the success path has already drained all entries.
+priv fn drain(mut host:rakt.extensions.Registry<waymarks.Markers>) {
+    rakt.extensions.shutdown(mut host,|mut s| { let _ = waymarks.release(mut s) })
+}
+
+priv fn exercise() -> Option<Proof> {
+    let tick = rakt.extensions.Event {feature:.Gameplay,value:6}
+    let preview = rakt.extensions.Event {feature:.Editor,value:0}
+    let grants = rakt.extensions.Access {gameplay:true,editor:true}
+    let .Ok(host) = rakt.extensions.registry<waymarks.Markers>(81,grants,2) else { return .None }
+    defer drain(mut host)
+    let errors:Vec<str> = []
+    let released:Vec<u64> = []
+    let v1 = waymarks.declaration(1)
+    let v2 = waymarks.declaration(2)
+
+    let .Ok(old) = rakt.extensions.register(mut host,v1,|m| { waymarks.load(m,true) }) else { return .None }
+    let .Ok(before) = rakt.extensions.dispatch(mut host,old,tick,|mut s,e| { waymarks.apply(mut s,e) }) else { return .None }
+    errors.push(failure(rakt.extensions.register(mut host,v1,|m| { waymarks.load(m,true) })))
+    errors.push(failure(rakt.extensions.dispatch(mut host,old,preview,|mut s,e| { waymarks.apply(mut s,e) })))
+
+    let bad = v2
+    bad.api_major += 1
+    errors.push(failure(rakt.extensions.reload(mut host,old,bad,|m| { waymarks.load(m,true) },
+        |mut s| { released.push(waymarks.release(mut s)) })))
+    bad = v2
+    bad.needs_access.import_assets = true
+    errors.push(failure(rakt.extensions.reload(mut host,old,bad,|m| { waymarks.load(m,true) },
+        |mut s| { released.push(waymarks.release(mut s)) })))
+    errors.push(failure(rakt.extensions.reload(mut host,old,v1,|m| { waymarks.load(m,true) },
+        |mut s| { released.push(waymarks.release(mut s)) })))
+    errors.push(failure(rakt.extensions.reload(mut host,old,v2,|m| { waymarks.load(m,false) },
+        |mut s| { released.push(waymarks.release(mut s)) })))
+    if !released.is_empty() { return .None }
+    let .Ok(retained) = rakt.extensions.dispatch(mut host,old,tick,|mut s,e| { waymarks.apply(mut s,e) }) else { return .None }
+
+    let .Ok(next) = rakt.extensions.reload(mut host,old,v2,|m| { waymarks.load(m,true) },
+        |mut s| { released.push(waymarks.release(mut s)) }) else { return .None }
+    errors.push(failure(rakt.extensions.dispatch(mut host,old,tick,|mut s,e| { waymarks.apply(mut s,e) })))
+    let .Ok(after) = rakt.extensions.dispatch(mut host,next,tick,|mut s,e| { waymarks.apply(mut s,e) }) else { return .None }
+    let .Ok(label) = rakt.extensions.dispatch(mut host,next,preview,|mut s,e| { waymarks.apply(mut s,e) }) else { return .None }
+    let editor = rakt.extensions.Module {id:55,revision:1,needs_access:.{editor:true}}
+    let .Ok(tool) = rakt.extensions.register(mut host,editor,|m| { waymarks.load(m,true) }) else { return .None }
+    if !rakt.extensions.unregister(mut host,next,|mut s| { released.push(waymarks.release(mut s)) }).is_empty() {
+        return .None
+    }
+    errors.push(rakt.extensions.unregister(mut host,next,|mut s| { released.push(waymarks.release(mut s)) }))
+    let .Ok(other) = rakt.extensions.dispatch(mut host,tool,preview,|mut s,e| { waymarks.apply(mut s,e) }) else { return .None }
+    let .Ok(newest) = rakt.extensions.register(mut host,v2,|m| { waymarks.load(m,true) }) else { return .None }
+    errors.push(failure(rakt.extensions.dispatch(mut host,next,tick,|mut s,e| { waymarks.apply(mut s,e) })))
+    let .Ok(restored) = rakt.extensions.dispatch(mut host,newest,tick,|mut s,e| { waymarks.apply(mut s,e) }) else { return .None }
+
+    rakt.extensions.shutdown(mut host,|mut s| { released.push(waymarks.release(mut s)) })
+    rakt.extensions.shutdown(mut host,|mut s| { released.push(waymarks.release(mut s)) })
+    errors.push(failure(rakt.extensions.dispatch(mut host,newest,tick,|mut s,e| { waymarks.apply(mut s,e) })))
+    let counts = rakt.extensions.counts(host)
+    let values:Vec<u64> = [before,retained,after,label,other,restored]
+    let valid = counts.closed && counts.active == 0 && counts.attempts == 5 && counts.initialized == 4 &&
+        counts.failed_init == 1 && counts.cleaned == 4 && counts.peak == 2 && counts.reloaded == 1 && counts.delivered == 6 &&
+        std.json.encode(values) == "[10,10,15,2,1,15]" && std.json.encode(released) == "[1,2,2,1]" &&
+        std.json.encode(errors) == r#"["already_registered","feature_not_declared","api_major","import_required","revision_not_newer","init_failed","stale_handle","stale_handle","stale_handle","registry_closed"]"#
+    .Some(.{ok:valid,api_major:rakt.extensions.API_MAJOR,api_minor:rakt.extensions.API_MINOR,counts:counts,
+        values:move values,released:move released,errors:move errors})
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let .Some(report) = exercise() else {
+        std.sys.Stdio.eprintln("extension_lifecycle_failed")
+        return 1
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 3
+    if report.ok { 0 } else { 1 }
+}
+
+test "independent markers survive rejection and clean up once per successful initialization" {
+    let .Some(proof) = exercise() else { assert false; return }
+    assert proof.ok
+}

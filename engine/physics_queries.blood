@@ -1,0 +1,243 @@
+namespace rakt.physics
+
+/// SI units. The shared world uses Y up. Dynamic bodies are solid spheres.
+/// Zero inverse mass gives a fixed or linearly driven sphere or tilted box.
+@derive(Copy,std.Json)
+pub struct V { pub x:f64 = 0.0, pub y:f64 = 0.0, pub z:f64 = 0.0 }
+
+pub fn add(a:V,b:V) -> V { .{x:a.x+b.x,y:a.y+b.y,z:a.z+b.z} }
+pub fn sub(a:V,b:V) -> V { .{x:a.x-b.x,y:a.y-b.y,z:a.z-b.z} }
+pub fn mul(a:V,k:f64) -> V { .{x:a.x*k,y:a.y*k,z:a.z*k} }
+pub fn dot(a:V,b:V) -> f64 { a.x*b.x+a.y*b.y+a.z*b.z }
+pub fn length(a:V) -> f64 { std.f64.sqrt(dot(a,a)) }
+
+priv fn cross(a:V,b:V) -> V {
+    .{x:a.y*b.z-a.z*b.y,y:a.z*b.x-a.x*b.z,z:a.x*b.y-a.y*b.x}
+}
+priv fn finite(v:V) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+priv fn unit(v:V) -> V {
+    let d = length(v)
+    if d < 0.0000000001 { .{y:1.0} } else { mul(v,1.0/d) }
+}
+priv fn rotate(v:V,angle:f64) -> V {
+    if angle == 0.0 { return v }
+    let c = std.f64.cos(angle)
+    let s = std.f64.sin(angle)
+    .{x:v.x*c-v.y*s,y:v.x*s+v.y*c,z:v.z}
+}
+
+@derive(Copy,std.Json)
+pub struct Filter { pub layer:u64 = 1, pub mask:u64 = 0xffffffffffffffff }
+
+@derive(Copy,std.Json)
+pub struct Rotation { pub scalar:f64 = 1.0, pub axis:V = .{} }
+
+@derive(Copy,std.Json)
+pub struct Body {
+    pub id:u64
+    pub center:V
+    pub velocity:V = .{}
+    pub radius:f64 = 0.0
+    pub half:V = .{}
+    pub tilt:f64 = 0.0
+    pub inverse_mass:f64 = 0.0
+    pub restitution:f64 = 0.0
+    pub friction:f64 = 0.4
+    pub spin:V = .{}
+    pub rotation:Rotation = .{}
+    pub filter:Filter = .{}
+    pub asleep:bool = false
+    pub quiet:u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct Capsule {
+    pub center:V
+    pub radius:f64
+    /// Half the upright centre segment, excluding the two round caps.
+    pub half:f64 = 0.0
+}
+
+@derive(Copy,std.Json)
+pub struct Hit {
+    pub id:u64
+    pub fraction:f64
+    pub normal:V
+    pub point:V
+    pub penetration:f64
+}
+
+@derive(Copy,std.Json)
+pub struct Query {
+    pub hit:Option<Hit> = .None
+    pub visited:u64 = 0
+    pub candidates:u64 = 0
+}
+
+@derive(Copy)
+priv struct Bounds {
+    index:u64
+    low:V
+    high:V
+    prefix:f64 = 0.0
+}
+
+priv fn extents(b:Body) -> V {
+    if b.radius > 0.0 { return .{x:b.radius,y:b.radius,z:b.radius} }
+    let c = std.f64.abs(std.f64.cos(b.tilt))
+    let s = std.f64.abs(std.f64.sin(b.tilt))
+    .{x:b.half.x*c+b.half.y*s,y:b.half.y*c+b.half.x*s,z:b.half.z}
+}
+
+priv fn bounds(index:u64,p:V,h:V,delta:V) -> Bounds {
+    let a = sub(p,h)
+    let b = add(p,h)
+    .{index:index,
+      low:.{x:a.x+std.num.min(0.0,delta.x),y:a.y+std.num.min(0.0,delta.y),z:a.z+std.num.min(0.0,delta.z)},
+      high:.{x:b.x+std.num.max(0.0,delta.x),y:b.y+std.num.max(0.0,delta.y),z:b.z+std.num.max(0.0,delta.z)}}
+}
+
+/// Sorted sweep intervals and prefix maxima let a query skip *both* ends
+/// without losing long surfaces that start well before the query.
+priv fn reindex(mut w:World,seconds:f64) {
+    let list:Vec<Bounds> = []
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        let entry = bounds(i,b.center,extents(b),mul(b.velocity,seconds))
+        let j = list.len()
+        list.push(entry)
+        while j > 0 && list[j-1].low.x > entry.low.x {
+            let older = list[j-1]
+            list[j] = older
+            j -= 1
+        }
+        list[j] = entry
+    }
+    for i in 0..list.len() {
+        let high = list[i].high.x
+        let previous = if i == 0 { high } else { list[i-1].prefix }
+        list[i].prefix = std.num.max(high,previous)
+    }
+    w.sorted = move list
+}
+
+@derive(Copy)
+priv struct Separation { distance:f64, normal:V, point:V }
+
+priv fn offset(p:V,h:V) -> V {
+    .{x:p.x-std.num.clamp(p.x,-h.x,h.x),y:p.y-std.num.clamp(p.y,-h.y,h.y),z:p.z-std.num.clamp(p.z,-h.z,h.z)}
+}
+
+/// Closest point on an upright capsule segment in box-local coordinates.
+/// Squared distance to a convex box has a monotone directional derivative.
+priv fn segment_point(p:V,axis:V,half:f64,h:V) -> V {
+    if half == 0.0 { return p }
+    let a = sub(p,mul(axis,half))
+    let b = add(p,mul(axis,half))
+    if dot(axis,offset(a,h)) >= 0.0 { return a }
+    if dot(axis,offset(b,h)) <= 0.0 { return b }
+    let lo = -half
+    let hi = half
+    for _ in 0u64..36 {
+        let m = (lo+hi)*0.5
+        if dot(axis,offset(add(p,mul(axis,m)),h)) < 0.0 { lo = m } else { hi = m }
+    }
+    add(p,mul(axis,(lo+hi)*0.5))
+}
+
+priv fn inside(p:V,h:V) -> V {
+    let gap = sub(h,.{x:std.f64.abs(p.x),y:std.f64.abs(p.y),z:std.f64.abs(p.z)})
+    if gap.x <= gap.y && gap.x <= gap.z { return .{x:if p.x < 0.0 { -1.0 } else { 1.0 }} }
+    if gap.y <= gap.z { return .{y:if p.y < 0.0 { -1.0 } else { 1.0 }} }
+    .{z:if p.z < 0.0 { -1.0 } else { 1.0 }}
+}
+
+priv fn separation(c:Capsule,b:Body) -> Separation {
+    let delta = sub(c.center,b.center)
+    if b.radius > 0.0 {
+        let closest = V {x:delta.x,y:delta.y-std.num.clamp(delta.y,-c.half,c.half),z:delta.z}
+        let n = unit(closest)
+        return .{distance:length(closest)-c.radius-b.radius,normal:n,point:add(b.center,mul(n,b.radius))}
+    }
+    let p = rotate(delta,-b.tilt)
+    let axis = rotate(.{y:1.0},-b.tilt)
+    let nearest = segment_point(p,axis,c.half,b.half)
+    let diff = offset(nearest,b.half)
+    let d = length(diff)
+    if d > 0.0000000001 {
+        return .{distance:d-c.radius,normal:rotate(mul(diff,1.0/d),b.tilt),
+            point:add(b.center,rotate(sub(nearest,diff),b.tilt))}
+    }
+    let h = add(b.half,.{x:std.f64.abs(axis.x)*c.half,y:std.f64.abs(axis.y)*c.half})
+    let n = inside(p,h)
+    let depth = std.f64.abs(dot(n,h))-dot(n,p)
+    let world = rotate(n,b.tilt)
+    .{distance:-depth-c.radius,normal:world,point:add(c.center,mul(world,depth))}
+}
+
+/// Conservative advancement uses separation along a supporting plane, not
+/// point sampling. The path is relative to the moving target during CCD.
+priv fn sweep_pair(shape:Capsule,travel:V,b:Body,motion:V,overlap:bool) -> Option<Hit> {
+    let path = sub(travel,motion)
+    let t = 0.0
+    for _ in 0u64..48 {
+        let c = shape
+        c.center = add(shape.center,mul(path,t))
+        let gap = separation(c,b)
+        let closing = -dot(path,gap.normal)
+        if gap.distance <= 0.000000001 {
+            if !overlap && t == 0.0 && gap.distance >= -0.000000001 && closing <= 0.000000000001 { return .None }
+            return .Some(.{id:b.id,fraction:t,normal:gap.normal,point:add(gap.point,mul(motion,t)),
+                          penetration:std.num.max(0.0,-gap.distance)})
+        }
+        if closing <= 0.000000000001 { return .None }
+        t += gap.distance/closing
+        if t > 1.000000001 { return .None }
+        t = std.num.min(1.0,t)
+    }
+    .None
+}
+
+priv fn cast(w:World,c:Capsule,delta:V,f:Filter,ignore:u64,seconds:f64,overlap:bool) -> Query {
+    let result = Query {}
+    if c.half < 0.0 || c.radius < 0.0 || !finite(c.center) || !finite(delta) ||
+        !std.f64.is_finite(c.half) || !std.f64.is_finite(c.radius) { return result }
+    let r = c.radius+0.00000001
+    let box = bounds(0,c.center,.{x:r,y:c.half+r,z:r},delta)
+    let lo = 0u64
+    let hi = w.sorted.len()
+    while lo < hi {
+        let m = (lo+hi)/2
+        if w.sorted[m].low.x <= box.high.x { lo = m+1 } else { hi = m }
+    }
+    while lo > 0 {
+        lo -= 1
+        let proxy = w.sorted[lo]
+        if proxy.prefix < box.low.x { break }
+        result.visited += 1
+        if proxy.high.x < box.low.x || proxy.low.y > box.high.y || proxy.high.y < box.low.y ||
+           proxy.low.z > box.high.z || proxy.high.z < box.low.z { continue }
+        let target = w.bodies[proxy.index]
+        if target.id == ignore || (f.mask & target.filter.layer) == 0 || (target.filter.mask & f.layer) == 0 { continue }
+        result.candidates += 1
+        let .Some(hit) = sweep_pair(c,delta,target,mul(target.velocity,seconds),overlap) else { continue }
+        if result.hit is .Some(old) && (old.fraction < hit.fraction ||
+            (old.fraction == hit.fraction && old.id < hit.id)) { continue }
+        result.hit = .Some(hit)
+    }
+    result
+}
+
+pub fn sweep(w:World,c:Capsule,delta:V,f:Filter,ignore:u64) -> Query {
+    cast(w,c,delta,f,ignore,0.0,false)
+}
+
+pub fn ray(w:World,start:V,delta:V,f:Filter) -> Query {
+    cast(w,.{center:start,radius:0.0},delta,f,0,0.0,true)
+}
+
+pub fn overlap(w:World,c:Capsule,f:Filter,ignore:u64) -> Query {
+    cast(w,c,.{},f,ignore,0.0,true)
+}
