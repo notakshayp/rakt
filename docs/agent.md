@@ -106,6 +106,8 @@ Call `detail_inspect` with `{"sample":{"pose":0,"instance":5400}}`. It replays t
 
 The object is still in the field at pose 299. Its sphere is outside the current frustum. A visible tier with a missing mesh instead points to the consumer's asset selection or submission. The tool reports the fixed benchmark only. For another game, expose its own per-camera `DetailCounts` and history from `select_detail`.
 
+For a tree behind a masked occluder, use [Prism's standalone query](visibility.md#masked-ridge-views). Run `blood run prism.ridge_inspect -- 0 0 8` in the exported consumer. Tree 8 is occluded in the camera but remains exposed when the second argument selects the light (2).
+
 ## Investigate the 3D gate
 
 Run `./rakt session --json < fixtures/lookout.jsonl` or build the separate QA client and run `./out/client bell`. The CLI stream includes media as base64. The [38-call transcript](evidence/lookout.jsonl) replaces each payload with the name of the field that matched across transports.

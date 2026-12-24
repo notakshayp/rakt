@@ -1,0 +1,147 @@
+namespace prism
+
+priv fn bank_indices(report:rakt.spatial.OcclusionReport) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity((6+report.submitted*72)*4)
+    for k in 0u32..6 { out.push_u32_le(k) }
+    for i in 0..report.candidates {
+        if report.decisions[i].reason is .Occluded { continue }
+        for k in 0u64..72 { out.push_u32_le((6+i*72+k).to_u32()) }
+    }
+    out
+}
+
+priv fn bank_geometry(boxes:[rakt.spatial.Aabb]) -> rakt.spatial.Indexed {
+    let f = rakt.spatial.mesh(96+boxes.len()*1152)
+    let all = rakt.spatial.occlusion(ridge_view(0,0).lens,[],boxes,true)
+    ridge_sheet(mut f)
+    draw_grove(mut f,boxes,all,true)
+    .{vertices:move f.vertices,indices:bank_indices(all)}
+}
+
+@derive(std.Json)
+priv struct BankTiming {
+    full_ns:Vec<u64> = []
+    selected_ns:Vec<u64> = []
+    depth_selection_ns:Vec<u64> = []
+    indices_ns:Vec<u64> = []
+    selected_gpu_us:Vec<u64> = []
+    full_gpu_us:Vec<u64> = []
+    index_bytes:u64 = 0
+    rejected:u64 = 0
+}
+
+/// The full reference stays resident. Restore it before starting the timer.
+/// Include CPU occluder rasterization, occupancy queries, stream construction,
+/// replacement, drawable acquisition and synchronous command completion.
+priv fn bank_lap(mut g:rakt.mac.Renderer,win:u64,boxes:[rakt.spatial.Aabb],mask:rakt.spatial.OpacityMask,
+                 indices:std.bytes.Bytes,start:u64) -> Option<BankTiming> needs { rakt.mac.Cocoa,std.sys.Clock } {
+    let cost = BankTiming {}
+    for i in start..start+12 {
+        let v = ridge_view(i,0)
+        for order in 0u64..2 {
+            let frame = rakt.mac.Cocoa.pool()
+            defer rakt.mac.Cocoa.drain(frame)
+            if !rakt.mac.poll_window(win) { return .None }
+            let full = i%2 == order
+            if !rakt.mac.upload_indices(mut g,indices).is_empty() { return .None }
+            let begin = std.sys.Clock.now()
+            if !full {
+                let report = ridge_decisions(v,mask,boxes)
+                let chosen = std.sys.Clock.now()
+                if report.rejected > 0 {
+                    let stream = bank_indices(report)
+                    if !rakt.mac.upload_indices(mut g,stream).is_empty() { return .None }
+                    cost.index_bytes += stream.len()
+                }
+                cost.indices_ns.push(std.sys.Clock.now()-chosen)
+                cost.depth_selection_ns.push(chosen-begin)
+                cost.rejected += report.rejected
+            }
+            let why = rakt.mac.present_indexed(mut g,v.lens.camera,2.0)
+            let elapsed = std.sys.Clock.now()-begin
+            if !why.is_empty() || g.last_gpu_us == 0 || g.main.width != 320 || g.main.height != 180 { return .None }
+            if full { cost.full_ns.push(elapsed); cost.full_gpu_us.push(g.last_gpu_us) }
+            else { cost.selected_ns.push(elapsed); cost.selected_gpu_us.push(g.last_gpu_us) }
+        }
+    }
+    .Some(move cost)
+}
+
+priv fn bank_images(mut g:rakt.mac.Renderer,boxes:[rakt.spatial.Aabb],mask:rakt.spatial.OpacityMask,
+                   indices:std.bytes.Bytes,dir:str) -> str needs { rakt.mac.Cocoa,std.sys.Fs } {
+    let pairs:u64 = 0
+    let missing = Vec.filled<u64>(3,0)
+    for frame in 0u64..24 {
+        let camera = ridge_decisions(ridge_view(frame,0),mask,boxes)
+        for pass in 0u64..3 {
+            let pool = rakt.mac.Cocoa.pool()
+            defer rakt.mac.Cocoa.drain(pool)
+            let v = ridge_view(frame,pass)
+            let picked = ridge_decisions(v,mask,boxes)
+            let subset = bank_indices(picked)
+            for kind in 0u64..2 {
+                let mode = (pass*4+kind).to_f64()
+                if !rakt.mac.upload_indices(mut g,indices).is_empty() { return "full" }
+                let a = rakt.mac.capture_indexed(mut g,v.lens.camera,mode,320,180)
+                if !rakt.mac.upload_indices(mut g,subset).is_empty() { return "selected" }
+                let b = rakt.mac.capture_indexed(mut g,v.lens.camera,mode,320,180)
+                if a.len() == 0 || a.view_of() != b.view_of() { return "mismatch_${frame}_${pass}_$kind" }
+                pairs += 1
+                if kind == 0 && pass != 0 && camera.rejected > 0 {
+                    if !rakt.mac.upload_indices(mut g,bank_indices(camera)).is_empty() { return "control" }
+                    let wrong = rakt.mac.capture_indexed(mut g,v.lens.camera,mode,320,180)
+                    if wrong.len() == 0 { return "control_missing" }
+                    if a.view_of() != wrong.view_of() { missing[pass] += 1 }
+                }
+            }
+            if frame == 0 {
+                let color = (pass*4+2).to_f64()
+                let good = rakt.mac.capture_indexed(mut g,v.lens.camera,color,320,180)
+                if good.len() == 0 { return "empty" }
+                std.sys.Fs.write_atomic("$dir/bank-$pass.png",good) ?? return "write"
+                let wrong = if pass == 0 {
+                    let wall = ridge_depth(v,mask,true)
+                    rakt.spatial.occlusion(v.lens,wall.depth.view_of(),boxes,false)
+                } else { ridge_decisions(ridge_view(frame,0),mask,boxes) }
+                if !rakt.mac.upload_indices(mut g,bank_indices(wrong)).is_empty() { return "control_indices" }
+                let bad = rakt.mac.capture_indexed(mut g,v.lens.camera,color,320,180)
+                if bad.len() == 0 { return "control_empty" }
+                if pass == 0 && bad.view_of() == good.view_of() { return "missing_hole_control" }
+                std.sys.Fs.write_atomic("$dir/wrong-$pass.png",bad) ?? return "control_write"
+            }
+        }
+    }
+    if missing[1] == 0 || missing[2] == 0 || pairs != 144 { return "missing_pass_control" }
+    "{\"pairs\":$pairs,\"lost_mirrors\":${missing[1]},\"lost_shadows\":${missing[2]}}"
+}
+
+priv fn bank_probe(shader:str,dir:str) -> str needs { rakt.mac.Cocoa,std.sys.Fs,std.sys.Clock } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let g = rakt.mac.Renderer {profile:true}
+    defer rakt.mac.shutdown(mut g)
+    let reason = rakt.mac.open_indexed(mut g,shader)
+    if !reason.is_empty() { return reason }
+    let .Some(mask) = ridge_mask() else { return "mask" }
+    if !rakt.mac.upload_opacity(mut g,mask).is_empty() { return "mask_upload" }
+    let boxes = bank()
+    let mesh = bank_geometry(boxes.view_of())
+    if !rakt.mac.upload_mesh(mut g,mesh).is_empty() { return "mesh" }
+    let vertex = g.fixed
+    let results = bank_images(mut g,boxes.view_of(),mask,mesh.indices,dir)
+    if !results.starts_with("{") { return results }
+    let win = rakt.mac.make_window("Rakt  /  Masked ridge  /  Occlusion cost")
+    if win == 0 { return "no_window" }
+    defer rakt.mac.close_window(win)
+    if !rakt.mac.install(mut g,rakt.mac.window_view(win)) || !rakt.mac.resize(mut g,320,180) { return "surface" }
+    if !rakt.mac.display_sync(g,false) { return "sync" }
+    if !rakt.mac.upload_indices(mut g,mesh.indices).is_empty() { return "restore" }
+    for i in 0u64..6 {
+        let _ = rakt.mac.poll_window(win)
+        if !rakt.mac.present_indexed(mut g,ridge_view(i,0).lens.camera,2.0).is_empty() { return "warmup" }
+    }
+    let .Some(blocked) = bank_lap(mut g,win,boxes.view_of(),mask,mesh.indices,0) else { return "blocked" }
+    let .Some(open) = bank_lap(mut g,win,boxes.view_of(),mask,mesh.indices,12) else { return "open" }
+    if blocked.rejected == 0 || open.rejected != 0 || g.fixed != vertex { return "unexpected_counts" }
+    "{\"ok\":true,\"images\":$results,\"blocked\":${std.json.encode(blocked)},\"open\":${std.json.encode(open)}}"
+}
