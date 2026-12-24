@@ -1,0 +1,146 @@
+namespace rakt.transparency
+
+@derive(Copy,std.Json)
+pub struct Work {
+    pub smoke_fragments:u64 = 0
+    pub thin_fragments:u64 = 0
+    pub depth_taps:u64 = 0
+    pub rescued:u64 = 0
+    pub upload_bytes:u64 = 0
+    pub target_bytes:u64 = 0
+    pub traffic_bytes:u64 = 0
+    pub weighted_state_bytes:u64 = 0
+}
+
+pub struct Output {
+    pub width:u64
+    pub height:u64
+    pub pixels:Vec<u32>
+    pub smoke:Vec<u32>
+    pub thin:Vec<u32>
+    pub work:Work
+}
+
+priv fn anchor(f:Frame,i:u64,j:u64) -> u64 {
+    std.num.min(2*j+1,f.height-1)*f.width+std.num.min(2*i+1,f.width-1)
+}
+
+priv fn tap(k:u64,d:u64,n:u64) -> u64 {
+    let i = std.num.min((k+1)/2+d,n)
+    if i == 0 { 0 } else { i-1 }
+}
+
+/// A mixed depth footprint reruns just the smoke for this full-resolution
+/// sample. Do not average foreground opacity with background smoke.
+priv fn gather(f:Frame,x:u64,y:u64,z:f64,low:[u32],guard:bool,mut stats:Work) -> Option<Layer> {
+    let width = (f.width+1)/2
+    let height = (f.height+1)/2
+    let sum = Layer {}
+    let wx = if x%2 == 0 { 0.75 } else { 0.25 }
+    let wy = if y%2 == 0 { 0.75 } else { 0.25 }
+    for j in 0u64..2 {
+        for i in 0u64..2 {
+            let a = tap(x,i,width)
+            let b = tap(y,j,height)
+            if guard {
+                stats.depth_taps += 1
+                if f.opaque[anchor(f,a,b)].depth_m != z { stats.rescued += 1; return .None }
+            }
+            let v = decode(low[b*width+a])
+            let k = if i == 0 { 1.0-wx } else { wx }
+            let w = if j == 0 { k*(1.0-wy) } else { k*wy }
+            sum.rgb = plus(sum.rgb,times(v.rgb,w))
+            sum.alpha += v.alpha*w
+            stats.traffic_bytes += 4
+        }
+    }
+    .Some(sum)
+}
+
+pub fn compose(f:Frame,method:Method) -> Option<Output> {
+    if !valid(f) { return .None }
+    let count = f.opaque.len()
+    let pixels = Vec.with_capacity<u32>(count)
+    let smoke = Vec.with_capacity<u32>(count)
+    let thin = Vec.with_capacity<u32>(count)
+    let half = method == Method.Half || method == Method.BilinearControl
+    let stats = Work {}
+    let list = Vec.filled<Hit>(f.cards.len(),Hit {})
+    let hits = Coverage {}
+    let low:Vec<u32> = []
+    let small = (f.width+1)/2
+    if half {
+        for j in 0..((f.height+1)/2) {
+            for i in 0..small {
+                let p = anchor(f,i,j)
+                let cell = layer(f,(2*i+1).to_f64(),(2*j+1).to_f64(),f.opaque[p].depth_m,true,false,mut list,mut hits)
+                low.push(encode(cell))
+            }
+        }
+    }
+    for i in 0..count {
+        let x = i%f.width
+        let y = i/f.width
+        let a = x.to_f64()+0.5
+        let b = y.to_f64()+0.5
+        let bg = f.opaque[i]
+        let reduced:Option<Layer> = .None
+        if half { reduced = gather(f,x,y,bg.depth_m,low.view_of(),method == Method.Half,mut stats) }
+        let fog = reduced ?? layer(f,a,b,bg.depth_m,true,method == Method.Weighted,mut list,mut hits)
+        let top = layer(f,a,b,bg.depth_m,false,false,mut list,mut hits)
+        let base = plus(fog.rgb,times(bg.rgb,1.0-fog.alpha))
+        pixels.push(rgb(plus(top.rgb,times(base,1.0-top.alpha))))
+        smoke.push(encode(fog))
+        thin.push(encode(top))
+    }
+    stats.smoke_fragments = hits.smoke
+    stats.thin_fragments = hits.alpha+hits.additive
+    // Logical shader traffic before caches. Each candidate reads one
+    // 64-byte card. RGBA8 and depth cost eight bytes per target pixel.
+    let cloud:u64 = 0
+    for card in f.cards { if card.kind == Kind.Smoke { cloud += 1 } }
+    let evaluations = if half { low.len()+stats.rescued } else { count }
+    let candidates = cloud*evaluations+(f.cards.len()-cloud)*count
+    stats.upload_bytes = 32+64*f.cards.len()+count*16
+    stats.target_bytes = 8*(count+low.len())+4
+    stats.traffic_bytes += 64*candidates+16*(count+low.len())+4*stats.depth_taps+8*(count+low.len())
+    if method == Method.Weighted { stats.weighted_state_bytes = 20 }
+    .Some(.{width:f.width,height:f.height,pixels:move pixels,smoke:move smoke,thin:move thin,work:stats})
+}
+
+@derive(Copy,std.Json)
+pub struct Difference {
+    pub pixels:u64 = 0
+    pub final_l1:u64 = 0
+    pub smoke_l1:u64 = 0
+    pub peak:u64 = 0
+    pub thin_changed:u64 = 0
+    pub leaks:u64 = 0
+}
+
+pub fn error(a:u32,b:u32,shift:u32) -> u64 {
+    let x = ((a>>shift)&255).to_u64()
+    let y = ((b>>shift)&255).to_u64()
+    std.num.max(x,y)-std.num.min(x,y)
+}
+
+/// The game identifies the moving occluder. Count smoke leaking into its
+/// fully hidden pixels separately from colour error on visible layers.
+pub fn compare(a:Output,b:Output,foreground:[bool]) -> Option<Difference> {
+    let n = foreground.len()
+    if n == 0 || a.width != b.width || a.height != b.height || a.width*a.height != n ||
+       a.pixels.len() != n || b.pixels.len() != n || a.smoke.len() != n || b.smoke.len() != n ||
+       a.thin.len() != n || b.thin.len() != n { return .None }
+    let diff = Difference {pixels:n}
+    for i in 0..n {
+        if foreground[i] && (a.smoke[i]>>24) == 0 && (b.smoke[i]>>24) != 0 { diff.leaks += 1 }
+        if a.thin[i] != b.thin[i] { diff.thin_changed += 1 }
+        for shift in [0u32,8,16,24] {
+            let err = error(a.pixels[i],b.pixels[i],shift)
+            diff.final_l1 += err
+            diff.peak = std.num.max(diff.peak,err)
+            diff.smoke_l1 += error(a.smoke[i],b.smoke[i],shift)
+        }
+    }
+    .Some(diff)
+}
