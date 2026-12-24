@@ -65,6 +65,10 @@ echo '{"name":"trace_inspect","arguments":{"sample":{"profile":"paced"}}}' | ./r
 
 At startup MCP reads only the two fixed reports `docs/evidence/courtyard-{paced,sync}.json` for this tool under `--project`. The shell session uses the working directory. Each must be a regular file of at most 65,536 bytes. Restart to refresh. Missing or malformed data and a mismatched display sync flag return `trace_unavailable`. Unknown profiles, extra keys and frames outside 1–2,160 return `invalid_arguments`. Requests cannot supply a path.
 
+## Inspect a crowd decision
+
+Read **Crowd navigation** in the benchmark JSON. Compare `narrow.route` with `full.route`. The `alarm` rows identify actor slots, cells, sound levels, sight and chosen actions. Inspect `no_route`, `longest_wait`, `stuck` and `arrivals` for congestion or a missing crossing. See [the route and decision masks](navigation.md).
+
 ## Inspect physics replays
 
 Run `blood run prism.physics_lab` in the [independent consumer](physics.md). Compare `routes[].bounds`, inspect the ordered impact events and debug bodies in `routes[].last`, and use `queries` for candidate counts and timings. No window is required.
