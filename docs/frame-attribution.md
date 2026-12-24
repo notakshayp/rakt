@@ -74,3 +74,25 @@ The [standalone run](evidence/prism-trace.json) used [6cc6099](https://github.co
 | Reflection | 5,470,375 / 10,970,666 / 21,646,709 | 5,828,791 / 11,082,708 / 18,819,583 | −358,416 | 97/100 | 100/100 |
 
 The paired frame durations include variable display waits. The negative reflection delta is consistent with run noise. It does not establish a speedup from tracing.
+
+## Integration replay and misses
+
+The [second recording](evidence/prism-trace-integrated.json) comes from [bf780bc](https://github.com/notakshayp/rakt/commit/bf780bcd6225d0965e230f56bc294a8574719ef6) on macOS arm64, using the same independent game and Blood 0.0.19. Peak process RSS was 114,229,248 bytes. All 600 render commands had GPU intervals. The suite recomputes both recordings independently.
+
+| Case | Enabled p50 / p95 / p99 (ns) | Disabled p50 / p95 / p99 (ns) | Enabled minus disabled p50 (ns) | Correct with waits | Correct excluding waits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 1,270,375 / 8,517,917 / 11,302,250 | 2,137,000 / 11,558,792 / 14,597,042 | −866,625 | — | — |
+| Upload | 4,507,292 / 10,282,958 / 11,834,667 | 4,668,250 / 10,185,875 / 11,938,041 | −160,958 | 90/100 | 92/100 |
+| Reflection | 5,295,041 / 9,899,042 / 13,806,125 | 5,491,333 / 10,203,250 / 12,422,042 | −196,292 | 95/100 | 99/100 |
+
+All 100 large uploads took longer than their matched controls. The smallest increase was 2,160,584 ns and the median increase was 2,394,333 ns. After subtracting drawable waits, five of those frames had a still larger reflection increase and three had a larger camera increase. In reflection round 65 all three measured jobs were faster than the paired control, so the benchmark counted a miss. Negative median differences include run-to-run variability.
+
+Inspect the first upload miss in the CLI.
+
+```sh
+file=docs/evidence/prism-trace-integrated.json
+./rakt profile "$file" '{"frame":2,"baseline":1,"exclude_wait":true}'
+./rakt profile "$file" '{"frame":2,"baseline":1,"job":"upload","asset":102}'
+```
+
+The first query selects reflection at +4,277,500 ns. Camera grew by 2,979,999 ns after wait removal. The second query isolates the post transfer at +2,197,292 ns. Use the ranking to locate the largest measured change, then inspect object bindings and byte counts before drawing a causal conclusion. The fixed MCP report and editor SVG continue to use the first recording.
