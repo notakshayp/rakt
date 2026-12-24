@@ -16,7 +16,14 @@ pub struct Renderer {
     pub opacity:u64 = 0
     /// RGBA8 color or data atlas at fragment texture slot 1.
     pub atlas:u64 = 0
+    /// One immutable uint4 per addressable scene island, replaced with the atlas.
+    island_table:u64 = 0
+    island_slots:u64 = 0
     pub main:Surface = .{}
+    spare:Surface = .{}
+    display:DisplayQueue = .{}
+    oldest:Flight = .{}
+    newest:Flight = .{}
     pub mirror:Surface = .{}
     pub light:Surface = .{}
     pub layer:u64 = 0
@@ -62,12 +69,36 @@ priv fn release_surface(f:Surface) needs { Cocoa } {
 }
 
 pub fn shutdown(mut g:Renderer) needs { Cocoa } {
+    let _ = shutdown_indexed(mut g)
+}
+
+/// Remaining draws in submission order. ID zero marks an unused slot.
+pub struct ShutdownReport {
+    pub first:Completion = .{}
+    pub second:Completion = .{}
+}
+
+priv fn record_completion(mut report:ShutdownReport,move done:Completion) {
+    if done.id == 0 { return }
+    if report.first.id == 0 { report.first = done } else { report.second = done }
+}
+
+/// Wait on the owner thread and keep both results even if the oldest failed.
+pub fn shutdown_indexed(mut g:Renderer) -> ShutdownReport needs { Cocoa } {
+    let report = ShutdownReport {}
+    while pending_indexed(g) != 0 {
+        record_completion(mut report,collect_indexed(mut g,true))
+    }
+    release_watch(g.display.front)
+    release_watch(g.display.back)
+    release_surface(g.spare)
     release_surface(g.main)
     release_surface(g.mirror)
     release_surface(g.light)
     drop_object(g.opacity)
     drop_object(g.indices)
     drop_object(g.atlas)
+    drop_object(g.island_table)
     for pair in g.buffers { free_pair(pair) }
     drop_object(g.fixed)
     drop_object(g.compare)
@@ -83,6 +114,7 @@ pub fn shutdown(mut g:Renderer) needs { Cocoa } {
     drop_object(g.queue)
     drop_object(g.device)
     g = .{}
+    report
 }
 
 priv fn pipeline(dev:u64, lib:u64, geometry:bool, direct:bool) -> u64 needs { Cocoa } {
@@ -249,7 +281,24 @@ pub fn upload_atlas(mut g:Renderer,atlas:rakt.spatial.TextureAtlas,first:u64) ->
             Cocoa.write_row(next,put,mut area,i-first,data[at..at+stride])
         }
     }
+    let table:u64 = 0
+    let slots:u64 = 0
+    if g.scene_mode {
+        let records = scene_islands(atlas,first)
+        slots = records.slots
+        for pair in g.buffers {
+            if (pair.slots & slots) != pair.slots {
+                drop_object(next)
+                return "cutout_in_use"
+            }
+        }
+        table = buffer(g.device,records.bytes)
+        if table == 0 { drop_object(next); return "island_buffer" }
+    }
     drop_object(g.atlas)
+    drop_object(g.island_table)
+    g.island_table = table
+    g.island_slots = slots
     g.atlas = next
     ""
 }
@@ -327,6 +376,7 @@ priv fn geometry_encoder(g:Renderer,commands:u64,target:Surface,camera:u64) -> u
     let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),camera,0,1)
     if g.opacity != 0 { let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.opacity,0) }
     if g.atlas != 0 { let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.atlas,1) }
+    if g.island_table != 0 { let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),g.island_table,0,2) }
     e
 }
 
@@ -355,16 +405,76 @@ test "GPU time ignores missing and reversed timestamps" {
     assert gpu_duration(1.0,0.9) == 0 && gpu_duration(3.0,3.00125) == 1250
 }
 
-priv fn submit(mut g:Renderer,cmd:u64,drawable:u64) -> str needs { Cocoa } {
+priv fn commit_draw(cmd:u64,drawable:u64) needs { Cocoa } {
     if drawable != 0 { let _ = Cocoa.one(cmd,Cocoa.sel(c"presentDrawable:"),drawable) }
     let _ = Cocoa.send(cmd,Cocoa.sel(c"commit"))
+}
+
+priv fn submit(mut g:Renderer,cmd:u64,drawable:u64) -> str needs { Cocoa } {
+    commit_draw(cmd,drawable)
+    let before = if g.display.tracing { host_us() } else { 0 }
     let _ = Cocoa.send(cmd,Cocoa.sel(c"waitUntilCompleted"))
+    if g.display.tracing { g.display.wait_us = host_us()-before }
     if Cocoa.send(cmd,Cocoa.sel(c"status")) != 4 { return "command_failed" }
     if g.profile {
         g.last_gpu_us = gpu_duration(Cocoa.seconds(cmd,Cocoa.sel(c"GPUStartTime")),
                                     Cocoa.seconds(cmd,Cocoa.sel(c"GPUEndTime")))
     }
     ""
+}
+
+@derive(Copy)
+priv struct Flight { command:u64 = 0, id:u64 = 0 }
+
+pub struct Completion {
+    pub id:u64 = 0
+    pub error:str = ""
+    pub gpu_us:u64 = 0
+}
+
+pub fn pending_indexed(g:Renderer) -> u64 {
+    if g.newest.command != 0 { return 2 }
+    if g.oldest.command != 0 { return 1 }
+    0
+}
+
+// Zero selects synchronous submission. Never acquire a drawable while full.
+priv fn admission(g:Renderer,id:u64) -> str {
+    if id == 0 && pending_indexed(g) != 0 { return "frames_pending" }
+    if g.newest.command != 0 { return "queue_full" }
+    if id != 0 && id == g.oldest.id { return "duplicate_frame" }
+    ""
+}
+
+priv fn track(mut g:Renderer,f:Flight) {
+    if g.oldest.command == 0 { g.oldest = f } else { g.newest = f }
+    // FIFO collection makes the next target safe once admission succeeds.
+    let used = g.main
+    g.main = g.spare
+    g.spare = used
+}
+
+priv fn retire(mut g:Renderer,status:u64,start:f64,end:f64) -> Completion {
+    if status < 4 { return .{error:"pending"} }
+    let id = g.oldest.id
+    g.oldest = g.newest
+    g.newest = .{}
+    if status != 4 { return .{id:id,error:"command_failed"} }
+    .{id:id,gpu_us:gpu_duration(start,end)}
+}
+
+/// Reap the oldest submission on the owner thread. ID zero means no retirement.
+pub fn collect_indexed(mut g:Renderer,wait:bool) -> Completion needs { Cocoa } {
+    let cmd = g.oldest.command
+    if cmd == 0 { return .{error:"empty_queue"} }
+    if wait { let _ = Cocoa.send(cmd,Cocoa.sel(c"waitUntilCompleted")) }
+    let status = Cocoa.send(cmd,Cocoa.sel(c"status"))
+    if status != 4 {
+        if status > 4 { drop_object(cmd) }
+        return retire(mut g,status,0.0,0.0)
+    }
+    defer drop_object(cmd)
+    retire(mut g,status,Cocoa.seconds(cmd,Cocoa.sel(c"GPUStartTime")),Cocoa.seconds(cmd,Cocoa.sel(c"GPUEndTime")))
 }
 
 priv fn ensure_depth(mut g:Renderer,width:u64,height:u64) -> str needs { Cocoa } {
@@ -377,7 +487,7 @@ priv fn ensure_depth(mut g:Renderer,width:u64,height:u64) -> str needs { Cocoa }
     ""
 }
 
-priv fn draw_indexed(mut g:Renderer,cam:rakt.spatial.Camera,t:f64,target:u64,drawable:u64) -> str needs { Cocoa } {
+priv fn draw_indexed(mut g:Renderer,cam:rakt.spatial.Camera,t:f64,target:u64,drawable:u64,id:u64) -> str needs { Cocoa } {
     if g.finish != 0 || g.mesh == 0 || g.fixed_count == 0 { return "mesh_not_ready" }
     if target == 0 { return "no_target" }
     let width = Cocoa.send(target,Cocoa.sel(c"width"))
@@ -392,7 +502,19 @@ priv fn draw_indexed(mut g:Renderer,cam:rakt.spatial.Camera,t:f64,target:u64,dra
     let frame = g.main
     frame.color = target
     if !draw_mesh(g,cmd,frame,camera,0,0) { return "draw_encoder" }
-    submit(mut g,cmd,drawable)
+    if g.display.tracing && g.display.copy != 0 {
+        let blit = Cocoa.send(cmd,Cocoa.sel(c"blitCommandEncoder"))
+        if blit == 0 { return "display_copy" }
+        let _ = Cocoa.two(blit,Cocoa.sel(c"copyFromTexture:toTexture:"),target,g.display.copy)
+        let _ = Cocoa.send(blit,Cocoa.sel(c"endEncoding"))
+    }
+    if id == 0 { return submit(mut g,cmd,drawable) }
+    // commandBuffer retains the encoded buffers. Keep the command itself
+    // alive across the caller's per-frame autorelease pool until collection.
+    let _ = Cocoa.send(cmd,Cocoa.sel(c"retain"))
+    commit_draw(cmd,drawable)
+    track(mut g,.{command:cmd,id:id})
+    ""
 }
 
 priv fn extent(w:u64,h:u64) -> bool { rakt.spatial.indexed_extent(w,h) }
@@ -408,19 +530,50 @@ pub fn resize(mut g:Renderer,width:u64,height:u64) -> bool needs { Cocoa } {
 }
 
 pub fn present_indexed(mut g:Renderer,cam:rakt.spatial.Camera,seconds:f64) -> str needs { Cocoa } {
+    present_frame(mut g,cam,seconds,0)
+}
+
+/// Opt in per call. A successful return means committed, not completed.
+pub fn queue_indexed(mut g:Renderer,cam:rakt.spatial.Camera,seconds:f64,id:u64) -> str needs { Cocoa } {
+    if id == 0 { return "invalid_frame" }
+    present_frame(mut g,cam,seconds,id)
+}
+
+priv fn present_frame(mut g:Renderer,cam:rakt.spatial.Camera,seconds:f64,id:u64) -> str needs { Cocoa } {
+    let error = admission(g,id)
+    if !error.is_empty() { return error }
     if g.layer == 0 || g.view == 0 { return "no_layer" }
     let _ = Cocoa.one(g.view,Cocoa.sel(c"setHidden:"),0)
+    let before = if g.display.tracing { host_us() } else { 0 }
     let drawable = Cocoa.send(g.layer,Cocoa.sel(c"nextDrawable"))
     if drawable == 0 { return "drawable" }
-    draw_indexed(mut g,cam,seconds,Cocoa.send(drawable,Cocoa.sel(c"texture")),drawable)
+    let target = Cocoa.send(drawable,Cocoa.sel(c"texture"))
+    if g.display.tracing {
+        g.display.acquire_us = host_us()-before
+        let w = Cocoa.send(target,Cocoa.sel(c"width"))
+        let h = Cocoa.send(target,Cocoa.sel(c"height"))
+        if w != g.drawable_width || h != g.drawable_height { return "display_extent" }
+        if g.display.proof {
+            g.display.copy = texture(g.device,80,w,h,true)
+            if g.display.copy == 0 { return "display_texture" }
+        }
+    }
+    let error_draw = draw_indexed(mut g,cam,seconds,target,drawable,id)
+    if g.display.tracing && error_draw.is_empty() {
+        let item = Watch {frame:g.display.tracing_id,drawable:Cocoa.send(drawable,Cocoa.sel(c"retain")),copy:g.display.copy,
+            width:g.drawable_width,height:g.drawable_height}
+        if g.display.front.frame == 0 { g.display.front = item } else { g.display.back = item }
+        g.display.copy = 0
+    }
+    error_draw
 }
 
 /// Explicit diagnostic draw into shared BGRA8. Live presentation never reads back.
 pub fn capture_indexed(mut g:Renderer,cam:rakt.spatial.Camera,seconds:f64,width:u64,height:u64) -> std.bytes.Bytes needs { Cocoa } {
-    if !extent(width,height) || g.device == 0 { return std.bytes.Bytes.new() }
+    if pending_indexed(g) != 0 || !extent(width,height) || g.device == 0 { return std.bytes.Bytes.new() }
     let target = texture(g.device,80,width,height,true)
     defer drop_object(target)
-    if !draw_indexed(mut g,cam,seconds,target,0).is_empty() { return std.bytes.Bytes.new() }
+    if !draw_indexed(mut g,cam,seconds,target,0,0).is_empty() { return std.bytes.Bytes.new() }
     bgra_png(target,width,height)
 }
 
@@ -629,8 +782,49 @@ pub fn select_program(mut g:Renderer,build:u64,key:rakt.variants.Key) -> u64 {
     slot
 }
 
+test "indexed queue protects both depth slots through delay, resize and failure" {
+    let g = Renderer {}
+    g.main = .{depth:10,width:960}
+    assert admission(g,41).is_empty()
+    track(mut g,.{command:1,id:41})
+    assert pending_indexed(g) == 1 && g.main.depth == 0
+    assert admission(g,41) == "duplicate_frame" && admission(g,0) == "frames_pending"
+    g.main = .{depth:20,width:1280}
+    track(mut g,.{command:2,id:42})
+    assert retire(mut g,3,0.0,0.0).error == "pending"
+    assert admission(g,43) == "queue_full" && pending_indexed(g) == 2
+    let failed = retire(mut g,5,0.0,0.0)
+    assert failed.id == 41 && failed.error == "command_failed"
+    assert admission(g,43).is_empty() && g.main.depth == 10 && g.spare.depth == 20
+    g.main = .{depth:30,width:1280}
+    track(mut g,.{command:3,id:43})
+    let ok = retire(mut g,4,1.0,1.125)
+    assert ok.id == 42 && ok.error.is_empty() && ok.gpu_us == 125000
+    assert g.main.depth == 20 && g.spare.depth == 30
+    let last = retire(mut g,4,0.0,0.0)
+    assert last.id == 43 && last.gpu_us == 0
+    assert pending_indexed(g) == 0 && admission(g,0).is_empty()
+}
+
+test "indexed queue shutdown preserves both IDs after a failed first draw" {
+    let g = Renderer {}
+    let report = ShutdownReport {}
+    assert report.first.id == 0 && report.second.id == 0
+    track(mut g,.{command:1,id:239})
+    track(mut g,.{command:2,id:240})
+    record_completion(mut report,retire(mut g,3,0.0,0.0))
+    assert report.first.id == 0 && pending_indexed(g) == 2
+    record_completion(mut report,retire(mut g,5,0.0,0.0))
+    assert report.first.id == 239 && report.first.error == "command_failed"
+    assert report.second.id == 0 && pending_indexed(g) == 1
+    record_completion(mut report,retire(mut g,4,1.0,1.125))
+    assert report.first.id == 239 && report.first.error == "command_failed"
+    assert report.second.id == 240 && report.second.error.is_empty()
+    assert report.second.gpu_us == 125000 && pending_indexed(g) == 0
+}
+
 @derive(Copy)
-priv struct ChunkBuffers { vertices:u64 = 0, indices:u64 = 0 }
+priv struct ChunkBuffers { vertices:u64 = 0, indices:u64 = 0, slots:u64 = 0 }
 
 priv fn free_pair(b:ChunkBuffers) needs { Cocoa } {
     drop_object(b.vertices)
@@ -649,7 +843,13 @@ pub fn upload_chunk(mut g:Renderer,data:rakt.spatial.Indexed,replace:Option<rakt
     if g.device == 0 || g.mesh == 0 || (g.finish != 0 && !g.scene_mode) { return .Err("indexed_required") }
     if replace is .Some(h) && !rakt.spatial.chunk_exists(g.chunks,h) { return .Err("stale_chunk") }
     let .Some(layout) = rakt.spatial.chunk_layout(data) else { return .Err("invalid_indexed_mesh") }
-    let pair = ChunkBuffers {vertices:buffer(g.device,data.vertices),indices:buffer(g.device,data.indices)}
+    let slots:u64 = 0
+    if g.scene_mode {
+        let .Some(refs) = rakt.spatial.cutout_slots(data) else { return .Err("mixed_cutout") }
+        if (refs & g.island_slots) != refs { return .Err("unbound_cutout") }
+        slots = refs
+    }
+    let pair = ChunkBuffers {vertices:buffer(g.device,data.vertices),indices:buffer(g.device,data.indices),slots:slots}
     if pair.vertices == 0 || pair.indices == 0 {
         free_pair(pair)
         return .Err("mesh_buffer")
@@ -731,10 +931,21 @@ priv fn submit_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64,tar
     .Ok(.{draws:move pass.draws,png:move png})
 }
 
+// Chunk draws share the indexed depth targets. Check before acquiring a
+// drawable or creating a readback texture, even if just one slot is busy.
+priv fn chunk_admission(g:Renderer,view:rakt.spatial.ChunkView,capture:bool) -> str {
+    let error = admission(g,0)
+    if !error.is_empty() { return error }
+    if capture && g.device == 0 { return "no_metal_device" }
+    if !capture && (g.layer == 0 || g.view == 0) { return "no_layer" }
+    if !extent(view.lens.width,view.lens.height) { return "bad_dimensions" }
+    ""
+}
+
 /// Synchronous diagnostic pass. The visible list is rebuilt from all resident bounds.
 pub fn capture_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64) -> Result<ChunkFrame,str> needs { Cocoa } {
-    if g.device == 0 { return .Err("no_metal_device") }
-    if !extent(view.lens.width,view.lens.height) { return .Err("bad_dimensions") }
+    let error = chunk_admission(g,view,true)
+    if !error.is_empty() { return .Err(move error) }
     let target = texture(g.device,80,view.lens.width,view.lens.height,true)
     defer drop_object(target)
     submit_chunks(mut g,view,seconds,target,0)
@@ -742,10 +953,148 @@ pub fn capture_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64) ->
 
 /// Present on the installed layer using the same geometry pass, without readback.
 pub fn present_chunks(mut g:Renderer,view:rakt.spatial.ChunkView,seconds:f64) -> Result<ChunkFrame,str> needs { Cocoa } {
-    if g.layer == 0 || g.view == 0 { return .Err("no_layer") }
-    if !extent(view.lens.width,view.lens.height) { return .Err("bad_dimensions") }
+    let error = chunk_admission(g,view,false)
+    if !error.is_empty() { return .Err(move error) }
     let _ = Cocoa.one(g.view,Cocoa.sel(c"setHidden:"),0)
     let drawable = Cocoa.send(g.layer,Cocoa.sel(c"nextDrawable"))
     if drawable == 0 { return .Err("drawable") }
     submit_chunks(mut g,view,seconds,Cocoa.send(drawable,Cocoa.sel(c"texture")),drawable)
+}
+
+test "indexed queue blocks synchronous chunks until collection" {
+    let g = Renderer {}
+    let view = rakt.spatial.ChunkView {lens:rakt.spatial.projection(.{eye:rakt.spatial.v(0.0,0.0,0.0)},320,180)}
+    track(mut g,.{command:1,id:10})
+    track(mut g,.{command:2,id:11})
+    assert chunk_admission(g,view,true) == "frames_pending"
+    assert chunk_admission(g,view,false) == "frames_pending"
+    assert retire(mut g,5,0.0,0.0).id == 10
+    assert chunk_admission(g,view,true) == "frames_pending"
+    assert chunk_admission(g,view,false) == "frames_pending"
+    assert retire(mut g,4,0.0,0.0).id == 11
+    assert chunk_admission(g,view,true) == "no_metal_device"
+    assert chunk_admission(g,view,false) == "no_layer"
+    g.device = 1
+    g.layer = 2
+    g.view = 3
+    assert chunk_admission(g,view,true).is_empty() && chunk_admission(g,view,false).is_empty()
+}
+
+/// Presentation and command completion have independent lifetimes. Hold at
+/// most two drawables, leaving the third CAMetalLayer slot available.
+@derive(Copy)
+priv struct Watch {
+    frame:u64 = 0
+    drawable:u64 = 0
+    copy:u64 = 0
+    width:u64 = 0
+    height:u64 = 0
+}
+
+priv struct DisplayQueue {
+    front:Watch = .{}
+    back:Watch = .{}
+    proof:bool = false
+    tracing:bool = false
+    tracing_id:u64 = 0
+    copy:u64 = 0
+    acquire_us:u64 = 0
+    wait_us:u64 = 0
+}
+
+priv fn release_watch(w:Watch) needs { Cocoa } {
+    drop_object(w.copy)
+    drop_object(w.drawable)
+}
+
+pub fn host_us() -> u64 needs { Cocoa } {
+    (Cocoa.host_seconds()*1000000.0+0.5).to_u64()
+}
+
+/// Set on a separate verification renderer before its first resize or draw.
+/// Copies the actual drawable in the same command. Never enable during timing.
+pub fn enable_display_copies(mut g:Renderer) -> bool needs { Cocoa } {
+    if g.layer == 0 || g.drawable_width != 0 || pending_indexed(g) != 0 || g.display.front.frame != 0 { return false }
+    let _ = Cocoa.one(g.layer,Cocoa.sel(c"setFramebufferOnly:"),0)
+    g.display.proof = Cocoa.flag(g.layer,Cocoa.sel(c"framebufferOnly")) == 0
+    g.display.proof
+}
+
+@derive(Copy,std.Json)
+pub struct DrawCost {
+    pub acquire_us:u64
+    pub wait_us:u64
+    pub gpu_us:u64
+    pub pending:u64
+}
+
+priv fn can_observe(g:Renderer,frame:u64) -> str {
+    if frame == 0 { return "invalid_frame" }
+    if g.display.back.frame != 0 { return "display_full" }
+    if g.display.front.frame == frame { return "duplicate_frame" }
+    ""
+}
+
+/// Submit via the normal indexed API. Queued GPU time is only available
+/// through collect_indexed, with the original frame ID.
+pub fn observe_indexed(mut g:Renderer,cam:rakt.spatial.Camera,t:f64,frame:u64,queued:bool) -> Result<DrawCost,str> needs { Cocoa } {
+    let error = can_observe(g,frame)
+    if !error.is_empty() { return .Err(move error) }
+    let profile = g.profile
+    g.profile = true
+    g.display.tracing = true
+    g.display.tracing_id = frame
+    g.display.wait_us = 0
+    let draw = present_frame(mut g,cam,t,if queued { frame } else { 0 })
+    g.profile = profile
+    g.display.tracing = false
+    if !draw.is_empty() {
+        drop_object(g.display.copy)
+        g.display.copy = 0
+        return .Err(move draw)
+    }
+    .Ok(.{acquire_us:g.display.acquire_us,wait_us:g.display.wait_us,
+        gpu_us:if queued { 0 } else { g.last_gpu_us },pending:pending_indexed(g)})
+}
+
+pub struct DisplayReceipt {
+    pub frame:u64
+    pub presented_us:Option<u64>
+    pub png:std.bytes.Bytes
+}
+
+priv fn pop_watch(mut q:DisplayQueue) -> Watch {
+    let item = q.front
+    q.front = q.back
+    q.back = .{}
+    item
+}
+
+/// Poll in FIFO order. A zero stamp is ambiguous, never a completion time.
+/// Expire only at the caller's sampling deadline. Never read an in-flight copy.
+pub fn collect_display(mut g:Renderer,expire:bool) -> Result<DisplayReceipt,str> needs { Cocoa } {
+    let front = g.display.front
+    if front.frame == 0 { return .Err("empty_display") }
+    if front.copy != 0 && pending_indexed(g) != 0 { return .Err("frames_pending") }
+    let stamp = Cocoa.seconds(front.drawable,Cocoa.sel(c"presentedTime"))
+    if !(stamp > 0.0) && !expire { return .Err("pending") }
+    let item = pop_watch(mut g.display)
+    defer release_watch(item)
+    let png = if item.copy == 0 { std.bytes.Bytes.new() } else { bgra_png(item.copy,item.width,item.height) }
+    if item.copy != 0 && png.len() == 0 { return .Err("display_readback") }
+    let time:Option<u64> = if stamp > 0.0 { .Some((stamp*1000000.0+0.5).to_u64()) } else { .None }
+    .Ok(.{frame:item.frame,presented_us:time,png:move png})
+}
+
+test "display observation bounds drawable retention independently of command retirement" {
+    let g = Renderer {}
+    assert can_observe(g,0) == "invalid_frame"
+    g.display.front = .{frame:41}
+    assert can_observe(g,41) == "duplicate_frame"
+    assert can_observe(g,42).is_empty()
+    g.display.back = .{frame:42}
+    assert pending_indexed(g) == 0 && can_observe(g,43) == "display_full"
+    assert pop_watch(mut g.display).frame == 41
+    assert can_observe(g,43).is_empty() && g.display.front.frame == 42
+    assert pop_watch(mut g.display).frame == 42 && g.display.front.frame == 0
 }

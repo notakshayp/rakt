@@ -1,0 +1,100 @@
+namespace prism
+
+/// Match resolved pixels against cards physically cut into opaque cells.
+/// Keep the failed pair for diagnosis, including which level and view.
+priv fn panel_probe(shader:str,dir:str) -> str needs { rakt.mac.Cocoa,std.sys.Clock,std.sys.Fs } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let g = rakt.mac.Renderer {profile:true}
+    defer rakt.mac.shutdown(mut g)
+    let err = rakt.mac.open_scene(mut g,shader)
+    if !err.is_empty() { return err }
+    let .Ok(sheet) = panel_sheet() else { return "sheet" }
+    // A completely transparent legacy mask must not affect an island.
+    let alpha = std.bytes.Bytes.new()
+    alpha.push_byte(0)
+    let .Some(zero) = rakt.spatial.cutout_mips(1,128,alpha) else { return "mask" }
+    if !rakt.mac.upload_opacity(mut g,zero).is_empty() { return "opacity" }
+    if !(rakt.mac.upload_chunk(mut g,panel_pair(false,false,0),.None) is .Err("unbound_cutout")) { return "unbound" }
+    let .Ok(_) = rakt.mac.upload_chunk(mut g,panel_room(),.None) else { return "room" }
+    if !rakt.mac.upload_atlas(mut g,sheet,0).is_empty() { return "atlas" }
+    let empty:Vec<u32> = []
+    for view in 0u64..4 {
+        let .Ok(frame) = rakt.mac.capture_scene(mut g,panel_views(view,400),0.0) else { return "empty_room" }
+        empty.push(std.hash.crc32(frame.png.view_of()))
+    }
+    let .Ok(key) = rakt.mac.upload_chunk(mut g,panel_pair(false,false,0),.None) else { return "cards" }
+    let original = g.atlas
+    let .Ok(rough) = lake_map(20) else { return "roughness" }
+    if rakt.mac.upload_atlas(mut g,rough,0) != "cutout_in_use" || g.atlas != original { return "lost_slot" }
+    let mixed = panel_pair(false,false,0)
+    mixed.vertices.set(15,1)
+    if !(rakt.mac.upload_chunk(mut g,mixed,.Some(key)) is .Err("mixed_cutout")) { return "mixed" }
+    let solid = rakt.spatial.Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+    panel_quad(mut solid,0,-1.0,3.0,2.0,false)
+    panel_quad(mut solid,1,-1.0,3.0,2.0,false)
+    if rakt.mac.upload_chunk(mut g,solid,.Some(key)) is .Err(_) { return "solid" }
+    let filled:Vec<u32> = []
+    for view in 0u64..4 {
+        let .Ok(frame) = rakt.mac.capture_scene(mut g,panel_views(view,400),0.0) else { return "filled_room" }
+        filled.push(std.hash.crc32(frame.png.view_of()))
+        std.sys.Fs.write_atomic("$dir/filled-$view.png",frame.png) ?? return "solid_write"
+    }
+    let checked:u64 = 0
+    let pixels:u64 = 0
+    let failures:Vec<str> = []
+    for level in 0u64..4 {
+        if !rakt.mac.upload_atlas(mut g,sheet,level).is_empty() { return "suffix" }
+        for order in 0u64..2 {
+            for side in [200u64,400u64] {
+                for view in 0u64..4 {
+                    let v = panel_views(view,side)
+                    if rakt.mac.upload_chunk(mut g,panel_pair(order == 1,false,level),.Some(key)) is .Err(_) { return "mesh" }
+                    let .Ok(a) = rakt.mac.capture_scene(mut g,v,0.0) else { return "capture" }
+                    if rakt.mac.upload_chunk(mut g,panel_pair(false,true,level),.Some(key)) is .Err(_) { return "reference" }
+                    let .Ok(b) = rakt.mac.capture_scene(mut g,v,0.0) else { return "physical" }
+                    let name = "${level}_${order}_${side}_$view"
+                    if a.png.view_of() != b.png.view_of() {
+                        std.sys.Fs.write_atomic("$dir/actual-$name.png",a.png) ?? return "actual_write"
+                        std.sys.Fs.write_atomic("$dir/expected-$name.png",b.png) ?? return "expected_write"
+                        failures.push(name.clone())
+                    }
+                    if order == 0 && level == 0 && side == 400 {
+                        let crc = std.hash.crc32(a.png.view_of())
+                        if crc == empty[view] || crc == filled[view] { failures.push("control_$view") }
+                        std.sys.Fs.write_atomic("$dir/holes-$view.png",a.png) ?? return "write"
+                    }
+                    checked += 1
+                    pixels += side*side
+                }
+            }
+        }
+    }
+    if !failures.is_empty() { return "{\"ok\":false,\"failed\":${std.json.encode(failures)}}" }
+    if !rakt.mac.upload_atlas(mut g,sheet,0).is_empty() ||
+        rakt.mac.upload_chunk(mut g,panel_pair(false,false,0),.Some(key)) is .Err(_) { return "restore" }
+    let handle = g.atlas
+    let mask = g.opacity
+    let before = rakt.mac.resident_stats(g)
+    let samples:Vec<u64> = []
+    let first:u32 = 0
+    for i in 0u64..132 {
+        let frame = if i < 12 { 0u64 } else { i-12 }
+        let t = frame.to_f64()/119.0
+        let views = panel_views(0,200)
+        views.camera.camera.eye.z -= 240.0*t*t
+        let .Ok(a) = rakt.mac.capture_scene(mut g,views,0.0) else { return "dolly" }
+        if a.report.geometry.uploaded_bytes != before.uploaded_bytes || g.atlas != handle || g.opacity != mask {
+            return "reupload"
+        }
+        if i < 12 { continue }
+        let .Some(us) = a.report.gpu_us else { return "gpu_clock" }
+        samples.push(us)
+        if frame == 0 { first = std.hash.crc32(a.png.view_of()) }
+        if frame == 119 && first == std.hash.crc32(a.png.view_of()) { return "stationary" }
+    }
+    if !rakt.mac.remove_chunk(mut g,key) || !rakt.mac.upload_atlas(mut g,rough,0).is_empty() { return "release" }
+    rakt.mac.shutdown(mut g)
+    if g.atlas != 0 || g.opacity != 0 || rakt.mac.resident_stats(g).live != 0 { return "shutdown" }
+    "{\"ok\":true,\"pairs\":$checked,\"pixels\":$pixels,\"isolated\":true,\"atlas_bytes\":${sheet.data.len()},\"table_bytes\":${sheet.islands.len()*16},\"mask_bytes\":1,\"geometry_bytes\":${before.resident_bytes},\"motion_upload_bytes\":0,\"dolly_gpu_us\":${std.json.encode(samples)}}"
+}
