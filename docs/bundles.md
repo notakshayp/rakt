@@ -72,3 +72,9 @@ cat offline/metal.json
 ```
 
 Expect `ok` to be true and both `input_ns` and `patched_ns` to be positive. The native process loads its shader from release record 2.
+
+### Apple M5 install
+
+The [combined desktop run](https://github.com/notakshayp/rakt/commit/f440e952a0d5e65a1ec993c77e005bb6d465d23e) used Blood 0.0.19 on Darwin arm64 and the same bundle reader and Depot game. The core and full downloads were 4,324 and 94,689 B. Three changes totalled 320 payload bytes in a 3,697 B patch. The active and rollback sets measured 94,920 and 98,555 B. Install and play peak RSS reached 7,700,480 and 7,454,720 B. The command-driven input check took 1.405 ms.
+
+The signed Depot app verified the original red square, patched green square and the rightward move in both versions. All four Metal readbacks passed. [Initial timings](evidence/depot-m5.json) cover opening the installed files, decoding assets, initializing Metal, compiling the program, uploading and checking two views. The first interval took **21.691 s**, followed by **3.835 ms** in the patched installation. The first interval is a serious startup outlier. This single ordered pair does not isolate patch cost or show that the texture change made loading faster.

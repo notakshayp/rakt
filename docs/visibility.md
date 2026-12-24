@@ -50,7 +50,51 @@ Run `blood run prism.chunks` in the exported consumer above. The [portable route
 
 The [example shader](../examples/consumer/prism/chunks.metal) takes six float4 values at vertex slot 1. The first four contain the eye, side, up and forward vectors with time, focal length, winding sign and near distance in their last lanes. The fifth gives the two lens shifts, horizontal half extent and far distance (zero disables it). The sixth supplies water height and clip sign. The reflected basis is already applied. The shader clips intersecting triangles. This example draws both faces.
 
-Run `blood run rakt.bench -- --metal` on an Apple Silicon desktop. The [offscreen test](../examples/consumer/prism/chunks_gpu.blood) compares the selected and unculled draws for five poses, four views and two outputs (object ID and quantized reverse depth). It checks two target sizes, stale handles, rejected replacement, restoration and clipping against a physically trimmed post. Removing everything outside the camera must change three views. These are independent passes. Compositing and the 30-second presentation comparison remain separate work for [#12](https://github.com/notakshayp/rakt/issues/12).
+Run `blood run rakt.bench -- --metal` on an Apple Silicon desktop. The [offscreen test](../examples/consumer/prism/chunks_gpu.blood) compares the selected and unculled draws for five poses, four views and two outputs (object ID and quantized reverse depth). It checks two target sizes, stale handles, rejected replacement, restoration and clipping against a physically trimmed post. Removing everything outside the camera must change three views. The live comparison below uses the same engine selection and upload APIs.
+
+## Four-view presentation
+
+[Compare the camera-only list on the left with independent lists on the right](evidence/sheet.mp4). The upper left tile shows the direct camera, the upper right reflects across 0 m, the lower left across 1 m and the lower right follows a moving light. Look for the orange post in both reflections and the pink caster in the light. The cyan platform lies below the upper plane. Purple geometry crosses the camera near plane. The left image loses objects that remain visible in other views.
+
+| Camera list everywhere | Independent lists, identical to full draws |
+| --- | --- |
+| ![Two missing reflections and a missing caster](evidence/sheet-camera.png) | ![The orange post reflects at two different elevations](evidence/sheet-selected.png) |
+
+Use the [standalone client](../examples/consumer/prism/sheet.blood) with the [caller shader](../examples/consumer/prism/sheet.metal). From the exported consumer at the top of this page run the following on a Mac desktop. Keep the window visible. The live checks request the foreground once at startup. A covered or inactive display can leave the presented time unavailable.
+
+```sh
+mkdir -p Views.app/Contents/{MacOS,Resources}
+cp prism/Info.plist Views.app/Contents/
+cp prism/sheet.metal Views.app/Contents/Resources/
+echo full > Views.app/Contents/Resources/sheet-check.txt
+blood build prism.main -o Views.app/Contents/MacOS/prism
+codesign --force --sign - Views.app
+codesign --verify --strict Views.app
+open -n -W Views.app
+cat prism-results/sheet.json
+```
+
+The public `rakt.spatial.chunk_sheet` takes four equally sized views. Leave its optional shared lens empty to select with each view. Supply a lens only to reproduce a shared-list error. Use `unculled` on each view for a full reference. The device entry `rakt.mac.draw_chunk_sheet` adds a seventh float4 to the chunk uniforms. Its first two components scale normalized device coordinates and the last two translate them. Clip against the original view boundaries as well as each water plane in the shader. All four tiles share one depth target and command. This diagnostic layout shows the separate pass outputs before material compositing.
+
+Frame zero requests readback. Nonzero frame IDs present a live drawable and wait for command completion. Collect the oldest stamp with `collect_display` before reusing one of the two observation slots. A missing stamp stays unknown. The check requires at least 90% coverage. Set the marker to `short` and sign again for a smoke test with 45 measured frames per mode.
+
+The [full run](evidence/sheet.json) on Apple M5 with Blood 0.0.19 compares 96 pairs of 640 × 360 ID and reverse-depth sheets at 48 poses before timing. The short clip uses the same poses, with flat colors and no readback during timed frames. Each 1280 × 720 live trial has 30 warm-up frames followed by 900 frames at a 30 Hz cap. The camera, two water heights and light follow the same path. Each trial replaces one 528-byte mesh twice. The camera and light move without any static geometry uploads.
+
+| Mode | Camera / lower / raised / light draws | Vertex records | Indices | Displayed |
+| --- | --- | ---: | ---: | ---: |
+| Shared, visually wrong | 2069 / 2069 / 2069 / 2069 | 198,624 | 297,936 | 900 |
+| All | 4500 / 4500 / 4500 / 4500 | 432,000 | 648,000 | 900 |
+| Per view | 2069 / 1844 / 1084 / 4500 | 227,928 | 341,892 | 900 |
+
+Each draw addresses 24 packed vertices with 36 indices. These are transform inputs. Hardware vertex invocations depend on cache reuse. Geometry peaked at 2,640 live bytes, per-view constants used 403,200 bytes per trial and the process high-water mark was 102,039,552 bytes including the image checks.
+
+| p95 in µs | CPU build | Acquire | CPU completion wait | GPU | CPU total | Display interval | Camera sample to display |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared, visually wrong | 267 | 68 | 1,836 | 1,580 | 2,087 | 49,999 | 33,666 |
+| All | 320 | 74 | 2,740 | 2,391 | 3,097 | 33,333 | 28,926 |
+| Per view | 236 | 63 | 1,588 | 1,320 | 1,819 | 33,333 | 39,328 |
+
+CPU build includes lens updates, replacements and encoding. CPU total spans the camera sample through synchronous submission and completion. It excludes pacing sleep, event handling and previous-frame observation. Camera sample time represents synthetic input. GPU duration overlaps the CPU wait. Percentiles cannot be added. The selected route reduced vertex inputs by 47.2% with the same p95 interval as the reference. Camera-to-display p95 rose by 10.4 ms. A single ordered trial on this small scene does not establish an interactive latency win.
 
 ## Occlusion after the opaque pass
 

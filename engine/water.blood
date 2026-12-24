@@ -1,0 +1,145 @@
+namespace rakt.water
+
+/// A connected channel follows +X. Heights and depth are metres,
+/// current is metres per second and all queries use the same clock.
+@derive(Copy,Eq,std.Json)
+pub enum Kind { Lake, River, Waterfall, Ocean }
+
+@derive(Copy,std.Json)
+pub struct Reach {
+    pub id:u64
+    pub kind:Kind
+    pub length:f64
+    pub end_level:f64
+    pub end_depth:f64
+    pub end_speed:f64
+    pub amplitude:f64 = 0.0
+    pub frequency:f64 = 1.0
+    pub width:f64 = 16.0
+}
+
+@derive(Copy,std.Json)
+pub struct Inlet { pub level:f64, pub depth:f64, pub speed:f64, pub width:f64 }
+
+priv struct Part {
+    start:f64
+    source:Inlet
+    reach:Reach
+}
+
+pub struct Channel { parts:Vec<Part>, length:f64 }
+pub fn length(c:Channel) -> f64 { c.length }
+
+priv fn between(x:f64,a:f64,b:f64) -> bool { std.f64.is_finite(x) && x >= a && x <= b }
+priv fn valid(a:Inlet) -> bool {
+    between(a.level,-10000.0,10000.0) && between(a.depth,0.1,1000.0) &&
+        between(a.speed,0.0,100.0) && between(a.width,0.25,100000.0)
+}
+
+pub fn channel(first:Inlet,data:[Reach]) -> Option<Channel> {
+    if !valid(first) || data.is_empty() || data.len() > 512 { return .None }
+    let start = first
+    let parts:Vec<Part> = []
+    let x = 0.0
+    for r in data {
+        let end = Inlet {level:r.end_level,depth:r.end_depth,speed:r.end_speed,width:r.width}
+        if !valid(end) || !between(r.length,0.1,100000.0) || r.id == 0 ||
+           !between(r.amplitude,0.0,0.4*std.num.min(start.depth,end.depth)) ||
+           !between(r.frequency,0.01,100.0) { return .None }
+        if r.kind == .Waterfall && end.level >= start.level { return .None }
+        if (r.kind == .Lake || r.kind == .Ocean) && end.level != start.level { return .None }
+        for old in parts { if old.reach.id == r.id { return .None } }
+        parts.push(.{start:x,source:start,reach:r})
+        x += r.length
+        start = end
+    }
+    .Some(.{parts:move parts,length:x})
+}
+
+@derive(Copy,std.Json)
+pub struct Sample {
+    pub id:u64
+    pub kind:Kind
+    pub level:f64
+    pub height:f64
+    pub depth:f64
+    pub normal:rakt.spatial.Point
+    pub current:rakt.spatial.Point
+    pub foam:f64
+    pub shoreline:f64
+    pub fraction:f64
+    pub underwater:bool
+}
+
+priv fn mix(a:f64,b:f64,k:f64) -> f64 { a+(b-a)*k }
+priv fn sat(x:f64) -> f64 { std.f64.clamp(x,0.0,1.0) }
+priv fn scale(a:rakt.spatial.Point,k:f64) -> rakt.spatial.Point { .{x:a.x*k,y:a.y*k,z:a.z*k} }
+
+/// Both the displacement and its first derivative vanish at joints and banks.
+pub fn sample(c:Channel,x:f64,y:f64,z:f64,radius:f64,time:f64) -> Option<Sample> {
+    if !between(x,0.0,c.length) || !between(z,-100000.0,100000.0) || !between(y,-100000.0,100000.0) ||
+       !between(time,0.0,1000000000.0) || !between(radius,0.0,1000.0) { return .None }
+    let low:u64 = 0
+    let high = c.parts.len()
+    while low+1 < high {
+        let mid = (low+high)/2
+        if c.parts[mid].start <= x { low = mid } else { high = mid }
+    }
+    let section = c.parts[low]
+    let a = section.source
+    let r = section.reach
+    let t = sat((x-section.start)/r.length)
+    let k = t*t*(3.0-2.0*t)
+    let dk = 6.0*t*(1.0-t)/r.length
+    let water = mix(a.level,r.end_level,k)
+    let dy = (r.end_level-a.level)*dk
+    let width = mix(a.width,r.width,k)
+    let lateral = 2.0*z/width
+    let h = sat(1.0-lateral*lateral)
+    let dhx = 2.0*lateral*lateral*(r.width-a.width)*dk/width
+    let dhz = -4.0*lateral/width
+    let envelope = 16.0*t*t*(1.0-t)*(1.0-t)
+    let slope = 32.0*t*(1.0-t)*(1.0-2.0*t)/r.length
+    let phase = r.frequency*(x+0.45*z)-time*std.f64.sqrt(9.81*r.frequency)
+    let wave = r.amplitude*std.f64.sin(phase)
+    let tangent = r.amplitude*r.frequency*std.f64.cos(phase)
+    let height = water+wave*envelope*h*h
+    let dx = dy+slope*h*h*wave+envelope*h*(h*tangent+2.0*wave*dhx)
+    let dz = envelope*h*(0.45*h*tangent+2.0*wave*dhz)
+    let normal = scale(rakt.spatial.v(-dx,1.0,-dz),1.0/std.f64.sqrt(1.0+dx*dx+dz*dz))
+    let depth = mix(a.depth,r.end_depth,k)*h+height-water
+    let vx = h*mix(a.speed,r.end_speed,k)
+    let flow = rakt.spatial.v(vx,dy*vx,0.0)
+    let cover = if h <= 0.0 { 0.0 } else if radius > 0.0 {
+        sat((std.num.min(height,y+radius)-std.num.max(height-depth,y-radius))/(2.0*radius))
+    } else if y < height && y >= height-depth { 1.0 } else { 0.0 }
+    let edge = width*0.5-std.f64.abs(z)
+    let foam = if h <= 0.0 { 0.0 } else { sat(std.f64.abs(dy)*vx*0.22+sat(1.0-depth/0.25)*h*5.0+std.f64.abs(dx)*0.25) }
+    .Some(.{id:r.id,kind:r.kind,level:water,height:height,depth:depth,normal:normal,current:flow,
+        foam:foam,shoreline:edge,fraction:cover,underwater:h > 0.0 && y < height && y >= height-depth})
+}
+
+@derive(Copy,std.Json)
+pub struct FloatBody { pub p:rakt.spatial.Point, pub v:rakt.spatial.Point, pub radius:f64, pub density:f64 }
+
+/// Semi-implicit step for a floating cylinder. Density is relative to water.
+/// In free fall only gravity acts. On the bed, prevent downward penetration.
+pub fn advance(c:Channel,mut b:FloatBody,time:f64,dt:f64) -> Option<Sample> {
+    if !between(dt,0.0001,0.02) || !between(b.density,0.1,10.0) ||
+       !between(b.radius,0.01,10.0) { return .None }
+    let s = sample(c,b.p.x,b.p.y,b.p.z,b.radius,time) ?? return .None
+    let v = b.v
+    let pull = sat(10.0*dt*s.fraction)
+    v.x = mix(v.x,s.current.x,pull)
+    v.z = mix(v.z,s.current.z,pull)
+    v.y += dt*9.81*(s.fraction/b.density-1.0)
+    v.y = mix(v.y,s.current.y,pull)
+    let p = rakt.spatial.v(b.p.x+dt*v.x,b.p.y+dt*v.y,b.p.z+dt*v.z)
+    let next = sample(c,p.x,p.y,p.z,b.radius,time+dt) ?? return .None
+    let floor = next.height-next.depth+b.radius
+    if p.y < floor { p.y = floor; v.y = std.num.max(v.y,0.0) }
+    let actual = sample(c,p.x,p.y,p.z,b.radius,time+dt) ?? return .None
+    b.p = p
+    b.v = v
+    .Some(actual)
+}

@@ -1,0 +1,166 @@
+namespace rakt.instances
+
+@derive(Copy,std.Json)
+pub struct Tiers { pub medium_px:u64 = 4, pub fine_px:u64 = 20 }
+
+@derive(Copy)
+priv struct Plane { x:i64, y:i64, z:i64, w:i64 }
+
+pub struct View {
+    planes:Vec<Plane>
+    forward:Plane
+    near:i64
+    focal:i64
+    tiers:Tiers
+}
+
+priv fn plane(p:rakt.spatial.ClipPlane,expand:bool) -> Option<Plane> {
+    let n = p.normal
+    let o = p.origin
+    let length = std.f64.max(std.f64.abs(n.x),std.f64.max(std.f64.abs(n.y),std.f64.abs(n.z)))
+    if !std.f64.is_finite(length) || length <= 0.0 || !valid(o.x) || !valid(o.y) || !valid(o.z) { return .None }
+    let k = if expand { 1024.0/length } else { 1024.0 }
+    let a = integer(n.x*k)
+    let b = integer(n.y*k)
+    let c = integer(n.z*k)
+    let w = -(n.x*o.x+n.y*o.y+n.z*o.z)*k*256.0
+    if !expand { return .Some(.{x:a,y:b,z:c,w:integer(w)}) }
+    // Round the offset outwards. Enlarge by the worst normal quantization
+    // error at the edge of the supported world, including box radius.
+    let error = std.f64.abs(n.x*k-a.to_f64())+std.f64.abs(n.y*k-b.to_f64())+std.f64.abs(n.z*k-c.to_f64())
+    .Some(.{x:a,y:b,z:c,w:std.f64.ceil(w+147456.0*error).to_i64()})
+}
+
+/// Produce the same integer half spaces for the CPU and the GPU. Retain
+/// shifted lenses, far planes and reflected clipping from the chunk view.
+pub fn prepare(view:rakt.spatial.ChunkView,tiers:Tiers) -> Result<View,str> {
+    if tiers.medium_px == 0 || tiers.fine_px < tiers.medium_px || tiers.fine_px > 1024 { return .Err("tiers") }
+    let f = if view.water_y is .Some(y) { rakt.spatial.reflection_frustum(view.lens,y) }
+        else { rakt.spatial.projection_frustum(view.lens) }
+    if !f.valid { return .Err("instance_view") }
+    let p = f.lens
+    let pixels = p.camera.focal_px*p.height.to_f64()/180.0
+    if pixels < 1.0 || pixels > 4096.0 || p.camera.near_m > 512.0 { return .Err("instance_focal") }
+    let face = plane(.{origin:p.camera.eye,normal:p.forward},false) ?? return .Err("instance_origin")
+    let out = View {planes:[],forward:face,near:integer(std.f64.max(p.camera.near_m,0.001)*256.0),
+        focal:integer(pixels),tiers:tiers}
+    if !view.unculled {
+        for item in f.planes {
+            let a = plane(item,true) ?? return .Err("instance_plane")
+            out.planes.push(a)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn write_plane(mut bytes:std.bytes.Bytes,p:Plane) {
+    for v in [p.x,p.y,p.z,p.w] { bytes.push_u32_le((v+536870912).to_u32()) }
+}
+
+/// Fixed ten uint4 records. Bias signed coefficients to preserve exact bits.
+pub fn uniforms(pool:Pool,v:View) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(160)
+    for x in [pool.rows.len(),pool.limit,v.planes.len(),v.focal.to_u64(),v.tiers.medium_px,
+              v.tiers.fine_px,v.near.to_u64(),0] { out.push_u32_le(x.to_u32()) }
+    write_plane(mut out,v.forward)
+    for p in v.planes { write_plane(mut out,p) }
+    out.resize(160,0)
+    out
+}
+
+priv fn eval_plane(p:Plane,a:Row) -> i64 { p.x*a.x+p.y*a.y+p.z*a.z+p.w }
+priv fn absolute(x:i64) -> i64 { if x < 0 { -x } else { x } }
+
+priv fn tier(v:View,a:Row) -> Option<u64> {
+    for p in v.planes {
+        if eval_plane(p,a)+a.r*(absolute(p.x)+absolute(p.y)+absolute(p.z)) < 0 { return .None }
+    }
+    let z = eval_plane(v.forward,a)/1024
+    let size = 2*a.r*v.focal
+    if z <= a.r+v.near || size >= z*v.tiers.fine_px.to_i64() { return .Some(2) }
+    if size >= z*v.tiers.medium_px.to_i64() { return .Some(1) }
+    .Some(0)
+}
+
+@derive(Copy)
+pub struct Member { pub slot:u64, pub id:u64 }
+
+pub struct Selection {
+    pub groups:Vec<Vec<Member>> = []
+    pub visible:u64 = 0
+    pub draws:u64 = 0
+}
+
+pub fn select(pool:Pool,v:View) -> Selection {
+    let out = Selection {}
+    for _ in 0u64..3 { out.groups.push([]) }
+    for i in 0..pool.rows.len() {
+        let a = pool.rows[i]
+        let k = tier(v,a) ?? continue
+        if out.groups[k].is_empty() { out.draws += 1 }
+        out.groups[k].push(.{slot:i,id:a.id})
+        out.visible += 1
+    }
+    out
+}
+
+/// One uint4 per visible instance in draw order. GPU compaction has the
+/// same member format but uses a bounded independent region for each tier.
+pub fn direct(list:Selection) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(list.visible*16)
+    for k in 0..list.groups.len() {
+        for a in list.groups[k] {
+            out.push_u32_le(a.slot.to_u32())
+            out.push_u32_le((a.id&0xffffffff).to_u32())
+            out.push_u32_le((a.id>>32).to_u32())
+            out.push_u32_le(k.to_u32())
+        }
+    }
+    out
+}
+
+pub fn indirect_bytes(capacity:u64) -> u64 { ((96+capacity*48+4095)/4096)*4096 }
+
+/// MTLDrawIndexedPrimitivesIndirectArguments plus an overflow word and
+/// padding. Each compute invocation can append at most one member.
+pub fn arguments(index_counts:[u64]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if index_counts.len() != 3 { return out }
+    for n in index_counts {
+        out.push_u32_le(n.to_u32())
+        for _ in 0u64..7 { out.push_u32_le(0) }
+    }
+    out
+}
+
+/// Audit unordered GPU output against the stable IDs and tiers of the CPU
+/// reference. Counts alone cannot detect omissions, duplicates or bad IDs.
+pub fn verify(pool:Pool,list:Selection,indices:[u64],bytes:[u8]) -> str {
+    if indices.len() != 3 || list.groups.len() != 3 || bytes.len() != indirect_bytes(pool.limit) {
+        return "result_size"
+    }
+    let expected = Vec.filled<u64>(pool.rows.len(),3)
+    for k in 0u64..3 {
+        for a in list.groups[k] {
+            if a.slot >= pool.rows.len() || pool.rows[a.slot].id != a.id { return "stale_reference" }
+            expected[a.slot] = k
+        }
+    }
+    for k in 0u64..3 {
+        let start = 32*k
+        if std.bytes.load_u32_le(bytes,start+20) != 0 { return "instance_overflow" }
+        let n = std.bytes.load_u32_le(bytes,start+4).to_u64()
+        if n > pool.limit || n != list.groups[k].len() || std.bytes.load_u32_le(bytes,start).to_u64() != indices[k] ||
+           std.bytes.load_u32_le(bytes,start+8) != 0 || std.bytes.load_u32_le(bytes,start+12) != 0 ||
+           std.bytes.load_u32_le(bytes,start+16) != 0 { return "indirect_arguments" }
+        for j in 0..n {
+            let at = 96+(k*pool.limit+j)*16
+            let slot = std.bytes.load_u32_le(bytes,at).to_u64()
+            let id = std.bytes.load_u64_le(bytes,at+4)
+            if slot >= pool.rows.len() || expected[slot] != k || pool.rows[slot].id != id ||
+               std.bytes.load_u32_le(bytes,at+12).to_u64() != k { return "instance_identity" }
+            expected[slot] = 3
+        }
+    }
+    ""
+}
