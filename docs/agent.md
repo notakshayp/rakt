@@ -22,6 +22,8 @@ For shell clients run `./rakt session --json < fixtures/investigate.jsonl`. Outp
 
 ## Inspect a slow frame
 
+For per-job timings, upload bytes, object and asset searches, pose-matched comparisons and an editor timeline, see [frame attribution](frame-attribution.md). Use `frame_profile` with the recorded Prism route.
+
 Use `./rakt trace FILE [FRAME]` with a [courtyard pacing report](platforms.md#courtyard-frame-pacing) on either CLI build. For [#54](https://github.com/notakshayp/rakt/issues/54) the query joins the raw columns before ranking. No window or running session is required.
 
 ```sh
