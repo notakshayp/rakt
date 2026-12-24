@@ -50,6 +50,13 @@ float3 twilight(float2 p, float t) {
 fragment float4 recordSurface(Face in [[stage_in]]) {
     float3 p = in.point;
     uint kind = in.word >> 24;
+    // The offline exporter requests a separate ID, depth and matte pass.
+    // Fragment position.w is reciprocal clip w (forward depth in metres).
+    if (in.eye.w == -1.f) {
+        if (kind == 255u) return float4(0.f);
+        uint cm = uint(clamp(round(100.f / in.clip.w), 1.f, 65535.f));
+        return float4(float(kind), float(cm >> 8), float(cm & 255u), 255.f) / 255.f;
+    }
     float3 base = float3(uint3(in.word>>16,in.word>>8,in.word) & 255u)/255.f;
     float3 eye = in.eye.xyz;
     float3 source = float3(0,in.eye.w >= 1.f ? 2.75f : 2.06f,0);

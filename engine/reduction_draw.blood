@@ -1,0 +1,179 @@
+namespace rakt.spatial
+
+/// Offsets and counts are in UInt32 indices. All tiers use the same vertices.
+@derive(Copy, std.Json)
+pub struct ReductionRange { pub first:u64, pub count:u64 }
+
+pub struct ReductionTable { pub mesh:Indexed, pub ranges:Vec<ReductionRange> }
+
+/// Pass the same draw to every projection of an object in one frame.
+/// The coarse range is absent at either endpoint of a transition.
+@derive(Copy, std.Json)
+pub struct ReductionDraw {
+    pub primary:ReductionRange
+    pub secondary:Option<ReductionRange> = .None
+    pub coarse_samples:u64 = 0
+    pub triangles:u64
+}
+
+/// Build once, then upload table.mesh once. Slot zero is the original mesh.
+/// The caller must supply the source used to bake this particular reduction.
+pub fn reduction_table(source:Indexed,mesh:Reduction) -> Option<ReductionTable> {
+    let n = mesh.source_vertices
+    if n == 0 || n > REDUCTION_TRIANGLES*3 || mesh.source_triangles > REDUCTION_TRIANGLES ||
+       source.vertices.len() != n*16 || source.indices.len() != mesh.source_triangles*12 ||
+       mesh.tiers.len() > 16 || !valid_triangle_indices(source.indices,n) { return .None }
+    let ids = std.bytes.Bytes.new()
+    ids.push_bytes(source.indices.view_of())
+    let spans:Vec<ReductionRange> = [.{first:0,count:ids.len()/4}]
+    for tier in mesh.tiers {
+        if tier.triangles > mesh.source_triangles || tier.indices.len() != tier.triangles*12 ||
+           !valid_triangle_indices(tier.indices,n) { return .None }
+        spans.push(.{first:ids.len()/4,count:tier.indices.len()/4})
+        ids.push_bytes(tier.indices.view_of())
+    }
+    let vertices = std.bytes.Bytes.new()
+    vertices.push_bytes(source.vertices.view_of())
+    .Some(.{mesh:.{vertices:move vertices,indices:move ids},ranges:move spans})
+}
+
+priv fn range_fits(r:ReductionRange,n:u64) -> bool {
+    r.first%3 == 0 && r.count > 0 && r.count%3 == 0 && r.first < n && r.count <= n-r.first
+}
+
+pub fn valid_reduction_draw(d:ReductionDraw,index_count:u64) -> bool {
+    if index_count > 0xffffffff || !range_fits(d.primary,index_count) { return false }
+    if d.secondary is .Some(b) {
+        return range_fits(b,index_count) && d.primary.first+d.primary.count == b.first &&
+            d.coarse_samples > 0 && d.coarse_samples < 64 && d.triangles == (d.primary.count+b.count)/3
+    }
+    d.coarse_samples == 0 && d.triangles == d.primary.count/3
+}
+
+/// Round to a complete number of pixels in each 8 × 8 coverage cell.
+/// Neither endpoint submits an invisible draw.
+pub fn reduction_draw(table:ReductionTable,mix:ReductionMix) -> Option<ReductionDraw> {
+    if mix.coarse >= table.ranges.len() || mix.fine > mix.coarse || mix.coarse-mix.fine > 1 ||
+       !(mix.coarse_share >= 0.0 && mix.coarse_share <= 1.0) { return .None }
+    let samples = (mix.coarse_share*64.0+0.5).to_u64()
+    let a = table.ranges[if samples == 64 { mix.coarse } else { mix.fine }]
+    let d = ReductionDraw {primary:a,triangles:a.count/3}
+    if samples > 0 && samples < 64 && mix.fine != mix.coarse {
+        let b = table.ranges[mix.coarse]
+        d.secondary = .Some(b)
+        d.triangles += b.count/3
+        d.coarse_samples = samples
+    }
+    if !valid_reduction_draw(d,table.mesh.indices.len()/4) { return .None }
+    .Some(d)
+}
+
+/// Bayer rank. Coordinates start at the top left, as in Metal fragment
+/// position. Use the exact complement for the fine tier, before depth writes.
+pub fn reduction_coarse(x:u64,y:u64,samples:u64) -> bool {
+    let rank:u64 = 0
+    for k in 0u64..3 {
+        rank = (rank<<2) | ((((x^y)>>k)&1)<<1) | ((y>>k)&1)
+    }
+    rank < samples
+}
+
+/// A static surface keeps its identity across LOD changes. Reproject the
+/// winning point instead of looking up last frame's triangle or vertex ID.
+/// Returned motion is current minus previous, in top-left pixel coordinates.
+pub fn reduction_motion(current:Projection,previous:Projection,world:Point,cut:bool) -> Option<rakt.temporal.Offset> {
+    if cut || current.width != previous.width || current.height != previous.height ||
+       !projection_valid(current) || !projection_valid(previous) || !finite(world) { return .None }
+    let a = projected_space(current,world)
+    let b = projected_space(previous,world)
+    if a.z < near_plane(current.camera) || b.z < near_plane(previous.camera) { return .None }
+    let gain = pixel_scale(current)
+    let x = gain*(a.x/a.z*current.camera.focal_px-b.x/b.z*previous.camera.focal_px)
+    let y = gain*(b.y/b.z*previous.camera.focal_px-a.y/a.z*current.camera.focal_px)
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return .None }
+    .Some(.{x:x,y:y})
+}
+
+test "resident ranges select a single endpoint or exactly two adjacent tiers" {
+    let source = reduction_grid(8,false)
+    let budgets:Vec<f64> = [0.001,0.01]
+    let .Ok(r) = reduce_indexed(source,budgets.view_of(),.{}) else { assert false; return }
+    let .Some(t) = reduction_table(source,r) else { assert false; return }
+    assert t.ranges.len() == 3 && t.ranges[1].first == 384
+    let .Some(d) = reduction_draw(t,.{coarse:1,coarse_share:0.25}) else { assert false; return }
+    assert d.secondary is .Some(_) && d.triangles == 128+r.tiers[0].triangles && d.coarse_samples == 16
+    assert !valid_reduction_draw(d,384)
+    let .Some(one) = reduction_draw(t,.{coarse:1,coarse_share:0.999}) else { assert false; return }
+    assert one.secondary is .None && one.primary.first == 384 && one.triangles == r.tiers[0].triangles
+    assert reduction_draw(t,.{coarse:2}) is .None
+    assert reduction_draw(t,.{coarse:1,coarse_share:std.f64.NAN}) is .None
+    assert reduction_draw(t,.{fine:2,coarse:3}) is .None
+    t.ranges[1].count = 0xffffffffffffffff
+    assert reduction_draw(t,.{fine:1,coarse:1}) is .None
+}
+
+test "coverage gains exactly one pixel per rank without changing a previous winner" {
+    for n in 0u64..65 {
+        let count:u64 = 0
+        for y in 0u64..8 { for x in 0u64..8 {
+            if reduction_coarse(x,y,n) {
+                assert reduction_coarse(x+8,y+8,n+1)
+                count += 1
+            }
+        } }
+        assert count == n
+    }
+}
+
+test "static motion reverses direction and never inherits a cut or resize" {
+    let p = projection(.{eye:v(0.0,0.0,0.0),focal_px:160.0},640,360)
+    let q = projection(.{eye:v(0.5,1.0,0.0),focal_px:160.0},640,360)
+    let world = v(1.0,1.0,10.0)
+    let .Some(a) = reduction_motion(q,p,world,false) else { assert false; return }
+    let .Some(b) = reduction_motion(p,q,world,false) else { assert false; return }
+    assert a.x == -16.0 && a.y == 32.0 && b.x == -a.x && b.y == -a.y
+    assert reduction_motion(q,p,world,true) is .None
+    assert reduction_motion(q,p,v(0.0,0.0,-1.0),false) is .None
+    q.width = 320
+    assert reduction_motion(q,p,world,false) is .None
+}
+
+priv fn lod_vertex(data:[u8],ids:[u8],i:u64) -> Point {
+    let at = std.bytes.load_u32_le(ids,i*4).to_u64()*16
+    v(std.f32.from_bits(std.bytes.load_u32_le(data,at)).to_f64(),
+      std.f32.from_bits(std.bytes.load_u32_le(data,at+4)).to_f64(),
+      std.f32.from_bits(std.bytes.load_u32_le(data,at+8)).to_f64())
+}
+
+priv fn lod_range(mut f:View,mesh:Indexed,r:ReductionRange) {
+    let ids = mesh.indices.view_of()
+    let data = mesh.vertices.view_of()
+    for face in 0..r.count/3 {
+        let i = r.first+face*3
+        let word = std.bytes.load_u32_le(data,std.bytes.load_u32_le(ids,i*4).to_u64()*16+12)
+        triangle(mut f,lod_vertex(data,ids,i),lod_vertex(data,ids,i+1),lod_vertex(data,ids,i+2),word&0xffffff,word>>24)
+    }
+}
+
+/// Reference raster for an isolated object. IDs are the high byte of the
+/// first vertex's surface word. Resolve depth, ID and color from one winner.
+pub fn reduction_reference(table:ReductionTable,d:ReductionDraw,cam:Camera,scale:u64) -> Option<View> {
+    let m = table.mesh
+    if scale < 1 || scale > 6 || !valid_reduction_draw(d,m.indices.len()/4) ||
+       m.vertices.len()%16 != 0 || !valid_triangle_indices(m.indices,m.vertices.len()/16) { return .None }
+    let a = scaled(cam,scale)
+    lod_range(mut a,m,d.primary)
+    if d.secondary is .Some(b) {
+        let other = scaled(cam,scale)
+        lod_range(mut other,m,b)
+        a.triangles += other.triangles
+        for y in 0..a.height { for x in 0..a.width {
+            if !reduction_coarse(x,a.height-1-y,d.coarse_samples) { continue }
+            let i = y*a.width+x
+            a.depth[i] = other.depth[i]
+            a.objects[i] = other.objects[i]
+            a.canvas.rgb[i] = other.canvas.rgb[i]
+        } }
+    }
+    .Some(move a)
+}
