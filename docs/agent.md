@@ -20,6 +20,66 @@ Each mutation takes the current expected_revision and a unique request_id of 1�
 
 For shell clients run `./rakt session --json < fixtures/investigate.jsonl`. Output is one object per line. [Recorded responses](evidence/investigation.jsonl) pair the actual MCP results with their inputs. Agent errors in a session are per-request. The CLI exits 0 for completion, 1 for a failed scenario or replay, 2 for invalid use and 3 for I/O failure.
 
+## Inspect a slow frame
+
+Use `./rakt trace FILE [FRAME]` with a [courtyard pacing report](platforms.md#courtyard-frame-pacing) on either CLI build. For [#54](https://github.com/notakshayp/rakt/issues/54) the query joins the raw columns before ranking. No window or running session is required.
+
+```sh
+./rakt trace docs/evidence/courtyard-paced.json
+./rakt trace docs/evidence/courtyard-paced.json 794
+./rakt trace docs/evidence/courtyard-sync.json 541
+```
+
+The first two commands should select the same row. Omitting the frame selects the first longest completion interval. Number frames from 1 after warmup. Frame 794 is lap 2, simulation tick 254. Frame 541 starts lap 2 at tick 1. Use the seed and tick with the original panorama route. The first interval begins at the last warmup completion.
+
+| Recorded paced frame 794 | Microseconds |
+| --- | ---: |
+| Completion interval | 122698 |
+| Between previous completion and frame start | 21 |
+| Work from frame start through completion | 122677 |
+| Preparation, including window polling and simulation | 112263 |
+| Waiting for a drawable | 20 |
+| Remaining work after drawable acquisition | 10394 |
+| GPU execution, overlapping the timeline | 9007 |
+
+Preparation, drawable wait and remaining work partition the work interval using the recorded integer microseconds. The remainder includes rounding. Do not add GPU time again. A zero GPU stamp becomes `null`. These are historical command completions. They cannot establish display cadence, input delay or which CPU job caused the stall.
+
+The CLI accepts a regular file up to 1 MiB from the four-lap Metal probe with 120 warmup frames and 2,160 measured frames. A bad frame, uneven columns or impossible CPU durations return exit 2. This CLI command adds no filesystem access to MCP.
+
+Other games can call [`rakt.timing.correlate`](../engine/timing.blood) with their own equal-length slices of completion intervals, work, preparation, drawable wait and GPU microseconds. Pass `.None` for the worst frame or `.Some(frame)` for a specific row. The [independent Prism test](../examples/consumer/prism/timing.blood) covers tied intervals and absent GPU timing.
+
+## Test a frame budget
+
+For [#67](https://github.com/notakshayp/rakt/issues/67), use `./rakt pace FILE HZ MAX_MISSES` with the same recorded courtyard probe as [trace](#inspect-a-slow-frame). The allowance is an inclusive count of late intervals. Set it explicitly for each route. The example uses the observed count to demonstrate the pass boundary.
+
+```sh
+./rakt pace docs/evidence/courtyard-paced.json 30 8
+./rakt pace docs/evidence/courtyard-paced.json 30 7
+./rakt trace docs/evidence/courtyard-paced.json 794
+```
+
+Expect exit 0 and then exit 1 for the two checks. Both report eight late intervals in 2,160 completions. The third command inspects the worst frame at lap 2, tick 254. The pacing report includes its immediate neighbours in recording order, starting at frame 793. The window can span a lap reset. The reported lap and tick always refer to the peak. Use exit 2 for invalid input or missing evidence and 3 for an output error.
+
+| Stored completion intervals | p50 / p95 / p99 in µs | Peak in µs | Late at 30 Hz | Late at 60 Hz |
+| --- | --- | ---: | ---: | ---: |
+| [Game paced](evidence/courtyard-paced.json) | 16778 / 20775 / 28603 | 122698 | 8 | 1163 |
+| [Sync on](evidence/courtyard-sync.json) | 32928 / 49421 / 63829 | 81569 | 873 | 2131 |
+
+These historical timings include waits and pacing. They cannot measure input latency or displayed FPS. The tool counts each interval strictly longer than one period once, even if it spans several periods. At 30 Hz, 33,333 µs fits and 33,334 µs is late. The historical `over_33300` field uses a different threshold and counts 922 in the sync recording. The original reports are unchanged. Percentiles use nearest ranks.
+
+For a different game, call [`rakt.timing.pacing`](../engine/pacing.blood) offline with a slice of positive microsecond intervals, integer Hz from 1 to 1,000,000 and an allowance from zero to the sample count. Separate discontinuous segments first. The function returns `.None` for missing or invalid evidence. It sorts a copy and returns one-based positions in the original sequence. See the [Prism regression](../examples/consumer/prism/pacing.blood) for a one-frame hitch that leaves p99 unchanged.
+
+## Inspect mesh detail
+
+Call `detail_inspect` with `{"sample":{"pose":0,"instance":5400}}`. It replays the [10,000-sphere benchmark](detail.md) from its initial camera through the requested pose so the result includes the same history as the benchmark. It leaves any running session untouched. The pose range is 0–299 and the instance range is 0–9999.
+
+| Pose | Instance 5400 | Asset index | Hidden | Coarse | Medium | Fine |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | Fine, 252.95 px | 2 | 5582 | 3362 | 1024 | 32 |
+| 299 | Hidden | null | 9645 | 61 | 244 | 50 |
+
+The object is still in the field at pose 299. Its sphere is outside the current frustum. A visible tier with a missing mesh instead points to the consumer's asset selection or submission. The tool reports the fixed benchmark only. For another game, expose its own per-camera `DetailCounts` and history from `select_detail`.
+
 ## Investigate the 3D gate
 
 Run `./rakt session --json < fixtures/lookout.jsonl` or build the separate QA client and run `./out/client bell`. The CLI stream includes media as base64. The [38-call transcript](evidence/lookout.jsonl) replaces each payload with the name of the field that matched across transports.

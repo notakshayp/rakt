@@ -37,6 +37,33 @@ cat "$root/prism-results/report.json"
 
 The [workspace](../examples/consumer/workspace.blood) pins the compiler. [Prism’s manifest](../examples/consumer/prism/package.blood) declares a local `.Path` dependency on the exported [kit](../examples/consumer/kit/package.blood) with native bindings enabled. The referenced revision supplies both the manifest and code. Export them together. The root project is an executable with a root-only toolchain setting. It cannot be used as an ordinary workspace member in this compiler. Blood uses fully qualified names such as `rakt.spatial.Indexed` and `rakt.mac.Renderer`.
 
+For masked foliage, see the [geometry pass binding and sample](cutout.md#metal-geometry-pass). Use the current revision for both the SDK and the consumer when running this newer check.
+
+## Check assets before opening Metal
+
+For [#17](https://github.com/notakshayp/rakt/issues/17), run `blood run rakt.bench` from the checkout with Blood 0.0.19. To see the standalone consumer's response on Linux or macOS, export **this revision** from the repository root (the earlier pinned image example predates this API).
+
+```sh
+stage=$(mktemp -d)
+git archive HEAD examples/consumer | tar -xf - -C "$stage"
+root="$stage/examples/consumer"
+git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood | tar -xf - -C "$root/kit"
+(cd "$root" && blood run prism.preflight)
+```
+
+[Prism](../examples/consumer/prism/preflight.blood) submits one `IndexedRequest` per asset to [`rakt.spatial.indexed_gaps`](../engine/indexed_contract.blood). The command succeeds when it prints the report. The sample deliberately requests unsupported features, so the report should contain `"ok":false`. The benchmark checks every ID and code in order.
+
+| Asset | Expected gaps in order |
+| --- | --- |
+| 10 · 1280 × 720 with an 8 × 8 opacity mask | None |
+| 20 · 4097 pixels wide with a 3 × 3 mask | `target_extent`, `opacity_side` |
+| 30 · mapped material with shadows | `albedo_map`, `roughness_map`, `shadow_pass` |
+| 40 · reflecting surface with a separate resolve | `planar_reflection`, `material_resolve` |
+
+Use an empty gap list to proceed. Otherwise report each `asset_id` and `feature` and revise the import or explicitly select a fallback. Target dimensions must each be 1–4096 pixels. Omit `opacity_side` for an unmasked asset or request a power of two from 1 through 4096. Flags request engine bindings or passes on the public indexed path. A shader can still implement its own lighting math.
+
+This portable check inspects declarations only. It cannot establish device availability, shader compilation, valid mesh bytes or a complete mip chain. Keep handling errors from the renderer.
+
 ## Integrate a scene
 
 1. Keep your package and shader separate from the kit. From `main`, wire `provide { rakt.mac.Cocoa }`. Run window calls on the main thread. Use a pool per frame or event batch.
@@ -54,6 +81,18 @@ The [workspace](../examples/consumer/workspace.blood) pins the compiler. [Prism�
 | Index buffer | Little-endian uint32 triples. Each index addresses one vertex. Triangle order is preserved. |
 | Camera, slot 1 | Four float4 records. XYZ holds eye, right, up and forward respectively. The fourth components hold seconds, focal length on a 320 × 180 reference image, zero and near distance in metres. |
 | Shader functions | `drawWorld` and `recordSurface`. BGRA8Unorm, Depth32Float, clear depth 0 and greater comparison. Positive Z points forward. |
+
+## Switch detail while keeping vertices on the GPU
+
+For a scene with several index lists over one vertex table, call `upload_mesh` once. When the chosen triangles change, pass just their packed UInt32 triples to `rakt.mac.upload_indices(mut g, indices)`. Indices refer to the most recent successful full upload. Skip the call on unchanged frames. Use a new full upload when vertex positions, material words or the table order change.
+
+Each successful change allocates one replacement Metal index buffer. Already encoded draws retain their old resources. An empty list, a partial triangle or an out-of-range index returns `invalid_indices` and leaves the previous draw intact. Skip submission if the whole scene is hidden. An error before the first mesh upload returns `mesh_not_ready` on an initialized renderer.
+
+To reproduce the [offscreen check](../examples/consumer/prism/index_update.blood), export the current revision with `rev=$(git rev-parse HEAD)` in the build above. Before signing, run `echo yes > Prism.app/Contents/Resources/index-check.txt`. Launch the signed app and read `$root/prism-results/index-check.json`. The check renders the first Prism pose at 320 × 180, draws just the sky triangle, rejects an invalid update and restores the full island. The two sky PNGs must match byte for byte, as must the two island PNGs. The vertex buffer stays the same throughout.
+
+```json
+{"ok":true,"resident_vertices":true,"sky_only":true,"invalid_preserved":true,"restored":true}
+```
 
 ## What was checked
 

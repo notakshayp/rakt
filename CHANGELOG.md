@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Added [one benchmark report](docs/benchmarks.md) for the engine, game fixtures, agent transcripts and Mac rendering checks. The standalone Alpine Pass scene uses framebuffer-free projection, per-view mesh detail and index-only Metal uploads. Agents can inspect the fixed detail flight with `detail_inspect`.
+
 * Made [Last Light](docs/last-light.md) the Mac default. Drag or use arrows for free look, press C to recenter and N to change lighting. Added buoy contact foam, a volumetric lighthouse beam, rescue audio, paired films and read-only MCP inspection. Ember remains available with `./rakt play ember`.
 * Updated courtyard materials, added [windowed GPU timing](docs/platforms.md#courtyard-frame-pacing), skipped redundant drawable resizing and made display sync optional.
 

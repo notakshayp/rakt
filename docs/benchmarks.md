@@ -1,0 +1,84 @@
+# Benchmarks and checks
+
+[Mac results](evidence/benchmarks.md) · [Machine-readable results](evidence/benchmarks.json) · [Latest CI runs](https://github.com/notakshayp/rakt/actions/workflows/check.yml) · [Play Alpine Pass](#play-the-standalone-example)
+
+## Which run should I check?
+
+| Goal | Where to look or what to run |
+| --- | --- |
+| Review a pull request | Open the **Blood** workflow for the revision and read the Linux and macOS job summaries. Each one lists passes, failures and skips. Check the packaging step separately. |
+| Check a commit locally | Run `blood run rakt.bench` from the repository root. This is the same portable suite as CI. |
+| Compare visuals, GPU cost or pacing | Run `blood run rakt.bench -- --metal` in an Apple Silicon Mac desktop session. It includes the portable suite. |
+| Inspect a single item | Open the [JSON report](evidence/benchmarks.json) and find its name in `checks`. Follow the guides below for individual debugging commands. |
+
+Use Git and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) on Linux x86-64 or macOS arm64. Keep the compiler's support files beside it and put its directory on `PATH`. On macOS install the command line developer tools. Only one checkout is needed. The [runner](../bench/checks.blood) exports the current commit into a fresh directory under `out/benchmarks`. It never looks up other contributors' worktrees. Run from a clean checkout so the runner itself matches the commit. Uncommitted game and engine edits are excluded.
+
+The latest report is `out/benchmarks/report.md` with data in `out/benchmarks/report.json`. Use the printed `out/benchmarks/<commit>-<run>/` directory to compare two runs. It retains both reports, the Mac app when built, and the Alpine image pairs after a hardware run. Successful runs discard their temporary source and build tree. Failed runs retain it for debugging. The runner returns 0 on success, 1 for failed checks, 2 for usage or setup errors and 3 for file or report errors.
+
+Hardware checks are **skipped** in portable mode. An explicit Metal request fails if Metal is unavailable. In a restricted terminal that cannot launch apps, use `blood run rakt.bench -- --desktop` and open each local bundle as its path appears. This runs the same measurements and waits up to five minutes per launch. Keep the machine awake, do one hardware run at a time and avoid competing workloads. The normal `--metal` path opens and closes the apps automatically.
+
+## What the report measures
+
+| Check | Evidence and pass criteria |
+| --- | --- |
+| [Prism preflight](metal-consumer.md#check-assets-before-opening-metal) | Accept one masked asset and check seven ordered diagnostics across three other assets in the isolated SDK, without a GPU. |
+| [Prism visibility](visibility.md) | Compare the camera, two reflected views and a light using the same five boxes in the standalone SDK. The report includes each ordered ID list. |
+| Engine and SDK | Blood check and tests in the root and stand-alone consumer workspace, platform build and source policy. Mac also builds Prism and Alpine. |
+| Games, physics and audio | [Last Light](last-light.md) must match the six poses and rescue at tick 390. Gate, Ember, Bell and Panorama replay recorded ticks. The suite also exercises contacts, bounce, audio and the intentionally broken bell. |
+| Camera and renderer | Five inspection passes, reference PNGs, a focus error, distinct pinhole and lens shots, and Watch and Takeover captures. |
+| Agent | The independent [wire client](../qa/client.blood) compares three CLI and MCP transcripts. It checks the Last Light route and [inspects a disappearing instance](agent.md#inspect-mesh-detail) without starting a game. |
+| [Mesh detail](detail.md) | A 300-pose warmup and four measured laps over 10,000 bounds. Timing in ns covers one entire selection call. All 12 million classifications must be accounted for with zero selection allocations. History setup is separate. The approach and retreat must match the published sweep. |
+| [Visible indices](detail.md#submit-visible-triangles) | Run `blood run rakt.measure_visibility` on the same 10,000 bounds. Look forward from (0, 12, 270) and turn 180° at 1920 × 1080. Each coarse, medium or fine marker has 1, 2 or 4 triangles. Resident, culled and adaptive byte counts must match the selector totals in both views, with zero allocations for pre-sized appends. The reversed view must submit fewer markers. Counts measure CPU submission work, not frame time. |
+| [Recorded pacing](agent.md#test-a-frame-budget) | Check the 30 and 60 Hz completion budgets, one-frame miss boundary, worst-frame neighbourhood and failure exit codes using existing recordings. The isolated Prism test injects a hitch into a clean control. |
+| [Recorded frame trace](agent.md#inspect-a-slow-frame) | Join both stored 2,160-frame completion traces by frame, check worst and explicit lookups, lap rollover and invalid inputs. No live GPU measurement. |
+| Courtyard CPU and geometry | 30 frames at each software render size, exact indexed reconstruction and 30 upload samples. Resident and per-frame bytes are separate. |
+| [Prism opacity](cutout.md) | Preserve nearest-sample opacity coverage and compare IDs, color and depth on two masked planes in front of a cube in both draw orders. |
+| [Prism](metal-consumer.md#switch-detail-while-keeping-vertices-on-the-gpu) | Swap indices while keeping vertices, draw only the sky, reject invalid indices and restore the original image byte for byte. |
+| [Indexed program warmup](variants.md) | Deduplicate a four-use route in two slots. On Metal, compare the first load to a cache hit, verify eight frames and test both source replacement and build invalidation. |
+| [Prism opacity on Metal](cutout.md#metal-geometry-pass) | Check 80 images across views, mips, draw orders and sizes, then collect 120 moving camera GPU times and verify atlas reuse and replacement. |
+| [Alpine Pass](#alpine-pass) | Compare three geometry modes in both orders and check the images at four poses. |
+| Last Light on Metal | Paired rescue captures and 192 GPU timestamps per lighting condition at 720p. |
+| [Courtyard on Metal](platforms.md#courtyard-frame-pacing) | 30 offscreen submissions and 2,160 live frames per sync setting. Inspect p95 frame interval, counts above 33.3 ms and how often the window had focus. |
+
+A pass means the stated checks succeeded. Timing is an observation. A GPU timestamp covers device work, submission measures CPU work to send a frame, and the live interval includes scheduling and display waits. Compare the same metric on the same hardware, resolution, build and settings. Look at the slowest 5% as well as the median.
+
+## Alpine Pass
+
+[Full detail](evidence/alpine-full.png) · [Adaptive detail](evidence/alpine-adaptive.png) · [Scene source](../examples/consumer/alpine/main.blood)
+
+| Full detail after culling | Adaptive detail |
+| --- | --- |
+| ![Full-detail trees along the river](evidence/alpine-full.png) | ![The same river bend with three mesh tiers](evidence/alpine-adaptive.png) |
+
+The fixed flight crosses 256 terrain chunks, 22,074 conifers and 2,442 rocks. All modes share the same shader, camera, 1920 × 1080 target and 101,275,648 bytes of vertex data. **Resident** draws every fine mesh. **Culled** drops objects outside an expanded view and keeps fine detail. **Adaptive** also selects from three index ranges per mesh. Compare the latter two to isolate the benefit of mesh detail.
+
+With display sync off, each trial covers four stretches of the route. Discard 20 warmup frames and measure 75 per stretch, then repeat in reverse mode order for 1,800 measured frames. The frame clock includes selection, index preparation, uploads and waiting for Metal. The JSON separates those costs. At four fixed poses, the culled and resident PNGs must be byte-identical and the adaptive frame must differ. Inspect the images for lost silhouettes and abrupt transitions. Pixel differences alone cannot establish visual quality.
+
+### Measured results
+
+The [full desktop run](evidence/benchmarks.md) on [72270f4](https://github.com/notakshayp/rakt/commit/72270f4ad86730052756bdca8a378d23c9826957) passed 30 checks on an Apple Silicon Mac. This is the recorded rendering baseline. Later additions to the portable suite are shown in CI.
+
+| Mode | Mean triangles per frame | Median frame time, forward / reverse | p95 frame time, forward / reverse | Index bytes uploaded per 300 frames |
+| --- | ---: | ---: | ---: | ---: |
+| Resident | 7,858,965 | 23.594 / 25.267 ms | 34.266 / 32.546 ms | 0 |
+| Culled | 3,567,505 | 22.131 / 21.568 ms | 45.115 / 46.917 ms | 2,568,603,828 |
+| Adaptive | 877,881 | 19.695 / 19.479 ms | 34.783 / 27.257 ms | 632,074,704 |
+
+Adaptive detail reduced triangle submissions by 75.4% versus culling alone. Its median frame time fell by 11.0% in the first comparison and 9.7% in the reverse comparison. The first adaptive p95 still exceeded 33.3 ms.
+
+The separate 720p courtyard missed 33.3 ms on 1,364 of 2,160 intervals with display sync on and 410 with it off. Only 429 and 338 frames respectively had window focus. Repeat in the foreground before using these numbers for a frame budget.
+
+The terrain and materials are procedural. Tier switches can pop and the river uses approximate reflections. Changing indices cuts the amount drawn while keeping all vertex data resident. These timings do not establish a sustained frame rate.
+
+## Play the standalone example
+
+On an Apple Silicon Mac, run `blood run rakt.bench`. Copy the **Play with** command printed by the runner or open **Alpine.app** beside the run's report. It is a locally signed build of the [standalone consumer](../examples/consumer/alpine/package.blood). No separate project setup or downloaded scene assets are needed.
+
+1. Follow the 30-second river flight. Read the triangle count, tier counts and GPU time in the window title.
+2. Press **P** to enter free flight. Move with **WASD**, descend with **Q**, rise with **E**, and look by dragging or using the arrow keys.
+3. Stop moving and press **L** to compare fine and adaptive meshes at the same pose. Watch the distant trees, rock silhouettes and title bar.
+4. Press **P** to resume the route, **R** to restart it or **Esc** to exit.
+
+## Add a check
+
+Extend the [portable checks](../bench/portable.blood), [fixtures](../bench/fixtures.blood) or [Metal checks](../bench/metal.blood) in Blood. Include a deterministic input, the units and sample count, validation for missing data and a row in this guide. Use the common report writer. Link the CI summary or a revision-specific report from the pull request and state which hardware checks were skipped. Keep raw outputs under `out` and only publish reviewed evidence. Older individual experiments are in the [verification journal](status.md).

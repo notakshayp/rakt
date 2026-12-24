@@ -5,11 +5,15 @@ pub struct Renderer {
     pub device:u64 = 0
     pub queue:u64 = 0
     pub mesh:u64 = 0
+    programs:ProgramCache = .{}
     pub finish:u64 = 0
     pub compare:u64 = 0
+    vertex_count:u64 = 0
     pub fixed:u64 = 0
     pub indices:u64 = 0
     pub fixed_count:u64 = 0
+    /// Owned R8Unorm mip chain from upload_opacity. Zero leaves the slot unbound.
+    pub opacity:u64 = 0
     pub main:Surface = .{}
     spare:Surface = .{}
     oldest:Flight = .{}
@@ -78,9 +82,11 @@ pub fn shutdown_indexed(mut g:Renderer) -> ShutdownReport needs { Cocoa } {
     release_surface(g.main)
     release_surface(g.mirror)
     release_surface(g.light)
+    drop_object(g.opacity)
     drop_object(g.indices)
     drop_object(g.fixed)
     drop_object(g.compare)
+    discard_programs(g.programs)
     drop_object(g.mesh)
     drop_object(g.finish)
     if g.view != 0 {
@@ -136,15 +142,19 @@ priv fn configure(mut g:Renderer, shader:str, direct:bool) -> str needs { Cocoa 
     ""
 }
 
-pub fn valid_mesh(data:rakt.spatial.Indexed) -> bool {
-    let v = data.vertices.len()
-    let n = data.indices.len()
-    if v == 0 || v%16 != 0 || n == 0 || n%12 != 0 || n/4 > 0xffffffff { return false }
-    let ids = data.indices.view_of()
+priv fn valid_indices(indices:std.bytes.Bytes,vertex_count:u64) -> bool {
+    let n = indices.len()
+    if n == 0 || n%12 != 0 || n/4 > 0xffffffff { return false }
+    let ids = indices.view_of()
     for i in 0..n/4 {
-        if std.bytes.load_u32_le(ids,i*4).to_u64() >= v/16 { return false }
+        if std.bytes.load_u32_le(ids,i*4).to_u64() >= vertex_count { return false }
     }
     true
+}
+
+pub fn valid_mesh(data:rakt.spatial.Indexed) -> bool {
+    let v = data.vertices.len()
+    v != 0 && v%16 == 0 && valid_indices(data.indices,v/16)
 }
 
 /// Validate and allocate first. A rejected replacement leaves the previous draw intact.
@@ -161,8 +171,73 @@ pub fn upload_mesh(mut g:Renderer, data:rakt.spatial.Indexed) -> str needs { Coc
     drop_object(g.fixed)
     drop_object(g.indices)
     g.fixed = vertices
+    g.vertex_count = data.vertices.len()/16
     g.indices = indices
     g.fixed_count = data.indices.len()/4
+    ""
+}
+
+/// Switch LOD or visibility while retaining the vertex buffer from upload_mesh.
+/// Replace, never overwrite, the buffer retained by already encoded draws.
+pub fn upload_indices(mut g:Renderer,indices:std.bytes.Bytes) -> str needs { Cocoa } {
+    if g.device == 0 { return "no_metal_device" }
+    if g.fixed == 0 || g.vertex_count == 0 { return "mesh_not_ready" }
+    if !valid_indices(indices,g.vertex_count) { return "invalid_indices" }
+    let replacement = buffer(g.device,indices)
+    if replacement == 0 { return "mesh_buffer" }
+    drop_object(g.indices)
+    g.indices = replacement
+    g.fixed_count = indices.len()/4
+    ""
+}
+
+/// A complete, tightly packed chain: power-of-two sides halving to one texel,
+/// each level starting where the previous one ends, with no trailing bytes.
+pub fn valid_opacity(mask:rakt.spatial.OpacityMask) -> bool {
+    let n = mask.levels.len()
+    if mask.cutoff == 0 || n == 0 { return false }
+    let side = mask.levels[0].side
+    if !rakt.spatial.valid_opacity_side(side) { return false }
+    let offset:u64 = 0
+    for i in 0..n {
+        let m = mask.levels[i]
+        if side == 0 || m.side != side || m.offset != offset { return false }
+        offset += side*side
+        side = side/2
+    }
+    side == 0 && offset == mask.data.len()
+}
+
+/// Copy the mask into a shared R8Unorm texture bound to recordSurface at
+/// [[texture(0)]] in every geometry pass. A rejected replacement leaves the
+/// previous texture intact. The shader owns the UVs, sampler and cutoff.
+pub fn upload_opacity(mut g:Renderer,mask:rakt.spatial.OpacityMask) -> str needs { Cocoa } {
+    if g.device == 0 { return "no_metal_device" }
+    if !valid_opacity(mask) { return "invalid_opacity_mask" }
+    let n = mask.levels.len()
+    let base = mask.levels[0].side
+    // MTLPixelFormatR8Unorm, MTLStorageModeShared and MTLTextureUsageShaderRead.
+    let info = Cocoa.texture_desc(Cocoa.cls(c"MTLTextureDescriptor"),Cocoa.sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),10,base,base,1)
+    let _ = Cocoa.one(info,Cocoa.sel(c"setStorageMode:"),0)
+    let _ = Cocoa.one(info,Cocoa.sel(c"setUsage:"),1)
+    let replacement = Cocoa.one(g.device,Cocoa.sel(c"newTextureWithDescriptor:"),info)
+    if replacement == 0 { return "opacity_texture" }
+    if Cocoa.send(replacement,Cocoa.sel(c"mipmapLevelCount")) != n {
+        drop_object(replacement)
+        return "opacity_texture"
+    }
+    let data = mask.data.view_of()
+    let put_row = Cocoa.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+    for i in 0..n {
+        let m = mask.levels[i]
+        for y in 0..m.side {
+            let at = m.offset+y*m.side
+            let area = MetalRegion {x:0,y:y,z:0,w:m.side,h:1,d:1}
+            Cocoa.write_row(replacement,put_row,mut area,i,data[at..at+m.side])
+        }
+    }
+    drop_object(g.opacity)
+    g.opacity = replacement
     ""
 }
 
@@ -233,9 +308,11 @@ priv fn draw_mesh(g:Renderer, commands:u64, target:Surface, camera:u64, moving:u
     let pass = pass_for(target.color,target.depth)
     let e = Cocoa.one(commands,Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),pass)
     if e == 0 { return false }
-    let _ = Cocoa.one(e,Cocoa.sel(c"setRenderPipelineState:"),g.mesh)
+    let state = if g.programs.active == 0 { g.mesh } else { g.programs.states[g.programs.active-1] }
+    let _ = Cocoa.one(e,Cocoa.sel(c"setRenderPipelineState:"),state)
     let _ = Cocoa.one(e,Cocoa.sel(c"setDepthStencilState:"),g.compare)
     let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),camera,0,1)
+    if g.opacity != 0 { let _ = Cocoa.two(e,Cocoa.sel(c"setFragmentTexture:atIndex:"),g.opacity,0) }
     let _ = Cocoa.three(e,Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),g.fixed,0,0)
     // MTLPrimitiveTypeTriangle and MTLIndexTypeUInt32. Reuse these buffers in all views.
     Cocoa.indexed_draw(e,Cocoa.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),3,g.fixed_count,1,g.indices,0)
@@ -356,7 +433,7 @@ priv fn draw_indexed(mut g:Renderer,cam:rakt.spatial.Camera,t:f64,target:u64,dra
     ""
 }
 
-priv fn extent(w:u64,h:u64) -> bool { w > 0 && h > 0 && w <= 4096 && h <= 4096 }
+priv fn extent(w:u64,h:u64) -> bool { rakt.spatial.indexed_extent(w,h) }
 
 /// The application chooses drawable size in pixels independently of window points.
 pub fn resize(mut g:Renderer,width:u64,height:u64) -> bool needs { Cocoa } {
@@ -411,6 +488,68 @@ priv fn bgra_png(target:u64,width:u64,height:u64) -> std.bytes.Bytes needs { Coc
     rakt.pixels.png_rgb(width.to_u32(),height.to_u32(),out)
 }
 
+test "LOD changes accept only complete triangles within the resident vertex range" {
+    let ids = std.bytes.Bytes.new()
+    assert !valid_indices(ids,3)
+    ids.push_u32_le(0)
+    ids.push_u32_le(2)
+    assert !valid_indices(ids,3)
+    ids.push_u32_le(1)
+    assert valid_indices(ids,3) && !valid_indices(ids,2)
+    ids.push_u32_le(0)
+    ids.push_u32_le(1)
+    ids.push_u32_le(0xffffffff)
+    assert !valid_indices(ids,3)
+}
+
+test "opacity uploads accept only a complete packed mip chain" {
+    let mask = rakt.spatial.OpacityMask {cutoff:128,levels:[],data:std.bytes.Bytes.new()}
+    assert !valid_opacity(mask)
+    mask.levels = [.{side:2,offset:0},.{side:1,offset:4}]
+    assert !valid_opacity(mask)
+    mask.data.resize(5,0)
+    assert valid_opacity(mask)
+    mask.cutoff = 0
+    assert !valid_opacity(mask)
+    mask.cutoff = 128
+    // Trailing bytes, then a gap, an overlap and an out-of-range offset.
+    mask.data.resize(6,0)
+    assert !valid_opacity(mask)
+    mask.levels = [.{side:2,offset:0},.{side:1,offset:5}]
+    assert !valid_opacity(mask)
+    mask.data.resize(5,0)
+    mask.levels = [.{side:2,offset:0},.{side:1,offset:3}]
+    assert !valid_opacity(mask)
+    mask.levels = [.{side:2,offset:0},.{side:1,offset:0xffffffffffffffff}]
+    assert !valid_opacity(mask)
+    // A repeated side and an empty level after the last texel.
+    mask.levels = [.{side:2,offset:0},.{side:2,offset:4}]
+    assert !valid_opacity(mask)
+    mask.levels = [.{side:2,offset:0},.{side:1,offset:4},.{side:0,offset:5}]
+    assert !valid_opacity(mask)
+    // The chain must reach one texel.
+    mask.data.resize(4,0)
+    mask.levels = [.{side:2,offset:0}]
+    assert !valid_opacity(mask)
+}
+
+test "opacity uploads reject bad base sizes and accept generated masks" {
+    let mask = rakt.spatial.OpacityMask {cutoff:128,levels:[.{side:3,offset:0},.{side:1,offset:9}],data:std.bytes.Bytes.new()}
+    mask.data.resize(10,0)
+    assert !valid_opacity(mask)
+    mask.levels = [.{side:0,offset:0}]
+    assert !valid_opacity(mask)
+    mask.levels = [.{side:8192,offset:0}]
+    assert !valid_opacity(mask)
+    let source = std.bytes.Bytes.new()
+    source.resize(1,255)
+    let .Some(dot) = rakt.spatial.cutout_mips(1,128,source) else { assert false; return }
+    assert valid_opacity(dot)
+    source.resize(64,0)
+    let .Some(card) = rakt.spatial.cutout_mips(8,128,source) else { assert false; return }
+    assert card.levels.len() == 4 && valid_opacity(card)
+}
+
 test "validate triangle count and indices before GPU upload" {
     let data = rakt.spatial.Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
     assert !valid_mesh(data)
@@ -424,6 +563,101 @@ test "validate triangle count and indices before GPU upload" {
     assert !valid_mesh(data)
     assert extent(1280,720) && !extent(0,540) && !extent(960,4097)
     assert camera_record(.{eye:rakt.spatial.v(0.0,0.0,0.0)},1.0,0.0).len() == 64
+}
+
+/// Programs must use the fallback's indexed ABI and attachment formats.
+pub struct Program { pub key:rakt.variants.Key, pub source:str }
+
+priv struct ProgramCache {
+    build:u64 = 0
+    active:u64 = 0
+    keys:Vec<rakt.variants.Key> = []
+    sources:Vec<str> = []
+    states:Vec<u64> = []
+    misses:u64 = 0
+    requests:u64 = 0
+}
+
+@derive(Copy, std.Json)
+pub struct ProgramStats {
+    pub build:u64
+    pub entries:u64
+    pub active:u64
+    pub requests:u64
+    pub misses:u64
+}
+
+pub fn program_stats(g:Renderer) -> ProgramStats {
+    let c = g.programs
+    .{build:c.build,entries:c.states.len()+(if g.mesh == 0 { 0u64 } else { 1u64 }),
+        active:c.active,requests:c.requests,misses:c.misses}
+}
+
+priv fn discard_programs(c:ProgramCache) needs { Cocoa } {
+    for state in c.states { drop_object(state) }
+}
+
+priv fn indexed_program(device:u64,code:str) -> u64 needs { Cocoa } {
+    if code.is_empty() { return 0 }
+    let source = native_text(code)
+    defer drop_object(source)
+    if source == 0 { return 0 }
+    let lib = Cocoa.three(device,Cocoa.sel(c"newLibraryWithSource:options:error:"),source,0,0)
+    if lib == 0 { return 0 }
+    defer drop_object(lib)
+    pipeline(device,lib,true,true)
+}
+
+/// Load between routes on the renderer's owner thread. Reuse an exact
+/// manifest and source match. A failed replacement preserves the previous
+/// states, counters and active selection. The fallback belongs to open_indexed.
+pub fn warm_indexed(mut g:Renderer,m:rakt.variants.Manifest,programs:[Program]) -> Result<u64,str> needs { Cocoa } {
+    if g.device == 0 || g.mesh == 0 || g.finish != 0 { return .Err("indexed_required") }
+    if programs.len() > 65536 { return .Err("variant_count") }
+    let keys:Vec<rakt.variants.Key> = []
+    for entry in programs { keys.push(entry.key) }
+    let planned = rakt.variants.plan(m,keys.view_of())
+    if planned is .Err(problem) { return .Err(problem.clone()) }
+    let .Ok(plan) = planned else { return .Err("invalid_manifest") }
+    let ids:Vec<u64> = []
+    let same = g.programs.build == m.build && g.programs.keys.len() == plan.keys.len()
+    for i in 0..plan.keys.len() {
+        let key = plan.keys[i]
+        for j in 0..programs.len() {
+            if programs[j].key != key { continue }
+            if same && (g.programs.keys[i] != key || g.programs.sources[i] != programs[j].source) { same = false }
+            ids.push(j)
+            break
+        }
+    }
+    if same {
+        g.programs.active = 0
+        return .Ok(0)
+    }
+    let next = ProgramCache {build:m.build}
+    for index in ids {
+        let state = indexed_program(g.device,programs[index].source)
+        if state == 0 {
+            discard_programs(next)
+            return .Err("variant_pipeline")
+        }
+        next.states.push(state)
+        next.sources.push(programs[index].source.clone())
+        next.keys.push(programs[index].key)
+    }
+    discard_programs(g.programs)
+    g.programs = move next
+    .Ok(ids.len())
+}
+
+/// No shader source, allocation or compilation in the draw-time lookup.
+/// A miss returns zero and selects the original fallback immediately.
+pub fn select_program(mut g:Renderer,build:u64,key:rakt.variants.Key) -> u64 {
+    let slot = rakt.variants.slot(build,g.programs.build,g.programs.keys.view_of(),key)
+    g.programs.active = slot
+    g.programs.requests += 1
+    if slot == 0 { g.programs.misses += 1 }
+    slot
 }
 
 test "indexed queue protects both depth slots through delay, resize and failure" {

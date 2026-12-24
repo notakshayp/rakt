@@ -1,0 +1,143 @@
+namespace rakt.checks
+
+priv fn num(v:std.json.Value,k:str) -> u64 { (v.get(k) ?? .Null).as_u64() ?? 0 }
+priv fn yes(v:std.json.Value,k:str) -> bool { (v.get(k) ?? .Null).as_bool() ?? false }
+priv fn obj(v:std.json.Value,k:str) -> std.json.Value { v.get(k) ?? .Null }
+priv fn parse(text:str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn checked(mut r:Run,name:str,ok:bool,note:str) needs { std.sys.Stdio } {
+    if ok { report(mut r,name,"pass",note,"null") }
+    else { report(mut r,name,"fail","See command output","null") }
+}
+
+priv fn build(root:str,entry:str,dest:str) -> bool needs { std.sys.Process,std.sys.Stdio } {
+    output(root,"blood",["build",entry.clone(),"-o",dest.clone()]) is .Some(_)
+}
+
+priv fn tests(mut r:Run,root:str,name:str) needs { std.sys.Process,std.sys.Stdio } {
+    if output(root,"blood",["check"]) is .None || output(root,"blood",["test"]) is .None {
+        report(mut r,name,"fail","Blood check or test failed","null")
+    } else { report(mut r,name,"pass","Blood check and test","null") }
+}
+
+priv fn selection_ok(v:std.json.Value) -> bool {
+    let tiers = obj(v,"tier_sums")
+    let expected:u64 = 12000000
+    if num(v,"bounds") != 10000 || num(v,"measured_calls") != 1200 || num(tiers,"total") != expected ||
+       rakt.host.number(v,"selection_allocs") != 0 || rakt.host.number(v,"selection_heap_bytes") != 0 ||
+       num(v,"p50_ns") == 0 || num(v,"p95_ns") < num(v,"p50_ns") { return false }
+    let remaining = expected
+    for k in ["hidden","coarse","medium","fine"] {
+        let count = num(tiers,k)
+        if count == 0 || count > remaining { return false }
+        remaining -= count
+    }
+    remaining == 0
+}
+
+/// Recorded completion clocks, independent of the host running the suite.
+priv fn trace_checks(mut r:Run,root:str) needs { std.sys.Process,std.sys.Stdio } {
+    let paced = "docs/evidence/courtyard-paced.json"
+    let sync = "docs/evidence/courtyard-sync.json"
+    let worst = output(root,"./rakt",["trace",paced.clone()]) ?? ""
+    let direct = output(root,"./rakt",["trace",paced.clone(),"794"]) ?? ""
+    let expected = r#"{"ok":true,"backend":"metal","clock":"completion","seed":7,"display_sync":false,"lap":2,"tick":254,"timing":{"frame":794,"interval_us":122698,"between_frames_us":21,"work_us":122677,"prepare_us":112263,"drawable_us":20,"after_drawable_us":10394,"gpu_us":9007}}"#
+    let other = output(root,"./rakt",["trace",sync.clone()]) ?? ""
+    let expected_sync = r#"{"ok":true,"backend":"metal","clock":"completion","seed":7,"display_sync":true,"lap":1,"tick":331,"timing":{"frame":331,"interval_us":81569,"between_frames_us":16,"work_us":81553,"prepare_us":76227,"drawable_us":29,"after_drawable_us":5297,"gpu_us":3098}}"#
+    let boundary = parse(output(root,"./rakt",["trace",sync.clone(),"541"]) ?? "")
+    let rejected = expect(root,"./rakt",["trace",paced.clone(),"0"],2) is .Some(_) &&
+        expect(root,"./rakt",["trace","docs/evidence/signal-route.json"],2) is .Some(_)
+    if worst == expected && direct == worst && other == expected_sync && rejected &&
+       num(boundary,"lap") == 2 && num(boundary,"tick") == 1 && num(obj(boundary,"timing"),"interval_us") == 34476 {
+        report(mut r,"Recorded frame trace","pass","Paced frame 794 at lap 2 tick 254, sync frame 331 at lap 1 tick 331",
+            "{\"paced\":$worst,\"sync\":$other}")
+    } else {
+        report(mut r,"Recorded frame trace","fail","Recorded frame join or validation failed",
+            "{\"paced\":${parse(worst).encode()},\"sync\":${parse(other).encode()}}")
+    }
+}
+
+/// The same recorded route must pass at the allowance and fail one below.
+priv fn pacing_checks(mut r:Run,root:str) needs { std.sys.Process,std.sys.Stdio } {
+    let paced = "docs/evidence/courtyard-paced.json"
+    let sync = "docs/evidence/courtyard-sync.json"
+    let pass = output(root,"./rakt",["pace",paced.clone(),"30","8"]) ?? ""
+    let expected = r#"{"ok":true,"backend":"metal","clock":"completion","seed":7,"display_sync":false,"lap":2,"tick":254,"pacing":{"frames":2160,"hz":30,"allowed":8,"misses":8,"within_budget":true,"p50_us":16778,"p95_us":20775,"p99_us":28603,"peak_us":122698,"worst_frame":794,"window_start":793,"window_us":[39203,122698,5434]}}"#
+    let fail = parse(expect(root,"./rakt",["pace",paced.clone(),"30","7"],1) ?? "")
+    let other = parse(expect(root,"./rakt",["pace",sync.clone(),"30","8"],1) ?? "")
+    let fast = parse(expect(root,"./rakt",["pace",paced.clone(),"60","8"],1) ?? "")
+    let rejected = expect(root,"./rakt",["pace",paced.clone(),"0","8"],2) is .Some(_) &&
+        expect(root,"./rakt",["pace","docs/evidence/signal-route.json","30","8"],2) is .Some(_)
+    if pass == expected && rejected && obj(fail,"ok").as_bool() == .Some(false) &&
+       num(obj(fail,"pacing"),"misses") == 8 && num(obj(other,"pacing"),"misses") == 873 &&
+       num(obj(fast,"pacing"),"misses") == 1163 {
+        report(mut r,"Recorded pacing","pass","30 Hz paced 8 misses, sync 873, paced fails at allowance 7",pass)
+    } else {
+        report(mut r,"Recorded pacing","fail","Check trace, budget, window and exit status",parse(pass).encode())
+    }
+}
+
+priv fn portable(mut r:Run) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let root = r.src.clone()
+    tests(mut r,root,"Engine")
+    let entry = if r.platform == "Darwin arm64" { "rakt.main" } else { "rakt.headless" }
+    let built = build(root,entry,"rakt")
+    checked(mut r,"Build and policy",built && output(root,"./rakt",["policy"]) is .Some(_),entry)
+    if !built {
+        report(mut r,"Game fixtures","skip","Requires the engine executable","null")
+        return
+    }
+    trace_checks(mut r,root)
+    pacing_checks(mut r,root)
+    let route = expect(root,"./rakt",["scenario","run","signal","--json"],0) ?? ""
+    let expected = std.sys.Fs.read_text("$root/docs/evidence/signal-route.json") ?? ""
+    let signal = parse(route)
+    if route == expected && num(signal,"rescue_tick") == 390 {
+        report(mut r,"Last Light","pass","Six poses, rescue at tick 390",route.trim())
+    } else { report(mut r,"Last Light","fail","Route differs from the fixture","null") }
+    for scene in ["gate","ember","bell","panorama"] {
+        let play = output(root,"./rakt",["scenario","run",scene.clone(),"--json","--record"])
+        let tape = "out/$scene.rkt"
+        let replay = output(root,"./rakt",["replay",tape.clone(),"--verify"]) ?? ""
+        let result = parse(replay)
+        let ticks = num(result,"verified_ticks")
+        checked(mut r,"Replay · $scene",play is .Some(_) && yes(result,"ok") && ticks > 0,"$ticks ticks verified")
+    }
+    let client = output("$root/qa","blood",["build","-o","../out/client"]) is .Some(_)
+    for scenario in ["investigation","flight","lookout"] {
+        let args:Vec<str> = []
+        if scenario == "flight" { args.push("ember") }
+        if scenario == "lookout" { args.push("bell") }
+        let actual = if client { expect(root,"./out/client",args,0) ?? "" } else { "" }
+        let reference = std.sys.Fs.read_text("$root/docs/evidence/$scenario.jsonl") ?? ""
+        checked(mut r,"CLI and MCP · $scenario",!actual.is_empty() && actual == reference,"Matches the recorded transcript")
+    }
+    fixtures(mut r)
+    let bench = if build(root,"rakt.measure_detail","out/detail-bench") { output(root,"./out/detail-bench",[]) ?? "" } else { "" }
+    let d = parse(bench)
+    if selection_ok(d) {
+        let p50 = num(d,"p50_ns")
+        let p95 = num(d,"p95_ns")
+        report(mut r,"Mesh detail","pass","10,000 bounds · median $p50 ns · p95 $p95 ns · 0 selection allocations",bench)
+    } else { report(mut r,"Mesh detail","fail","Invalid totals, timing or allocation count","null") }
+    let drawn = if build(root,"rakt.measure_visibility","out/visibility") { output(root,"./out/visibility",[]) ?? "" } else { "" }
+    let vis = parse(drawn)
+    let front = num(obj(vis,"front"),"triangles")
+    let back = num(obj(vis,"back"),"triangles")
+    if num(vis,"bounds") == 10000 && num(vis,"resident") == 40000 && front < 40000 && front > back &&
+       back > 0 && rakt.host.number(vis,"append_allocs") == 0 {
+        report(mut r,"Visible indices","pass","40,000 marker triangles · $front forward · $back reversed · 0 append allocations",drawn)
+    } else { report(mut r,"Visible indices","fail","Invalid submission counts or allocations","null") }
+    let stream = if build(root,"rakt.measure_stream","out/stream") { output(root,"./out/stream",[]) ?? "" } else { "" }
+    let st = parse(stream)
+    let mean = num(st,"mean_upload_bytes")
+    let fixed = num(st,"resident_bytes")
+    if num(st,"samples") == 30 && mean > 0 && fixed > 0 {
+        report(mut r,"Courtyard streaming","pass","30 frames · $fixed B resident · $mean B uploaded per frame on average",stream)
+    } else { report(mut r,"Courtyard streaming","fail","Missing upload sample","null") }
+}
+
+test "missing allocations or empty timings cannot pass the benchmark" {
+    assert !selection_ok(.Null)
+    assert !selection_ok(parse(r#"{"bounds":10000,"measured_calls":1200,"p50_ns":2,"p95_ns":3,"tier_sums":{"total":12000000,"hidden":3000000,"coarse":3000000,"medium":3000000,"fine":3000000}}"#))
+}

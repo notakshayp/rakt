@@ -14,6 +14,7 @@ Remove machine paths, credentials, private assets, desktop content and unrelated
 
 ## Checks
 
+- [ ] Linked the [shared benchmark report](https://github.com/notakshayp/rakt/blob/main/docs/benchmarks.md) for this revision and identified any skipped hardware checks
 - [ ] Demo reproduced on the code under review
 - [ ] Blood tests, policy, replay fixtures and standalone client checked
 - [ ] Risks, remaining gaps, platform coverage and dependency licenses documented

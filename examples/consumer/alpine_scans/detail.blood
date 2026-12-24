@@ -1,0 +1,292 @@
+namespace alpine_scans
+
+/// Resident draws every object's fine mesh from one unchanging stream.
+/// Culled draws the fine mesh of objects in view. Fixed holds visible props at
+/// the middle mesh. Adaptive picks a tier.
+@derive(Copy, Eq)
+pub enum Mode { Resident, Culled, Fixed, Adaptive }
+
+pub fn mode_name(m:Mode) -> str {
+    match m { .Resident => "resident", .Culled => "full", .Fixed => "fixed", .Adaptive => "adaptive" }
+}
+
+/// Instance IDs grouped by model, then tier. Group g covers ids[at[g]..at[g+1]].
+pub struct Groups { pub ids:std.bytes.Bytes, pub at:Vec<u64>, pub triangles:u64 }
+
+/// One camera's memory. Terrain and props have their own pixel boundaries.
+/// The lake mirror owns a second Picker, so neither view disturbs the other.
+pub struct Picker {
+    pub hills:rakt.spatial.DetailHistory
+    pub props:rakt.spatial.DetailHistory
+    /// Ground pieces follow the trees and stones in the same list. They are
+    /// small and close, so they switch at smaller sizes.
+    pub litter:rakt.spatial.DetailHistory
+    pub hill_counts:rakt.spatial.DetailCounts = .{}
+    pub prop_counts:rakt.spatial.DetailCounts = .{}
+    pub groups:Groups
+    /// Meshes to draw for each prop as coarse*4+fine, or HIDDEN.
+    pub layers:Vec<u8>
+    pub last:rakt.spatial.Camera
+    pub roll:f64 = 0.0
+    pub fresh:bool = true
+    pub detail_scale:f64 = 1.0
+}
+
+const HIDDEN:u8 = 255
+
+/// Trees and stones, then small ground pieces. Each boundary is spread by a
+/// fifth, so one mesh hands over to the next across tens of metres.
+const LARGE:rakt.spatial.DetailPolicy = .{medium_px:190.0,fine_px:900.0}
+const SMALL:rakt.spatial.DetailPolicy = .{medium_px:60.0,fine_px:210.0}
+
+pub fn bands_for(small:bool) -> rakt.spatial.DetailBands {
+    let p = if small { SMALL } else { LARGE }
+    rakt.spatial.detail_bands(p,0.2) ?? rakt.spatial.DetailBands {medium_from:0.0,medium_to:1.0,fine_from:2.0,fine_to:3.0}
+}
+
+priv fn empty_groups() -> Groups { .{ids:std.bytes.Bytes.new(),at:[],triangles:0} }
+
+pub fn picker(w:World) -> Picker {
+    .{hills:rakt.spatial.detail_history(w.hills.len()),props:rakt.spatial.detail_history(w.props.len()-w.litter),
+      litter:rakt.spatial.detail_history(w.litter),
+      groups:empty_groups(),layers:Vec.filled<u8>(w.props.len(),HIDDEN),last:.{eye:rakt.spatial.v(0.0,0.0,0.0)}}
+}
+
+priv fn tier_at(s:Picker,i:u64) -> rakt.spatial.DetailTier {
+    let n = s.props.tiers.len()
+    if i < n { s.props.tiers[i] } else { s.litter.tiers[i-n] }
+}
+
+pub fn cut(mut s:Picker) {
+    rakt.spatial.detail_cut(mut s.hills)
+    rakt.spatial.detail_cut(mut s.props)
+    rakt.spatial.detail_cut(mut s.litter)
+    s.fresh = true
+}
+
+/// Four thirds of the field of view at the same pixels per metre. Diameters
+/// match the displayed frame, and the margin covers motion between updates.
+pub fn guard(cam:rakt.spatial.Camera,width:u64,height:u64) -> rakt.spatial.Projection {
+    let wide = cam
+    wide.focal_px = cam.focal_px*0.75
+    let p = rakt.spatial.projection(wide,width*4/3,height*4/3)
+    p.far_m = .Some(9000.0)
+    p
+}
+
+/// Bank around the view axis. Positive roll dips the right wing.
+pub fn rolled(p:rakt.spatial.Projection,roll:f64) -> rakt.spatial.Projection {
+    let c = std.f64.cos(roll)
+    let s = std.f64.sin(roll)
+    let r = p
+    r.side = rakt.spatial.v(p.side.x*c-p.up.x*s,p.side.y*c-p.up.y*s,p.side.z*c-p.up.z*s)
+    r.up = rakt.spatial.v(p.up.x*c+p.side.x*s,p.up.y*c+p.side.y*s,p.up.z*c+p.side.z*s)
+    r
+}
+
+/// The camera seen in the lake surface at y = 0. Its basis is left handed.
+pub fn mirrored(p:rakt.spatial.Projection) -> rakt.spatial.Projection {
+    let m = p
+    m.camera.eye.y = -p.camera.eye.y
+    m.side.y = -p.side.y
+    m.up.y = -p.up.y
+    m.forward.y = -p.forward.y
+    m
+}
+
+/// A list update is due after three metres of travel or 0.05 radians of turn
+/// or bank. Between updates the shader keeps blending from the live camera.
+pub fn due(s:Picker,cam:rakt.spatial.Camera,roll:f64) -> bool {
+    if s.fresh { return true }
+    let d = rakt.spatial.minus(cam.eye,s.last.eye)
+    rakt.spatial.dot(d,d) >= 9.0 || std.f64.abs(cam.yaw-s.last.yaw) >= 0.05 || std.f64.abs(cam.pitch-s.last.pitch) >= 0.05 ||
+        std.f64.abs(roll-s.roll) >= 0.05
+}
+
+pub fn select(mut s:Picker,w:World,p:rakt.spatial.Projection,cam:rakt.spatial.Camera,roll:f64) {
+    // Hillsides only need culling. Their one mesh never changes shape.
+    s.hill_counts = rakt.spatial.select_detail(mut s.hills,p,w.hills.view_of(),.{medium_px:0.001,fine_px:0.001})
+    let large = w.props.len()-w.litter
+    let all = w.props.view_of()
+    let a = rakt.spatial.select_detail(mut s.props,p,all[0..large],LARGE)
+    let b = rakt.spatial.select_detail(mut s.litter,p,all[large..all.len()],SMALL)
+    s.prop_counts = .{total:a.total+b.total,hidden:a.hidden+b.hidden,coarse:a.coarse+b.coarse,medium:a.medium+b.medium,
+        fine:a.fine+b.fine,near_clipped:a.near_clipped+b.near_clipped,changed:a.changed+b.changed}
+    let bands = [bands_for(false),bands_for(true)]
+    for i in 0..all.len() {
+        if tier_at(s,i) is .Hidden { s.layers[i] = HIDDEN; continue }
+        let sphere = w.props[i]
+        let size = s.detail_scale*rakt.spatial.view_size(p,sphere.center,w.sizes[i])
+        // Three metres of travel changes a size by at most MARGIN beyond 20 m.
+        // Closer than that everything already draws its finest mesh.
+        let m = rakt.spatial.detail_layers(size,bands[if i < large { 0 } else { 1 }],MARGIN)
+        s.layers[i] = (m.coarse*4+m.fine).to_u8()
+    }
+    s.last = cam
+    s.roll = roll
+    s.fresh = false
+}
+
+const MARGIN:f64 = 0.18
+
+/// Twenty bits of instance ID, four of model, then how the shader treats it:
+/// bit 30 marks one of a blended pair, 31 the coarser of the two and 29 the
+/// pair above the middle mesh.
+priv fn entry(id:u64,model:u64,pair:bool,coarser:bool,upper:bool) -> u32 {
+    (id|(model<<20)|(if upper { 1u64<<29 } else { 0 })|(if pair { 1u64<<30 } else { 0 })|(if coarser { 1u64<<31 } else { 0 })).to_u32()
+}
+
+/// Copy the visible terrain spans. Every mode uses the same five-metre mesh.
+pub fn assemble(mut out:std.bytes.Bytes,w:World,s:Picker,mode:Mode) {
+    out.clear()
+    let data = w.pool.view_of()
+    for i in 0..w.hills.len() {
+        if !(mode is .Resident) && (s.hills.tiers[i] is .Hidden) { continue }
+        let span = w.spans[i*3+2]
+        out.push_bytes(data[span.start..span.end])
+    }
+    out.push_bytes(data[w.always.start..w.always.end])
+}
+
+/// Counting sort of (instance, tier) pairs. pick returns the tier for a layer,
+/// or 3 for none. Layer 1 holds the finer mesh of a blended pair.
+priv fn group(mut g:Groups,w:World,pick:|u64,u64| -> u64 from { pick },stamp:|u64,u64| -> u32 from { stamp }) {
+    let groups = w.scans.models.len()*3
+    g.at.clear()
+    for _ in 0..groups+1 { g.at.push(0) }
+    for layer in 0u64..2 { for i in 0..w.props.len() {
+        let tier = pick(i,layer)
+        if tier < 3 { g.at[w.kind[i]*3+tier+1] += 1 }
+    } }
+    g.triangles = 0
+    for k in 0..groups {
+        g.triangles += g.at[k+1]*w.scans.models[k/3].count[k%3]/3
+        g.at[k+1] += g.at[k]
+    }
+    g.ids.clear()
+    g.ids.resize(g.at[groups]*4,0)
+    for layer in 0u64..2 { for i in 0..w.props.len() {
+        let tier = pick(i,layer)
+        if tier >= 3 { continue }
+        let k = w.kind[i]*3+tier
+        let at = g.at[k]*4
+        let word = stamp(i,layer)
+        g.ids.set(at,(word&255).to_u8())
+        g.ids.set(at+1,((word>>8)&255).to_u8())
+        g.ids.set(at+2,((word>>16)&255).to_u8())
+        g.ids.set(at+3,(word>>24).to_u8())
+        g.at[k] += 1
+    } }
+    // Each start advanced to its end. Shift them back by one group.
+    for k in 0..groups { g.at[groups-k] = g.at[groups-k-1] }
+    g.at[0] = 0
+}
+
+pub fn group_view(mut s:Picker,w:World,mode:Mode) {
+    // Move the lists out while the closure reads the layers. No copy is made.
+    let g = std.mem.replace(mut s.groups,empty_groups())
+    group(mut g,w,{ i, layer =>
+        let pair = s.layers[i]
+        if !(mode is .Adaptive) {
+            if layer == 1 || (pair == HIDDEN && !(mode is .Resident)) { 3 } else if mode is .Fixed { 1 } else { 2 }
+        } else if pair == HIDDEN { 3 }
+        else if layer == 0 { (pair/4).to_u64() }
+        else if pair/4 == pair%4 { 3 }
+        else { (pair%4).to_u64() }
+    },{ i, layer =>
+        let pair = s.layers[i]
+        entry(i,w.kind[i],(mode is .Adaptive) && pair/4 != pair%4,layer == 0,pair/4 == 1)
+    })
+    s.groups = move g
+}
+
+/// Casters near the shadow centre, whether or not the camera sees them. One
+/// mesh per model means a shadow never changes shape as the drone passes.
+/// Firs cast from cards. Grass is finer than a shadow texel and casts nothing.
+pub fn group_casters(mut g:Groups,w:World,center:rakt.spatial.Point,reach:f64) {
+    group(mut g,w,{ i, layer =>
+        let b = w.props[i]
+        let d = std.f64.hypot(b.center.x-center.x,b.center.z-center.z)
+        if layer == 1 || w.kind[i] == GRASS || d > reach+b.radius_m { 3 } else if w.kind[i] < FIRS { 0 } else { 1 }
+    },{ i, _ => entry(i,w.kind[i],false,false,false) })
+}
+
+test "modes share vertices, and only adaptive reduces visible geometry" {
+    let w = build(60.0,sample_scans())
+    let s = picker(w)
+    let cam = route(w,0.3).camera
+    assert due(s,cam,0.0)
+    select(mut s,w,guard(cam,1920,1080),cam,0.0)
+    assert !due(s,cam,0.0) && due(s,cam,0.1)
+    let sizes:Vec<u64> = []
+    let props:Vec<u64> = []
+    let out = std.bytes.Bytes.new()
+    for mode in [Mode.Resident,Mode.Culled,Mode.Adaptive] {
+        assemble(mut out,w,s,mode)
+        group_view(mut s,w,mode)
+        sizes.push(out.len())
+        props.push(s.groups.triangles)
+        let doubles:u64 = 0
+        if mode is .Adaptive { for pair in s.layers { if pair != HIDDEN && pair/4 != pair%4 { doubles += 1 } } }
+        assert s.groups.at[42] == doubles+(if mode is .Resident { w.props.len() } else { w.props.len()-s.prop_counts.hidden })
+        // Every ID sits in its own model's group, at most once per tier.
+        let seen:Vec<bool> = Vec.filled<bool>(w.props.len()*3,false)
+        for k in 0u64..42 { for i in s.groups.at[k]..s.groups.at[k+1] {
+            let word = std.bytes.load_u32_le(s.groups.ids.view_of(),i*4).to_u64()
+            let id = word&0xfffff
+            assert w.kind[id] == k/3 && ((word>>20)&15) == k/3 && !seen[id*3+k%3]
+            seen[id*3+k%3] = true
+        } }
+    }
+    assert sizes[0] > sizes[1] && sizes[1] == sizes[2] && props[0] > props[1] && props[1] > props[2]
+    w.stream.indices = move out
+    assert rakt.mac.valid_mesh(w.stream)
+}
+
+test "a flight past every prop keeps each needed mesh listed between updates" {
+    let w = build(40.0,sample_scans())
+    let s = picker(w)
+    let cam = rakt.spatial.Camera {eye:rakt.spatial.v(river(-560.0)+150.0,45.0,-600.0),focal_px:176.0,near_m:0.25}
+    let updates:u64 = 0
+    let blended:u64 = 0
+    for step in 0u64..200 {
+        cam.eye.z += 0.5
+        cam.yaw = 0.2*std.f64.sin(step.to_f64()*0.03)
+        let p = guard(cam,2240,1260)
+        if due(s,cam,0.0) { select(mut s,w,p,cam,0.0); updates += 1 }
+        for i in 0..w.props.len() {
+            let pair = s.layers[i]
+            if pair == HIDDEN { continue }
+            let m = rakt.spatial.detail_mix(rakt.spatial.view_size(p,w.props[i].center,w.sizes[i]),bands_for(i >= w.props.len()-w.litter))
+            if m.weight > 0.0 && m.weight < 1.0 { blended += 1 }
+            // Whatever the shader would show now has to be in the list.
+            if m.weight < 1.0 { assert m.coarse == (pair/4).to_u64() || m.coarse == (pair%4).to_u64() }
+            if m.weight > 0.0 { assert m.fine == (pair/4).to_u64() || m.fine == (pair%4).to_u64() }
+        }
+    }
+    assert updates > 10 && updates < 80 && blended > 0
+}
+
+test "a mirrored projection matches the reflected world and keeps its own history" {
+    let cam = rakt.spatial.Camera {eye:rakt.spatial.v(3.0,20.0,-5.0),yaw:0.3,pitch:-0.1,focal_px:190.0,near_m:0.4}
+    let p = rakt.spatial.projection(cam,960,540)
+    let m = mirrored(p)
+    for i in 0i64..200 {
+        let c = rakt.spatial.v((i%20-10).to_f64()*4.0,(i%7).to_f64()*3.0,20.0+(i/20).to_f64()*9.0)
+        let a = rakt.spatial.project_sphere(p,rakt.spatial.v(c.x,-c.y,c.z),1.5)
+        let b = rakt.spatial.project_sphere(m,c,1.5)
+        assert a.visible == b.visible && std.f64.abs(a.diameter_px-b.diameter_px) < 0.000001
+    }
+}
+
+test "the guard view preserves pixel size and contains the displayed view" {
+    let cam = rakt.spatial.Camera {eye:rakt.spatial.v(0.0,0.0,0.0),focal_px:190.0,near_m:0.4}
+    let shown = rakt.spatial.projection(cam,1920,1080)
+    let wide = guard(cam,1920,1080)
+    for i in 0i64..400 {
+        let c = rakt.spatial.v((i%20-10).to_f64()*3.0,(i/20-10).to_f64()*2.0,30.0)
+        let a = rakt.spatial.project_sphere(shown,c,1.0)
+        let b = rakt.spatial.project_sphere(wide,c,1.0)
+        if a.visible { assert b.visible && std.f64.abs(a.diameter_px-b.diameter_px) < 0.000001 }
+    }
+}
