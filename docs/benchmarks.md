@@ -21,6 +21,7 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 
 | Check | Evidence and pass criteria |
 | --- | --- |
+| [Watersheds](watersheds.md) | Compare two terrain recipes in forward, reverse and shuffled tile order. Validate drainage, catchments, normals, contacts, baked tiles and image pairs. Record generation and request times in ns and process peak RSS in bytes. |
 | [Prism preflight](metal-consumer.md#check-assets-before-opening-metal) | Accept one masked asset and check seven ordered diagnostics across three other assets in the isolated SDK, without a GPU. |
 | [Texture atlas](mips.md) | Check 48,600 samples against an independent wrap reference and catch 144 leaks in the control. With Metal, require 96 matching diagnostic images, including coarse fallback with a zero-byte transfer budget. |
 | [Mip residency and traversal](mips.md#traversal-and-transfer-measurements) | Verify predictive loading and a zero-transfer teleport. On Metal, check 2,304,000 oblique, warped and mirrored samples across two sizes, preserve the previous binding during eight asynchronous uploads and require exact agreement after promotion. Record bytes, timings, peak rate and transition error. |

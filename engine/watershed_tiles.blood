@@ -1,0 +1,204 @@
+namespace rakt.terrain
+
+pub struct Tile {
+    settings:Settings
+    signature:u32
+    id:u64
+    x:i64
+    z:i64
+    samples:Vec<Cell>
+}
+
+priv fn address(s:Settings,id:u64,i:u64) -> u64 {
+    let t = s.tile_cells
+    let side = s.cells/t
+    (id/side*t+i/(t+1))*(s.cells+1)+id%side*t+i%(t+1)
+}
+
+/// WTR1, recipe fingerprint, zero-based tile ID, cell records and CRC32.
+/// Include the full one-vertex overlap for sampling without neighboring tiles.
+pub fn bake(tile:Tile) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16+tile.samples.len()*28)
+    out.push_u32_le(0x31525457)
+    out.push_u32_le(tile.signature)
+    out.push_u32_le(tile.id.to_u32())
+    for c in tile.samples {
+        out.push_u32_le(c.height_cm.to_u32())
+        out.push_u32_le((c.dx_cm+1048576).to_u32())
+        out.push_u32_le((c.dz_cm+1048576).to_u32())
+        out.push_u32_le(c.downstream.to_u32())
+        out.push_u32_le(c.outlet.to_u32())
+        out.push_u32_le(c.area.to_u32())
+        out.push_u32_le(c.drop_cm.to_u32())
+    }
+    let sum = std.hash.crc32(out.view_of())
+    out.push_u32_le(sum)
+    out
+}
+
+priv fn unpack(raw:[u8],at:u64) -> Cell {
+    .{height_cm:std.bytes.load_u32_le(raw,at).to_u64(),
+      dx_cm:std.bytes.load_u32_le(raw,at+4).to_i64()-1048576,
+      dz_cm:std.bytes.load_u32_le(raw,at+8).to_i64()-1048576,
+      downstream:std.bytes.load_u32_le(raw,at+12).to_u64(),
+      outlet:std.bytes.load_u32_le(raw,at+16).to_u64(),
+      area:std.bytes.load_u32_le(raw,at+20).to_u64(),
+      drop_cm:std.bytes.load_u32_le(raw,at+24).to_u64()}
+}
+
+priv fn valid_cell(r:Recipe,i:u64,c:Cell) -> bool {
+    let s = r.settings
+    let n = s.cells+1
+    if c.height_cm > 1000000 || c.dx_cm < -1000000 || c.dx_cm > 1000000 ||
+       c.dz_cm < -1000000 || c.dz_cm > 1000000 || c.downstream >= n*n ||
+       c.outlet == 0 || c.outlet > r.outlets.len() || c.area == 0 || c.area > n*n ||
+       c.drop_cm > c.height_cm { return false }
+    let sink = r.outlets[c.outlet-1]
+    if c.downstream == i {
+        return c.drop_cm == 0 && c.height_cm == sink.level_cm && lattice(s,sink.x,sink.z) == .Some(i)
+    }
+    if c.drop_cm == 0 { return false }
+    for k in 0u64..9 {
+        if neighbor(i,k,n) == .Some(c.downstream) { return true }
+    }
+    false
+}
+
+/// Empty data requests live samples. With a baked record, only the recipe
+/// is required. Invalid supplied data never falls back to the live field.
+pub fn request(world:Region,id:u64,data:[u8]) -> Result<Tile,str> {
+    let s = world.recipe.settings
+    if id >= tiles(s) { return .Err("tile_id") }
+    let t = s.tile_cells
+    let count = (t+1)*(t+1)
+    let side = s.cells/t
+    if data.is_empty() {
+        if world.samples.is_empty() { return .Err("not_generated") }
+    } else {
+        if data.len() != 16+28*count || std.bytes.load_u32_le(data,0) != 0x31525457 ||
+           std.bytes.load_u32_le(data,4) != world.signature || std.bytes.load_u32_le(data,8).to_u64() != id {
+            return .Err("tile_header")
+        }
+        let end = data.len()-4
+        if std.hash.crc32(data[0..end]) != std.bytes.load_u32_le(data,end) { return .Err("tile_crc") }
+    }
+    let cells = Vec.with_capacity<Cell>(count)
+    for i in 0..count {
+        let k = address(s,id,i)
+        if data.is_empty() { cells.push(world.samples[k]) }
+        else {
+            let c = unpack(data,12+i*28)
+            if !valid_cell(world.recipe,k,c) { return .Err("tile_record") }
+            cells.push(c)
+        }
+    }
+    .Ok(.{settings:s,signature:world.signature,id:id,samples:move cells,
+        x:s.x+(id%side*t*s.step_m).to_i64(),z:s.z+(id/side*t*s.step_m).to_i64()})
+}
+
+@derive(Copy,Eq)
+pub enum Biome { Sea, Lake, River, Meadow, Forest, Rock, Snow }
+
+pub struct Sample {
+    pub height_m:f64
+    pub normal:rakt.spatial.Point
+    pub slope:f64
+    pub biome:Biome
+    pub stream:bool
+    pub waterfall:bool
+    pub drainage:Cell
+    pub downstream_x:i64
+    pub downstream_z:i64
+}
+
+priv fn biome(s:Settings,c:Cell,stream:bool,slope:f64) -> Biome {
+    if c.drop_cm == 0 { return if c.height_cm == 0 { Biome.Sea } else { Biome.Lake } }
+    if stream { return .River }
+    if c.height_cm >= s.snow_cm { return .Snow }
+    if slope > 0.85 { return .Rock }
+    if c.height_cm*4 > s.relief_cm { return .Forest }
+    .Meadow
+}
+
+/// Height and normal use the same two triangles per quad as mesh(). The
+/// closest lattice point supplies discrete drainage and biome metadata.
+pub fn sample(tile:Tile,x:f64,z:f64) -> Option<Sample> {
+    let s = tile.settings
+    let t = s.tile_cells
+    let n = t+1
+    let u = (x-tile.x.to_f64())/s.step_m.to_f64()
+    let v = (z-tile.z.to_f64())/s.step_m.to_f64()
+    if !std.f64.is_finite(u) || !std.f64.is_finite(v) || u < 0.0 || v < 0.0 ||
+       u > t.to_f64() || v > t.to_f64() { return .None }
+    let col = std.num.min(std.f64.floor(u).to_u64(),t-1)
+    let row = std.num.min(std.f64.floor(v).to_u64(),t-1)
+    let i = row*n+col
+    let a = u-col.to_f64()
+    let b = v-row.to_f64()
+    let lower = a+b <= 1.0
+    let corner = tile.samples[if lower { i } else { i+n+1 }]
+    let right = tile.samples[i+1]
+    let up = tile.samples[i+n]
+    let w = if lower { 1.0-a-b } else { a+b-1.0 }
+    let r = if lower { a } else { 1.0-b }
+    let f = if lower { b } else { 1.0-a }
+    let y = w*corner.height_cm.to_f64()+r*right.height_cm.to_f64()+f*up.height_cm.to_f64()
+    let dx = w*corner.dx_cm.to_f64()+r*right.dx_cm.to_f64()+f*up.dx_cm.to_f64()
+    let dz = w*corner.dz_cm.to_f64()+r*right.dz_cm.to_f64()+f*up.dz_cm.to_f64()
+    let span = 200.0*s.step_m.to_f64()
+    let inv = 1.0/std.f64.sqrt(dx*dx+dz*dz+span*span)
+    let slope = std.f64.sqrt(dx*dx+dz*dz)/span
+    let c = tile.samples[std.f64.floor(v+0.5).to_u64()*n+std.f64.floor(u+0.5).to_u64()]
+    let stream = c.area >= s.stream_area && c.drop_cm != 0
+    .Some(.{height_m:y/100.0,normal:rakt.spatial.v(-dx*inv,span*inv,-dz*inv),slope:slope,
+        biome:biome(s,c,stream,slope),stream:stream,waterfall:stream && c.drop_cm >= s.waterfall_cm,drainage:c,
+        downstream_x:s.x+(c.downstream%(s.cells+1)*s.step_m).to_i64(),
+        downstream_z:s.z+(c.downstream/(s.cells+1)*s.step_m).to_i64()})
+}
+
+/// Contact of a vertical segment with the rendered heightfield.
+pub fn contact(tile:Tile,x:f64,z:f64,top:f64,bottom:f64) -> Option<Sample> {
+    if !std.f64.is_finite(top) || !std.f64.is_finite(bottom) { return .None }
+    let h = sample(tile,x,z) ?? return .None
+    if top < h.height_m || bottom > h.height_m { return .None }
+    .Some(move h)
+}
+
+pub fn mesh(tile:Tile,surface:u32) -> rakt.spatial.Indexed {
+    let s = tile.settings
+    let t = s.tile_cells
+    let n = t+1
+    let vertices = std.bytes.Bytes.with_capacity(n*n*16)
+    let indices = std.bytes.Bytes.with_capacity(t*t*24)
+    for i in 0..n*n {
+        let point = rakt.spatial.v((tile.x+(i%n*s.step_m).to_i64()).to_f64(),
+            tile.samples[i].height_cm.to_f64()/100.0,(tile.z+(i/n*s.step_m).to_i64()).to_f64())
+        rakt.spatial.append_world(mut vertices,point,surface)
+        if i%n == t || i/n == t { continue }
+        for k in [i,i+n,i+1,i+n+1,i+1,i+n] { indices.push_u32_le(k.to_u32()) }
+    }
+    .{vertices:move vertices,indices:move indices}
+}
+
+test "version, order, pin and cooked record checks are independent" {
+    let s = Settings {seed:22,x:-4,z:-4,step_m:2,cells:4,tile_cells:2,relief_cm:100,
+        erosion:70,stream_area:3,waterfall_cm:2,snow_cm:90}
+    let outlets:Vec<Outlet> = [.{x:-4,z:-4}]
+    let bad = s
+    bad.version = 2
+    assert region(.{settings:bad,outlets:outlets.clone()}) is .Err("generator_version")
+    let .Ok(w) = region(.{settings:s,outlets:outlets.clone(),pins:[.{x:0,z:0,height_cm:1}]})
+        else { assert false; return }
+    assert generate(mut w,[1,2,2,3]) == "tile_order"
+    assert generate(mut w,[2,1,3,0]) == "blocked_landmark"
+    let .Ok(world) = region(.{settings:s,outlets:move outlets}) else { assert false; return }
+    assert request(world,0,[]) is .Err("not_generated")
+    assert generate(mut world,[3,2,1,0]).is_empty()
+    let .Ok(a) = request(world,0,[]) else { assert false; return }
+    assert sample(a,-4.0,-4.0) is .Some(v) && v.biome == .Sea
+    assert sample(a,1.0,0.0) is .None && sample(a,std.f64.NAN,0.0) is .None
+    let b = bake(a)
+    assert request(world,1,b.view_of()) is .Err("tile_header")
+    b.set(13,1)
+    assert request(world,0,b.view_of()) is .Err("tile_crc")
+}
