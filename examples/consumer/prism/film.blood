@@ -1,0 +1,215 @@
+namespace prism
+
+/// A one-second cut between two crystal islands, 64 m apart in the world.
+priv fn reel(fps:u64,backend:str) -> rakt.film.Sequence {
+    let a = aim(-0.56,-0.24)
+    let b = aim(-0.1,-0.36)
+    let c = aim(0.89,-0.10)
+    let d = aim(1.27,-0.21)
+    c.eye.x += 64.0
+    d.eye.x += 64.0
+    c.focal_px = 300.0
+    d.focal_px = 340.0
+    .{source:"prism-sparks-v1-$backend",clock:.{fps:fps,frames:fps},raster:.{width:320,height:180},
+      tick_hz:240,prefetch_frames:2,channels:.{alpha:true,depth:true,ids:true},cuts:[
+        .{first:0,start:a,end:b,preroll_ticks:30,far_m:.Some(30.0),shutter_degrees:180,samples:2,detail_min:1,detail_max:1},
+        .{first:fps/2,start:c,end:d,preroll_ticks:30,far_m:.Some(30.0),shutter_degrees:180,samples:2,detail_min:2,detail_max:2,exposure:1.1}]}
+}
+
+@derive(Copy)
+priv struct Spark { p:rakt.spatial.Point, v:rakt.spatial.Point }
+
+priv struct Island {
+    id:u64
+    mesh:rakt.spatial.Indexed
+}
+
+priv struct Take {
+    writer:rakt.film.Export
+    islands:Vec<Island> = []
+    sparks:Vec<Spark> = []
+    resets:u64 = 0
+    prefetched:u64 = 0
+    peak_islands:u64 = 0
+    burst_frames:u64 = 0
+    costs:Vec<rakt.film.Cost> = []
+}
+
+priv fn fire(mut t:Take,s:rakt.film.Sample) {
+    if s.reset { t.sparks.clear(); t.resets += 1 }
+    let burst:u64 = if s.shot == 0 { 120 } else { 12 }
+    let source = if s.shot == 0 { 2.06 } else { 2.75 }
+    for tick in s.from_tick..s.tick {
+        if tick == burst {
+            for i in 0u64..48 {
+                let angle = i.to_f64()*2.39996323
+                let speed = 7.0+(i%9).to_f64()*1.2
+                let dy = ((i*7)%17).to_f64()-5.4
+                t.sparks.push(.{p:rakt.spatial.v(0.0,source,0.0),
+                    v:rakt.spatial.v(speed*std.f64.cos(angle),dy,speed*std.f64.sin(angle))})
+            }
+        }
+        for i in 0..t.sparks.len() {
+            let p = t.sparks[i]
+            p.v.y -= 16.0/240.0
+            p.p.x += p.v.x/240.0
+            p.p.y += p.v.y/240.0
+            p.p.z += p.v.z/240.0
+            t.sparks[i] = p
+        }
+    }
+}
+
+priv struct Draw {
+    camera:rakt.spatial.Camera
+    mesh:rakt.spatial.Indexed
+}
+
+priv fn draw_take(mut t:Take,s:rakt.film.Sample) -> Option<Draw> {
+    let boxes:Vec<rakt.spatial.Aabb> = []
+    for id in 0u64..8 {
+        let x = id.to_f64()*64.0
+        boxes.push(.{id:id,low:rakt.spatial.v(x-7.0,-5.0,-7.0),high:rakt.spatial.v(x+7.0,8.0,7.0)})
+    }
+    let need = rakt.film.demands(t.writer,boxes.view_of())
+    if need.visible.len() != 1 || need.visible[0] != s.shot { return .None }
+    let i = 0u64
+    while i < t.islands.len() {
+        let id = t.islands[i].id
+        if need.visible.contains(id) || need.prefetch.contains(id) { i += 1 }
+        else { let _ = t.islands.swap_remove(i) ?? return .None }
+    }
+    for b in boxes {
+        if !need.visible.contains(b.id) && !need.prefetch.contains(b.id) { continue }
+        let found = false
+        for asset in t.islands { if asset.id == b.id { found = true } }
+        if !found {
+            if need.prefetch.contains(b.id) { t.prefetched += 1 }
+            t.islands.push(.{id:b.id,mesh:shape(b.id == 1)})
+        }
+    }
+    t.peak_islands = std.num.max(t.peak_islands,t.islands.len())
+    fire(mut t,s)
+    let m = rakt.spatial.Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+    for a in t.islands {
+        if a.id != s.shot { continue }
+        m.vertices.push_bytes(a.mesh.vertices.view_of())
+        m.indices.push_bytes(a.mesh.indices.view_of())
+    }
+    // Detail is fixed per shot, even if the camera approaches or a live
+    // frame misses its deadline. Level one has four sides, level two eight.
+    let level = std.num.clamp(2u64,s.settings.detail_min,s.settings.detail_max)
+    for spark in t.sparks {
+        let p = spark.p
+        column(mut m,p.x,p.y,p.z,0.14,0.055,0.012,4*level,0.0,0x06ffe28f)
+    }
+    let local = s.camera
+    local.eye.x -= 64.0*s.shot.to_f64()
+    .Some(.{camera:local,mesh:move m})
+}
+
+priv fn accept_take(mut t:Take,s:rakt.film.Sample,colors:[u32],tags:[u32],elapsed:u64) -> str needs { std.sys.Clock,std.sys.Fs } {
+    let sky = false
+    let solid = false
+    let spark = false
+    for packed in tags {
+        let id = (packed>>16)&255
+        if id == 0 {
+            if packed != 0 { return "inconsistent_sky" }
+            sky = true
+        } else {
+            if packed>>24 != 255 || (packed&65535) == 0 { return "inconsistent_depth" }
+            if id == 4 { solid = true }
+            if id == 6 { spark = true }
+        }
+    }
+    if !sky || !solid { return "missing_surface" }
+    if spark && s.part == 1 { t.burst_frames += 1 }
+    let .Ok(cost) = rakt.film.submit(mut t.writer,colors,tags,elapsed) else { return "output_failed" }
+    if cost is .Some(row) { t.costs.push(row) }
+    ""
+}
+
+priv fn begin_take(base:str,backend:str,fps:u64,first:u64,end:u64) -> Option<Take> needs { std.sys.Fs } {
+    let .Ok(r) = rakt.film.select(reel(fps,backend),first,end) else { return .None }
+    let .Ok(writer) = rakt.film.start(move r,base) else { return .None }
+    .Some(.{writer:move writer})
+}
+
+priv fn same_file(a:str,b:str,suffix:str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.read("$a/$suffix") ?? return false
+    let y = std.sys.Fs.read("$b/$suffix") ?? return false
+    !x.is_empty() && x.view_of() == y.view_of()
+}
+
+priv fn verify_take(t:Take,fps:u64,full:str,part:str) -> bool needs { std.sys.Fs } {
+    if t.costs.len() != 10 || t.resets != 2 || t.prefetched != 1 || t.peak_islands != 2 ||
+       t.burst_frames == 0 || t.burst_frames >= 10 || !same_file(full,part,"manifest.json") { return false }
+    for i in 0u64..10 {
+        let frame = fps/2-5+i
+        let row = t.costs[i]
+        if row.frame != frame || row.render_ns == 0 || row.output_ns == 0 || (row.peak_rss_bytes ?? 0) == 0 {
+            return false
+        }
+        let name = rakt.film.frame_name(frame)
+        for suffix in [".png","-ids.png","-depth.png","-alpha.png",".json"] {
+            if !same_file(full,part,"$name$suffix") { return false }
+        }
+    }
+    true
+}
+
+priv fn take_report(t:Take,fps:u64) -> str {
+    "{\"fps\":$fps,\"resets\":${t.resets},\"prefetched\":${t.prefetched},\"peak_islands\":${t.peak_islands},\"burst_frames\":${t.burst_frames},\"costs\":${std.json.encode(t.costs)}}"
+}
+
+priv fn summary(backend:str,reports:Vec<str>) -> str {
+    "{\"ok\":true,\"backend\":\"$backend\",\"matched_frames\":20,\"matched_pngs\":80,\"peak_rss_bytes\":${std.perf.peak_rss_bytes() ?? 0},\"ranges\":[${std.text.join(reports,",")}]}"
+}
+
+test "the effect simulation rewinds at a cut and a cold seek restores its exact position" {
+    let .Ok(warm) = rakt.film.select(reel(24,"test"),0,24) else { assert false; return }
+    let .Ok(cold) = rakt.film.select(reel(24,"test"),10,16) else { assert false; return }
+    provide { std.sys.MemFs } {
+        let .Ok(a) = rakt.film.start(move warm,"a") else { assert false; return }
+        let .Ok(b) = rakt.film.start(move cold,"b") else { assert false; return }
+        let x = Take {writer:move a}
+        let y = Take {writer:move b}
+        let .Ok(r) = rakt.film.select(reel(24,"test"),0,24) else { assert false; return }
+        let .Ok(q) = rakt.film.select(reel(24,"test"),10,16) else { assert false; return }
+        while rakt.film.current(r) is .Some(s) {
+            fire(mut x,s)
+            if s.frame >= 10 && s.frame < 16 {
+                let .Some(p) = rakt.film.current(q) else { assert false; return }
+                fire(mut y,p)
+                assert x.sparks.len() == 48 && y.sparks.len() == 48
+                for i in 0u64..48 {
+                    let d = rakt.spatial.minus(x.sparks[i].p,y.sparks[i].p)
+                    assert rakt.spatial.dot(d,d) == 0.0
+                }
+                let _ = rakt.film.advance(mut q)
+            }
+            let _ = rakt.film.advance(mut r)
+        }
+        assert x.resets == 2 && y.resets == 2
+    }
+}
+
+test "the lookahead warms one upcoming island while six others stay unloaded" {
+    let boxes:Vec<rakt.spatial.Aabb> = []
+    for id in 0u64..8 {
+        let x = id.to_f64()*64.0
+        boxes.push(.{id:id,low:rakt.spatial.v(x-7.0,-5.0,-7.0),high:rakt.spatial.v(x+7.0,8.0,7.0)})
+    }
+    for fps in [24u64,30] {
+        let .Ok(r) = rakt.film.select(reel(fps,"test"),0,fps) else { assert false; return }
+        while rakt.film.current(r) is .Some(s) {
+            let need = rakt.film.assets(r,boxes.view_of())
+            assert need.visible.len() == 1 && need.visible[0] == s.shot
+            if s.shot == 0 && s.frame >= fps/2-2 {
+                assert need.prefetch.len() == 1 && need.prefetch[0] == 1
+            } else { assert need.prefetch.is_empty() }
+            let _ = rakt.film.advance(mut r)
+        }
+    }
+}
