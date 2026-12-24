@@ -129,6 +129,8 @@ Extend the [portable checks](../bench/portable.blood), [fixtures](../bench/fixtu
 
 ## Adaptive quality
 
+The [Valley route](valley.md) compares 640 live software frames, 16 paired captures, gameplay probes and target memory with the controller enabled and disabled. See **Measured quality** in the shared report.
+
 Run `blood run prism.quality_route` in the standalone export or `blood run rakt.bench` at the root. The [fixture](../examples/consumer/prism/quality.blood) replays the same 360 ticks with fixed and adaptive settings at both 30 and 60 Hz. It models 60 frames of shading pressure, 60 light frames, then the same pattern for CPU work and for a 48 MiB streaming burst.
 
 These are deterministic **model predictions**. Neither duration nor residency comes from the host. Use the fixed mode for a reference and compare matched device captures before picking a shipping profile.
