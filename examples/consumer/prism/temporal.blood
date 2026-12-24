@@ -1,0 +1,231 @@
+namespace prism
+
+const FENCE_W:u64 = 64
+const FENCE_H:u64 = 48
+const FENCE_FRAMES:u64 = 56
+/// The camera turns 7.4 pixels a frame from frame 24 through frame 27.
+const PAN_FROM:u64 = 24
+const PAN_TO:u64 = 28
+
+/// Pixels each layer has moved right by a frame. The fence also slides. rate
+/// scales the slow motion and leaves the pan alone.
+priv fn pan(t:f64) -> f64 { 7.4*std.f64.clamp(t-(PAN_FROM-1).to_f64(),0.0,4.0) }
+priv fn fence_shift(t:f64,rate:f64) -> f64 { pan(t)+0.58*rate*t }
+priv fn wall_shift(t:f64,rate:f64) -> f64 { pan(t)+0.12*rate*t }
+
+priv fn wrap(x:f64,n:f64) -> f64 { x-n*std.f64.floor(x/n) }
+
+@derive(Copy)
+priv struct Seen { value:f64, surface:u32, opacity:f64 }
+
+/// Painted wall at 12 m, made of triangle waves and bricks.
+priv fn wall(x:f64,y:f64) -> f64 {
+    let slope = std.f64.abs(wrap(x,38.0)/19.0-1.0)
+    let brick = if wrap(x+5.5*std.f64.floor(y/6.0),11.0) < 5.5 { 0.10 } else { 0.0 }
+    0.42+0.25*slope+brick
+}
+
+/// A fence at 4 m: posts 0.75 pixels wide, two rails 0.6 pixels high, one
+/// solid panel and one pane of tinted glass in each 63 pixels.
+priv fn look(x:f64,y:f64,t:f64,rate:f64) -> Seen {
+    let u = wrap(x-fence_shift(t,rate),63.0)
+    let rail = (y >= 9.3 && y < 9.9) || (y >= 38.1 && y < 38.7)
+    if rail || wrap(u,7.0) < 0.75 { return .{value:0.04,surface:2,opacity:1.0} }
+    if u >= 21.0 && u < 30.0 { return .{value:0.09,surface:3,opacity:1.0} }
+    let back = wall(x-wall_shift(t,rate),y)
+    if u >= 42.75 && u < 49.0 && y > 9.9 && y < 38.1 { return .{value:0.5*back+0.05,surface:4,opacity:0.5} }
+    .{value:back,surface:1,opacity:1.0}
+}
+
+/// Mean of 64 samples for each pixel, and whether all of them hit the wall.
+priv struct Truth { value:Vec<f64>, open:Vec<bool> }
+
+priv fn truth(t:f64,rate:f64) -> Truth {
+    let out = Truth {value:[],open:[]}
+    for y in 0..FENCE_H { for x in 0..FENCE_W {
+        let sum = 0.0
+        let open = true
+        for k in 0u64..64 {
+            let s = look(x.to_f64()+((k%8).to_f64()+0.5)/8.0,y.to_f64()+((k/8).to_f64()+0.5)/8.0,t,rate)
+            sum += s.value
+            if s.surface != 1 { open = false }
+        }
+        out.value.push(sum/64.0)
+        out.open.push(open)
+    } }
+    out
+}
+
+priv fn shoot(frame:u64,rate:f64,at:rakt.temporal.Offset) -> rakt.temporal.Frame {
+    let t = frame.to_f64()
+    let before = if frame == 0 { 0.0 } else { t-1.0 }
+    let f = rakt.temporal.Frame {width:FENCE_W,height:FENCE_H,samples:[],offset:at}
+    for y in 0..FENCE_H { for x in 0..FENCE_W {
+        let s = look(x.to_f64()+0.5+at.x,y.to_f64()+0.5+at.y,t,rate)
+        let depth = if s.surface == 1 { 12.0 } else { 4.0 }
+        let move_x = if s.surface == 1 { wall_shift(t,rate)-wall_shift(before,rate) } else { fence_shift(t,rate)-fence_shift(before,rate) }
+        f.samples.push(.{color:.{r:s.value,g:s.value,b:s.value},depth_m:depth,previous_m:depth,surface:s.surface,motion_x:move_x,opacity:s.opacity})
+    } }
+    f
+}
+
+/// Hide everything a resolve needs to reject history. This is the control.
+priv fn blind(mut f:rakt.temporal.Frame) {
+    for i in 0..f.samples.len() {
+        f.samples[i].depth_m = 1.0
+        f.samples[i].previous_m = 1.0
+        f.samples[i].surface = 0
+        f.samples[i].motion_x = 0.0
+        f.samples[i].opacity = 1.0
+    }
+}
+
+/// Millionths of linear light. error is the mean distance from the reference.
+/// shimmer is the mean frame-to-frame change that the reference does not show.
+/// trail is the error where the wall was just uncovered, and ghosts counts
+/// those pixels that miss by more than 0.1.
+@derive(Copy, std.Json)
+priv struct Score {
+    steady_error:u64
+    pan_error:u64
+    recovery_error:u64
+    shimmer:u64
+    trail_error:u64
+    ghosts:u64
+    uncovered:u64
+}
+
+priv struct Sums { steady:f64 = 0.0, pan:f64 = 0.0, recovery:f64 = 0.0, shimmer:f64 = 0.0, trail:f64 = 0.0, ghosts:u64 = 0, uncovered:u64 = 0 }
+
+priv fn millionths(x:f64) -> u64 { std.f64.floor(x*1000000.0+0.5).to_u64() }
+
+/// Steady frames 8-23, the pan 24-27 and recovery 28-35. Shimmer covers the
+/// steady frames and 36-55. Trails cover every frame from 8.
+priv fn measure(mut m:Sums,frame:u64,now:Vec<f64>,was:Vec<f64>,real:Truth,old:Truth) {
+    if frame < 8 { return }
+    let n = now.len().to_f64()
+    let calm = frame < PAN_FROM || frame >= 36
+    for i in 0..now.len() {
+        let e = std.f64.abs(now[i]-real.value[i])
+        if frame < PAN_FROM { m.steady += e/n/16.0 }
+        else if frame < PAN_TO { m.pan += e/n/4.0 }
+        else if frame < 36 { m.recovery += e/n/8.0 }
+        if calm { m.shimmer += std.f64.abs((now[i]-was[i])-(real.value[i]-old.value[i]))/n/36.0 }
+        if real.open[i] && !old.open[i] {
+            m.uncovered += 1
+            m.trail += e
+            if e > 0.1 { m.ghosts += 1 }
+        }
+    }
+}
+
+priv fn score(m:Sums) -> Score {
+    .{steady_error:millionths(m.steady),pan_error:millionths(m.pan),recovery_error:millionths(m.recovery),
+      shimmer:millionths(m.shimmer),trail_error:millionths(m.trail/std.num.max<u64>(m.uncovered,1).to_f64()),
+      ghosts:m.ghosts,uncovered:m.uncovered}
+}
+
+priv fn add(mut a:rakt.temporal.Tally,b:rakt.temporal.Tally) {
+    a.reused += b.reused
+    a.clamped += b.clamped
+    a.empty += b.empty
+    a.cut += b.cut
+    a.resized += b.resized
+    a.transparent += b.transparent
+    a.bad_motion += b.bad_motion
+    a.offscreen += b.offscreen
+    a.disoccluded += b.disoccluded
+}
+
+/// native is one centred sample a pixel. temporal is the default policy,
+/// strict turns hold off, unclamped turns both off and blind blends in place.
+/// exact matches each tap's own surface. Tallies describe the default policy.
+@derive(std.Json)
+priv struct FenceReport {
+    native:Score
+    temporal:Score
+    strict:Score
+    unclamped:Score
+    blind:Score
+    exact:Score
+    window:Score
+    steady:rakt.temporal.Tally
+    pan:rakt.temporal.Tally
+}
+
+priv fn fence(rate:f64) -> Option<FenceReport> {
+    let steady = rakt.temporal.Tally {}
+    let quick = rakt.temporal.Tally {}
+    let scores:Vec<Score> = []
+    let real:Vec<Truth> = []
+    for frame in 0..FENCE_FRAMES { real.push(truth(frame.to_f64(),rate)) }
+    for mode in 0u64..7 {
+        let stack:Vec<rakt.temporal.Frame> = []
+        let sums = Sums {}
+        let h = rakt.temporal.no_history()
+        let was:Vec<f64> = []
+        for frame in 0..FENCE_FRAMES {
+            let f = shoot(frame,rate,if mode == 0 { .{x:0.0,y:0.0} } else { rakt.temporal.jitter(frame,16) })
+            let now:Vec<f64> = []
+            if mode == 0 { for s in f.samples { now.push(s.color.r) } }
+            else if mode == 6 {
+                stack.push(move f)
+                let .Some(window) = rakt.temporal.reconstruct(stack,16) else { return .None }
+                for p in window.pixels { now.push(p.r) }
+            }
+            else {
+                if mode == 4 { blind(mut f) }
+                let .Some(r) = rakt.temporal.resolve(f,h,.{clamp:mode < 3 || mode == 5,hold:mode == 1,exact_surface:mode == 5}) else { return .None }
+                if mode == 1 && frame >= 8 && frame < PAN_FROM { add(mut steady,r.tally) }
+                if mode == 1 && frame >= PAN_FROM && frame < PAN_TO { add(mut quick,r.tally) }
+                h = move r.history
+                for p in h.pixels { now.push(p.color.r) }
+            }
+            if frame > 0 { measure(mut sums,frame,now,was,real[frame],real[frame-1]) }
+            was = move now
+        }
+        scores.push(score(sums))
+    }
+    .Some(.{native:scores[0],temporal:scores[1],strict:scores[2],
+        unclamped:scores[3],blind:scores[4],exact:scores[5],window:scores[6],steady:steady,pan:quick})
+}
+
+priv fn fence_json() -> str {
+    let .Some(still) = fence(0.0) else { return r#"{"ok":false}"# }
+    let .Some(slow) = fence(0.1) else { return r#"{"ok":false}"# }
+    let .Some(fast) = fence(1.0) else { return r#"{"ok":false}"# }
+    "{\"ok\":true,\"frames\":$FENCE_FRAMES,\"pixels\":${FENCE_W*FENCE_H},\"still\":${std.json.encode(still)},\"slow\":${std.json.encode(slow)},\"fast\":${std.json.encode(fast)}}"
+}
+
+pub fn temporal() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.SystemStdio } {
+        let text = fence_json()
+        std.sys.Stdio.write_out("$text\n") ?? return 3
+        if text.starts_with("{\"ok\":true") { 0 } else { 1 }
+    }
+}
+
+test "temporal resolve steadies a still fence and reports its cost in motion" {
+    let .Some(still) = fence(0.0) else { assert false; return }
+    let .Some(fast) = fence(1.0) else { assert false; return }
+    // Gains. A still fence is four times closer to the reference, and holding
+    // a missed post removes most of the flicker that clamping causes.
+    assert still.temporal.steady_error*4 < still.native.steady_error
+    assert still.temporal.recovery_error*2 < still.native.recovery_error
+    assert still.temporal.shimmer*4 < still.strict.shimmer
+    // Rejection. Blind blending smears the pan far more.
+    assert still.temporal.pan_error*4 < still.blind.pan_error && fast.temporal.pan_error*3 < fast.blind.pan_error
+    assert fast.temporal.ghosts < fast.unclamped.ghosts && fast.temporal.ghosts < fast.blind.ghosts
+    // Bound the losses without requiring a future resolve to repeat them.
+    assert fast.native.ghosts == 0 && still.native.shimmer == 0 && fast.native.uncovered > 10000
+    assert fast.temporal.steady_error*4 <= fast.native.steady_error*5 && fast.temporal.shimmer < fast.native.shimmer
+    assert fast.exact.uncovered == fast.native.uncovered && fast.exact.ghosts*100 < fast.exact.uncovered
+    assert fast.window.steady_error < fast.native.steady_error && fast.window.pan_error < fast.native.pan_error
+    assert fast.window.shimmer*4 < fast.native.shimmer*3 && fast.window.ghosts*50 < fast.native.uncovered
+    assert still.window.steady_error*4 < still.native.steady_error && still.window.ghosts == 0
+    // Every pixel has one outcome: 16 steady frames and 4 of the pan.
+    let a = fast.steady
+    let b = fast.pan
+    assert a.reused+a.transparent+a.offscreen+a.disoccluded == 16*FENCE_W*FENCE_H && a.cut+a.empty+a.resized+a.bad_motion == 0
+    assert b.reused+b.transparent+b.offscreen+b.disoccluded == 4*FENCE_W*FENCE_H && b.offscreen > 1000
+}

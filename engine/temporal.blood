@@ -1,0 +1,609 @@
+namespace rakt.temporal
+
+/// Linear light. Convert display-encoded colours before resolving.
+@derive(Copy)
+pub struct Light { pub r:f64 = 0.0, pub g:f64 = 0.0, pub b:f64 = 0.0 }
+
+/// Subpixel offset from a pixel centre, each axis in [-0.5, 0.5).
+@derive(Copy)
+pub struct Offset { pub x:f64, pub y:f64 }
+
+/// One jittered sample of one pixel. Rows run from the top or bottom, as long
+/// as motion uses the same direction. Motion is the distance in pixels that
+/// the surface moved since the previous frame, without either frame's jitter.
+/// previous_m is the same surface point's depth in the previous camera.
+@derive(Copy)
+pub struct Sample {
+    pub color:Light
+    pub depth_m:f64
+    pub previous_m:f64
+    pub surface:u32
+    pub motion_x:f64 = 0.0
+    pub motion_y:f64 = 0.0
+    pub motion_valid:bool = true
+    pub opacity:f64 = 1.0
+}
+
+/// Set cut on the first frame after a camera cut or seek.
+pub struct Frame {
+    pub width:u64
+    pub height:u64
+    pub samples:Vec<Sample>
+    pub offset:Offset = .{x:0.0,y:0.0}
+    pub cut:bool = false
+}
+
+/// A nearer surface beside a pixel, and its motion relative to that pixel's
+/// own sample. held marks one the last frame's jitter missed.
+@derive(Copy)
+pub struct Front { pub surface:u32, pub depth_m:f64, pub dx:f64, pub dy:f64, pub held:bool }
+
+/// A resolved pixel. frames is the effective number of blended samples and
+/// confidence is frames divided by the policy's limit. floor and ceiling bound
+/// the raw 3 x 3 samples of its frame.
+@derive(Copy)
+pub struct Pixel {
+    pub color:Light
+    pub depth_m:f64
+    pub surface:u32
+    pub opaque:bool
+    pub frames:f64
+    pub confidence:f64
+    pub floor:Light
+    pub ceiling:Light
+    pub front:Option<Front> = .None
+}
+
+pub struct History { pub width:u64, pub height:u64, pub pixels:Vec<Pixel> }
+
+pub fn no_history() -> History { .{width:0,height:0,pixels:[]} }
+
+/// depth_tolerance is relative to the expected previous depth. clamp limits
+/// history to the colour range of the current 3 x 3 neighbourhood. hold lets a
+/// nearer surface survive one frame in which every nearby sample missed it, as
+/// happens to features thinner than a pixel. It keeps its relative motion.
+@derive(Copy)
+pub struct Policy {
+    pub max_frames:u64 = 16
+    pub depth_tolerance:f64 = 0.05
+    pub clamp:bool = true
+    pub hold:bool = true
+    /// Match each tap itself. Disables motion dilation and missed-post hold.
+    pub exact_surface:bool = false
+}
+
+/// Why a pixel kept its history or started again from the current sample.
+@derive(Copy, Eq)
+pub enum Outcome { Reused, Clamped, Empty, Cut, Resized, Transparent, BadMotion, Offscreen, Disoccluded }
+
+/// reused includes clamped pixels. All other columns are rejections.
+@derive(Copy, std.Json)
+pub struct Tally {
+    pub reused:u64 = 0
+    pub clamped:u64 = 0
+    pub empty:u64 = 0
+    pub cut:u64 = 0
+    pub resized:u64 = 0
+    pub transparent:u64 = 0
+    pub bad_motion:u64 = 0
+    pub offscreen:u64 = 0
+    pub disoccluded:u64 = 0
+}
+
+/// Pass history to the next call. Its pixels hold this frame's image.
+pub struct Resolved { pub history:History, pub outcomes:Vec<Outcome>, pub tally:Tally }
+
+priv fn halton(index:u64,base:u64) -> f64 {
+    let i = index
+    let f = 1.0
+    let sum = 0.0
+    while i > 0 {
+        f /= base.to_f64()
+        sum += f*(i%base).to_f64()
+        i /= base
+    }
+    sum
+}
+
+/// Halton bases 2 and 3, repeating after phases frames. Zero acts as one.
+pub fn jitter(frame:u64,phases:u64) -> Offset {
+    let i = frame%std.num.max<u64>(phases,1)+1
+    .{x:halton(i,2)-0.5,y:halton(i,3)-0.5}
+}
+
+priv fn usable(x:f64) -> bool { std.f64.is_finite(x) && x >= 0.0 }
+
+priv fn valid_motion(s:Sample) -> bool {
+    s.motion_valid && std.f64.is_finite(s.motion_x) && std.f64.is_finite(s.motion_y) &&
+        std.f64.is_finite(s.previous_m) && s.previous_m > 0.0
+}
+
+priv fn valid(s:Sample) -> bool {
+    usable(s.color.r) && usable(s.color.g) && usable(s.color.b) && usable(s.opacity) && s.opacity <= 1.0 &&
+        std.f64.is_finite(s.depth_m) && s.depth_m > 0.0
+}
+
+priv fn low(a:Light,b:Light) -> Light { .{r:std.f64.min(a.r,b.r),g:std.f64.min(a.g,b.g),b:std.f64.min(a.b,b.b)} }
+priv fn high(a:Light,b:Light) -> Light { .{r:std.f64.max(a.r,b.r),g:std.f64.max(a.g,b.g),b:std.f64.max(a.b,b.b)} }
+
+/// The surface was seen at or beside this history pixel, at the right depth.
+/// Thin geometry misses its own pixel on many jitter phases, so one stored
+/// identity per pixel would reject good history.
+priv fn seen(h:History,x:u64,y:u64,s:Sample,policy:Policy) -> bool {
+    let tolerance = policy.depth_tolerance
+    let own = h.pixels[y*h.width+x]
+    if !own.opaque { return false }
+    if policy.exact_surface {
+        return own.surface == s.surface && std.f64.abs(own.depth_m-s.previous_m) <= tolerance*s.previous_m
+    }
+    if policy.hold { if own.front is .Some(k) {
+        if k.surface == s.surface && std.f64.abs(k.depth_m-s.previous_m) <= tolerance*s.previous_m { return true }
+    } }
+    for j in std.num.max<u64>(y,1)-1..std.num.min<u64>(y+2,h.height) {
+        for i in std.num.max<u64>(x,1)-1..std.num.min<u64>(x+2,h.width) {
+            let p = h.pixels[j*h.width+i]
+            if p.opaque && p.surface == s.surface && std.f64.abs(p.depth_m-s.previous_m) <= tolerance*s.previous_m { return true }
+        }
+    }
+    false
+}
+
+/// The history pixel nearest to a position, or None outside the image.
+priv fn nearest(h:History,x:f64,y:f64) -> Option<u64> {
+    if !(x >= -0.5 && y >= -0.5 && x < h.width.to_f64()-0.5 && y < h.height.to_f64()-0.5) { return .None }
+    .Some(std.f64.floor(y+0.5).to_u64()*h.width+std.f64.floor(x+0.5).to_u64())
+}
+
+/// Look for a nearer surface that covered this pixel's neighbourhood a frame
+/// ago, moves over it now and was missed by every sample. Its motion is the
+/// current sample's plus the difference seen last frame, so a sudden pan does
+/// not break the prediction.
+priv fn missed(h:History,x:u64,y:u64,s:Sample,tolerance:f64) -> Option<Front> {
+    if !valid_motion(s) { return .None }
+    let px = x.to_f64()-s.motion_x
+    let py = y.to_f64()-s.motion_y
+    let found:Option<Front> = .None
+    let near = s.depth_m*(1.0-tolerance)
+    for k in 0i64..9 {
+        let .Some(at) = nearest(h,px+(k%3-1).to_f64(),py+(k/3-1).to_f64()) else { continue }
+        let q = h.pixels[at]
+        let .Some(f) = q.front else { continue }
+        if f.held || q.surface != s.surface || f.depth_m >= near { continue }
+        let .Some(from) = nearest(h,px-f.dx,py-f.dy) else { continue }
+        let r = h.pixels[from]
+        let there = r.opaque && r.surface == f.surface
+        if r.front is .Some(o) { if !o.held && o.surface == f.surface { there = true } }
+        if there { found = .Some(f); near = f.depth_m }
+    }
+    found
+}
+
+/// main is the history pixel with the most weight, for its identity and range.
+@derive(Copy)
+priv struct Past { color:Light, frames:f64, outcome:Outcome, main:Option<Pixel> }
+
+priv fn reject(why:Outcome) -> Past { .{color:.{},frames:0.0,outcome:why,main:.None} }
+
+/// Bilinear history from the taps that show the same surface.
+priv fn recall(h:History,x:u64,y:u64,s:Sample,policy:Policy) -> Past {
+    if !valid_motion(s) { return reject(.BadMotion) }
+    let px = x.to_f64()-s.motion_x
+    let py = y.to_f64()-s.motion_y
+    if px < -0.5 || py < -0.5 || px >= h.width.to_f64()-0.5 || py >= h.height.to_f64()-0.5 { return reject(.Offscreen) }
+    let left = std.f64.floor(px)
+    let top = std.f64.floor(py)
+    let sum = Light {}
+    let frames = 0.0
+    let total = 0.0
+    let best = 0.0
+    let main:Option<Pixel> = .None
+    for k in 0i64..4 {
+        let tx = left.to_i64()+k%2
+        let ty = top.to_i64()+k/2
+        if tx < 0 || ty < 0 || tx >= h.width.to_i64() || ty >= h.height.to_i64() { continue }
+        let wx = if k%2 == 0 { 1.0-(px-left) } else { px-left }
+        let wy = if k/2 == 0 { 1.0-(py-top) } else { py-top }
+        let w = wx*wy
+        if w <= 0.0 || !seen(h,tx.to_u64(),ty.to_u64(),s,policy) { continue }
+        let p = h.pixels[ty.to_u64()*h.width+tx.to_u64()]
+        if w > best { best = w; main = .Some(p) }
+        sum.r += p.color.r*w
+        sum.g += p.color.g*w
+        sum.b += p.color.b*w
+        frames += p.frames*w
+        total += w
+    }
+    if total < 0.001 { return reject(.Disoccluded) }
+    .{color:.{r:sum.r/total,g:sum.g/total,b:sum.b/total},frames:frames/total,outcome:.Reused,main:main}
+}
+
+priv fn count(mut t:Tally,o:Outcome) {
+    match o {
+        Outcome.Reused => { t.reused += 1 }
+        Outcome.Clamped => { t.reused += 1; t.clamped += 1 }
+        Outcome.Empty => { t.empty += 1 }
+        Outcome.Cut => { t.cut += 1 }
+        Outcome.Resized => { t.resized += 1 }
+        Outcome.Transparent => { t.transparent += 1 }
+        Outcome.BadMotion => { t.bad_motion += 1 }
+        Outcome.Offscreen => { t.offscreen += 1 }
+        Outcome.Disoccluded => { t.disoccluded += 1 }
+    }
+}
+
+/// Blend one jittered frame into history. The inputs are unchanged. None means
+/// a malformed frame, history or policy. Bad motion only rejects its pixel.
+pub fn resolve(f:Frame,h:History,p:Policy) -> Option<Resolved> {
+    if f.width == 0 || f.height == 0 || f.width > 16384 || f.height > 16384 || f.samples.len() != f.width*f.height { return .None }
+    if h.width > 16384 || h.height > 16384 || h.pixels.len() != h.width*h.height { return .None }
+    if p.max_frames == 0 || !usable(p.depth_tolerance) { return .None }
+    for s in f.samples { if !valid(s) { return .None } }
+    let limit = p.max_frames.to_f64()
+    let whole = if h.pixels.is_empty() { Outcome.Empty } else if f.cut { Outcome.Cut }
+        else if h.width != f.width || h.height != f.height { Outcome.Resized } else { Outcome.Reused }
+    let out = Vec.with_capacity<Pixel>(f.samples.len())
+    let outcomes = Vec.with_capacity<Outcome>(f.samples.len())
+    let tally = Tally {}
+    for y in 0..f.height { for x in 0..f.width {
+        let s = f.samples[y*f.width+x]
+        // The nearest opaque neighbour carries the motion, so a silhouette
+        // keeps its antialiased edge while it moves.
+        let lead = s
+        let floor = s.color
+        let ceiling = s.color
+        for j in std.num.max<u64>(y,1)-1..std.num.min<u64>(y+2,f.height) {
+            for i in std.num.max<u64>(x,1)-1..std.num.min<u64>(x+2,f.width) {
+                let q = f.samples[j*f.width+i]
+                floor = low(floor,q.color)
+                ceiling = high(ceiling,q.color)
+                if !p.exact_surface && q.opacity >= 1.0 && q.depth_m < lead.depth_m { lead = q }
+            }
+        }
+        let front:Option<Front> = .None
+        if lead.surface != s.surface {
+            if valid_motion(lead) && valid_motion(s) && s.opacity >= 1.0 {
+                front = .Some(.{surface:lead.surface,depth_m:lead.depth_m,dx:lead.motion_x-s.motion_x,dy:lead.motion_y-s.motion_y,held:false})
+            }
+        } else if !p.exact_surface && p.hold && whole == Outcome.Reused && s.opacity >= 1.0 {
+            if missed(h,x,y,s,p.depth_tolerance) is .Some(k) {
+                front = .Some(.{surface:k.surface,depth_m:k.depth_m,dx:k.dx,dy:k.dy,held:true})
+                lead = s
+                lead.surface = k.surface
+                lead.depth_m = k.depth_m
+                lead.previous_m = k.depth_m
+                lead.motion_x += k.dx
+                lead.motion_y += k.dy
+            }
+        }
+        let held = if front is .Some(k) { k.held } else { false }
+        let past = if whole != Outcome.Reused { reject(whole) } else if s.opacity < 1.0 { reject(.Transparent) }
+            else if !valid_motion(s) { reject(.BadMotion) }
+            else { recall(h,x,y,lead,p) }
+        if p.clamp && past.outcome == Outcome.Reused {
+            let least = floor
+            let most = ceiling
+            if held { if past.main is .Some(m) { least = low(least,m.floor); most = high(most,m.ceiling) } }
+            let c = low(high(past.color,least),most)
+            let moved = std.f64.abs(c.r-past.color.r)+std.f64.abs(c.g-past.color.g)+std.f64.abs(c.b-past.color.b)
+            if moved > 0.000001 { past.color = c; past.frames *= 0.5; past.outcome = .Clamped }
+        }
+        let n = std.f64.min(past.frames,limit-1.0)
+        let a = 1.0/(n+1.0)
+        let c = past.color
+        let made = Pixel {color:.{r:c.r+(s.color.r-c.r)*a,g:c.g+(s.color.g-c.g)*a,b:c.b+(s.color.b-c.b)*a},
+            depth_m:s.depth_m,surface:s.surface,opaque:s.opacity >= 1.0,frames:n+1.0,confidence:(n+1.0)/limit,
+            floor:floor,ceiling:ceiling,front:front}
+        out.push(made)
+        outcomes.push(past.outcome)
+        count(mut tally,past.outcome)
+    } }
+    .Some(.{history:.{width:f.width,height:f.height,pixels:move out},outcomes:move outcomes,tally:tally})
+}
+
+/// A direct average of raw frames. Keep the frames separately, oldest first.
+/// The output is for inspection, never another source of history.
+pub struct Reconstruction {
+    pub width:u64
+    pub height:u64
+    pub pixels:Vec<Light>
+    pub counts:Vec<u64>
+}
+
+priv fn source(f:Frame,px:f64,py:f64) -> Option<u64> {
+    let x = std.f64.floor(px-f.offset.x+0.5)
+    let y = std.f64.floor(py-f.offset.y+0.5)
+    if !(x >= 0.0 && x < f.width.to_f64() && y >= 0.0 && y < f.height.to_f64()) { return .None }
+    .Some(y.to_u64()*f.width+x.to_u64())
+}
+
+priv fn matches(q:Sample,s:Sample) -> bool {
+    q.opacity >= 1.0 && q.surface == s.surface && std.f64.abs(q.depth_m-s.previous_m) <= 0.05*s.previous_m
+}
+
+/// A thin surface may be absent from this jitter phase. Carry its motion
+/// relative to a still visible background across one missed exposure.
+priv fn predict(f:Frame,x:u64,y:u64,s:Sample) -> Sample {
+    let .Some(at) = source(f,x.to_f64()-s.motion_x,y.to_f64()-s.motion_y) else { return s }
+    let u = at%f.width
+    let v = at/f.width
+    let back:Option<Sample> = .None
+    let front:Option<Sample> = .None
+    let d = s.previous_m
+    for j in std.num.max<u64>(v,1)-1..std.num.min<u64>(v+2,f.height) {
+        for i in std.num.max<u64>(u,1)-1..std.num.min<u64>(u+2,f.width) {
+            let q = f.samples[j*f.width+i]
+            if q.opacity < 1.0 || !valid_motion(q) { continue }
+            if matches(q,s) { back = .Some(q) }
+            else if q.surface != s.surface && q.depth_m < d { front = .Some(q); d = q.depth_m }
+        }
+    }
+    let .Some(b) = back else { return s }
+    let .Some(q) = front else { return s }
+    let lead = q
+    lead.motion_x += s.motion_x-b.motion_x
+    lead.motion_y += s.motion_y-b.motion_y
+    lead.previous_m = q.depth_m
+    lead
+}
+
+/// Follow the closest opaque surface around an edge. Only a mixed footprint
+/// can hold a missed foreground sample. A new solid surface starts fresh.
+priv fn gather(stack:Vec<Frame>,start:u64,x:u64,y:u64,mut out:Reconstruction) {
+    let t = stack.len()-1
+    let w = out.width
+    let h = out.height
+    let s = stack[t].samples[y*w+x]
+    let lead = s
+    let edge = false
+    for j in std.num.max<u64>(y,1)-1..std.num.min<u64>(y+2,h) {
+        for i in std.num.max<u64>(x,1)-1..std.num.min<u64>(x+2,w) {
+            let q = stack[t].samples[j*w+i]
+            if q.opacity < 1.0 { continue }
+            if q.depth_m < lead.depth_m { lead = q }
+            if q.surface != s.surface { edge = true }
+        }
+    }
+    if t > start && lead.surface == s.surface && valid_motion(s) && s.opacity >= 1.0 {
+        lead = predict(stack[t-1],x,y,s)
+        if lead.surface != s.surface { edge = true }
+    }
+    let px = x.to_f64()
+    let py = y.to_f64()
+    let held = false
+    let k = t
+    let color = s.color
+    let count = 1u64
+    while k > start && s.opacity >= 1.0 && valid_motion(s) && valid_motion(lead) {
+        k -= 1
+        px -= lead.motion_x
+        py -= lead.motion_y
+        let .Some(at) = source(stack[k],px,py) else { break }
+        let a = at%w
+        let b = at/w
+        let r = stack[k].samples[at]
+        if r.opacity < 1.0 { break }
+        let ok = matches(r,lead)
+        if ok { lead = r }
+        else {
+            for j in std.num.max<u64>(b,1)-1..std.num.min<u64>(b+2,h) {
+                for i in std.num.max<u64>(a,1)-1..std.num.min<u64>(a+2,w) {
+                    let v = stack[k].samples[j*w+i]
+                    if matches(v,lead) { lead = v; ok = true; break }
+                }
+                if ok { break }
+            }
+        }
+        if !ok && (!edge || held || r.surface == lead.surface || lead.previous_m >= r.depth_m) { break }
+        held = !ok
+        if r.depth_m < 0.95*lead.depth_m && r.surface != lead.surface { break }
+        // An uncovered background followed the wrong velocity in this tap.
+        // Use its current colour while retaining the measured coverage.
+        let sample = if r.surface == s.surface && r.surface != lead.surface { s.color } else { r.color }
+        count += 1
+        color.r += (sample.r-color.r)/count.to_f64()
+        color.g += (sample.g-color.g)/count.to_f64()
+        color.b += (sample.b-color.b)/count.to_f64()
+    }
+    out.pixels.push(color)
+    out.counts.push(count)
+}
+
+/// Inspect the last limit exposures without repeated bilinear filtering.
+/// Set each frame's offset to the jitter actually used. A cut or resize
+/// starts a new window. Drop frames older than limit to bound input memory.
+pub fn reconstruct(stack:Vec<Frame>,limit:u64) -> Option<Reconstruction> {
+    if stack.is_empty() || limit == 0 { return .None }
+    let t = stack.len()-1
+    let w = stack[t].width
+    let h = stack[t].height
+    if w == 0 || h == 0 || w > 16384 || h > 16384 { return .None }
+    let start = t
+    while start > 0 && t-start+1 < limit && !stack[start].cut {
+        if stack[start-1].width != w || stack[start-1].height != h { break }
+        start -= 1
+    }
+    for i in start..stack.len() {
+        let at = stack[i].offset
+        if stack[i].samples.len() != w*h || !(at.x >= -0.5 && at.x < 0.5 && at.y >= -0.5 && at.y < 0.5) { return .None }
+        for s in stack[i].samples { if !valid(s) { return .None } }
+    }
+    let out = Reconstruction {width:w,height:h,pixels:Vec.with_capacity<Light>(w*h),counts:Vec.with_capacity<u64>(w*h)}
+    for y in 0..h { for x in 0..w { gather(stack,start,x,y,mut out) } }
+    .Some(move out)
+}
+
+priv fn flat(side:u64,value:f64,depth:f64,surface:u32) -> Frame {
+    .{width:side,height:side,samples:Vec.filled<Sample>(side*side,.{color:.{r:value,g:value,b:value},depth_m:depth,previous_m:depth,surface:surface})}
+}
+
+priv fn settled(side:u64,value:f64,depth:f64,surface:u32) -> History {
+    let h = no_history()
+    for _ in 0u64..4 {
+        let .Some(r) = resolve(flat(side,value,depth,surface),h,.{}) else { return no_history() }
+        h = move r.history
+    }
+    h
+}
+
+test "temporal jitter repeats, stays inside the pixel and is centred" {
+    let x = 0.0
+    let y = 0.0
+    for i in 0u64..16 {
+        let a = jitter(i,16)
+        let b = jitter(i+16,16)
+        assert a.x == b.x && a.y == b.y && a.x >= -0.5 && a.x < 0.5 && a.y >= -0.5 && a.y < 0.5
+        x += a.x/16.0
+        y += a.y/16.0
+    }
+    assert std.f64.abs(x) < 0.05 && std.f64.abs(y) < 0.05
+    assert jitter(9,0).x == 0.0
+}
+
+test "temporal samples average in linear light and confidence saturates" {
+    let h = no_history()
+    for i in 0u64..4 {
+        let .Some(r) = resolve(flat(3,if i%2 == 0 { 0.0 } else { 1.0 },5.0,1),h,.{max_frames:4,clamp:false}) else { assert false; return }
+        h = move r.history
+        assert h.pixels[4].confidence == (i+1).to_f64()/4.0
+    }
+    assert std.f64.abs(h.pixels[4].color.r-0.5) < 0.000001
+    let .Some(r) = resolve(flat(3,1.0,5.0,1),h,.{max_frames:4,clamp:false}) else { assert false; return }
+    assert r.history.pixels[4].frames == 4.0 && r.tally.reused == 9
+}
+
+test "temporal history rejects cuts, resizes, surfaces and depth changes" {
+    let h = settled(4,0.2,5.0,1)
+    let cut = flat(4,0.8,5.0,1)
+    cut.cut = true
+    let .Some(a) = resolve(cut,h,.{}) else { assert false; return }
+    let .Some(b) = resolve(flat(5,0.8,5.0,1),h,.{}) else { assert false; return }
+    let .Some(c) = resolve(flat(4,0.8,5.0,2),h,.{clamp:false}) else { assert false; return }
+    let .Some(d) = resolve(flat(4,0.8,6.0,1),h,.{clamp:false}) else { assert false; return }
+    assert a.tally.cut == 16 && b.tally.resized == 25 && c.tally.disoccluded == 16 && d.tally.disoccluded == 16
+    for r in [a.history.pixels[5],b.history.pixels[5],c.history.pixels[5],d.history.pixels[5]] {
+        assert r.color.r == 0.8 && r.frames == 1.0
+    }
+    // The same surface may approach the camera when its old depth is supplied.
+    let near = flat(4,0.8,6.0,1)
+    for i in 0u64..16 { near.samples[i].previous_m = 5.0 }
+    let .Some(e) = resolve(near,h,.{clamp:false}) else { assert false; return }
+    assert e.tally.reused == 16
+}
+
+test "temporal history rejects transparency, bad motion and offscreen sources" {
+    let h = settled(4,0.2,5.0,1)
+    let f = flat(4,0.8,5.0,1)
+    for i in 0u64..16 { f.samples[i].opacity = 0.5 }
+    let .Some(glass) = resolve(f,h,.{}) else { assert false; return }
+    assert glass.tally.transparent == 16
+    // Blended colour must not survive after the glass moves away.
+    let .Some(after) = resolve(flat(4,0.2,5.0,1),glass.history,.{clamp:false}) else { assert false; return }
+    assert after.tally.disoccluded == 16 && after.history.pixels[5].color.r == 0.2
+    let m = flat(4,0.8,5.0,1)
+    for i in 0u64..16 { m.samples[i].motion_valid = false }
+    let .Some(bad) = resolve(m,h,.{}) else { assert false; return }
+    for i in 0u64..16 { m.samples[i].motion_valid = true; m.samples[i].motion_x = 0.0/0.0 }
+    let .Some(nan) = resolve(m,h,.{}) else { assert false; return }
+    for i in 0u64..16 { m.samples[i].motion_x = 9.0 }
+    let .Some(off) = resolve(m,h,.{}) else { assert false; return }
+    assert bad.tally.bad_motion == 16 && nan.tally.bad_motion == 16 && off.tally.offscreen == 16
+}
+
+test "temporal reprojection follows motion and the clamp removes stale light" {
+    let f = flat(8,0.0,5.0,1)
+    for i in 0u64..64 { f.samples[i].color.r = (i%8).to_f64()/8.0 }
+    let .Some(first) = resolve(f,no_history(),.{}) else { assert false; return }
+    // Everything moves right by two and a half pixels.
+    for i in 0u64..64 { f.samples[i].color.r = 0.0; f.samples[i].motion_x = 2.5 }
+    let .Some(next) = resolve(f,first.history,.{clamp:false}) else { assert false; return }
+    assert std.f64.abs(next.history.pixels[8*3+6].color.r-0.5*3.5/8.0) < 0.000001
+    let .Some(clean) = resolve(f,first.history,.{}) else { assert false; return }
+    assert clean.outcomes[8*3+6] == Outcome.Clamped && clean.history.pixels[8*3+6].color.r == 0.0
+}
+
+test "temporal hold keeps a missed thin post for exactly one frame" {
+    let bare = flat(5,0.8,10.0,1)
+    let post = flat(5,0.8,10.0,1)
+    for y in 0u64..5 { post.samples[y*5+2] = .{color:.{},depth_m:4.0,previous_m:4.0,surface:2} }
+    let h = no_history()
+    for _ in 0u64..4 {
+        let .Some(r) = resolve(post,h,.{}) else { assert false; return }
+        h = move r.history
+    }
+    let .Some(plain) = resolve(bare,h,.{hold:false}) else { assert false; return }
+    assert plain.outcomes[12] == Outcome.Clamped && plain.history.pixels[12].color.r == 0.8
+    let .Some(kept) = resolve(bare,h,.{}) else { assert false; return }
+    assert kept.outcomes[12] == Outcome.Reused && std.f64.abs(kept.history.pixels[12].color.r-0.16) < 0.000001
+    let .Some(gone) = resolve(bare,kept.history,.{}) else { assert false; return }
+    assert gone.outcomes[12] == Outcome.Clamped && gone.history.pixels[12].color.r == 0.8
+}
+
+test "temporal resolve can reject neighbouring identities and cannot borrow valid motion for a bad pixel" {
+    let post = flat(3,0.8,10.0,1)
+    post.samples[4] = .{color:.{},depth_m:4.0,previous_m:4.0,surface:2}
+    let .Some(a) = resolve(post,no_history(),.{}) else { assert false; return }
+    let wall = flat(3,0.8,10.0,1)
+    let .Some(b) = resolve(wall,a.history,.{exact_surface:true}) else { assert false; return }
+    assert b.outcomes[4] == Outcome.Disoccluded && b.history.pixels[4].color.r == 0.8 && b.tally.reused == 8
+    post.samples[3].motion_valid = false
+    post.samples[5].previous_m = 0.0
+    let .Some(c) = resolve(post,a.history,.{}) else { assert false; return }
+    assert c.tally.bad_motion == 2 && c.outcomes[4] == Outcome.Reused
+    assert c.history.pixels[3].front is .None && c.history.pixels[5].front is .None
+}
+
+test "temporal window follows vertical motion with the recorded jitter in all three channels" {
+    let frames:Vec<Frame> = []
+    let first = flat(3,0.0,5.0,1)
+    first.offset.y = 0.25
+    first.samples[1].color = .{r:0.5,g:0.25,b:1.0}
+    frames.push(move first)
+    let second = flat(3,0.0,5.0,1)
+    for i in 0u64..9 { second.samples[i].motion_y = 0.375 }
+    frames.push(move second)
+    let .Some(r) = reconstruct(frames,16) else { assert false; return }
+    assert r.counts[1] == 1 && r.counts[4] == 2
+    assert r.pixels[4].r == 0.25 && r.pixels[4].g == 0.125 && r.pixels[4].b == 0.5
+    let .Some(one) = reconstruct(frames,1) else { assert false; return }
+    assert one.counts[4] == 1 && one.pixels[4].r == 0.0
+    frames[1].offset.x = 0.5
+    assert reconstruct(frames,4) is .None
+    assert reconstruct(frames,0) is .None && reconstruct([],16) is .None
+}
+
+test "temporal window starts fresh after cuts, resizes and disocclusion" {
+    let frames:Vec<Frame> = []
+    frames.push(flat(2,0.0,4.0,1))
+    frames.push(flat(3,0.8,4.0,1))
+    let .Some(a) = reconstruct(frames,16) else { assert false; return }
+    assert a.width == 3 && a.height == 3 && a.counts[4] == 1
+    frames.push(flat(3,0.4,4.0,1))
+    frames[2].cut = true
+    frames.push(flat(3,0.0,4.0,1))
+    frames[3].samples[0].opacity = 0.5
+    frames[3].samples[1].motion_valid = false
+    frames[3].samples[2].motion_x = 1.0/0.0
+    let .Some(b) = reconstruct(frames,16) else { assert false; return }
+    assert b.counts[0] == 1 && b.counts[1] == 1 && b.counts[2] == 1
+    assert b.counts[4] == 2 && b.pixels[4].r == 0.2
+    frames.push(flat(3,0.9,12.0,2))
+    let .Some(c) = reconstruct(frames,16) else { assert false; return }
+    assert c.counts[4] == 1 && c.pixels[4].r == 0.9
+    frames.push(flat(3,0.1,2.0,3))
+    let .Some(d) = reconstruct(frames,16) else { assert false; return }
+    assert d.counts[4] == 1 && d.pixels[4].r == 0.1
+}
+
+test "temporal resolve refuses malformed frames, history and policies" {
+    let f = flat(2,0.5,5.0,1)
+    assert resolve(f,no_history(),.{max_frames:0}) is .None
+    assert resolve(f,no_history(),.{depth_tolerance:-1.0}) is .None
+    assert resolve(f,.{width:2,height:2,pixels:[]},.{}) is .None
+    f.samples[0].color.g = 1.0/0.0
+    assert resolve(f,no_history(),.{}) is .None
+    f.samples[0].color.g = 0.5
+    f.samples[0].depth_m = 0.0
+    assert resolve(f,no_history(),.{}) is .None
+    f.width = 3
+    assert resolve(f,no_history(),.{}) is .None
+}

@@ -82,6 +82,19 @@ These historical timings include waits and pacing. They cannot measure input lat
 
 For a different game, call [`rakt.timing.pacing`](../engine/pacing.blood) offline with a slice of positive microsecond intervals, integer Hz from 1 to 1,000,000 and an allowance from zero to the sample count. Separate discontinuous segments first. The function returns `.None` for missing or invalid evidence. It sorts a copy and returns one-based positions in the original sequence. See the [Prism regression](../examples/consumer/prism/pacing.blood) for a one-frame hitch that leaves p99 unchanged.
 
+### Find clusters of late frames
+
+Append a window length in frames to apply the allowance to **every** overlapping window. The original three arguments still check the whole route.
+
+```sh
+./rakt pace docs/evidence/courtyard-paced.json 30 2 30
+./rakt pace docs/evidence/courtyard-paced.json 30 3 30
+```
+
+The first check fails (exit 1). Frames 765–794 contain three late completions at frames 784, 793 and 794. Allowing three passes (exit 0). Use those frame numbers with `./rakt trace` to inspect the work and waits. The sync recording has 30 misses in frames 965–994 at the same frequency.
+
+Call `rakt.timing.rolling_pacing(intervals,hz,width,allowed)` on one continuous segment. The width must fit the recording and be positive. The allowance cannot exceed the width. The scan counts misses in linear time, retains the earliest full window with the highest count and lists its late frames in order. Both endpoints are one-based and inclusive. The CLI scans across lap boundaries because the completion clock continues. A frame window has no fixed duration.
+
 ## Inspect mesh detail
 
 Call `detail_inspect` with `{"sample":{"pose":0,"instance":5400}}`. It replays the [10,000-sphere benchmark](detail.md) from its initial camera through the requested pose so the result includes the same history as the benchmark. It leaves any running session untouched. The pose range is 0–299 and the instance range is 0–9999.
