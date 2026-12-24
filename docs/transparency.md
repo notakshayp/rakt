@@ -72,6 +72,18 @@ Unguarded bilinear leaked into 5,002 shield pixels. The guarded method recompute
 
 ## Run on Apple silicon
 
-Coordinate one graphical `blood run rakt.bench --metal` run. **Transparency on Metal** creates an isolated KilnCheck app and uploads the same opaque image and cards. The sorted and weighted methods each use a fullscreen pass. The half-size method first draws smoke to a separate texture and then performs the guarded resolve and full-resolution thin layer draw in the same command buffer.
+Coordinate one graphical `blood run rakt.bench -- --metal` run. **Transparency on Metal** creates an isolated KilnCheck app and uploads the same opaque image and cards. The sorted and weighted methods each use a fullscreen pass. The half-size method first draws smoke to a separate texture and then performs the guarded resolve and full-resolution thin layer draw in the same command buffer.
 
 Read `prism-results/kiln-gpu.json` in sorted, weighted, half order. Each method warms once then records 24 GPU timestamps. The nearest-rank p95 is the 23rd sorted duration. The interval excludes CPU simulation, upload and readback. The check compares 1,492,992 pixels to the corresponding CPU solutions with a tolerance of two codes per channel. `peak_allocated` sums Metal resource allocation sizes for the live inputs and targets. `logical_mb_s` divides the modeled traffic by elapsed GPU time, in decimal MB/s. Hardware counters would be required for physical memory bandwidth. The portable profile omits those GPU measurements.
+
+### Apple M5 comparison
+
+The [standalone desktop run](https://github.com/notakshayp/rakt/commit/f440e952a0d5e65a1ec993c77e005bb6d465d23e) on Darwin arm64 with Blood 0.0.19 used the same KilnCheck application, shader and transparency code. Across 1,492,992 pixels, all three methods stayed within one channel code of their own CPU reference. This comparison checks implementation agreement. See the moving edge controls above for differences between methods.
+
+| Method | GPU p95 µs | Peak allocation B | Logical traffic B | Modeled MB/s |
+| --- | ---: | ---: | ---: | ---: |
+| Sorted | 1,203 | 573,568 | 1,031,159,808 | 116,912 |
+| Weighted | 941 | 573,568 | 1,031,159,808 | 245,456 |
+| Half smoke | 483 | 671,872 | 867,472,360 | 167,079 |
+
+The [24 GPU times per method](evidence/kiln-m5.json) exclude upload and readback. Each method uploaded 8,012,544 B. Half-size smoke cut GPU p95 on this fixture at a cost of 98,304 B more peak allocation. Modeled traffic counts logical accesses including cache hits. Physical DRAM bandwidth was unavailable.
