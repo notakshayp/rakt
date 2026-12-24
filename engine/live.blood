@@ -1,0 +1,199 @@
+namespace rakt.live
+
+/// One trusted host multiplexes logical clients. A peer number is a routing
+/// handle for that host, never an authentication credential.
+pub struct Access {
+    serial:u64 = 0
+    peers:Vec<u64> = []
+    writer:u64 = 0
+    held:u64 = 0
+    records:Vec<Record> = []
+}
+
+pub fn joined(a:Access,id:u64) -> bool {
+    for peer in a.peers { if peer == id { return true } }
+    false
+}
+
+pub fn owner(a:Access) -> u64 { a.writer }
+pub fn held(a:Access) -> u64 { a.held }
+pub fn managed(a:Access) -> bool { a.serial != 0 }
+
+pub fn connect(mut a:Access) -> Option<u64> {
+    if a.peers.len() >= 32 || a.serial == std.u64.MAX { return .None }
+    a.serial += 1
+    a.peers.push(a.serial)
+    .Some(a.serial)
+}
+
+pub fn release_input(mut a:Access) { a.held = 0 }
+
+pub fn disconnect(mut a:Access,id:u64) -> bool {
+    if !joined(a,id) { return false }
+    if a.writer == id { a.writer = 0; a.held = 0 }
+    let next:Vec<u64> = []
+    for who in a.peers { if who != id { next.push(who) } }
+    a.peers = move next
+    true
+}
+
+pub fn claim(mut a:Access,id:u64) -> bool {
+    if a.writer != 0 || !joined(a,id) { return false }
+    a.writer = id
+    a.held = 0
+    true
+}
+
+pub fn handoff(mut a:Access,id:u64,next:u64) -> bool {
+    if id == 0 || a.writer != id || next == id || (next != 0 && !joined(a,next)) { return false }
+    a.held = 0
+    a.writer = next
+    true
+}
+
+pub fn input(mut a:Access,id:u64,mask:u64) -> bool {
+    if id == 0 || a.writer != id || mask > 65535 { return false }
+    a.held = mask
+    true
+}
+
+pub fn edit(mut a:Access,mut p:rakt.editor.Project,id:u64,expected:u64,op:rakt.editor.Action) -> str {
+    if id == 0 || id != a.writer { return "observer" }
+    let error = rakt.editor.apply(mut p,expected,op.kind,op.data)
+    if error.is_empty() {
+        a.records = []
+        if op.kind == "seek" || op.kind == "stop" || op.kind == "play" { a.held = 0 }
+    }
+    error
+}
+
+/// A readback is owned by the game and corresponds to the actual visible
+/// instance ID in one view. Zero samples means fully hidden or absent.
+@derive(Copy,std.Json)
+pub struct Sight { pub pass:u64, pub object:u32, pub pixels:u64 }
+
+pub fn visible(view:rakt.spatial.View,pass:u64,id:u32) -> Option<Sight> {
+    if id == 0 || pass == 0 || view.objects.len() != view.width*view.height { return .None }
+    let count:u64 = 0
+    for who in view.objects { if who == id { count += 1 } }
+    .Some(.{pass:pass,object:id,pixels:count})
+}
+
+@derive(Copy,std.Json)
+pub struct Cell { pub id:u64, pub active:bool }
+
+pub fn cell(w:rakt.streaming.World,x:f64,z:f64) -> Option<Cell> {
+    let i = rakt.streaming.cell(w,x,z) ?? return .None
+    .Some(.{id:i,active:rakt.streaming.active(w,i)})
+}
+
+@derive(std.Json)
+pub struct Source {
+    pub entity:u64
+    pub cell:Cell
+    pub material:rakt.surface.Local
+    pub body:Option<rakt.physics.Body> = .None
+    pub animation:Option<rakt.motion.Sample> = .None
+    pub views:Vec<Sight>
+}
+
+@derive(std.Json)
+priv struct Record {
+    revision:u64
+    frame:u64
+    source:Source
+    friction:f64
+    roughness:f64
+    strength:f64
+    flammability:f64
+}
+
+/// Called by the game after a completed frame. No transport operation can
+/// inject observations. Reject duplicate pass IDs and stale publications.
+pub fn publish(mut a:Access,p:rakt.editor.Project,c:rakt.surface.Catalog,expected:u64,move src:Source) -> bool {
+    if expected != rakt.editor.revision(p) || src.entity != src.material.instance ||
+       src.views.is_empty() || src.views.len() > 16 || rakt.editor.inspect(p,src.entity) is .None { return false }
+    let m = rakt.surface.resolve(c,src.material) ?? return false
+    for i in 0..src.views.len() {
+        let s = src.views[i]
+        if s.pass == 0 || s.object == 0 { return false }
+        for j in 0..i { if src.views[j].pass == s.pass { return false } }
+    }
+    let id = src.entity
+    let row = Record {revision:expected,frame:rakt.editor.position(p),source:move src,friction:m.friction,
+        roughness:m.roughness,strength:m.strength,flammability:m.flammability}
+    for i in 0..a.records.len() {
+        if a.records[i].source.entity == id { a.records[i] = move row; return true }
+    }
+    if a.records.len() >= 128 { return false }
+    a.records.push(move row)
+    true
+}
+
+pub fn inspect(a:Access,p:rakt.editor.Project,id:u64) -> Option<str> {
+    let entity = rakt.editor.inspect(p,id) ?? return .None
+    let detail = "null"
+    for item in a.records {
+        if item.source.entity == id && item.revision == rakt.editor.revision(p) &&
+           item.frame == rakt.editor.position(p) { detail = std.json.encode(item) }
+    }
+    .Some("{\"entity\":${std.json.encode(entity)},\"provenance\":${rakt.editor.origin(p,id)},\"frame_data\":$detail}")
+}
+
+pub fn status(a:Access) -> str {
+    "{\"clients\":${std.json.encode(a.peers)},\"writer\":${a.writer},\"held\":${a.held}}"
+}
+
+pub fn restore(mut a:Access,mut p:rakt.editor.Project,who:u64,expected:u64,raw:str) -> str {
+    if who == 0 || who != a.writer { return "observer" }
+    let reason = rakt.editor.rewind(mut p,expected,raw)
+    if reason.is_empty() { a.records = []; a.held = 0 }
+    reason
+}
+
+test "losing the writer drops held input and invalidates its handle" {
+    let a = Access {}
+    let .Some(first) = connect(mut a) else { assert false; return }
+    let .Some(second) = connect(mut a) else { assert false; return }
+    assert !input(mut a,first,4) && claim(mut a,first) && !claim(mut a,second)
+    assert input(mut a,first,3) && !handoff(mut a,second,first) && held(a) == 3
+    assert handoff(mut a,first,second) && held(a) == 0 && input(mut a,second,8)
+    assert disconnect(mut a,second) && owner(a) == 0 && held(a) == 0
+    assert !claim(mut a,second) && !input(mut a,second,1)
+    assert claim(mut a,first) && !input(mut a,first,65536)
+}
+
+/// The outer transport validates session revisions and request IDs. Native
+/// callers supply their own project revision and map the peer to a connection.
+pub fn control(mut a:Access,mut p:rakt.editor.Project,expected:u64,cmd:std.json.Value) -> Result<u64,str> {
+    if rakt.editor.revision(p) != expected { return .Err("stale_revision") }
+    if !cmd.is_object() { return .Err("command") }
+    let op = (cmd.get("op") ?? .Null).as_str() ?? return .Err("operation")
+    if op == "join" && cmd.len() == 1 {
+        let assigned = connect(mut a) ?? return .Err("capacity")
+        return .Ok(assigned)
+    }
+    let who = (cmd.get("client") ?? .Null).as_u64() ?? return .Err("client")
+    if !joined(a,who) { return .Err("disconnected") }
+    if op == "leave" && cmd.len() == 2 {
+        if !disconnect(mut a,who) { return .Err("disconnected") }
+    } else if op == "claim" && cmd.len() == 2 {
+        if !claim(mut a,who) { return .Err("busy") }
+    } else if op == "handoff" && cmd.len() == 3 {
+        let target = (cmd.get("target") ?? .Null).as_u64() ?? return .Err("target")
+        if !handoff(mut a,who,target) { return .Err("handoff") }
+    } else if op == "input" && cmd.len() == 3 {
+        let mask = (cmd.get("mask") ?? .Null).as_u64() ?? return .Err("mask")
+        if !input(mut a,who,mask) { return .Err("input") }
+    } else if op == "edit" && cmd.len() == 3 {
+        let action = rakt.editor.parse_action(cmd.get("change") ?? .Null) ?? return .Err("invalid_change")
+        let error = edit(mut a,mut p,who,expected,action)
+        if !error.is_empty() { return .Err(move error) }
+    } else if op == "rewind" && cmd.len() == 3 {
+        let raw = (cmd.get("snapshot") ?? .Null).as_str() ?? return .Err("snapshot")
+        if raw.len() > 28672 { return .Err("use_native_slot") }
+        let error = restore(mut a,mut p,who,expected,raw)
+        if !error.is_empty() { return .Err(move error) }
+    } else { return .Err("command") }
+    .Ok(who)
+}

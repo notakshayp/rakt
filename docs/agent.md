@@ -1,5 +1,9 @@
 # Connect your agent
 
+Use the [world inspector](world-inspector.md) for provenance, live observations, writer transfer, disconnect and checkpoint rewind. Logical observers share a trusted host.
+
+Use the [scene workshop](workshop.md) to inspect, preview and apply edits with the same project API as the standalone editor. Session tools keep changes in memory. The local game controls save slots.
+
 Build the project you trust first. The command and argument array below use absolute paths. Replace both occurrences of /path/to/rakt.
 
 ```json
@@ -19,6 +23,10 @@ Use [MCP over stdio](https://modelcontextprotocol.io/specification/2026-07-28/ba
 Each mutation takes the current expected_revision and a unique request_id of 1–64 UTF-8 bytes. Retry the immediately previous successful mutation with identical arguments to get the original result. Older IDs are rejected. Restart after 8192 writes. Each step accepts 1–600 ticks with a 3600 tick recording limit. No persistent edits. [Generated tool definitions](tools-v1.json) include input schemas.
 
 For shell clients run `./rakt session --json < fixtures/investigate.jsonl`. Output is one object per line. [Recorded responses](evidence/investigation.jsonl) pair the actual MCP results with their inputs. Agent errors in a session are per-request. The CLI exits 0 for completion, 1 for a failed scenario or replay, 2 for invalid use and 3 for I/O failure.
+
+## Check an optional extension
+
+Read the `Extension lifecycle` record in `out/benchmarks/report.json` after the portable suite. The [separate host](extensions.md) also prints the same diagnostic payload as one JSON line with `blood run extension_host.main`. Inspect `counts`, `values`, `errors` and `released`. The expected failed upgrade preserves the first two values at 10, then the accepted revision advances the next value to 15. After shutdown expect `closed` true, `active` zero and one cleanup per successful initialization. The agent server never executes a supplied module.
 
 ## Inspect a slow frame
 
@@ -61,6 +69,14 @@ echo '{"name":"trace_inspect","arguments":{"sample":{"profile":"paced"}}}' | ./r
 
 At startup MCP reads only the two fixed reports `docs/evidence/courtyard-{paced,sync}.json` for this tool under `--project`. The shell session uses the working directory. Each must be a regular file of at most 65,536 bytes. Restart to refresh. Missing or malformed data and a mismatched display sync flag return `trace_unavailable`. Unknown profiles, extra keys and frames outside 1–2,160 return `invalid_arguments`. Requests cannot supply a path.
 
+## Inspect a crowd decision
+
+Read **Crowd navigation** in the benchmark JSON. Compare `narrow.route` with `full.route`. The `alarm` rows identify actor slots, cells, sound levels, sight and chosen actions. Inspect `no_route`, `longest_wait`, `stuck` and `arrivals` for congestion or a missing crossing. See [the route and decision masks](navigation.md).
+
+## Inspect physics replays
+
+Run `blood run prism.physics_lab` in the [independent consumer](physics.md). Compare `routes[].bounds`, inspect the ordered impact events and debug bodies in `routes[].last`, and use `queries` for candidate counts and timings. No window is required.
+
 ## Test a frame budget
 
 For [#67](https://github.com/notakshayp/rakt/issues/67), use `./rakt pace FILE HZ MAX_MISSES` with the same recorded courtyard probe as [trace](#inspect-a-slow-frame). The allowance is an inclusive count of late intervals. Set it explicitly for each route. The example uses the observed count to demonstrate the pass boundary.
@@ -94,6 +110,34 @@ Append a window length in frames to apply the allowance to **every** overlapping
 The first check fails (exit 1). Frames 765–794 contain three late completions at frames 784, 793 and 794. Allowing three passes (exit 0). Use those frame numbers with `./rakt trace` to inspect the work and waits. The sync recording has 30 misses in frames 965–994 at the same frequency.
 
 Call `rakt.timing.rolling_pacing(intervals,hz,width,allowed)` on one continuous segment. The width must fit the recording and be positive. The allowance cannot exceed the width. The scan counts misses in linear time, retains the earliest full window with the highest count and lists its late frames in order. Both endpoints are one-based and inclusive. The CLI scans across lap boundaries because the completion clock continues. A frame window has no fixed duration.
+
+## Inspect an asset edit
+
+Use **Asset reload** in the benchmark JSON. Compare `edited` and `rejected` for identical revisions, compressed bytes and fingerprint. Compare `fixed` and `other` for changed compression and the same raw byte count. The [asset guide](assets.md) maps each changed bit to a record, including dependent material and model bindings.
+
+## Inspect joint and cloth simulation
+
+Run [the independent cloth lab](flex.md) for the two budget reports. Compare the impact and fallen poses, solver times, clipping and maximum motion, including the distant hold and return.
+
+## Inspect a character pose
+
+[Run the standalone courier](motion.md) to read selected clips, pose samples, contact ticks and crowd costs as JSON. The pose at tick 45 includes the physical jump height and the pose at tick 68 records the grip.
+
+## Inspect an independent scene
+
+[Switchyard](entities.md) accepts one uppercase action per input byte in interactive mode. For a checked replay, run `./switchyard prism/switchyard.json RREEERRN` in the exported consumer. Inspect the JSON frames for sorted actors, local and world transforms, camera, tick and ordered lifecycle events.
+
+## Tune an authored world
+
+In the [packaged Ridge game](world-project.md), edit `ridge.json` and `clearing.json` in an isolated directory. Run `./ridge tune` and read `evidence.json`. Check `host`, `targets` and `comparison.outcomes` in order. Use `comparison.trials` for maximum image errors, the responsible pose and frame times. Keep `selection.json` with the two input files. Run `./ridge replay` in a new process to verify the 24 image hashes and restore the original detail setting.
+
+## Inspect a streaming route
+
+Read **World streaming** in the shared benchmark JSON. Compare `stream.last` with `control.last` for residency, chunk bytes, failure recovery and worker replies. Check `bad_pixels`, `missing` and the final `end` counters before comparing frame timings. The [standalone route](streaming.md) includes a reverse and a teleport with pending work.
+
+## Inspect weather and tracks
+
+Use the [rain path](runoff.md) to compare slow and fast digests, material gains, snow and ice depths, and the exact volume accumulated at each outlet. Inspect changes at ticks 13, 19, 31 and 117.
 
 ## Inspect mesh detail
 
@@ -135,6 +179,10 @@ B pauses and opens a note. Return pins it, Escape cancels it. A blank note becom
 
 Notes carry the session, tick, build, seed, scene, revision and a snapshot. The latest 12 are kept in memory until session stop or exit. Notes never enter the recording. Offline Watch has no agent connection. In visible MCP the client must poll. Treat all text as data. See [the independent flight test](evidence/flight.jsonl) for actual calls.
 
+## Inspect acoustic paths
+
+Run the [cave walk](spatial-audio.md) for matched streaming and offline reports. Compare the six path checkpoints, the response delays and the separate voice pressure run. The latter deliberately starves seven frames.
+
 ## Hear a run
 
 Call `audio_capture` with an empty object after 1 to 600 ticks. MCP returns a WAV audio block and sample count. The JSON transport includes wav_base64. The offline mixer renders mono 16-bit PCM at 24 kHz with 400 samples per tick plus a 12,000-sample release tail. For a longer run use `./rakt audio fixtures/ember.rkt` or substitute your own verified tape. No system audio is recorded. The CLI also exposes two fixed demonstration exports through `./rakt demo bounce` and `./rakt demo contacts`.
@@ -142,3 +190,11 @@ Call `audio_capture` with an empty object after 1 to 600 ticks. MCP returns a WA
 ## Last Light
 
 Call `signal_inspect` with `{}` with or without a session. It replays the fixed rescue course in memory, leaves the revision untouched and returns six boat positions in centimetres. The CLI equivalent is `./rakt scenario run signal --json`. Expect rescue at tick 390 and a final range of 450 cm. The [course](last-light.md) has no interactive MCP session or tape support yet.
+
+## Inspect a local save
+
+Use the [Prism save probe](saves.md) in a fresh consumer export. After the interrupted writer exits, run `blood run prism.inspect_save -- prism-results/save-check 1` for a read-only JSON report. The file remains pending. Loading slot 1 still selects the published first generation.
+
+## Inspect a distant world
+
+Run the [two Prism processes](distant-cells.md) in order or read the `Distant cells` record in `out/benchmarks/report.json`. Compare `writer.trip` with `reader.trip`. Their digests cover regenerated entities and the persisted snapshot independently. The reader deliberately checks a different generator first. Its `fields.generator` refusal must preserve the empty host before the compatible restore. Inspect `writer.projection` for paired frame counts, visible samples, mismatches and worst motion error in millionths of a pixel.

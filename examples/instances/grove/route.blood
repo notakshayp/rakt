@@ -1,0 +1,94 @@
+namespace grove
+
+@derive(std.Json)
+priv struct Cpu {
+    instances:u64
+    mesh_bytes:u64 = 0
+    initial_bytes:u64 = 0
+    edit_bytes:u64 = 0
+    ranges:u64 = 0
+    overflow:u64 = 0
+    selection_bytes:u64 = 0
+    direct_draws:u64 = 0
+    unbatched_draws:u64 = 0
+    selection_p95_ns:u64 = 0
+    frame_p95_ns:u64 = 0
+    peak_rss:u64 = 0
+    gpu_us:Option<u64> = .None
+    visible:Vec<u64> = []
+    checksums:Vec<u32> = []
+}
+
+priv fn cpu_run(n:u64) -> str needs { std.sys.Clock,std.sys.Fs } {
+    let .Ok(pool) = rakt.instances.open_pool(n) else { return "capacity" }
+    if !plant(mut pool,n) { return "plant" }
+    let meshes = shapes()
+    if !rakt.instances.valid_tiers(meshes.view_of()) { return "tiers" }
+    let stats = Cpu {instances:n}
+    for mesh in meshes { stats.mesh_bytes += mesh.vertices.len()+mesh.indices.len() }
+    let initial = rakt.instances.changes(pool,false)
+    let rows = initial.data
+    stats.initial_bytes = rows.len()
+    stats.overflow = rakt.instances.stats(pool).overflow
+    if stats.initial_bytes != n*48 || initial.ranges.len() != 1 ||
+       !rakt.instances.acknowledge(mut pool,initial.revision) { return "initial" }
+    let frames:Vec<u64> = []
+    let picks:Vec<u64> = []
+    for frame in 0u64..36 {
+        let start = std.sys.Clock.now()
+        if frame == 18 {
+            if !edit(mut pool,n) { return "edit" }
+            let delta = rakt.instances.changes(pool,false)
+            stats.edit_bytes = delta.data.len()
+            stats.ranges = delta.ranges.len()
+            let data = delta.data.view_of()
+            for r in delta.ranges {
+                for i in 0..r.length { rows.set(r.destination+i,data[r.source+i]) }
+            }
+            if !rakt.instances.acknowledge(mut pool,delta.revision) { return "ack" }
+        }
+        if rakt.instances.stats(pool).pending_bytes != 0 { return "pending" }
+        let view = lens(frame%3)
+        let before = std.sys.Clock.now()
+        let .Ok(prepared) = rakt.instances.prepare(view,.{}) else { return "view" }
+        let selected = rakt.instances.select(pool,prepared)
+        let ids = rakt.instances.direct(selected)
+        picks.push(std.sys.Clock.now()-before)
+        let .Ok(image) = rakt.instances.raster(view,meshes.view_of(),rows.view_of(),ids.view_of())
+            else { return "raster" }
+        frames.push(std.sys.Clock.now()-start)
+        stats.direct_draws += selected.draws
+        stats.unbatched_draws += selected.visible
+        stats.selection_bytes += ids.len()
+        if frame%18 < 3 {
+            if !oracle(pool,view,selected) { return "identity_$frame" }
+            stats.visible.push(selected.visible)
+            stats.checksums.push(std.hash.crc32(ids.view_of()))
+        }
+        if frame == 18 {
+            let full = rakt.instances.changes(pool,true)
+            if full.data.view_of() != rows.view_of() { return "stale_edit" }
+            let png = rakt.spatial.png(image)
+            std.sys.Fs.write_atomic("grove-$n.png",png) ?? return "image"
+        }
+    }
+    if stats.edit_bytes != (if n == 1 { 48u64 } else { 144u64 }) ||
+       stats.ranges != (if n == 1 { 1u64 } else { 2u64 }) || stats.direct_draws > 108 ||
+       stats.visible[0] == 0 || stats.unbatched_draws == 0 { return "diagnostics" }
+    stats.selection_p95_ns = rank95(picks.view_of())
+    stats.frame_p95_ns = rank95(frames.view_of())
+    stats.peak_rss = std.perf.peak_rss_bytes() ?? 0
+    "{\"ok\":true,\"frames\":36,\"cpu\":${std.json.encode(stats)}}"
+}
+
+pub fn route() -> u8 needs { std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Stdio } {
+    provide { std.sys.Clock.Live,std.sys.SystemEnv,std.sys.SystemFs,std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let n = std.num.parse_u64(args[0]) ?? return 2
+        if n != 1 && n != 1000 && n != 100000 { return 2 }
+        let report = cpu_run(n)
+        std.sys.Stdio.write_out("$report\n") ?? return 3
+        if report.starts_with("{") { 0 } else { 1 }
+    }
+}

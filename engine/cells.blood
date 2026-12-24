@@ -1,0 +1,247 @@
+namespace rakt.cells
+
+/// Signed 31-bit cells on the ground plane. Local offsets are integer
+/// micrometres, with X and Z canonical in [0, SIDE). Y is signed altitude.
+pub const SIDE:i64 = 256000000
+pub const LIMIT:i64 = 1073741824
+
+@derive(Copy,Eq,std.Json)
+pub struct Cell { pub x:i64, pub z:i64 }
+
+@derive(Copy,Eq,std.Json)
+pub struct Position {
+    pub cell:Cell
+    pub x:i64 = 0
+    pub y:i64 = 0
+    pub z:i64 = 0
+}
+
+pub fn key(c:Cell) -> Option<u64> {
+    if c.x < -LIMIT || c.x >= LIMIT || c.z < -LIMIT || c.z >= LIMIT { return .None }
+    .Some((c.x+LIMIT).to_u64()*2147483648+(c.z+LIMIT).to_u64())
+}
+
+pub fn decode(id:u64) -> Option<Cell> {
+    if id >= 4611686018427387904 { return .None }
+    .Some(.{x:(id/2147483648).to_i64()-LIMIT,z:(id%2147483648).to_i64()-LIMIT})
+}
+
+pub fn valid(p:Position) -> bool {
+    key(p.cell) is .Some(_) && p.x >= 0 && p.x < SIDE && p.z >= 0 && p.z < SIDE &&
+        p.y >= -1000000000000 && p.y <= 1000000000000
+}
+
+/// One local movement can cross either edge of each horizontal axis.
+/// Teleport by constructing a new canonical Position. Never wrap at bounds.
+pub fn offset(p:Position,dx:i64,dy:i64,dz:i64) -> Option<Position> {
+    if !valid(p) || dx < -SIDE || dx > SIDE || dy < -SIDE || dy > SIDE || dz < -SIDE || dz > SIDE { return .None }
+    let q = p
+    q.x += dx
+    q.y += dy
+    q.z += dz
+    if q.x < 0 { q.x += SIDE; q.cell.x -= 1 }
+    if q.z < 0 { q.z += SIDE; q.cell.z -= 1 }
+    if q.x >= SIDE { q.x -= SIDE; q.cell.x += 1 }
+    if q.z >= SIDE { q.z -= SIDE; q.cell.z += 1 }
+    if !valid(q) { return .None }
+    .Some(q)
+}
+
+/// Subtract in integers before converting to metres. Even opposite limits
+/// differ by less than 2^60 micrometres. Use a zero local camera eye.
+pub fn relative(point:Position,eye:Position) -> Option<rakt.spatial.Point> {
+    if !valid(point) || !valid(eye) { return .None }
+    let x = (point.cell.x-eye.cell.x)*SIDE+point.x-eye.x
+    let z = (point.cell.z-eye.cell.z)*SIDE+point.z-eye.z
+    .Some(rakt.spatial.v(x.to_f64()/1000000.0,(point.y-eye.y).to_f64()/1000000.0,z.to_f64()/1000000.0))
+}
+
+@derive(Copy)
+pub struct Generator {
+    pub seed:u64
+    pub version:u64
+    pub per_cell:u64
+}
+
+@derive(Copy,Eq)
+pub enum Channel { Authored, Harvested, Simulated }
+
+/// Generated local data belong to the game. A stable ordinal is independent
+/// of visit order. Do not renumber entities without changing the generator.
+@derive(Copy,std.Json)
+pub struct Spawn {
+    pub x:i64
+    pub y:i64
+    pub z:i64
+    pub value:i64
+    pub simulated:i64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct Entity {
+    pub reference:rakt.saves.Reference
+    pub position:Position
+    pub value:i64
+    pub harvested:bool = false
+    pub simulated:i64
+}
+
+priv fn supported(g:Generator) -> bool {
+    g.version > 0 && g.version <= 4294967295 && g.per_cell > 0 && g.per_cell <= 1024 &&
+        g.seed < 4611686018427387904
+}
+
+priv fn salt(g:Generator,id:u64) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(24)
+    b.push_u64_le(id)
+    b.push_u64_le(g.version)
+    b.push_u64_le(g.per_cell)
+    std.hash.xxh64(b.view_of(),g.seed)&0x3fffffffffffffff
+}
+
+pub fn reference(g:Generator,c:Cell,ordinal:u64) -> Option<rakt.saves.Reference> {
+    let id = key(c) ?? return .None
+    if !supported(g) || ordinal == 0 || ordinal > g.per_cell { return .None }
+    .Some(.{cell:id,entity:ordinal,incarnation:g.version})
+}
+
+pub fn initial(g:Generator,c:Cell) -> Option<rakt.saves.State> {
+    if !supported(g) { return .None }
+    let id = key(c) ?? return .None
+    .Some(.{schema:1,content:"cells-v1",tick:0,seed:g.seed,cell:id,target:.None,references:[],changes:[],
+        fields:[.{name:"generator",value:"${g.version}"},.{name:"density",value:"${g.per_cell}"}]})
+}
+
+priv fn header(g:Generator,s:rakt.saves.State) -> str {
+    if !supported(g) { return "generator" }
+    if s.schema != 1 { return "schema" }
+    if s.content != "cells-v1" { return "content" }
+    if s.seed != g.seed { return "seed" }
+    if (rakt.saves.value(s,"generator") ?? "") != "${g.version}" { return "fields.generator" }
+    if (rakt.saves.value(s,"density") ?? "") != "${g.per_cell}" { return "fields.density" }
+    if decode(s.cell) is .None { return "cell" }
+    if s.target is .Some(t) && decode(t) is .None { return "target" }
+    ""
+}
+
+priv fn valid_ref(g:Generator,r:rakt.saves.Reference) -> bool {
+    decode(r.cell) is .Some(_) && r.entity > 0 && r.entity <= g.per_cell && r.incarnation == g.version
+}
+
+@derive(Copy,Eq,Hash)
+priv struct FieldKey { cell:u64, object:u64 }
+
+/// Validate decoded or imported data once before publication. A mismatched
+/// generator cannot reinterpret an old ordinal or a cell's random sequence.
+pub fn issue(g:Generator,s:rakt.saves.State) -> str {
+    let common = rakt.saves.issue(s)
+    if !common.is_empty() { return common }
+    let why = header(g,s)
+    if !why.is_empty() { return why }
+    for i in 0..s.references.len() {
+        if !valid_ref(g,s.references[i]) { return "references[$i]" }
+    }
+    let seen:Map<FieldKey,bool> = Map.new()
+    for i in 0..s.changes.len() {
+        let row = s.changes[i]
+        if decode(row.cell) is .None { return "changes[$i].cell" }
+        if row.seed != salt(g,row.cell) { return "changes[$i].seed" }
+        if row.object == 0 || row.object > g.per_cell*3 { return "changes[$i].object" }
+        if row.object%3 == 2 && row.value != 0 && row.value != 1 { return "changes[$i].harvest" }
+        let field = FieldKey {cell:row.cell,object:row.object}
+        if seen.lookup(field) is .Some(_) { return "changes[$i].duplicate" }
+        seen.insert(field,true)
+    }
+    ""
+}
+
+pub fn restore(mut live:rakt.saves.State,g:Generator,file:rakt.saves.Candidate) -> str {
+    let contract = rakt.saves.Contract {schema:1,content:"cells-v1",seed:g.seed,required:["generator","density"]}
+    rakt.saves.restore(mut live,file,contract,issue(g,file.state))
+}
+
+/// Last assignment wins. The compact change key is a one-based ordinal
+/// and a channel. Revisiting an untouched cell adds no rows.
+pub fn assign(mut s:rakt.saves.State,g:Generator,r:rakt.saves.Reference,channel:Channel,value:i64) -> str {
+    let why = header(g,s)
+    if !why.is_empty() { return why }
+    if !valid_ref(g,r) { return "reference" }
+    if channel is .Harvested && value != 0 && value != 1 { return "harvest" }
+    let tag:u64 = match channel {
+        .Authored => 1
+        .Harvested => 2
+        .Simulated => 3
+    }
+    let object = (r.entity-1)*3+tag
+    for i in 0..s.changes.len() {
+        if s.changes[i].cell == r.cell && s.changes[i].object == object {
+            s.changes[i].value = value
+            return ""
+        }
+    }
+    if s.changes.len() >= 4096 { return "changes" }
+    s.changes.push(.{cell:r.cell,seed:salt(g,r.cell),object:object,value:value})
+    ""
+}
+
+/// Regenerate one requested cell, then overlay the already validated
+/// journal. The game owns the returned cell and its residency policy.
+pub fn regenerate(g:Generator,s:rakt.saves.State,c:Cell,
+                  spawn:|u64,u64| -> Spawn from {spawn}) -> Result<Vec<Entity>,str> {
+    let why = header(g,s)
+    if !why.is_empty() { return .Err(move why) }
+    let .Some(id) = key(c) else { return .Err("coordinate") }
+    let seed = salt(g,id)
+    let objects = Vec.with_capacity<Entity>(g.per_cell)
+    for i in 1u64..g.per_cell+1 {
+        let input = std.bytes.Bytes.with_capacity(8)
+        input.push_u64_le(i)
+        let item = spawn(i,std.hash.xxh64(input.view_of(),seed))
+        let location = Position {cell:c,x:item.x,y:item.y,z:item.z}
+        if !valid(location) { return .Err("spawn_position") }
+        objects.push(.{reference:.{cell:id,entity:i,incarnation:g.version},position:location,
+            value:item.value,simulated:item.simulated})
+    }
+    for row in s.changes {
+        if row.cell != id { continue }
+        if row.seed != seed || row.object == 0 || row.object > g.per_cell*3 { return .Err("invalid_change") }
+        let i = (row.object-1)/3
+        if row.object%3 == 1 { objects[i].value = row.value }
+        else if row.object%3 == 2 {
+            if row.value != 0 && row.value != 1 { return .Err("harvest") }
+            objects[i].harvested = row.value == 1
+        } else { objects[i].simulated = row.value }
+    }
+    .Ok(move objects)
+}
+
+test "signed cell keys and micrometre motion are exact at both world limits" {
+    let lo = Cell {x:-LIMIT,z:-LIMIT}
+    let hi = Cell {x:LIMIT-1,z:LIMIT-1}
+    assert key(lo) == .Some(0) && key(hi) == .Some(4611686018427387903)
+    assert decode(0) == .Some(lo) && decode(4611686018427387903) == .Some(hi)
+    assert decode(4611686018427387904) is .None && key(.{x:LIMIT,z:0}) is .None
+    let p = Position {cell:hi}
+    let .Some(left) = offset(p,-1,0,-1) else { assert false; return }
+    assert left.x == SIDE-1 && left.z == SIDE-1 && offset(left,1,0,1) == .Some(p)
+    let .Some(v) = relative(p,left) else { assert false; return }
+    assert v.x == 0.000001 && v.z == 0.000001
+    assert offset(.{cell:lo},-1,0,0) is .None && offset(p,SIDE,0,0) is .None
+}
+
+test "changes coalesce and invalid cell journals cannot overwrite a live session" {
+    let c = Cell {x:-5,z:2}
+    let g = Generator {seed:3,version:7,per_cell:4}
+    let .Some(live) = initial(g,c) else { assert false; return }
+    let .Some(handle) = reference(g,c,1) else { assert false; return }
+    assert assign(mut live,g,handle,.Harvested,3) == "harvest"
+    assert assign(mut live,g,handle,.Authored,-2).is_empty()
+    assert assign(mut live,g,handle,.Authored,3).is_empty() && live.changes.len() == 1
+    let file = rakt.saves.Candidate {state:live.clone(),bytes:1,generation:1,recovery:.None}
+    file.state.changes[0].seed += 1
+    assert restore(mut live,g,file) == "changes[0].seed"
+    assert live.changes[0].value == 3 && issue(g,live).is_empty()
+    let row = live.changes[0]
+    live.changes.push(row)
+    assert issue(g,live) == "changes[1].duplicate"
+}

@@ -1,0 +1,113 @@
+namespace rakt.checks
+
+@derive(std.Json)
+priv struct StereoLevels { left:f64, right:f64 }
+
+@derive(std.Json)
+priv struct PathReadings {
+    from_left:StereoLevels
+    from_right:StereoLevels
+    unobstructed:StereoLevels
+    blocked:StereoLevels
+    soaked:StereoLevels
+    direct_delay:u64
+    first_reflection:u64
+    first_room_return:u64
+    direct_error:f64
+    doppler_error:f64
+    half_bus_ratio:f64
+    half_distance_ratio:f64
+    cave:rakt.acoustics.Response
+    dry:rakt.acoustics.Response
+    wet:rakt.acoustics.Response
+}
+
+priv fn acoustic_paths_ok(a:PathReadings) -> bool {
+    a.from_left.left > 0.0 && a.from_right.left > 0.0 &&
+        std.f64.abs(a.from_left.left-2.0*a.from_left.right) < 0.000001 &&
+        std.f64.abs(a.from_left.left-a.from_right.right) < 0.000001 &&
+        std.f64.abs(a.from_left.right-a.from_right.left) < 0.000001 &&
+        a.unobstructed.left > a.blocked.left && a.blocked.left > a.soaked.left && a.soaked.left > 0.0 &&
+        a.direct_delay == 280 && a.first_reflection == 505 && a.first_room_return == 1120 &&
+        a.direct_error >= 0.0 && a.direct_error < 0.0000001 && a.doppler_error >= 0.0 && a.doppler_error < 0.0000001 &&
+        std.f64.abs(a.half_bus_ratio-0.5) < 0.000001 && std.f64.abs(a.half_distance_ratio-2.0) < 0.000001 &&
+        a.cave.reflected.len() == 3 && a.cave.reflected[0].delay == a.first_reflection &&
+        a.cave.direct.delay+a.cave.zone.delay == a.first_room_return &&
+        a.dry.barriers == 1 && a.wet.barriers == 1 && a.wet.smoothing > a.dry.smoothing
+}
+
+priv fn acoustic_walk_ok(row:std.json.Value,stream:bool) -> bool {
+    let m = obj(row,"metrics")
+    let events = obj(row,"events")
+    let first = events.at(0) ?? return false
+    let last = events.at(1) ?? return false
+    let points = obj(row,"checkpoints")
+    // Integrating the radial source rate over the tick route consumes the
+    // excerpt at 60,366. Retire it after the 4,096-frame path history.
+    if num(row,"fed") != 60000 || num(row,"pull_p95_ns") == 0 || num(row,"rss_bytes") == 0 ||
+       num(row,"wall_ticks") == 0 || num(row,"inside_ticks") != 39 || num(row,"fading_ticks") != 12 ||
+       (if stream { num(row,"reads") != 149 } else { num(row,"reads") != 1 }) ||
+       num(m,"peak_buffer_bytes") != (if stream { 106496 } else { 578304 }) ||
+       num(m,"samples") != 68400 || num(m,"starts") != 1 || num(m,"underruns") != 0 ||
+       num(m,"clipped") != 0 || num(m,"dropped_events") != 0 || events.len() != 2 ||
+       num(first,"sample") != 437 || num(first,"kind") != rakt.acoustics.START ||
+       num(last,"sample") != 64462 || num(last,"kind") != rakt.acoustics.END ||
+       points.len() != 6 { return false }
+    let ticks:Vec<u64> = [4,20,83,100,117,140]
+    for i in 0..ticks.len() {
+        let at = points.at(i) ?? return false
+        let path = std.json.decode<rakt.acoustics.Response>(obj(at,"paths").encode()) ?? return false
+        let levels = std.json.decode<StereoLevels>(obj(at,"rms").encode()) ?? return false
+        if num(at,"tick") != ticks[i] { return false }
+        if i == 0 && (path.barriers != 0 || levels.right <= levels.left || levels.left <= 0.0) { return false }
+        if i == 1 && path.barriers != 1 { return false }
+        if (i == 2 || i == 4) && std.f64.abs(path.zone.weight-0.45) > 0.000001 { return false }
+        if i == 3 && (path.zone.weight != 1.0 || path.reflected.len() != 3) { return false }
+        if i == 5 && (path.zone.instance != 0 || path.barriers != 0) { return false }
+    }
+    true
+}
+
+priv fn acoustic_valid(v:std.json.Value) -> bool {
+    let a = std.json.decode<PathReadings>(obj(v,"paths").encode()) ?? return false
+    let pressure = obj(v,"pressure")
+    let target = r#"[{"id":1,"sample":17,"kind":1},{"id":1,"sample":57,"kind":3},{"id":2,"sample":57,"kind":1},{"id":3,"sample":145,"kind":4}]"#
+    let m = obj(pressure,"metrics")
+    let stream = obj(v,"stream")
+    let offline = obj(v,"offline")
+    yes(v,"ok") && yes(v,"identical") && num(v,"bytes") == 273644 && acoustic_paths_ok(a) &&
+        obj(pressure,"events").encode() == target && num(pressure,"resumed") == 263 &&
+        num(m,"underruns") == 7 && num(m,"steals") == 1 && num(m,"rejected") == 1 &&
+        acoustic_walk_ok(stream,true) && acoustic_walk_ok(offline,false) &&
+        obj(stream,"events").encode() == obj(offline,"events").encode() &&
+        obj(stream,"checkpoints").encode() == obj(offline,"checkpoints").encode()
+}
+
+priv fn acoustic_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    if output(r.src,"cp",["docs/evidence/ember.wav","examples/consumer/acoustic-source.wav"]) is .None ||
+       !build(consumer,"prism.grotto_walk","grotto") {
+        report(mut r,"Spatial mixer","fail","Missing existing effect or build failure","null")
+        return
+    }
+    let v = parse(output(consumer,"./grotto",["acoustic-source.wav","cave-walk.wav"]) ?? "")
+    let wav = std.sys.Fs.read_regular_bounded("$consumer/cave-walk.wav",273644) ?? std.bytes.Bytes.new()
+    if !acoustic_valid(v) || wav.len() != 273644 || std.hash.crc32(wav.view_of()).to_u64() != num(v,"crc32") ||
+       std.bytes.load_u16_le(wav.view_of(),22) != 2 || std.bytes.load_u32_le(wav.view_of(),24) != 24000 {
+        std.sys.Stdio.eprintln(v.encode())
+        report(mut r,"Spatial mixer","fail","Unexpected acoustic paths, pressure or walk results",v.encode())
+        return
+    }
+    let row = obj(v,"stream")
+    let a = obj(v,"paths")
+    let speed = num(row,"pull_p95_ns")
+    let rms = obj(a,"from_left").encode()
+    let wall = obj(obj(a,"blocked"),"left").encode()
+    let wet = obj(obj(a,"soaked"),"left").encode()
+    let reads = num(row,"reads")
+    let end = num(obj(row,"events").at(1) ?? .Null,"sample")
+    report(mut r,"Spatial mixer","pass","68,400 matched frames · left source $rms · wall $wall/$wet · arrivals 280/505/1120 · events 437/$end · $reads reads · 0 underruns · 106496/578304 B · p95 $speed ns",v.encode())
+}
+
+test "a stream claim needs a matched reference and observed arrivals" {
+    assert !acoustic_valid(parse(r#"{"ok":true,"identical":true}"#))
+}

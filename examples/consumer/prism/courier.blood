@@ -1,0 +1,227 @@
+namespace prism
+
+priv struct Courier {
+    graph:rakt.motion.Player
+    cadence:u64
+    mode:u64 = 0
+    left:Anchor = .{}
+    right:Anchor = .{}
+    origin:Option<rakt.spatial.Point> = .None
+    grip:Option<rakt.spatial.Point> = .None
+    first_grip:u64 = 0
+    touchdown:u64 = 0
+    markers:Vec<u64> = []
+}
+
+priv struct Anchor {
+    support:Option<rakt.motion.Support> = .None
+    previous:Option<rakt.spatial.Point> = .None
+}
+
+@derive(std.Json)
+priv struct MotionLimits {
+    evaluated:u64 = 0
+    planted:u64 = 0
+    slide_m:f64 = 0.0
+    foot_m:f64 = 0.0
+    grip_m:f64 = 0.0
+    penetration_m:f64 = 0.0
+    comparisons:u64 = 0
+    skinned:u64 = 0
+}
+
+priv struct Course {
+    animation:rakt.motion.Graph
+    rest:Vec<rakt.motion.Transform>
+    mesh:Vec<rakt.motion.Vertex>
+    terrain:Terrain
+    flight:Vec<FlightSample>
+}
+
+/// The courier has longer legs and forearms than the source performer.
+priv fn courier_course(raw:str) -> Option<Course> {
+    let data = std.json.decode<rakt.motion.Library>(raw) ?? return .None
+    let rig = data.source.clone()
+    if rig.len() != 15 { return .None }
+    rig[0].offset.y = 0.78
+    for i in [2u64,5] { rig[i].offset.y = -0.46 }
+    for i in [3u64,6] { rig[i].offset.y = -0.44 }
+    for i in [11u64,14] { rig[i].offset.y = -0.35 }
+    let .Ok(g) = rakt.motion.compile(raw,rig.view_of(),1.05) else { return .None }
+    let rest = rakt.motion.world(rig.view_of(),rakt.motion.rest(rig.view_of())) ?? return .None
+    let mesh:Vec<rakt.motion.Vertex> = []
+    // One tapered ribbon per bone, two triangles with blended shoulders.
+    for i in 1..rig.len() {
+        let a = rig[i].parent-1
+        for corner in [0u64,2,1,1,2,3] {
+            let end = corner >= 2
+            let base = if end { rest[i].p } else { rest[a].p }
+            let dx:f64 = if end { 0.025 } else { 0.04 }
+            let p = rakt.motion.plus(base,rakt.spatial.v(if corner%2 == 0 { dx } else { -dx },0.0,0.0))
+            mesh.push(.{bind:p,normal:rakt.spatial.v(0.0,0.0,1.0),a:a,b:i,weight:if end { 0.85 } else { 0.1 }})
+        }
+    }
+    let terrain = courier_ground() ?? return .None
+    let flight = courier_flight() ?? return .None
+    .Some(.{animation:move g,rest:move rest,mesh:move mesh,terrain:move terrain,flight:move flight})
+}
+
+priv fn shoe(g:rakt.motion.Graph,ground:Terrain,mut pose:rakt.motion.Pose,mut lock:Anchor,
+             chain:rakt.motion.Limb,plant:bool,sprint:bool,mut limits:MotionLimits) -> bool {
+    let bones = rakt.motion.world(g.rig.view_of(),pose) ?? return false
+    let hip = bones[chain.base].p
+    let heel = bones[chain.tip].p
+    let pole = rakt.motion.plus(hip,rakt.motion.rotate(pose.facing,rakt.spatial.v(0.0,0.0,1.0)))
+    let hit = floor_sample(ground,heel) ?? return false
+    if plant {
+        if lock.support is .None {
+            let point = rakt.motion.plus(hip,rakt.spatial.v(if sprint { 0.15 } else { 0.0 },0.0,0.0))
+            lock.support = floor_sample(ground,point)
+        }
+        let anchor = lock.support ?? return false
+        let result = rakt.motion.foot(g.rig.view_of(),mut pose,chain,anchor,pole) ?? return false
+        if result.clamped { return false }
+        let solved = rakt.motion.world(g.rig.view_of(),pose) ?? return false
+        let point = solved[chain.tip].p
+        limits.foot_m = std.num.max(limits.foot_m,rakt.motion.distance(point,anchor.point))
+        if lock.previous is .Some(prev) {
+            limits.slide_m = std.num.max(limits.slide_m,rakt.motion.distance(point,prev))
+            limits.planted += 1
+        }
+        lock.previous = .Some(point)
+    } else if heel.y < hit.point.y+0.025 {
+        hit.point.y += 0.025
+        if rakt.motion.reach(g.rig.view_of(),mut pose,chain,hit.point,pole) is .None { return false }
+    }
+    true
+}
+
+priv fn move_hand(g:rakt.motion.Graph,mut p:rakt.motion.Pose,mut actor:Courier,
+                  frame:u64,mut limits:MotionLimits) -> bool {
+    let bones = rakt.motion.world(g.rig.view_of(),p) ?? return false
+    if frame == 1 {
+        actor.origin = .Some(bones[14].p)
+        actor.grip = .Some(rakt.motion.plus(p.root,rakt.spatial.v(0.46,1.28,-0.2)))
+    }
+    let start = actor.origin ?? return false
+    let end = actor.grip ?? return false
+    let t = std.num.min(frame,8).to_f64()/8.0
+    let goal = rakt.motion.plus(start,rakt.motion.scale(rakt.spatial.minus(end,start),t))
+    let pole = rakt.motion.plus(bones[12].p,rakt.spatial.v(-0.2,-0.5,-0.35))
+    let arm = rakt.motion.Limb {base:12,middle:13,tip:14}
+    let contact = rakt.motion.reach(g.rig.view_of(),mut p,arm,goal,pole) ?? return false
+    let error = rakt.motion.distance(contact.endpoint,end)
+    if error < 0.001 && actor.first_grip == 0 { actor.first_grip = actor.graph.tick }
+    if frame >= 8 { limits.grip_m = std.num.max(limits.grip_m,error) }
+    true
+}
+
+priv fn start_courier_clip(g:rakt.motion.Graph,mut a:Courier,t:u64,mut limits:MotionLimits) -> bool {
+    if t == 13 {
+        let choice = rakt.motion.choose(g,a.graph.pose,2,rakt.spatial.v(0.0,0.0,0.1),0.0,5) ?? return false
+        if choice.clip != 2 || choice.frame != 0 || choice.comparisons != 5 { return false }
+        limits.comparisons += choice.comparisons
+        return rakt.motion.transition(g,mut a.graph,choice,3)
+    }
+    let id:u64 = if t == 1 { 1 } else if t == 37 { 3 } else if t == 55 { 4 } else if t == 61 { 5 } else { 0 }
+    id == 0 || rakt.motion.transition(g,mut a.graph,.{clip:id},3)
+}
+
+priv fn courier_tick(course:Course,mut a:Courier,t:u64,mut limits:MotionLimits,mut debug:Vec<str>,show:bool) -> bool {
+    let g = course.animation
+    if !start_courier_clip(g,mut a,t,mut limits) { return false }
+    let sample = rakt.motion.advance(g,mut a.graph,a.cadence) ?? return false
+    if sample.evaluated { limits.evaluated += 1 }
+    for code in sample.markers {
+        a.markers.push(t*100+code)
+        if code != 16 {
+            a.mode = code
+            a.left = .{}
+            a.right = .{}
+        }
+    }
+    let p = a.graph.pose.clone()
+    let root = floor_sample(course.terrain,p.root) ?? return false
+    p.root.y += root.point.y
+    let clip = sample.selection.clip
+    if clip == 2 && !rakt.motion.layer(g,mut p,6,sample.frame,0.65) { return false }
+    if clip == 3 {
+        let body = course.flight[sample.frame-1]
+        if body.contact && a.touchdown == 0 { a.touchdown = t }
+        let sim = p.clone()
+        sim.root.y = root.point.y+body.height
+        sim.local[7] = body.rotation
+        let weights = Vec.filled<f64>(g.rig.len(),0.0)
+        weights[7] = 0.5*std.f64.sin(sample.frame.to_f64()*3.141592653589793/18.0)
+        if !rakt.motion.handoff(mut p,sim,1.0,weights.view_of()) { return false }
+    }
+    let both = a.mode == 13 || a.mode == 15
+    if !shoe(g,course.terrain,mut p,mut a.left,.{base:1,middle:2,tip:3},both || a.mode == 11,clip == 2,mut limits) ||
+       !shoe(g,course.terrain,mut p,mut a.right,.{base:4,middle:5,tip:6},both || a.mode == 12,clip == 2,mut limits) { return false }
+    if clip == 5 && !move_hand(g,mut p,mut a,sample.frame,mut limits) { return false }
+    let final_pose = rakt.motion.world(g.rig.view_of(),p) ?? return false
+    for i in [3u64,6] {
+        let sole = final_pose[i].p
+        let hit = floor_sample(course.terrain,sole) ?? return false
+        limits.penetration_m = std.num.max(limits.penetration_m,hit.point.y-sole.y)
+    }
+    let vertices = rakt.motion.skin(course.rest.view_of(),final_pose.view_of(),course.mesh.view_of()) ?? return false
+    if vertices.len() != 84 { return false }
+    limits.skinned += vertices.len()
+    if show && (t == 12 || t == 36 || t == 45 || t == 54 || t == 68) {
+        debug.push("{\"sample\":${std.json.encode(sample)},\"root\":${std.json.encode(p.root)},\"joints\":${std.json.encode(final_pose)},\"vertex\":${std.json.encode(vertices[83])}}")
+    }
+    true
+}
+
+priv fn courier_trial(course:Course,n:u64) -> str needs { std.sys.Clock } {
+    let actors:Vec<Courier> = []
+    for i in 0..n {
+        let cadence:u64 = if i < 8 { 1 } else if i < 32 { 2 } else { 4 }
+        let graph = rakt.motion.player(course.animation)
+        graph.pose.root.z = i.to_f64()*1.5
+        actors.push(.{graph:move graph,cadence:cadence})
+    }
+    let costs:Vec<u64> = []
+    let limits = MotionLimits {}
+    let debug:Vec<str> = []
+    for t in 1u64..73 {
+        let start = std.sys.Clock.now()
+        for i in 0..n {
+            if !courier_tick(course,mut actors[i],t,mut limits,mut debug,false) { return "tick_$t-$i" }
+        }
+        costs.push(std.sys.Clock.now()-start)
+    }
+    let expected = r#"[113,1311,1712,2111,2512,2911,3312,3714,5415,5513,6816]"#
+    for a in actors {
+        if a.touchdown != 54 || a.first_grip != 68 || std.json.encode(a.markers) != expected ||
+           std.f64.abs(a.graph.pose.root.x-3.4) > 0.000001 { return "contact_clock_${a.touchdown}_${a.first_grip}_${std.json.encode(a.markers)}" }
+    }
+    if limits.planted == 0 || limits.slide_m > 0.001 || limits.foot_m > 0.001 ||
+       limits.grip_m > 0.001 || limits.penetration_m > 0.001 { return "bounds_${std.json.encode(limits)}" }
+    costs.sort()
+    "{\"actors\":$n,\"ticks\":72,\"touchdown\":54,\"grip\":68,\"markers\":$expected,\"limits\":${std.json.encode(limits)},\"p50_ns\":${costs[35]},\"p95_ns\":${costs[68]},\"p99_ns\":${costs[71]}}"
+}
+
+pub fn courier() -> u8 needs { std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Stdio } {
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Live,std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let raw = std.sys.Fs.read_text(args[0]) ?? return 1
+        let course = courier_course(raw) ?? { std.sys.Stdio.eprintln("courier_setup"); return 1 }
+        let debug:Vec<str> = []
+        let limits = MotionLimits {}
+        let a = Courier {graph:rakt.motion.player(course.animation),cadence:1}
+        for t in 1u64..73 {
+            if !courier_tick(course,mut a,t,mut limits,mut debug,true) { std.sys.Stdio.eprintln("courier_pose_$t"); return 1 }
+        }
+        let results:Vec<str> = []
+        for n in [1u64,32,256] {
+            let data = courier_trial(course,n)
+            if !data.starts_with("{") { std.sys.Stdio.eprintln(data); return 1 }
+            results.push(move data)
+        }
+        std.sys.Stdio.write_out("{\"ok\":true,\"crowds\":[${std.text.join(results,",")}],\"poses\":[${std.text.join(debug,",")}]}\n") ?? return 3
+        0
+    }
+}

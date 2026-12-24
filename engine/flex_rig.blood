@@ -1,0 +1,273 @@
+namespace rakt.flex
+
+/// One constrained angular body per joint. Offsets and centres of mass
+/// are expressed in local bind coordinates, in metres.
+@derive(Copy,std.Json)
+pub struct Part {
+    pub radius:f64
+    pub center:rakt.physics.V
+    pub mass:f64
+    /// Maximum rotation away from the input pose in radians.
+    pub cone:f64
+    pub return_rate:f64
+    pub damping:f64
+}
+
+@derive(Copy,std.Json)
+pub struct Budget { pub iterations:u64 = 4, pub substeps:u64 = 2 }
+
+@derive(Copy,std.Json)
+pub struct Report {
+    pub corrections:u64 = 0
+    pub contacts:u64 = 0
+    pub penetration_m:f64 = 0.0
+    pub cone_excess:f64 = 0.0
+    pub stretch:f64 = 0.0
+    pub pin_error_m:f64 = 0.0
+    pub travel_m:f64 = 0.0
+    pub sleeping:bool = false
+}
+
+@derive(Copy)
+priv struct JointState {
+    body:Part
+    offset:rakt.motion.Q = .{}
+    spin:rakt.physics.V = .{}
+}
+
+pub struct Puppet {
+    rig:Vec<rakt.motion.Joint>
+    states:Vec<JointState>
+    root:rakt.physics.V
+    speed:rakt.physics.V = .{}
+    mass:f64 = 0.0
+    visible:f64 = 0.0
+    pub pose:rakt.motion.Pose
+}
+
+pub fn vector(p:rakt.spatial.Point) -> rakt.physics.V { .{x:p.x,y:p.y,z:p.z} }
+pub fn point(v:rakt.physics.V) -> rakt.spatial.Point { rakt.spatial.v(v.x,v.y,v.z) }
+
+priv fn turn(q:rakt.motion.Q,p:rakt.physics.V) -> rakt.physics.V { vector(rakt.motion.rotate(q,point(p))) }
+priv fn cross(a:rakt.physics.V,b:rakt.physics.V) -> rakt.physics.V {
+    vector(rakt.spatial.cross(point(a),point(b)))
+}
+priv fn finite(v:rakt.physics.V) -> bool {
+    std.f64.is_finite(v.x) && std.f64.is_finite(v.y) && std.f64.is_finite(v.z)
+}
+priv fn valid_budget(b:Budget) -> bool { b.iterations >= 1 && b.iterations <= 16 && b.substeps >= 1 && b.substeps <= 4 }
+priv fn bounded(v:rakt.physics.V,limit:f64) -> rakt.physics.V {
+    let n = rakt.physics.length(v)
+    if n > limit { rakt.physics.mul(v,limit/n) } else { v }
+}
+priv fn axis(q:rakt.motion.Q) -> rakt.physics.V { .{x:q.x,y:q.y,z:q.z} }
+priv fn quat(v:rakt.physics.V,w:f64) -> rakt.motion.Q { .{x:v.x,y:v.y,z:v.z,w:w} }
+
+priv fn rotate_by(v:rakt.physics.V) -> rakt.motion.Q {
+    let angle = rakt.physics.length(v)
+    if angle < 0.000000001 { return .{} }
+    quat(rakt.physics.mul(v,std.f64.sin(angle*0.5)/angle),std.f64.cos(angle*0.5))
+}
+
+priv fn limit(mut state:JointState,mut r:Report) {
+    let d = state.body.cone*0.5
+    if state.offset.w >= std.f64.cos(d) { return }
+    let direction = axis(state.offset)
+    let n = rakt.physics.length(direction)
+    if n <= 0.00000001 { state.offset = .{}; state.spin = .{}; return }
+    let v = rakt.physics.mul(direction,1.0/n)
+    state.offset = quat(rakt.physics.mul(v,std.f64.sin(d)),std.f64.cos(d))
+    let out = std.num.max(0.0,rakt.physics.dot(v,state.spin))
+    let speed = rakt.physics.sub(state.spin,rakt.physics.mul(v,out))
+    state.spin = speed
+    r.corrections += 1
+}
+
+pub fn puppet(rig:[rakt.motion.Joint],parts:[Part],start:rakt.motion.Pose) -> Option<Puppet> {
+    if !rakt.motion.valid_rig(rig) || rig.len() != parts.len() || rakt.motion.world(rig,start) is .None { return .None }
+    let p = Puppet {rig:[],states:[],root:vector(start.root),pose:start.clone()}
+    for i in 0..rig.len() {
+        let b = parts[i]
+        if !finite(b.center) || !std.f64.is_finite(b.radius) || !std.f64.is_finite(b.mass) ||
+           !std.f64.is_finite(b.cone) || !std.f64.is_finite(b.return_rate) || !std.f64.is_finite(b.damping) ||
+           b.radius <= 0.0 || b.mass <= 0.0 || b.cone < 0.0 || b.cone > 3.14159265 ||
+           b.return_rate < 0.0 || b.damping < 0.0 { return .None }
+        p.mass += b.mass
+        p.rig.push(rig[i])
+        p.states.push(.{body:b})
+    }
+    .Some(move p)
+}
+
+priv fn inertia(b:Part) -> f64 {
+    b.mass*(rakt.physics.dot(b.center,b.center)+0.4*b.radius*b.radius)
+}
+
+/// World impulse at the chosen body's centre of mass. A pinned root
+/// absorbs the linear component but transmits the angular reaction.
+pub fn strike(mut p:Puppet,index:u64,impulse:rakt.physics.V,free_root:bool) -> bool {
+    if index >= p.states.len() || !finite(impulse) { return false }
+    let bones = rakt.motion.world(p.rig.view_of(),p.pose) ?? return false
+    let b = p.states[index].body
+    let local = turn(rakt.motion.inverse(bones[index].q),impulse)
+    let dv = rakt.physics.mul(cross(b.center,local),1.0/inertia(b))
+    let spin = bounded(rakt.physics.add(p.states[index].spin,dv),30.0)
+    p.states[index].spin = spin
+    if free_root {
+        let speed = rakt.physics.add(p.speed,rakt.physics.mul(impulse,1.0/p.mass))
+        p.speed = speed
+    }
+    true
+}
+
+priv fn position(b:rakt.motion.Transform,local:rakt.physics.V) -> rakt.physics.V {
+    rakt.physics.add(vector(b.p),turn(b.q,local))
+}
+
+pub fn shapes(p:Puppet) -> Option<Vec<rakt.physics.Capsule>> {
+    let bones = rakt.motion.world(p.rig.view_of(),p.pose) ?? return .None
+    let result:Vec<rakt.physics.Capsule> = []
+    for i in 0..bones.len() {
+        let b = p.states[i].body
+        result.push(.{center:position(bones[i],b.center),radius:b.radius})
+    }
+    .Some(move result)
+}
+
+priv fn simulation(p:Puppet,base:rakt.motion.Pose) -> rakt.motion.Pose {
+    let simulated = base.clone()
+    simulated.root = point(p.root)
+    for i in 0..p.states.len() {
+        simulated.local[i] = rakt.motion.product(base.local[i],p.states[i].offset)
+    }
+    simulated
+}
+
+priv fn advance_parts(mut p:Puppet,base:rakt.motion.Pose,gravity:rakt.physics.V,dt:f64,mut r:Report) -> bool {
+    let bones = rakt.motion.world(p.rig.view_of(),simulation(p,base)) ?? return false
+    for i in 0..p.states.len() {
+        let state = p.states[i]
+        let b = state.body
+        let local = turn(rakt.motion.inverse(bones[i].q),gravity)
+        let torque = rakt.physics.mul(cross(b.center,local),b.mass/inertia(b))
+        let pull = rakt.physics.mul(axis(state.offset),-2.0*b.return_rate)
+        let next = rakt.physics.add(state.spin,rakt.physics.mul(rakt.physics.add(torque,pull),dt))
+        state.spin = bounded(rakt.physics.mul(next,1.0/(1.0+b.damping*dt)),30.0)
+        let q = rakt.motion.product(state.offset,rotate_by(rakt.physics.mul(state.spin,dt)))
+        state.offset = q
+        limit(mut state,mut r)
+        p.states[i] = state
+    }
+    true
+}
+
+/// Use the deepest current contact. Resolve translation at the common
+/// root, and rotate the local lever away from the contact when possible.
+priv fn project_rig(mut p:Puppet,base:rakt.motion.Pose,world:rakt.physics.World,filter:rakt.physics.Filter,
+                    free_root:bool,iterations:u64,mut r:Report) -> bool {
+    for pass in 0..iterations {
+        let bones = rakt.motion.world(p.rig.view_of(),simulation(p,base)) ?? return false
+        let depth = 0.0
+        let index = 0u64
+        let normal = rakt.physics.V {}
+        for i in 0..bones.len() {
+            let b = p.states[i].body
+            let c = rakt.physics.Capsule {center:position(bones[i],b.center),radius:b.radius}
+            let probe = rakt.physics.overlap(world,c,filter,0)
+            if probe.hit is .Some(h) && h.penetration > depth {
+                depth = h.penetration
+                index = i
+                normal = h.normal
+            }
+        }
+        if depth < 0.00000001 { break }
+        r.contacts += 1
+        if free_root {
+            let root = rakt.physics.add(p.root,rakt.physics.mul(normal,depth))
+            p.root = root
+            let vn = std.num.min(0.0,rakt.physics.dot(p.speed,normal))
+            let speed = rakt.physics.sub(p.speed,rakt.physics.mul(normal,vn))
+            p.speed = rakt.physics.mul(speed,0.96)
+        }
+        if pass+1 < iterations || !free_root {
+            let s = p.states[index]
+            let n = turn(rakt.motion.inverse(bones[index].q),normal)
+            let gradient = cross(s.body.center,n)
+            let gain = depth/(0.0001+rakt.physics.dot(gradient,gradient))
+            let turn_by = bounded(rakt.physics.mul(gradient,gain),0.08)
+            let q = rakt.motion.product(s.offset,rotate_by(turn_by))
+            s.offset = q
+            let damp = rakt.physics.mul(s.spin,0.75)
+            s.spin = damp
+            limit(mut s,mut r)
+            p.states[index] = s
+        }
+    }
+    true
+}
+
+/// Blend simulation influence independently per joint. A zero weight
+/// preserves that joint's animated local rotation and its parent motion.
+pub fn react(mut p:Puppet,base:rakt.motion.Pose,world:rakt.physics.World,filter:rakt.physics.Filter,
+             gravity:rakt.physics.V,free_root:bool,weight:f64,mask:[f64],budget:Budget) -> Option<Report> {
+    if !valid_budget(budget) || !finite(gravity) || !std.f64.is_finite(weight) || weight < 0.0 || weight > 1.0 ||
+       mask.len() != p.states.len() || rakt.motion.world(p.rig.view_of(),base) is .None { return .None }
+    let weights:Vec<f64> = []
+    for k in mask {
+        if !std.f64.is_finite(k) || k < 0.0 || k > 1.0 { return .None }
+        weights.push(k*weight)
+    }
+    let r = Report {}
+    let dt = rakt.physics.seconds()/budget.substeps.to_f64()
+    for _ in 0..budget.substeps {
+        if free_root {
+            let v = rakt.physics.add(p.speed,rakt.physics.mul(gravity,dt))
+            p.speed = v
+            let root = rakt.physics.add(p.root,rakt.physics.mul(v,dt))
+            p.root = root
+        } else { p.root = vector(base.root); p.speed = .{} }
+        if !advance_parts(mut p,base,gravity,dt,mut r) ||
+           !project_rig(mut p,base,world,filter,free_root,budget.iterations,mut r) { return .None }
+    }
+    let mixed = base.clone()
+    if !rakt.motion.handoff(mut mixed,simulation(p,base),if free_root { weight } else { 0.0 },weights.view_of()) { return .None }
+    let before = rakt.motion.world(p.rig.view_of(),p.pose) ?? return .None
+    let after = rakt.motion.world(p.rig.view_of(),mixed) ?? return .None
+    // A blend of legal endpoints can still take a foot through the floor.
+    // Lift the rendered rig out of the support without stretching a bone.
+    if free_root && weight > 0.0 {
+        let lift = 0.0
+        for i in 0..after.len() {
+            let b = p.states[i].body
+            let q = rakt.physics.overlap(world,.{center:position(after[i],b.center),radius:b.radius},filter,0)
+            if q.hit is .Some(h) && h.normal.y > 0.5 { lift = std.num.max(lift,h.penetration/h.normal.y) }
+        }
+        mixed.root.y += lift
+    }
+    p.pose = move mixed
+    p.visible = weight
+    let out = rakt.motion.world(p.rig.view_of(),p.pose) ?? return .None
+    for i in 0..out.len() {
+        let b = p.states[i].body
+        let q = rakt.physics.overlap(world,.{center:position(out[i],b.center),radius:b.radius},filter,0)
+        if q.hit is .Some(h) { r.penetration_m = std.num.max(r.penetration_m,h.penetration) }
+        let rel = rakt.motion.product(rakt.motion.inverse(base.local[i]),p.pose.local[i])
+        r.cone_excess = std.num.max(r.cone_excess,std.f64.cos(b.cone*0.5)-std.f64.abs(rel.w))
+        r.travel_m = std.num.max(r.travel_m,rakt.motion.distance(out[i].p,before[i].p))
+    }
+    .Some(r)
+}
+
+/// Park only after a completed blend out. Clear all accumulated velocity
+/// so resuming near the camera cannot reapply an old hit.
+pub fn park(mut p:Puppet,base:rakt.motion.Pose) -> bool {
+    if p.visible != 0.0 || rakt.motion.world(p.rig.view_of(),base) is .None { return false }
+    p.root = vector(base.root)
+    p.speed = .{}
+    p.pose = base.clone()
+    for i in 0..p.states.len() {
+        p.states[i].offset = .{}
+        p.states[i].spin = .{}
+    }
+    true
+}
