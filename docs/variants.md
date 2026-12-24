@@ -93,3 +93,22 @@ Apple M5, Blood 0.0.19. The archive occupies 57,952 bytes including its stamp. T
 The warm run reduced loading time and both first-use present calls. Its maximum lookup and display interval p95 regressed. Each run lacked one display timestamp, leaving 118 valid intervals. The synchronous call includes drawable acquisition and GPU wait. The display interval comes from the drawable's presentation timestamp. Two short runs cannot attribute the pacing change to the cache.
 
 The [guard probe](evidence/program-guard.json) rejected an oversized source, a changed compiler and damaged archive bytes. A 129-byte disk cap left zero persisted bytes. Late publication after cancellation failed. A failed source replacement kept the previous material image intact. A deliberately forced synchronous build after play began recorded exactly one event for build 13, material 3, pass 1.
+
+## Fresh export on Apple M5
+
+The [integrated revision](https://github.com/notakshayp/rakt/commit/014b127ecb04f6397a8692c0467765d8d849500a) was exported without local build files. Blood 0.0.19 passed 243 engine tests and 239 standalone tests. Each of four signed app launches used the same Prism build with a different mode marker. [Linux CI](https://github.com/notakshayp/rakt/actions/runs/51542575875/job/159294825088) passed 86 portable checks and skipped 21, including the Metal launches.
+
+| Measurement | [Cold](evidence/program-recheck-cold.json) | [Warm](evidence/program-recheck-warm.json) |
+| --- | ---: | ---: |
+| Synchronous fallback setup | 490.269 ms | 47.043 ms |
+| Request to publication | 181.024 ms | 39.968 ms |
+| Worker time | 169.749 ms | 13.419 ms |
+| Pipeline builds / strict archive hits | 2 / 0 | 0 / 2 |
+| Verified fallback draws during load | 7 | 1 |
+| First material / elevation present call | 16.395 / 0.249 ms | 2.988 / 0.355 ms |
+| Maximum selection time | 0.958 µs | 2.333 µs |
+| Present call p95 | 2.263 ms | 2.169 ms |
+| Display interval p95 | 33.333 ms | 33.333 ms |
+| Valid intervals / unavailable timestamps | 119 / 0 | 118 / 1 |
+
+The first elevation call and maximum selection time increased. All 240 selection and presentation calls finished within 33.333 ms each. Actual display intervals reached 50 ms. Each route used three slots, 2,101 retained source bytes and 57,952 disk bytes. Each recorded 30 missing-material requests, 30 over-budget requests and no unexpected compilation. The three PNGs and guard report matched the earlier files byte for byte. The [synchronous control](evidence/program-recheck-legacy.json) again verified eight draws with four fallbacks.
