@@ -2,6 +2,14 @@
 
 A [regional heightfield](../engine/watershed.blood) supplies the [terrain mesh, collision and drainage queries](../engine/watershed_tiles.blood). The [standalone Prism example](../examples/consumer/prism/watersheds.blood) switches between two recipes. Both cover a 768 m square across negative and positive coordinates.
 
+| North Fork, seed 37 | Ice Basin, seed 911 |
+| --- | --- |
+| ![North Fork terrain, drainage and section](evidence/watershed-0.png) | ![Ice Basin terrain, drainage and section](evidence/watershed-1.png) |
+| 224 m relief, erosion 80, landmark at 168 m | 341 m relief, erosion 32, landmark at 375 m |
+| 913 stream vertices with 171 drops of at least 4.7 m | 923 stream vertices with 145 drops of at least 8.2 m |
+
+Both views come from [the same game renderer](../examples/consumer/prism/relief_map.blood). Cyan traces streams to the two outlets. Yellow marks drops meeting or exceeding each recipe's waterfall threshold. Orange marks the pinned height in plan and along the central profile. The maps use the same horizontal extent and profile scale.
+
 ## Author a region
 
 1. Build a `rakt.terrain.Recipe` with version 1, a seed, the signed world origin in metres, integer grid spacing and region and tile sizes in cells. The region is square, 2–256 cells per side. The tile size must divide its side exactly.
@@ -38,3 +46,18 @@ done
 Each process builds 16 tiles on a 97 × 97 vertex lattice. Order 0 runs forward, 1 in reverse and 2 in a fixed shuffle. The forward route writes `watershed-0.png` or `watershed-1.png`. Within a recipe, all runs must agree on a canonical checksum of tile checksums and catchment counts. They check every downhill link, 1,176 shared-edge positions and 18,432 vertical contacts against centroids of the actual packed triangles. Each tile must round-trip through a fresh metadata-only region. The other recipe must reject it.
 
 Read the six **Watersheds** rows in the JSON data. `generate_ns` covers terrain construction and hydrology. `live_ns` totals 16 tile extractions. `baked_ns` totals 16 in-memory decodes including validation. `peak_rss_bytes` is the process high-water mark after validation and before map rendering. This includes the runtime and verification buffers. It can stay constant for different orders.
+
+## Linux measurements
+
+[Shared portable run at `cbbba7189e36`](https://github.com/notakshayp/rakt/actions/runs/51517698556/job/159213845922), x86-64, Blood 0.0.19. Each row records a single process. Catchment sizes count vertices draining to the sea and lake respectively. Each set of 16 baked tiles used 280,256 bytes.
+
+| Seed | Order | CRC32 | Sea / lake | Build ns | Live ns | Baked ns | Peak RSS bytes |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 37 | Forward | 3705680179 | 1072 / 8337 | 3949208 | 78291 | 234474 | 4292608 |
+| 37 | Reverse | 3705680179 | 1072 / 8337 | 3923760 | 79565 | 239263 | 4292608 |
+| 37 | Shuffled | 3705680179 | 1072 / 8337 | 3973325 | 77303 | 234471 | 4292608 |
+| 911 | Forward | 833847453 | 3597 / 5812 | 3956151 | 73042 | 235331 | 4292608 |
+| 911 | Reverse | 833847453 | 3597 / 5812 | 4024019 | 75597 | 249148 | 4292608 |
+| 911 | Shuffled | 833847453 | 3597 / 5812 | 4139793 | 78271 | 234510 | 4292608 |
+
+The benchmark saves the two map files alongside the reports and compares the bytes with the images above. The standalone command prints one JSON object per successful run. Its `stats` fields include the table values, byte counts, checks, stream counts and drop counts. A failed check returns a short diagnostic and a nonzero exit status.
