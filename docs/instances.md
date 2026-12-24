@@ -7,13 +7,23 @@
 1. Create a [`rakt.instances.Pool`](../engine/instance_buffer.blood) with `open_pool(capacity)`. The accepted range is 1 to 1,000,000. IDs are unique nonzero u64 values. An insertion beyond the limit returns `instance_overflow`, increments `stats(pool).overflow` and preserves existing entries.
 2. Use `insert`, `update` and `remove` with stable IDs. Removing a record can move the last slot into the hole. Hold IDs between frames. Resolve a slot only within the selection revision that produced it.
 3. Each instance has a position in metres, a yaw angle in radians, a uniform scale given by `radius` and a material word. All three meshes must fit the unit sphere. The packed center and radius use 1/256 m increments, with position components within ±512 m and radius from 1/256 through 64 m. The example interprets the material as RGB and the low byte of each vertex's surface word as brightness.
-4. `changes(pool,false)` returns contiguous dirty spans and 48 bytes per changed slot. These bytes carry quantized bounds, rotation and scale, both ID halves and material. Pass `true` for a full snapshot. After successful submission call `acknowledge(mut pool,revision)`. A stale acknowledgment fails and leaves edits pending.
+4. `changes(pool,false)` returns contiguous dirty spans and 48 bytes per changed slot. These bytes carry quantized bounds, rotation and scale, both ID halves and material. Pass `true` for a full snapshot. After successful submission call `acknowledge(mut pool,revision)`. A stale acknowledgment fails and leaves edits pending. The Metal renderer performs its own acknowledgments.
 
 ## Select a view
 
 Call [`prepare`](../engine/instance_selection.blood) with a `rakt.spatial.ChunkView` and medium and fine diameter thresholds. Use `select` to get three lists of slot and ID pairs and `direct` to encode the 16-byte members. The software path consumes these actual bytes through [`raster`](../engine/instance_raster.blood). Pass the current pool snapshot and a matching selection. The diagnostic raster supports integral multiples of 320 × 180 up to 1920 × 1080. It clips individual triangles against the near plane. Reflection and far-plane clipping are at instance granularity on the CPU.
 
 The [scene view contract](../engine/scene_passes.blood) supplies the three lenses. Visibility conservatively tests the axis-aligned cube of each instance against the [chunk frustum](visibility.md#resident-chunks). Normals are quantized to 1,024 steps and the plane offset expands outwards by a bound on the rounding error. The fixed-point representation makes CPU and compute decisions reproducible. Plane origins share the position limit. Projected diameter uses rounded focal pixels over axial depth. Near crossings use the finest tier. Grove sets thresholds of 4 and 20 pixels. Each view starts independently, without hysteresis.
+
+## Execute on Metal
+
+[Open the renderer](../platform/instances.blood) with the [instance shader](../platform/instances.metal), three meshes, capacity, target extent and the host's indirect capability preference. The renderer uploads one [resident chunk](../engine/chunks.blood) for each mesh. Edit the returned renderer's `items` pool in place. Keep that pool attached and let `render_instances` handle acknowledgments. Use `has_indirect` after initialization to choose the route. `close_instances` releases the compute pipeline, rows, membership buffer, targets, queue and chunks.
+
+[Render one view](../platform/instance_submission.blood) with `render_instances`. Direct mode performs CPU selection and one indexed instanced draw per nonempty tier. A missing compute pipeline or indirect buffer leaves the direct route available. An explicit indirect call on such a renderer returns `indirect_unavailable`. When combining this with the render graph, expose `has_indirect` as the target's indirect feature bit. A preferred request can use the direct fallback. Grove requires both routes for its device comparison.
+
+Indirect mode resets three 32-byte draw records and dispatches one compute thread per live row. Each visible thread atomically reserves at most one slot in its tier. The [Metal argument layout](https://developer.apple.com/documentation/metal/mtldrawindexedprimitivesindirectarguments) occupies the first five words of each record. The sixth is an overflow counter. The renderer issues three indexed indirect commands, including empty tiers. Each tier has space for every slot, so the GPU member buffer reserves `96 + 48 × capacity` bytes rounded up to 4,096. Rows separately reserve `48 × capacity` bytes. These limits exclude staging, mesh buffers, render targets, driver overhead and diagnostic readback.
+
+Audit mode blits the actual GPU arguments and members into a readback texture. It checks every stable ID, slot and assigned tier against the CPU reference, allowing arbitrary atomic append order. Duplicate, stale, missing and overflowing results fail. Six audited views per size cover all lenses before and after edits. Each also requires byte-identical direct and indirect PNGs. Grove rejects an unchanged camera image after the edits. Equal-depth overlapping surfaces can be order-sensitive, so the fixture uses separated trees.
 
 ## Reproduce
 
@@ -25,7 +35,7 @@ stage=$(mktemp -d)
 git archive HEAD examples/instances examples/consumer/kit | tar -xf - -C "$stage"
 game="$stage/examples/instances"
 cp -R "$stage/examples/consumer/kit" "$game/kit"
-git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$game/kit"
+git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal platform/instances.blood platform/instance_submission.blood platform/instances.metal | tar -xf - -C "$game/kit"
 cd "$game"
 blood check
 blood test
@@ -50,3 +60,40 @@ These 320 × 180 CPU images capture the camera just after the edits. The foregro
 | 1 | 1,000 | 100,000 |
 | --- | --- | --- |
 | ![One tree](evidence/grove-1.png) | ![Sparse forest](evidence/grove-1000.png) | ![Dense forest](evidence/grove-100000.png) |
+
+## Apple silicon trial
+
+Run `blood run rakt.bench -- --metal` on an Apple silicon desktop. To run just Grove, continue from the exported game directory.
+
+```sh
+app=Grove.app/Contents
+mkdir -p "$app/MacOS" "$app/Resources"
+cp grove/Info.plist "$app"
+cp kit/platform/instances.metal "$app/Resources"
+blood build grove.main -o "$app/MacOS/grove"
+codesign --force --sign - Grove.app
+codesign --verify --strict Grove.app
+open -n -W Grove.app
+cat grove-results/instances.json
+```
+
+The device trial times 36 frames per mode per size in alternating order. It records command-buffer GPU durations in microseconds, blocking frame times in nanoseconds, draw counts and uploaded bytes, including per-view constants. The audit frames and initial geometry and row uploads are reported separately.
+
+### Apple M5 sweep
+
+Blood 0.0.19 on Darwin arm64 ran the [combined desktop export](https://github.com/notakshayp/rakt/commit/f440e952a0d5e65a1ec993c77e005bb6d465d23e) with the same instance implementation, shaders and game. The 18 reference views agreed in both image bytes and selected membership. [Raw frame times and GPU samples](evidence/grove-metal/instances.json) cover 216 blocking frames. The table shows totals per 36 frames followed by p95. GPU time covers the command. Frame time includes the wait for completion.
+
+| Instances | Path | Draw calls | Uploaded B | GPU ms | Frame ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Direct | 24 | 3,840 | 0.974 | 1.476 |
+| 1 | Indirect | 108 | 12,672 | 1.583 | 2.705 |
+| 1,000 | Direct | 108 | 144,000 | 0.863 | 1.499 |
+| 1,000 | Indirect | 108 | 12,672 | 2.009 | 2.587 |
+| 100,000 | Direct | 108 | 14,060,352 | 4.763 | 6.675 |
+| 100,000 | Indirect | 108 | 12,672 | 21.386 | 22.239 |
+
+| 100,000 direct | 100,000 indirect |
+| --- | --- |
+| ![Direct](evidence/grove-metal/direct-100000.png) | ![Indirect](evidence/grove-metal/indirect-100000.png) |
+
+The largest population took a 4,800,000 B initial row upload and a 144 B edit. Indirect selection cut per-frame transfer traffic substantially at this size, but p95 frame time grew by 15.564 ms. Even for one instance this path issues the three possible draws each frame. Use direct submission by default for this fixture and profile the tradeoff on each target.
