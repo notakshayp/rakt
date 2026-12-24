@@ -40,3 +40,5 @@ Read the effective scene under project_state. Preview uses a private copy. CLI a
 ## Verify a round trip
 
 Run `blood run rakt.bench` at a committed revision, or `./workshop write` then `./workshop read` in a clean export. The writer times construction through preview, including one prefab replacement, undo, redo and two rejected edits. The reader reopens a separate test slot and seeks every frame. Compare all 24 pairs of parent and child transforms, the effective property 48, the frame-12 plan image, the rewind at frame 4 and the reset to the authored scene. Save, image generation and playback are outside edit timing.
+
+The comparison image uses the 24-frame test horizon and a fixed replay heading. The live editor shows the current revision and recorded length, both of which advance between capture and replay.
