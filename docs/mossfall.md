@@ -14,7 +14,7 @@ These are the actual 320 × 180 CPU diagnostic images from the [Linux run at d45
 | --- | --- | --- |
 | ![Courier before interaction](evidence/mossfall-775.png) | ![Courier at the trigger](evidence/mossfall-825.png) | ![Cliffs and falling water](evidence/mossfall-1079.png) |
 
-Two 1,080-tick simulations produced the same gameplay digest, triangle totals and geometry traffic. The shelter ray hit on 267 ticks, the reach test succeeded on 352 and the near mesh was selected on 429. Only tick 825 triggered the cue. Across the three views, 2,154 instances omitted from the main camera still contributed to the shadow or reflection list. The 12 slots peaked at 376,760 bytes of packed geometry. The initial upload was 362,760 bytes and the total including all replacements was 81,890,496 bytes. These counts exclude textures, driver allocations and other renderer resources.
+Two 1,080-tick simulations produced the same gameplay digest, triangle totals and geometry traffic. The shelter ray hit on 267 ticks, the original reach ray hit on 352 and the near mesh was selected on 429. The manual control test also requires the courier to be in the player's forward cone. Only tick 825 triggered the automatic cue. Across the three views, 2,154 instances omitted from the main camera still contributed to the shadow or reflection list. The 12 slots peaked at 376,760 bytes of packed geometry. The initial upload was 362,760 bytes and the total including all replacements was 81,890,496 bytes. These counts exclude textures, driver allocations and other renderer resources.
 
 Run `blood run rakt.bench` from the repository root at a committed revision with Blood 0.0.19. The suite writes `mossfall-<tick>.json` and eight PNGs per pose beside the benchmark report. For a portable replay in isolation, run the following from the root.
 
@@ -50,6 +50,7 @@ The export writes `prism-results/mossfall/pose-<tick>.json` with the camera, inp
 The shared device check is `blood run rakt.bench -- --metal`. For manual control, continue in the exported directory on a Mac with a graphical session.
 
 ```sh
+test "$(uname -sm)" = "Darwin arm64"
 app=Mossfall.app/Contents
 mkdir -p "$app/MacOS" "$app/Resources"
 cp prism/Info.plist "$app/"
@@ -61,7 +62,7 @@ codesign --verify --strict Mossfall.app
 open -n -W Mossfall.app
 ```
 
-The app starts on the automatic path. W and S step along the route, A and D turn and Space toggles the lamp when in reach. Any of those keys takes control. R resumes the route. Escape exits. The manual session ends after six minutes. The recording is the existing [Ember effect](evidence/ember.wav).
+The app checks for the native arm64 executable produced by this build before opening Cocoa. The app starts on the automatic path. W and S step along the route, A and D turn and Space toggles the lamp when in reach. Any of those keys takes control. R clears the manual turn and resumes the route. If you stepped past the encounter without interacting, R returns to the encounter. A successful manual interaction consumes the automatic cue. Repeated Space events are ignored. Escape exits. The manual session ends after six minutes. The recording is the existing [Ember effect](evidence/ember.wav).
 
 To switch modes change the marker, sign again and reopen. Check `prism-results/mossfall-<mode>.json` for a fresh success report. The app uses the same resident scene renderer in each mode.
 
