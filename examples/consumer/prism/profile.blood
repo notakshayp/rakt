@@ -1,0 +1,192 @@
+namespace prism
+
+@derive(Copy,std.Json)
+priv struct SurveyPoint {
+    pose:rakt.spatial.Camera
+    object:u32
+    depth_m:f64
+    projected_px:f64
+    tier:u64
+    texture_first:Option<u64>
+    motion_x:f64
+    motion_y:f64
+    motion_valid:bool
+    collision:bool
+}
+
+@derive(std.Json)
+priv struct SurveyPass {
+    order:u64
+    cache:str
+    queued:bool
+    gameplay:str
+    hits:u64
+    result:rakt.trials.ResultSet
+}
+
+/// The same centre and radius as the main crystal in shape(true).
+/// Track a world landmark, not the color of a postprocessed pixel.
+priv fn landmark(i:u64) -> rakt.spatial.Point {
+    let p = rakt.spatial.projection(orbit((i%600).to_f64()/600.0),1280,720)
+    let q = rakt.spatial.projected_space(p,rakt.spatial.v(0.0,2.75,0.0))
+    let k = 255.0*rakt.spatial.pixel_scale(p)/q.z
+    rakt.spatial.v(q.x*k,q.y*k,q.z)
+}
+
+priv fn survey_point(i:u64,hit:bool) -> SurveyPoint {
+    let p = landmark(i)
+    let prev = if i == 0 { p } else { landmark(i-1) }
+    .{pose:orbit((i%600).to_f64()/600.0),object:4,depth_m:p.z,
+        projected_px:2.36*1020.0/p.z,tier:0,texture_first:.None,
+        motion_x:p.x-prev.x,motion_y:p.y-prev.y,motion_valid:i != 0,collision:hit}
+}
+
+priv fn test_crystal(world:rakt.physics.World,i:u64) -> bool {
+    let x = 1.5*std.f64.sin((i%600).to_f64()*0.010471975512)
+    let q = rakt.physics.ray(world,.{x:x,y:2.75,z:-4.0},.{x:0.0,y:0.0,z:8.0},.{})
+    q.hit is .Some(_)
+}
+
+priv fn survey_pass(mut g:rakt.mac.Renderer,win:u64,dir:str,order:u64,cold:u64)
+        -> Result<SurveyPass,str> needs { rakt.mac.Cocoa,std.sys.Clock,std.sys.Fs } {
+    let queued = order == 2 || order == 3 || order == 5
+    let n:u64 = if order == 5 { 18001 } else { 600 }
+    let rows = Vec.with_capacity<OrbitFrame>(n)
+    let focused = Vec.with_capacity<bool>(n)
+    let hits = Vec.with_capacity<bool>(n)
+    let world = rakt.physics.World {}
+    if !rakt.physics.insert(mut world,[.{id:4,center:.{x:0.0,y:2.75,z:0.0},half:.{x:0.72,y:1.18,z:0.72}}]) {
+        return .Err("collider")
+    }
+    let begin = if order == 0 { cold } else { rakt.mac.host_us() }
+    let start = std.sys.Clock.now()
+    for i in 0..n {
+        let pool = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(pool)
+        let due = start+i*1000000000/60
+        let now = std.sys.Clock.now()
+        if due > now { std.sys.Clock.sleep(.{ns:(due-now).to_i64()}) }
+        if !rakt.mac.poll_window(win) { return .Err("closed") }
+        if i >= 2 {
+            let why = finish_orbit_frame(mut g,mut rows,i-2,queued)
+            if !why.is_empty() { return .Err(move why) }
+        }
+        focused.push(rakt.mac.Cocoa.flag(win,rakt.mac.Cocoa.sel(c"isKeyWindow")) != 0)
+        let input = rakt.mac.host_us()
+        hits.push(test_crystal(world,i))
+        let phase = (i%600).to_f64()/600.0
+        let camera = orbit(phase)
+        let before = rakt.mac.host_us()
+        let issued = rakt.mac.observe_indexed(mut g,camera,1.0+phase*4.0,i+1,queued)
+        let elapsed = rakt.mac.host_us()-before
+        let .Ok(cost) = issued else { return .Err("submit") }
+        rows.push(.{row:.{frame:i+1,tick:i,input_us:.Some(input),presented_us:.None,cut:i == 0},
+            cost:cost,present_us:elapsed,replaced:false})
+    }
+    std.sys.Clock.sleep(.{ns:100000000})
+    for i in n-2..n {
+        let why = finish_orbit_frame(mut g,mut rows,i,queued)
+        if !why.is_empty() { return .Err(move why) }
+    }
+    let rss = std.perf.peak_rss_bytes()
+    let attempts = Vec.with_capacity<rakt.trials.Observation>(n)
+    let landmarks = Vec.with_capacity<SurveyPoint>(n)
+    let game = std.hash.Blake3.new()
+    let count:u64 = 0
+    for i in 0..n {
+        let r = rows[i]
+        if hits[i] != hits[i%600] { return .Err("lap_gameplay") }
+        if i < 600 {
+            if hits[i] { count += 1 }
+            game.update(if hits[i] { "1" } else { "0" })
+        }
+        landmarks.push(survey_point(i,hits[i]))
+        attempts.push(.{stamp:r.row,focused:focused[i],submit_us:r.present_us,acquire_us:r.cost.acquire_us,
+            wait_us:r.cost.wait_us,gpu_us:if r.cost.gpu_us == 0 { .None } else { .Some(r.cost.gpu_us) }})
+    }
+    if count == 0 || count == 600 { return .Err("no_contact_range") }
+    let t = rakt.trials.analyze(attempts.view_of(),begin,rss) ?? return .Err("no_intervals")
+    let log = "{\"observations\":${std.json.encode(attempts)},\"display\":${std.json.encode(t.timeline)},\"landmarks\":${std.json.encode(landmarks)}}"
+    std.sys.Fs.write_atomic("$dir/pass-$order.json",log) ?? return .Err("write_trial")
+    let cache = if order == 0 { "first_process" } else if order == 5 { "sustained" } else { "warm" }
+    .Ok(.{order:order,queued:queued,cache:cache,gameplay:std.enc.hex_32(game.finish()),hits:count,result:t.summary})
+}
+
+priv fn survey_parity(mut g:rakt.mac.Renderer,win:u64,dir:str) -> bool needs { rakt.mac.Cocoa,std.sys.Fs } {
+    if !rakt.mac.enable_display_copies(mut g) { return false }
+    let first:u32 = 0
+    for i in 0u64..12 {
+        let pool = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(pool)
+        if !rakt.mac.poll_window(win) { return false }
+        let phase = i.to_f64()/12.0
+        let cam = orbit(phase)
+        let t = 1.0+phase*4.0
+        let expected = rakt.mac.capture_indexed(mut g,cam,t,1280,720)
+        if expected.len() < 1000 { return false }
+        let hash = std.hash.crc32(expected.view_of())
+        if i == 0 { first = hash } else if hash == first { return false }
+        for mode in 0u64..2 {
+            let id = 2*i+mode+1
+            let .Ok(_) = rakt.mac.observe_indexed(mut g,cam,t,id,mode == 1) else { return false }
+            if mode == 1 {
+                let done = rakt.mac.collect_indexed(mut g,true)
+                if done.id != id || !done.error.is_empty() { return false }
+            }
+            let .Ok(copy) = rakt.mac.collect_display(mut g,true) else { return false }
+            if copy.frame != id || copy.png.view_of() != expected.view_of() { return false }
+        }
+        std.sys.Fs.write_atomic("$dir/pose-$i.png",expected.view_of()) ?? return false
+    }
+    true
+}
+
+priv fn profile_device(shader:str,dir:str,cold:u64) -> str needs { rakt.mac.Cocoa,std.sys.Fs,std.sys.Clock } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    std.sys.Fs.make_dir_all(dir) ?? return "directory"
+    let g = rakt.mac.Renderer {}
+    let init = rakt.mac.open_indexed(mut g,shader)
+    if !init.is_empty() { rakt.mac.shutdown(mut g); return init }
+    let win = rakt.mac.make_window("Prism  /  720p presentation profile")
+    if win == 0 { rakt.mac.shutdown(mut g); return "window" }
+    defer rakt.mac.close_window(win)
+    defer rakt.mac.shutdown(mut g)
+    let app = rakt.mac.Cocoa.send(rakt.mac.Cocoa.cls(c"NSApplication"),rakt.mac.Cocoa.sel(c"sharedApplication"))
+    let _ = rakt.mac.Cocoa.one(app,rakt.mac.Cocoa.sel(c"activateIgnoringOtherApps:"),1)
+    let _ = rakt.mac.Cocoa.one(win,rakt.mac.Cocoa.sel(c"makeKeyAndOrderFront:"),0)
+    if !rakt.mac.install(mut g,rakt.mac.window_view(win)) || !rakt.mac.display_sync(g,true) ||
+       !rakt.mac.resize(mut g,1280,720) { return "install" }
+    let mesh = shape(true)
+    if !rakt.mac.upload_mesh(mut g,mesh).is_empty() { return "upload" }
+    let runs:Vec<SurveyPass> = []
+    let complete = true
+    let baseline = true
+    let stretch = true
+    for order in 0u64..6 {
+        let run = survey_pass(mut g,win,dir,order,cold)
+        if run is .Err(why) { return why.clone() }
+        let .Ok(row) = run else { return "trial" }
+        if order > 0 && row.gameplay != runs[0].gameplay { return "gameplay" }
+        let result = row.result
+        if !result.complete { complete = false }
+        if order == 5 && (result.span_us ?? 0) < 299000000 { complete = false }
+        if row.queued && !result.target_30 { baseline = false }
+        if row.queued && !result.stretch_60 { stretch = false }
+        runs.push(move row)
+        std.sys.Fs.write_atomic("$dir/summaries.json",std.json.encode(runs)) ?? return "summary"
+    }
+    let parity_ok = survey_parity(mut g,win,dir)
+    let ok = complete && parity_ok
+    let target = ok && baseline
+    let fast = ok && stretch
+    "{\"ok\":$ok,\"complete\":$complete,\"parity\":$parity_ok,\"target_30\":$target,\"stretch_60\":$fast,\"runs\":${std.json.encode(runs)}}"
+}
+
+test "the tracked crystal follows the submitted path and wraps cleanly" {
+    let a = survey_point(0,false)
+    let b = survey_point(600,false)
+    let c = survey_point(150,true)
+    assert !a.motion_valid && b.motion_valid && a.depth_m == b.depth_m
+    assert a.projected_px > 100.0 && c.depth_m != a.depth_m && c.collision
+}
