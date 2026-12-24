@@ -1,0 +1,494 @@
+namespace rakt.spatial
+
+/// Cosines compare unit face normals. An edge sharper than hard_cos is locked.
+/// A reduced triangle stays within normal_cos of the source triangle it came
+/// from. Shape is twice the area over the longest side squared, 0.866 at best.
+@derive(Copy)
+pub struct ReductionPolicy {
+    pub hard_cos:f64 = 0.7
+    pub normal_cos:f64 = 0.7
+    pub min_shape:f64 = 0.05
+}
+
+/// indices address the unchanged source vertex table. bound_m limits the
+/// distance between the two surfaces in both directions, before rounding.
+pub struct ReducedTier {
+    pub budget_m:f64
+    pub bound_m:f64
+    pub triangles:u64
+    pub vertices:u64
+    pub index_bytes:u64
+    /// Vertex and index bytes if this tier is stored alone by compact_indexed.
+    pub compact_bytes:u64
+    pub indices:std.bytes.Bytes
+}
+
+pub struct Reduction {
+    pub source_triangles:u64
+    pub source_vertices:u64
+    pub locked_vertices:u64
+    pub tiers:Vec<ReducedTier>
+}
+
+pub const REDUCTION_TRIANGLES:u64 = 20000
+priv const FAN_LIMIT:u64 = 64
+
+/// error and normal follow each triangle from the source through every tier.
+priv struct ReductionWork {
+    points:Vec<Point>
+    words:Vec<u32>
+    ids:Vec<u32>
+    error:Vec<f64>
+    normal:Vec<Point>
+    at:Vec<u64>
+    list:Vec<u32>
+}
+
+/// Triangle k joins the centre, ring k and ring k+1.
+priv struct ReductionFan { faces:Vec<u64>, ring:Vec<u32> }
+
+@derive(Copy)
+priv struct ReductionMove { goal:u32, error:f64, score:f64 }
+
+@derive(Copy, Eq, Hash)
+priv struct PlaceBits { xy:u64, z:u32 }
+
+priv fn scaled_by(a:Point,k:f64) -> Point { v(a.x*k,a.y*k,a.z*k) }
+
+priv fn longest_squared(a:Point,b:Point,c:Point) -> f64 {
+    let ab = minus(b,a)
+    let bc = minus(c,b)
+    let ca = minus(a,c)
+    std.f64.max(dot(ab,ab),std.f64.max(dot(bc,bc),dot(ca,ca)))
+}
+
+priv fn incidence(mut w:ReductionWork) {
+    let n = w.points.len()
+    let at = Vec.filled<u64>(n+1,0)
+    for i in 0..w.ids.len() { at[w.ids[i].to_u64()+1] += 1 }
+    for i in 0..n { at[i+1] += at[i] }
+    let next = Vec.filled<u64>(n,0)
+    let list = Vec.filled<u32>(w.ids.len(),0)
+    for i in 0..w.ids.len() {
+        let k = w.ids[i].to_u64()
+        list[at[k]+next[k]] = (i/3).to_u32()
+        next[k] += 1
+    }
+    w.at = move at
+    w.list = move list
+}
+
+/// None unless the triangles around u form one closed, consistently wound fan.
+priv fn fan(w:ReductionWork,u:u32) -> Option<ReductionFan> {
+    let start = w.at[u.to_u64()]
+    let n = w.at[u.to_u64()+1]-start
+    if n < 3 || n > FAN_LIMIT { return .None }
+    let from:Vec<u32> = []
+    let to:Vec<u32> = []
+    for i in 0..n {
+        let f = w.list[start+i].to_u64()*3
+        let k:u64 = if w.ids[f] == u { 0 } else if w.ids[f+1] == u { 1 } else { 2 }
+        from.push(w.ids[f+(k+1)%3])
+        to.push(w.ids[f+(k+2)%3])
+    }
+    let out = ReductionFan {faces:[],ring:[]}
+    let here:u64 = 0
+    for step in 0..n {
+        if step > 0 && here == 0 { return .None }
+        out.faces.push(w.list[start+here].to_u64())
+        out.ring.push(from[here])
+        let next = n
+        for i in 0..n { if from[i] == to[here] { next = i; break } }
+        if next == n { return .None }
+        here = next
+    }
+    if here != 0 { return .None }
+    .Some(move out)
+}
+
+/// Borders, split seams, mixed words, hard edges and irregular fans.
+priv fn reduction_locks(w:ReductionWork,p:ReductionPolicy) -> Vec<bool> {
+    let n = w.points.len()
+    let locked = Vec.filled<bool>(n,false)
+    let seen:Map<PlaceBits,u32> = Map.with_capacity(n)
+    for i in 0..n {
+        if w.at[i] == w.at[i+1] { continue }
+        // Adding zero folds -0 into +0, so both signs share one place.
+        let a = w.points[i]
+        let key = PlaceBits {xy:(std.f32.to_bits((a.x+0.0).to_f32()).to_u64()<<32)|std.f32.to_bits((a.y+0.0).to_f32()).to_u64(),
+            z:std.f32.to_bits((a.z+0.0).to_f32())}
+        let first = seen.lookup(key) ?? i.to_u32()
+        if first == i.to_u32() { seen.insert(key,first) } else { locked[i] = true; locked[first.to_u64()] = true }
+        let .Some(f) = fan(w,i.to_u32()) else { locked[i] = true; continue }
+        for k in 0..f.ring.len() {
+            let next = (k+1)%f.ring.len()
+            if w.words[f.ring[k].to_u64()] != w.words[i] ||
+               dot(w.normal[f.faces[k]],w.normal[f.faces[next]]) < p.hard_cos { locked[i] = true }
+        }
+    }
+    locked
+}
+
+priv fn holds(w:ReductionWork,f:u64,id:u32) -> bool {
+    w.ids[f*3] == id || w.ids[f*3+1] == id || w.ids[f*3+2] == id
+}
+
+/// The edge may share only its two opposite corners with other triangles.
+/// Anything more would pinch the surface or stack two triangles.
+priv fn link_ok(w:ReductionWork,f:ReductionFan,u:u32,j:u64) -> bool {
+    let goal = f.ring[j]
+    let n = f.ring.len()
+    let common:u64 = 0
+    for k in 0..n {
+        if k == j { continue }
+        for i in w.at[goal.to_u64()]..w.at[goal.to_u64()+1] {
+            if holds(w,w.list[i].to_u64(),f.ring[k]) { common += 1; break }
+        }
+    }
+    if common != 2 { return false }
+    if n == 3 {
+        for i in w.at[goal.to_u64()]..w.at[goal.to_u64()+1] {
+            let face = w.list[i].to_u64()
+            if !holds(w,face,u) && holds(w,face,f.ring[(j+1)%3]) && holds(w,face,f.ring[(j+2)%3]) { return false }
+        }
+    }
+    true
+}
+
+priv fn flat_cross(a:Point,b:Point) -> f64 { a.x*b.y-a.y*b.x }
+
+/// Fan corners relative to the centre: two flat axes, then height. None when
+/// the fan is not a graph over its average plane.
+priv fn flattened(w:ReductionWork,f:ReductionFan,u:u32) -> Option<Vec<Point>> {
+    let n = f.ring.len()
+    let c = w.points[u.to_u64()]
+    let sum = v(0.0,0.0,0.0)
+    for k in 0..n {
+        let x = cross(minus(w.points[f.ring[k].to_u64()],c),minus(w.points[f.ring[(k+1)%n].to_u64()],c))
+        sum = v(sum.x+x.x,sum.y+x.y,sum.z+x.z)
+    }
+    let size = std.f64.sqrt(dot(sum,sum))
+    if !(size > 0.0) { return .None }
+    let up = scaled_by(sum,1.0/size)
+    let helper = if std.f64.abs(up.x) < 0.6 { v(1.0,0.0,0.0) } else { v(0.0,1.0,0.0) }
+    let side = cross(helper,up)
+    side = scaled_by(side,1.0/std.f64.sqrt(dot(side,side)))
+    let along = cross(up,side)
+    let flat:Vec<Point> = []
+    for k in 0..n {
+        let d = minus(w.points[f.ring[k].to_u64()],c)
+        flat.push(v(dot(d,side),dot(d,along),dot(d,up)))
+    }
+    // Positive areas that wind around the centre once tile a simple polygon.
+    let turns:u64 = 0
+    for k in 0..n {
+        let a = flat[k]
+        let b = flat[(k+1)%n]
+        if !(flat_cross(a,b) > 0.000000000001*(a.x*a.x+a.y*a.y+b.x*b.x+b.y*b.y)) { return .None }
+        let below = !(a.y > 0.0 || (a.y == 0.0 && a.x > 0.0))
+        let above = b.y > 0.0 || (b.y == 0.0 && b.x > 0.0)
+        if below && above { turns += 1 }
+    }
+    if turns != 1 { return .None }
+    .Some(move flat)
+}
+
+/// Both fans are graphs over one polygon, so their height difference is linear
+/// between overlay corners. Its largest value is at the old centre or where an
+/// old spoke crosses a new one.
+priv fn fan_gap(flat:Vec<Point>,j:u64) -> Option<f64> {
+    let n = flat.len()
+    let g = flat[j]
+    let gap = 0.0
+    let covered = false
+    for i in 1..n-1 {
+        let a = flat[(j+i)%n]
+        let b = flat[(j+i+1)%n]
+        let ga = minus(a,g)
+        let gb = minus(b,g)
+        let area = flat_cross(ga,gb)
+        if !(area > 0.000000000001*(ga.x*ga.x+ga.y*ga.y+gb.x*gb.x+gb.y*gb.y)) { return .None }
+        let s = flat_cross(v(-g.x,-g.y,0.0),gb)/area
+        let t = flat_cross(ga,v(-g.x,-g.y,0.0))/area
+        if s >= -0.000000001 && t >= -0.000000001 && s+t <= 1.000000001 {
+            covered = true
+            gap = std.f64.max(gap,std.f64.abs(g.z+s*ga.z+t*gb.z))
+        }
+    }
+    if !covered { return .None }
+    for i in 2..n-1 {
+        let m = (j+i)%n
+        let d = minus(flat[m],g)
+        for k in 0..n {
+            if k == j || k == m { continue }
+            let a = flat[k]
+            let det = flat_cross(a,d)
+            if det == 0.0 { continue }
+            let t = flat_cross(g,d)/det
+            let s = flat_cross(g,a)/det
+            if t < -0.000000001 || t > 1.000000001 || s < -0.000000001 || s > 1.000000001 { continue }
+            gap = std.f64.max(gap,std.f64.abs(t*a.z-g.z-s*d.z))
+        }
+    }
+    .Some(gap)
+}
+
+/// The best permitted neighbour for u. Shape only separates near ties.
+priv fn best_move(w:ReductionWork,p:ReductionPolicy,u:u32,budget:f64) -> Option<ReductionMove> {
+    let .Some(f) = fan(w,u) else { return .None }
+    let .Some(flat) = flattened(w,f,u) else { return .None }
+    let n = f.ring.len()
+    let before = 0.0
+    for face in f.faces { before = std.f64.max(before,w.error[face]) }
+    let best:Option<ReductionMove> = .None
+    let lowest = 0.0
+    for j in 0..n {
+        let .Some(gap) = fan_gap(flat,j) else { continue }
+        let error = before+gap
+        if !(error <= budget) || !link_ok(w,f,u,j) { continue }
+        let g = w.points[f.ring[j].to_u64()]
+        let shape = 1.0
+        let good = true
+        for i in 1..n-1 {
+            let k = (j+i)%n
+            let a = w.points[f.ring[k].to_u64()]
+            let b = w.points[f.ring[(k+1)%n].to_u64()]
+            let x = cross(minus(a,g),minus(b,g))
+            let area = std.f64.sqrt(dot(x,x))
+            shape = std.f64.min(shape,area/longest_squared(g,a,b))
+            if !(dot(x,w.normal[f.faces[k]]) >= p.normal_cos*area) { good = false }
+        }
+        if !good || !(shape >= p.min_shape) { continue }
+        let score = error+0.01*budget*(1.0-shape)
+        if best is .None || score < lowest {
+            lowest = score
+            best = .Some(.{goal:f.ring[j],error:error,score:score})
+        }
+    }
+    best
+}
+
+/// One pass of moves whose neighbourhoods do not touch, cheapest first.
+priv fn reduction_pass(mut w:ReductionWork,locked:Vec<bool>,p:ReductionPolicy,budget:f64) -> u64 {
+    incidence(mut w)
+    let n = w.points.len()
+    let goals = Vec.filled<u32>(n,0)
+    let errors = Vec.filled<f64>(n,0.0)
+    let order:Vec<u64> = []
+    for i in 0..n {
+        if locked[i] || w.at[i] == w.at[i+1] { continue }
+        let .Some(m) = best_move(w,p,i.to_u32(),budget) else { continue }
+        goals[i] = m.goal
+        errors[i] = m.error
+        // Nonnegative floats sort by their bits. The vertex ID settles ties.
+        order.push((std.f32.to_bits(m.score.to_f32()).to_u64()<<32)|i)
+    }
+    order.sort()
+    let touched = Vec.filled<bool>(n,false)
+    let moved:u64 = 0
+    for key in order {
+        let u = key&0xffffffff
+        let .Some(f) = fan(w,u.to_u32()) else { continue }
+        let free = !touched[u]
+        for r in f.ring { if touched[r.to_u64()] { free = false } }
+        if !free { continue }
+        touched[u] = true
+        for r in f.ring { touched[r.to_u64()] = true }
+        for face in f.faces {
+            let gone = holds(w,face,goals[u])
+            for c in 0u64..3 {
+                if gone { w.ids[face*3+c] = 0 }
+                else if w.ids[face*3+c] == u.to_u32() { w.ids[face*3+c] = goals[u] }
+            }
+            w.error[face] = errors[u]
+        }
+        moved += 1
+    }
+    if moved == 0 { return 0 }
+    let ids:Vec<u32> = []
+    let error:Vec<f64> = []
+    let normal:Vec<Point> = []
+    for f in 0..w.error.len() {
+        if w.ids[f*3] == w.ids[f*3+1] { continue }
+        for c in 0u64..3 { ids.push(w.ids[f*3+c]) }
+        error.push(w.error[f])
+        normal.push(w.normal[f])
+    }
+    w.ids = move ids
+    w.error = move error
+    w.normal = move normal
+    moved
+}
+
+priv fn reduction_input(source:Indexed) -> Result<ReductionWork,str> {
+    let n = source.vertices.len()/16
+    let m = source.indices.len()/12
+    if n == 0 || m == 0 || source.vertices.len()%16 != 0 || source.indices.len()%12 != 0 { return .Err("invalid_mesh") }
+    if m > REDUCTION_TRIANGLES || n > REDUCTION_TRIANGLES*3 { return .Err("mesh_too_large") }
+    let w = ReductionWork {points:[],words:[],ids:[],error:[],normal:[],at:[],list:[]}
+    let data = source.vertices.view_of()
+    for i in 0..n {
+        let p = v(std.f32.from_bits(std.bytes.load_u32_le(data,i*16)).to_f64(),
+            std.f32.from_bits(std.bytes.load_u32_le(data,i*16+4)).to_f64(),
+            std.f32.from_bits(std.bytes.load_u32_le(data,i*16+8)).to_f64())
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) { return .Err("invalid_mesh") }
+        w.points.push(p)
+        w.words.push(std.bytes.load_u32_le(data,i*16+12))
+    }
+    let ids = source.indices.view_of()
+    for i in 0..m*3 {
+        let id = std.bytes.load_u32_le(ids,i*4)
+        if id.to_u64() >= n { return .Err("invalid_mesh") }
+        w.ids.push(id)
+    }
+    for f in 0..m {
+        let a = w.points[w.ids[f*3].to_u64()]
+        let b = w.points[w.ids[f*3+1].to_u64()]
+        let c = w.points[w.ids[f*3+2].to_u64()]
+        let x = cross(minus(b,a),minus(c,a))
+        let area = std.f64.sqrt(dot(x,x))
+        if !(area > 0.000000000001*longest_squared(a,b,c)) { return .Err("degenerate_triangle") }
+        w.normal.push(scaled_by(x,1.0/area))
+        w.error.push(0.0)
+    }
+    .Ok(move w)
+}
+
+priv fn unit_range(x:f64) -> bool { std.f64.is_finite(x) && x > 0.0 && x <= 1.0 }
+
+/// Offline. Collapse interior vertices onto neighbours until each ascending
+/// budget in metres is spent. Every tier continues from the one before it.
+pub fn reduce_indexed(source:Indexed,budgets_m:[f64],p:ReductionPolicy) -> Result<Reduction,str> {
+    if !unit_range(p.hard_cos) || !unit_range(p.normal_cos) || !unit_range(p.min_shape) { return .Err("invalid_policy") }
+    if budgets_m.len() == 0 || budgets_m.len() > 16 { return .Err("invalid_budgets") }
+    for i in 0..budgets_m.len() {
+        if !std.f64.is_finite(budgets_m[i]) || budgets_m[i] < 0.0 || (i > 0 && budgets_m[i] <= budgets_m[i-1]) {
+            return .Err("invalid_budgets")
+        }
+    }
+    let read = reduction_input(source)
+    if read is .Err(issue) { return .Err(issue.clone()) }
+    let .Ok(w) = read else { return .Err("invalid_mesh") }
+    let count = w.error.len()
+    incidence(mut w)
+    let locked = reduction_locks(w,p)
+    let held:u64 = 0
+    for x in locked { if x { held += 1 } }
+    let out = Reduction {source_triangles:count,source_vertices:w.points.len(),locked_vertices:held,tiers:[]}
+    for budget in budgets_m {
+        while reduction_pass(mut w,locked,p,budget) > 0 {}
+        let bound = 0.0
+        for e in w.error { bound = std.f64.max(bound,e) }
+        let used = Vec.filled<bool>(w.points.len(),false)
+        let vertices:u64 = 0
+        let indices = std.bytes.Bytes.with_capacity(w.ids.len()*4)
+        for id in w.ids {
+            indices.push_u32_le(id)
+            if !used[id.to_u64()] { used[id.to_u64()] = true; vertices += 1 }
+        }
+        let size = indices.len()
+        out.tiers.push(.{budget_m:budget,bound_m:bound,triangles:w.error.len(),vertices:vertices,
+            index_bytes:size,compact_bytes:size+vertices*16,indices:move indices})
+    }
+    .Ok(move out)
+}
+
+/// Copy only the vertices a tier uses, in first-use order. Bad input is empty.
+pub fn compact_indexed(vertices:std.bytes.Bytes,indices:std.bytes.Bytes) -> Indexed {
+    let out = Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+    let n = vertices.len()/16
+    if vertices.len()%16 != 0 || indices.len()%12 != 0 { return out }
+    let data = vertices.view_of()
+    let ids = indices.view_of()
+    for i in 0..indices.len()/4 { if std.bytes.load_u32_le(ids,i*4).to_u64() >= n { return out } }
+    let place = Vec.filled<u32>(n,0xffffffff)
+    for i in 0..indices.len()/4 {
+        let id = std.bytes.load_u32_le(ids,i*4).to_u64()
+        if place[id] == 0xffffffff {
+            place[id] = (out.vertices.len()/16).to_u32()
+            out.vertices.push_bytes(data[id*16..id*16+16])
+        }
+        out.indices.push_u32_le(place[id])
+    }
+    out
+}
+
+priv fn reduction_grid(side:u64,mixed:bool) -> Indexed {
+    let out = Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+    for z in 0..side+1 { for x in 0..side+1 {
+        append_world(mut out.vertices,v(x.to_f64(),0.0,z.to_f64()),if mixed && x > side/2 { 2 } else { 1 })
+    } }
+    for z in 0..side { for x in 0..side {
+        let a = (z*(side+1)+x).to_u32()
+        let s = side.to_u32()+1
+        for id in [a,a+s,a+1,a+1,a+s,a+s+1] { out.indices.push_u32_le(id) }
+    } }
+    out
+}
+
+test "a flat sheet reduces without moving its border or exceeding zero error" {
+    let source = reduction_grid(8,false)
+    let budgets:Vec<f64> = [0.000001,0.1]
+    let .Ok(r) = reduce_indexed(source,budgets.view_of(),.{}) else { assert false; return }
+    assert r.source_triangles == 128 && r.locked_vertices == 32 && r.tiers.len() == 2
+    let t = r.tiers[0]
+    // Thirty-two border vertices alone triangulate into thirty.
+    assert t.triangles >= 30 && t.triangles <= 40 && t.bound_m < 0.000000001
+    assert t.index_bytes == t.triangles*12 && t.compact_bytes == t.index_bytes+t.vertices*16
+    let area = 0.0
+    let ids = t.indices.view_of()
+    let data = source.vertices.view_of()
+    for f in 0..t.triangles {
+        let p:Vec<Point> = []
+        for c in 0u64..3 {
+            let at = std.bytes.load_u32_le(ids,(f*3+c)*4).to_u64()*16
+            p.push(v(std.f32.from_bits(std.bytes.load_u32_le(data,at)).to_f64(),0.0,std.f32.from_bits(std.bytes.load_u32_le(data,at+8)).to_f64()))
+        }
+        let x = cross(minus(p[1],p[0]),minus(p[2],p[0]))
+        assert x.y > 0.0
+        area += 0.5*x.y
+    }
+    assert area == 64.0
+    let alone = compact_indexed(source.vertices,t.indices)
+    assert alone.vertices.len()+alone.indices.len() == t.compact_bytes
+}
+
+test "mixed surface words lock both sides of a shared material edge" {
+    let budgets:Vec<f64> = [0.01]
+    let .Ok(r) = reduce_indexed(reduction_grid(8,true),budgets.view_of(),.{}) else { assert false; return }
+    assert r.locked_vertices == 32+14
+}
+
+test "a closed tetrahedron cannot collapse and a cube keeps its hard edges" {
+    let solid = Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+    for p in [v(1.0,1.0,1.0),v(1.0,-1.0,-1.0),v(-1.0,1.0,-1.0),v(-1.0,-1.0,1.0)] { append_world(mut solid.vertices,p,1) }
+    for id in [0u32,1,2,0,3,1,0,2,3,1,3,2] { solid.indices.push_u32_le(id) }
+    let budgets:Vec<f64> = [10.0]
+    let loose = ReductionPolicy {hard_cos:0.000001,normal_cos:0.000001,min_shape:0.000001}
+    let .Ok(r) = reduce_indexed(solid,budgets.view_of(),loose) else { assert false; return }
+    assert r.tiers[0].triangles == 4 && r.tiers[0].bound_m == 0.0
+    let cube = Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+    for i in 0u64..8 {
+        append_world(mut cube.vertices,v((i&1).to_f64(),((i>>1)&1).to_f64(),((i>>2)&1).to_f64()),1)
+    }
+    for id in [0u32,2,1,1,2,3,4,5,6,5,7,6,0,1,4,1,5,4,2,6,3,3,6,7,0,4,2,2,4,6,1,3,5,3,7,5] { cube.indices.push_u32_le(id) }
+    let .Ok(c) = reduce_indexed(cube,budgets.view_of(),.{}) else { assert false; return }
+    assert c.locked_vertices == 8 && c.tiers[0].triangles == 12
+}
+
+test "bad meshes, budgets and policies return a reason" {
+    let source = reduction_grid(2,false)
+    let good:Vec<f64> = [0.1]
+    let falling:Vec<f64> = [0.1,0.1]
+    let negative:Vec<f64> = [-0.1]
+    assert reduce_indexed(source,falling.view_of(),.{}) is .Err("invalid_budgets")
+    assert reduce_indexed(source,negative.view_of(),.{}) is .Err("invalid_budgets")
+    assert reduce_indexed(source,good.view_of(),.{min_shape:0.0}) is .Err("invalid_policy")
+    source.indices.set(0,200)
+    assert reduce_indexed(source,good.view_of(),.{}) is .Err("invalid_mesh")
+    assert compact_indexed(source.vertices,source.indices).vertices.len() == 0
+    source.indices.set(0,1)
+    assert reduce_indexed(source,good.view_of(),.{}) is .Err("degenerate_triangle")
+    source.indices.truncate(8)
+    assert reduce_indexed(source,good.view_of(),.{}) is .Err("invalid_mesh")
+}
