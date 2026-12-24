@@ -1,0 +1,140 @@
+namespace rakt.mac
+
+/// Apple arm64 passes each 24-byte MTLSize indirectly. The two machine
+/// words of the NSRange for fillBuffer occupy consecutive registers.
+pub extern service ParticleCommands {
+    fn dispatch(e:u64,sel:u64,mut groups:MetalTriple,mut size:MetalTriple) = "objc_msgSend"
+    fn clear(e:u64,sel:u64,dst:u64,start:u64,length:u64,value:u64) = "objc_msgSend"
+}
+
+pub struct ParticleRenderer {
+    g:Renderer = .{}
+    compute:u64 = 0
+    packet:u64 = 0
+    members:u64 = 0
+    hits:u64 = 0
+    slots:u64 = 0
+    generation:u64 = 0
+    resident:u64 = 0
+}
+
+pub fn close_particles(mut d:ParticleRenderer) needs { Cocoa } {
+    drop_object(d.hits)
+    drop_object(d.members)
+    drop_object(d.packet)
+    drop_object(d.compute)
+    shutdown(mut d.g)
+    d = .{}
+}
+
+priv fn particle_pipeline(device:u64,library:u64) -> u64 needs { Cocoa } {
+    let v = Cocoa.one(library,Cocoa.sel(c"newFunctionWithName:"),string(c"drawWorld"))
+    let f = Cocoa.one(library,Cocoa.sel(c"newFunctionWithName:"),string(c"recordSurface"))
+    defer drop_object(v)
+    defer drop_object(f)
+    if v == 0 || f == 0 { return 0 }
+    let desc = Cocoa.send(alloc(c"MTLRenderPipelineDescriptor"),Cocoa.sel(c"init"))
+    defer drop_object(desc)
+    let _ = Cocoa.one(desc,Cocoa.sel(c"setVertexFunction:"),v)
+    let _ = Cocoa.one(desc,Cocoa.sel(c"setFragmentFunction:"),f)
+    let color = attachment(desc)
+    let _ = Cocoa.one(color,Cocoa.sel(c"setPixelFormat:"),80)
+    let _ = Cocoa.one(color,Cocoa.sel(c"setBlendingEnabled:"),1)
+    let _ = Cocoa.one(color,Cocoa.sel(c"setSourceRGBBlendFactor:"),1)
+    let _ = Cocoa.one(color,Cocoa.sel(c"setDestinationRGBBlendFactor:"),1)
+    Cocoa.two(device,Cocoa.sel(c"newRenderPipelineStateWithDescriptor:error:"),desc,0)
+}
+
+pub fn open_particles(source:str,c:rakt.particles.Capabilities) -> Result<ParticleRenderer,str> needs { Cocoa } {
+    if !rakt.particles.supported(c) { return .Err("particle_unsupported") }
+    if source.is_empty() { return .Err("particle_shader") }
+    let pool = Cocoa.pool()
+    defer Cocoa.drain(pool)
+    let d = ParticleRenderer {}
+    d.g.device = Cocoa.default_gpu()
+    if d.g.device == 0 { return .Err("no_metal_device") }
+    let code = native_text(source)
+    defer drop_object(code)
+    if code == 0 { close_particles(mut d); return .Err("particle_shader") }
+    let lib = Cocoa.three(d.g.device,Cocoa.sel(c"newLibraryWithSource:options:error:"),code,0,0)
+    defer drop_object(lib)
+    if lib == 0 { close_particles(mut d); return .Err("particle_shader") }
+    let kernel = Cocoa.one(lib,Cocoa.sel(c"newFunctionWithName:"),string(c"compactParticles"))
+    defer drop_object(kernel)
+    if kernel == 0 { close_particles(mut d); return .Err("particle_kernel") }
+    d.compute = Cocoa.two(d.g.device,Cocoa.sel(c"newComputePipelineStateWithFunction:error:"),kernel,0)
+    d.g.mesh = particle_pipeline(d.g.device,lib)
+    d.g.queue = Cocoa.send(d.g.device,Cocoa.sel(c"newCommandQueue"))
+    d.g.main = .{width:320,height:180,color:texture(d.g.device,80,320,180,true)}
+    d.hits = Cocoa.two(d.g.device,Cocoa.sel(c"newBufferWithLength:options:"),230400,0)
+    if d.compute == 0 || d.g.mesh == 0 || d.g.queue == 0 || d.g.main.color == 0 || d.hits == 0 {
+        close_particles(mut d)
+        return .Err("particle_pipeline")
+    }
+    .Ok(move d)
+}
+
+/// Install a snapshot after a successful publish or a device replacement.
+/// Existing resources remain usable if allocation fails.
+pub fn install_particles(mut d:ParticleRenderer,s:rakt.particles.System) -> Result<u64,str> needs { Cocoa } {
+    let stats = rakt.particles.counters(s)
+    if d.compute == 0 || stats.slots == 0 { return .Err("particle_install") }
+    let data = rakt.particles.packet(s)
+    let packet = buffer(d.g.device,data)
+    let members = Cocoa.two(d.g.device,Cocoa.sel(c"newBufferWithLength:options:"),16*stats.slots,0)
+    if packet == 0 || members == 0 {
+        drop_object(packet)
+        drop_object(members)
+        return .Err("particle_memory")
+    }
+    drop_object(d.packet)
+    drop_object(d.members)
+    d.packet = packet
+    d.members = members
+    d.slots = stats.slots
+    d.generation = stats.created
+    d.resident = data.len()+16*stats.slots+230400+230400
+    .Ok(data.len())
+}
+
+priv fn select_particles(d:ParticleRenderer,cmd:u64,constants:u64,args:u64)
+    -> bool needs { Cocoa,ParticleCommands } {
+    let blit = Cocoa.send(cmd,Cocoa.sel(c"blitCommandEncoder"))
+    if blit == 0 { return false }
+    ParticleCommands.clear(blit,Cocoa.sel(c"fillBuffer:range:value:"),d.hits,0,230400,0)
+    let _ = Cocoa.send(blit,Cocoa.sel(c"endEncoding"))
+    let e = Cocoa.send(cmd,Cocoa.sel(c"computeCommandEncoder"))
+    if e == 0 { return false }
+    let _ = Cocoa.one(e,Cocoa.sel(c"setComputePipelineState:"),d.compute)
+    let bind = Cocoa.sel(c"setBuffer:offset:atIndex:")
+    let _ = Cocoa.three(e,bind,d.packet,0,0)
+    let _ = Cocoa.three(e,bind,constants,0,1)
+    let _ = Cocoa.three(e,bind,args,0,2)
+    let _ = Cocoa.three(e,bind,d.members,0,3)
+    let groups = MetalTriple {x:(d.slots+63)/64,y:1,z:1}
+    let width = MetalTriple {x:64,y:1,z:1}
+    ParticleCommands.dispatch(e,Cocoa.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),mut groups,mut width)
+    let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
+    true
+}
+
+priv fn draw_particles(d:ParticleRenderer,cmd:u64,constants:u64,args:u64) -> bool needs { Cocoa } {
+    let e = Cocoa.one(cmd,Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),pass_for(d.g.main.color,0))
+    if e == 0 { return false }
+    let draw = Cocoa.sel(c"drawPrimitives:indirectBuffer:indirectBufferOffset:")
+    if (Cocoa.one(e,Cocoa.sel(c"respondsToSelector:"),draw)&255) == 0 {
+        let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
+        return false
+    }
+    let _ = Cocoa.one(e,Cocoa.sel(c"setRenderPipelineState:"),d.g.mesh)
+    let bind = Cocoa.sel(c"setVertexBuffer:offset:atIndex:")
+    let _ = Cocoa.three(e,bind,d.packet,0,0)
+    let _ = Cocoa.three(e,bind,constants,0,1)
+    let _ = Cocoa.three(e,Cocoa.sel(c"setFragmentBuffer:offset:atIndex:"),d.hits,0,0)
+    for i in 0u64..4 {
+        let _ = Cocoa.three(e,bind,d.members,4*d.slots*i,2)
+        let _ = Cocoa.three(e,draw,3,args,16*i)
+    }
+    let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
+    true
+}
