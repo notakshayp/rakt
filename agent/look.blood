@@ -1,0 +1,79 @@
+namespace rakt.host
+
+priv fn look_schema() -> str {
+    r#"{"type":"object","properties":{"version":{"type":"integer","enum":[1]},"enabled":{"type":"boolean"},"output":{"type":"integer","minimum":0,"maximum":24},"transform":{"type":"string","enum":["linear","srgb","filmic"]},"ui":{"type":"string","enum":["before","after"]},"nodes":{"type":"array","maxItems":24,"items":{"type":"object","properties":{"id":{"type":"integer","minimum":1,"maximum":24},"kind":{"type":"string","enum":["identity","toon","lut","grain","fog","exposure","history","ink","bloom","focus","lens","mix"]},"source":{"type":"integer","minimum":0,"maximum":24},"other":{"type":"integer","minimum":0,"maximum":24},"on":{"type":"boolean"},"strength":{"type":"number","minimum":0,"maximum":1},"threshold":{"type":"number","minimum":0,"maximum":10000},"radius":{"type":"integer","minimum":1,"maximum":16},"low":{"type":"integer","minimum":0,"maximum":16777215},"mid":{"type":"integer","minimum":0,"maximum":16777215},"high":{"type":"integer","minimum":0,"maximum":16777215}},"additionalProperties":false,"required":["id","kind","source","other","on","strength","threshold","radius","low","mid","high"]}}},"additionalProperties":false,"required":["version","enabled","output","transform","ui","nodes"]}"#
+}
+
+priv fn look_command(mut s:Session,op:Op,args:std.json.Value) -> str {
+    if op is .LookInspect { return reply(s,"\"ok\":true,\"look\":${rakt.look.inspect(s.look)}") }
+    if op is .LookEdit && rakt.live.managed(s.access) { return reject(s,"writer_required") }
+    let parsed = rakt.look.parse(field(args,"graph"))
+    if parsed is .Err(reason) { return reject(s,reason) }
+    let .Ok(graph) = parsed else { return reject(s,"invalid_graph") }
+    if op is .LookPreview { return reply(s,"\"ok\":true,\"preview\":${rakt.look.inspect(graph)}") }
+    s.look = graph.clone()
+    s.revision += 1
+    reply(s,"\"ok\":true,\"look\":${rakt.look.inspect(s.look)}")
+}
+
+test "MCP and JSON sessions share graph plans, edit guards and private previews" {
+    let a = session()
+    let b = session()
+    let p = protocol()
+    p.stage = 2
+    let g = rakt.look.Graph {output:7,nodes:[.{id:7,source:0,kind:"toon"}]}
+    let graph = std.json.encode(g)
+    let check = std.json.Value.parse("{\"graph\":$graph}") ?? .Null
+    let preview = call(mut a,"look_preview",check)
+    assert preview.contains("\"normals\":true") && a.revision == 0 && a.look.nodes.is_empty()
+    let args = "{\"request_id\":\"look1\",\"expected_revision\":0,\"graph\":$graph}"
+    let cmd = std.json.Value.parse(args) ?? .Null
+    let cli = call(mut a,"look_edit",cmd)
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"look_edit\",\"arguments\":$args}}"
+    let result = std.json.Value.parse(rpc(mut p,mut b,request)) ?? .Null
+    let mcp = field(field(result,"result"),"structuredContent")
+    assert a.revision == 1 && b.revision == 1 && mcp.encode() == (std.json.Value.parse(cli) ?? .Null).encode()
+    assert cli == call(mut a,"look_edit",cmd)
+    g.nodes[0].source = 7
+    let invalid = std.json.Value.parse("{\"request_id\":\"look2\",\"expected_revision\":1,\"graph\":${std.json.encode(g)}}") ?? .Null
+    assert call(mut a,"look_edit",invalid).contains("cycle") && a.revision == 1 && std.json.encode(a.look) == graph
+}
+
+/// A read-only, single-frame preview. Never carry a previous invocation's
+/// history into this shot or modify the game, camera, tick or live renderer.
+priv fn look_capture(s:Session) -> str {
+    if !s.live || !(s.world.game is .Lookout) { return reject(s,"requires_3d_scene") }
+    let scene = rakt.lookout.surfaces(s.world.hill,s.world.tick,1,false)
+    let normals = rakt.lookout.normals(s.world.hill,s.world.tick)
+    let frame = rakt.look.Frame {width:320,height:180,tick:s.world.tick,cut:true}
+    for i in 0..scene.objects.len() {
+        frame.linear.push(rakt.look.unpack(scene.canvas.rgb[i]))
+        frame.ids.push(scene.objects[i])
+        frame.depth.push(if scene.depth[i] > 0.0 { 1.0/scene.depth[i] } else { 1000.0 })
+        let n = normals.rgb[i]
+        frame.normals.push(rakt.spatial.v((((n>>16)&255).to_f64()-128.0)/128.0,
+            (((n>>8)&255).to_f64()-128.0)/128.0,((n&255).to_f64()-128.0)/128.0))
+        frame.motion.push(.{dx:0,dy:0})
+    }
+    let history = rakt.look.History {}
+    let .Ok(image) = rakt.look.render(s.look,frame,mut history) else { return reject(s,"look_render") }
+    let png = rakt.look.png(image,320,180) ?? return reject(s,"look_image")
+    let data = std.enc.base64_str(png,.Standard)
+    reply(s,"\"ok\":true,\"renderer\":\"cpu\",\"width\":320,\"height\":180,\"png_base64\":\"$data\"")
+}
+
+test "an edited look changes its preview without changing the game frame" {
+    let s = session()
+    let empty = std.json.Value.parse("{}") ?? .Null
+    let start = std.json.Value.parse(r#"{"request_id":"start","scene":"bell","expected_revision":0}"#) ?? .Null
+    let _ = call(mut s,"session_start",start)
+    let before = std.json.Value.parse(call(mut s,"look_capture",empty)) ?? .Null
+    let albedo = std.json.Value.parse(call(mut s,"pass_capture",std.json.Value.parse(r#"{"pass":"albedo"}"#) ?? .Null)) ?? .Null
+    assert !string(before,"png_base64").is_empty() && string(before,"png_base64") == string(albedo,"png_base64")
+    let g = rakt.look.Graph {output:1,nodes:[.{id:1,kind:"exposure",source:0}]}
+    let args = std.json.Value.parse("{\"request_id\":\"look\",\"expected_revision\":1,\"graph\":${std.json.encode(g)}}") ?? .Null
+    let _ = call(mut s,"look_edit",args)
+    let after = std.json.Value.parse(call(mut s,"look_capture",empty)) ?? .Null
+    assert string(before,"png_base64") != string(after,"png_base64") && !string(after,"png_base64").is_empty()
+    assert s.revision == 2 && s.world.tick == 0
+}
