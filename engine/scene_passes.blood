@@ -1,0 +1,88 @@
+namespace rakt.spatial
+
+/// The mirror uses the camera lens and extent. The light has its own lens.
+/// Budget counts only the three live RGBA8 + Depth32Float pairs.
+@derive(Copy)
+pub struct SceneViews {
+    pub camera:Projection
+    pub light:Projection
+    pub water_y:f64
+    pub target_limit:u64 = 134217728
+    pub unculled:bool = false
+}
+
+pub struct ScenePlan {
+    pub shadow:ChunkPass
+    pub mirror:ChunkPass
+    pub camera:ChunkPass
+    pub target_bytes:u64
+}
+
+/// Check the single-reflector scene contract before creating any GPU objects.
+/// Color and roughness share RGBA. All masked draws share one R8 mip chain.
+pub fn scene_gaps(requests:[IndexedRequest]) -> Vec<IndexedGap> {
+    let gaps:Vec<IndexedGap> = []
+    let mask:u64 = 0
+    for a in requests {
+        if !indexed_extent(a.target.width,a.target.height) {
+            gaps.push(.{asset_id:a.asset_id,feature:"target_extent"})
+        }
+        if a.opacity_side is .Some(side) {
+            if !valid_opacity_side(side) {
+                gaps.push(.{asset_id:a.asset_id,feature:"opacity_side"})
+            } else if mask != 0 && mask != side {
+                gaps.push(.{asset_id:a.asset_id,feature:"shared_opacity_side"})
+            } else { mask = side }
+        }
+    }
+    gaps
+}
+
+pub fn scene_plan(store:ChunkStore,views:SceneViews) -> Result<ScenePlan,str> {
+    let p = views.camera
+    let l = views.light
+    if !indexed_extent(p.width,p.height) || !projection_valid(p) { return .Err("invalid_camera") }
+    if !indexed_extent(l.width,l.height) || !projection_valid(l) { return .Err("invalid_light") }
+    if !std.f64.is_finite(views.water_y) { return .Err("invalid_reflector") }
+    let bytes = (p.width*p.height*2+l.width*l.height)*8
+    if bytes > views.target_limit { return .Err("target_budget") }
+    let .Ok(s) = chunk_pass(store,.{lens:l,unculled:views.unculled}) else { return .Err("invalid_light") }
+    let .Ok(m) = chunk_pass(store,.{lens:p,water_y:.Some(views.water_y),unculled:views.unculled})
+        else { return .Err("invalid_reflector") }
+    let .Ok(c) = chunk_pass(store,.{lens:p,unculled:views.unculled}) else { return .Err("invalid_camera") }
+    .Ok(.{shadow:move s,mirror:move m,camera:move c,target_bytes:bytes})
+}
+
+test "scene plans enforce the combined surface budget and independent light extent" {
+    let store = ChunkStore {}
+    let p = projection(.{eye:v(0.0,2.0,0.0)},320,180)
+    let views = SceneViews {camera:p,light:projection(p.camera,128,128),water_y:1.0,target_limit:1052672}
+    let .Ok(plan) = scene_plan(store,views) else { assert false; return }
+    assert plan.target_bytes == views.target_limit && plan.shadow.lens.width == 128
+    assert plan.mirror.reverse_winding && !plan.camera.reverse_winding && !plan.shadow.reverse_winding
+    assert plan.mirror.lens.camera.eye.y == 0.0 && plan.mirror.clip_sign == 1.0
+    views.target_limit -= 1
+    assert scene_plan(store,views) is .Err("target_budget")
+    views.light.width = 4097
+    assert scene_plan(store,views) is .Err("invalid_light")
+    views.light = p
+    views.water_y = std.f32.from_bits(0x7fc00000).to_f64()
+    assert scene_plan(store,views) is .Err("invalid_reflector")
+    views.camera.height = 0
+    assert scene_plan(store,views) is .Err("invalid_camera")
+}
+
+test "mapped materials pass scene preflight while distinct opacity sizes name the asset" {
+    let p = Raster {width:320,height:180}
+    let assets:Vec<IndexedRequest> = [
+        .{asset_id:1,target:p,opacity_side:.Some(16),albedo_map:true,roughness_map:true,shadow_pass:true},
+        .{asset_id:2,target:p,opacity_side:.Some(16),planar_reflection:true,material_resolve:true},
+        .{asset_id:3,target:p,opacity_side:.Some(8)},
+        .{asset_id:4,target:.{width:1,height:0},opacity_side:.Some(3)}
+    ]
+    let gaps = scene_gaps(assets.view_of())
+    assert gaps.len() == 3
+    assert gaps[0].asset_id == 3 && gaps[0].feature == "shared_opacity_side"
+    assert gaps[1].asset_id == 4 && gaps[1].feature == "target_extent"
+    assert gaps[2].asset_id == 4 && gaps[2].feature == "opacity_side"
+}
