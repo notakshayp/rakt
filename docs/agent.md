@@ -115,6 +115,10 @@ Use **Asset reload** in the benchmark JSON. Compare `edited` and `rejected` for 
 
 [Run the standalone courier](motion.md) to read selected clips, pose samples, contact ticks and crowd costs as JSON. The pose at tick 45 includes the physical jump height and the pose at tick 68 records the grip.
 
+## Inspect input and focus
+
+Run [Harbour Lights](inputs.md) with the scripted route to get the initial menu and one UI tree per action. Compare the final headings and focus with the five input routes in the shared report.
+
 ## Inspect an independent scene
 
 [Switchyard](entities.md) accepts one uppercase action per input byte in interactive mode. For a checked replay, run `./switchyard prism/switchyard.json RREEERRN` in the exported consumer. Inspect the JSON frames for sorted actors, local and world transforms, camera, tick and ordered lifecycle events.
