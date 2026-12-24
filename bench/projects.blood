@@ -1,0 +1,113 @@
+namespace rakt.checks
+
+priv fn probe_matches(pin:std.json.Value,sample:std.json.Value,right:bool,native:bool) -> bool {
+    let expected = if right { "[2,3,2,4,3,4,2,3]" } else { "[0,1,0,2,1,2,0,1]" }
+    let actual = obj(sample,"states").encode()
+    let replay = std.enc.hex_32(std.hash.blake3(expected))
+    return actual == expected && rakt.host.string(sample,"replay") == replay &&
+        rakt.host.string(sample,"revision") == rakt.host.string(pin,"revision") &&
+        rakt.host.string(sample,"assets") == rakt.host.string(pin,"assets") &&
+        rakt.host.string(sample,"sdk") == rakt.host.string(pin,"sdk") &&
+        num(sample,"covered") == 2048 && num(sample,"rate") == 24000 && num(sample,"audio_frames") == 70000 &&
+        num(sample,"storage_bytes") == expected.len() && num(sample,"start_ns") > 0 &&
+        rakt.host.number(sample,"metal_pixels") == (if native { 512u64 } else { 0u64 })
+}
+
+priv fn generated_pair(a:std.json.Value,b:std.json.Value,revision:str) -> bool {
+    let pin = obj(a,"pin")
+    return pin.encode() == obj(b,"pin").encode() && num(pin,"schema") == 1 &&
+        rakt.host.string(pin,"game") == "buoy" && rakt.host.string(pin,"revision") == revision &&
+        rakt.host.string(pin,"toolchain") == "0.0.19" && num(pin,"sdk_files") > 8 &&
+        rakt.host.string(pin,"assets").len() == 64 && rakt.host.string(pin,"sdk").len() == 64 &&
+        rakt.host.string(pin,"source").len() == 64 && num(a,"bytes") > 140044 && num(b,"bytes") > 140044
+}
+
+priv fn project_mac(mut r:Run,consumer:str,pin:std.json.Value) needs { std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let name = "Standalone Apple Silicon"
+    if r.platform != "Darwin arm64" {
+        report(mut r,name,"skip","Requires an Apple Silicon Mac","null")
+        return
+    }
+    let build = parse(output(consumer,"./buoy-maker",["harbor",r.revision.clone(),"mac"]) ?? "")
+    if obj(build,"pin").encode() != pin.encode() || num(build,"bytes") <= 140044 {
+        report(mut r,name,"fail","Apple release generation or pin mismatch",build.encode())
+        return
+    }
+    if !r.metal {
+        report(mut r,name,"skip","Built macOS app · launch requires --metal",build.encode())
+        return
+    }
+    let folder = "$consumer/harbor/release"
+    let log = launch(r.desktop,folder,"buoy","input","right","probe.json")
+    let size = rakt.projects.bundle_bytes("$folder/buoy.app",0) ?? 0
+    if !probe_matches(pin,log,true,true) || size == 0 {
+        report(mut r,name,"fail","Signed launch, readback or replay mismatch",log.encode())
+        return
+    }
+    let matrix = rakt.projects.matrix(false,true)
+    let data = "{\"run\":${log.encode()},\"signed_bytes\":$size,\"platforms\":${std.json.encode(matrix)}}"
+    let start = num(log,"start_ns")
+    report(mut r,name,"pass","Signed $size B · 512 Metal pixels · startup $start ns",data)
+}
+
+priv fn project_checks(mut r:Run,consumer:str) needs { std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let name = "Standalone release"
+    if output(r.src,"cp",["docs/evidence/ember.wav","examples/consumer/starter/ember.wav"]) is .None ||
+       !build(consumer,"yard.scaffold","buoy-maker") {
+        report(mut r,name,"fail","Cannot stage Buoy or build project maker","null")
+        return
+    }
+    let a = parse(output(consumer,"./buoy-maker",["north",r.revision.clone(),"console"]) ?? "")
+    let b = parse(output(consumer,"./buoy-maker",["south",r.revision.clone(),"console"]) ?? "")
+    if !generated_pair(a,b,r.revision) {
+        report(mut r,name,"fail","Generated pin or release size mismatch",a.encode())
+        return
+    }
+    let pin = obj(a,"pin")
+    if output(consumer,"cp",["-R","north/release","north-play"]) is .None ||
+       output(consumer,"cp",["-R","south/release","south-play"]) is .None {
+        report(mut r,name,"fail","Could not isolate runtime folders","null")
+        return
+    }
+    let begin = std.perf.now_ns()
+    let first = parse(output("$consumer/north-play","./buoy",["right"]) ?? "")
+    let startup = std.perf.now_ns()-begin
+    let second = parse(output("$consumer/south-play","./buoy",["right"]) ?? "")
+    let reverse = parse(output("$consumer/south-play","./buoy",["left"]) ?? "")
+    let matches = probe_matches(pin,first,true,false) && probe_matches(pin,second,true,false) &&
+        probe_matches(pin,reverse,false,false)
+    // Negative controls touch only the two throwaway copies in this export.
+    let drift = false
+    if output(consumer,"./buoy-maker",["north",r.revision.clone(),"verify"]) is .Some(_) {
+        std.sys.Fs.write_atomic("$consumer/north/kit/engine/added.metal","") ?? {
+            report(mut r,name,"fail","Could not stage SDK drift","null")
+            return
+        }
+        drift = expect(consumer,"./buoy-maker",["north",r.revision.clone(),"verify"],4) is .Some(_)
+    }
+    std.sys.Fs.write_atomic("$consumer/south-play/commands.json","[]") ?? {
+        report(mut r,name,"fail","Could not stage asset drift","null")
+        return
+    }
+    let rejected = expect("$consumer/south-play","./buoy",["right"],4) is .Some(_)
+    let ok = matches && drift && rejected && startup >= num(first,"start_ns")
+    let matrix = rakt.projects.matrix(ok && r.platform == "Linux x86_64",false)
+    let data = "{\"first\":${first.encode()},\"second\":${second.encode()},\"left\":${reverse.encode()},\"north\":${a.encode()},\"south\":${b.encode()},\"process_ns\":$startup,\"sdk_drift\":${std.json.encode(drift)},\"asset_drift\":${std.json.encode(rejected)},\"platforms\":${std.json.encode(matrix)}}"
+    if !ok {
+        std.sys.Stdio.eprintln(data)
+        report(mut r,name,"fail","Probe, replay or drift mismatch",data)
+        return
+    }
+    let bytes = num(a,"bytes")
+    let size = num(b,"bytes")
+    let ready = num(first,"start_ns")
+    let replay = rakt.host.string(first,"replay")
+    let assets = rakt.host.string(first,"assets")
+    report(mut r,name,"pass","Two clean builds $bytes/$size B · entry $ready ns · process $startup ns · replay $replay · assets $assets",data)
+    project_mac(mut r,consumer,pin)
+}
+
+test "a matching revision alone cannot pass standalone probes" {
+    let data = parse(r#"{"revision":"test"}"#)
+    assert !probe_matches(data,data,true,false)
+}

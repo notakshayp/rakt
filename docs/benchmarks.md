@@ -22,6 +22,7 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | Check | Evidence and pass criteria |
 | --- | --- |
 | [Extension lifecycle](extensions.md) | Load an independent Blood component, reject incompatible and failed upgrades, verify the previous behavior, replace its revision and account for all four cleanups after shutdown. |
+| [Standalone release](standalone.md) | Generate and release Buoy twice from a pinned SDK. Compare replay and asset fingerprints, require SDK and resource drift rejection, and report bytes, startup time and target probes. Use `--metal` for signed Apple Silicon launch. |
 | [Prism preflight](metal-consumer.md#check-assets-before-opening-metal) | Accept one masked asset and check seven ordered diagnostics across three other assets in the isolated SDK, without a GPU. |
 | [Watersheds](watersheds.md) | Compare two terrain recipes in forward, reverse and shuffled tile order. Validate drainage, catchments, normals, contacts, baked tiles and image pairs. Record generation and request times in ns and process peak RSS in bytes. |
 | [Runoff and tracks](runoff.md) | Compare all 180 weather ticks at 30 and 60 Hz. Verify shelter, ice, track persistence at two detail levels, material response, flood crossings, stream rise, exact mass and CPU step time. |
