@@ -1,0 +1,250 @@
+namespace rakt.look
+
+/// ID zero denotes the original scene colour. Every other edge names a node
+/// in this graph. Only mix has two colour inputs. Auxiliary inputs follow
+/// from the operation, so a depth value can never be wired as a colour.
+@derive(std.Json)
+pub struct Node {
+    pub id:u64
+    pub kind:str
+    pub source:u64
+    pub other:u64 = 0
+    pub on:bool = true
+    pub strength:f64 = 1.0
+    pub threshold:f64 = 0.5
+    pub radius:u64 = 1
+    pub low:u32 = 0
+    pub mid:u32 = 0x808080
+    pub high:u32 = 0xffffff
+}
+
+@derive(std.Json)
+pub struct Graph {
+    pub version:u64 = 1
+    pub enabled:bool = true
+    pub output:u64 = 0
+    pub transform:str = "linear"
+    pub ui:str = "after"
+    pub nodes:Vec<Node> = []
+}
+
+@derive(Copy,std.Json)
+pub struct Needs {
+    pub linear:bool = true
+    pub depth:bool = false
+    pub normals:bool = false
+    pub ids:bool = false
+    pub motion:bool = false
+    pub history:bool = false
+}
+
+@derive(Copy,std.Json)
+pub struct Cost {
+    pub active:u64 = 0
+    pub pruned:u64 = 0
+    pub fused:u64 = 0
+    pub passes:u64 = 0
+    pub targets:u64 = 0
+    pub taps_per_pixel:u64 = 0
+    pub needs:Needs = .{}
+}
+
+@derive(Copy)
+priv struct Op {
+    code:u64
+    strength:f64
+    threshold:f64
+    radius:u64
+    low:u32
+    mid:u32
+    high:u32
+}
+
+@derive(Copy,std.Json)
+pub struct Pass {
+    pub first:u64
+    pub count:u64
+    pub input:u64
+    pub extra:u64
+    pub target:u64
+}
+
+pub struct Plan {
+    pub cost:Cost = .{}
+    pub stages:Vec<Pass> = []
+    operations:Vec<Op> = []
+    result:u64 = 0
+}
+
+priv fn opcode(kind:str) -> u64 {
+    if kind == "identity" { return 0 }
+    if kind == "toon" { return 1 }
+    if kind == "lut" { return 2 }
+    if kind == "grain" { return 3 }
+    if kind == "fog" { return 4 }
+    if kind == "exposure" { return 5 }
+    if kind == "history" { return 6 }
+    if kind == "ink" { return 7 }
+    if kind == "bloom" { return 8 }
+    if kind == "focus" { return 9 }
+    if kind == "lens" { return 10 }
+    if kind == "mix" { return 11 }
+    99
+}
+
+priv fn valid_node(n:Node,code:u64) -> bool {
+    code <= 11 && (code == 11 || n.other == 0) && n.radius > 0 && n.radius <= 16 &&
+    n.low <= 0xffffff && n.mid <= 0xffffff && n.high <= 0xffffff &&
+    std.f64.is_finite(n.strength) && n.strength >= 0.0 && n.strength <= 1.0 &&
+    std.f64.is_finite(n.threshold) && n.threshold >= 0.0 && n.threshold <= 10000.0
+}
+
+priv fn require_inputs(mut c:Cost,code:u64) {
+    if code == 1 || code == 7 { c.needs.normals = true }
+    if code == 4 || code == 7 || code == 9 { c.needs.depth = true }
+    if code == 1 || code == 7 { c.needs.ids = true }
+    if code == 6 { c.needs.motion = true; c.needs.history = true; c.taps_per_pixel += 1 }
+    if code == 8 || code == 9 { c.taps_per_pixel += 4 }
+    if code == 10 { c.taps_per_pixel += 2 }
+    if code == 11 { c.taps_per_pixel += 1 }
+}
+
+/// Validate the complete topology before pruning. Disabled nodes alias their
+/// primary edge. Only a single-consumer chain can fuse into a prior pass.
+/// Slot zero is immutable. Release inputs only after reserving the output.
+pub fn compile(g:Graph) -> Result<Plan,str> {
+    if g.version != 1 { return .Err("version") }
+    if (g.ui != "before" && g.ui != "after") ||
+       (g.transform != "linear" && g.transform != "srgb" && g.transform != "filmic") { return .Err("display") }
+    if g.nodes.len() > 24 || g.output > 24 { return .Err("limit") }
+    let index = Vec.filled<u64>(25,25)
+    let codes = Vec.filled<u64>(25,0)
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        if n.id == 0 || n.id > 24 || n.source > 24 || n.other > 24 || index[n.id] != 25 { return .Err("node_id") }
+        let code = opcode(n.kind)
+        if !valid_node(n,code) { return .Err("node") }
+        index[n.id] = i
+        codes[n.id] = code
+    }
+    if g.output != 0 && index[g.output] == 25 { return .Err("output") }
+    let sorted:Vec<u64> = []
+    let done = Vec.filled<bool>(25,false)
+    let edge = Vec.filled<u64>(25,0)
+    done[0] = true
+    while sorted.len() < g.nodes.len() {
+        let count = sorted.len()
+        for n in g.nodes {
+            if done[n.id] { continue }
+            if (n.source != 0 && index[n.source] == 25) || (n.other != 0 && index[n.other] == 25) { return .Err("missing_edge") }
+            if !done[n.source] || !done[n.other] { continue }
+            sorted.push(n.id)
+            edge[n.id] = if n.on && codes[n.id] != 0 { n.id } else { edge[n.source] }
+            done[n.id] = true
+        }
+        if count == sorted.len() { return .Err("cycle") }
+    }
+    let live = Vec.filled<bool>(25,false)
+    let refs = Vec.filled<u64>(25,0)
+    let final_id = if g.enabled { edge[g.output] } else { 0u64 }
+    live[final_id] = true
+    for k in 0..sorted.len() {
+        let id = sorted[sorted.len()-1-k]
+        if !live[id] { continue }
+        let n = g.nodes[index[id]]
+        let src = edge[n.source]
+        live[src] = true
+        refs[src] += 1
+        if codes[id] == 11 {
+            let alt = edge[n.other]
+            live[alt] = true
+            refs[alt] += 1
+        }
+    }
+    let plan = Plan {}
+    let occupied = Vec.filled<bool>(25,false)
+    let slot = Vec.filled<u64>(25,0)
+    let last = 0u64
+    for id in sorted {
+        if !live[id] { continue }
+        let n = g.nodes[index[id]]
+        let src = edge[n.source]
+        let alt = edge[n.other]
+        let code = codes[id]
+        let op = Op {code:code,strength:n.strength,threshold:n.threshold,radius:n.radius,low:n.low,mid:n.mid,high:n.high}
+        if code <= 6 && src == last && src != 0 && refs[src] == 1 {
+            let i = plan.stages.len()-1
+            plan.stages[i].count += 1
+            plan.cost.fused += 1
+            slot[id] = slot[src]
+        } else {
+            let dest = 1u64
+            while dest < 25 && occupied[dest] { dest += 1 }
+            if dest >= 25 { return .Err("targets") }
+            occupied[dest] = true
+            slot[id] = dest
+            plan.stages.push(.{first:plan.operations.len(),count:1,input:slot[src],extra:slot[alt],target:dest})
+            plan.cost.targets = std.num.max(plan.cost.targets,dest)
+            plan.cost.taps_per_pixel += 1
+            refs[src] -= 1
+            if refs[src] == 0 { occupied[slot[src]] = false }
+            if code == 11 {
+                refs[alt] -= 1
+                if refs[alt] == 0 { occupied[slot[alt]] = false }
+            }
+        }
+        require_inputs(mut plan.cost,code)
+        plan.operations.push(op)
+        last = id
+    }
+    plan.result = slot[final_id]
+    plan.cost.passes = plan.stages.len()
+    plan.cost.active = plan.operations.len()
+    plan.cost.pruned = g.nodes.len()-plan.cost.active
+    .Ok(move plan)
+}
+
+/// The wire format is closed. Require explicit parameters in version one.
+pub fn parse(v:std.json.Value) -> Result<Graph,str> {
+    if !v.is_object() || v.len() != 6 { return .Err("graph_fields") }
+    for key in ["version","enabled","output","transform","ui","nodes"] {
+        if v.get_view(key).is_none() { return .Err("graph_fields") }
+    }
+    let rows = v.get("nodes") ?? return .Err("nodes")
+    if !rows.is_array() || rows.len() > 24 { return .Err("nodes") }
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? return .Err("node_fields")
+        if !row.is_object() || row.len() != 11 { return .Err("node_fields") }
+        for k in ["id","kind","source","other","on","strength","threshold","radius","low","mid","high"] {
+            if row.get_view(k).is_none() { return .Err("node_fields") }
+        }
+    }
+    let g = std.json.decode<Graph>(v.encode()) ?? return .Err("graph_type")
+    if compile(g) is .Err(reason) { return .Err(reason.clone()) }
+    .Ok(move g)
+}
+
+pub fn inspect(g:Graph) -> str {
+    let .Ok(plan) = compile(g) else { return "null" }
+    "{\"graph\":${std.json.encode(g)},\"cost\":${std.json.encode(plan.cost)},\"stages\":${std.json.encode(plan.stages)}}"
+}
+
+test "validate cycles and missing edges even in disabled branches" {
+    let g = Graph {output:2,nodes:[.{id:2,kind:"bloom",source:1,on:false}]}
+    assert compile(g) is .Err("missing_edge")
+    g.nodes.push(.{id:1,kind:"fog",source:2})
+    assert compile(g) is .Err("cycle")
+    g.nodes[1].source = 0
+    let .Ok(plan) = compile(g) else { assert false; return }
+    assert plan.cost.active == 1 && plan.cost.needs.depth && plan.cost.pruned == 1
+    g.version = 9
+    assert compile(g) is .Err("version")
+}
+
+test "a fanout retains both inputs until the blend and reuses retired targets" {
+    let g = Graph {output:5,nodes:[.{id:3,kind:"ink",source:1},.{id:1,kind:"toon",source:0},
+        .{id:2,kind:"lut",source:1},.{id:4,kind:"mix",source:2,other:3},.{id:5,kind:"bloom",source:4}]}
+    let .Ok(p) = compile(g) else { assert false; return }
+    assert p.cost.active == 5 && p.cost.targets == 3 && p.cost.fused == 0
+    assert p.stages[3].input != p.stages[3].extra && p.stages[3].target != p.stages[3].extra
+}
