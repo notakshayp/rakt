@@ -99,6 +99,27 @@ On an Apple Silicon Mac, run `blood run rakt.bench`. Copy the **Play with** comm
 
 Extend the [portable checks](../bench/portable.blood), [fixtures](../bench/fixtures.blood) or [Metal checks](../bench/metal.blood) in Blood. Include a deterministic input, the units and sample count, validation for missing data and a row in this guide. Use the common report writer. Link the CI summary or a revision-specific report from the pull request and state which hardware checks were skipped. Keep raw outputs under `out` and only publish reviewed evidence. Older individual experiments are in the [verification journal](status.md).
 
+## Adaptive quality
+
+Run `blood run prism.quality_route` in the standalone export or `blood run rakt.bench` at the root. The [fixture](../examples/consumer/prism/quality.blood) replays the same 360 ticks with fixed and adaptive settings at both 30 and 60 Hz. It models 60 frames of shading pressure, 60 light frames, then the same pattern for CPU work and for a 48 MiB streaming burst.
+
+These are deterministic **model predictions**. Neither duration nor residency comes from the host. Use the fixed mode for a reference and compare matched device captures before picking a shipping profile.
+
+| Profile | Missed deadlines | Frames over 160 MiB | Frames to recover after GPU, CPU and memory pressure |
+| --- | ---: | ---: | --- |
+| Fixed, both rates | 120 | 60 | No change |
+| Adaptive, 30 Hz | 6 | 5 | 12, 12, 28 |
+| Adaptive, 60 Hz | 20 | 5 | 28, 28, 28 |
+
+Read `p95_us`, `peak_bytes`, zero-based change ticks, and `reversals` in each result. A reversal here means dropping quality in the light phase or raising it during a heavy phase. The first burst frame can exceed the byte limit before the next decision. Peak usage can stay the same even if fewer frames exceed the limit.
+
+### Using the controller
+
+1. Give [`rakt.quality.controller`](../engine/quality.blood) shading and geometry lists from best to minimum. Pixel limits are fitted to the output aspect ratio. Resolution, shadow width, effect amount and visual foliage density may decrease. Higher LOD percentages raise the screen size needed for a finer mesh. A one-entry list locks that group.
+2. Start with `settings`. After each completed frame pass `observe` measured frame duration, CPU work excluding sleep and GPU waits, optional GPU execution time and tracked bytes. Costs can overlap. Use `None` for unknown GPU timing. Missing timing prevents recovery. A zero frame duration or an explicit zero GPU time returns `None` without changing state.
+3. Apply `next` to future rendering only. `visual_detail` scales a visual mesh policy. Use the same simulation, world, input and collision meshes for every tier. The game owns the render targets and transitions. Validate peak overlap before allocating or replacing resources. The controller is reactive and cannot prevent allocation failure.
+4. Inspect the three pressure flags, `missed`, `at_limit`, `changed`, `restoring` and `cooldown`. By default three consecutive overruns lower one tier. Memory pressure gets the first eligible step, shading first. Four settling frames follow any change. Twelve consecutive on-time frames at or below 80% CPU and GPU budgets and about 90% memory restore one tier. Fixed mode reports pressure without changing the authored reference.
+
 ## Presentation clock
 
 Run `blood run rakt.bench` or `blood run prism.presented` in the [exported SDK](visibility.md). The [eight-frame control](../examples/consumer/prism/presented.blood) has zero misses. Delaying only frame 38 by 48,000 µs leaves four usable intervals, one miss and a 64,000 µs peak at tick 4. Input delay p95 is 56,000 µs across five known samples. These are synthetic checks for [#67](https://github.com/notakshayp/rakt/issues/67). The recorded courtyard reports measure completion and cannot supply these clocks.
