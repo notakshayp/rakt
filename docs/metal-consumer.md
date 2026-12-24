@@ -151,9 +151,10 @@ For diagnostics, use `observe_scene(mut g,views,seconds,id,queued)` to retain a 
 
 ### Reproduce Quay
 
-Run `blood run rakt.bench` from the repository root. Add `-- --metal` for the live comparison. To run Quay alone, start from the isolated consumer export above. An existing consumer can stay fixed while you export only the SDK from a new engine revision into a fresh kit.
+Run `blood run rakt.bench` from the repository root. The portable suite validates the [material plan](evidence/quay-plan.json) and compares the recorded PNGs in **Recorded Quay captures**. Add `-- --metal` for a fresh live comparison. To run Quay alone, first run the [current consumer export](#check-assets-before-opening-metal). An existing consumer can stay fixed while you export only the SDK from a new engine revision into a fresh kit.
 
 ```sh
+cd "$root"
 blood run quay.preflight
 mkdir -p Quay.app/Contents/MacOS Quay.app/Contents/Resources
 cp quay/Info.plist Quay.app/Contents/
@@ -167,6 +168,31 @@ cat quay-results/scene.json
 ```
 
 The preflight injects a missing roughness island for asset 601, missing albedo for 602 and invalid roughness transform for 603. Panel counts are in shadow, mirror and camera order. The mirror-only pair has `[0,1,0]` and the shadow-only pair has `[1,0,0]`. Without `live.txt` the app runs the offscreen checks only. Mac CI builds and signs this package and runs the offscreen comparison when a Metal device is available.
+
+### M5 scene checks
+
+An Apple M5 running macOS 27.2.1 and Blood 0.0.19 ran the signed Quay and Prism apps built from the standalone export before the branch rebase. The [scene implementation](https://github.com/notakshayp/rakt/commit/4a47c586aea408882038492b6c845096adeb64cd) and Quay source were unchanged by the rebase. The later four-view sheet check uses the separate indexed path.
+
+The [Quay report](evidence/quay-results/scene.json) covers eight poses at alternating 400 × 400 and 256 × 256 with a 500 × 500 light. Every selected capture matched the unculled draw, the blocking drawable copy and the queued drawable copy byte for byte. For example, compare [capture 4](evidence/quay-results/capture-4.png), [blocking 4](evidence/quay-results/blocking-4.png) and [queued 4](evidence/quay-results/queued-4.png). The copies are taken before display composition.
+
+| Panels visible in reflection only | Change panel color | Increase water roughness |
+| --- | --- | --- |
+| ![Striped and checked panels reflected in water](evidence/quay-results/queued-4.png) | ![Pink and gold reflection](evidence/quay-results/control-0.png) | ![Rough water with no panel reflection](evidence/quay-results/control-1.png) |
+
+| Fill the reflected panels | Panels visible in shadow only | Fill the shadow casters |
+| --- | --- | --- |
+| ![Solid panels reflected in the water](evidence/quay-results/control-2.png) | ![Perforated shadow on the wall](evidence/quay-results/queued-6.png) | ![Opaque shadow on the same wall](evidence/quay-results/control-3.png) |
+
+All four saved controls differed from their matching captures. The app also shifted the roughness UVs, checked that the image changed and confirmed that a rejected replacement preserved that image. Two queued poses retained 7,608,576 target bytes. Frames 13–18 reused both sets without allocation or retirement while changing the material and geometry buffers. Shutdown returned frames 31 and 32 in order after the game released its meshes and material references.
+
+The table gives medians in microseconds over the eight diagnostic draws in each mode. The four pass columns measure CPU encoding. Blocking submission includes the wait. GPU duration covers the command including the diagnostic copy. The short run includes setup and resize and cannot establish a sustained frame rate.
+
+| Mode | Shadow | Mirror | Camera | Resolve | Acquire | Submit | GPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Blocking | 16.33 | 8.27 | 5.88 | 14.21 | 7,129.83 | 994.67 | 740.5 |
+| Queued | 15.44 | 11.44 | 8.00 | 15.75 | 12,900.67 | 8.67 | 195.0 |
+
+With the same shader, [Prism's lake](evidence/quay-results/prism-scene.json) passed nine comparisons, three presentations and restoration. [The masked panels](evidence/quay-results/prism-panels.json) passed 64 comparisons covering 6,400,000 pixels and reused their geometry for all 120 camera moves. Both lake PNGs and all eight masked-panel PNGs matched the earlier [lake](#render-a-scene-with-shadows-and-a-reflection) and [panel](cutout.md#per-material-scene-masks) captures byte for byte.
 
 ## Integrate a scene
 
