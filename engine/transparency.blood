@@ -1,0 +1,206 @@
+namespace rakt.transparency
+
+/// Top-left origin, centres at (i+0.5,j+0.5), linear RGB and camera-axis depth.
+@derive(Copy)
+pub struct Opaque { pub rgb:rakt.spatial.Point, pub depth_m:f64 }
+
+/// Smoke is the background band. Only this band permits approximations.
+/// Higher bands composite in ascending order, each from far to near.
+@derive(Copy,Eq)
+pub enum Kind { Smoke, Alpha, Additive }
+@derive(Copy,Eq)
+pub enum Method { Sorted, Weighted, Half, BilinearControl }
+
+@derive(Copy)
+pub struct Card {
+    pub id:u32
+    pub band:u32
+    pub kind:Kind
+    pub x:f64
+    pub y:f64
+    pub radius_x:f64
+    pub radius_y:f64
+    pub depth_m:f64
+    pub rgb:rakt.spatial.Point
+    pub opacity:f64
+    pub ellipse:bool = true
+    pub shear:f64 = 0.0
+    pub slope_m:f64 = 0.0
+    pub soft_m:f64 = 0.0
+}
+
+pub struct Frame {
+    pub width:u64
+    pub height:u64
+    pub opaque:Vec<Opaque>
+    pub cards:Vec<Card>
+}
+
+@derive(Copy,std.Json)
+pub struct Coverage {
+    pub covered:u64 = 0
+    pub fragments:u64 = 0
+    pub peak:u64 = 0
+    pub smoke:u64 = 0
+    pub additive:u64 = 0
+    pub alpha:u64 = 0
+    pub faded:u64 = 0
+    pub hidden:u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct Budget {
+    pub smoke_fragments:u64
+    pub weighted_after:u64
+}
+
+/// Use the previous full-resolution coverage or a fresh survey. Crossing
+/// the fragment cap takes precedence over the overlap heuristic.
+pub fn choose(c:Coverage,b:Budget) -> Method {
+    if c.smoke > b.smoke_fragments { return .Half }
+    if c.smoke > 0 && c.peak > b.weighted_after { return .Weighted }
+    .Sorted
+}
+
+priv fn color_ok(p:rakt.spatial.Point) -> bool {
+    p.x >= 0.0 && p.x <= 1.0 && p.y >= 0.0 && p.y <= 1.0 && p.z >= 0.0 && p.z <= 1.0
+}
+
+pub fn valid(f:Frame) -> bool {
+    if f.width == 0 || f.height == 0 || f.width > 4096 || f.height > 4096 ||
+        f.opaque.len() != f.width*f.height || f.cards.len() > 32 { return false }
+    for p in f.opaque { if !color_ok(p.rgb) || !(p.depth_m > 0.0 && p.depth_m <= 65536.0) { return false } }
+    for i in 0..f.cards.len() {
+        let c = f.cards[i]
+        if c.id == 0 || c.id > 16777215 || c.band > 255 || (c.band == 0) != (c.kind == Kind.Smoke) ||
+            !color_ok(c.rgb) || !(c.opacity >= 0.0 && c.opacity <= 1.0 &&
+            c.radius_x >= 0.001 && c.radius_x <= 65536.0 && c.radius_y >= 0.001 && c.radius_y <= 65536.0 &&
+            std.f64.abs(c.x) <= 65536.0 && std.f64.abs(c.y) <= 65536.0 && std.f64.abs(c.shear) <= 1024.0 &&
+            c.depth_m > std.f64.abs(c.slope_m)*c.radius_x && c.depth_m <= 65536.0 &&
+            c.soft_m >= 0.0 && c.soft_m <= 65536.0) { return false }
+        for j in 0..i { if c.id == f.cards[j].id { return false } }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Hit {
+    id:u32 = 0
+    band:u32 = 0
+    depth:f64 = 0.0
+    alpha:f64 = 0.0
+    index:u64 = 0
+}
+
+priv fn sample(c:Card,x:f64,y:f64,z:f64,mut count:Coverage) -> Hit {
+    let dy = y-c.y
+    let dx = x-c.x-c.shear*dy
+    if std.f64.abs(dx) >= c.radius_x || std.f64.abs(dy) >= c.radius_y { return .{} }
+    let alpha = c.opacity
+    if c.ellipse {
+        let a = dx/c.radius_x
+        let b = dy/c.radius_y
+        let radial = std.num.max(0.0,1.0-a*a-b*b)
+        alpha *= radial*radial
+    }
+    if alpha <= 0.0 { return .{} }
+    let depth = c.depth_m+dx*c.slope_m
+    if depth >= z { count.hidden += 1; return .{} }
+    if z-depth < c.soft_m {
+        alpha *= (z-depth)/c.soft_m
+        count.faded += 1
+    }
+    count.fragments += 1
+    if c.kind == Kind.Smoke { count.smoke += 1 }
+    else if c.kind == Kind.Additive { count.additive += 1 }
+    else { count.alpha += 1 }
+    .{id:c.id,band:c.band,depth:depth,alpha:alpha}
+}
+
+priv fn finish(mut c:Coverage,before:u64) {
+    let n = c.fragments-before
+    if n > 0 { c.covered += 1 }
+    c.peak = std.num.max(c.peak,n)
+}
+
+/// Count distinct pixels, depth survivors and overdraw separately. No
+/// blending, sorting or particle simulation is included in this query.
+pub fn survey(f:Frame) -> Option<Coverage> {
+    if !valid(f) { return .None }
+    let c = Coverage {}
+    for i in 0..f.opaque.len() {
+        let before = c.fragments
+        let x = (i%f.width).to_f64()+0.5
+        let y = (i/f.width).to_f64()+0.5
+        for card in f.cards { let _ = sample(card,x,y,f.opaque[i].depth_m,mut c) }
+        finish(mut c,before)
+    }
+    .Some(c)
+}
+
+@derive(Copy)
+priv struct Layer {
+    rgb:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}
+    alpha:f64 = 0.0
+}
+
+priv fn times(a:rakt.spatial.Point,k:f64) -> rakt.spatial.Point { rakt.spatial.v(a.x*k,a.y*k,a.z*k) }
+priv fn plus(a:rakt.spatial.Point,b:rakt.spatial.Point) -> rakt.spatial.Point {
+    rakt.spatial.v(a.x+b.x,a.y+b.y,a.z+b.z)
+}
+
+priv fn earlier(a:Hit,b:Hit) -> bool {
+    if a.band != b.band { return a.band < b.band }
+    if a.depth != b.depth { return a.depth > b.depth }
+    a.id < b.id
+}
+
+/// Sort independently at every pixel, including slanted intersecting cards.
+/// The weighted variant uses one RGB sum, a denominator and transmittance.
+priv fn layer(f:Frame,x:f64,y:f64,z:f64,smoke:bool,weighted:bool,
+        mut list:Vec<Hit>,mut count:Coverage) -> Layer {
+    let n:u64 = 0
+    let sum = Layer {}
+    let total = 0.0
+    for i in 0..f.cards.len() {
+        let card = f.cards[i]
+        if (card.kind == Kind.Smoke) != smoke { continue }
+        let hit = sample(card,x,y,z,mut count)
+        if hit.alpha <= 0.0 { continue }
+        if weighted {
+            let w = hit.alpha/(1.0+0.03*hit.depth*hit.depth)
+            sum.rgb = plus(sum.rgb,times(card.rgb,w))
+            sum.alpha += (1.0-sum.alpha)*hit.alpha
+            total += w
+            continue
+        }
+        hit.index = i
+        let j = n
+        while j > 0 && earlier(hit,list[j-1]) { list[j] = list[j-1]; j -= 1 }
+        list[j] = hit
+        n += 1
+    }
+    if weighted {
+        if total > 0.0 { sum.rgb = times(sum.rgb,sum.alpha/total) }
+        return sum
+    }
+    for i in 0..n {
+        let h = list[i]
+        let c = f.cards[h.index]
+        let source = times(c.rgb,h.alpha)
+        if c.kind == Kind.Additive { sum.rgb = plus(sum.rgb,source) }
+        else {
+            sum.rgb = plus(source,times(sum.rgb,1.0-h.alpha))
+            sum.alpha += (1.0-sum.alpha)*h.alpha
+        }
+    }
+    sum
+}
+
+priv fn byte(x:f64) -> u32 { std.f64.round(std.f64.clamp(x,0.0,1.0)*255.0).to_u32() }
+priv fn rgb(p:rakt.spatial.Point) -> u32 { (byte(p.x)<<16)|(byte(p.y)<<8)|byte(p.z) }
+priv fn encode(p:Layer) -> u32 { (byte(p.alpha)<<24)|rgb(p.rgb) }
+priv fn channel(x:u32,n:u32) -> f64 { ((x>>n)&255).to_f64()/255.0 }
+priv fn decode(x:u32) -> Layer {
+    .{rgb:.{x:channel(x,16),y:channel(x,8),z:channel(x,0)},alpha:channel(x,24)}
+}

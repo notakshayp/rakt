@@ -1,0 +1,118 @@
+namespace rakt.graph
+
+priv fn continues(a:Attachment,b:Attachment) -> bool {
+    a.id == b.id && a.end == .Store && b.begin == .Load
+}
+
+priv fn compatible(a:Pass,b:Pass) -> bool {
+    if !continues(a.color,b.color) { return false }
+    if a.depth is .Some(x) {
+        if b.depth is .Some(y) { return continues(x,y) }
+        return false
+    }
+    b.depth is .None
+}
+
+priv fn lifetime(g:Graph,mut s:Schedule,r:Resource,allow_tile:bool) -> str {
+    let n = s.steps.len()
+    let bytes = size(r)
+    let first = n
+    let last:u64 = 0
+    let defined = r.imported
+    let discarded = false
+    let local = allow_tile && r.transient
+    for i in 0..n {
+        let step = s.steps[i]
+        let p = g.passes[step.source]
+        let bound = attachment(p,r.id)
+        let sampled = reads(p,r.id)
+        if !sampled && bound is .None { continue }
+        if first == n { first = i }
+        last = i
+        if sampled || s.steps[first].group != step.group { local = false }
+        let load = sampled
+        if bound is .Some(a) { load = a.begin == .Load }
+        if load && !defined {
+            return if discarded { "read_discarded" } else { "read_uninitialized" }
+        }
+        if bound is .Some(a) {
+            let starts = i == 0 || s.steps[i-1].group != step.group
+            let ends = i+1 == n || s.steps[i+1].group != step.group
+            if starts && load { s.attachment_bytes += bytes; local = false }
+            if ends && a.end == .Store { s.attachment_bytes += bytes; local = false }
+            discarded = a.end == .Discard
+            defined = !discarded
+        }
+    }
+    if first == n { return "unused_resource" }
+    if r.exported && !defined { return "discarded_output" }
+    s.resources.push(.{id:r.id,first:if r.imported { 0 } else { first },
+        last:if r.exported { n-1 } else { last },bytes:bytes,local:local})
+    ""
+}
+
+/// Load/store traffic counts logical payload bytes across physical render
+/// groups. GPU compression, driver allocations and cache hits are not inferred.
+pub fn compile(g:Graph,caps:Capabilities,optimize:bool) -> Result<Schedule,str> {
+    let invalid = check(g,caps)
+    if !invalid.is_empty() { return .Err(move invalid) }
+    let sorted = order(g)
+    if sorted is .Err(message) { return .Err(message.clone()) }
+    let .Ok(indices) = sorted else { return .Err("order") }
+    let s = Schedule {backend:caps.backend}
+    for i in 0..indices.len() {
+        let index = indices[i]
+        let p = g.passes[index]
+        let step = Step {id:p.id,source:index,group:0,fetch:path(p.fetch,caps.fetch,.Snapshot),
+            indirect:path(p.indirect,caps.indirect,.Direct),arrays:path(p.arrays,caps.arrays,.SplitSlices)}
+        if step.fetch == .Snapshot {
+            let k = resource(g,p.color.id) ?? return .Err("unknown_color")
+            step.snapshot_bytes = size(g.resources[k])
+            s.attachment_bytes += 2*step.snapshot_bytes
+        }
+        if i == 0 || !optimize || !caps.fusion || step.fetch == .Snapshot ||
+           !compatible(g.passes[indices[i-1]],p) { s.groups += 1 }
+        step.group = s.groups-1
+        s.steps.push(step)
+    }
+    for r in g.resources {
+        let issue = lifetime(g,mut s,r,optimize && caps.tile)
+        if !issue.is_empty() { return .Err(move issue) }
+    }
+    for group in 0..s.groups {
+        let live:u64 = 0
+        let tile:u64 = 0
+        for r in s.resources {
+            if s.steps[r.first].group <= group && group <= s.steps[r.last].group {
+                if r.local { tile += r.bytes } else { live += r.bytes }
+            }
+        }
+        for step in s.steps { if step.group == group { live += step.snapshot_bytes } }
+        s.peak_live_bytes = std.num.max(s.peak_live_bytes,live)
+        s.peak_tile_bytes = std.num.max(s.peak_tile_bytes,tile)
+    }
+    .Ok(move s)
+}
+
+/// Describe the four standard scene passes. The material resolve samples
+/// light depth, mirror color and both camera attachments. Only unused shadow
+/// color and reflection depth can stay local to their respective groups.
+pub fn scene_graph(v:rakt.spatial.SceneViews) -> Graph {
+    let w = v.camera.width
+    let h = v.camera.height
+    let x = v.light.width
+    let y = v.light.height
+    .{resources:[
+            .{id:1,width:x,height:y,format:.Rgba8,transient:true},
+            .{id:2,width:x,height:y,format:.Depth32},
+            .{id:3,width:w,height:h,format:.Rgba8},
+            .{id:4,width:w,height:h,format:.Depth32,transient:true},
+            .{id:5,width:w,height:h,format:.Rgba8},
+            .{id:6,width:w,height:h,format:.Depth32},
+            .{id:7,width:w,height:h,format:.Bgra8,exported:true}],
+       passes:[
+            .{id:1,color:.{id:1,end:.Discard},depth:.Some(.{id:2})},
+            .{id:2,after:[1],color:.{id:3},depth:.Some(.{id:4,end:.Discard})},
+            .{id:3,after:[2],color:.{id:5},depth:.Some(.{id:6})},
+            .{id:4,after:[3],reads:[2,3,5,6],color:.{id:7}}]}
+}

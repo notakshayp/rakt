@@ -117,6 +117,10 @@ Call `rakt.timing.rolling_pacing(intervals,hz,width,allowed)` on one continuous 
 
 Find **Release bundles** in the report. `audit.graph.entries` records the root, parent edge, group and raw and compressed bytes for each stable ID. Compare `audit.partial` with `install.resume` and check `install.colors` for red, red, green, red, green across interruption, rejection, installation, rollback and restoration. See [the offline procedure](bundles.md).
 
+## Inspect transparent effects
+
+See the [Kiln comparison](transparency.md). Match the particle count before comparing projected footprints. Check the smoke leak control and thin-layer errors, then read the composition p95, modeled traffic and live target bytes.
+
 ## Inspect an asset edit
 
 Use **Asset reload** in the benchmark JSON. Compare `edited` and `rejected` for identical revisions, compressed bytes and fingerprint. Compare `fixed` and `other` for changed compression and the same raw byte count. The [asset guide](assets.md) maps each changed bit to a record, including dependent material and model bindings.
@@ -128,6 +132,10 @@ Run [the independent cloth lab](flex.md) for the two budget reports. Compare the
 ## Inspect a character pose
 
 [Run the standalone courier](motion.md) to read selected clips, pose samples, contact ticks and crowd costs as JSON. The pose at tick 45 includes the physical jump height and the pose at tick 68 records the grip.
+
+## Check a game release
+
+Inspect **Standalone release** and **Standalone Apple Silicon** in the benchmark report. Compare `north.pin` and `south.pin` before reviewing the replay and resource digests. Check `sdk_drift`, `asset_drift` and the `platforms` array. A compiled app without a graphical launch has no measured Metal result. See [the clean export](standalone.md).
 
 ## Inspect an independent scene
 
@@ -144,6 +152,10 @@ Read **World streaming** in the shared benchmark JSON. Compare `stream.last` wit
 ## Inspect weather and tracks
 
 Use the [rain path](runoff.md) to compare slow and fast digests, material gains, snow and ice depths, and the exact volume accumulated at each outlet. Inspect changes at ticks 13, 19, 31 and 117.
+
+## Inspect the atmosphere
+
+Read the [Tarn replay](atmosphere.md) in valley and shelter pairs. Compare visibility, wind, listener gains, shaft radiance and projected shadow direction. Verify the camera and weather cuts before comparing temporal stability.
 
 ## Inspect a multipass draw
 
