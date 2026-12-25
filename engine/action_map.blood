@@ -1,0 +1,188 @@
+namespace rakt.input
+
+@derive(Copy,Eq)
+pub enum Kind { Keyboard, Pointer, Gamepad, Touch, Headless }
+
+@derive(Copy)
+pub struct Device { pub id:u64, pub kind:Kind, pub feedback:bool = false }
+
+@derive(Copy)
+pub struct Binding { pub kind:Kind, pub code:u64, pub action:u64 }
+
+@derive(Copy)
+pub struct Gate {
+    pub focused:bool = true
+    pub paused:bool = false
+    /// Zero allows any connected device. Otherwise only this device owns input.
+    pub owner:u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct Edge { pub device:u64, pub action:u64, pub down:bool }
+
+@derive(Copy,std.Json)
+pub struct Pulse { pub device:u64, pub percent:u64, pub ms:u64 }
+
+@derive(Copy)
+priv struct Hold { device:u64, code:u64, action:u64 }
+
+pub struct Map {
+    devices:Vec<Device> = []
+    bindings:Vec<Binding> = []
+    held:Vec<Hold> = []
+    pulses:Vec<Pulse> = []
+    gate:Gate = .{}
+}
+
+pub fn connected(m:Map,id:u64) -> Option<Device> {
+    for d in m.devices { if d.id == id { return .Some(d) } }
+    .None
+}
+
+pub fn plug(mut m:Map,d:Device) -> bool {
+    if d.id == 0 || m.devices.len() >= 32 || connected(m,d.id) is .Some(_) { return false }
+    m.devices.push(d)
+    true
+}
+
+pub fn allowed(m:Map,id:u64) -> bool {
+    m.gate.focused && !m.gate.paused && (m.gate.owner == 0 || m.gate.owner == id) &&
+        connected(m,id) is .Some(_)
+}
+
+pub fn held(m:Map,action:u64) -> bool {
+    for h in m.held { if h.action == action { return true } }
+    false
+}
+
+/// Release a physical source. Report an up edge only when it was the last
+/// holder of that action. Also cancel pending feedback for the device.
+priv fn flush(mut m:Map,id:u64) -> Vec<Edge> {
+    let released:Vec<Edge> = []
+    let keep:Vec<Hold> = []
+    let pulses:Vec<Pulse> = []
+    for p in m.pulses { if id != 0 && id != p.device { pulses.push(p) } }
+    for h in m.held { if id != 0 && id != h.device { keep.push(h) } }
+    for h in m.held {
+        if id != 0 && h.device != id { continue }
+        let stays = false
+        for other in keep { if h.action == other.action { stays = true } }
+        for edge in released { if h.action == edge.action { stays = true } }
+        if !stays { released.push(.{device:h.device,action:h.action,down:false}) }
+    }
+    m.held = move keep
+    m.pulses = move pulses
+    released
+}
+
+pub fn unplug(mut m:Map,id:u64) -> Vec<Edge> {
+    if id == 0 { return [] }
+    let keep:Vec<Device> = []
+    for d in m.devices { if d.id != id { keep.push(d) } }
+    m.devices = move keep
+    if m.gate.owner == id { m.gate.owner = 0 }
+    flush(mut m,id)
+}
+
+pub fn gate(mut m:Map,state:Gate) -> Vec<Edge> {
+    let clear = !state.focused || state.paused || state.owner != m.gate.owner
+    m.gate = state
+    if clear { flush(mut m,0) } else { [] }
+}
+
+pub fn control(m:Map,kind:Kind,action:u64) -> Option<u64> {
+    for b in m.bindings { if b.kind == kind && b.action == action { return .Some(b.code) } }
+    .None
+}
+
+/// One physical code per action per device family. Code zero is valid.
+/// Conflicting edits and edits while the action is held leave the map intact.
+pub fn bind(mut m:Map,next:Binding) -> bool {
+    if next.action == 0 || held(m,next.action) { return false }
+    let slot = m.bindings.len()
+    for i in 0..m.bindings.len() {
+        let b = m.bindings[i]
+        if next.kind != b.kind { continue }
+        if b.action == next.action { slot = i }
+        else if b.code == next.code { return false }
+    }
+    if slot < m.bindings.len() { m.bindings[slot] = next }
+    else if slot < 256 { m.bindings.push(next) }
+    else { return false }
+    true
+}
+
+/// Feed transitions, excluding OS key repeats. Duplicate downs and extra
+/// releases are harmless, including a delayed up from an unplugged device.
+pub fn transition(mut m:Map,id:u64,code:u64,down:bool) -> Option<Edge> {
+    if !allowed(m,id) { return .None }
+    let d = connected(m,id) ?? return .None
+    for i in 0..m.held.len() {
+        let h = m.held[i]
+        if h.device != id || h.code != code { continue }
+        if down { return .None }
+        let last = m.held.len()-1
+        let tail = m.held[last]
+        m.held[i] = tail
+        m.held.truncate(last)
+        if held(m,h.action) { return .None }
+        return .Some(.{device:id,action:h.action,down:false})
+    }
+    if !down || m.held.len() >= 256 { return .None }
+    for b in m.bindings {
+        if b.kind == d.kind && b.code == code {
+            let active = held(m,b.action)
+            m.held.push(.{device:id,code:code,action:b.action})
+            if active { return .None }
+            return .Some(.{device:id,action:b.action,down:true})
+        }
+    }
+    .None
+}
+
+/// This is a bounded output queue. The host decides which physical
+/// actuator can play it and can report unsupported hardware separately.
+pub fn pulse(mut m:Map,p:Pulse) -> bool {
+    let d = connected(m,p.device) ?? return false
+    if !d.feedback || !allowed(m,p.device) || p.percent == 0 || p.percent > 100 ||
+       p.ms == 0 || p.ms > 500 || m.pulses.len() >= 32 { return false }
+    m.pulses.push(p)
+    true
+}
+
+pub fn feedback(mut m:Map) -> Vec<Pulse> {
+    let pending = m.pulses.clone()
+    m.pulses = []
+    pending
+}
+
+pub struct Edit {
+    pub text:str = ""
+    pub limit:u64 = 32
+}
+
+/// Commit UTF-8 text separately from key events. Reject the whole commit
+/// on overflow or a control character, preserving the previous buffer.
+pub fn insert(mut field:Edit,value:str) -> bool {
+    if field.limit > 1024 || value.len() > 8192 || field.text.len() > 8192-value.len() { return false }
+    let i = 0u64
+    while i < value.len() {
+        let c = std.text.scalar_at(value,i)
+        if c < 32 || (c >= 127 && c < 160) || c == 0x2028 || c == 0x2029 { return false }
+        i += 1
+        while i < value.len() && (value.byte(i)&0xc0) == 0x80 { i += 1 }
+    }
+    let combined = std.text.concat(field.text,value)
+    if std.text.grapheme_count(combined) > field.limit { return false }
+    field.text = move combined
+    true
+}
+
+pub fn erase(mut field:Edit) -> bool {
+    if field.text.is_empty() { return false }
+    let end = std.text.prev_grapheme(field.text,field.text.len())
+    let bytes:[u8] = field.text
+    let shorter = std.text.from_utf8_slice(bytes[0..end]) ?? return false
+    field.text = move shorter
+    true
+}
