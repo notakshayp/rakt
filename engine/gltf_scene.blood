@@ -1,0 +1,258 @@
+namespace rakt.gltf
+
+/// Three axis columns and a translation. It keeps the uneven scale and mirror
+/// that a rotation and a position cannot.
+@derive(Copy,std.Json)
+pub struct Affine { pub x:rakt.spatial.Point, pub y:rakt.spatial.Point, pub z:rakt.spatial.Point, pub t:rakt.spatial.Point }
+
+pub fn identity() -> Affine {
+    .{x:rakt.spatial.v(1.0,0.0,0.0),y:rakt.spatial.v(0.0,1.0,0.0),z:rakt.spatial.v(0.0,0.0,1.0),t:rakt.spatial.v(0.0,0.0,0.0)}
+}
+
+priv fn along(a:Affine,p:rakt.spatial.Point) -> rakt.spatial.Point {
+    rakt.spatial.v(a.x.x*p.x+a.y.x*p.y+a.z.x*p.z,a.x.y*p.x+a.y.y*p.y+a.z.y*p.z,a.x.z*p.x+a.y.z*p.y+a.z.z*p.z)
+}
+pub fn place(a:Affine,p:rakt.spatial.Point) -> rakt.spatial.Point { rakt.motion.plus(along(a,p),a.t) }
+pub fn multiply(a:Affine,b:Affine) -> Affine { .{x:along(a,b.x),y:along(a,b.y),z:along(a,b.z),t:place(a,b.t)} }
+
+priv fn unit(p:rakt.spatial.Point) -> rakt.spatial.Point {
+    let n = std.f64.sqrt(rakt.spatial.dot(p,p))
+    if n <= 0.0 { return rakt.spatial.v(0.0,1.0,0.0) }
+    rakt.motion.scale(p,1.0/n)
+}
+
+/// Normals turn with the inverse transpose. A mirror also flips the triangle,
+/// so keep the normal on the outside.
+pub fn place_normal(a:Affine,n:rakt.spatial.Point) -> rakt.spatial.Point {
+    let x = rakt.spatial.cross(a.y,a.z)
+    let y = rakt.spatial.cross(a.z,a.x)
+    let z = rakt.spatial.cross(a.x,a.y)
+    let sign = if rakt.spatial.dot(a.x,x) < 0.0 { -1.0 } else { 1.0 }
+    unit(rakt.motion.scale(rakt.motion.plus(rakt.motion.plus(rakt.motion.scale(x,n.x),rakt.motion.scale(y,n.y)),rakt.motion.scale(z,n.z)),sign))
+}
+
+pub fn mirrored(a:Affine) -> bool { rakt.spatial.dot(a.x,rakt.spatial.cross(a.y,a.z)) < 0.0 }
+
+pub fn local(place:rakt.spatial.Point,turn:rakt.motion.Q,scale:rakt.spatial.Point) -> Affine {
+    .{x:rakt.motion.scale(rakt.motion.rotate(turn,rakt.spatial.v(1.0,0.0,0.0)),scale.x),
+      y:rakt.motion.scale(rakt.motion.rotate(turn,rakt.spatial.v(0.0,1.0,0.0)),scale.y),
+      z:rakt.motion.scale(rakt.motion.rotate(turn,rakt.spatial.v(0.0,0.0,1.0)),scale.z),t:place}
+}
+
+/// Recover position, rotation and scale. Shear has no such form.
+priv fn split(a:Affine,mut n:Node) -> bool {
+    let sx = std.f64.sqrt(rakt.spatial.dot(a.x,a.x))
+    let sy = std.f64.sqrt(rakt.spatial.dot(a.y,a.y))
+    let sz = std.f64.sqrt(rakt.spatial.dot(a.z,a.z))
+    if sx < 0.000000001 || sy < 0.000000001 || sz < 0.000000001 { return false }
+    if mirrored(a) { sx = -sx }
+    let x = rakt.motion.scale(a.x,1.0/sx)
+    let y = rakt.motion.scale(a.y,1.0/sy)
+    let z = rakt.motion.scale(a.z,1.0/sz)
+    if std.f64.abs(rakt.spatial.dot(x,y)) > 0.000001 || std.f64.abs(rakt.spatial.dot(y,z)) > 0.000001 ||
+       std.f64.abs(rakt.spatial.dot(z,x)) > 0.000001 { return false }
+    let t = x.x+y.y+z.z
+    let q = rakt.motion.Q {}
+    if t > 0.0 {
+        let k = std.f64.sqrt(t+1.0)*2.0
+        q = .{x:(y.z-z.y)/k,y:(z.x-x.z)/k,z:(x.y-y.x)/k,w:k/4.0}
+    } else if x.x > y.y && x.x > z.z {
+        let k = std.f64.sqrt(1.0+x.x-y.y-z.z)*2.0
+        q = .{x:k/4.0,y:(x.y+y.x)/k,z:(z.x+x.z)/k,w:(y.z-z.y)/k}
+    } else if y.y > z.z {
+        let k = std.f64.sqrt(1.0+y.y-x.x-z.z)*2.0
+        q = .{x:(x.y+y.x)/k,y:k/4.0,z:(y.z+z.y)/k,w:(z.x-x.z)/k}
+    } else {
+        let k = std.f64.sqrt(1.0+z.z-x.x-y.y)*2.0
+        q = .{x:(z.x+x.z)/k,y:(y.z+z.y)/k,z:k/4.0,w:(x.y-y.x)/k}
+    }
+    n.place = a.t
+    n.turn = q
+    n.scale = rakt.spatial.v(sx,sy,sz)
+    true
+}
+
+/// Local values for every node at one moment.
+pub struct Pose { pub nodes:Vec<Stance>, pub weights:Vec<Vec<f64>> }
+@derive(Copy)
+pub struct Stance { pub place:rakt.spatial.Point, pub turn:rakt.motion.Q, pub scale:rakt.spatial.Point }
+
+/// The document's own pose, before any animation.
+pub fn rest(s:Scene) -> Pose {
+    let p = Pose {nodes:[],weights:[]}
+    for n in s.nodes {
+        p.nodes.push(.{place:n.place,turn:n.turn,scale:n.scale})
+        p.weights.push(if !n.weights.is_empty() { n.weights.clone() } else if n.mesh != 0 { s.meshes[n.mesh-1].weights.clone() } else { [] })
+    }
+    p
+}
+
+priv fn slerp(a:[f64;4],b:[f64;4],t:f64) -> [f64;4] {
+    let c = a[0]*b[0]+a[1]*b[1]+a[2]*b[2]+a[3]*b[3]
+    let sign = if c < 0.0 { -1.0 } else { 1.0 }
+    c = std.f64.min(1.0,c*sign)
+    let u = 1.0-t
+    let v = t
+    if c < 0.9999999 {
+        let angle = std.f64.acos(c)
+        let k = 1.0/std.f64.sin(angle)
+        u = std.f64.sin((1.0-t)*angle)*k
+        v = std.f64.sin(t*angle)*k
+    }
+    v *= sign
+    [a[0]*u+b[0]*v,a[1]*u+b[1]*v,a[2]*u+b[2]*v,a[3]*u+b[3]*v]
+}
+
+/// Value of one channel, held at its first and last keys.
+pub fn sample(c:Channel,seconds:f64) -> Vec<f64> {
+    let n = c.times.len()
+    let w = c.width
+    let cubic = c.blend == .Cubic
+    let stride = if cubic { w*3 } else { w }
+    let key = if cubic { w } else { 0 }
+    let out:Vec<f64> = []
+    let hi = 0u64
+    let top = n
+    while hi < top { let m = (hi+top)/2; if c.times[m] <= seconds { hi = m+1 } else { top = m } }
+    if hi == 0 || hi == n || c.blend == .Step {
+        let k = if hi == 0 { 0 } else { hi-1 }
+        for i in 0..w { out.push(c.values[k*stride+key+i]) }
+    } else {
+        let lo = hi-1
+        let span = c.times[hi]-c.times[lo]
+        let t = (seconds-c.times[lo])/span
+        if cubic {
+            let t2 = t*t
+            let t3 = t2*t
+            for i in 0..w {
+                let p0 = c.values[lo*stride+w+i]
+                let m0 = c.values[lo*stride+w*2+i]*span
+                let p1 = c.values[hi*stride+w+i]
+                let m1 = c.values[hi*stride+i]*span
+                out.push((2.0*t3-3.0*t2+1.0)*p0+(t3-2.0*t2+t)*m0+(3.0*t2-2.0*t3)*p1+(t3-t2)*m1)
+            }
+        } else if c.path == .Turn {
+            let a = c.values.view_of()[lo*4..lo*4+4]
+            let b = c.values.view_of()[hi*4..hi*4+4]
+            for x in slerp([a[0],a[1],a[2],a[3]],[b[0],b[1],b[2],b[3]],t) { out.push(x) }
+        } else { for i in 0..w { let a = c.values[lo*w+i]; out.push(a+(c.values[hi*w+i]-a)*t) } }
+    }
+    if c.path == .Turn {
+        let size = std.f64.sqrt(out[0]*out[0]+out[1]*out[1]+out[2]*out[2]+out[3]*out[3])
+        if size > 0.0 { for i in 0u64..4 { out[i] = out[i]/size } } else { out[3] = 1.0 }
+    }
+    out
+}
+
+/// Overwrite the animated parts of a pose. Clips are one-based.
+pub fn animate(s:Scene,clip:u64,seconds:f64,mut p:Pose) -> bool {
+    if clip == 0 || clip > s.clips.len() || !std.f64.is_finite(seconds) || p.nodes.len() != s.nodes.len() { return false }
+    for c in s.clips[clip-1].channels {
+        let v = sample(c,seconds)
+        let i = c.node-1
+        match c.path {
+            .Place => { p.nodes[i].place = rakt.spatial.v(v[0],v[1],v[2]) }
+            .Scale => { p.nodes[i].scale = rakt.spatial.v(v[0],v[1],v[2]) }
+            .Turn => { p.nodes[i].turn = .{x:v[0],y:v[1],z:v[2],w:v[3]} }
+            .Weights => { p.weights[i] = move v }
+        }
+    }
+    true
+}
+
+/// World transform of every node. Parents may come after their children.
+pub fn world(s:Scene,p:Pose) -> Vec<Affine> {
+    let out = Vec.filled<Affine>(s.nodes.len(),identity())
+    let done = Vec.filled<bool>(s.nodes.len(),false)
+    let chain:Vec<u64> = []
+    for i in 0..s.nodes.len() {
+        chain.truncate(0)
+        let k = i+1
+        while k != 0 && !done[k-1] { chain.push(k-1); k = s.nodes[k-1].parent }
+        while !chain.is_empty() {
+            let at = chain[chain.len()-1]
+            chain.truncate(chain.len()-1)
+            let m = s.nodes[at].matrix.view_of()
+            let own = if m.is_empty() { local(p.nodes[at].place,p.nodes[at].turn,p.nodes[at].scale) } else {
+                Affine {x:rakt.spatial.v(m[0],m[1],m[2]),y:rakt.spatial.v(m[4],m[5],m[6]),z:rakt.spatial.v(m[8],m[9],m[10]),t:rakt.spatial.v(m[12],m[13],m[14])} }
+            let up = s.nodes[at].parent
+            out[at] = if up == 0 { own } else { multiply(out[up-1],own) }
+            done[at] = true
+        }
+    }
+    out
+}
+
+/// Nodes reached from the chosen scene, in document order.
+pub fn shown(s:Scene) -> Vec<bool> {
+    // 0 is unknown, 1 hidden, 2 shown.
+    let state = Vec.filled<u8>(s.nodes.len(),0)
+    for r in s.roots { state[r-1] = 2 }
+    let out:Vec<bool> = []
+    for i in 0..s.nodes.len() {
+        let k = i+1
+        while state[k-1] == 0 && s.nodes[k-1].parent != 0 { k = s.nodes[k-1].parent }
+        let found:u8 = if state[k-1] == 2 { 2 } else { 1 }
+        k = i+1
+        while k != 0 && state[k-1] == 0 { state[k-1] = found; k = s.nodes[k-1].parent }
+        out.push(found == 2)
+    }
+    out
+}
+
+/// glTF looks along -Z and Rakt along +Z. Flip Z when drawing. Screen winding
+/// does not change.
+pub fn facing(p:rakt.spatial.Point) -> rakt.spatial.Point { rakt.spatial.v(p.x,p.y,-p.z) }
+
+/// Rakt's view through a perspective camera node. Roll is not kept.
+pub fn view(s:Scene,node:u64,bones:[Affine]) -> Option<rakt.spatial.Camera> {
+    if node == 0 || node > s.nodes.len() || bones.len() != s.nodes.len() || s.nodes[node-1].camera == 0 { return .None }
+    let c = s.cameras[s.nodes[node-1].camera-1]
+    if !c.perspective { return .None }
+    let f = facing(unit(rakt.motion.scale(bones[node-1].z,-1.0)))
+    .Some(.{eye:facing(bones[node-1].t),yaw:std.f64.atan2(f.x,f.z),pitch:std.f64.asin(std.num.clamp<f64>(f.y,-1.0,1.0)),
+        focal_px:90.0/std.f64.tan(c.yfov*0.5),near_m:c.near})
+}
+
+pub struct Surface { pub positions:Vec<rakt.spatial.Point>, pub normals:Vec<rakt.spatial.Point>, pub flipped:bool }
+
+/// One part in world space, with morphs first, then its skin or its node. A
+/// skinned mesh ignores its own node, as the format requires.
+pub fn surface(s:Scene,node:u64,index:u64,p:Pose,bones:[Affine]) -> Option<Surface> {
+    if node == 0 || node > s.nodes.len() || bones.len() != s.nodes.len() { return .None }
+    let n = s.nodes[node-1]
+    if n.mesh == 0 || index >= s.meshes[n.mesh-1].parts.len() { return .None }
+    let q = s.meshes[n.mesh-1].parts[index]
+    let r = Surface {positions:q.positions.clone(),normals:q.normals.clone(),flipped:n.skin == 0 && mirrored(bones[node-1])}
+    let w = p.weights[node-1].view_of()
+    for t in 0..q.targets.len() {
+        if t >= w.len() || w[t] == 0.0 { continue }
+        for i in 0..q.targets[t].positions.len() { r.positions[i] = rakt.motion.plus(r.positions[i],rakt.motion.scale(q.targets[t].positions[i],w[t])) }
+        for i in 0..q.targets[t].normals.len() { r.normals[i] = rakt.motion.plus(r.normals[i],rakt.motion.scale(q.targets[t].normals[i],w[t])) }
+    }
+    if n.skin == 0 {
+        for i in 0..r.positions.len() {
+            r.positions[i] = place(bones[node-1],r.positions[i])
+            r.normals[i] = place_normal(bones[node-1],r.normals[i])
+        }
+        return .Some(move r)
+    }
+    let k = s.skins[n.skin-1]
+    let palette:Vec<Affine> = []
+    for j in 0..k.joints.len() { palette.push(multiply(bones[k.joints[j]-1],k.inverse[j])) }
+    for i in 0..r.positions.len() {
+        let m = Affine {x:rakt.spatial.v(0.0,0.0,0.0),y:rakt.spatial.v(0.0,0.0,0.0),z:rakt.spatial.v(0.0,0.0,0.0),t:rakt.spatial.v(0.0,0.0,0.0)}
+        for x in 0u64..4 {
+            let share = q.weights[i][x]
+            if share == 0.0 { continue }
+            let b = palette[q.joints[i][x].to_u64()]
+            m.x = rakt.motion.plus(m.x,rakt.motion.scale(b.x,share))
+            m.y = rakt.motion.plus(m.y,rakt.motion.scale(b.y,share))
+            m.z = rakt.motion.plus(m.z,rakt.motion.scale(b.z,share))
+            m.t = rakt.motion.plus(m.t,rakt.motion.scale(b.t,share))
+        }
+        r.positions[i] = place(m,r.positions[i])
+        r.normals[i] = place_normal(m,r.normals[i])
+    }
+    .Some(move r)
+}

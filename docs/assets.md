@@ -32,7 +32,7 @@ The [glTF reader](../engine/import_gltf.blood) follows a constrained [Khronos gl
 - The [media reader](../engine/import_media.blood) accepts non-interlaced RGB8 and RGBA8 PNGs up to 16 MiB, square power-of-two sides up to 1,024 and filters 0–4. Mips use the [atlas API](mips.md) with repeat addressing. Color uses sRGB with linear alpha. Tangent and mask data use linear channels.
 - RIFF WAVE supports one mono PCM16 data chunk, a 16-byte format chunk and sample rates from 8 to 192 kHz within 32 MiB. The route reads the repository's existing Ember recording without playing or altering it.
 
-Use another import path for GLB, embedded resources, sparse accessors, morphs, arbitrary node transforms, custom material factors or extensions, multiple clips and other codecs. This reader is a runtime loader for the described subset. It does not perform full schema validation or preserve optional features outside the profile. Reload is synchronous and owner-triggered.
+Use [rakt.gltf](models.md) for GLB, embedded resources, sparse accessors, morphs, arbitrary node transforms, custom material factors and multiple clips. This reader is a runtime loader for the described subset. It does not perform full schema validation or preserve optional features outside the profile. Reload is synchronous and owner-triggered.
 
 ## Reproduce
 
