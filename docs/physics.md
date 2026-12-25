@@ -41,6 +41,18 @@ The JSON `queries` reports nearest-rank p50, p95 and p99 of 100 batch means in n
 
 The broad phase sorts swept AABBs by their X minimum and uses prefix maxima to skip disjoint ranges. Y and Z bounds and bilateral filters precede narrow-phase tests. Candidate counts depend on overlap. A dense pile can approach a full scan. The index is rebuilt during impact resolution.
 
-Casts use conservative advancement against the target's relative motion. A sphere or an upright capsule tests closest points against a sphere or a box in box-local space. The solver advances to the earliest impact, applies restitution and a friction impulse with solid-sphere inertia, then integrates the remaining time. Spin updates a normalized quaternion. The iteration cap is 48 per cast and 64 impact searches per tick. Excess impact work returns `impact_budget` without publishing a partial tick.
+Casts use conservative advancement against the target's relative motion. A sphere or an upright capsule tests closest points against a sphere or a box in box-local space. The solver advances to the earliest impact, applies restitution and a friction impulse with solid-sphere inertia, then integrates the remaining time. Spin updates a normalized quaternion. The iteration cap is 48 per cast and 64 impact searches per tick. If a small world uses all 64 searches, that partial flight is discarded and the same step is solved as a crowd.
+
+### Crowds
+
+A world with more than 32 movable bodies solves all of its contacts together. [The crowd solver](../engine/physics_crowd.blood) gathers neighbouring pairs, starts from the previous step's impulses and makes twelve passes over normal and friction impulses. It then corrects overlap beyond 0.5 mm. Work grows with neighbouring pairs, and a large contact count cannot reject a step.
+
+Bodies are held behind the separating plane of any surface they could reach in the step, so fast bodies cannot cross a thin box. A body passing close to a sharp corner can stop early. Touching bodies sleep together after half a second below 3 cm/s, and wake together when a neighbour moves or support is lost. Contact removes spin at 1.5 per second to model rolling resistance. Contacts are resolved together, so ordered chains of elastic impacts are less exact than in a small world. Keep a precise impact experiment in its own world of 32 or fewer movable bodies.
+
+[![Three hundred spheres, stuck before and settled after](evidence/physics-crowd.png)](evidence/physics-crowd.mp4)
+
+The [recording](evidence/physics-crowd.mp4) plots the positions that a870a58 and the crowd solver reported for the same 300 spheres. The earlier solver stops at tick 46.
+
+The **3D physics** row drops 64, 1,000 and 5,000 spheres into walled yards for 360 steps. It requires every step to advance, overlap below 2 cm and all 64 bodies asleep. Read `crowds` for step times, contacts and heap allocations per step.
 
 Jointed worlds take four substeps. Each uses 16 rounds of mass-weighted distance projection and radial velocity correction. Corrections are swept against other bodies. This iterative scheme dissipates energy. It supports centre-distance links, without hinge motors or a general vehicle model. Boxes are fixed-orientation supports. Moving supports translate at constant velocity. The tests cover these shapes and prescribed courses, with no claim of arbitrary triangle meshes, dynamic box stacks or bit-identical cross-platform arithmetic. Existing 2D trigger masks and one-dimensional drop fixtures remain independent.
