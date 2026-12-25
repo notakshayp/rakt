@@ -1,0 +1,135 @@
+# Harbour Lights
+
+The [Beacon package](../examples/consumer/beacon/game.blood) supplies
+the ferry puzzle, text and controls. The [action map](../engine/action_map.blood)
+and [responsive interface](../engine/interface.blood) belong to the SDK.
+
+## Play in a terminal
+
+Use Blood 0.0.19 on Linux x86-64 or macOS arm64. Run `blood run rakt.bench`
+from a clean checkout for shared measurements. To play independently,
+export the committed SDK and examples.
+
+```sh
+stage=$(mktemp -d)
+git archive HEAD examples/consumer | tar -xf - -C "$stage"
+root="$stage/examples/consumer"
+git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/kit"
+cd "$root"
+blood check
+blood test
+blood build beacon.play -o harbour
+./harbour
+```
+
+Enter J for next, K for previous, X to select, B to go back or pause
+and Q to quit. Press Return to submit a line. Multiple moves on one
+line are allowed. Choose **Change call sign**, enter a name of up to
+16 graphemes on the next line and press Return. The Select key control
+switches between X and Space in the terminal.
+
+Start the crossing. Turn each lantern clockwise until the pier faces
+east, the reef faces south and the cove faces west. **Guide ferry in**
+enters the focus order once all three headings match. Select it to
+dock. Try turning one lantern too far and check that the button locks
+again. Six turns is the shortest solution.
+
+## Inspect a run
+
+```sh
+./harbour XXJXXJXXXJX
+blood build beacon.audit -o input-audit
+./input-audit
+```
+
+The first command emits an initial JSON snapshot and one after each
+action. These are semantic headless inputs, so X
+always means select. An empty argument prints only the opening menu.
+The last row should have `phase=3`, `moves=6`, `headings=[1,2,3]` and
+`tree.focus=31`. In the same build, `./harbour XXB` reaches the pause
+screen with the first lantern facing east. No server or signing is
+required for either terminal mode.
+
+The [shared check](../bench/inputs.blood) runs the second command and
+independently verifies all 12 frames of the first. On an Apple silicon
+Mac it also runs the controller check below and records its JSON result.
+The audit replays synthetic keyboard,
+pointer, touch and gamepad events followed by headless actions. Each
+route starts 24 new games and alternates English and German at different
+sizes. Compare `runs[].ids` for the chosen controls and `runs[].states`
+for the resulting puzzle states. The eight activations must match.
+The pointer and touch routes use live hit boxes. The keyboard, pad and
+headless routes also exercise three focus moves. Four cancellation checks
+cover blur, pause, takeover and disconnect. The report includes the full
+320-pixel German menu at 200% text size.
+
+The p50, p95 and peak costs in nanoseconds cover event mapping, game
+updates, tree layout, hit testing where applicable and feedback draining.
+They exclude native presentation, OS event delivery and hardware latency.
+The `synthetic` flag is always true for this benchmark. The notification
+count describes queued feedback requests.
+
+## Try native controls on Apple silicon
+
+After the same export, build the [Mac entry](../examples/consumer/beacon/native.blood)
+on macOS 15 or later.
+
+```sh
+mkdir -p Harbour.app/Contents/MacOS
+cp beacon/Info.plist Harbour.app/Contents/
+blood build beacon.main -o Harbour.app/Contents/MacOS/beacon
+codesign --force --sign - Harbour.app
+./Harbour.app/Contents/MacOS/beacon --devices
+open Harbour.app
+```
+
+The [controller check](../examples/consumer/beacon/controller.blood)
+reports how many controllers GameController exposes, how many support
+the extended profile and how many of those advertise haptics. It asks
+Core Haptics to parse the 40 ms alignment cue without playing it. A
+successful check reports `pattern_valid=true` and `actuated=false`.
+Zero reported controllers still permits keyboard and pointer play.
+
+Use Up and Down, Return and Escape, or click the buttons. The Select key
+setting switches between Return and Space. The mouse wheel scrolls the
+document. T enables an opt-in trackpad mode. With the cursor over the
+window, lift a finger at the corresponding position on the trackpad.
+Press T again to restore clicks. A supported extended gamepad uses its
+D-pad, A and B. Try disconnecting it with Down held, then reconnect.
+Change windows while holding a key and check that releasing it in the
+other window leaves no action held. Trackpad alignment feedback is
+requested only when a turn reaches its target.
+
+The Mac host uses AppKit labels, buttons, event characters and accessibility
+labels. Its declared native signatures and the extra selectors are in
+[the package manifest](../examples/consumer/beacon/package.blood).
+Text editing handles committed key characters and grapheme deletion.
+The first extended controller supplies navigation. It remains selected
+if the device list changes order. On replacement, held buttons must
+come up before they can trigger an action. If an extended controller
+supports haptics, its own alignments request a 35% pulse on a supported
+actuator. The host uses a haptic-only engine for that controller and
+AppKit alignment feedback for pointer and trackpad input. Neither a
+parsed pattern nor an event replay proves physical vibration.
+Full IME composition and direct touchscreen input remain outside
+this example.
+
+## Integrate another game
+
+Register unique device IDs with `rakt.input.plug`. Bind actions per device
+family with `bind` and feed nonrepeating down and up transitions to
+`transition`. An action stays held until its last source releases it.
+Reject conflicting rebinds and perform a rebind after the old key comes
+up. Use `gate` on focus, pause and ownership changes. Apply its returned
+release edges to gameplay and do the same on `unplug`. Use `insert` and
+`erase` for focused text. Drain `feedback` each frame to deliver the
+bounded pulses on supported devices.
+
+Give each item a stable nonzero ID, role and localized label. Call
+`rakt.ui.layout` with logical viewport pixels and the previous focus.
+Rows wrap at spaces or Unicode grapheme boundaries. The tree exposes
+document-space rectangles, active tab order, line breaks, font size,
+focus and scroll offset. Use `navigate` for focus changes and `hit` for
+viewport-relative pointer or touch coordinates. Captions can be omitted
+at layout time. Use `progress` to finish optional movement immediately
+when reduced motion is enabled.

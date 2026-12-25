@@ -1,0 +1,207 @@
+namespace rakt.lighting
+
+/// The panel can represent an emissive surface, a diffuse bounce from
+/// the key, or both. U and V are perpendicular half-edge vectors.
+@derive(Copy,std.Json)
+pub struct Panel {
+    pub center:rakt.spatial.Point
+    pub u:rakt.spatial.Point
+    pub v:rakt.spatial.Point
+    pub emission:rakt.spatial.Point
+    pub reflectance:rakt.spatial.Point
+}
+
+@derive(Copy,std.Json)
+pub struct Probe {
+    pub point:rakt.spatial.Point
+    pub normal:rakt.spatial.Point
+    pub eye:rakt.spatial.Point
+    pub gloss:f64
+}
+
+@derive(Copy,std.Json)
+pub struct Layers {
+    pub direct:rakt.spatial.Point
+    pub diffuse:rakt.spatial.Point
+    pub specular:rakt.spatial.Point
+    pub samples:u64
+    pub age:u64
+}
+
+priv struct Site {
+    p:Probe
+    light:Layers
+    diffuse:rakt.spatial.Point
+    specular:rakt.spatial.Point
+    updated:u64 = 0
+}
+
+pub struct Field {
+    geometry:Scene
+    panel:Panel
+    key:Light
+    samples:Vec<Site> = []
+    epoch:u64 = 1
+    step:u64 = 0
+    next:u64 = 0
+    maximum:u64
+    sent:u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct BudgetStats {
+    pub epoch:u64
+    pub steps:u64
+    pub rays:u64
+    pub bytes:u64
+    pub sites:u64
+}
+
+priv fn black() -> rakt.spatial.Point { rakt.spatial.v(0.0,0.0,0.0) }
+priv fn positive(v:rakt.spatial.Point,hi:f64) -> bool {
+    finite(v) && v.x >= 0.0 && v.x <= hi && v.y >= 0.0 && v.y <= hi && v.z >= 0.0 && v.z <= hi
+}
+priv fn product(a:rakt.spatial.Point,b:rakt.spatial.Point) -> rakt.spatial.Point {
+    rakt.spatial.v(a.x*b.x,a.y*b.y,a.z*b.z)
+}
+priv fn area(p:Panel) -> f64 {
+    let n = rakt.spatial.cross(p.u,p.v)
+    4.0*std.f64.sqrt(rakt.spatial.dot(n,n))
+}
+priv fn panel_ok(p:Panel) -> bool {
+    finite(p.center) && finite(p.u) && finite(p.v) && area(p) > 0.0001 && area(p) <= 1000000.0 &&
+    std.f64.abs(rakt.spatial.dot(p.u,p.v)) < 0.00001 &&
+    positive(p.emission,65536.0) && positive(p.reflectance,1.0)
+}
+
+pub fn field(move scene:Scene,panel:Panel,key:Light,side:u64) -> Option<Field> {
+    if !panel_ok(panel) || !valid(key) || (side != 0 && side != 2 && side != 4 && side != 8 && side != 16 && side != 32) {
+        return .None
+    }
+    .Some(.{geometry:move scene,panel:panel,key:key,maximum:side*side})
+}
+
+priv fn reset_site(p:Probe,s:Scene,key:Light) -> Site {
+    let z = black()
+    let direct = z
+    if incident(key,p.point) is .Some(l) {
+        if !shadowed(s,p.point,l) { direct = scale(l.color,std.num.max(0.0,rakt.spatial.dot(l.toward,p.normal))) }
+    }
+    .{p:p,light:.{direct:direct,diffuse:z,specular:z,samples:0,age:0},diffuse:z,specular:z}
+}
+
+priv fn invalidate(mut f:Field) {
+    f.next = 0
+    f.epoch += 1
+    f.step = 0
+    f.sent = 0
+    for i in 0..f.samples.len() {
+        let p = f.samples[i].p
+        f.samples[i] = reset_site(p,f.geometry,f.key)
+    }
+}
+
+/// A teleport replaces all positions together. A failed change preserves
+/// both the prior positions and their converged lighting.
+pub fn relocate(mut f:Field,probes:[Probe]) -> bool {
+    if probes.is_empty() || probes.len() > 4096 { return false }
+    let sites:Vec<Site> = []
+    for p in probes {
+        let n = unit(p.normal) ?? return false
+        let v = unit(p.eye) ?? return false
+        if !finite(p.point) || !std.f64.is_finite(p.gloss) || p.gloss < 0.0 || p.gloss > 1.0 { return false }
+        sites.push(reset_site(.{point:p.point,normal:n,eye:v,gloss:p.gloss},f.geometry,f.key))
+    }
+    f.samples = move sites
+    f.epoch += 1
+    f.sent = 0
+    f.step = 0
+    f.next = 0
+    true
+}
+
+pub fn relight(mut f:Field,panel:Panel,key:Light) -> bool {
+    if !panel_ok(panel) || !valid(key) { return false }
+    f.panel = panel
+    f.key = key
+    invalidate(mut f)
+    true
+}
+
+pub fn replace(mut f:Field,surface:Surface,move faces:Vec<Face>) -> bool {
+    if !put(mut f.geometry,surface,move faces) { return false }
+    invalidate(mut f)
+    true
+}
+
+pub fn layers(f:Field,i:u64) -> Option<Layers> {
+    if i >= f.samples.len() { return .None }
+    let result = f.samples[i].light
+    result.age = f.step-f.samples[i].updated
+    .Some(result)
+}
+
+pub fn budget_stats(f:Field) -> BudgetStats {
+    // Five stored RGB triples, point/normal/eye, gloss and three counters.
+    .{epoch:f.epoch,steps:f.step,rays:f.sent,bytes:f.samples.len()*224,sites:f.samples.len()}
+}
+
+priv fn reflected_power(f:Field) -> rakt.spatial.Point {
+    let p = f.panel
+    let normal = unit(rakt.spatial.cross(p.u,p.v)) ?? return p.emission
+    let l = incident(f.key,p.center) ?? return p.emission
+    if shadowed(f.geometry,p.center,l) { return p.emission }
+    let energy = std.f64.abs(rakt.spatial.dot(normal,l.toward))/3.141592653589793
+    plus(p.emission,scale(product(p.reflectance,l.color),energy))
+}
+
+/// Interleave the sample sequence so each prefix visits distant strata.
+priv fn relative(p:Panel,i:u64,total:u64) -> rakt.spatial.Point {
+    let width = std.f64.sqrt(total.to_f64()).to_u64()
+    let k = (i*149+37)%total
+    let u = 2.0*((k%width).to_f64()+0.5)/width.to_f64()-1.0
+    let v = 2.0*((k/width).to_f64()+0.5)/width.to_f64()-1.0
+    plus(p.center,plus(scale(p.u,u),scale(p.v,v)))
+}
+
+priv fn gather(s:Scene,p:Panel,mut item:Site,max_samples:u64,power:rakt.spatial.Point) {
+    let loc = relative(p,item.light.samples,max_samples)
+    item.light.samples += 1
+    let delta = rakt.spatial.minus(loc,item.p.point)
+    let d2 = rakt.spatial.dot(delta,delta)
+    let toward = unit(delta) ?? return
+    let n = unit(rakt.spatial.cross(p.u,p.v)) ?? return
+    let cosine = rakt.spatial.dot(toward,item.p.normal)
+    if cosine <= 0.0 || shadowed(s,item.p.point,.{toward:toward,color:power,distance:std.f64.sqrt(d2)}) { return }
+    let weight = cosine*std.f64.abs(rakt.spatial.dot(n,toward))*area(p)/(3.141592653589793*std.num.max(0.0001,d2))
+    let half = unit(plus(toward,item.p.eye)) ?? item.p.normal
+    let nh = std.f64.clamp(rakt.spatial.dot(half,item.p.normal),0.0,1.0)
+    let nh2 = nh*nh
+    let nh4 = nh2*nh2
+    let nh8 = nh4*nh4
+    let gloss = item.p.gloss
+    let highlight = (1.0-gloss)*nh4+gloss*nh8*nh8*nh8*nh8
+    item.diffuse = plus(item.diffuse,scale(power,weight))
+    item.specular = plus(item.specular,scale(power,weight*highlight*(0.04+gloss)))
+}
+
+pub fn integrate(mut f:Field,budget:u64) -> u64 {
+    if f.samples.is_empty() || budget > 4194304 { return 0 }
+    f.step += 1
+    if f.maximum == 0 || f.sent >= f.samples.len()*f.maximum { return 0 }
+    let power = reflected_power(f)
+    let count = std.num.min(budget,f.samples.len()*f.maximum-f.sent)
+    for _ in 0..count {
+        let i = f.next
+        let item = f.samples[i].clone()
+        gather(f.geometry,f.panel,mut item,f.maximum,power)
+        let k = 1.0/item.light.samples.to_f64()
+        item.light.diffuse = scale(item.diffuse,k)
+        item.light.specular = scale(item.specular,k)
+        item.updated = f.step
+        f.samples[i] = move item
+        f.next = (i+1)%f.samples.len()
+    }
+    f.sent += count
+    count
+}

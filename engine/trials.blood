@@ -1,0 +1,112 @@
+namespace rakt.trials
+
+/// Application-supplied observation. Times share the presentation clock.
+@derive(Copy,std.Json)
+pub struct Observation {
+    pub stamp:rakt.timing.Presentation
+    pub focused:bool
+    pub submit_us:u64
+    pub acquire_us:u64
+    pub wait_us:u64
+    pub gpu_us:Option<u64>
+}
+
+@derive(Copy,std.Json)
+pub struct ResultSet {
+    pub frames:u64
+    pub focused:u64
+    pub skipped:u64
+    pub missing_gpu:u64
+    pub first_display_us:Option<u64>
+    pub span_us:Option<u64>
+    pub interval:rakt.timing.TimingRange
+    pub worst_frame:u64
+    pub missed_30:u64
+    pub missed_60:u64
+    pub input:Option<rakt.timing.TimingRange>
+    pub gpu:Option<rakt.timing.TimingRange>
+    pub cpu_submit:rakt.timing.TimingRange
+    pub peak_rss_bytes:Option<u64>
+    pub complete:bool
+    pub target_30:bool
+    pub stretch_60:bool
+}
+
+@derive(std.Json)
+pub struct Trial {
+    pub summary:ResultSet
+    pub timeline:Vec<rakt.timing.DisplaySample>
+}
+
+/// Report both budgets from the same displayed intervals. A gap breaks
+/// adjacency. A lost sample, focus or required counter bars a target pass.
+pub fn analyze(rows:[Observation],begin_us:u64,peak_rss:Option<u64>) -> Option<Trial> {
+    if rows.len() < 2 || peak_rss == .Some(0) { return .None }
+    let submits:Vec<u64> = []
+    let gpu:Vec<u64> = []
+    let stamps:Vec<rakt.timing.Presentation> = []
+    let focused:u64 = 0
+    let inputs:u64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let t = r.stamp
+        if t.frame != i+1 || (i > 0 && t.tick <= rows[i-1].stamp.tick) { return .None }
+        if r.focused { focused += 1 }
+        if t.input_us is .Some(start) {
+            if start < begin_us { return .None }
+            inputs += 1
+        }
+        if t.presented_us is .Some(end) && end < begin_us { return .None }
+        if r.gpu_us is .Some(time) { gpu.push(time) }
+        submits.push(r.submit_us)
+        stamps.push(t)
+    }
+    let route = rakt.timing.presented_route(stamps.view_of(),30) ?? return .None
+    let missed:u64 = 0
+    for s in route.samples {
+        if s.interval_us is .Some(dt) && dt > 1000000u64/60 { missed += 1 }
+    }
+    let first:Option<u64> = .None
+    let span:Option<u64> = .None
+    let count = rows.len()
+    if stamps[0].presented_us is .Some(a) {
+        first = .Some(a-begin_us)
+        if stamps[count-1].presented_us is .Some(b) { span = .Some(b-a) }
+    }
+    let missing = count-gpu.len()
+    let device:Option<rakt.timing.TimingRange> = if gpu.is_empty() { .None } else { .Some(rakt.timing.timing_range(mut gpu)) }
+    let ready = route.skipped == 0 && inputs == count && missing == 0 && focused == count && peak_rss is .Some(_)
+    let p95 = route.intervals.p95_us
+    let summary = ResultSet {frames:count,focused:focused,skipped:route.skipped,missing_gpu:missing,
+        first_display_us:first,span_us:span,interval:route.intervals,worst_frame:route.worst_frame,
+        missed_30:route.misses,missed_60:missed,input:route.input,gpu:device,
+        cpu_submit:rakt.timing.timing_range(mut submits),peak_rss_bytes:peak_rss,
+        complete:ready,target_30:ready && p95 <= 1000000u64/30,stretch_60:ready && p95 <= 1000000u64/60}
+    .Some(.{summary:summary,timeline:move route.samples})
+}
+
+test "missing observations cannot advertise a budget pass" {
+    let frames:Vec<Observation> = []
+    for i in 0u64..8 {
+        let time = 5000+i*16667
+        frames.push(.{stamp:.{frame:i+1,tick:i,input_us:.Some(time-400),presented_us:.Some(time)},
+            focused:true,submit_us:3,acquire_us:0,wait_us:0,gpu_us:.Some(200)})
+    }
+    let .Some(full) = analyze(frames.view_of(),1000,.Some(1024)) else { assert false; return }
+    let a = full.summary
+    assert a.target_30 && !a.stretch_60 && a.missed_30 == 0 && a.missed_60 == 7 && a.worst_frame == 2
+    assert a.first_display_us == .Some(4000) && a.span_us == .Some(116669)
+    frames[2].gpu_us = .None
+    frames[4].stamp.presented_us = .None
+    frames[6].stamp.cut = true
+    let .Some(gap) = analyze(frames.view_of(),1000,.Some(1024)) else { assert false; return }
+    assert gap.summary.interval.count == 4 && gap.summary.skipped == 1 && !gap.summary.target_30
+    assert gap.summary.missing_gpu == 1 && gap.timeline[5].interval_us is .None
+    frames[2].gpu_us = .Some(0)
+    frames[4].stamp.presented_us = .Some(71668)
+    frames[3].focused = false
+    let .Some(lost) = analyze(frames.view_of(),1000,.None) else { assert false; return }
+    assert lost.summary.missing_gpu == 0 && lost.summary.focused == 7 && !lost.summary.complete
+    frames[2].stamp.tick = 1
+    assert analyze(frames.view_of(),1000,.Some(1024)) is .None
+}

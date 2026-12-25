@@ -1,0 +1,216 @@
+namespace rakt.motion
+
+/// Shortest unit quaternion chord. Equals 2*sin(theta/4) for the local
+/// angle theta in radians. Negating either quaternion leaves it unchanged.
+pub fn chord(a:Q,b:Q) -> f64 {
+    std.f64.sqrt(std.num.max(0.0,2.0-2.0*std.f64.abs(scalar(normalized(a),normalized(b)))))
+}
+
+/// Offline bake on the authoritative integer tick lattice. Reuse the
+/// bracketing keys as we walk forward, even on constant sparse tracks.
+pub fn bake_clip(c:Clip) -> Option<Clip> {
+    if c.tracks.len() > 256 || !clip_valid(c) || (c.ticks+1)*c.tracks.len() > 1048576 { return .None }
+    let out = c.clone()
+    for i in 0..c.tracks.len() {
+        let keys = c.tracks[i].keys
+        let j = 0u64
+        let dense = Vec.with_capacity<Key>(c.ticks+1)
+        for t in 0u64..(c.ticks+1) {
+            while j+1 < keys.len() && keys[j+1].at <= t { j += 1 }
+            let a = keys[j]
+            let q = normalized(a.rotation)
+            if t > a.at && j+1 < keys.len() {
+                let b = keys[j+1]
+                q = blend(a.rotation,b.rotation,(t-a.at).to_f64()/(b.at-a.at).to_f64())
+            }
+            dense.push(.{at:t,rotation:q})
+        }
+        out.tracks[i].keys = move dense
+    }
+    .Some(move out)
+}
+
+/// Extend each segment only while all intervening sample errors stay in
+/// budget. Bound offline search on long constant takes to 64 keys per span.
+pub fn reduce_clip(c:Clip,max_chord:f64) -> Option<Clip> {
+    if !std.f64.is_finite(max_chord) || max_chord < 0.0 || c.tracks.len() > 256 || !clip_valid(c) { return .None }
+    let out = c.clone()
+    for i in 0..c.tracks.len() {
+        let keys = c.tracks[i].keys
+        let kept:Vec<Key> = [keys[0]]
+        let first = 0u64
+        while first+1 < keys.len() {
+            let last = first+1
+            let a = keys[first]
+            while last+1 < keys.len() && last-first < 64 {
+                let b = keys[last+1]
+                let within = true
+                for j in (first+1)..(last+1) {
+                    let k = (keys[j].at-a.at).to_f64()/(b.at-a.at).to_f64()
+                    if chord(blend(a.rotation,b.rotation,k),keys[j].rotation) > max_chord {
+                        within = false
+                        break
+                    }
+                }
+                if !within { break }
+                last += 1
+            }
+            kept.push(keys[last])
+            first = last
+        }
+        out.tracks[i].keys = move kept
+    }
+    .Some(move out)
+}
+
+priv fn quantize_axis(x:f64) -> u16 {
+    (std.num.clamp(x,-1.0,1.0)*32767.0+32767.5).to_u16()
+}
+
+/// RMC1. Root f64 bits and exact integer marker codes are identical in
+/// both modes. Only joint rotations change representation.
+pub fn encode_clip(c:Clip,quantized:bool) -> Option<std.bytes.Bytes> {
+    if c.tracks.len() > 256 || c.markers.len() > 100000 || !clip_valid(c) { return .None }
+    let count = 0u64
+    for track in c.tracks {
+        count += track.keys.len()
+        if track.role == 0 || count > 1048576 { return .None }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x31434d52)
+    b.push_u32_le(if quantized { 1 } else { 0 })
+    b.push_u64_le(c.id)
+    b.push_u64_le(c.group)
+    b.push_u32_le(c.ticks.to_u32())
+    b.push_u32_le(c.root.len().to_u32())
+    b.push_u32_le(c.markers.len().to_u32())
+    b.push_u32_le(c.tracks.len().to_u32())
+    for root in c.root {
+        b.push_u32_le(root.at.to_u32())
+        b.push_u64_le(std.f64.to_bits(root.p.x))
+        b.push_u64_le(std.f64.to_bits(root.p.y))
+        b.push_u64_le(std.f64.to_bits(root.p.z))
+        b.push_u64_le(std.f64.to_bits(root.yaw))
+    }
+    for event in c.markers {
+        b.push_u32_le(event.at.to_u32())
+        b.push_u64_le(event.code)
+    }
+    for track in c.tracks {
+        b.push_u64_le(track.role)
+        b.push_u32_le(track.keys.len().to_u32())
+        for key in track.keys {
+            b.push_u32_le(key.at.to_u32())
+            let q = if quantized { normalized(key.rotation) } else { key.rotation }
+            for x in [q.x,q.y,q.z,q.w] {
+                if quantized { b.push_u16_le(quantize_axis(x)) }
+                else { b.push_u64_le(std.f64.to_bits(x)) }
+            }
+        }
+    }
+    .Some(move b)
+}
+
+priv fn read_scalar(b:[u8],i:u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(b,i)) }
+
+priv fn read_axis(b:[u8],i:u64) -> f64 {
+    std.bytes.load_u16_le(b,i).to_f64()/32767.0-1.0
+}
+
+pub fn decode_clip(b:[u8]) -> Option<Clip> {
+    if b.len() < 40 || std.bytes.load_u32_le(b,0) != 0x31434d52 || std.bytes.load_u32_le(b,4) > 1 { return .None }
+    let compact = std.bytes.load_u32_le(b,4) == 1
+    let ticks = std.bytes.load_u32_le(b,24).to_u64()
+    let roots = std.bytes.load_u32_le(b,28).to_u64()
+    let events = std.bytes.load_u32_le(b,32).to_u64()
+    let tracks = std.bytes.load_u32_le(b,36).to_u64()
+    if ticks > 100000 || roots > ticks+1 || events > 100000 || tracks > 256 ||
+       40+36*roots+12*events+12*tracks > b.len() { return .None }
+    let c = Clip {id:std.bytes.load_u64_le(b,8),group:std.bytes.load_u64_le(b,16),ticks:ticks,
+                  root:[],markers:[],tracks:[]}
+    let i = 40u64
+    for _ in 0..roots {
+        c.root.push(.{at:std.bytes.load_u32_le(b,i).to_u64(),
+            p:rakt.spatial.v(read_scalar(b,i+4),read_scalar(b,i+12),read_scalar(b,i+20)),yaw:read_scalar(b,i+28)})
+        i += 36
+    }
+    for _ in 0..events {
+        c.markers.push(.{at:std.bytes.load_u32_le(b,i).to_u64(),code:std.bytes.load_u64_le(b,i+4)})
+        i += 12
+    }
+    let stride:u64 = if compact { 12 } else { 36 }
+    let total = 0u64
+    for _ in 0..tracks {
+        if i+12 > b.len() { return .None }
+        let role = std.bytes.load_u64_le(b,i)
+        let n = std.bytes.load_u32_le(b,i+8).to_u64()
+        i += 12
+        total += n
+        if role == 0 || n > ticks+1 || total > 1048576 || i+n*stride > b.len() { return .None }
+        let track = Track {role:role,keys:[]}
+        for _ in 0..n {
+            let q = if compact {
+                Q {x:read_axis(b,i+4),y:read_axis(b,i+6),z:read_axis(b,i+8),w:read_axis(b,i+10)}
+            } else {
+                Q {x:read_scalar(b,i+4),y:read_scalar(b,i+12),z:read_scalar(b,i+20),w:read_scalar(b,i+28)}
+            }
+            if !valid_rotation(q) { return .None }
+            if compact {
+                if q.x > 1.0 || q.y > 1.0 || q.z > 1.0 || q.w > 1.0 { return .None }
+                q = normalized(q)
+            }
+            track.keys.push(.{at:std.bytes.load_u32_le(b,i).to_u64(),rotation:q})
+            i += stride
+        }
+        c.tracks.push(move track)
+    }
+    if i != b.len() || !clip_valid(c) { return .None }
+    .Some(move c)
+}
+
+@derive(Copy,std.Json)
+pub struct ClipError {
+    pub max_chord:f64 = 0.0
+    pub joint_m:f64 = 0.0
+    pub endpoint_m:f64 = 0.0
+}
+
+/// Compare all source ticks with FK on the supplied skeleton. Fail if the
+/// candidate changed the timeline or any authoritative track.
+pub fn clip_error(rig:[Joint],tips:[u64],a:Clip,b:Clip) -> Option<ClipError> {
+    if !valid_rig(rig) || !clip_valid(a) || !clip_valid(b) || a.id != b.id || a.group != b.group ||
+       a.ticks != b.ticks || a.tracks.len() != b.tracks.len() || a.root.len() != b.root.len() ||
+       a.markers.len() != b.markers.len() || tips.is_empty() { return .None }
+    for k in tips { if k >= rig.len() { return .None } }
+    for i in 0..a.root.len() {
+        let x = a.root[i]
+        let y = b.root[i]
+        if x.at != y.at || x.yaw != y.yaw || x.p.x != y.p.x || x.p.y != y.p.y || x.p.z != y.p.z { return .None }
+    }
+    for i in 0..a.markers.len() {
+        if a.markers[i].at != b.markers[i].at || a.markers[i].code != b.markers[i].code { return .None }
+    }
+    let ids:Vec<u64> = []
+    for i in 0..a.tracks.len() {
+        if a.tracks[i].role != b.tracks[i].role { return .None }
+        let j = joint(rig,a.tracks[i].role) ?? return .None
+        ids.push(j)
+    }
+    let result = ClipError {}
+    let x = rest(rig)
+    let y = rest(rig)
+    for tick in 0u64..(a.ticks+1) {
+        for i in 0..ids.len() {
+            let q = angle_at(a.tracks[i],tick)
+            let r = angle_at(b.tracks[i],tick)
+            result.max_chord = std.num.max(result.max_chord,chord(q,r))
+            x.local[ids[i]] = q
+            y.local[ids[i]] = r
+        }
+        let p = world(rig,x) ?? return .None
+        let q = world(rig,y) ?? return .None
+        for i in 0..rig.len() { result.joint_m = std.num.max(result.joint_m,distance(p[i].p,q[i].p)) }
+        for i in tips { result.endpoint_m = std.num.max(result.endpoint_m,distance(p[i].p,q[i].p)) }
+    }
+    .Some(result)
+}

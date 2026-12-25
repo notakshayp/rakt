@@ -1,0 +1,147 @@
+namespace rakt.spatial
+
+/// A portable geometry inspection. Each source face keeps its label even
+/// when the near clipper emits two triangles. Untextured probes use RGB,
+/// mapped probes take an explicit diagnostic swatch supplied by the caller.
+@derive(Copy)
+priv struct ProbeFace {
+    normal:Point
+    owner:u32
+    material:u32
+    tier:u32
+    mapped:bool
+}
+
+pub struct GeometryInspection {
+    camera:View
+    light:View
+    faces:Vec<ProbeFace> = []
+}
+
+pub fn inspect_geometry(camera:Camera,light:Camera) -> GeometryInspection {
+    .{camera:begin(camera),light:begin(light)}
+}
+
+priv fn inspection_vertex(data:[u8],at:u64) -> Point {
+    v(std.f32.from_bits(std.bytes.load_u32_le(data,at)).to_f64(),
+      std.f32.from_bits(std.bytes.load_u32_le(data,at+4)).to_f64(),
+      std.f32.from_bits(std.bytes.load_u32_le(data,at+8)).to_f64())
+}
+
+pub fn submit_probe(mut f:GeometryInspection,m:Indexed,owner:u32,tier:u32,swatch:u32,
+                    main_view:bool,light_view:bool) -> bool {
+    if owner == 0 || owner > 0xffffff || tier > 255 || swatch > 0xffffff || chunk_layout(m) is .None ||
+       m.indices.len()/12+f.faces.len() > 1000000 { return false }
+    let ids = m.indices.view_of()
+    let verts = m.vertices.view_of()
+    for i in 0..m.indices.len()/12 {
+        let ia = std.bytes.load_u32_le(ids,i*12).to_u64()*16
+        let a = inspection_vertex(verts,ia)
+        let b = inspection_vertex(verts,std.bytes.load_u32_le(ids,i*12+4).to_u64()*16)
+        let c = inspection_vertex(verts,std.bytes.load_u32_le(ids,i*12+8).to_u64()*16)
+        let w = std.bytes.load_u32_le(verts,ia+12)
+        let mapped = (w & 0x80000000) != 0
+        let paint = if mapped { swatch } else { w & 0xffffff }
+        let normal = cross(minus(b,a),minus(c,a))
+        let length = std.f64.sqrt(dot(normal,normal))
+        if !(length > 0.0) { continue }
+        let sign = if dot(normal,minus(f.camera.camera.eye,a)) < 0.0 { -1.0 } else { 1.0 }
+        let k = sign/length
+        let direction = v(normal.x*k,normal.y*k,normal.z*k)
+        f.faces.push(.{normal:direction,owner:owner,material:w>>24,tier:tier,mapped:mapped})
+        let index = f.faces.len().to_u32()
+        if main_view { triangle(mut f.camera,a,b,c,paint,index) }
+        if light_view && (w & 0x20000000) == 0 { triangle(mut f.light,a,b,c,paint,index) }
+    }
+    true
+}
+
+pub struct InspectionMaps {
+    pub color:rakt.pixels.Canvas
+    pub depth:rakt.pixels.Canvas
+    pub normals:rakt.pixels.Canvas
+    pub material:rakt.pixels.Canvas
+    pub shadow:rakt.pixels.Canvas
+    pub detail:rakt.pixels.Canvas
+    pub owners:rakt.pixels.Canvas
+    pub mapped_pixels:u64 = 0
+    pub occupied:u64 = 0
+    pub shaded:u64 = 0
+}
+
+priv fn normal_code(x:f64) -> u32 {
+    std.f64.clamp(127.5+127.5*x,0.0,255.0).to_u32()
+}
+
+priv fn inspection_shadow(f:View,point:Point) -> bool {
+    let q = camera_space(f,point)
+    if q.z < std.f64.max(0.001,f.camera.near_m) { return false }
+    let px = screen(q,f.camera.focal_px,1.0)
+    if px.x < 0.0 || px.x >= 320.0 || px.y < 0.0 || px.y >= 180.0 { return false }
+    f.depth[px.y.to_u64()*320+px.x.to_u64()] > px.z*1.008
+}
+
+/// The depth preview is linear from white at the eye to black at far_m.
+/// Material and object maps retain exact IDs in RGB, with zero for empty.
+/// Detail encodes tier+1, leaving zero for the background.
+pub fn inspection_maps(f:GeometryInspection,far_m:f64,sky:u32) -> Option<InspectionMaps> {
+    lit_inspection(f,far_m,sky,.None)
+}
+
+priv fn display_gain(sample:u32,irradiance:f64) -> u32 {
+    std.f64.clamp(sample.to_f64()*(1.0+irradiance),0.0,255.0).to_u32()
+}
+
+pub fn lit_inspection(f:GeometryInspection,far_m:f64,sky:u32,source:Option<rakt.lighting.Light>) -> Option<InspectionMaps> {
+    if source is .Some(lamp) {
+        if !rakt.lighting.valid(lamp) || lamp.origin is .None || lamp.inner != -1.0 || lamp.outer != -1.0 { return .None }
+    }
+    if !std.f64.is_finite(far_m) || far_m <= 0.0 || sky > 0xffffff { return .None }
+    let out = InspectionMaps {color:rakt.pixels.blank(),normals:rakt.pixels.blank(),depth:rakt.pixels.blank(),
+        material:rakt.pixels.blank(),shadow:rakt.pixels.blank(),detail:rakt.pixels.blank(),owners:rakt.pixels.blank()}
+    for j in 0u64..57600 {
+        let id = f.camera.objects[j]
+        if id == 0 { out.color.rgb[j] = sky; continue }
+        let face = f.faces[id.to_u64()-1]
+        let p = face.normal
+        let distance = 1.0/f.camera.depth[j]
+        let world = position(f.camera,j%320,j/320,distance)
+        let lit = !inspection_shadow(f.light,world)
+        let direction = minus(f.light.camera.eye,world)
+        let cosine = std.f64.abs(dot(direction,p))/std.f64.max(0.001,std.f64.sqrt(dot(direction,direction)))
+        let amount = (if lit { 138.0+114.0*cosine } else { 95.0 }).to_u32()
+        out.color.rgb[j] = rakt.pixels.mix(0x101930,f.camera.canvas.rgb[j],amount)
+        if source is .Some(lamp) {
+            if rakt.lighting.incident(lamp,world) is .Some(ray) {
+                let k = std.f64.abs(dot(p,ray.toward))
+                let base = out.color.rgb[j]
+                out.color.rgb[j] = (display_gain(base>>16,k*ray.color.x)<<16) |
+                    (display_gain((base>>8)&255,k*ray.color.y)<<8) | display_gain(base&255,k*ray.color.z)
+            }
+        }
+        out.depth.rgb[j] = std.f64.clamp(255.0*(1.0-distance/far_m),0.0,255.0).to_u32()*0x010101
+        out.normals.rgb[j] = (normal_code(p.x)<<16)|(normal_code(p.y)<<8)|normal_code(p.z)
+        out.shadow.rgb[j] = if lit { 0xffffff } else { 0x202020 }
+        out.material.rgb[j] = face.material
+        out.detail.rgb[j] = face.tier+1
+        out.owners.rgb[j] = face.owner
+        if face.mapped { out.mapped_pixels += 1 }
+        if !lit { out.shaded += 1 }
+        out.occupied += 1
+    }
+    .Some(move out)
+}
+
+test "inspection reads indexed geometry and never labels empty pixels as fine geometry" {
+    let m = chunk_triangle(5.0)
+    let cam = Camera {eye:v(0.0,1.4,0.0)}
+    let f = inspect_geometry(cam,cam)
+    assert submit_probe(mut f,m,7,2,0xffffff,true,true)
+    let .Some(proof) = inspection_maps(f,10.0,0x33cc77) else { assert false; return }
+    assert proof.occupied > 0 && proof.occupied < 57600 && proof.mapped_pixels == 0
+    for i in 0u64..57600 {
+        if proof.owners.rgb[i] != 0 {
+            assert proof.owners.rgb[i] == 7 && proof.detail.rgb[i] == 3 && proof.normals.rgb[i] != 0
+        } else { assert proof.detail.rgb[i] == 0 && proof.color.rgb[i] == 0x33cc77 }
+    }
+}

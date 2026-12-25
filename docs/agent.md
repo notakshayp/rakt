@@ -117,6 +117,10 @@ Call `rakt.timing.rolling_pacing(intervals,hz,width,allowed)` on one continuous 
 
 Find **Release bundles** in the report. `audit.graph.entries` records the root, parent edge, group and raw and compressed bytes for each stable ID. Compare `audit.partial` with `install.resume` and check `install.colors` for red, red, green, red, green across interruption, rejection, installation, rollback and restoration. See [the offline procedure](bundles.md).
 
+## Inspect pose budgets
+
+Compare the nine [pose budget trials](pose-budget.md) and four encodings of each clip. Read the joint and endpoint errors alongside contact drift, forced evaluations, missed markers and CPU skinning times.
+
 ## Inspect transparent effects
 
 See the [Kiln comparison](transparency.md). Match the particle count before comparing projected footprints. Check the smoke leak control and thin-layer errors, then read the composition p95, modeled traffic and live target bytes.
@@ -133,6 +137,10 @@ Run [the independent cloth lab](flex.md) for the two budget reports. Compare the
 
 [Run the standalone courier](motion.md) to read selected clips, pose samples, contact ticks and crowd costs as JSON. The pose at tick 45 includes the physical jump height and the pose at tick 68 records the grip.
 
+## Inspect input and focus
+
+Run [Harbour Lights](inputs.md) with the scripted route to get the initial menu and one UI tree per action. Compare the final headings and focus with the five input routes in the shared report.
+
 ## Edit a look
 
 Use [look graphs](looks.md) in `./rakt session --json` or MCP. Call `look_inspect` with `{}`. Supply a complete version-one graph as `graph` to `look_preview` for a private plan. `look_edit` also takes a fresh request ID and the expected session revision. In a live `bell` or `silent` scene, `look_capture` with `{}` applies the stored look to one surface image with fresh history. Use `frame_capture` for the game view. The standalone Prism workshop owns files and accepts the same graph.
@@ -148,6 +156,8 @@ Inspect **Standalone release** and **Standalone Apple Silicon** in the benchmark
 ## Tune an authored world
 
 In the [packaged Ridge game](world-project.md), edit `ridge.json` and `clearing.json` in an isolated directory. Run `./ridge tune` and read `evidence.json`. Check `host`, `targets` and `comparison.outcomes` in order. Use `comparison.trials` for maximum image errors, the responsible pose and frame times. Keep `selection.json` with the two input files. Run `./ridge replay` in a new process to verify the 24 image hashes and restore the original detail setting.
+
+For [Ridge on Metal](world-project.md#run-ridge-on-an-apple-m5), compare the shared route hash, target receipts and all four geometry totals. Read `Ridge-results/result.json` beside the signed app. Inspect `measured.gpu`, `measured.comparison.outcomes`, frame and command percentiles, missing time counts and both memory counters. Only a completed Apple M5 run can meet that named target.
 
 ## Inspect a streaming route
 
