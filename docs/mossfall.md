@@ -4,7 +4,7 @@ A moving geometry and interaction test in an external Blood game. A courier wait
 
 ## Inspect the geometry
 
-These are the actual 320 × 180 CPU diagnostic images from the [Linux run at d45e3fd](https://github.com/notakshayp/rakt/actions/runs/51539994996/job/159286348028). The camera projection for the scene is 1280 × 720. The images use face normals, a shadow probe and flat swatches for mapped materials. Use them to find lost triangles or selection errors. They do not measure Metal appearance or frame time.
+These are the actual 320 × 180 CPU diagnostic images from a Linux x86-64 run at e84d673. They match a separate run at 20474d0 byte for byte. The camera projection for the scene is 1280 × 720. The images use face normals, a shadow probe and flat swatches for mapped materials. Use them to find lost triangles or selection errors. They do not measure Metal appearance or frame time.
 
 | 0 · Approach | 420 · Shelter | 564 · Look right |
 | --- | --- | --- |
@@ -14,7 +14,13 @@ These are the actual 320 × 180 CPU diagnostic images from the [Linux run at d45
 | --- | --- | --- |
 | ![Courier before interaction](evidence/mossfall-775.png) | ![Courier at the trigger](evidence/mossfall-825.png) | ![Cliffs and falling water](evidence/mossfall-1079.png) |
 
-Two 1,080-tick simulations produced the same gameplay digest, triangle totals and geometry traffic. The shelter ray hit on 267 ticks, the original reach ray hit on 352 and the near mesh was selected on 429. The manual control test also requires the courier to be in the player's forward cone. Only tick 825 triggered the automatic cue. Across the three views, 2,154 instances omitted from the main camera still contributed to the shadow or reflection list. The 12 slots peaked at 376,760 bytes of packed geometry. The initial upload was 362,760 bytes and the total including all replacements was 81,890,496 bytes. These counts exclude textures, driver allocations and other renderer resources.
+The lamp uses the shared finite light. At tick 825 the gallery draws the same pose with the lamp off. Owners and depth must match, at least 128 courier pixels must change, and the ground, cliffs and falls must stay identical.
+
+| 825 · Lamp off | 825 · Lamp on |
+| --- | --- |
+| ![Courier with the lamp off](evidence/mossfall-825-unlit.png) | ![Courier lit by the lamp](evidence/mossfall-825.png) |
+
+Two 1,080-tick simulations produced the same gameplay digest, triangle totals and geometry traffic. The shelter ray hit on 267 ticks, the courier was in reach on 218 and the near mesh was selected on 429. Reach requires a ray hit and the courier in the player's forward cone. Only tick 825 triggered the automatic cue. Across the three views, 2,119 instances omitted from the main camera still contributed to the shadow or reflection list. The 12 slots peaked at 376,760 bytes of packed geometry. The initial upload was 362,760 bytes and the total including all replacements was 81,890,496 bytes. These counts exclude textures, driver allocations and other renderer resources.
 
 Run `blood run rakt.bench` from the repository root at a committed revision with Blood 0.0.19. The suite writes `mossfall-<tick>.json` and eight PNGs per pose beside the benchmark report. For a portable replay in isolation, run the following from the root.
 
@@ -75,4 +81,4 @@ To switch modes change the marker, sign again and reopen. Check `prism-results/m
 ffmpeg -framerate 30 -start_number 0 -i prism-results/mossfall/frame-%d.png -itsoffset 27.5 -i ember.wav -map_metadata -1 -c:v libx264 -pix_fmt yuv420p -c:a aac -t 36 Mossfall.mp4
 ```
 
-The automated hardware pass requires a fresh gameplay digest match, six paired images, the cue at tick 825 and 1,080 GPU timings. Device execution, the film, actual display pacing and the M5 budget remain unverified here. This fixture uses procedural moving geometry and a colour change at the lamp. Skinned facial animation, finite-range lighting, glass and the final surface and weather treatment still need integration for [#3](https://github.com/notakshayp/rakt/issues/3).
+The automated hardware pass requires a fresh gameplay digest match, six paired images, the cue at tick 825 and 1,080 GPU timings. Device execution, the film, actual display pacing and the M5 budget remain unverified here. This fixture uses procedural moving geometry and a finite point light at the lamp. Skinned facial animation, glass and the final surface and weather treatment still need integration for [#3](https://github.com/notakshayp/rakt/issues/3).
