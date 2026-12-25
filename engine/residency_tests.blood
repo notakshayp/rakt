@@ -1,0 +1,82 @@
+namespace rakt.residency
+
+/// A row of assets 10 m apart. Three levels of 100, 1,000 and 10,000 bytes.
+priv fn street(n:u64,kind:Kind) -> Vec<Asset> {
+    let out:Vec<Asset> = []
+    for i in 0..n {
+        out.push(.{id:i+1,kind:kind,center:rakt.spatial.v(i.to_f64()*10.0,0.0,0.0),radius:1.0,
+            levels:[.{error_m:1.0,bytes:100,offset:0,packed:50,check:0},.{error_m:0.1,bytes:1000,offset:50,packed:500,check:0},.{error_m:0.01,bytes:10000,offset:550,packed:5000,check:0}]})
+    }
+    out
+}
+priv fn at(x:f64) -> Viewer { .{eye:rakt.spatial.v(x,0.0,-3.0),focal_px:900.0,reach_m:60.0} }
+priv fn answer(mut s:Store,e:Errand,good:bool) -> bool { accept(mut s,.{errand:e,data:if good { Vec.filled<u8>(e.bytes,7) } else { [] }}) }
+
+test "fallbacks come first and the budget is never passed" {
+    let .Ok(s) = open(.{cpu_bytes:25000,staging_bytes:25000,gpu_bytes:32000,reads:4,upload_bytes:12000},street(20,.Mesh)) else { assert false; return }
+    let early = true
+    for t in 1u64..200 {
+        let list = update(mut s,t,[at(50.0)]) ?? { assert false; return }
+        for e in list { if e.level > 0 { early = false } else { assert early } }
+        for e in list { assert answer(mut s,e,true) }
+        for u in uploads(mut s) { assert u.data.len() > 0 }
+        assert exact(s) && s.totals.cpu_now <= 25000 && s.totals.gpu_now <= 32000 && s.totals.upload_peak <= 12000
+    }
+    assert best(s,6) == .Some(2) && reason(s,6) == .Some(Reason.Best) && best(s,20) is .None && reason(s,20) == .Some(Reason.Unwanted)
+    let blank = s.totals.blank_ticks
+    let hungry = false
+    for i in 1u64..13 { assert best(s,i) is .Some(_); if reason(s,i) == .Some(Reason.NoRoom) { hungry = true } }
+    assert hungry
+    // Settled, so nothing swaps back and forth.
+    let reads = s.totals.reads
+    for t in 200u64..260 { let list = update(mut s,t,[at(50.0)]) ?? { assert false; return }; assert list.is_empty() }
+    assert s.totals.reads == reads && s.totals.blank_ticks == blank && events(s).is_empty()
+}
+
+test "a teleport cancels reads, and late answers only free memory" {
+    let .Ok(s) = open(.{cpu_bytes:40000,staging_bytes:40000,gpu_bytes:40000,reads:8},street(40,.Mesh)) else { assert false; return }
+    let old = update(mut s,1,[at(0.0)]) ?? { assert false; return }
+    assert old.len() == 8
+    let new = update(mut s,2,[at(390.0)]) ?? { assert false; return }
+    // Every lane waits for its worker, which gives up at the next piece.
+    assert s.totals.cancelled == 8 && new.is_empty() && revoked(s,old[0]) && s.cancels == 255
+    for e in old { assert answer(mut s,e,true) && !answer(mut s,e,true) }
+    assert uploads(mut s).is_empty() && best(s,1) is .None && exact(s) && s.cancels == 0 && s.totals.cpu_now == 0
+    new = update(mut s,3,[at(390.0)]) ?? { assert false; return }
+    assert new.len() == 8 && new[0].asset == 40
+    assert answer(mut s,new[0],true) && uploads(mut s).len() == 1 && best(s,new[0].asset) == .Some(0)
+}
+
+test "failed reads wait longer each time, give up and can be retried" {
+    let .Ok(s) = open(.{cpu_bytes:40000,staging_bytes:40000,gpu_bytes:40000,reads:1,tries:3,retry_ticks:10},street(1,.Mesh)) else { assert false; return }
+    let asked:Vec<u64> = []
+    for t in 1u64..200 {
+        for e in update(mut s,t,[at(0.0)]) ?? { assert false; return } { if e.level == 0 { asked.push(t) }; assert answer(mut s,e,false) }
+        assert exact(s) && s.totals.gpu_now == 0
+    }
+    assert asked == [1,11,31] && s.totals.failed == 6 && s.totals.retried == 4 && reason(s,1) == .Some(Reason.Broken)
+    assert retry(mut s,1) && !(update(mut s,200,[at(0.0)]) ?? { assert false; return }).is_empty()
+}
+
+test "sounds stay on the CPU and bad catalogs are refused" {
+    let .Ok(s) = open(.{cpu_bytes:40000,staging_bytes:0,gpu_bytes:1,reads:4},street(1,.Sound)) else { assert false; return }
+    for t in 1u64..10 { for e in update(mut s,t,[at(0.0)]) ?? { assert false; return } { assert answer(mut s,e,true) }; assert uploads(mut s).is_empty() }
+    assert best(s,1) == .Some(2) && (payload(s,1) ?? { assert false; return }).len() == 10000 && s.totals.gpu_now == 0 && exact(s)
+    assert open(.{cpu_bytes:40000,staging_bytes:40000,gpu_bytes:9999},street(1,.Mesh)) is .Err(_) && open(.{cpu_bytes:40000,staging_bytes:40000,gpu_bytes:40000,reads:0},[]) is .Err(_)
+    assert update(mut s,3,[at(0.0)]) is .None
+}
+
+test "packed levels come back whole, and any damage is noticed" {
+    let raw:Vec<u8> = []
+    for i in 0u64..5000 { raw.push((i*i%251).to_u8()) }
+    let p = pack(raw.view_of())
+    let e = Errand {asset:1,level:0,lane:0,ticket:1,file:0,offset:0,packed:p.data.len(),bytes:5000,check:p.check}
+    assert unpack(p.data.view_of(),e) == raw
+    for i in 0u64..40 {
+        let q = p.data.clone()
+        q[i*37%q.len()] = q[i*37%q.len()]^(1u8<<(i%8).to_u8())
+        assert unpack(q.view_of(),e).is_empty()
+    }
+    e.bytes = 4999
+    assert unpack(p.data.view_of(),e).is_empty()
+}

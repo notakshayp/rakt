@@ -1,0 +1,73 @@
+namespace rakt.residency
+
+/// Packed bytes and the level fields that describe them.
+pub struct Packed { pub data:Vec<u8>, pub check:u64 }
+
+priv fn mark(data:[u8]) -> u64 { let h = std.hash.Blake3.new(); h.update(data); std.bytes.load_u64_le(h.finish(),0) }
+
+/// Compress one level for a pack file. The checksum covers the packed bytes.
+pub fn pack(raw:[u8]) -> Packed {
+    let data = std.compress.deflate.deflate_zlib(raw)
+    let check = mark(data.view_of())
+    .{data:data.view_of().to_vec(),check:check}
+}
+
+/// Check and expand. Empty means damaged or not the promised size.
+pub fn unpack(packed:[u8],e:Errand) -> Vec<u8> {
+    if packed.len() != e.packed || mark(packed) != e.check { return [] }
+    let raw = std.compress.deflate.inflate_zlib(packed,.{max_out:e.bytes}) ?? return []
+    if raw.len() != e.bytes { return [] }
+    raw.view_of().to_vec()
+}
+
+/// Pipes between the game thread and its reading workers.
+pub struct Desk { inbox:std.sync.Channel<Errand>, outbox:std.sync.Channel<Parcel>, stop:std.sync.Atomic<u64> }
+
+/// Room for every lane, so neither side ever waits to send.
+pub fn desk(l:Limits) -> Desk {
+    .{inbox:std.sync.Channel.new<Errand>(l.reads),outbox:std.sync.Channel.new<Parcel>(l.reads),stop:std.sync.Atomic.new<u64>(0)}
+}
+
+/// Tell workers about cancelled reads, then hand out the new ones.
+pub fn post(s:Store,d:Desk,errands:[Errand]) -> bool {
+    // A lane gets no new read until its worker has answered the old one.
+    d.stop.store(s.cancels,.Release)
+    for e in errands { if d.inbox.try_send(e) is .Err(_) { return false } }
+    true
+}
+
+/// Take finished reads without waiting. Returns how many arrived.
+pub fn collect(mut s:Store,d:Desk) -> u64 {
+    let n = 0u64
+    while d.outbox.try_recv() is .Ok(p) { let _ = accept(mut s,move p); n += 1 }
+    n
+}
+
+/// Worker side. None means the desk has closed.
+pub fn take(d:Desk) -> Option<Errand> {
+    let e = d.inbox.recv() ?? return .None
+    .Some(e)
+}
+pub fn stopped(d:Desk,e:Errand) -> bool { d.stop.load(.Acquire)&(1u64<<e.lane.to_u8()) != 0 }
+pub fn give(d:Desk,move p:Parcel) { let _ = d.outbox.send(move p) }
+
+/// Read, check and expand one level. It looks for a cancel between pieces.
+pub fn fetch(d:Desk,file:std.os.Fd,e:Errand) -> Vec<u8> needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.with_capacity(e.packed)
+    while raw.len() < e.packed {
+        if stopped(d,e) { return [] }
+        let n = std.sys.Fs.read_at(file,e.offset+raw.len(),std.num.min<u64>(65536,e.packed-raw.len()),mut raw) ?? return []
+        if n == 0 { return [] }
+    }
+    if stopped(d,e) { return [] }
+    unpack(raw.view_of(),e)
+}
+
+/// Wake every worker so it can finish. Join workers before release.
+pub fn close(d:Desk) { std.sync.Channel.close(d.inbox) }
+pub fn release_desk(move d:Desk) {
+    let Desk {inbox,outbox,stop} = move d
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move outbox)
+    let _ = std.sync.Atomic.into_inner(move stop)
+}

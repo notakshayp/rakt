@@ -1,0 +1,193 @@
+namespace prism
+
+/// Fly past 240 assets, jump far ahead and fly back, with room for a small
+/// part of them. Some reads are slow, some fail and one asset is damaged.
+const VOYAGE_ASSETS:u64 = 240
+const VOYAGE_TICKS:u64 = 600
+const VOYAGE_BAD:u64 = 37
+const VOYAGE_SIZES:[u64;3] = [1024,12288,98304]
+
+priv struct VoyagePack { bytes:Vec<u8>, assets:Vec<rakt.residency.Asset>, raw:u64 }
+
+/// Each level starts with its asset and level number, so a mix-up shows.
+priv fn voyage_level(id:u64,l:u64) -> Vec<u8> {
+    let out:Vec<u8> = [id.to_u8(),l.to_u8()]
+    let x = id*7919+l*104729+1
+    while out.len() < VOYAGE_SIZES[l] { x = (x*1103515245+12345)&0x7fffffff; out.push(((x>>12)&63).to_u8()) }
+    out
+}
+
+priv fn voyage_assets() -> Vec<rakt.residency.Asset> {
+    let list:Vec<rakt.residency.Asset> = []
+    for i in 0..VOYAGE_ASSETS {
+        let kind:rakt.residency.Kind = if i%4 == 0 { .Mesh } else if i%4 == 1 { .Texture } else if i%4 == 2 { .Clip } else { .Sound }
+        list.push(.{id:i+1,kind:kind,center:rakt.spatial.v(i.to_f64()*10.0,0.0,20.0+(i%3).to_f64()*12.0),radius:3.0,levels:[]})
+    }
+    list
+}
+
+priv fn voyage_cook() -> VoyagePack {
+    let p = VoyagePack {bytes:[],assets:voyage_assets(),raw:0}
+    for i in 0..VOYAGE_ASSETS {
+        for l in 0u64..3 {
+            let raw = voyage_level(i+1,l)
+            let q = rakt.residency.pack(raw.view_of())
+            p.assets[i].levels.push(.{error_m:[0.5f64,0.1,0.02][l],bytes:raw.len(),offset:p.bytes.len(),packed:q.data.len(),check:q.check})
+            p.raw += raw.len()
+            if i+1 == VOYAGE_BAD && l == 2 { q.data[40] = q.data[40]^1 }
+            p.bytes.append_copy(q.data)
+        }
+    }
+    p
+}
+
+priv fn voyage_eye(t:u64) -> rakt.residency.Viewer {
+    let half = VOYAGE_TICKS/2
+    let x = if t < half { t.to_f64()*1.5 } else { 2300.0-(t-half).to_f64()*1.5 }
+    .{eye:rakt.spatial.v(x,2.0,0.0),velocity:rakt.spatial.v(if t < half { 90.0 } else { -90.0 },0.0,0.0),reach_m:160.0}
+}
+
+priv fn voyage_limits() -> rakt.residency.Limits { .{cpu_bytes:1500000,staging_bytes:400000,gpu_bytes:1000000,reads:4,upload_bytes:262144,retry_ticks:10} }
+
+@derive(std.Json)
+priv struct VoyageRun {
+    name:str, ok:bool, stats:rakt.residency.Stats, wrong:u64, longest_blank:u64, longest_coarse:u64, coarse_p95:u64, bad_reason:str, events:u64,
+    /// Work on the game thread each tick.
+    p50_ns:u64, p95_ns:u64, worst_ns:u64, hitches:u64, state:str }
+
+priv struct VoyageLog { blank:Vec<u64>, coarse:Vec<u64>, waits:Vec<u64>, costs:Vec<u64>, hash:std.hash.Blake3, wrong:u64 = 0, longest_blank:u64 = 0, events:u64 = 0, bad:str = "", inside:bool = true }
+
+priv fn voyage_log() -> VoyageLog { .{blank:Vec.filled<u64>(VOYAGE_ASSETS,0),coarse:Vec.filled<u64>(VOYAGE_ASSETS,0),waits:[],costs:[],hash:std.hash.Blake3.new()} }
+
+/// Follow what a player would see, after each tick.
+priv fn voyage_watch(s:rakt.residency.Store,t:u64,l:rakt.residency.Limits,mut g:VoyageLog) {
+    for i in 0..VOYAGE_ASSETS {
+        let want = rakt.residency.wanted(s,i+1)
+        let have = rakt.residency.best(s,i+1)
+        let blank = want is .Some(_) && have is .None
+        g.blank[i] = if blank { g.blank[i]+1 } else { 0 }
+        g.longest_blank = std.num.max<u64>(g.longest_blank,g.blank[i])
+        let coarse = if want is .Some(w) { if have is .Some(h) { h < w } else { true } } else { false }
+        if coarse { g.coarse[i] += 1 } else { if g.coarse[i] > 0 && i+1 != VOYAGE_BAD { g.waits.push(g.coarse[i]) }; g.coarse[i] = 0 }
+        let mark = if have is .Some(h) { h+1 } else { 0 }
+        g.hash.update("$mark")
+    }
+    if t == 200 { g.bad = std.json.encode(rakt.residency.reason(s,VOYAGE_BAD) ?? .Unwanted) }
+    for e in rakt.residency.events(s) { g.events += 1; g.hash.update(std.json.encode(e)) }
+    let q = rakt.residency.stats(s)
+    if q.cpu_now > l.cpu_bytes || q.gpu_now > l.gpu_bytes || !rakt.residency.exact(s) { g.inside = false }
+}
+
+priv fn voyage_uploads(mut s:rakt.residency.Store,mut g:VoyageLog) {
+    for u in rakt.residency.uploads(mut s) { if u.data.len() != VOYAGE_SIZES[u.level] || u.data[0] != u.asset.to_u8() || u.data[1] != u.level.to_u8() { g.wrong += 1 } }
+}
+
+priv fn voyage_end(name:str,s:rakt.residency.Store,mut g:VoyageLog) -> VoyageRun {
+    // Sounds and clips are read where they live.
+    for i in 0..VOYAGE_ASSETS {
+        let l = rakt.residency.best(s,i+1) ?? continue
+        if rakt.residency.payload(s,i+1) is .Some(raw) { if raw.len() != VOYAGE_SIZES[l] || raw[0] != (i+1).to_u8() || raw[1] != l.to_u8() { g.wrong += 1 } }
+    }
+    for i in 0..VOYAGE_ASSETS { if g.coarse[i] > 0 && i+1 != VOYAGE_BAD { g.waits.push(g.coarse[i]) } }
+    g.waits.sort()
+    let n = g.waits.len()
+    let r = VoyageRun {name:name.clone(),ok:g.inside && g.wrong == 0,stats:rakt.residency.stats(s),wrong:g.wrong,longest_blank:g.longest_blank,longest_coarse:if n == 0 { 0 } else { g.waits[n-1] },
+        coarse_p95:if n == 0 { 0 } else { g.waits[n*95/100] },bad_reason:g.bad.clone(),events:g.events,p50_ns:0,p95_ns:0,worst_ns:0,hitches:0,state:std.enc.hex_32(g.hash.finish())}
+    if !g.costs.is_empty() {
+        for c in g.costs { if c > 4000000 { r.hitches += 1 } }
+        g.costs.sort()
+        r.p50_ns = g.costs[g.costs.len()/2]
+        r.p95_ns = g.costs[g.costs.len()*95/100]
+        r.worst_ns = g.costs[g.costs.len()-1]
+    }
+    r
+}
+
+priv fn voyage_answer(p:VoyagePack,e:rakt.residency.Errand) -> rakt.residency.Parcel {
+    .{errand:e,data:if e.ticket%17 == 0 { [] } else { rakt.residency.unpack(p.bytes.view_of()[e.offset..e.offset+e.packed],e) }}
+}
+
+/// A made-up disk counted in ticks. Every run is the same.
+priv fn voyage_model(p:VoyagePack) -> Option<VoyageRun> {
+    let l = voyage_limits()
+    let .Ok(s) = rakt.residency.open(l,p.assets.clone()) else { return .None }
+    let g = voyage_log()
+    let going:Vec<(u64,rakt.residency.Errand)> = []
+    for t in 1..VOYAGE_TICKS+1 {
+        let left:Vec<(u64,rakt.residency.Errand)> = []
+        for q in going {
+            // A cancelled read stops at its next piece.
+            if q.0 <= t || rakt.residency.revoked(s,q.1) { let _ = rakt.residency.accept(mut s,voyage_answer(p,q.1)) } else { left.push(q) }
+        }
+        going = move left
+        let list = rakt.residency.update(mut s,t,[voyage_eye(t)]) ?? return .None
+        for e in list { going.push((t+1+e.packed/40000+(if e.ticket%13 == 0 { 25 } else { 0 }),e)) }
+        voyage_uploads(mut s,mut g)
+        voyage_watch(s,t,l,mut g)
+    }
+    .Some(voyage_end("model",s,mut g))
+}
+
+/// Every thirteenth read takes 40 ms longer.
+priv fn voyage_slow(d:rakt.residency.Desk,e:rakt.residency.Errand) needs { std.tasks.Tasks } {
+    if e.ticket%13 == 0 { for _ in 0u64..8 { if !rakt.residency.stopped(d,e) { std.tasks.sleep(std.time.millis(5)) ?? {} } } }
+}
+
+priv fn voyage_lane(d:rakt.residency.Desk,file:std.os.Fd) needs { std.sys.Fs,std.tasks.Tasks } {
+    loop {
+        let e = rakt.residency.take(d) ?? return
+        voyage_slow(d,e)
+        let data:Vec<u8> = if e.ticket%17 == 0 { [] } else { rakt.residency.fetch(d,file,e) }
+        rakt.residency.give(d,.{errand:e,data:move data})
+    }
+}
+
+/// Real files. Workers read, or the game thread does and everyone waits.
+priv fn voyage_live(p:VoyagePack,path:str,workers:bool) -> Option<VoyageRun> needs { std.sys.Fs,std.tasks.Tasks } {
+    let l = voyage_limits()
+    let .Ok(s) = rakt.residency.open(l,p.assets.clone()) else { return .None }
+    let g = voyage_log()
+    let file = std.sys.Fs.open(path,.Read) ?? return .None
+    let d = rakt.residency.desk(l)
+    let good = scope {
+        let hands:Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.with_capacity(3)
+        if workers { for _ in 0u64..3 { let h:std.tasks.Task<(),std.tasks.NoError> = fork { voyage_lane(d,file) }; hands.push_linear(move h) } }
+        let good = true
+        let begin = std.perf.now_ns()
+        for t in 1..VOYAGE_TICKS+1 {
+            let start = std.perf.now_ns()
+            if workers { let _ = rakt.residency.collect(mut s,d) }
+            let list = rakt.residency.update(mut s,t,[voyage_eye(t)]) ?? { good = false; break }
+            if workers { if !rakt.residency.post(s,d,list.view_of()) { good = false; break } }
+            else { for e in list { voyage_slow(d,e); let _ = rakt.residency.accept(mut s,.{errand:e,data:if e.ticket%17 == 0 { [] } else { rakt.residency.fetch(d,file,e) }}) } }
+            voyage_uploads(mut s,mut g)
+            g.costs.push(std.perf.now_ns()-start)
+            voyage_watch(s,t,l,mut g)
+            // 120 ticks a second.
+            let due = begin+t*8333333
+            let now = std.perf.now_ns()
+            if now < due { std.tasks.sleep(std.time.nanos(due-now)) ?? {} }
+        }
+        rakt.residency.close(d)
+        for h in move hands { let _ = std.tasks.Task.join(move h) }
+        good
+    }
+    rakt.residency.release_desk(move d)
+    std.sys.Fs.close(move file) ?? return .None
+    if !good { return .None }
+    .Some(voyage_end(if workers { "workers" } else { "blocking" },s,mut g))
+}
+
+pub fn voyage_route() -> str needs { std.sys.Fs,std.tasks.Tasks } {
+    let _ = std.sys.Fs.make_dir_all("prism-results/voyage") ?? return "{\"ok\":false,\"reason\":\"folder\"}"
+    let p = voyage_cook()
+    let path = "prism-results/voyage/pack.bin"
+    std.sys.Fs.write(path,p.bytes.clone()) ?? return "{\"ok\":false,\"reason\":\"write\"}"
+    let a = voyage_model(p) ?? return "{\"ok\":false,\"reason\":\"model\"}"
+    let b = voyage_model(p) ?? return "{\"ok\":false,\"reason\":\"model\"}"
+    let c = voyage_live(p,path,true) ?? return "{\"ok\":false,\"reason\":\"workers\"}"
+    let d = voyage_live(p,path,false) ?? return "{\"ok\":false,\"reason\":\"blocking\"}"
+    let _ = std.sys.Fs.remove(path) ?? {}
+    let ok = a.ok && c.ok && d.ok && a.state == b.state
+    "{\"ok\":$ok,\"repeat\":${a.state == b.state},\"content_bytes\":${p.raw},\"packed_bytes\":${p.bytes.len()},\"runs\":[${std.json.encode(a)},${std.json.encode(c)},${std.json.encode(d)}]}"
+}
