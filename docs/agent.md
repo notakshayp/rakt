@@ -157,6 +157,8 @@ Inspect **Standalone release** and **Standalone Apple Silicon** in the benchmark
 
 In the [packaged Ridge game](world-project.md), edit `ridge.json` and `clearing.json` in an isolated directory. Run `./ridge tune` and read `evidence.json`. Check `host`, `targets` and `comparison.outcomes` in order. Use `comparison.trials` for maximum image errors, the responsible pose and frame times. Keep `selection.json` with the two input files. Run `./ridge replay` in a new process to verify the 24 image hashes and restore the original detail setting.
 
+For [Ridge on Metal](world-project.md#run-ridge-on-an-apple-m5), compare the shared route hash, target receipts and all four geometry totals. Read `Ridge-results/result.json` beside the signed app. Inspect `measured.gpu`, `measured.comparison.outcomes`, frame and command percentiles, missing time counts and both memory counters. Only a completed Apple M5 run can meet that named target.
+
 ## Inspect a streaming route
 
 Read **World streaming** in the shared benchmark JSON. Compare `stream.last` with `control.last` for residency, chunk bytes, failure recovery and worker replies. Check `bad_pixels`, `missing` and the final `end` counters before comparing frame timings. The [standalone route](streaming.md) includes a reverse and a teleport with pending work.

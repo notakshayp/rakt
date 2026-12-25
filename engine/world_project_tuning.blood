@@ -22,6 +22,63 @@ priv fn cpu_value(data:std.json.Value,key:str) -> str {
     ""
 }
 
+priv struct Processor { model:str, count:str }
+
+priv fn darwin_sysctl() -> Option<Processor> needs { std.sys.Process } {
+    let cpu = std.sys.Process.run_status(.{program:"/usr/sbin/sysctl",args:["-n","machdep.cpu.brand_string"],cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
+    let logical = std.sys.Process.run_status(.{program:"/usr/sbin/sysctl",args:["-n","hw.logicalcpu"],cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
+    let ok = std.sys.Exit.Code {code:0}
+    if cpu.status != ok || logical.status != ok || cpu.stdout.trim().is_empty() || logical.stdout.trim().is_empty() {
+        return .None
+    }
+    .Some(.{model:cpu.stdout.trim().clone(),count:logical.stdout.trim().clone()})
+}
+
+/// Apple Silicon reports "proc TOTAL:..." with a variable number of
+/// per-cluster counts. Use the total directly and never infer a chip name.
+priv fn processor_count(value:str) -> Option<u64> {
+    let data:[u8] = value
+    if data.len() <= 5 || data[0..5] != b"proc " { return .None }
+    let total = 0u64
+    for i in 5..data.len() {
+        let c = data[i]
+        if c == 58 { break }
+        if c < 48 || c > 57 || total > 9999 { return .None }
+        total = total*10+(c-48).to_u64()
+    }
+    if total == 0 { return .None }
+    .Some(total)
+}
+
+/// Extract only the processor fields. Never include profiler output in
+/// diagnostics, because it also contains unrelated machine identifiers.
+priv fn profiler_cpu(raw:str) -> Option<Processor> {
+    let doc = std.json.Value.parse(raw) ?? return .None
+    let rows = doc.get("SPHardwareDataType") ?? return .None
+    if rows.len() != 1 { return .None }
+    let row = rows.at(0) ?? return .None
+    let model = (row.get("chip_type") ?? .Null).as_str() ?? return .None
+    let text = (row.get("number_processors") ?? .Null).as_str() ?? return .None
+    let n = processor_count(text.trim()) ?? return .None
+    if model.trim().is_empty() { return .None }
+    .Some(.{model:model.trim().clone(),count:"$n"})
+}
+
+priv fn darwin_profiler() -> Option<Processor> needs { std.sys.Process } {
+    // Keep the profile small and let the system utility finish before the
+    // child deadline. The service can stall during its first nested launch.
+    let cmd = std.sys.Command {program:"/usr/sbin/system_profiler",
+        args:["-detailLevel","mini","-timeout","30","-json","SPHardwareDataType"],
+        cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:35000000000}
+    let ok = std.sys.Exit.Code {code:0}
+    for _ in 0u64..2 {
+        let info = std.sys.Process.run_status(cmd) ?? continue
+        if info.timed_out || info.status != ok { continue }
+        if profiler_cpu(info.stdout) is .Some(cpu) { return .Some(cpu.clone()) }
+    }
+    .None
+}
+
 /// Only fixed host queries. A target name never selects a process.
 pub fn probe() -> Option<Host> needs { std.sys.Process } {
     let system = std.sys.Process.run_status(.{program:"uname",args:["-sm"],cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
@@ -36,11 +93,9 @@ pub fn probe() -> Option<Host> needs { std.sys.Process } {
         h.cpu = cpu_value(desc,"Model name:")
         h.logical = cpu_value(desc,"CPU(s):")
     } else if h.platform == "Darwin arm64" {
-        let cpu = std.sys.Process.run_status(.{program:"/usr/sbin/sysctl",args:["-n","machdep.cpu.brand_string"],cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
-        let logical = std.sys.Process.run_status(.{program:"/usr/sbin/sysctl",args:["-n","hw.logicalcpu"],cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
-        if cpu.status != ok || logical.status != ok { return .None }
-        h.cpu = cpu.stdout.trim().clone()
-        h.logical = logical.stdout.trim().clone()
+        let cpu = darwin_sysctl() ?? { darwin_profiler() ?? return .None }
+        h.cpu = cpu.model.clone()
+        h.logical = cpu.count.clone()
     } else { return .None }
     if h.cpu.is_empty() || h.logical.is_empty() || h.kernel.is_empty() { return .None }
     .Some(move h)
@@ -186,4 +241,14 @@ test "host model and visible processors come from separate observations" {
     let cpu = std.json.Value.parse(r#"{"lscpu":[{"field":"CPU(s):","data":"4"},{"field":"Model name:","data":"host"}]}"#) ?? .Null
     assert cpu_value(cpu,"CPU(s):") == "4" && cpu_value(cpu,"Model name:") == "host"
     assert cpu_value(cpu,"missing").is_empty()
+}
+
+test "Apple Silicon fallback reads only a measured chip and processor total" {
+    let record = r#"{"SPHardwareDataType":[{"chip_type":"Apple M5","number_processors":"proc 10:4:0:6","unused":"ignored"}]}"#
+    let .Some(cpu) = profiler_cpu(record) else { assert false; return }
+    assert cpu.model == "Apple M5" && cpu.count == "10"
+    assert profiler_cpu(r#"{"SPHardwareDataType":[{"number_processors":"proc 10:4:6"}]}"#) is .None
+    assert processor_count("proc 12:8:4") == .Some(12)
+    assert processor_count("proc 0:0") is .None && processor_count("10") is .None
+    assert processor_count("proc 1x:2") is .None
 }
