@@ -1,0 +1,673 @@
+namespace rakt.smoke
+
+/// Gas on a sparse grid of bricks, 8 cells on a side. Only bricks near smoke,
+/// fuel or heat exist. Smoke is kg per cubic metre, heat is kelvin above the
+/// surrounding air and fuel is kg per cubic metre.
+const B:u64 = 8
+const N:u64 = 512
+
+@derive(Copy,std.Json)
+pub struct Settings {
+    pub cell_m:f64 = 0.2
+    /// Domain size in bricks. The origin is the lowest corner.
+    pub wide:u64 = 4
+    pub high:u64 = 2
+    pub deep:u64 = 4
+    pub origin:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}
+    /// Most bricks held, including the ring of clear air around the smoke.
+    pub bricks:u64 = 256
+    pub iterations:u64 = 80
+    /// Largest leftover inflow a cell may keep, in metres per second.
+    pub tolerance:f64 = 0.0005
+    pub swirl:f64 = 0.25
+    pub cooling:f64 = 0.35
+    /// Share of smoke that thins away each second.
+    pub fade:f64 = 0.0
+    pub ignition:f64 = 250.0
+    /// Fuel burned per second, in kg per cubic metre.
+    pub burn:f64 = 2.5
+    pub heat_per_fuel:f64 = 2600.0
+    pub smoke_per_fuel:f64 = 0.008
+}
+
+/// A ball that adds gas at a steady rate. Push moves the air toward a velocity.
+@derive(Copy,std.Json)
+pub struct Source { pub center:rakt.spatial.Point, pub radius:f64, pub smoke:f64 = 0.0, pub heat:f64 = 0.0, pub fuel:f64 = 0.0,
+    pub push:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0} }
+
+/// A box that may move and turn. Air next to it takes its surface velocity.
+@derive(Copy,std.Json)
+pub struct Solid { pub center:rakt.spatial.Point, pub half:rakt.spatial.Point, pub turn:rakt.motion.Q = .{},
+    pub velocity:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}, pub spin:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0} }
+
+/// A flat wall with no thickness, on the nearest cell faces. Axis 0 faces X,
+/// 1 faces Y and 2 faces Z. Low and high bound the other two axes.
+@derive(Copy,std.Json)
+pub struct Wall { pub axis:u64, pub at:f64, pub low:rakt.spatial.Point, pub high:rakt.spatial.Point }
+
+/// Smoke in kg. Held plus vented and faded equals added.
+@derive(Copy,std.Json)
+pub struct Ledger { pub added:f64 = 0.0, pub held:f64 = 0.0, pub vented:f64 = 0.0, pub faded:f64 = 0.0 }
+
+@derive(Copy,std.Json)
+pub struct Report {
+    pub bricks:u64 = 0
+    pub cells:u64 = 0
+    pub bytes:u64 = 0
+    pub iterations:u64 = 0
+    pub passes:u64 = 0
+    /// Largest net flow left in a cell, in metres per second, before and after.
+    pub before:f64 = 0.0
+    pub after:f64 = 0.0
+    pub fastest:f64 = 0.0
+    /// The brick limit cut gas away this tick.
+    pub starved:bool = false
+}
+
+@derive(Copy,Eq)
+priv struct Brick { x:u64, y:u64, z:u64, solve:bool }
+
+pub struct World {
+    pub settings:Settings
+    pub ledger:Ledger = .{}
+    map:Vec<u32>
+    bricks:Vec<Brick> = []
+    link:Vec<u32> = []
+    vel:Vec<f64> = []
+    smoke:Vec<f64> = []
+    heat:Vec<f64> = []
+    fuel:Vec<f64> = []
+    press:Vec<f64> = []
+    solid:Vec<u8> = []
+    shut:Vec<u8> = []
+    open:Vec<u8> = []
+    pad:Vec<Vec<f64>> = []
+}
+
+pub fn create(s:Settings) -> Option<World> {
+    if !std.f64.is_finite(s.cell_m) || s.cell_m < 0.01 || s.cell_m > 10.0 || s.wide == 0 || s.high == 0 || s.deep == 0 ||
+       s.wide > 64 || s.high > 64 || s.deep > 64 || s.bricks == 0 || s.bricks > 32768 || s.iterations == 0 || s.iterations > 1000 { return .None }
+    for x in [s.tolerance,s.swirl,s.cooling,s.fade,s.ignition,s.burn,s.heat_per_fuel,s.smoke_per_fuel,s.origin.x+1.0e9,s.origin.y+1.0e9,s.origin.z+1.0e9] {
+        if !std.f64.is_finite(x) || x < 0.0 { return .None }
+    }
+    .Some(.{settings:s,map:Vec.filled<u32>((s.wide+2)*(s.high+2)*(s.deep+2),0)})
+}
+
+priv fn slot(s:Settings,x:u64,y:u64,z:u64) -> u64 { ((z*(s.high+2))+y)*(s.wide+2)+x }
+priv fn inside(s:Settings,b:Brick) -> bool { b.x > 0 && b.y > 0 && b.z > 0 && b.x <= s.wide && b.y <= s.high && b.z <= s.deep }
+
+/// Cell in padded grid units, where the first brick starts at 8. Zero is none.
+priv fn cell(w:World,x:i64,y:i64,z:i64) -> u64 {
+    let s = w.settings
+    if x < 0 || y < 0 || z < 0 { return 0 }
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let k = z.to_u64()
+    if i >= (s.wide+2)*B || j >= (s.high+2)*B || k >= (s.deep+2)*B { return 0 }
+    let b = w.map[slot(s,i/B,j/B,k/B)]
+    if b == 0 { return 0 }
+    (b.to_u64()-1)*N+((k%B)*B+j%B)*B+i%B+1
+}
+
+priv fn middle(w:World,i:u64) -> rakt.spatial.Point {
+    let b = w.bricks[i/N]
+    let c = i%N
+    let h = w.settings.cell_m
+    let o = w.settings.origin
+    rakt.spatial.v(o.x+(((b.x-1)*B+c%B).to_f64()+0.5)*h,o.y+(((b.y-1)*B+(c/B)%B).to_f64()+0.5)*h,o.z+(((b.z-1)*B+c/(B*B)).to_f64()+0.5)*h)
+}
+
+priv fn grid(w:World,p:rakt.spatial.Point) -> rakt.spatial.Point {
+    let h = w.settings.cell_m
+    let o = w.settings.origin
+    rakt.spatial.v((p.x-o.x)/h+8.0,(p.y-o.y)/h+8.0,(p.z-o.z)/h+8.0)
+}
+
+priv fn span(a:f64,b:f64,size:u64) -> (i64,i64) {
+    let top = ((size+2)*B).to_f64()
+    (std.f64.floor(std.num.clamp<f64>(a,0.0,top)).to_i64(),std.f64.ceil(std.num.clamp<f64>(b,0.0,top)).to_i64())
+}
+
+/// Bricks whose gas is too thin to see are let go and counted as faded.
+/// Choose bricks from what is in them, then keep their data. The result does
+/// not depend on the order bricks appeared in.
+priv fn arrange(mut w:World,sources:[Source],wind:rakt.spatial.Point) -> bool {
+    let s = w.settings
+    let keep:Vec<(f64,u64)> = []
+    for i in 0..w.bricks.len() {
+        if !inside(s,w.bricks[i]) { continue }
+        let sum = 0.0
+        let hot = false
+        for c in i*N..i*N+N {
+            sum += w.smoke[c]+w.fuel[c]
+            if w.smoke[c] > 0.00002 || w.fuel[c] > 0.00002 || w.heat[c] > 2.0 { hot = true }
+        }
+        if hot { keep.push((sum,slot(s,w.bricks[i].x,w.bricks[i].y,w.bricks[i].z))) }
+    }
+    for q in sources {
+        let g = grid(w,q.center)
+        let r = q.radius/s.cell_m
+        let (x0,x1) = span(g.x-r,g.x+r,s.wide)
+        let (y0,y1) = span(g.y-r,g.y+r,s.high)
+        let (z0,z1) = span(g.z-r,g.z+r,s.deep)
+        if x0 >= x1 || y0 >= y1 || z0 >= z1 { continue }
+        for z in z0.to_u64()/B..(z1.to_u64()-1)/B+1 { for y in y0.to_u64()/B..(y1.to_u64()-1)/B+1 { for x in x0.to_u64()/B..(x1.to_u64()-1)/B+1 {
+            if !inside(s,.{x:x,y:y,z:z,solve:true}) { continue }
+            let id = slot(s,x,y,z)
+            let found = false
+            for k in keep { if k.1 == id { found = true } }
+            if !found { keep.push((1.0e30,id)) }
+        } } }
+    }
+    // Fullest first. Ties keep grid order.
+    keep.sort_by(|a,b| if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater })
+    let starved = false
+    let row = s.wide+2
+    let sheet = row*(s.high+2)
+    let marks = Vec.filled<u8>(w.map.len(),0)
+    while true {
+        for i in 0..marks.len() { marks[i] = 0 }
+        for k in keep {
+            for d in 0u64..27 {
+                let id = k.1+d%3+((d/3)%3)*row+(d/9)*sheet-1-row-sheet
+                let x = id%row
+                let y = (id/row)%(s.high+2)
+                let z = id/sheet
+                if inside(s,.{x:x,y:y,z:z,solve:true}) { marks[id] = 2 }
+            }
+        }
+        let count = 0u64
+        for id in 0..marks.len() {
+            if marks[id] != 2 { continue }
+            count += 1
+            for n in [id-1,id+1,id-row,id+row,id-sheet,id+sheet] { if marks[n] == 0 { marks[n] = 1; count += 1 } }
+        }
+        if count <= s.bricks { break }
+        starved = true
+        keep.truncate(keep.len()*7/8)
+    }
+    let same = true
+    let total = 0u64
+    for id in 0..marks.len() {
+        let have = w.map[id]
+        if marks[id] != 0 { total += 1 }
+        if (marks[id] != 0) != (have != 0) || (have != 0 && w.bricks[have.to_u64()-1].solve != (marks[id] == 2)) { same = false }
+    }
+    if same { return starved }
+    let volume = s.cell_m*s.cell_m*s.cell_m
+    let size = total*N
+    let vel = Vec.with_capacity<f64>(size*3)
+    for a in [wind.x,wind.y,wind.z] { for _ in 0..size { vel.push(a) } }
+    let smoke = Vec.filled<f64>(size,0.0)
+    let heat = Vec.filled<f64>(size,0.0)
+    let fuel = Vec.filled<f64>(size,0.0)
+    let press = Vec.filled<f64>(size,0.0)
+    let bricks:Vec<Brick> = []
+    let map = Vec.filled<u32>(w.map.len(),0)
+    let before = w.bricks.len()*N
+    for id in 0..marks.len() {
+        if marks[id] == 0 {
+            if w.map[id] != 0 { let from = (w.map[id].to_u64()-1)*N; for c in from..from+N { w.ledger.faded += w.smoke[c]*volume } }
+            continue
+        }
+        let to = bricks.len()*N
+        map[id] = (bricks.len()+1).to_u32()
+        bricks.push(.{x:id%row,y:(id/row)%(s.high+2),z:id/sheet,solve:marks[id] == 2})
+        if w.map[id] == 0 { continue }
+        let from = (w.map[id].to_u64()-1)*N
+        for c in 0..N {
+            smoke[to+c] = w.smoke[from+c]
+            heat[to+c] = w.heat[from+c]
+            fuel[to+c] = w.fuel[from+c]
+            press[to+c] = w.press[from+c]
+            for a in 0u64..3 { vel[a*size+to+c] = w.vel[a*before+from+c] }
+        }
+    }
+    w.map = move map
+    w.bricks = move bricks
+    w.vel = move vel
+    w.smoke = move smoke
+    w.heat = move heat
+    w.fuel = move fuel
+    w.press = move press
+    w.link = Vec.filled<u32>(size*6,0)
+    for i in 0..size {
+        let b = w.bricks[i/N]
+        let c = i%N
+        let x = (b.x*B+c%B).to_i64()
+        let y = (b.y*B+(c/B)%B).to_i64()
+        let z = (b.z*B+c/(B*B)).to_i64()
+        w.link[i*6] = cell(w,x-1,y,z).to_u32()
+        w.link[i*6+1] = cell(w,x+1,y,z).to_u32()
+        w.link[i*6+2] = cell(w,x,y-1,z).to_u32()
+        w.link[i*6+3] = cell(w,x,y+1,z).to_u32()
+        w.link[i*6+4] = cell(w,x,y,z-1).to_u32()
+        w.link[i*6+5] = cell(w,x,y,z+1).to_u32()
+    }
+    w.solid = Vec.filled<u8>(size,0)
+    w.shut = Vec.filled<u8>(size,0)
+    w.open = Vec.filled<u8>(size,0)
+    w.pad = [Vec.filled<f64>(size,0.0),Vec.filled<f64>(size,0.0),Vec.filled<f64>(size,0.0),Vec.filled<f64>(size,0.0)]
+    starved
+}
+
+priv fn surface_speed(q:Solid,p:rakt.spatial.Point) -> rakt.spatial.Point {
+    rakt.motion.plus(q.velocity,rakt.spatial.cross(q.spin,rakt.spatial.minus(p,q.center)))
+}
+
+priv fn part(p:rakt.spatial.Point,axis:u64) -> f64 { if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z } }
+
+/// Mark solids and closed faces, and give blocked faces their speed.
+priv fn block(mut w:World,solids:[Solid],walls:[Wall]) {
+    let s = w.settings
+    let h = s.cell_m
+    let n = w.smoke.len()
+    for i in 0..n { w.solid[i] = 0; w.shut[i] = 0 }
+    for k in 0..solids.len() {
+        let q = solids[k]
+        let g = grid(w,q.center)
+        let r = std.f64.sqrt(rakt.spatial.dot(q.half,q.half))/h
+        let (x0,x1) = span(g.x-r,g.x+r,s.wide)
+        let (y0,y1) = span(g.y-r,g.y+r,s.high)
+        let (z0,z1) = span(g.z-r,g.z+r,s.deep)
+        let back = rakt.motion.inverse(q.turn)
+        for z in z0..z1 { for y in y0..y1 { for x in x0..x1 {
+            let i = cell(w,x,y,z)
+            if i == 0 { continue }
+            let p = rakt.motion.rotate(back,rakt.spatial.minus(middle(w,i-1),q.center))
+            if std.f64.abs(p.x) <= q.half.x && std.f64.abs(p.y) <= q.half.y && std.f64.abs(p.z) <= q.half.z { w.solid[i-1] = (k+1).to_u8() }
+        } } }
+    }
+    for q in walls {
+        let low = grid(w,q.low)
+        let high = grid(w,q.high)
+        let plane = rakt.spatial.v(q.at,q.at,q.at)
+        let at = std.f64.floor(part(grid(w,plane),q.axis)+0.5)
+        let (x0,x1) = if q.axis == 0 { span(at,at+1.0,s.wide) } else { span(std.f64.floor(low.x+0.5),std.f64.floor(high.x+0.5),s.wide) }
+        let (y0,y1) = if q.axis == 1 { span(at,at+1.0,s.high) } else { span(std.f64.floor(low.y+0.5),std.f64.floor(high.y+0.5),s.high) }
+        let (z0,z1) = if q.axis == 2 { span(at,at+1.0,s.deep) } else { span(std.f64.floor(low.z+0.5),std.f64.floor(high.z+0.5),s.deep) }
+        for z in z0..z1 { for y in y0..y1 { for x in x0..x1 {
+            let i = cell(w,x,y,z)
+            if i != 0 { w.shut[i-1] = w.shut[i-1]|(1u8<<q.axis.to_u8()) }
+        } } }
+    }
+    for i in 0..n { w.open[i] = 0 }
+    for i in 0..n {
+        for a in 0u64..3 {
+            let m = w.link[i*6+a*2].to_u64()
+            if m == 0 { continue }
+            let blocked = w.solid[i] != 0 || w.solid[m-1] != 0
+            if !blocked && w.shut[i]&(1u8<<a.to_u8()) == 0 {
+                w.open[i] = w.open[i]|(1u8<<(a*2).to_u8())
+                w.open[m-1] = w.open[m-1]|(1u8<<(a*2+1).to_u8())
+                continue
+            }
+            let speed = 0.0
+            if blocked {
+                let q = solids[(if w.solid[i] != 0 { w.solid[i] } else { w.solid[m-1] }).to_u64()-1]
+                let p = middle(w,i)
+                let face = rakt.spatial.v(if a == 0 { p.x-h*0.5 } else { p.x },if a == 1 { p.y-h*0.5 } else { p.y },if a == 2 { p.z-h*0.5 } else { p.z })
+                speed = part(surface_speed(q,face),a)
+            }
+            w.vel[a*n+i] = speed
+        }
+    }
+    // A solid that moves over gas pushes it into the open cells beside it.
+    for _ in 0u64..8 {
+        let left = false
+        for i in 0..n {
+            if w.solid[i] == 0 || (w.smoke[i] == 0.0 && w.fuel[i] == 0.0 && w.heat[i] == 0.0) { continue }
+            let free = 0u64
+            for d in 0u64..6 { let m = w.link[i*6+d].to_u64(); if m != 0 && w.bricks[(m-1)/N].solve && !walled(w,i,d) { free += 1 } }
+            if free == 0 { continue }
+            let share = 1.0/free.to_f64()
+            for d in 0u64..6 {
+                let m = w.link[i*6+d].to_u64()
+                if m == 0 || !w.bricks[(m-1)/N].solve || walled(w,i,d) { continue }
+                w.smoke[m-1] = w.smoke[m-1]+w.smoke[i]*share
+                w.fuel[m-1] = w.fuel[m-1]+w.fuel[i]*share
+                w.heat[m-1] = w.heat[m-1]+w.heat[i]*share
+                if w.solid[m-1] != 0 { left = true }
+            }
+            w.smoke[i] = 0.0
+            w.fuel[i] = 0.0
+            w.heat[i] = 0.0
+        }
+        if !left { break }
+    }
+}
+
+priv fn walled(w:World,i:u64,d:u64) -> bool {
+    let owner = if d%2 == 0 { i } else { w.link[i*6+d].to_u64()-1 }
+    w.shut[owner]&(1u8<<(d/2).to_u8()) != 0
+}
+
+priv fn feed(mut w:World,sources:[Source],dt:f64) {
+    let s = w.settings
+    let n = w.smoke.len()
+    let volume = s.cell_m*s.cell_m*s.cell_m
+    for q in sources {
+        let g = grid(w,q.center)
+        let r = q.radius/s.cell_m
+        let (x0,x1) = span(g.x-r,g.x+r,s.wide)
+        let (y0,y1) = span(g.y-r,g.y+r,s.high)
+        let (z0,z1) = span(g.z-r,g.z+r,s.deep)
+        for z in z0..z1 { for y in y0..y1 { for x in x0..x1 {
+            let k = cell(w,x,y,z)
+            if k == 0 || w.solid[k-1] != 0 || !w.bricks[(k-1)/N].solve { continue }
+            let i = k-1
+            let d = rakt.spatial.minus(middle(w,i),q.center)
+            if rakt.spatial.dot(d,d) > q.radius*q.radius { continue }
+            w.smoke[i] = w.smoke[i]+q.smoke*dt
+            w.heat[i] = w.heat[i]+q.heat*dt
+            w.fuel[i] = w.fuel[i]+q.fuel*dt
+            w.ledger.added += q.smoke*dt*volume
+            let pull = std.f64.min(1.0,dt*8.0)
+            for a in 0u64..3 {
+                let goal = part(q.push,a)
+                if goal != 0.0 && w.open[i]&(1u8<<(a*2).to_u8()) != 0 { w.vel[a*n+i] = w.vel[a*n+i]+(goal-w.vel[a*n+i])*pull }
+            }
+        } } }
+    }
+    let cool = std.f64.exp(-s.cooling*dt)
+    let thin = std.f64.exp(-s.fade*dt)
+    for i in 0..n {
+        if w.fuel[i] > 0.0 && w.heat[i] > s.ignition {
+            let used = std.f64.min(w.fuel[i],s.burn*dt)
+            w.fuel[i] = w.fuel[i]-used
+            w.heat[i] = w.heat[i]+used*s.heat_per_fuel
+            w.smoke[i] = w.smoke[i]+used*s.smoke_per_fuel
+            w.ledger.added += used*s.smoke_per_fuel*volume
+        }
+        if w.heat[i] > 0.0 {
+            // Radiation grows with the fourth power. This form never overshoots.
+            let t = w.heat[i]*cool
+            let k = t/1000.0
+            w.heat[i] = t/std.f64.sqrt(std.f64.sqrt(1.0+12.0*dt*k*k*k*k))
+        }
+        if thin < 1.0 && w.smoke[i] > 0.0 {
+            w.ledger.faded += w.smoke[i]*(1.0-thin)*volume
+            w.smoke[i] = w.smoke[i]*thin
+        }
+    }
+}
+
+/// Warm air rises, heavy smoke sinks and small eddies get back some of the
+/// spin the grid takes away.
+priv fn drive(mut w:World,dt:f64) {
+    let s = w.settings
+    let h = s.cell_m
+    let n = w.smoke.len()
+    for i in 0..n {
+        if w.open[i]&4 == 0 { continue }
+        let m = w.link[i*6+2].to_u64()-1
+        if !w.bricks[i/N].solve && !w.bricks[m/N].solve { continue }
+        let t = 0.5*(w.heat[i]+w.heat[m])
+        let soot = 0.5*(w.smoke[i]+w.smoke[m])
+        w.vel[n+i] = w.vel[n+i]+dt*9.81*(t/(300.0+t)-soot/1.2)
+    }
+    if s.swirl == 0.0 { return }
+    let speed:[Vec<f64>;4] = [std.mem.take(mut w.pad[0]),std.mem.take(mut w.pad[1]),std.mem.take(mut w.pad[2]),std.mem.take(mut w.pad[3])]
+    for i in 0..n {
+        for a in 0u64..3 {
+            let next = w.link[i*6+a*2+1].to_u64()
+            speed[a][i] = 0.5*(w.vel[a*n+i]+(if next == 0 { w.vel[a*n+i] } else { w.vel[a*n+next-1] }))
+        }
+        speed[3][i] = 0.0
+    }
+    let curls = Vec.filled<rakt.spatial.Point>(n,rakt.spatial.v(0.0,0.0,0.0))
+    for i in 0..n {
+        if !w.bricks[i/N].solve || w.solid[i] != 0 { continue }
+        let d:[f64;9] = [0.0;9]
+        for a in 0u64..3 {
+            let lo = w.link[i*6+a*2].to_u64()-1
+            let hi = w.link[i*6+a*2+1].to_u64()-1
+            for c in 0u64..3 { d[a*3+c] = (speed[c][hi]-speed[c][lo])/(2.0*h) }
+        }
+        let c = rakt.spatial.v(d[5]-d[7],d[6]-d[2],d[1]-d[3])
+        curls[i] = c
+        speed[3][i] = std.f64.sqrt(rakt.spatial.dot(c,c))
+    }
+    for i in 0..n {
+        if speed[3][i] <= 0.001 { continue }
+        let g:[f64;3] = [0.0;3]
+        for a in 0u64..3 { g[a] = speed[3][w.link[i*6+a*2+1].to_u64()-1]-speed[3][w.link[i*6+a*2].to_u64()-1] }
+        let size = std.f64.sqrt(g[0]*g[0]+g[1]*g[1]+g[2]*g[2])
+        if size < 0.000001 { continue }
+        let f = rakt.spatial.cross(rakt.spatial.v(g[0]/size,g[1]/size,g[2]/size),curls[i])
+        for a in 0u64..3 {
+            let push = part(f,a)*s.swirl*h*dt*0.5
+            if w.open[i]&(1u8<<(a*2).to_u8()) != 0 { w.vel[a*n+i] = w.vel[a*n+i]+push }
+            if w.open[i]&(1u8<<(a*2+1).to_u8()) != 0 { let k = a*n+w.link[i*6+a*2+1].to_u64()-1; w.vel[k] = w.vel[k]+push }
+        }
+    }
+    for a in 0u64..4 { w.pad[a] = std.mem.take(mut speed[a]) }
+}
+
+priv fn flow(w:World,n:u64,i:u64) -> f64 {
+    w.vel[w.link[i*6+1].to_u64()-1]-w.vel[i]+w.vel[n+w.link[i*6+3].to_u64()-1]-w.vel[n+i]+
+        w.vel[2*n+w.link[i*6+5].to_u64()-1]-w.vel[2*n+i]
+}
+
+/// Net pull of the open neighbours. Clear air outside the solved bricks holds
+/// zero pressure, so it can enter and leave. A blocked side names the cell
+/// itself, which adds nothing.
+priv fn spread(near:[u32],x:[f64],k:u64,i:u64) -> f64 {
+    let n = near[k*6..k*6+6]
+    let c = x[i]
+    c*6.000001-x[n[0].to_u64()]-x[n[1].to_u64()]-x[n[2].to_u64()]-x[n[3].to_u64()]-x[n[4].to_u64()]-x[n[5].to_u64()]
+}
+
+/// Remove net flow with a warm-started conjugate gradient solve.
+priv fn project(mut w:World,mut r:Report) {
+    let n = w.smoke.len()
+    let live:Vec<u64> = []
+    for i in 0..n {
+        if w.bricks[i/N].solve && w.solid[i] == 0 && w.open[i] != 0 { live.push(i) } else { w.press[i] = 0.0 }
+    }
+    r.cells = live.len()
+    let x = std.mem.take(mut w.press)
+    let rest = std.mem.take(mut w.pad[0])
+    let aim = std.mem.take(mut w.pad[1])
+    let pull = std.mem.take(mut w.pad[2])
+    let gain = std.mem.take(mut w.pad[3])
+    for i in 0..n { aim[i] = 0.0 }
+    let near = Vec.with_capacity<u32>(live.len()*6)
+    for i in live { for d in 0u64..6 { near.push(if w.open[i]&(1u8<<d.to_u8()) != 0 { w.link[i*6+d]-1 } else { i.to_u32() }) } }
+    let mark = 0.0
+    let left = 0.0
+    for k in 0..live.len() {
+        let i = live[k]
+        let b = -flow(w,n,i)
+        r.before = std.f64.max(r.before,std.f64.abs(b))
+        rest[i] = b-spread(near.view_of(),x.view_of(),k,i)
+        let c:f64 = 0.000001
+        for d in 0u64..6 { if w.open[i]&(1u8<<d.to_u8()) != 0 { c += 1.0 } }
+        gain[i] = 1.0/c
+        aim[i] = rest[i]*gain[i]
+        mark += rest[i]*aim[i]
+        left = std.f64.max(left,std.f64.abs(rest[i]))
+    }
+    while r.iterations < w.settings.iterations && left > w.settings.tolerance && mark > 0.0 {
+        let slope = 0.0
+        for k in 0..live.len() { let i = live[k]; let v = spread(near.view_of(),aim.view_of(),k,i); pull[i] = v; slope += aim[i]*v }
+        if slope <= 0.0 { break }
+        let step = mark/slope
+        let next = 0.0
+        left = 0.0
+        for i in live {
+            x[i] = x[i]+step*aim[i]
+            let v = rest[i]-step*pull[i]
+            rest[i] = v
+            next += v*v*gain[i]
+            left = std.f64.max(left,std.f64.abs(v))
+        }
+        let k = next/mark
+        for i in live { aim[i] = rest[i]*gain[i]+k*aim[i] }
+        mark = next
+        r.iterations += 1
+    }
+    for i in 0..n {
+        for a in 0u64..3 {
+            if w.open[i]&(1u8<<(a*2).to_u8()) == 0 { continue }
+            let m = w.link[i*6+a*2].to_u64()-1
+            w.vel[a*n+i] = w.vel[a*n+i]-(x[i]-x[m])
+        }
+    }
+    for i in live { r.after = std.f64.max(r.after,std.f64.abs(flow(w,n,i))) }
+    w.press = move x
+    w.pad[0] = move rest
+    w.pad[1] = move aim
+    w.pad[2] = move pull
+    w.pad[3] = move gain
+}
+
+priv fn gentler(a:f64,b:f64) -> f64 {
+    if a*b <= 0.0 { return 0.0 }
+    if std.f64.abs(a) < std.f64.abs(b) { a } else { b }
+}
+
+/// Move amounts across faces. What leaves one cell enters the next, so nothing
+/// is lost, and closed faces pass nothing.
+priv fn carry(w:World,q:[f64],mut out:Vec<f64>,ratio:f64) {
+    let n = q.len()
+    for i in 0..n { out[i] = q[i] }
+    let quiet = false
+    let full = Vec.filled<bool>(w.bricks.len(),false)
+    for i in 0..n { if q[i] != 0.0 { full[i/N] = true } }
+    for i in 0..n {
+        if i%N == 0 { quiet = true; for d in [0u64,2,4] { let m = w.link[i*6+d]; if m != 0 && full[(m.to_u64()-1)/N] { quiet = false } }; if full[i/N] { quiet = false } }
+        if quiet { continue }
+        for a in 0u64..3 {
+            if w.open[i]&(1u8<<(a*2).to_u8()) == 0 { continue }
+            let m = w.link[i*6+a*2].to_u64()-1
+            if !w.bricks[i/N].solve && !w.bricks[m/N].solve { continue }
+            let c = w.vel[a*n+i]*ratio
+            let up = if c > 0.0 { m } else { i }
+            let down = if c > 0.0 { i } else { m }
+            if q[up] == 0.0 { continue }
+            let d = if c > 0.0 { a*2 } else { a*2+1 }
+            let far = if w.open[up]&(1u8<<d.to_u8()) != 0 { q[w.link[up*6+d].to_u64()-1] } else { q[up] }
+            let moved = c*(q[up]+0.5*(1.0-std.f64.abs(c))*gentler(q[up]-far,q[down]-q[up]))
+            out[m] = out[m]-moved
+            out[i] = out[i]+moved
+        }
+    }
+}
+
+/// Blend eight neighbours. When they share a brick, one lookup finds them all.
+priv fn blend(w:World,f:[f64],x:f64,y:f64,z:f64,still:f64) -> f64 {
+    let i = std.f64.floor(x)
+    let j = std.f64.floor(y)
+    let k = std.f64.floor(z)
+    let fx = x-i
+    let fy = y-j
+    let fz = z-k
+    let ix = i.to_i64()
+    let iy = j.to_i64()
+    let iz = k.to_i64()
+    let base = cell(w,ix,iy,iz)
+    let v:[f64;8] = [still;8]
+    let c = if base == 0 { 0 } else { (base-1)%N }
+    if base != 0 && c%B != B-1 && (c/B)%B != B-1 && c/(B*B) != B-1 {
+        let q = f[base-1..base+B*B+B+1]
+        v = [q[0],q[1],q[B],q[B+1],q[B*B],q[B*B+1],q[B*B+B],q[B*B+B+1]]
+    } else {
+        for n in 0u64..8 {
+            let at = if n == 0 { base } else { cell(w,ix+(n&1).to_i64(),iy+((n>>1)&1).to_i64(),iz+(n>>2).to_i64()) }
+            if at != 0 { v[n] = f[at-1] }
+        }
+    }
+    let gx = 1.0-fx
+    let gy = 1.0-fy
+    ((v[0]*gx+v[1]*fx)*gy+(v[2]*gx+v[3]*fx)*fy)*(1.0-fz)+((v[4]*gx+v[5]*fx)*gy+(v[6]*gx+v[7]*fx)*fy)*fz
+}
+
+/// Air speed at a padded grid position, in metres per second.
+priv fn air(w:World,g:rakt.spatial.Point,wind:rakt.spatial.Point) -> rakt.spatial.Point {
+    let n = w.smoke.len()
+    let v = w.vel.view_of()
+    rakt.spatial.v(blend(w,v[0..n],g.x,g.y-0.5,g.z-0.5,wind.x),blend(w,v[n..2*n],g.x-0.5,g.y,g.z-0.5,wind.y),blend(w,v[2*n..3*n],g.x-0.5,g.y-0.5,g.z,wind.z))
+}
+
+priv fn coast(mut w:World,wind:rakt.spatial.Point,dt:f64) {
+    let n = w.smoke.len()
+    let k = dt/w.settings.cell_m
+    let fresh = w.vel.clone()
+    for i in 0..n {
+        let b = w.bricks[i/N]
+        let c = i%N
+        for a in 0u64..3 {
+            if w.open[i]&(1u8<<(a*2).to_u8()) == 0 { continue }
+            let m = w.link[i*6+a*2].to_u64()-1
+            if !b.solve && !w.bricks[m/N].solve { continue }
+            let g = rakt.spatial.v((b.x*B+c%B).to_f64()+(if a == 0 { 0.0 } else { 0.5 }),(b.y*B+(c/B)%B).to_f64()+(if a == 1 { 0.0 } else { 0.5 }),
+                (b.z*B+c/(B*B)).to_f64()+(if a == 2 { 0.0 } else { 0.5 }))
+            let v = air(w,g,wind)
+            // Still air stays where it is.
+            if v.x == 0.0 && v.y == 0.0 && v.z == 0.0 { continue }
+            let half = air(w,rakt.spatial.v(g.x-0.5*k*v.x,g.y-0.5*k*v.y,g.z-0.5*k*v.z),wind)
+            let q = rakt.spatial.v(g.x-k*half.x,g.y-k*half.y,g.z-k*half.z)
+            fresh[a*n+i] = blend(w,w.vel.view_of()[a*n..a*n+n],if a == 0 { q.x } else { q.x-0.5 },if a == 1 { q.y } else { q.y-0.5 },if a == 2 { q.z } else { q.z-0.5 },part(wind,a))
+        }
+    }
+    w.vel = move fresh
+}
+
+priv fn sound(p:rakt.spatial.Point) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z) && rakt.spatial.dot(p,p) < 1.0e12 }
+
+/// Advance by up to a tenth of a second. Wind is the air speed outside. Refuse
+/// input that is not finite and leave the world unchanged.
+pub fn step(mut w:World,sources:[Source],solids:[Solid],walls:[Wall],wind:rakt.spatial.Point,dt:f64) -> Option<Report> {
+    if !std.f64.is_finite(dt) || dt <= 0.0 || dt > 0.1 || !sound(wind) || solids.len() > 255 || sources.len() > 256 || walls.len() > 1024 { return .None }
+    for q in sources {
+        if !sound(q.center) || !sound(q.push) || !std.f64.is_finite(q.radius) || q.radius <= 0.0 { return .None }
+        for x in [q.smoke,q.heat,q.fuel] { if !std.f64.is_finite(x) || x < 0.0 || x > 1000000.0 { return .None } }
+    }
+    for q in solids { if !sound(q.center) || !sound(q.half) || !sound(q.velocity) || !sound(q.spin) || q.half.x <= 0.0 || q.half.y <= 0.0 || q.half.z <= 0.0 { return .None } }
+    for q in walls { if q.axis > 2 || !std.f64.is_finite(q.at) || !sound(q.low) || !sound(q.high) { return .None } }
+    let r = Report {starved:arrange(mut w,sources,wind)}
+    r.bricks = w.bricks.len()
+    let n = w.smoke.len()
+    r.bytes = n*(3*8+4*8+4*8+6*4+3)+w.map.len()*4
+    if n == 0 { return .Some(r) }
+    block(mut w,solids,walls)
+    feed(mut w,sources,dt)
+    drive(mut w,dt)
+    project(mut w,mut r)
+    // Keep total outflow per pass below 0.6 of a cell so amounts stay positive.
+    let busy = 0.0
+    for i in 0..n {
+        let out = 0.0
+        for a in 0u64..3 {
+            if w.open[i]&(1u8<<(a*2).to_u8()) != 0 { out += std.f64.max(0.0,-w.vel[a*n+i]) }
+            if w.open[i]&(1u8<<(a*2+1).to_u8()) != 0 { out += std.f64.max(0.0,w.vel[a*n+w.link[i*6+a*2+1].to_u64()-1]) }
+            r.fastest = std.f64.max(r.fastest,std.f64.abs(w.vel[a*n+i]))
+        }
+        busy = std.f64.max(busy,out)
+    }
+    // Past 16 passes gas moves slower than the air rather than going negative.
+    r.passes = std.num.clamp<f64>(std.f64.ceil(busy*dt/w.settings.cell_m/0.6),1.0,16.0).to_u64()
+    let ratio = std.f64.min(dt/w.settings.cell_m/r.passes.to_f64(),0.6/std.f64.max(busy,0.000000001))
+    let volume = w.settings.cell_m*w.settings.cell_m*w.settings.cell_m
+    let next = std.mem.take(mut w.pad[0])
+    for _ in 0..r.passes {
+        for f in 0u64..3 {
+            let now = if f == 0 { std.mem.take(mut w.smoke) } else if f == 1 { std.mem.take(mut w.heat) } else { std.mem.take(mut w.fuel) }
+            carry(w,now.view_of(),mut next,ratio)
+            for i in 0..n {
+                if w.bricks[i/N].solve { continue }
+                if f == 0 { w.ledger.vented += next[i]*volume }
+                next[i] = 0.0
+            }
+            if f == 0 { w.smoke = move next } else if f == 1 { w.heat = move next } else { w.fuel = move next }
+            next = move now
+        }
+    }
+    w.pad[0] = move next
+    coast(mut w,wind,dt)
+    let held = 0.0
+    for i in 0..n { held += w.smoke[i] }
+    w.ledger.held = held*volume
+    .Some(r)
+}

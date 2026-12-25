@@ -1,0 +1,383 @@
+namespace prism
+
+/// Three vehicles share one physics world. A car laps dry stone, wet stone
+/// and ice, a boat crosses a ship's wake, and a plane takes off and lands.
+const TRIP_TICKS:u64 = 7200
+const TRIP_CAR:u64 = 10
+const TRIP_BOAT:u64 = 11
+const TRIP_PLANE:u64 = 12
+
+priv struct Trip {
+    world:rakt.physics.World
+    crafts:Vec<rakt.vehicles.Craft>
+    states:Vec<rakt.vehicles.State>
+    inputs:Vec<rakt.vehicles.Controls>
+    clock:rakt.physics.Clock = .{}
+    tick:u64 = 0
+    corner:u64 = 0
+    laps:u64 = 0
+    lap_tick:u64 = 0
+    phase:u64 = 0
+    log:TripLog = .{}
+}
+
+@derive(Copy,std.Json)
+priv struct TripLog {
+    lap_s:f64 = 0.0, off_road_m:f64 = 0.0, dry_top:f64 = 0.0, wet_top:f64 = 0.0, ice_top:f64 = 0.0, ice_slide:f64 = 0.0, car_upright:f64 = 1.0,
+    wake_m:f64 = 0.0, boat_heave_m:f64 = 0.0, boat_upright:f64 = 1.0, boat_gone_m:f64 = 0.0,
+    plane_top_m:f64 = 0.0, takeoff_mps:f64 = 0.0, touch_mps:f64 = 0.0, plane_stop_m:f64 = 0.0, plane_upright:f64 = 1.0, landed:bool = false, stalled:bool = false,
+}
+
+/// Corners of the circuit. Each straight leads to the next corner.
+const TRIP_X:[f64;8] = [30.0,45.0,45.0,30.0,-30.0,-45.0,-45.0,-30.0]
+const TRIP_Z:[f64;8] = [-45.0,-30.0,30.0,45.0,45.0,30.0,-30.0,-45.0]
+
+priv fn trip_open() -> Option<Trip> {
+    let w = rakt.physics.World {}
+    let stone = rakt.surface.Material {id:1,friction:900,strength:2500}
+    let ice = rakt.surface.Material {id:2,friction:120,strength:900}
+    let book = rakt.surface.catalog([stone,ice]) ?? return .None
+    // Dry south and west, wet north, ice on the east side.
+    let slabs:Vec<rakt.physics.Body> = [
+        .{id:1,center:.{x:-32.0,y:-1.0,z:-10.0},half:.{x:52.0,y:1.0,z:50.0}},
+        .{id:2,center:.{x:-20.0,y:-1.0,z:60.0},half:.{x:80.0,y:1.0,z:20.0}},
+        .{id:3,center:.{x:40.0,y:-1.0,z:-10.0},half:.{x:20.0,y:1.0,z:50.0}},
+        .{id:4,center:.{x:400.0,y:-1.0,z:900.0},half:.{x:40.0,y:1.0,z:1200.0}}]
+    let wet:[u64;4] = [0,500,0,0]
+    for i in 0..slabs.len() {
+        let b = slabs[i]
+        if !rakt.surface.contact(book,.{instance:i+1,surface:if i == 2 { 2 } else { 1 },wet:wet[i]},mut b) { return .None }
+        slabs[i] = b
+    }
+    let car = rakt.physics.box(mut w,.{x:0.85,y:0.35,z:2.1}) ?? return .None
+    let hull = rakt.physics.box(mut w,.{x:1.1,y:0.45,z:2.6}) ?? return .None
+    let body = rakt.physics.box(mut w,.{x:0.6,y:0.6,z:3.2}) ?? return .None
+    let east = rakt.physics.Rotation {scalar:0.7071067811865476,axis:.{y:0.7071067811865475}}
+    slabs.push(.{id:TRIP_CAR,center:.{x:-20.0,y:0.62,z:-45.0},rotation:east,shape:car.id,inverse_mass:1.0/1200.0,filter:.{layer:2}})
+    slabs.push(.{id:TRIP_BOAT,center:.{x:-300.0,y:0.2,z:0.0},shape:hull.id,inverse_mass:1.0/1500.0,filter:.{layer:2}})
+    slabs.push(.{id:TRIP_PLANE,center:.{x:400.0,y:0.95,z:-250.0},shape:body.id,inverse_mass:0.001,filter:.{layer:2}})
+    if !rakt.physics.insert(mut w,slabs.view_of()) { return .None }
+    let c = rakt.vehicles.Craft {body:TRIP_CAR}
+    for i in 0u64..4 {
+        let front = i < 2
+        c.wheels.push(.{mount:.{x:if i%2 == 0 { -0.78 } else { 0.78 },y:-0.1,z:if front { 1.35 } else { -1.35 }},steer:if front { 0.55 } else { 0.0 },
+            drive:if front { 0.0 } else { 1.0 },brake:if front { 2600.0 } else { 1700.0 }})
+    }
+    let b = rakt.vehicles.Craft {body:TRIP_BOAT,screws:[.{at:.{y:-0.45,z:-2.4},force:7000.0,swing:0.5,water:true,fade:22.0}],drag:1.5}
+    for i in 0u64..8 { b.floats.push(.{at:.{x:if i%2 == 0 { -0.6 } else { 0.6 },y:-0.2,z:(i/2).to_f64()*1.25-1.875},size:.{x:0.9,y:0.9,z:1.2}}) }
+    let p = rakt.vehicles.Craft {body:TRIP_PLANE,drag:0.35,screws:[.{at:.{z:2.6},force:4200.0,fade:85.0}],
+        wings:[.{at:.{x:-2.6,y:0.3,z:0.05},area:8.0,angle:0.04,roll:0.10},.{at:.{x:2.6,y:0.3,z:0.05},area:8.0,angle:0.04,roll:-0.10},
+            .{at:.{z:-4.4},area:3.0,angle:0.0,pitch:-0.22,aspect:4.0},.{at:.{y:0.5,z:-4.4},up:.{x:1.0},area:1.8,yaw:-0.25,aspect:2.0}],
+        wheels:[.{mount:.{x:-1.1,y:-0.3,z:0.5},radius:0.25,stiffness:30000.0,damping:3500.0,brake:900.0,inertia:0.4},
+            .{mount:.{x:1.1,y:-0.3,z:0.5},radius:0.25,stiffness:30000.0,damping:3500.0,brake:900.0,inertia:0.4},
+            .{mount:.{y:-0.3,z:-2.8},radius:0.2,stiffness:14000.0,damping:1600.0,brake:0.0,steer:-0.3,inertia:0.2}]}
+    let states:Vec<rakt.vehicles.State> = [rakt.vehicles.start(c) ?? return .None,rakt.vehicles.start(b) ?? return .None,rakt.vehicles.start(p) ?? return .None]
+    .Some(.{world:move w,crafts:[move c,move b,move p],states:move states,inputs:[.{},.{},.{}]})
+}
+
+/// Wake of a ship that passed east of the boat: long rollers in a packet.
+priv fn trip_wave(x:f64,z:f64,t:f64) -> f64 {
+    let along = z-70.0+0.35*(x+300.0)
+    let packet = std.f64.exp(-along*along/160.0)
+    0.42*packet*std.f64.sin(0.9*along-2.4*t)+0.03*std.f64.sin(0.7*x+1.3*z+1.9*t)
+}
+
+priv fn trip_nose(b:rakt.physics.Body) -> rakt.physics.V { rakt.vehicles.outward(b.rotation,.{z:1.0}) }
+priv fn trip_up(b:rakt.physics.Body) -> rakt.physics.V { rakt.vehicles.outward(b.rotation,.{y:1.0}) }
+
+/// Aim at a point. Positive turns right.
+priv fn trip_aim(b:rakt.physics.Body,x:f64,z:f64,gain:f64) -> f64 {
+    let n = trip_nose(b)
+    let error = std.f64.atan2(x-b.center.x,z-b.center.z)-std.f64.atan2(n.x,n.z)
+    while error > 3.141592653589793 { error -= 6.283185307179586 }
+    while error < -3.141592653589793 { error += 6.283185307179586 }
+    std.num.clamp<f64>(error*gain,-1.0,1.0)
+}
+
+/// Distance from the centre line of the circuit.
+priv fn trip_off(x:f64,z:f64) -> f64 {
+    let best = 1.0e30
+    for i in 0u64..8 {
+        let j = (i+1)%8
+        let dx = TRIP_X[j]-TRIP_X[i]
+        let dz = TRIP_Z[j]-TRIP_Z[i]
+        let k = std.num.clamp<f64>(((x-TRIP_X[i])*dx+(z-TRIP_Z[i])*dz)/(dx*dx+dz*dz),0.0,1.0)
+        let ex = x-TRIP_X[i]-dx*k
+        let ez = z-TRIP_Z[i]-dz*k
+        best = std.f64.min(best,std.f64.sqrt(ex*ex+ez*ez))
+    }
+    best
+}
+
+priv fn trip_drive(mut t:Trip) -> Option<()> {
+    let b = rakt.physics.body(t.world,TRIP_CAR) ?? return .None
+    let v = rakt.vehicles.speed(t.world,t.crafts[0])
+    let s = t.states[0]
+    let dx = TRIP_X[t.corner]-b.center.x
+    let dz = TRIP_Z[t.corner]-b.center.z
+    let far = std.f64.sqrt(dx*dx+dz*dz)
+    if far < 7.0 {
+        t.corner = (t.corner+1)%8
+        if t.corner == 0 { t.laps += 1; if t.laps == 1 { t.log.lap_s = (t.tick-t.lap_tick).to_f64()/120.0 }; t.lap_tick = t.tick }
+    }
+    let grip = s.wheels[0].friction
+    // Slow for the corner, and slow early for ice ahead.
+    let goal:f64 = if grip < 0.2 { 5.0 } else if grip < 0.7 { if far < 18.0 { 8.0 } else { 13.0 } } else if far < 16.0 { 8.5 } else { 17.0 }
+    if b.center.x > 2.0 && b.center.z < 0.0 { goal = 5.0 }
+    if b.center.x > 12.0 { goal = 5.0 }
+    let c = rakt.vehicles.Controls {steer:trip_aim(b,TRIP_X[t.corner],TRIP_Z[t.corner],1.6)}
+    if v < goal { c.throttle = std.num.clamp<f64>((goal-v)*0.25,0.0,if grip < 0.2 { 0.08 } else { 0.7 }) }
+    else if v > goal+0.4 { c.brake = std.num.clamp<f64>((v-goal)*0.15,0.0,if grip < 0.2 { 0.06 } else { 0.6 }) }
+    t.inputs[0] = c
+    if t.tick > 120 {
+        t.log.off_road_m = std.f64.max(t.log.off_road_m,trip_off(b.center.x,b.center.z))
+        t.log.car_upright = std.f64.min(t.log.car_upright,trip_up(b).y)
+        if grip < 0.2 && grip > 0.0 { t.log.ice_top = std.f64.max(t.log.ice_top,v); t.log.ice_slide = std.f64.max(t.log.ice_slide,s.wheels[2].slide) }
+        else if grip < 0.7 && grip > 0.0 { t.log.wet_top = std.f64.max(t.log.wet_top,v) }
+        else if grip > 0.0 { t.log.dry_top = std.f64.max(t.log.dry_top,v) }
+    }
+    .Some(())
+}
+
+priv fn trip_sail(mut t:Trip) -> Option<()> {
+    let b = rakt.physics.body(t.world,TRIP_BOAT) ?? return .None
+    t.inputs[1] = .{throttle:0.8,steer:trip_aim(b,-300.0,b.center.z+40.0,1.2)}
+    if t.tick > 240 {
+        t.log.boat_heave_m = std.f64.max(t.log.boat_heave_m,std.f64.abs(b.center.y-0.48))
+        t.log.boat_upright = std.f64.min(t.log.boat_upright,trip_up(b).y)
+        t.log.wake_m = std.f64.max(t.log.wake_m,std.f64.abs(trip_wave(b.center.x,b.center.z,t.tick.to_f64()/120.0)))
+        t.log.boat_gone_m = b.center.z
+    }
+    .Some(())
+}
+
+/// Hold a climb rate with pitch, wings level and the nose on the runway.
+priv fn trip_fly(mut t:Trip) -> Option<()> {
+    let b = rakt.physics.body(t.world,TRIP_PLANE) ?? return .None
+    let v = rakt.vehicles.speed(t.world,t.crafts[2])
+    let up = trip_up(b)
+    let nose = trip_nose(b)
+    let right = rakt.vehicles.outward(b.rotation,.{x:1.0})
+    let on_ground = t.states[2].wheels[0].load+t.states[2].wheels[1].load > 0.0
+    let height = b.center.y-0.9
+    if t.phase == 0 && v > 33.0 { t.phase = 1; t.log.takeoff_mps = v }
+    if t.phase == 1 && height > 28.0 { t.phase = 2 }
+    if t.phase == 2 && b.center.z > 700.0 { t.phase = 3 }
+    if t.phase == 3 && height < 0.6 && on_ground { t.phase = 4; t.log.touch_mps = std.f64.max(0.0,-b.velocity.y); t.log.landed = true }
+    let c = rakt.vehicles.Controls {}
+    let climb = if t.phase == 1 { 3.5 } else if t.phase == 2 { (30.0-height)*0.25 } else { -std.num.clamp<f64>(height*0.16,0.5,2.6) }
+    let goal = if t.phase < 3 { 46.0 } else { 37.0 }
+    c.throttle = if t.phase < 2 { 1.0 } else if t.phase == 4 { 0.0 } else { std.num.clamp<f64>(0.42+(goal-v)*0.09,0.0,1.0) }
+    // Pitch angle target from the climb error, damped by the turn rate.
+    let tilt = std.f64.asin(std.num.clamp<f64>(nose.y,-1.0,1.0))
+    let want = if t.phase == 0 || t.phase == 4 { 0.0 } else { std.num.clamp<f64>(0.03+(climb-b.velocity.y)*0.03+climb/std.f64.max(v,25.0),-0.10,0.17) }
+    let nodding = -rakt.physics.dot(b.spin,right)
+    if t.phase != 0 { c.pitch = std.num.clamp<f64>((want-tilt)*5.0-nodding*2.0,-1.0,1.0) }
+    let drift = b.center.x-400.0
+    // A positive bank lowers the right wing.
+    let bank = std.f64.asin(std.num.clamp<f64>(-right.y,-1.0,1.0))
+    let lean = if t.phase == 1 || t.phase == 2 || (t.phase == 3 && height > 4.0) { std.num.clamp<f64>(-drift*0.012-b.velocity.x*0.04,-0.25,0.25) } else { 0.0 }
+    let rolling = -rakt.physics.dot(b.spin,nose)
+    c.roll = std.num.clamp<f64>((lean-bank)*2.5-rolling*0.9,-1.0,1.0)
+    let heading = std.f64.atan2(nose.x,nose.z)
+    c.steer = std.num.clamp<f64>(-heading*2.0-drift*0.03-b.velocity.x*0.08,-1.0,1.0)
+    c.yaw = std.num.clamp<f64>(-heading*2.0-b.spin.y*1.0,-1.0,1.0)
+    if t.phase == 4 && v > 0.3 { c.brake = 0.6 }
+    if t.phase == 4 && v <= 0.3 { c.brake = 1.0 }
+    t.inputs[2] = c
+    t.log.plane_top_m = std.f64.max(t.log.plane_top_m,height)
+    t.log.plane_upright = std.f64.min(t.log.plane_upright,up.y)
+    if t.states[2].stalled && t.phase > 0 && t.phase < 4 { t.log.stalled = true }
+    if t.phase == 4 { t.log.plane_stop_m = b.center.z }
+    .Some(())
+}
+
+priv fn trip_tick(mut t:Trip) -> Option<()> {
+    let time = t.tick.to_f64()/120.0
+    let _ = trip_drive(mut t) ?? return .None
+    let _ = trip_sail(mut t) ?? return .None
+    let _ = trip_fly(mut t) ?? return .None
+    let water:Vec<rakt.vehicles.Water> = []
+    for p in rakt.vehicles.probes(t.world,t.crafts[1]) { water.push(.{height:trip_wave(p.x,p.z,time)}) }
+    let dry:Vec<rakt.vehicles.Water> = []
+    let wind = rakt.physics.V {x:3.0+std.f64.sin(time*0.7)}
+    for i in 0u64..3 {
+        let c = t.inputs[i]
+        if !rakt.vehicles.step(mut t.world,t.crafts[i],mut t.states[i],c,.{mask:1},wind,if i == 1 { water.view_of() } else { dry.view_of() }) { return .None }
+    }
+    if !rakt.physics.step(mut t.world,.{y:-9.81}).is_empty() { return .None }
+    t.tick += 1
+    .Some(())
+}
+
+@derive(std.Json)
+priv struct TripReport { ok:bool, rates:Vec<u64>, states:Vec<str>, laps:u64, phase:u64, log:TripLog, craft_ns:Vec<u64>, trace:Vec<str> }
+
+priv fn trip_box(mut f:rakt.spatial.View,c:rakt.physics.V,q:rakt.physics.Rotation,h:rakt.physics.V,ink:rakt.spatial.Point,id:u32) {
+    let p:Vec<rakt.spatial.Point> = []
+    for k in 0u64..8 {
+        let e = rakt.vehicles.outward(q,.{x:if k&1 == 0 { -h.x } else { h.x },y:if k&2 == 0 { -h.y } else { h.y },z:if k&4 == 0 { -h.z } else { h.z }})
+        p.push(rakt.spatial.v(c.x+e.x,c.y+e.y,c.z+e.z))
+    }
+    for k in 0u64..12 { trip_face(mut f,p[TUMBLE_BOX[k*3]],p[TUMBLE_BOX[k*3+1]],p[TUMBLE_BOX[k*3+2]],ink,id) }
+}
+
+priv fn trip_face(mut f:rakt.spatial.View,a:rakt.spatial.Point,b:rakt.spatial.Point,c:rakt.spatial.Point,ink:rakt.spatial.Point,id:u32) {
+    let n = rakt.spatial.cross(rakt.spatial.minus(b,a),rakt.spatial.minus(c,a))
+    let size = std.f64.sqrt(rakt.spatial.dot(n,n))
+    if size == 0.0 { return }
+    let side = if rakt.spatial.dot(n,rakt.spatial.minus(f.camera.eye,a)) < 0.0 { -1.0 } else { 1.0 }
+    let light = 0.42+0.58*std.f64.max(0.0,(n.x*0.42+n.y*0.78+n.z*-0.46)*side/size)
+    let word = 0u32
+    for x in [ink.x,ink.y,ink.z] { word = (word<<8)|(255.0*std.num.clamp<f64>(x*light,0.0,1.0)).to_u32() }
+    rakt.spatial.triangle(mut f,a,b,c,word,id)
+}
+
+/// Follow one vehicle from behind and draw what is around it.
+priv fn trip_picture(t:Trip,i:u64) -> Option<rakt.spatial.View> {
+    let b = rakt.physics.body(t.world,t.crafts[i].body) ?? return .None
+    let n = trip_nose(b)
+    let far = if i == 2 { 15.0 } else { 9.5 }
+    let turn = std.f64.atan2(n.x,n.z)+0.55
+    let eye = rakt.spatial.v(b.center.x-far*std.f64.sin(turn),b.center.y+far*0.36,b.center.z-far*std.f64.cos(turn))
+    let f = rakt.spatial.scaled(.{eye:eye,yaw:turn,pitch:-0.30,focal_px:230.0},2)
+    for y in 0..f.height { for x in 0..f.width {
+        let k = y.to_f64()/f.height.to_f64()
+        f.canvas.rgb[y*f.width+x] = ((150.0-50.0*k).to_u32()<<16)|((182.0-40.0*k).to_u32()<<8)|(205.0-20.0*k).to_u32()
+    } }
+    let time = t.tick.to_f64()/120.0
+    // One wide sheet below the detailed tiles carries the view to the horizon.
+    let low = if i == 1 { -0.9 } else { -0.05 }
+    let under = if i == 1 { rakt.spatial.v(0.16,0.44,0.56) } else if i == 0 { rakt.spatial.v(0.36,0.40,0.34) } else { rakt.spatial.v(0.62,0.58,0.50) }
+    let c = b.center
+    let edge = 3000.0
+    trip_face(mut f,rakt.spatial.v(c.x-edge,low,c.z-edge),rakt.spatial.v(c.x+edge,low,c.z-edge),rakt.spatial.v(c.x+edge,low,c.z+edge),under,1)
+    trip_face(mut f,rakt.spatial.v(c.x-edge,low,c.z-edge),rakt.spatial.v(c.x+edge,low,c.z+edge),rakt.spatial.v(c.x-edge,low,c.z+edge),under,1)
+    if i == 1 {
+        for a in -40i64..40 { for c in -40i64..40 {
+            let s = 1.0
+            let x = std.f64.floor(b.center.x)+a.to_f64()*s
+            let z = std.f64.floor(b.center.z)+c.to_f64()*s
+            let p = [rakt.spatial.v(x,trip_wave(x,z,time),z),rakt.spatial.v(x+s,trip_wave(x+s,z,time),z),rakt.spatial.v(x+s,trip_wave(x+s,z+s,time),z+s),rakt.spatial.v(x,trip_wave(x,z+s,time),z+s)]
+            let ink = rakt.spatial.v(0.16,0.44+0.35*(p[0].y),0.56+0.35*(p[0].y))
+            trip_face(mut f,p[0],p[1],p[2],ink,1)
+            trip_face(mut f,p[0],p[2],p[3],ink,1)
+        } }
+    } else {
+        // Four-metre tiles show speed and the surface under each part.
+        for a in -30i64..30 { for c in -30i64..30 {
+            let x = std.f64.floor(b.center.x/4.0)*4.0+a.to_f64()*4.0
+            let z = std.f64.floor(b.center.z/4.0)*4.0+c.to_f64()*4.0
+            let q = rakt.physics.ray(t.world,.{x:x+2.0,y:4.0,z:z+2.0},.{y:-8.0},.{mask:1})
+            let hit = q.hit ?? continue
+            let odd = if (a+c)%2 == 0 { 1.0 } else { 0.93 }
+            let base = if hit.id == 3 { rakt.spatial.v(0.72,0.86,0.93) } else if hit.id == 2 { rakt.spatial.v(0.32,0.36,0.42) } else { rakt.spatial.v(0.62,0.58,0.50) }
+            let ink = rakt.spatial.v(base.x*odd,base.y*odd,base.z*odd)
+            trip_face(mut f,rakt.spatial.v(x,0.0,z),rakt.spatial.v(x+4.0,0.0,z),rakt.spatial.v(x+4.0,0.0,z+4.0),ink,1)
+            trip_face(mut f,rakt.spatial.v(x,0.0,z),rakt.spatial.v(x+4.0,0.0,z+4.0),rakt.spatial.v(x,0.0,z+4.0),ink,1)
+        } }
+    }
+    let red = rakt.spatial.v(0.86,0.30,0.22)
+    let dark = rakt.spatial.v(0.16,0.17,0.20)
+    let pale = rakt.spatial.v(0.92,0.90,0.84)
+    let put = b.rotation
+    if i == 0 {
+        trip_box(mut f,b.center,put,.{x:0.85,y:0.28,z:2.1},red,2)
+        trip_box(mut f,rakt.physics.add(b.center,rakt.vehicles.outward(put,.{y:0.5,z:-0.25})),put,.{x:0.7,y:0.25,z:0.95},dark,3)
+    } else if i == 1 {
+        trip_box(mut f,b.center,put,.{x:1.1,y:0.38,z:2.6},pale,2)
+        trip_box(mut f,rakt.physics.add(b.center,rakt.vehicles.outward(put,.{y:0.62,z:-0.3})),put,.{x:0.7,y:0.35,z:0.7},red,3)
+    } else {
+        trip_box(mut f,b.center,put,.{x:0.45,y:0.5,z:2.6},pale,2)
+        trip_box(mut f,rakt.physics.add(b.center,rakt.vehicles.outward(put,.{y:0.1,z:-3.6})),put,.{x:0.2,y:0.2,z:1.2},pale,2)
+        trip_box(mut f,rakt.physics.add(b.center,rakt.vehicles.outward(put,.{y:0.45,z:0.1})),put,.{x:5.2,y:0.06,z:0.78},red,3)
+        trip_box(mut f,rakt.physics.add(b.center,rakt.vehicles.outward(put,.{y:0.2,z:-4.4})),put,.{x:1.7,y:0.05,z:0.45},red,4)
+        trip_box(mut f,rakt.physics.add(b.center,rakt.vehicles.outward(put,.{y:0.8,z:-4.4})),put,.{x:0.05,y:0.65,z:0.5},red,5)
+    }
+    let rims = rakt.vehicles.rims(t.world,t.crafts[i],t.states[i],t.inputs[i])
+    for k in 0..rims.len() {
+        let w = t.crafts[i].wheels[k]
+        // Twelve sides around the axle, turned by steering and rolling.
+        for a in 0u64..12 {
+            let p:Vec<rakt.spatial.Point> = []
+            for q in [0u64,1,2,3] {
+                let g = (a+(q&1)).to_f64()*0.5235987755982988+rims[k].angle
+                let x = if q < 2 { -0.1 } else { 0.1 }
+                let s = std.f64.sin(rims[k].steer)
+                let c = std.f64.cos(rims[k].steer)
+                let y = w.radius*std.f64.cos(g)
+                let z = w.radius*std.f64.sin(g)
+                let e = rakt.vehicles.outward(put,.{x:x*c+z*s,y:y,z:z*c-x*s})
+                p.push(rakt.spatial.v(rims[k].center.x+e.x,rims[k].center.y+e.y,rims[k].center.z+e.z))
+            }
+            let ink = if a%3 == 0 { rakt.spatial.v(0.5,0.5,0.5) } else { dark }
+            trip_face(mut f,p[0],p[1],p[3],ink,6)
+            trip_face(mut f,p[0],p[3],p[2],ink,6)
+            let mid = rims[k].center
+            let o = rakt.vehicles.outward(put,.{x:0.1})
+            for side in [-1.0f64,1.0] {
+                let m = rakt.spatial.v(mid.x+o.x*side,mid.y+o.y*side,mid.z+o.z*side)
+                if side < 0.0 { trip_face(mut f,m,p[0],p[1],ink,6) } else { trip_face(mut f,m,p[2],p[3],ink,6) }
+            }
+        }
+    }
+    .Some(move f)
+}
+
+/// Median cost of one vehicle step, measured outside the simulated run.
+priv fn trip_cost(t:Trip,i:u64) -> Option<u64> needs { std.sys.Clock } {
+    let copy = trip_open() ?? return .None
+    if !rakt.physics.restore(mut copy.world,rakt.physics.snapshot(t.world)) { return .None }
+    let water = Vec.filled<rakt.vehicles.Water>(t.crafts[i].floats.len(),.{height:0.0})
+    let costs:Vec<u64> = []
+    for _ in 0u64..200 {
+        let start = std.sys.Clock.now()
+        for _ in 0u64..20 { if !rakt.vehicles.step(mut copy.world,t.crafts[i],mut copy.states[i],.{throttle:0.1},.{mask:1},.{},water.view_of()) { return .None } }
+        costs.push((std.sys.Clock.now()-start)/20)
+    }
+    costs.sort()
+    .Some(costs[100])
+}
+
+pub fn expedition_route(trace:bool) -> str needs { std.sys.Clock,std.sys.Fs } {
+    let r = TripReport {ok:true,rates:[30,60,144],states:[],laps:0,phase:0,log:.{},craft_ns:[],trace:[]}
+    let _ = std.sys.Fs.make_dir_all("prism-results/expedition") ?? return "{\"ok\":false,\"reason\":\"folder\"}"
+    let shown = false
+    for rate in [30u64,60,144] {
+        let t = trip_open() ?? return "{\"ok\":false,\"reason\":\"open\"}"
+        while t.tick < TRIP_TICKS {
+            // Uneven frames, as a real display gives.
+            let frame = 1000000000/rate+(t.tick%5)*300000
+            let ticks = rakt.physics.due(mut t.clock,frame) ?? return "{\"ok\":false,\"reason\":\"clock\"}"
+            for _ in 0..ticks {
+                if t.tick == TRIP_TICKS { break }
+                let _ = trip_tick(mut t) ?? return "{\"ok\":false,\"reason\":\"tick ${t.tick}\"}"
+                // Ice bend, wake crossing, climb-out and the moment of landing.
+                if rate == 30 {
+                    let id = if t.tick == 1560 { 1u64 } else if t.tick == 1680 { 2 } else if t.tick == 3360 { 3 } else if t.phase == 4 && !shown { shown = true; 4 } else { 0 }
+                    if id != 0 {
+                        let image = trip_picture(t,if id == 1 { 0 } else if id == 2 { 1 } else { 2 }) ?? return "{\"ok\":false,\"reason\":\"picture\"}"
+                        std.sys.Fs.write_atomic("prism-results/expedition/view-$id.png",rakt.spatial.png(image)) ?? return "{\"ok\":false,\"reason\":\"write\"}"
+                    }
+                }
+                if trace && rate == 30 && t.tick%240 == 0 {
+                    let line = "${t.tick/120}s c${t.corner} v${rakt.vehicles.speed(t.world,t.crafts[0])}"
+                    for id in [TRIP_CAR,TRIP_BOAT,TRIP_PLANE] { let b = rakt.physics.body(t.world,id) ?? continue; line.push(" | ${std.f64.round(b.center.x*10.0)/10.0} ${std.f64.round(b.center.y*100.0)/100.0} ${std.f64.round(b.center.z*10.0)/10.0} up${std.f64.round(trip_up(b).y*100.0)/100.0}") }
+                    r.trace.push("$line p${t.phase}")
+                }
+            }
+        }
+        let h = std.hash.Blake3.new()
+        h.update(rakt.physics.snapshot(t.world))
+        for s in t.states { h.update(std.json.encode(s)) }
+        h.update(std.json.encode(t.log))
+        r.states.push(std.enc.hex_32(h.finish()))
+        r.laps = t.laps
+        r.phase = t.phase
+        r.log = t.log
+        if rate == 144 { for i in 0u64..3 { r.craft_ns.push(trip_cost(t,i) ?? return "{\"ok\":false,\"reason\":\"cost\"}") } }
+    }
+    for s in r.states { if s != r.states[0] { r.ok = false } }
+    if r.laps == 0 || r.phase != 4 { r.ok = false }
+    std.json.encode(r)
+}

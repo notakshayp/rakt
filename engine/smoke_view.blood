@@ -1,0 +1,180 @@
+namespace rakt.smoke
+
+/// Gas at one point, blended between cells. Zero outside the grid.
+@derive(Copy,std.Json)
+pub struct Gas { pub smoke:f64 = 0.0, pub heat:f64 = 0.0, pub fuel:f64 = 0.0 }
+
+priv fn mixed(w:World,f:[f64],p:rakt.spatial.Point) -> f64 {
+    let g = grid(w,p)
+    blend(w,f,g.x-0.5,g.y-0.5,g.z-0.5,0.0)
+}
+
+pub fn at(w:World,p:rakt.spatial.Point) -> Gas {
+    if !sound(p) { return .{} }
+    .{smoke:mixed(w,w.smoke.view_of(),p),heat:mixed(w,w.heat.view_of(),p),fuel:mixed(w,w.fuel.view_of(),p)}
+}
+
+/// Air velocity at a point. Drives particles, cloth and plants.
+pub fn velocity(w:World,p:rakt.spatial.Point,wind:rakt.spatial.Point) -> rakt.spatial.Point {
+    if !sound(p) { return wind }
+    air(w,grid(w,p),wind)
+}
+
+/// Smoke in kg inside a box. Use it for alarms, sight and breathing.
+pub fn inside_box(w:World,low:rakt.spatial.Point,high:rakt.spatial.Point) -> f64 {
+    let sum = 0.0
+    for i in 0..w.smoke.len() {
+        if w.smoke[i] == 0.0 { continue }
+        let p = middle(w,i)
+        if p.x >= low.x && p.y >= low.y && p.z >= low.z && p.x < high.x && p.y < high.y && p.z < high.z { sum += w.smoke[i] }
+    }
+    sum*w.settings.cell_m*w.settings.cell_m*w.settings.cell_m
+}
+
+/// Light from burning gas, for one point light that follows the flames.
+@derive(Copy,std.Json)
+pub struct Glow { pub center:rakt.spatial.Point, pub color:rakt.spatial.Point }
+
+priv fn flame(heat:f64) -> rakt.spatial.Point {
+    let t = std.num.clamp<f64>((heat-450.0)/900.0,0.0,1.6)
+    rakt.spatial.v(t*t*7.0,t*t*t*3.1,t*t*t*t*0.9)
+}
+
+pub fn glow(w:World) -> Option<Glow> {
+    let sum = rakt.spatial.v(0.0,0.0,0.0)
+    let center = rakt.spatial.v(0.0,0.0,0.0)
+    let total = 0.0
+    for i in 0..w.heat.len() {
+        if w.heat[i] <= 450.0 { continue }
+        let c = flame(w.heat[i])
+        sum = rakt.motion.plus(sum,c)
+        center = rakt.motion.plus(center,rakt.motion.scale(middle(w,i),c.x))
+        total += c.x
+    }
+    if total <= 0.0 { return .None }
+    .Some(.{center:rakt.motion.scale(center,1.0/total),color:rakt.motion.scale(sum,w.settings.cell_m*w.settings.cell_m*w.settings.cell_m)})
+}
+
+/// Light reaching each cell through the gas, from a direction or a point.
+/// Solid walls are not tested.
+pub struct Shade { reach:Vec<f64>, near:Vec<f64> }
+
+/// Square metres of shadow per kg of smoke.
+const THICK:f64 = 900.0
+
+priv fn passing(w:World,from:rakt.spatial.Point,dir:rakt.spatial.Point,distance:f64) -> f64 {
+    let step = w.settings.cell_m*1.5
+    let sum = 0.0
+    let far = step*0.5
+    for _ in 0u64..24 {
+        if far > distance { break }
+        sum += mixed(w,w.smoke.view_of(),rakt.motion.plus(from,rakt.motion.scale(dir,far)))
+        far += step
+    }
+    std.f64.exp(-sum*step*THICK)
+}
+
+pub fn shade(w:World,sun:rakt.spatial.Point,fire:Option<Glow>) -> Shade {
+    let s = Shade {reach:Vec.filled<f64>(w.smoke.len(),1.0),near:Vec.filled<f64>(w.smoke.len(),0.0)}
+    for i in 0..w.smoke.len() {
+        if w.smoke[i] < 0.000001 { continue }
+        let p = middle(w,i)
+        s.reach[i] = passing(w,p,sun,1.0e9)
+        if fire is .Some(f) {
+            let d = rakt.spatial.minus(f.center,p)
+            let r2 = rakt.spatial.dot(d,d)+0.05
+            let r = std.f64.sqrt(r2)
+            s.near[i] = passing(w,p,rakt.motion.scale(d,1.0/r),r)/r2
+        }
+    }
+    s
+}
+
+/// One sample for the volumetric path in rakt.atmosphere. Composite it front
+/// to back with the same function that fog and clouds use.
+pub fn layer(w:World,s:Shade,p:rakt.spatial.Point,sun:rakt.spatial.Point,sky:rakt.spatial.Point,fire:Option<Glow>,step_m:f64) -> rakt.atmosphere.Layer {
+    let g = at(w,p)
+    let hot = flame(g.heat)
+    let soot = g.smoke*THICK
+    let burning = if g.heat > 450.0 { 3.0*std.num.clamp<f64>((g.heat-450.0)/300.0,0.0,1.0) } else { 0.0 }
+    let depth = soot+burning
+    if depth <= 0.0 || s.reach.len() != w.smoke.len() { return .{source:rakt.spatial.v(0.0,0.0,0.0),depth:0.0,shaft:0.0} }
+    let light = mixed(w,s.reach.view_of(),p)
+    let color = rakt.motion.plus(sky,rakt.motion.scale(sun,light))
+    if fire is .Some(f) { color = rakt.motion.plus(color,rakt.motion.scale(f.color,mixed(w,s.near.view_of(),p)*0.8)) }
+    let a = soot/depth*0.62
+    let b = burning/depth
+    .{source:rakt.spatial.v(color.x*a+hot.x*b,color.y*a+hot.y*b,color.z*a+hot.z*b),depth:depth*step_m,shaft:light}
+}
+
+/// What one volume would like and how much it matters to the picture.
+@derive(Copy,std.Json)
+pub struct Need { pub id:u64, pub cells:u64, pub importance:f64 }
+@derive(Copy,Eq,std.Json)
+pub enum Detail { Full, Half, Asleep }
+
+/// Fit volumes in a cell budget. The least important drop to half resolution
+/// first, which takes an eighth of the cells, and then sleep.
+pub fn ration(needs:[Need],budget:u64) -> Vec<Detail> {
+    let out = Vec.filled<Detail>(needs.len(),.Full)
+    let order:Vec<u64> = []
+    let total = 0u64
+    for i in 0..needs.len() { order.push(i); total += needs[i].cells }
+    order.sort_by(|a,b| if needs[a].importance < needs[b].importance { .Less } else if needs[a].importance > needs[b].importance { .Greater }
+        else if needs[a].id > needs[b].id { .Less } else { .Greater })
+    for i in order { if total > budget { out[i] = .Half; total -= needs[i].cells-needs[i].cells/8 } }
+    for i in order { if total > budget { out[i] = .Asleep; total -= needs[i].cells/8 } }
+    out
+}
+
+/// Move the gas to a grid with cells twice as large. Smoke, fuel and heat
+/// content are kept. Put thin walls on even cell faces so none crosses them.
+pub fn halve(w:World) -> Option<World> {
+    let s = w.settings
+    if s.wide%2 != 0 || s.high%2 != 0 || s.deep%2 != 0 { return .None }
+    s.cell_m = s.cell_m*2.0
+    s.wide = s.wide/2
+    s.high = s.high/2
+    s.deep = s.deep/2
+    let q = create(s) ?? return .None
+    q.ledger = w.ledger
+    let all = Vec.with_capacity<Brick>((s.wide+2)*(s.high+2)*(s.deep+2))
+    for z in 0..s.deep+2 { for y in 0..s.high+2 { for x in 0..s.wide+2 {
+        let b = Brick {x:x,y:y,z:z,solve:true}
+        // Every coarse brick starts present. The next step drops empty ones.
+        all.push(.{x:x,y:y,z:z,solve:inside(s,b)})
+        q.map[slot(s,x,y,z)] = all.len().to_u32()
+    } } }
+    let n = all.len()*N
+    q.bricks = move all
+    q.smoke = Vec.filled<f64>(n,0.0)
+    q.heat = Vec.filled<f64>(n,0.0)
+    q.fuel = Vec.filled<f64>(n,0.0)
+    q.press = Vec.filled<f64>(n,0.0)
+    q.vel = Vec.filled<f64>(n*3,0.0)
+    let m = w.smoke.len()
+    for i in 0..m {
+        if !w.bricks[i/N].solve { continue }
+        let to = cell(q,((w.bricks[i/N].x-1)*B+i%B).to_i64()/2+8,((w.bricks[i/N].y-1)*B+(i/B)%B).to_i64()/2+8,((w.bricks[i/N].z-1)*B+(i%N)/(B*B)).to_i64()/2+8)
+        if to == 0 { continue }
+        q.smoke[to-1] = q.smoke[to-1]+w.smoke[i]*0.125
+        q.heat[to-1] = q.heat[to-1]+w.heat[i]*0.125
+        q.fuel[to-1] = q.fuel[to-1]+w.fuel[i]*0.125
+        let c = i%N
+        let odd = [c%2,(c/B)%2,(c/(B*B))%2]
+        for a in 0u64..3 { if odd[a] == 0 { q.vel[a*n+to-1] = q.vel[a*n+to-1]+w.vel[a*m+i]*0.25 } }
+    }
+    .Some(move q)
+}
+
+/// Exact state for comparing runs.
+pub fn digest(w:World) -> str {
+    let h = std.hash.Blake3.new()
+    for b in w.bricks { h.update("${b.x},${b.y},${b.z};") }
+    let raw = std.bytes.Bytes.with_capacity(w.smoke.len()*32)
+    for i in 0..w.smoke.len() {
+        for x in [w.smoke[i],w.heat[i],w.vel[i],w.vel[w.smoke.len()+i]] { raw.push_u64_le(std.f64.to_bits(x)) }
+    }
+    h.update(raw.view_of())
+    std.enc.hex_32(h.finish())
+}
