@@ -35,20 +35,107 @@ priv fn release_valid(a:std.json.Value,b:std.json.Value,c:std.json.Value) -> boo
         yes(c,"ok") && num(c,"input_ns") > 0 && num(c,"peak_rss") > 0
 }
 
+priv fn depot_order(i:u64) -> str {
+    if i%2 == 0 { "original-first" } else { "patch-first" }
+}
+
+priv fn depot_input(v:std.json.Value,total:u64) -> bool {
+    if total == 0 || num(v,"total_ns") != total { return false }
+    let left = total
+    for key in ["read_ns","decode_ns","setup_ns","upload_ns","first_readback_ns","moved_readback_ns"] {
+        let t = num(v,key)
+        if t == 0 || t > left { return false }
+        left -= t
+    }
+    if left != 0 { return false }
+    // Setup also includes the Cocoa pool and source identity outside configure.
+    let setup = obj(v,"setup")
+    left = num(v,"setup_ns")
+    for key in ["device_ns","queue_ns","library_ns","pipeline_ns","depth_ns"] {
+        let t = num(setup,key)
+        if t == 0 || t > left { return false }
+        left -= t
+    }
+    true
+}
+
+priv fn depot_valid(v:std.json.Value,i:u64) -> bool {
+    yes(v,"ok") && rakt.host.string(v,"order") == depot_order(i) &&
+        depot_input(obj(v,"original"),num(v,"input_ns")) &&
+        depot_input(obj(v,"patched"),num(v,"patched_ns"))
+}
+
+@derive(Copy,std.Json)
+priv struct DepotRange { count:u64,p50_ns:u64,p95_ns:u64,worst_ns:u64 }
+
+priv fn depot_range(mut values:Vec<u64>) -> DepotRange {
+    // Exactly ten observations by construction. Nearest rank p95 is the maximum.
+    values.sort()
+    .{count:values.len(),p50_ns:values[4],p95_ns:values[9],worst_ns:values[9]}
+}
+
+@derive(Copy,std.Json)
+priv struct DepotSummary {
+    original_cold:DepotRange
+    original_warm:DepotRange
+    patched_cold:DepotRange
+    patched_warm:DepotRange
+}
+
+priv fn depot_summary(rows:std.json.Value) -> Option<DepotSummary> {
+    if rows.len() != 20 { return .None }
+    let oc:Vec<u64> = []
+    let ow:Vec<u64> = []
+    let pc:Vec<u64> = []
+    let pw:Vec<u64> = []
+    for i in 0u64..20 {
+        let row = rows.at(i) ?? return .None
+        if !depot_valid(row,i) { return .None }
+        let original = num(row,"input_ns")
+        let patched = num(row,"patched_ns")
+        if i%2 == 0 { oc.push(original); pw.push(patched) }
+        else { pc.push(patched); ow.push(original) }
+    }
+    .Some(.{original_cold:depot_range(mut oc),original_warm:depot_range(mut ow),
+        patched_cold:depot_range(mut pc),patched_warm:depot_range(mut pw)})
+}
+
 priv fn release_metal(mut r:Run,consumer:str) needs { std.sys.Clock,std.sys.Process,std.sys.Stdio,std.sys.Fs } {
     let name = "Release on Metal"
-    if !r.metal || r.platform != "Darwin arm64" {
-        report(mut r,name,if r.metal { "fail" } else { "skip" },"Requires --metal on an Apple Silicon desktop","null")
+    if r.platform != "Darwin arm64" {
+        report(mut r,name,if r.metal { "fail" } else { "skip" },"Requires an Apple Silicon desktop","null")
         return
     }
     if !package_app(consumer,"Depot","depot","depot.main","depot/Info.plist","yard/banner.metal") {
         report(mut r,name,"fail","Unable to package the native consumer","null")
         return
     }
-    let data = launch(r.desktop,consumer,"Depot","release-check","yes","offline/metal.json")
-    let cold = num(data,"input_ns")
-    let patched = num(data,"patched_ns")
-    metric(mut r,name,cold > 0 && patched > 0,"4 Metal readbacks · core and patched input $cold/$patched ns",data)
+    report(mut r,"Depot build","pass","Packaged the native release consumer from the exported SDK","null")
+    if !r.metal {
+        report(mut r,name,"skip","Readbacks require an Apple Silicon desktop","null")
+        return
+    }
+    if !r.depot {
+        let data = launch(r.desktop,consumer,"Depot","release-check",depot_order(0),"offline/metal.json")
+        let cold = num(data,"input_ns")
+        let patched = num(data,"patched_ns")
+        metric(mut r,name,depot_valid(data,0),"4 Metal readbacks · core and patched input $cold/$patched ns",data)
+        return
+    }
+    let rows = "["
+    for i in 0u64..20 {
+        let row = launch(false,consumer,"Depot","release-check",depot_order(i),"offline/metal.json")
+        if i > 0 { rows.push(",") }
+        rows.push(row.encode())
+        if !depot_valid(row,i) { break }
+    }
+    rows.push("]")
+    let .Some(stats) = depot_summary(parse(rows)) else {
+        report(mut r,name,"fail","Expected 20 alternating checked Depot launches",rows)
+        return
+    }
+    let data = "{\"summary\":${std.json.encode(stats)},\"rows\":$rows}"
+    report(mut r,name,"pass","80 readbacks · cold p95 core/patch ${stats.original_cold.p95_ns}/${stats.patched_cold.p95_ns} ns · warm ${stats.original_warm.p95_ns}/${stats.patched_warm.p95_ns} ns",data)
 }
 
 priv fn release_checks(mut r:Run,consumer:str) needs { std.sys.Clock,std.sys.Process,std.sys.Stdio,std.sys.Fs } {
@@ -93,4 +180,31 @@ priv fn release_checks(mut r:Run,consumer:str) needs { std.sys.Clock,std.sys.Pro
 
 test "a manifest alone cannot prove a resumed release" {
     assert !release_valid(parse(r#"{"same":true}"#),.Null,.Null)
+}
+
+priv fn depot_fixture(total:u64,device:u64) -> str {
+    let read = total-9
+    let setup = "{\"device_ns\":$device,\"queue_ns\":1,\"library_ns\":1,\"pipeline_ns\":1,\"depth_ns\":1}"
+    "{\"total_ns\":$total,\"read_ns\":$read,\"decode_ns\":1,\"setup_ns\":5,\"setup\":$setup,\"upload_ns\":1,\"first_readback_ns\":1,\"moved_readback_ns\":1}"
+}
+
+test "Depot separates install version from process order and rejects incomplete or inconsistent samples" {
+    let rows = "["
+    for i in 0u64..20 {
+        let a = 40-i
+        let b = 60-i
+        let order = depot_order(i)
+        let row = "{\"ok\":true,\"order\":\"$order\",\"input_ns\":$a,\"patched_ns\":$b,\"original\":${depot_fixture(a,1)},\"patched\":${depot_fixture(b,1)}}"
+        assert !depot_valid(parse(row),i+1)
+        if i > 0 { rows.push(",") }
+        rows.push(row)
+    }
+    rows.push("]")
+    let .Some(stats) = depot_summary(parse(rows)) else { assert false; return }
+    assert stats.original_cold.count == 10 && stats.original_cold.p50_ns == 30 && stats.original_cold.p95_ns == 40
+    assert stats.original_warm.worst_ns == 39 && stats.patched_cold.p50_ns == 49 && stats.patched_warm.worst_ns == 60
+    assert depot_summary(parse("[]")) is .None
+    assert !depot_input(parse(depot_fixture(10,1)),11)
+    assert !depot_input(parse(depot_fixture(10,0)),10)
+    assert !depot_input(parse(depot_fixture(10,2)),10)
 }
