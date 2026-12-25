@@ -1,0 +1,159 @@
+namespace rakt.netlink
+
+priv fn thirty(x:u8) -> [u8;32] { let k:[u8;32] = [0;32]; for i in 0u64..32 { k[i] = ((x.to_u64()*7+i*13)%251).to_u8() }; k }
+priv fn text(s:str) -> Vec<u8> { std.bytes.of_str(s) }
+priv struct Pair { host:Host, client:Client, link:u64, now:u64 }
+const HERE:Address = .{b:0x7f000001,port:5000}
+
+/// Shake hands without loss.
+priv fn pair(limits:Limits) -> Option<Pair> {
+    let h = host(thirty(1),thirty(2),limits,1000) ?? return .None
+    let c = join(public_key(thirty(1)),"ticket 7",thirty(3),limits,1000) ?? return .None
+    let p = Pair {host:move h,client:move c,link:0,now:1000}
+    for _ in 0u64..12 { for e in pass(mut p) { if e is .Knock {link,ticket} { if ticket != text("ticket 7") || !admit(mut p.host,link) { return .None }; p.link = link } } }
+    if p.link == 0 || stage(p.client) != .Open { return .None }
+    .Some(move p)
+}
+/// One 20 ms exchange.
+priv fn pass(mut p:Pair) -> Vec<Event> {
+    let events:Vec<Event> = []
+    let out:Vec<Parcel> = []
+    p.now += 20
+    for b in client_flush(mut p.client,p.now) { if host_take(mut p.host,HERE,b.view_of(),p.now,mut out) is .Some(e) { events.push(move e) } }
+    for e in host_flush(mut p.host,p.now,mut out) { if e is .Gone {link} { events.push(.Gone {link:link}) } }
+    for q in out { let _ = client_take(mut p.client,q.bytes.view_of(),p.now) }
+    events
+}
+
+test "a link opens, carries both kinds of message and closes" {
+    let p = pair(.{}) ?? { assert false; return }
+    let big:Vec<u8> = []
+    for i in 0u64..40000 { big.push((i*31%253).to_u8()) }
+    assert client_tell(mut p.client,big.view_of()) && client_tell(mut p.client,"after") && host_send(mut p.host,p.link,big.view_of()[..5000])
+    for _ in 0u64..40 { let _ = pass(mut p) }
+    assert (host_heard(mut p.host,p.link) ?? { assert false; return }) == big && (host_heard(mut p.host,p.link) ?? { assert false; return }) == text("after") && host_heard(mut p.host,p.link) is .None
+    let quick = client_caught(mut p.client) ?? { assert false; return }
+    assert quick.len() == 5000 && quick[4999] == big[4999] && unsent(p.client.link) == 0
+    let bye = client_close(mut p.client,p.now) ?? { assert false; return }
+    let out:Vec<Parcel> = []
+    assert host_take(mut p.host,HERE,bye.view_of(),p.now,mut out) is .Some(.Gone {link:_})
+}
+
+test "messages that must arrive survive heavy loss and reordering, once and in order" {
+    let p = pair(.{}) ?? { assert false; return }
+    let noise = 12345u64
+    let late:Vec<(u64,u64,bool,std.bytes.Bytes)> = []
+    let serial = 0u64
+    for i in 0u64..60 { assert client_tell(mut p.client,"line $i") && host_tell(mut p.host,p.link,"word $i") }
+    let up = 0u64
+    let down = 0u64
+    for _ in 0u64..400 {
+        p.now += 20
+        let out:Vec<Parcel> = []
+        let go:Vec<(bool,std.bytes.Bytes)> = []
+        for b in client_flush(mut p.client,p.now) { go.push((true,b.clone())) }
+        let _ = host_flush(mut p.host,p.now,mut out)
+        for q in out { go.push((false,q.bytes.clone())) }
+        for (way,b) in go {
+            // Lose three in ten and send some twice.
+            for _ in 0u64..2 {
+                noise = (noise*1103515245+12345)%2147483648
+                if (noise>>8)%10 < 3 { continue }
+                serial += 1
+                late.push((p.now+(noise>>12)%90,serial,way,b.clone()))
+                if (noise>>20)%4 != 0 { break }
+            }
+        }
+        let wait:Vec<(u64,u64,bool,std.bytes.Bytes)> = []
+        for (when,k,way,b) in late {
+            if when > p.now { wait.push((when,k,way,b.clone())); continue }
+            let more:Vec<Parcel> = []
+            if way { let _ = host_take(mut p.host,HERE,b.view_of(),p.now,mut more) } else { let _ = client_take(mut p.client,b.view_of(),p.now) }
+        }
+        late = move wait
+        while host_heard(mut p.host,p.link) is .Some(m) { assert m == text("line $up"); up += 1 }
+        while client_heard(mut p.client) is .Some(m) { assert m == text("word $down"); down += 1 }
+    }
+    assert up == 60 && down == 60 && client_tally(p.client).replayed > 0
+}
+
+test "forged, changed, cut and repeated datagrams change nothing" {
+    let p = pair(.{}) ?? { assert false; return }
+    assert client_tell(mut p.client,"real")
+    p.now += 20
+    let sent = client_flush(mut p.client,p.now)
+    assert sent.len() == 1
+    let good = sent[0].view_of().to_vec()
+    let out:Vec<Parcel> = []
+    for i in 0..good.len() {
+        for bit in [1u8,128] {
+            let bad = good.clone()
+            bad[i] = bad[i]^bit
+            let _ = host_take(mut p.host,HERE,bad.view_of(),p.now,mut out)
+        }
+        let _ = host_take(mut p.host,HERE,good.view_of()[..i],p.now,mut out)
+    }
+    assert host_heard(mut p.host,p.link) is .None && out.is_empty() && host_tally(p.host).forged > 50
+    let _ = host_take(mut p.host,HERE,good.view_of(),p.now,mut out)
+    for _ in 0u64..5 { let _ = host_take(mut p.host,HERE,good.view_of(),p.now,mut out) }
+    assert (host_heard(mut p.host,p.link) ?? { assert false; return }) == text("real") && host_heard(mut p.host,p.link) is .None && host_tally(p.host).replayed == 5
+    // Noise of every length and kind.
+    let noise = 99u64
+    for i in 0u64..3000 {
+        let raw:Vec<u8> = []
+        for _ in 0..(i*17)%1230 { noise = (noise*1103515245+12345)%2147483648; raw.push((noise>>16).to_u8()) }
+        if raw.len() > 5 && i%3 == 0 { raw[0] = (1+i%5).to_u8(); let id = four(p.client.link.id); for k in 0u64..4 { raw[1+k] = id[k] } }
+        let _ = host_take(mut p.host,HERE,raw.view_of(),p.now,mut out)
+        let _ = client_take(mut p.client,raw.view_of(),p.now)
+    }
+    assert out.is_empty() && client_tell(mut p.client,"still")
+    for _ in 0u64..3 { let _ = pass(mut p) }
+    assert (host_heard(mut p.host,p.link) ?? { assert false; return }) == text("still")
+}
+
+test "a wrong host, a forged address and floods get nowhere" {
+    let limits = Limits {links:4,accepts_s:10,challenges_s:50}
+    let h = host(thirty(1),thirty(2),limits,1000) ?? { assert false; return }
+    // An impostor signs with another key.
+    let c = join(public_key(thirty(9)),"t",thirty(3),limits,1000) ?? { assert false; return }
+    let now = 1000u64
+    for _ in 0u64..20 {
+        now += 20
+        let out:Vec<Parcel> = []
+        for b in client_flush(mut c,now) { let _ = host_take(mut h,HERE,b.view_of(),now,mut out) }
+        for q in out { let _ = client_take(mut c,q.bytes.view_of(),now) }
+    }
+    assert stage(c) == .Greeting
+    // A cookie works only from the address that received it.
+    let d = join(public_key(thirty(1)),"t",thirty(4),limits,now) ?? { assert false; return }
+    let out:Vec<Parcel> = []
+    let hello = client_flush(mut d,now)
+    let _ = host_take(mut h,HERE,hello[0].view_of(),now,mut out)
+    assert out.len() == 1 && out[0].bytes.len() == 33 && client_take(mut d,out[0].bytes.view_of(),now)
+    let second = client_flush(mut d,now)
+    let other:Vec<Parcel> = []
+    let _ = host_take(mut h,.{b:0x7f000001,port:6000},second[0].view_of(),now,mut other)
+    assert other.len() == 1 && other[0].bytes.len() == 33
+    // Thousands of greetings store nothing, and answers are smaller and few.
+    let seats = h.seats.len()
+    let answers:Vec<Parcel> = []
+    for i in 0u64..2000 { let raw = hello[0].view_of().to_vec(); raw[3] = i.to_u8(); let _ = host_take(mut h,.{b:i,port:9},raw.view_of(),now,mut answers) }
+    assert h.seats.len() == seats && answers.len() < 60 && host_tally(h).limited > 1900
+}
+
+test "limits hold for a player who floods, and silence ends a link" {
+    let p = pair(.{packets_s:30,quiet_ms:1000}) ?? { assert false; return }
+    let taken = 0u64
+    let start = host_tally(p.host).accepted
+    for i in 0u64..300 {
+        p.now += 1
+        let _ = client_send(mut p.client,"x$i")
+        let out:Vec<Parcel> = []
+        for b in client_flush(mut p.client,p.now) { let _ = host_take(mut p.host,HERE,b.view_of(),p.now,mut out) }
+        taken = host_tally(p.host).accepted-start
+    }
+    assert taken < 45 && host_tally(p.host).limited > 200
+    let gone = false
+    for _ in 0u64..80 { p.now += 20; let out:Vec<Parcel> = []; for e in host_flush(mut p.host,p.now,mut out) { if e is .Gone {link} { gone = link == p.link } } }
+    assert gone && !host_send(mut p.host,p.link,"x")
+}

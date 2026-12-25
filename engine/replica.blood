@@ -1,0 +1,522 @@
+namespace rakt.replica
+
+/// Share game objects between one host and its players. Fields have a type
+/// and a range, so each takes only the bits it needs. Players receive what
+/// changed since the last state they confirmed, most important first, and
+/// only for objects near them. Bytes from the network are never trusted.
+@derive(Copy,Eq,std.Json)
+pub enum Sort { Real, Whole, Flag, Turn }
+
+/// Real numbers are rounded to `step`. A turn is a unit quaternion.
+@derive(Copy,std.Json)
+pub struct Field { pub sort:Sort, pub low:f64 = 0.0, pub high:f64 = 1.0, pub step:f64 = 1.0,
+    /// Only the owner receives this, such as ammunition.
+    pub secret:bool = false }
+@derive(std.Json)
+pub struct Kind { pub fields:Vec<Field>, pub weight:f64 = 1.0 }
+
+/// Values are quantized with `pack`. Place is used for distance only.
+pub struct Thing { pub id:u64, pub kind:u64, pub owner:u64 = 0, pub place:rakt.spatial.Point, pub values:Vec<i64> }
+
+const TURN_BITS:u64 = 11
+const TURN_SIDE:i64 = 2048
+priv fn most(f:Field) -> u64 {
+    if f.sort == .Flag { return 1 }
+    if f.sort == .Turn { return (1u64<<(2+TURN_BITS*3).to_u8())-1 }
+    std.f64.round((f.high-f.low)/f.step).to_u64()
+}
+priv fn bits(f:Field) -> u64 { let n = most(f); let b = 0u64; while b < 63 && (n>>b.to_u8()) > 0 { b += 1 }; b }
+
+pub fn sound(kinds:[Kind]) -> bool {
+    if kinds.is_empty() || kinds.len() > 64 { return false }
+    for k in kinds {
+        if k.fields.is_empty() || k.fields.len() > 32 || !(k.weight > 0.0) || !(k.weight <= 1000.0) { return false }
+        for f in k.fields {
+            if f.sort == .Flag || f.sort == .Turn { continue }
+            if !std.f64.is_finite(f.low) || !std.f64.is_finite(f.high) || !(f.high > f.low) || !(f.step > 0.0) || (f.high-f.low)/f.step > 1.0e12 { return false }
+            if f.sort == .Whole && f.step != 1.0 { return false }
+        }
+    }
+    true
+}
+
+/// Out of range numbers go to the nearest end. A turn needs `pack_turn`.
+pub fn pack(f:Field,v:f64) -> i64 {
+    if f.sort == .Flag { return if v != 0.0 { 1 } else { 0 } }
+    if f.sort == .Turn || !std.f64.is_finite(v) { return 0 }
+    std.f64.round((std.num.clamp<f64>(v,f.low,f.high)-f.low)/f.step).to_i64()
+}
+pub fn unpack(f:Field,v:i64) -> f64 { if f.sort == .Flag { v.to_f64() } else { f.low+v.to_f64()*f.step } }
+
+/// Leave out the largest part of a turn. The rest are at most 0.7072.
+pub fn pack_turn(q:rakt.motion.Q) -> i64 {
+    let c:[f64;4] = [q.x,q.y,q.z,q.w]
+    let top = 0u64
+    for i in 1u64..4 { if std.f64.abs(c[i]) > std.f64.abs(c[top]) { top = i } }
+    let sign = if c[top] < 0.0 { -1.0 } else { 1.0 }
+    let out = top.to_i64()
+    let full = TURN_SIDE-1
+    for i in 0u64..4 {
+        if i == top { continue }
+        let v = std.num.clamp<f64>((c[i]*sign/0.70710678118654757+1.0)*0.5,0.0,1.0)
+        out = out*(full+1)+std.f64.round(v*full.to_f64()).to_i64()
+    }
+    out
+}
+pub fn unpack_turn(v:i64) -> rakt.motion.Q {
+    let side = TURN_SIDE
+    let top = (v/(side*side*side)).to_u64()%4
+    let raw = turn_parts(v)
+    let c:[f64;4] = [0.0,0.0,0.0,0.0]
+    let k = 0u64
+    let sum = 0.0
+    for i in 0u64..4 { if i == top { continue }; c[i] = (raw[k].to_f64()/(side-1).to_f64()*2.0-1.0)*0.70710678118654757; sum += c[i]*c[i]; k += 1 }
+    c[top] = std.f64.sqrt(std.f64.max(0.0,1.0-sum))
+    .{x:c[0],y:c[1],z:c[2],w:c[3]}
+}
+
+priv fn turn_parts(v:i64) -> [i64;3] { [(v/(TURN_SIDE*TURN_SIDE))%TURN_SIDE,(v/TURN_SIDE)%TURN_SIDE,v%TURN_SIDE] }
+
+// ---- Bits
+
+priv struct Pen { bytes:Vec<u8>, hold:u64 = 0, used:u64 = 0 }
+priv fn put(mut p:Pen,v:u64,n:u64) {
+    for i in 0..n {
+        p.hold = p.hold|(((v>>i.to_u8())&1)<<p.used.to_u8())
+        p.used += 1
+        if p.used == 8 { p.bytes.push(p.hold.to_u8()); p.hold = 0; p.used = 0 }
+    }
+}
+/// Small numbers take less room: groups of six bits and one to go on.
+priv fn put_small(mut p:Pen,v:u64) { let x = v; while x >= 64 { put(mut p,(x&63)|64,7); x = x>>6 }; put(mut p,x,7) }
+priv fn size_of(p:Pen) -> u64 { p.bytes.len()+(if p.used > 0 { 1 } else { 0 }) }
+priv fn done(move p:Pen) -> Vec<u8> { if p.used > 0 { p.bytes.push(p.hold.to_u8()) }; p.bytes }
+
+priv struct Eye { at:u64 = 0, bad:bool = false }
+/// Reading past the end gives zero and marks the whole message bad.
+priv fn get(raw:[u8],mut e:Eye,n:u64) -> u64 {
+    if e.bad || e.at+n > raw.len()*8 { e.bad = true; return 0 }
+    let v = 0u64
+    for i in 0..n { let k = e.at+i; v = v|((((raw[k/8]>>(k%8).to_u8())&1).to_u64())<<i.to_u8()) }
+    e.at += n
+    v
+}
+priv fn get_small(raw:[u8],mut e:Eye) -> u64 {
+    let v = 0u64
+    for i in 0u64..7 { let x = get(raw,mut e,7); v = v|((x&63)<<(i*6).to_u8()); if x < 64 { return v } }
+    e.bad = true
+    0
+}
+
+priv fn zig(v:i64) -> u64 { if v >= 0 { v.to_u64()*2 } else { (-v).to_u64()*2-1 } }
+priv fn zag(v:u64) -> i64 { if v%2 == 0 { (v/2).to_i64() } else { -((v/2+1).to_i64()) } }
+
+/// A changed value: a short difference when it fits, else the whole value.
+priv fn put_change(mut p:Pen,f:Field,old:i64,new:i64) {
+    let n = bits(f)
+    let z = zig(new-old)
+    if f.sort == .Flag { return }
+    if f.sort == .Turn && old/(TURN_SIDE*TURN_SIDE*TURN_SIDE) == new/(TURN_SIDE*TURN_SIDE*TURN_SIDE) {
+        // The same part is left out, so the three others changed a little.
+        let a = turn_parts(old)
+        let b = turn_parts(new)
+        let top = std.num.max<u64>(zig(b[0]-a[0]),std.num.max<u64>(zig(b[1]-a[1]),zig(b[2]-a[2])))
+        for c in 0u64..3 { let w = 4+c*2; if top < (1u64<<w.to_u8()) { put(mut p,c,2); for i in 0u64..3 { put(mut p,zig(b[i]-a[i]),w) }; return } }
+    }
+    if f.sort != .Turn {
+        for c in 0u64..3 { let w = 4+c*4; if w < n && z < (1u64<<w.to_u8()) { put(mut p,c,2); put(mut p,z,w); return } }
+    }
+    put(mut p,3,2)
+    put(mut p,new.to_u64(),n)
+}
+priv fn get_change(raw:[u8],mut e:Eye,f:Field,old:i64) -> i64 {
+    if f.sort == .Flag { return 1-old }
+    let c = get(raw,mut e,2)
+    if f.sort == .Turn && c < 3 {
+        let a = turn_parts(old)
+        for i in 0u64..3 { a[i] += zag(get(raw,mut e,4+c*2)); if a[i] < 0 || a[i] >= TURN_SIDE { e.bad = true; return old } }
+        return ((old/(TURN_SIDE*TURN_SIDE*TURN_SIDE)*TURN_SIDE+a[0])*TURN_SIDE+a[1])*TURN_SIDE+a[2]
+    }
+    let v = if c == 3 { get(raw,mut e,bits(f)).to_i64() } else { old+zag(get(raw,mut e,4+c*4)) }
+    if v < 0 || v.to_u64() > most(f) { e.bad = true; return old }
+    v
+}
+
+// ---- The host's side
+
+@derive(std.Default)
+priv struct Known { id:u64 = 0, born:u64 = 0, base:u64 = 0, values:Vec<i64> = [], sends:u64 = 0, credit:f64 = 0.0, mine:bool = false, kind:u64 = 0 }
+priv struct Sent { snap:u64, items:Vec<(u64,Vec<i64>)>, gone:Vec<u64> }
+/// What one player knows. Make a new one when that player joins again.
+pub struct View { peer:u64, snap:u64 = 0, known:Vec<Known> = [], sent:Vec<Sent> = [], leaving:Vec<u64> = [] }
+pub fn view(peer:u64) -> View { .{peer:peer} }
+
+priv fn slot(v:View,id:u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = v.known.len()
+    while lo < hi { let m = (lo+hi)/2; if v.known[m].id < id { lo = m+1 } else { hi = m } }
+    if lo < v.known.len() && v.known[lo].id == id { .Some(lo) } else { .None }
+}
+
+@derive(Copy,std.Json)
+pub struct Share { pub focus:rakt.spatial.Point, pub reach:f64, pub bytes:u64 = 1000 }
+@derive(std.Json)
+pub struct Told { pub sent:u64, pub waiting:u64, pub near:u64 }
+
+priv fn same(k:Kind,mine:bool,a:[i64],b:[i64]) -> bool { for i in 0..a.len() { if a[i] != b[i] && (mine || !k.fields[i].secret) { return false } }; true }
+
+/// Write the next state message for one player. Things must be sorted by ID.
+/// `applied` is the last command of that player which the state includes.
+pub fn publish(mut v:View,kinds:[Kind],things:[Thing],tick:u64,applied:u64,s:Share) -> Option<(Vec<u8>,Told)> {
+    if s.bytes < 64 || !(s.reach > 0.0) { return .None }
+    for i in 0..things.len() { let t = things[i]; if t.id == 0 || t.kind >= kinds.len() || t.values.len() != kinds[t.kind].fields.len() || (i > 0 && things[i-1].id >= t.id) { return .None } }
+    v.snap += 1
+    let told = Told {sent:0,waiting:0,near:0}
+    // Who is near. Leaving takes a little more distance than arriving.
+    let next:Vec<Known> = Vec.with_capacity(v.known.len()+8)
+    let old = std.mem.take(mut v.known)
+    let k = 0u64
+    let ready:Vec<(f64,u64,u64)> = []
+    for i in 0..things.len() {
+        let t = things[i]
+        while k < old.len() && old[k].id < t.id { v.leaving.push(old[k].id); k += 1 }
+        let was = k < old.len() && old[k].id == t.id
+        let mine = t.owner == v.peer && v.peer != 0
+        let d = rakt.spatial.minus(t.place,s.focus)
+        let far = std.f64.sqrt(rakt.spatial.dot(d,d))
+        let near = mine || far <= (if was { s.reach*1.15 } else { s.reach })
+        if !near { if was { v.leaving.push(t.id); k += 1 }; continue }
+        told.near += 1
+        let q = Known {id:t.id,born:0,base:0,values:[],sends:0,credit:0.0,mine:mine,kind:t.kind}
+        if was { if old[k].mine == mine && old[k].kind == t.kind { q = std.mem.take(mut old[k]) }; k += 1 }
+        if q.base == 0 || !same(kinds[t.kind],mine,q.values.view_of(),t.values.view_of()) {
+            q.credit += kinds[t.kind].weight*(0.2+s.reach/(far+s.reach*0.1))
+            ready.push((if mine { -1.0e9 } else { -q.credit },i,next.len()))
+        }
+        next.push(move q)
+    }
+    while k < old.len() { v.leaving.push(old[k].id); k += 1 }
+    v.known = move next
+    // Someone who came back is not leaving. Its record starts anew.
+    let out:Vec<u64> = []
+    v.leaving.sort()
+    v.leaving.dedup()
+    for id in v.leaving { if slot(v,id) is .None { out.push(id) } }
+    v.leaving = move out
+    ready.sort()
+    let p = Pen {bytes:[]}
+    put_small(mut p,v.snap)
+    put_small(mut p,tick)
+    put_small(mut p,applied)
+    let gone:Vec<u64> = []
+    for id in v.leaving { if gone.len() < 40 { gone.push(id) } }
+    put_small(mut p,gone.len())
+    for id in gone { put_small(mut p,id) }
+    let note = Sent {snap:v.snap,items:[],gone:move gone}
+    for q in ready {
+        let t = things[q.1]
+        let a = Pen {bytes:[]}
+        put(mut a,1,1)
+        put_small(mut a,t.id)
+        let n = v.known[q.2]
+        let whole = n.base == 0 || n.sends >= 32
+        put(mut a,if whole { 1 } else { 0 },1)
+        let kind = kinds[t.kind]
+        if whole {
+            put(mut a,t.kind,6)
+            put(mut a,if n.mine { 1 } else { 0 },1)
+            for f in 0..kind.fields.len() { if n.mine || !kind.fields[f].secret { put(mut a,t.values[f].to_u64(),bits(kind.fields[f])) } }
+        } else {
+            put_small(mut a,v.snap-n.base)
+            for f in 0..kind.fields.len() {
+                if !n.mine && kind.fields[f].secret { continue }
+                let same_value = t.values[f] == n.values[f]
+                put(mut a,if same_value { 0 } else { 1 },1)
+                if !same_value { put_change(mut a,kind.fields[f],n.values[f],t.values[f]) }
+            }
+        }
+        let long = a.bytes.len()*8+a.used
+        if (p.bytes.len()*8+p.used+long+8)/8 > s.bytes { told.waiting += 1; continue }
+        let used = a.used
+        let hold = a.hold
+        for b in a.bytes { put(mut p,b.to_u64(),8) }
+        put(mut p,hold,used)
+        if v.known[q.2].born == 0 { v.known[q.2].born = v.snap }
+        v.known[q.2].credit = 0.0
+        v.known[q.2].sends += 1
+        note.items.push((t.id,t.values.clone()))
+        told.sent += 1
+    }
+    put(mut p,0,1)
+    v.sent.push(move note)
+    if v.sent.len() > 64 { let _ = v.sent.remove(0) ?? return .None }
+    .Some((done(move p),told))
+}
+
+/// The player confirmed `latest` and, bit by bit, the 32 before it.
+pub fn confirm(mut v:View,latest:u64,before:u64) {
+    if latest > v.snap { return }
+    let left:Vec<Sent> = []
+    for m in std.mem.take(mut v.sent) {
+        let got = m.snap == latest || (m.snap < latest && latest-m.snap <= 32 && (before>>(latest-m.snap-1).to_u8())&1 == 1)
+        if !got { left.push(.{snap:m.snap,items:m.items.clone(),gone:m.gone.clone()}); continue }
+        for (id,values) in m.items {
+            let k = slot(v,id) ?? continue
+            if m.snap < v.known[k].born || v.known[k].born == 0 || m.snap <= v.known[k].base { continue }
+            v.known[k].base = m.snap
+            v.known[k].values = values.clone()
+            v.known[k].sends = 0
+        }
+        let stay:Vec<u64> = []
+        for id in v.leaving { let told = false; for g in m.gone { if g == id { told = true } }; if !told { stay.push(id) } }
+        v.leaving = move stay
+    }
+    v.sent = move left
+}
+
+// ---- The player's side
+
+priv struct Past { snap:u64, tick:u64, values:Vec<i64> }
+priv struct Shown { id:u64, kind:u64, mine:bool, past:Vec<Past> }
+/// The state as one player sees it.
+pub struct Mirror { kinds:Vec<Kind>, list:Vec<Shown> = [], latest:u64 = 0, before:u64 = 0, tick:u64 = 0, applied:u64 = 0 }
+pub fn mirror(move kinds:Vec<Kind>) -> Option<Mirror> { if !sound(kinds.view_of()) { return .None }; .Some(.{kinds:move kinds}) }
+pub fn latest_tick(m:Mirror) -> u64 { m.tick }
+pub fn applied(m:Mirror) -> u64 { m.applied }
+/// Send these back with the next command.
+pub fn receipt(m:Mirror) -> (u64,u64) { (m.latest,m.before) }
+
+priv fn shown(m:Mirror,id:u64) -> u64 {
+    let lo = 0u64
+    let hi = m.list.len()
+    while lo < hi { let k = (lo+hi)/2; if m.list[k].id < id { lo = k+1 } else { hi = k } }
+    lo
+}
+
+priv struct Fresh { id:u64, kind:u64, mine:bool, whole:bool, base:u64, values:Vec<i64> }
+
+/// Take a state message. All of it is checked before any of it is used, and
+/// a late one is ignored.
+pub fn apply(mut m:Mirror,raw:[u8]) -> bool {
+    if raw.len() > 17600 { return false }
+    let e = Eye {}
+    let snap = get_small(raw,mut e)
+    let tick = get_small(raw,mut e)
+    let applied = get_small(raw,mut e)
+    if e.bad || snap <= m.latest || tick < m.tick || applied < m.applied { return false }
+    let gone:Vec<u64> = []
+    let n = get_small(raw,mut e)
+    if n > 40 { return false }
+    for _ in 0..n { gone.push(get_small(raw,mut e)) }
+    let news:Vec<Fresh> = []
+    while !e.bad && get(raw,mut e,1) == 1 {
+        if news.len() >= 2048 { return false }
+        let q = Fresh {id:get_small(raw,mut e),kind:0,mine:false,whole:false,base:0,values:[]}
+        q.whole = get(raw,mut e,1) == 1
+        if e.bad || q.id == 0 { return false }
+        if q.whole {
+            q.kind = get(raw,mut e,6)
+            q.mine = get(raw,mut e,1) == 1
+            if e.bad || q.kind >= m.kinds.len() { return false }
+            for f in m.kinds[q.kind].fields {
+                if f.secret && !q.mine { q.values.push(0); continue }
+                let v = get(raw,mut e,bits(f))
+                if v > most(f) { return false }
+                q.values.push(v.to_i64())
+            }
+        } else {
+            let back = get_small(raw,mut e)
+            let k = shown(m,q.id)
+            if e.bad || back == 0 || back >= snap || k == m.list.len() || m.list[k].id != q.id { return false }
+            q.base = snap-back
+            let at = m.list[k].past.len()
+            for i in 0..m.list[k].past.len() { if m.list[k].past[i].snap == q.base { at = i } }
+            if at == m.list[k].past.len() { return false }
+            q.kind = m.list[k].kind
+            q.mine = m.list[k].mine
+            for f in 0..m.kinds[q.kind].fields.len() {
+                let old = m.list[k].past[at].values[f]
+                if m.kinds[q.kind].fields[f].secret && !q.mine { q.values.push(0); continue }
+                q.values.push(if get(raw,mut e,1) == 1 { get_change(raw,mut e,m.kinds[q.kind].fields[f],old) } else { old })
+            }
+        }
+        news.push(move q)
+    }
+    if e.bad || raw.len()*8-e.at >= 8 { return false }
+    // Everything checked out.
+    for id in gone { let k = shown(m,id); if k < m.list.len() && m.list[k].id == id { let _ = m.list.remove(k) ?? return false } }
+    for q in news {
+        let k = shown(m,q.id)
+        if k == m.list.len() || m.list[k].id != q.id { let _ = m.list.insert(k,.{id:q.id,kind:q.kind,mine:q.mine,past:[]}) ?? return false }
+        if q.whole && (m.list[k].kind != q.kind || m.list[k].mine != q.mine) { m.list[k] = .{id:q.id,kind:q.kind,mine:q.mine,past:[]} }
+        // States older than the one just used will not be needed.
+        while !m.list[k].past.is_empty() && (m.list[k].past[0].snap < q.base && m.list[k].past.len() > 12 || m.list[k].past.len() >= 48) { let _ = m.list[k].past.remove(0) ?? return false }
+        m.list[k].past.push(.{snap:snap,tick:tick,values:q.values.clone()})
+    }
+    let by = snap-m.latest
+    m.before = if m.latest == 0 || by > 32 { 0 } else { ((m.before<<by.to_u8())|(1u64<<(by-1).to_u8()))&0xffffffff }
+    m.latest = snap
+    m.tick = tick
+    m.applied = applied
+    true
+}
+
+pub fn everyone(m:Mirror) -> Vec<u64> { let out:Vec<u64> = []; for q in m.list { out.push(q.id) }; out }
+pub fn kind_of(m:Mirror,id:u64) -> Option<u64> { let k = shown(m,id); if k < m.list.len() && m.list[k].id == id { .Some(m.list[k].kind) } else { .None } }
+pub fn is_mine(m:Mirror,id:u64) -> bool { let k = shown(m,id); k < m.list.len() && m.list[k].id == id && m.list[k].mine }
+
+/// Newest values of one thing.
+pub fn read(m:Mirror,id:u64) -> Option<Vec<i64>> {
+    let k = shown(m,id)
+    if k == m.list.len() || m.list[k].id != id { return .None }
+    .Some(m.list[k].past[m.list[k].past.len()-1].values.clone())
+}
+
+/// Real numbers and turns at a moment between two states, for smooth drawing.
+/// `gap` is the usual number of ticks between states. A thing that rested
+/// keeps still until it really moved.
+pub struct Smooth { pub reals:Vec<f64>, pub turns:Vec<rakt.motion.Q> }
+pub fn sample(m:Mirror,id:u64,tick:f64,gap:u64) -> Option<Smooth> {
+    let k = shown(m,id)
+    if k == m.list.len() || m.list[k].id != id { return .None }
+    let q = m.list[k]
+    let i = 0u64
+    while i < q.past.len() && q.past[i].tick.to_f64() <= tick { i += 1 }
+    let b = std.num.min<u64>(i,q.past.len()-1)
+    let a = if i == 0 { 0 } else { i-1 }
+    let end = q.past[b].tick.to_f64()
+    let start = std.f64.max(q.past[a].tick.to_f64(),end-gap.to_f64()*3.0)
+    let x = if a == b || end <= start { 0.0 } else { std.num.clamp<f64>((tick-start)/(end-start),0.0,1.0) }
+    let out = Smooth {reals:[],turns:[]}
+    let kind = m.kinds[q.kind]
+    for f in 0..kind.fields.len() {
+        let from = q.past[a].values[f]
+        let to = q.past[b].values[f]
+        if kind.fields[f].sort == .Turn {
+            out.turns.push(rakt.sequence.ease(.{place:rakt.spatial.v(0.0,0.0,0.0),turn:unpack_turn(from)},.{place:rakt.spatial.v(0.0,0.0,0.0),turn:unpack_turn(to)},x).turn)
+            out.reals.push(0.0)
+            continue
+        }
+        let u = unpack(kind.fields[f],from)
+        let w = unpack(kind.fields[f],to)
+        out.reals.push(if kind.fields[f].sort == .Real { u+(w-u)*x } else { u })
+        out.turns.push(.{})
+    }
+    .Some(move out)
+}
+
+// ---- Commands from players
+
+/// Commands stay here until the host has used them, so the player's own
+/// movement can be replayed over each new state.
+pub struct Orders { kind:Kind, next:u64 = 1, pending:Vec<(u64,Vec<i64>)> = [] }
+pub fn orders(move kind:Kind) -> Option<Orders> { let one:Vec<Kind> = [.{fields:kind.fields.clone(),weight:kind.weight}]; if !sound(one.view_of()) { return .None }; .Some(.{kind:move kind}) }
+pub fn order(mut o:Orders,values:[i64]) -> Option<u64> {
+    if values.len() != o.kind.fields.len() || o.pending.len() >= 128 { return .None }
+    for i in 0..values.len() { if values[i] < 0 || values[i].to_u64() > most(o.kind.fields[i]) { return .None } }
+    o.pending.push((o.next,values.to_vec()))
+    o.next += 1
+    .Some(o.next-1)
+}
+pub fn settled(mut o:Orders,applied:u64) { while !o.pending.is_empty() && o.pending[0].0 <= applied { let _ = o.pending.remove(0) ?? return } }
+pub fn unsettled(o:Orders) -> Vec<Vec<i64>> { let out:Vec<Vec<i64>> = []; for q in o.pending { out.push(q.1.clone()) }; out }
+
+/// The newest commands with some repeats, and the receipt for states.
+pub fn order_message(o:Orders,receipt:(u64,u64),repeats:u64) -> Vec<u8> {
+    let p = Pen {bytes:[]}
+    put(mut p,receipt.0,32)
+    put(mut p,receipt.1,32)
+    let n = std.num.min<u64>(std.num.min<u64>(repeats,32),o.pending.len())
+    put(mut p,n,6)
+    if n > 0 {
+        let from = o.pending.len()-n
+        put(mut p,o.pending[from].0,32)
+        for i in from..o.pending.len() { for f in 0..o.kind.fields.len() { put(mut p,o.pending[i].1[f].to_u64(),bits(o.kind.fields[f])) } }
+    }
+    done(move p)
+}
+
+/// The host's queue for one player. Take one per tick, so sending more
+/// commands does not make anyone faster.
+pub struct Intake { fields:Vec<Field>, next:u64 = 1, queue:Vec<(u64,Vec<i64>)> = [], pub lost:u64 = 0 }
+pub fn intake(kind:Kind) -> Intake { .{fields:kind.fields.clone()} }
+/// Returns the receipt, or nothing when the message is not valid.
+pub fn accept(mut q:Intake,raw:[u8]) -> Option<(u64,u64)> {
+    let e = Eye {}
+    let latest = get(raw,mut e,32)
+    let before = get(raw,mut e,32)
+    let n = get(raw,mut e,6)
+    if e.bad || n > 32 { return .None }
+    let first = if n > 0 { get(raw,mut e,32) } else { 0 }
+    let list:Vec<Vec<i64>> = []
+    for _ in 0..n {
+        let v:Vec<i64> = []
+        for f in q.fields { let x = get(raw,mut e,bits(f)); if x > most(f) { return .None }; v.push(x.to_i64()) }
+        list.push(move v)
+    }
+    if e.bad || (n > 0 && first == 0) || raw.len()*8-e.at >= 8 { return .None }
+    for i in 0..n {
+        let id = first+i
+        if id < q.next || q.queue.len() >= 64 || id > q.next+1000 { continue }
+        let last = if q.queue.is_empty() { q.next-1 } else { q.queue[q.queue.len()-1].0 }
+        if id > last { q.queue.push((id,list[i].clone())) }
+    }
+    .Some((latest,before))
+}
+pub fn queued(q:Intake) -> u64 { q.queue.len() }
+pub fn take(mut q:Intake) -> Option<(u64,Vec<i64>)> {
+    if q.queue.is_empty() { return .None }
+    let (id,v) = q.queue.remove(0) ?? return .None
+    q.lost += id-q.next
+    q.next = id+1
+    .Some((id,move v))
+}
+
+// ---- Looking back in time
+
+/// Where things were, tick by tick, so a shot is judged by what its player saw.
+pub struct Trail { most:u64, list:Vec<(u64,Vec<(u64,rakt.spatial.Point)>)> = [] }
+pub fn trail(ticks:u64) -> Trail { .{most:std.num.clamp<u64>(ticks,1,600)} }
+pub fn remember(mut t:Trail,tick:u64,places:[(u64,rakt.spatial.Point)]) -> bool {
+    if !t.list.is_empty() && tick <= t.list[t.list.len()-1].0 { return false }
+    t.list.push((tick,places.to_vec()))
+    if t.list.len() > t.most { let _ = t.list.remove(0) ?? return false }
+    true
+}
+/// A place at an earlier moment. Nobody can look back further than the trail.
+pub fn recall(t:Trail,id:u64,tick:f64) -> Option<rakt.spatial.Point> {
+    if t.list.is_empty() || !std.f64.is_finite(tick) { return .None }
+    let i = 0u64
+    while i < t.list.len() && t.list[i].0.to_f64() <= tick { i += 1 }
+    let b = std.num.min<u64>(i,t.list.len()-1)
+    let a = if i == 0 { 0 } else { i-1 }
+    let p = spot(t,a,id) ?? return .None
+    if a == b { return .Some(p) }
+    let q = spot(t,b,id) ?? return .Some(p)
+    let span = (t.list[b].0-t.list[a].0).to_f64()
+    let k = (tick-t.list[a].0.to_f64())/span
+    .Some(rakt.motion.plus(p,rakt.motion.scale(rakt.spatial.minus(q,p),k)))
+}
+priv fn spot(t:Trail,i:u64,id:u64) -> Option<rakt.spatial.Point> { for q in t.list[i].1 { if q.0 == id { return .Some(q.1) } }; .None }
+
+@derive(Copy,std.Json)
+pub struct Struck { pub id:u64, pub metres:f64 }
+/// First thing that a straight shot meets at an earlier moment. Each thing
+/// is a ball of the given radius.
+pub fn shoot(t:Trail,tick:f64,from:rakt.spatial.Point,way:rakt.spatial.Point,far:f64,radius:f64,ignore:u64) -> Option<Struck> {
+    let size = std.f64.sqrt(rakt.spatial.dot(way,way))
+    if t.list.is_empty() || !(size > 0.0) || !std.f64.is_finite(size) || !std.f64.is_finite(rakt.spatial.dot(from,from)) || !(far > 0.0) || !(radius > 0.0) { return .None }
+    let n = rakt.motion.scale(way,1.0/size)
+    let best = Struck {id:0,metres:far}
+    for q in t.list[t.list.len()-1].1 {
+        if q.0 == ignore { continue }
+        let p = recall(t,q.0,tick) ?? continue
+        let d = rakt.spatial.minus(p,from)
+        let along = rakt.spatial.dot(d,n)
+        let off = rakt.spatial.dot(d,d)-along*along
+        if off > radius*radius { continue }
+        let at = std.f64.max(0.0,along-std.f64.sqrt(radius*radius-off))
+        if along+radius > 0.0 && at < best.metres { best = .{id:q.0,metres:at} }
+    }
+    if best.id == 0 { .None } else { .Some(best) }
+}

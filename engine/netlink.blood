@@ -1,0 +1,612 @@
+namespace rakt.netlink
+
+/// Encrypted, authenticated links over datagrams. This file only turns bytes
+/// into events and messages into bytes. The caller moves datagrams, gives the
+/// time in milliseconds and supplies random bytes. Nothing received is
+/// trusted before it has been authenticated, and lengths are checked first.
+pub const TOP:u64 = 1200
+const VERSION:u8 = 1
+const HELLO:u8 = 1
+const CHALLENGE:u8 = 2
+const ACCEPT:u8 = 3
+const DATA:u8 = 4
+const HEAD:u64 = 9
+const TAG:u64 = 16
+/// Plain bytes in one datagram, and message bytes in one fragment.
+const ROOM:u64 = 1160
+const PIECE:u64 = 1100
+const SEQUENCE_END:u64 = 4294967000
+
+/// Where a datagram came from. IPv4 addresses use the low half of `b`.
+@derive(Copy,Eq,Ord,std.Json)
+pub struct Address { pub a:u64 = 0, pub b:u64 = 0, pub port:u64 = 0 }
+pub struct Parcel { pub to:Address, pub bytes:std.bytes.Bytes }
+
+@derive(Copy,std.Json)
+pub struct Limits {
+    pub links:u64 = 32
+    /// Datagrams and bytes a second accepted from one link.
+    pub packets_s:u64 = 200
+    pub bytes_s:u64 = 200000
+    /// Reliable bytes a second sent to one link.
+    pub reliable_s:u64 = 60000
+    /// Handshakes answered a second, first without and then with a proven address.
+    pub challenges_s:u64 = 400
+    pub accepts_s:u64 = 40
+    /// Datagrams a second from unknown senders that may cost a decryption.
+    pub strangers_s:u64 = 400
+    pub message:u64 = 65536
+    pub quiet_ms:u64 = 8000
+}
+
+pub struct Tally { pub received:u64 = 0, pub accepted:u64 = 0, pub malformed:u64 = 0, pub forged:u64 = 0, pub replayed:u64 = 0, pub limited:u64 = 0, pub sent:u64 = 0, pub sent_bytes:u64 = 0, pub resent:u64 = 0 }
+
+@derive(Copy)
+priv struct Bucket { left:f64, at:u64 }
+priv fn spend(mut b:Bucket,cost:f64,rate:u64,now:u64) -> bool {
+    let most = rate.to_f64()
+    if now > b.at { b.left = std.f64.min(most,b.left+(now-b.at).to_f64()*0.001*most); b.at = now }
+    if b.left < cost { return false }
+    b.left -= cost
+    true
+}
+
+/// A message that must arrive, split into fragments.
+priv struct Sure { id:u64, bytes:Vec<u8>, count:u64, done:Vec<bool>, at:Vec<u64>, left:u64 }
+/// A message being put together again.
+priv struct Part { id:u64, count:u64, have:u64, size:u64, pieces:Vec<Vec<u8>>, got:Vec<bool> }
+/// What one datagram carried, until it is acknowledged.
+@derive(Copy)
+priv struct Track { seq:u64, at:u64, open:bool, count:u64, items:[u64;4] }
+
+/// One end of a connection. Both ends work the same once keys exist.
+pub struct Link {
+    send_key:[u8;32]
+    receive_key:[u8;32]
+    id:u32
+    seq:u64 = 0
+    highest:u64 = 0
+    seen:[u64;4] = [0;4]
+    owe:bool = false
+    heard:u64
+    spoke:u64 = 0
+    rtt:f64 = 150.0
+    track:Vec<Track> = []
+    loose:Vec<Vec<u8>> = []
+    loose_id:u64 = 0
+    sure:Vec<Sure> = []
+    sure_id:u64 = 1
+    expect:u64 = 1
+    parts:Vec<Part> = []
+    halves:Vec<Part> = []
+    ready:Vec<Vec<u8>> = []
+    quick:Vec<Vec<u8>> = []
+    waiting:u64 = 0
+    pace:Bucket
+    packets:Bucket
+    volume:Bucket
+    closed:bool = false
+    limits:Limits
+    tally:Tally = .{}
+}
+
+priv fn fresh(send:[u8;32],receive:[u8;32],id:u32,limits:Limits,now:u64) -> Link {
+    .{send_key:send,receive_key:receive,id:id,heard:now,spoke:now,limits:limits,pace:.{left:limits.reliable_s.to_f64(),at:now},packets:.{left:limits.packets_s.to_f64(),at:now},volume:.{left:limits.bytes_s.to_f64(),at:now}}
+}
+
+/// Queue a message that may be lost, such as the current state. A newer one
+/// makes an older one useless, so only two wait.
+pub fn send(mut l:Link,bytes:[u8]) -> bool {
+    if l.closed || bytes.is_empty() || bytes.len() > PIECE*16 { return false }
+    if l.loose.len() == 2 { l.loose[0] = std.mem.take(mut l.loose[1]); l.loose.truncate(1) }
+    l.loose.push(bytes.to_vec())
+    true
+}
+/// Queue a message that must arrive, once and in order.
+pub fn tell(mut l:Link,bytes:[u8]) -> bool {
+    if l.closed || bytes.is_empty() || bytes.len() > l.limits.message || l.sure.len() >= 256 { return false }
+    let n = (bytes.len()+PIECE-1)/PIECE
+    l.sure.push(.{id:l.sure_id,bytes:bytes.to_vec(),count:n,done:Vec.filled<bool>(n,false),at:Vec.filled<u64>(n,0),left:n})
+    l.sure_id += 1
+    true
+}
+/// Next message that had to arrive.
+pub fn heard(mut l:Link) -> Option<Vec<u8>> { if l.ready.is_empty() { return .None }; let q = l.ready.remove(0) ?? return .None; .Some(move q) }
+/// Next message that could have been lost.
+pub fn caught(mut l:Link) -> Option<Vec<u8>> { if l.quick.is_empty() { return .None }; let q = l.quick.remove(0) ?? return .None; .Some(move q) }
+pub fn delay_ms(l:Link) -> f64 { l.rtt }
+pub fn unsent(l:Link) -> u64 { l.sure.len() }
+pub fn tally(l:Link) -> Tally { .{received:l.tally.received,accepted:l.tally.accepted,malformed:l.tally.malformed,forged:l.tally.forged,replayed:l.tally.replayed,limited:l.tally.limited,sent:l.tally.sent,sent_bytes:l.tally.sent_bytes,resent:l.tally.resent} }
+
+priv fn nonce(seq:u64) -> [u8;12] {
+    let n:[u8;12] = [0;12]
+    for i in 0u64..8 { n[i] = ((seq>>(i*8).to_u8())&255).to_u8() }
+    n
+}
+
+/// Encrypt everything that is due. Call it once per network tick.
+pub fn flush(mut l:Link,now:u64) -> Vec<std.bytes.Bytes> {
+    let out:Vec<std.bytes.Bytes> = []
+    if l.closed || l.seq >= SEQUENCE_END { return out }
+    let rounds = 0u64
+    let wait = std.num.clamp<f64>(l.rtt*1.5+30.0,80.0,1500.0).to_u64()
+    let loose = std.mem.take(mut l.loose)
+    let li = 0u64
+    let lk = 0u64
+    while rounds < 32 {
+        rounds += 1
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(l.highest.to_u32())
+        b.push_u32_le((l.seen[0]&0xffffffff).to_u32())
+        let t = Track {seq:l.seq+1,at:now,open:true,count:0,items:[0;4]}
+        while li < loose.len() {
+            let n = (loose[li].len()+PIECE-1)/PIECE
+            let from = lk*PIECE
+            let size = std.num.min<u64>(PIECE,loose[li].len()-from)
+            if b.len()+size+9 > ROOM { break }
+            if lk == 0 { l.loose_id += 1 }
+            b.push_byte(1)
+            b.push_u32_le(l.loose_id.to_u32())
+            b.push_byte(lk.to_u8())
+            b.push_byte(n.to_u8())
+            b.push_u16_le(size.to_u16())
+            b.push_bytes(loose[li].view_of()[from..from+size])
+            lk += 1
+            if lk == n { lk = 0; li += 1 }
+        }
+        let flying = 0u64
+        for i in 0..l.sure.len() {
+            if flying >= 32 || t.count == 4 { break }
+            for k in 0..l.sure[i].count {
+                if l.sure[i].done[k] { continue }
+                flying += 1
+                if flying > 32 || t.count == 4 { break }
+                let at = l.sure[i].at[k]
+                if at != 0 && now < at+wait { continue }
+                let from = k*PIECE
+                let size = std.num.min<u64>(PIECE,l.sure[i].bytes.len()-from)
+                if b.len()+size+11 > ROOM { continue }
+                if !spend(mut l.pace,(size+11).to_f64(),l.limits.reliable_s,now) { continue }
+                if at != 0 { l.tally.resent += 1 }
+                l.sure[i].at[k] = std.num.max<u64>(now,1)
+                b.push_byte(2)
+                b.push_u32_le(l.sure[i].id.to_u32())
+                b.push_u16_le(k.to_u16())
+                b.push_u16_le(l.sure[i].count.to_u16())
+                b.push_u16_le(size.to_u16())
+                b.push_bytes(l.sure[i].bytes.view_of()[from..from+size])
+                t.items[t.count] = l.sure[i].id*65536+k
+                t.count += 1
+            }
+        }
+        let empty = b.len() == 8
+        if empty && !(rounds == 1 && ((l.owe && now >= l.spoke+20) || now >= l.spoke+400)) { break }
+        out.push(seal(mut l,b.view_of(),now) ?? break)
+        if t.count > 0 || !empty { l.track.push(t); if l.track.len() > 256 { let _ = l.track.remove(0) ?? t } }
+        if empty { break }
+    }
+    out
+}
+
+priv fn seal(mut l:Link,plain:[u8],now:u64) -> Option<std.bytes.Bytes> {
+    l.seq += 1
+    let out = std.bytes.Bytes.new()
+    out.push_byte(DATA)
+    out.push_u32_le(l.id)
+    out.push_u32_le(l.seq.to_u32())
+    let head = out.view_of().to_vec()
+    std.crypto.chacha20_poly1305_seal(l.send_key,nonce(l.seq),head.view_of(),plain,mut out) ?? return .None
+    l.spoke = now
+    l.owe = false
+    l.tally.sent += 1
+    l.tally.sent_bytes += out.len()
+    .Some(move out)
+}
+
+priv fn known(l:Link,seq:u64) -> bool {
+    if seq > l.highest { return false }
+    let back = l.highest-seq
+    if back >= 256 { return true }
+    (l.seen[back/64]>>(back%64).to_u8())&1 == 1
+}
+priv fn mark(mut l:Link,seq:u64) {
+    if seq > l.highest {
+        let by = seq-l.highest
+        if by >= 256 { l.seen = [0;4] } else {
+            for _ in 0..by/64 { l.seen = [0,l.seen[0],l.seen[1],l.seen[2]] }
+            let k = (by%64).to_u8()
+            if k > 0 { for i in [3u64,2,1,0] { l.seen[i] = (l.seen[i]<<k)|(if i > 0 { l.seen[i-1]>>(64-k) } else { 0 }) } }
+        }
+        l.highest = seq
+    }
+    let back = l.highest-seq
+    l.seen[back/64] = l.seen[back/64]|(1u64<<(back%64).to_u8())
+}
+
+@derive(Copy,Eq)
+priv enum Verdict { Good, Forged, Bad, Again, Limited }
+
+/// Open one datagram. State changes only after it proves to be genuine.
+priv fn take(mut l:Link,raw:[u8],now:u64) -> Verdict {
+    l.tally.received += 1
+    if l.closed || raw.len() < HEAD+8+TAG || raw.len() > TOP || raw[0] != DATA || std.bytes.load_u32_le(raw,1) != l.id { l.tally.malformed += 1; return .Bad }
+    let seq = std.bytes.load_u32_le(raw,5).to_u64()
+    if seq == 0 || known(l,seq) { l.tally.replayed += 1; return .Again }
+    let b = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(l.receive_key,nonce(seq),raw[..HEAD],raw[HEAD..],mut b) ?? { l.tally.forged += 1; return .Forged }
+    l.heard = now
+    // Not marked as seen when over the limit, so the sender tries again.
+    if !spend(mut l.packets,1.0,l.limits.packets_s,now) || !spend(mut l.volume,raw.len().to_f64(),l.limits.bytes_s,now) { l.tally.limited += 1; return .Limited }
+    mark(mut l,seq)
+    let p = b.view_of()
+    if !sound(p) { l.tally.malformed += 1; return .Bad }
+    l.tally.accepted += 1
+    confirm(mut l,std.bytes.load_u32_le(p,0).to_u64(),std.bytes.load_u32_le(p,4).to_u64(),now)
+    let at = 8u64
+    while at < p.len() {
+        l.owe = true
+        if p[at] == 3 { l.closed = true; return .Good }
+        if p[at] == 1 {
+            let size = std.bytes.load_u16_le(p,at+7).to_u64()
+            loosely(mut l,std.bytes.load_u32_le(p,at+1).to_u64(),p[at+5].to_u64(),p[at+6].to_u64(),p[at+9..at+9+size])
+            at += 9+size
+        } else {
+            let size = std.bytes.load_u16_le(p,at+9).to_u64()
+            surely(mut l,std.bytes.load_u32_le(p,at+1).to_u64(),std.bytes.load_u16_le(p,at+5).to_u64(),std.bytes.load_u16_le(p,at+7).to_u64(),p[at+11..at+11+size])
+            at += 11+size
+        }
+    }
+    .Good
+}
+
+/// Walk all blocks before using any. A wrong length refuses the datagram.
+priv fn sound(p:[u8]) -> bool {
+    if p.len() < 8 { return false }
+    let at = 8u64
+    while at < p.len() {
+        let left = p.len()-at
+        if p[at] == 3 { return left == 1 }
+        if p[at] == 1 {
+            if left < 9 { return false }
+            let k = p[at+5]
+            let n = p[at+6]
+            let size = std.bytes.load_u16_le(p,at+7).to_u64()
+            if n == 0 || n > 16 || k >= n || size == 0 || size > PIECE || (k+1 < n && size != PIECE) || left < 9+size { return false }
+            at += 9+size
+        } else if p[at] == 2 {
+            if left < 11 { return false }
+            let k = std.bytes.load_u16_le(p,at+5)
+            let n = std.bytes.load_u16_le(p,at+7)
+            let size = std.bytes.load_u16_le(p,at+9).to_u64()
+            if n == 0 || n > 1024 || k >= n || size == 0 || size > PIECE || (k+1 < n && size != PIECE) || left < 11+size { return false }
+            at += 11+size
+        } else { return false }
+    }
+    true
+}
+
+priv fn confirm(mut l:Link,highest:u64,bits:u64,now:u64) {
+    if highest > l.seq { return }
+    let left:Vec<Track> = []
+    for t in l.track {
+        let back = if t.seq <= highest { highest-t.seq } else { 99 }
+        if t.seq > highest || back >= 32 || (bits>>back.to_u8())&1 == 0 { if now < t.at+4000 { left.push(t) }; continue }
+        if back == 0 { l.rtt += (std.num.min<u64>(now-std.num.min<u64>(t.at,now),3000).to_f64()-l.rtt)*0.1 }
+        for j in 0..t.count {
+            for i in 0..l.sure.len() {
+                let k = t.items[j]%65536
+                if l.sure[i].id == t.items[j]/65536 && !l.sure[i].done[k] { l.sure[i].done[k] = true; l.sure[i].left -= 1 }
+            }
+        }
+    }
+    l.track = move left
+    while !l.sure.is_empty() && l.sure[0].left == 0 { let _ = l.sure.remove(0) ?? return }
+}
+
+/// Add a piece. True when the message is whole.
+priv fn fit(mut q:Part,k:u64,piece:[u8]) -> bool {
+    if q.got[k] { return false }
+    q.got[k] = true
+    q.pieces[k] = piece.to_vec()
+    q.have += 1
+    q.size += piece.len()
+    q.have == q.count
+}
+priv fn blank(id:u64,n:u64) -> Part {
+    let q = Part {id:id,count:n,have:0,size:0,pieces:[],got:Vec.filled<bool>(n,false)}
+    for _ in 0..n { q.pieces.push([]) }
+    q
+}
+priv fn whole(q:Part) -> Vec<u8> { let out:Vec<u8> = Vec.with_capacity(q.size); for p in q.pieces { for x in p { out.push(x) } }; out }
+
+priv fn loosely(mut l:Link,id:u64,k:u64,n:u64,piece:[u8]) {
+    if l.quick.len() >= 64 { return }
+    if n == 1 { l.quick.push(piece.to_vec()); return }
+    for i in 0..l.halves.len() {
+        if l.halves[i].id != id { continue }
+        if l.halves[i].count != n { return }
+        if fit(mut l.halves[i],k,piece) { l.quick.push(whole(l.halves[i])); let _ = l.halves.remove(i) ?? return }
+        return
+    }
+    if l.halves.len() == 4 { let _ = l.halves.remove(0) ?? return }
+    let q = blank(id,n)
+    let _ = fit(mut q,k,piece)
+    l.halves.push(move q)
+}
+
+priv fn surely(mut l:Link,id:u64,k:u64,n:u64,piece:[u8]) {
+    // Early messages wait, within bounds.
+    if id < l.expect || id >= l.expect+64 || n > (l.limits.message+PIECE-1)/PIECE { return }
+    let at = l.parts.len()
+    for i in 0..l.parts.len() { if l.parts[i].id == id { at = i } }
+    if at == l.parts.len() { l.parts.push(blank(id,n)) }
+    if l.parts[at].count != n || l.parts[at].got[k] { return }
+    // A sender may not make this end hold more than a few messages.
+    if l.waiting+piece.len() > l.limits.message*4 { l.closed = true; return }
+    l.waiting += piece.len()
+    let _ = fit(mut l.parts[at],k,piece)
+    let more = true
+    while more {
+        more = false
+        for i in 0..l.parts.len() {
+            if l.parts[i].id != l.expect || l.parts[i].have != l.parts[i].count { continue }
+            l.waiting -= l.parts[i].size
+            l.ready.push(whole(l.parts[i]))
+            l.expect += 1
+            let _ = l.parts.remove(i) ?? return
+            more = true
+            break
+        }
+    }
+}
+
+// ---- Making keys
+
+priv fn digest(label:str,a:[u8],b:[u8],c:[u8]) -> [u8;32] {
+    let h = std.hash.Blake3.new()
+    h.update(label)
+    h.update(a)
+    h.update(b)
+    h.update(c)
+    h.finish()
+}
+priv fn four(x:u32) -> [u8;4] { [(x&255).to_u8(),((x>>8)&255).to_u8(),((x>>16)&255).to_u8(),(x>>24).to_u8()] }
+priv fn key_at(raw:[u8],at:u64) -> [u8;32] { let k:[u8;32] = [0;32]; for i in 0u64..32 { k[i] = raw[at+i] }; k }
+
+/// Both directions get their own key, bound to the whole handshake.
+priv fn keys(shared:[u8;32],transcript:[u8;32]) -> Option<([u8;32],[u8;32])> {
+    let any = 0u8
+    for x in shared { any = any|x }
+    // A zero result means the other side sent a useless point.
+    if any == 0 { return .None }
+    let prk = std.crypto.hkdf_sha256_extract(transcript,shared)
+    let both = std.crypto.hkdf_sha256_expand(prk,"rakt link keys 1",64) ?? return .None
+    .Some((key_at(both.view_of(),0),key_at(both.view_of(),32)))
+}
+
+priv const BASE:[u8;32] = [9,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+
+/// A stream of secrets from one random seed. Old outputs cannot be found from
+/// the state that follows them.
+priv struct Well { state:[u8;32] }
+priv fn draw(mut w:Well) -> [u8;32] {
+    let out = digest("rakt draw",w.state,[],[])
+    w.state = digest("rakt next",w.state,[],[])
+    out
+}
+
+@derive(Copy,Eq)
+pub enum Stage { Greeting, Open, Lost }
+
+/// The joining side. It knows the host's public key beforehand, for example
+/// from an invitation.
+pub struct Client { pub host:[u8;32], secret:[u8;32], public_key:[u8;32], cookie:[u8;16] = [0;16], ticket:Vec<u8>, stage:Stage = .Greeting, tried:u64 = 0, started:u64, link:Link }
+
+/// The ticket travels encrypted. Give 32 fresh random bytes for every try.
+pub fn join(host:[u8;32],ticket:[u8],random:[u8;32],limits:Limits,now:u64) -> Option<Client> {
+    if ticket.is_empty() || ticket.len() > 1024 { return .None }
+    let well = Well {state:random}
+    let secret = draw(mut well)
+    let none:[u8;32] = [0;32]
+    .Some(.{host:host,secret:secret,public_key:std.crypto.x25519(secret,BASE),ticket:ticket.to_vec(),started:now,link:fresh(none,none,0,limits,now)})
+}
+pub fn stage(c:Client) -> Stage { c.stage }
+pub fn client_send(mut c:Client,bytes:[u8]) -> bool { c.stage == .Open && send(mut c.link,bytes) }
+pub fn client_tell(mut c:Client,bytes:[u8]) -> bool { c.stage == .Open && tell(mut c.link,bytes) }
+pub fn client_heard(mut c:Client) -> Option<Vec<u8>> { heard(mut c.link) }
+pub fn client_caught(mut c:Client) -> Option<Vec<u8>> { caught(mut c.link) }
+pub fn client_tally(c:Client) -> Tally { tally(c.link) }
+pub fn client_delay_ms(c:Client) -> f64 { c.link.rtt }
+
+pub fn client_flush(mut c:Client,now:u64) -> Vec<std.bytes.Bytes> {
+    if c.stage == .Greeting {
+        if now > c.started+c.link.limits.quiet_ms { c.stage = .Lost; return [] }
+        if c.tried != 0 && now < c.tried+250 { return [] }
+        c.tried = std.num.max<u64>(now,1)
+        // As long as the longest answer or longer, so a forged sender address
+        // cannot turn the host into an amplifier.
+        let b = std.bytes.Bytes.new()
+        b.push_byte(HELLO)
+        b.push_byte(VERSION)
+        b.push_bytes(c.public_key)
+        b.push_bytes(c.cookie)
+        while b.len() < TOP { b.push_byte(0) }
+        return [move b]
+    }
+    if c.stage == .Open && (c.link.closed || now > c.link.heard+c.link.limits.quiet_ms) { c.stage = .Lost }
+    if c.stage == .Lost { return [] }
+    flush(mut c.link,now)
+}
+
+/// Handle a datagram from the host. False when it was refused.
+pub fn client_take(mut c:Client,raw:[u8],now:u64) -> bool {
+    if raw.is_empty() || raw.len() > TOP { return false }
+    if raw[0] == DATA { return c.stage == .Open && take(mut c.link,raw,now) == .Good }
+    if c.stage != .Greeting { return false }
+    if raw[0] == CHALLENGE && raw.len() == 33 {
+        for i in 0u64..16 { if raw[1+i] != c.public_key[i] { return false } }
+        let same = true
+        for i in 0u64..16 { if c.cookie[i] != raw[17+i] { same = false }; c.cookie[i] = raw[17+i] }
+        if !same { c.tried = 0 }
+        return true
+    }
+    if raw[0] != ACCEPT || raw.len() != 101 { return false }
+    let id = std.bytes.load_u32_le(raw,1)
+    let theirs = key_at(raw,5)
+    let transcript = digest("rakt link 1",c.public_key,theirs,four(id))
+    if std.crypto.ed25519_verify_bytes(c.host,transcript,raw[37..101]) != .Valid { return false }
+    let (up,down) = keys(std.crypto.x25519(c.secret,theirs),transcript) ?? return false
+    c.link = fresh(up,down,id,c.link.limits,now)
+    c.secret = [0;32]
+    c.stage = .Open
+    // The first message proves to the host that this side has the keys.
+    tell(mut c.link,c.ticket.view_of())
+}
+
+pub fn client_close(mut c:Client,now:u64) -> Option<std.bytes.Bytes> { if c.stage != .Open { return .None }; c.stage = .Lost; goodbye(mut c.link,now) }
+priv fn goodbye(mut l:Link,now:u64) -> Option<std.bytes.Bytes> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(l.highest.to_u32())
+    b.push_u32_le((l.seen[0]&0xffffffff).to_u32())
+    b.push_byte(3)
+    let out = seal(mut l,b.view_of(),now) ?? return .None
+    l.closed = true
+    .Some(move out)
+}
+
+@derive(Copy,Eq)
+priv enum Door { Half, Knocking, Admitted }
+priv struct Seat { serial:u64, address:Address, door:Door, hello:[u8;32], accept:Vec<u8>, since:u64, link:Link }
+
+/// The side that owns the game. It holds its signing seed and all links.
+pub struct Host { identity:[u8;32], well:Well, cookie_key:[u8;32], limits:Limits, seats:Vec<Seat>, serial:u64 = 0, challenges:Bucket, accepts:Bucket, strangers:Bucket, tally:Tally = .{} }
+
+pub enum Event {
+    /// Someone proved an address and sent a ticket. Answer with admit or refuse.
+    Knock { link:u64, ticket:Vec<u8> },
+    Gone { link:u64 },
+}
+
+pub fn host(identity:[u8;32],random:[u8;32],limits:Limits,now:u64) -> Option<Host> {
+    if limits.links == 0 || limits.links > 1024 || limits.message == 0 || limits.message > 1048576 || limits.quiet_ms < 500 { return .None }
+    let well = Well {state:random}
+    let cookie = draw(mut well)
+    .Some(.{identity:identity,well:move well,cookie_key:cookie,limits:limits,seats:[],challenges:.{left:limits.challenges_s.to_f64(),at:now},accepts:.{left:limits.accepts_s.to_f64(),at:now},strangers:.{left:limits.strangers_s.to_f64(),at:now}})
+}
+/// Give this to players. It is not secret.
+pub fn public_key(identity:[u8;32]) -> [u8;32] { std.crypto.ed25519_public(identity) }
+pub fn host_tally(h:Host) -> Tally { .{received:h.tally.received,accepted:h.tally.accepted,malformed:h.tally.malformed,forged:h.tally.forged,replayed:h.tally.replayed,limited:h.tally.limited,sent:h.tally.sent,sent_bytes:h.tally.sent_bytes} }
+
+priv fn seat(h:Host,link:u64) -> Option<u64> { for i in 0..h.seats.len() { if h.seats[i].serial == link { return .Some(i) } }; .None }
+pub fn admit(mut h:Host,link:u64) -> bool { let i = seat(h,link) ?? return false; if h.seats[i].door != .Knocking { return false }; h.seats[i].door = .Admitted; true }
+pub fn refuse(mut h:Host,link:u64,now:u64) -> Option<Parcel> {
+    let i = seat(h,link) ?? return .None
+    let to = h.seats[i].address
+    let b = goodbye(mut h.seats[i].link,now)
+    let _ = h.seats.remove(i) ?? return .None
+    .Some(.{to:to,bytes:b ?? return .None})
+}
+pub fn host_send(mut h:Host,link:u64,bytes:[u8]) -> bool { let i = seat(h,link) ?? return false; h.seats[i].door == .Admitted && send(mut h.seats[i].link,bytes) }
+pub fn host_tell(mut h:Host,link:u64,bytes:[u8]) -> bool { let i = seat(h,link) ?? return false; h.seats[i].door == .Admitted && tell(mut h.seats[i].link,bytes) }
+pub fn host_heard(mut h:Host,link:u64) -> Option<Vec<u8>> { let i = seat(h,link) ?? return .None; if h.seats[i].door != .Admitted { return .None }; heard(mut h.seats[i].link) }
+pub fn host_caught(mut h:Host,link:u64) -> Option<Vec<u8>> { let i = seat(h,link) ?? return .None; if h.seats[i].door != .Admitted { return .None }; caught(mut h.seats[i].link) }
+pub fn link_tally(h:Host,link:u64) -> Option<Tally> { let i = seat(h,link) ?? return .None; .Some(tally(h.seats[i].link)) }
+pub fn link_delay_ms(h:Host,link:u64) -> Option<f64> { let i = seat(h,link) ?? return .None; .Some(h.seats[i].link.rtt) }
+
+priv fn cookie(h:Host,from:Address,key:[u8],slot:u64) -> [u8;32] {
+    let b = std.bytes.Bytes.new()
+    for v in [from.a,from.b,from.port,slot] { b.push_u64_le(v) }
+    std.crypto.hmac_sha256(h.cookie_key,digest("rakt cookie",b.view_of(),key,[]))
+}
+
+/// Handle one datagram. An answer to a greeting goes into `out`.
+pub fn host_take(mut h:Host,from:Address,raw:[u8],now:u64,mut out:Vec<Parcel>) -> Option<Event> {
+    h.tally.received += 1
+    if raw.is_empty() || raw.len() > TOP { h.tally.malformed += 1; return .None }
+    if raw[0] == DATA {
+        if raw.len() < HEAD+8+TAG { h.tally.malformed += 1; return .None }
+        let id = std.bytes.load_u32_le(raw,1)
+        let at = h.seats.len()
+        for i in 0..h.seats.len() { if h.seats[i].link.id == id { at = i } }
+        if at == h.seats.len() { h.tally.malformed += 1; return .None }
+        // A player may change address, but strangers get few guesses.
+        if h.seats[at].address != from && !spend(mut h.strangers,1.0,h.limits.strangers_s,now) { h.tally.limited += 1; return .None }
+        let newest = std.bytes.load_u32_le(raw,5).to_u64() > h.seats[at].link.highest
+        let verdict = take(mut h.seats[at].link,raw,now)
+        if verdict != .Good {
+            if verdict == .Forged { h.tally.forged += 1 } else if verdict == .Again { h.tally.replayed += 1 } else if verdict == .Limited { h.tally.limited += 1 } else { h.tally.malformed += 1 }
+            return .None
+        }
+        h.tally.accepted += 1
+        if newest { h.seats[at].address = from }
+        if h.seats[at].link.closed { let serial = h.seats[at].serial; let told = h.seats[at].door != .Half; let _ = h.seats.remove(at) ?? return .None; return if told { .Some(.Gone {link:serial}) } else { .None } }
+        if h.seats[at].door == .Half {
+            let ticket = heard(mut h.seats[at].link) ?? return .None
+            h.seats[at].door = .Knocking
+            h.seats[at].accept = []
+            return .Some(.Knock {link:h.seats[at].serial,ticket:move ticket})
+        }
+        return .None
+    }
+    if raw[0] != HELLO || raw.len() != TOP || raw[1] != VERSION { h.tally.malformed += 1; return .None }
+    let key = key_at(raw,2)
+    let slot = now/8000
+    let good = std.crypto.ct_eq(cookie(h,from,key,slot)[..16],raw[34..50]) || (slot > 0 && std.crypto.ct_eq(cookie(h,from,key,slot-1)[..16],raw[34..50]))
+    if !good {
+        // Nothing is stored for an address that has not answered yet.
+        if !spend(mut h.challenges,1.0,h.limits.challenges_s,now) { h.tally.limited += 1; return .None }
+        let b = std.bytes.Bytes.new()
+        b.push_byte(CHALLENGE)
+        b.push_bytes(key[..16])
+        b.push_bytes(cookie(h,from,key,slot)[..16])
+        h.tally.sent += 1
+        h.tally.sent_bytes += b.len()
+        out.push(.{to:from,bytes:move b})
+        return .None
+    }
+    for s in h.seats {
+        if s.hello != key { continue }
+        // The answer got lost, so repeat it.
+        if s.door == .Half { let b = std.bytes.Bytes.new(); b.push_bytes(s.accept.view_of()); h.tally.sent += 1; h.tally.sent_bytes += b.len(); out.push(.{to:from,bytes:move b}) }
+        return .None
+    }
+    if h.seats.len() >= h.limits.links || !spend(mut h.accepts,1.0,h.limits.accepts_s,now) { h.tally.limited += 1; return .None }
+    h.serial += 1
+    let secret = draw(mut h.well)
+    let mine = std.crypto.x25519(secret,BASE)
+    let id = std.bytes.load_u32_le(draw(mut h.well),0)
+    for s in h.seats { if s.link.id == id { return .None } }
+    let transcript = digest("rakt link 1",key,mine,four(id))
+    let (up,down) = keys(std.crypto.x25519(secret,key),transcript) ?? { h.tally.malformed += 1; return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(ACCEPT)
+    b.push_u32_le(id)
+    b.push_bytes(mine)
+    b.push_bytes(std.crypto.ed25519_sign_bytes(h.identity,transcript))
+    h.seats.push(.{serial:h.serial,address:from,door:.Half,hello:key,accept:b.view_of().to_vec(),since:now,link:fresh(down,up,id,h.limits,now)})
+    h.tally.sent += 1
+    h.tally.sent_bytes += b.len()
+    out.push(.{to:from,bytes:move b})
+    .None
+}
+
+/// Encrypt what is due for every player and drop those who went silent.
+pub fn host_flush(mut h:Host,now:u64,mut out:Vec<Parcel>) -> Vec<Event> {
+    let events:Vec<Event> = []
+    let i = 0u64
+    while i < h.seats.len() {
+        let half = h.seats[i].door == .Half
+        if h.seats[i].link.closed || now > h.seats[i].link.heard+h.limits.quiet_ms || (half && now > h.seats[i].since+4000) || (h.seats[i].door == .Knocking && now > h.seats[i].since+15000) {
+            let serial = h.seats[i].serial
+            let _ = h.seats.remove(i) ?? return events
+            if !half { events.push(.Gone {link:serial}) }
+            continue
+        }
+        if !half {
+            let to = h.seats[i].address
+            for b in flush(mut h.seats[i].link,now) { h.tally.sent += 1; h.tally.sent_bytes += b.len(); out.push(.{to:to,bytes:b.clone()}) }
+        }
+        i += 1
+    }
+    events
+}

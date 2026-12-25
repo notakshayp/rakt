@@ -1,0 +1,552 @@
+namespace prism
+
+/// Players on different machines roll through one physical room, push crates
+/// and shoot at each other. The host decides everything. Each player moves
+/// at once and corrects itself when the host disagrees.
+const ARENA_HALF:f64 = 18.0
+const ARENA_REACH:f64 = 16.0
+const ARENA_CRATES:u64 = 40
+const ARENA_LAG:u64 = 12
+
+priv fn arena_kinds() -> Vec<rakt.replica.Kind> {
+    let p = rakt.replica.Field {sort:.Real,low:-20.0,high:20.0,step:0.002}
+    let v = rakt.replica.Field {sort:.Real,low:-15.0,high:15.0,step:0.005,secret:true}
+    let turn = rakt.replica.Field {sort:.Turn}
+    [.{fields:[p,p,v,v,.{sort:.Whole,low:0.0,high:1000.0}],weight:3.0},.{fields:[p,.{sort:.Real,low:-1.0,high:7.0,step:0.004},p,turn]}]
+}
+/// Move, aim, the moment on the player's screen, and whom they think they hit.
+priv fn arena_command() -> rakt.replica.Kind {
+    .{fields:[.{sort:.Whole,low:-1.0,high:1.0},.{sort:.Whole,low:-1.0,high:1.0},.{sort:.Flag},.{sort:.Real,low:-3.1416,high:3.1416,step:0.0002},.{sort:.Real,low:0.0,high:1000000.0,step:0.25},.{sort:.Whole,low:0.0,high:99.0}]}
+}
+
+/// One step of a player that touches nothing. Both sides run exactly this.
+priv fn arena_roll(mut x:f64,mut z:f64,mut vx:f64,mut vz:f64,ix:f64,iz:f64) {
+    let dt = rakt.physics.seconds()
+    vx += (ix*5.0-vx)*0.06
+    vz += (iz*5.0-vz)*0.06
+    x += vx*dt
+    z += vz*dt
+    let edge = ARENA_HALF-0.4
+    if x > edge { x = edge; vx = std.f64.min(vx,0.0) }
+    if x < -edge { x = -edge; vx = std.f64.max(vx,0.0) }
+    if z > edge { z = edge; vz = std.f64.min(vz,0.0) }
+    if z < -edge { z = -edge; vz = std.f64.max(vz,0.0) }
+}
+
+priv struct ArenaSeat { player:u64, link:u64, view:rakt.replica.View, intake:rakt.replica.Intake, going:bool, last:Vec<i64>, applied:u64, score:u64, starved:u64 }
+priv struct ArenaHost { net:rakt.netlink.Host, world:rakt.physics.World, kinds:Vec<rakt.replica.Kind>, seats:Vec<ArenaSeat>, tick:u64 = 0, trail:rakt.replica.Trail, shots:u64 = 0, agreed:u64 = 0, agreed_now:u64 = 0, claimed:u64 = 0, joins:u64 = 0, bad:u64 = 0, stepping_ns:u64 = 0, waits:Vec<u64> = [] }
+
+priv fn arena_seed(x:u8) -> [u8;32] { let k:[u8;32] = [0;32]; for i in 0u64..32 { k[i] = ((x.to_u64()*41+i*29)%251).to_u8() }; k }
+priv fn arena_hash(x:u64) -> u64 { let v = (x*2654435761+974711)%4294967296; v = (v^(v>>15))*2246822519%4294967296; (v^(v>>13))%4294967296 }
+priv fn arena_start(p:u64) -> rakt.physics.V { let a = p.to_f64()*2.4; let r = 3.5+(p%4).to_f64()*3.3; .{x:r*std.f64.cos(a),y:0.4,z:r*std.f64.sin(a)} }
+
+priv fn arena_open(identity:[u8;32],random:[u8;32],now:u64) -> Option<ArenaHost> {
+    let w = rakt.physics.World {}
+    let h = ARENA_HALF
+    if !rakt.physics.insert(mut w,[.{id:1000,center:.{y:-0.5},half:.{x:h+1.0,y:0.5,z:h+1.0},friction:0.8},.{id:1001,center:.{x:h+0.5,y:2.0},half:.{x:0.5,y:2.0,z:h+1.0}},.{id:1002,center:.{x:-h-0.5,y:2.0},half:.{x:0.5,y:2.0,z:h+1.0}},
+        .{id:1003,center:.{y:2.0,z:h+0.5},half:.{x:h+1.0,y:2.0,z:0.5}},.{id:1004,center:.{y:2.0,z:-h-0.5},half:.{x:h+1.0,y:2.0,z:0.5}}]) { return .None }
+    let s = rakt.physics.box(mut w,.{x:0.4,y:0.4,z:0.4}) ?? return .None
+    for i in 0..ARENA_CRATES {
+        // Small stacks on a loose grid.
+        let k = i/2
+        if !rakt.physics.insert(mut w,[.{id:100+i,center:.{x:((k%5).to_f64()-2.0)*5.2+1.3,y:0.4+(i%2).to_f64()*0.8,z:((k/5).to_f64()-1.5)*6.5},shape:s.id,inverse_mass:1.0/12.0,friction:0.6}]) { return .None }
+    }
+    let net = rakt.netlink.host(identity,random,.{links:20},now) ?? return .None
+    .Some(.{net:move net,world:move w,kinds:arena_kinds(),seats:[],trail:rakt.replica.trail(60)})
+}
+
+/// One 120th of a second at the host: read, move, answer.
+priv fn arena_host(mut h:ArenaHost,now:u64,inbox:[(rakt.netlink.Address,std.bytes.Bytes)]) -> Option<Vec<rakt.netlink.Parcel>> needs { std.sys.Clock } {
+    let out:Vec<rakt.netlink.Parcel> = []
+    h.tick += 1
+    for (from,b) in inbox {
+        let e = rakt.netlink.host_take(mut h.net,from,b.view_of(),now,mut out) ?? continue
+        if e is .Knock {link,ticket} { arena_knock(mut h,link,ticket.view_of(),now,mut out) }
+        if e is .Gone {link} { arena_gone(mut h,link) }
+    }
+    for i in 0..h.seats.len() {
+        while rakt.netlink.host_caught(mut h.net,h.seats[i].link) is .Some(raw) {
+            let q = rakt.replica.accept(mut h.seats[i].intake,raw.view_of()) ?? { h.bad += 1; continue }
+            rakt.replica.confirm(mut h.seats[i].view,q.0,q.1)
+        }
+        // Commands run at 60 a second for everyone, however many arrive.
+        if h.tick%2 == 1 {
+            let n = rakt.replica.queued(h.seats[i].intake)
+            if n >= 3 { h.seats[i].going = true }
+            if h.seats[i].going {
+                if n == 0 { h.seats[i].going = false; h.seats[i].starved += 1; h.seats[i].last[2] = 0 }
+                else { arena_use(mut h,i); if n > 7 && h.seats[i].starved > 0 { h.seats[i].starved -= 1; arena_use(mut h,i) } }
+            }
+        }
+        let b = rakt.physics.body(h.world,h.seats[i].player) ?? return .None
+        let c = arena_command()
+        // The same easing the player predicts with, as a push on the body.
+        let ix = if h.seats[i].going { rakt.replica.unpack(c.fields[0],h.seats[i].last[0]) } else { 0.0 }
+        let iz = if h.seats[i].going { rakt.replica.unpack(c.fields[1],h.seats[i].last[1]) } else { 0.0 }
+        let mass = 1.0/b.inverse_mass
+        if !rakt.physics.impulse(mut h.world,b.id,.{x:(ix*5.0-b.velocity.x)*0.06*mass,z:(iz*5.0-b.velocity.z)*0.06*mass},.{}) { return .None }
+    }
+    let start = std.sys.Clock.now()
+    if !rakt.physics.step(mut h.world,.{y:-9.81}).is_empty() { return .None }
+    h.stepping_ns = std.sys.Clock.now()-start
+    let places:Vec<(u64,rakt.spatial.Point)> = []
+    let ids:Vec<u64> = []
+    for s in h.seats { ids.push(s.player) }
+    ids.sort()
+    for id in ids { let b = rakt.physics.body(h.world,id) ?? return .None; places.push((id,rakt.spatial.v(b.center.x,0.0,b.center.z))) }
+    let _ = rakt.replica.remember(mut h.trail,h.tick,places.view_of())
+    if h.tick%4 == 0 {
+        let things = arena_things(h) ?? return .None
+        for i in 0..h.seats.len() {
+            let b = rakt.physics.body(h.world,h.seats[i].player) ?? return .None
+            let (raw,_) = rakt.replica.publish(mut h.seats[i].view,h.kinds.view_of(),things.view_of(),h.tick,h.seats[i].applied,.{focus:rakt.spatial.v(b.center.x,0.0,b.center.z),reach:ARENA_REACH,bytes:900}) ?? return .None
+            let _ = rakt.netlink.host_send(mut h.net,h.seats[i].link,raw.view_of())
+        }
+        for e in rakt.netlink.host_flush(mut h.net,now,mut out) { if e is .Gone {link} { arena_gone(mut h,link) } }
+    }
+    .Some(move out)
+}
+
+priv fn arena_knock(mut h:ArenaHost,link:u64,ticket:[u8],now:u64,mut out:Vec<rakt.netlink.Parcel>) {
+    // The ticket names a player. A real game asks its own service here.
+    let player = if ticket.len() == 9 && ticket[0] == 112 { std.bytes.load_u64_le(ticket,1) } else { 0 }
+    if player == 0 || player > 16 { if rakt.netlink.refuse(mut h.net,link,now) is .Some(p) { out.push(move p) }; return }
+    for i in 0..h.seats.len() {
+        if h.seats[i].player != player { continue }
+        // The same player came back. Close the old link and keep the body.
+        if rakt.netlink.refuse(mut h.net,h.seats[i].link,now) is .Some(p) { out.push(move p) }
+        let score = h.seats[i].score
+        h.seats[i] = .{player:player,link:link,view:rakt.replica.view(player),intake:rakt.replica.intake(arena_command()),going:false,last:[1,1,0,0,0,0],applied:0,score:score,starved:0}
+        let _ = rakt.netlink.admit(mut h.net,link)
+        let _ = rakt.netlink.host_tell(mut h.net,link,"welcome back, player $player")
+        h.joins += 1
+        return
+    }
+    if !rakt.physics.insert(mut h.world,[.{id:player,center:arena_start(player),radius:0.4,inverse_mass:1.0/30.0,friction:0.0}]) { return }
+    h.seats.push(.{player:player,link:link,view:rakt.replica.view(player),intake:rakt.replica.intake(arena_command()),going:false,last:[1,1,0,0,0,0],applied:0,score:0,starved:0})
+    let _ = rakt.netlink.admit(mut h.net,link)
+    let _ = rakt.netlink.host_tell(mut h.net,link,"welcome to the arena, player $player")
+    h.joins += 1
+}
+priv fn arena_gone(mut h:ArenaHost,link:u64) {
+    for i in 0..h.seats.len() { if h.seats[i].link == link { let _ = rakt.physics.remove(mut h.world,h.seats[i].player); let _ = h.seats.remove(i) ?? return; return } }
+}
+
+priv fn arena_use(mut h:ArenaHost,i:u64) {
+    let (id,v) = rakt.replica.take(mut h.seats[i].intake) ?? return
+    h.seats[i].applied = id
+    let c = arena_command()
+    if v[2] == 1 {
+        let b = rakt.physics.body(h.world,h.seats[i].player) ?? return
+        let from = rakt.spatial.v(b.center.x,0.0,b.center.z)
+        let aim = rakt.replica.unpack(c.fields[3],v[3])
+        let way = rakt.spatial.v(std.f64.sin(aim),0.0,std.f64.cos(aim))
+        let seen = rakt.replica.unpack(c.fields[4],v[4])
+        h.shots += 1
+        let then = if rakt.replica.shoot(h.trail,std.f64.min(seen,(h.tick-1).to_f64()),from,way,14.0,0.45,h.seats[i].player) is .Some(q) { q.id } else { 0 }
+        let today = if rakt.replica.shoot(h.trail,(h.tick-1).to_f64(),from,way,14.0,0.45,h.seats[i].player) is .Some(q) { q.id } else { 0 }
+        // The claim is only for this report. It never decides a hit.
+        if v[5] > 0 { h.claimed += 1; if then == v[5].to_u64() { h.agreed += 1 }; if today == v[5].to_u64() { h.agreed_now += 1 } }
+        if then != 0 { h.seats[i].score += 1 }
+    }
+    h.seats[i].last = move v
+}
+
+priv fn arena_things(h:ArenaHost) -> Option<Vec<rakt.replica.Thing>> {
+    let out:Vec<rakt.replica.Thing> = []
+    let order:Vec<(u64,u64)> = []
+    for i in 0..h.seats.len() { order.push((h.seats[i].player,i)) }
+    order.sort()
+    let f = h.kinds
+    for q in order {
+        let b = rakt.physics.body(h.world,q.0) ?? return .None
+        out.push(.{id:q.0,kind:0,owner:q.0,place:rakt.spatial.v(b.center.x,0.0,b.center.z),values:[rakt.replica.pack(f[0].fields[0],b.center.x),rakt.replica.pack(f[0].fields[1],b.center.z),rakt.replica.pack(f[0].fields[2],b.velocity.x),rakt.replica.pack(f[0].fields[3],b.velocity.z),std.num.min<u64>(h.seats[q.1].score,1000).to_i64()]})
+    }
+    for i in 0..ARENA_CRATES {
+        let b = rakt.physics.body(h.world,100+i) ?? return .None
+        out.push(.{id:100+i,kind:1,place:rakt.spatial.v(b.center.x,0.0,b.center.z),values:[rakt.replica.pack(f[1].fields[0],b.center.x),rakt.replica.pack(f[1].fields[1],b.center.y),rakt.replica.pack(f[1].fields[2],b.center.z),rakt.replica.pack_turn(.{x:b.rotation.axis.x,y:b.rotation.axis.y,z:b.rotation.axis.z,w:b.rotation.scalar})]})
+    }
+    .Some(move out)
+}
+
+/// A player's side. Here a small program holds the controls.
+priv struct ArenaBot { player:u64, net:rakt.netlink.Client, mirror:rakt.replica.Mirror, orders:rakt.replica.Orders, x:f64, z:f64, vx:f64, vz:f64, ready:bool, last:u64, screen:f64, tick:u64, fixes:Vec<f64>, response:Vec<u64>, born:Vec<(u64,u64)>, greeting:str, rejected:u64, quiet:bool }
+
+priv fn arena_join(player:u64,host:[u8;32],random:[u8;32],now:u64) -> Option<ArenaBot> {
+    let ticket:Vec<u8> = [112]
+    for i in 0u64..8 { ticket.push(((player>>(i*8).to_u8())&255).to_u8()) }
+    let net = rakt.netlink.join(host,ticket.view_of(),random,.{},now) ?? return .None
+    .Some(.{player:player,net:move net,mirror:rakt.replica.mirror(arena_kinds()) ?? return .None,orders:rakt.replica.orders(arena_command()) ?? return .None,x:0.0,z:0.0,vx:0.0,vz:0.0,ready:false,last:0,screen:0.0,tick:0,fixes:[],response:[],born:[],greeting:"",rejected:0,quiet:false})
+}
+
+priv fn arena_bot(mut b:ArenaBot,now:u64,inbox:[std.bytes.Bytes]) -> Option<Vec<std.bytes.Bytes>> {
+    b.tick += 1
+    for raw in inbox { let _ = rakt.netlink.client_take(mut b.net,raw.view_of(),now) }
+    while rakt.netlink.client_heard(mut b.net) is .Some(m) { b.greeting = std.text.from_utf8(m) ?? "" }
+    let kinds = arena_kinds()
+    while rakt.netlink.client_caught(mut b.net) is .Some(raw) {
+        if !rakt.replica.apply(mut b.mirror,raw.view_of()) { b.rejected += 1; continue }
+        let me = rakt.replica.read(b.mirror,b.player) ?? continue
+        let done = rakt.replica.applied(b.mirror)
+        rakt.replica.settled(mut b.orders,done)
+        while !b.born.is_empty() && b.born[0].0 <= done { let q = b.born.remove(0) ?? return .None; if q.0 == done { b.response.push(now-q.1) } }
+        // Start from the host's word and replay what it has not used yet.
+        let x = rakt.replica.unpack(kinds[0].fields[0],me[0])
+        let z = rakt.replica.unpack(kinds[0].fields[1],me[1])
+        let vx = rakt.replica.unpack(kinds[0].fields[2],me[2])
+        let vz = rakt.replica.unpack(kinds[0].fields[3],me[3])
+        // The state comes after the second half of an odd or even tick pair.
+        let list = rakt.replica.unsettled(b.orders)
+        for v in list { for _ in 0u64..2 { arena_roll(mut x,mut z,mut vx,mut vz,v[0].to_f64()-1.0,v[1].to_f64()-1.0) } }
+        if b.ready { b.fixes.push(std.f64.sqrt((x-b.x)*(x-b.x)+(z-b.z)*(z-b.z))) }
+        if !b.ready { b.screen = rakt.replica.latest_tick(b.mirror).to_f64()-ARENA_LAG.to_f64() }
+        b.x = x
+        b.z = z
+        b.vx = vx
+        b.vz = vz
+        b.ready = true
+    }
+    if b.ready {
+        // The screen shows others a little in the past, at a steady pace.
+        let goal = rakt.replica.latest_tick(b.mirror).to_f64()-ARENA_LAG.to_f64()
+        b.screen += 1.0+std.num.clamp<f64>((goal-b.screen)*0.01,-0.2,0.2)
+    }
+    if b.ready && b.tick%2 == 1 && !b.quiet {
+        let v = arena_choice(b,kinds.view_of())
+        if rakt.replica.order(mut b.orders,v.view_of()) is .Some(id) {
+            b.born.push((id,now))
+            for _ in 0u64..2 { arena_roll(mut b.x,mut b.z,mut b.vx,mut b.vz,v[0].to_f64()-1.0,v[1].to_f64()-1.0) }
+        }
+    }
+    if b.tick%4 == 0 && b.ready { let _ = rakt.netlink.client_send(mut b.net,rakt.replica.order_message(b.orders,rakt.replica.receipt(b.mirror),10).view_of()) }
+    if b.tick%4 != 0 { return .Some([]) }
+    .Some(rakt.netlink.client_flush(mut b.net,now))
+}
+
+/// Wander toward crates, and now and then shoot whoever is on the screen.
+priv fn arena_choice(b:ArenaBot,kinds:[rakt.replica.Kind]) -> Vec<i64> {
+    let c = arena_command()
+    let turn = arena_hash(b.player*7919+b.tick/84)
+    let v:Vec<i64> = [(turn%3).to_i64(),((turn>>8)%3).to_i64(),0,rakt.replica.pack(c.fields[3],0.0),rakt.replica.pack(c.fields[4],b.screen),0]
+    if b.tick%48 != (b.player*6+1)%48 || b.screen < 1.0 { return v }
+    let best = 13.0
+    let places = rakt.replica.trail(1)
+    let seen:Vec<(u64,rakt.spatial.Point)> = []
+    let aim = 0.0
+    let any = false
+    for id in rakt.replica.everyone(b.mirror) {
+        if id > 16 || id == b.player { continue }
+        let s = rakt.replica.sample(b.mirror,id,b.screen,4) ?? continue
+        seen.push((id,rakt.spatial.v(s.reals[0],0.0,s.reals[1])))
+        let dx = s.reals[0]-b.x
+        let dz = s.reals[1]-b.z
+        let far = std.f64.sqrt(dx*dx+dz*dz)
+        if far < best && far > 1.0 { best = far; aim = std.f64.atan2(dx,dz); any = true }
+    }
+    if !any { return v }
+    let _ = rakt.replica.remember(mut places,1,seen.view_of())
+    v[2] = 1
+    v[3] = rakt.replica.pack(c.fields[3],aim)
+    let way = rakt.spatial.v(std.f64.sin(aim),0.0,std.f64.cos(aim))
+    if rakt.replica.shoot(places,1.0,rakt.spatial.v(b.x,0.0,b.z),way,14.0,0.45,b.player) is .Some(q) { v[5] = q.id.to_i64() }
+    v
+}
+
+// ---- A bad network between them
+
+priv struct ArenaMail { due:u64, serial:u64, up:bool, who:u64, bytes:std.bytes.Bytes }
+@derive(Copy,std.Json)
+priv struct ArenaWeather { loss_pct:u64, delay_ms:u64, jitter_ms:u64, twice_pct:u64, broken_pct:u64 }
+
+@derive(std.Json)
+priv struct ArenaRow { players:u64, weather:ArenaWeather, ticks:u64, joins:u64, down_bytes_s:f64, up_bytes_s:f64, fix_p50_m:f64, fix_p95_m:f64, fix_max_m:f64, fix_over_2cm_pct:f64, confirm_p50_ms:u64, confirm_p95_ms:u64, shots:u64, claimed:u64, agreed_pct:f64, agreed_without_pct:f64, forged:u64, replayed:u64, malformed:u64, refused_states:u64, bad_commands:u64, net_p50_ns:u64, net_p95_ns:u64, physics_p50_ns:u64, mismatches:u64, things_compared:u64, greeted:u64, back_after_ms:u64 }
+
+priv fn arena_run(players:u64,ticks:u64,w:ArenaWeather,pictures:bool) -> Option<ArenaRow> needs { std.sys.Clock,std.sys.Fs } {
+    let host = arena_open(arena_seed(3),arena_seed(4),1000) ?? return .None
+    let key = rakt.netlink.public_key(arena_seed(3))
+    let bots:Vec<ArenaBot> = []
+    for i in 0..players { bots.push(arena_join(i+1,key,arena_seed((i+10).to_u8()),1000) ?? return .None) }
+    let mail:Vec<ArenaMail> = []
+    let serial = 0u64
+    let noise = 4242u64+players
+    let up_bytes = 0u64
+    let down_bytes = 0u64
+    let net:Vec<u64> = []
+    let steps:Vec<u64> = []
+    let doors:Vec<u64> = []
+    for i in 0..players { doors.push(5000+i) }
+    let fixes:Vec<f64> = []
+    let response:Vec<u64> = []
+    let back = 0u64
+    let greeted = 0u64
+    // The last three seconds are calm, so both sides can be compared.
+    let calm = ticks-360
+    for t in 1..ticks+1 {
+        let now = 1000+t*1000/120
+        if t == calm { for i in 0..bots.len() { bots[i].quiet = true } }
+        // One player's connection dies without a word, and they come back.
+        let away = players > 1 && t >= calm/2 && t < calm/2+120
+        if t == calm/2+120 && players > 1 {
+            for x in bots[1].fixes { fixes.push(x) }
+            for x in bots[1].response { response.push(x) }
+            bots[1] = arena_join(2,key,arena_seed(77),now) ?? return .None
+            doors[1] = 7001
+        }
+        let inbox:Vec<(rakt.netlink.Address,std.bytes.Bytes)> = []
+        let post:Vec<Vec<std.bytes.Bytes>> = []
+        for _ in 0..players { post.push([]) }
+        let wait:Vec<ArenaMail> = []
+        for m in mail {
+            if m.due > now { wait.push(.{due:m.due,serial:m.serial,up:m.up,who:m.who,bytes:m.bytes.clone()}); continue }
+            if m.up { inbox.push((.{b:0x0a000001+m.who,port:doors[m.who]},m.bytes.clone())) } else { post[m.who].push(m.bytes.clone()) }
+        }
+        mail = move wait
+        let fresh:Vec<ArenaMail> = []
+        let start = std.sys.Clock.now()
+        let list1 = arena_host(mut host,now,inbox.view_of()) ?? return .None
+        for p in list1 {
+            let who = p.to.b-0x0a000001
+            if who >= players || p.to.port != doors[who] { continue }
+            down_bytes += p.bytes.len()+28
+            fresh.push(.{due:0,serial:0,up:false,who:who,bytes:p.bytes.clone()})
+        }
+        net.push(std.sys.Clock.now()-start-host.stepping_ns)
+        steps.push(host.stepping_ns)
+        for i in 0..players {
+            if away && i == 1 { continue }
+            let list2 = arena_bot(mut bots[i],now,post[i].view_of()) ?? return .None
+            for b in list2 { up_bytes += b.len()+28; fresh.push(.{due:0,serial:0,up:true,who:i,bytes:b.clone()}) }
+        }
+        if players > 1 && back == 0 && t > calm/2+120 && bots[1].ready { back = (t-calm/2-120)*1000/120 }
+        for m in fresh {
+            for copy in 0u64..2 {
+                serial += 1
+                noise = arena_hash(noise+serial)
+                let calmed = t >= calm
+                if !calmed && copy == 0 && noise%100 < w.loss_pct { continue }
+                if copy == 1 && (noise>>7)%100 >= w.twice_pct { break }
+                let b = m.bytes.clone()
+                // Someone on the way changes or cuts a copy.
+                if !calmed && copy == 1 && (noise>>14)%100 < 50 { let raw = b.view_of().to_vec(); let at = (noise>>4)%raw.len(); raw[at] = raw[at]^((noise>>9)%255+1).to_u8(); b = std.bytes.Bytes.new(); b.push_bytes(if noise%3 == 0 { raw.view_of()[..at] } else { raw.view_of() }) }
+                mail.push(.{due:now+w.delay_ms+(noise>>16)%(w.jitter_ms+1),serial:serial,up:m.up,who:m.who,bytes:move b})
+            }
+        }
+        // A stranger sends rubbish that looks a little like the protocol.
+        if (arena_hash(t)%100) < w.broken_pct {
+            let raw:Vec<u8> = [(arena_hash(t+7)%5).to_u8()]
+            for i in 0..arena_hash(t+9)%700 { raw.push((arena_hash(t*31+i)%256).to_u8()) }
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(raw.view_of())
+            serial += 1
+            mail.push(.{due:now+5,serial:serial,up:true,who:arena_hash(t+3)%players,bytes:move b})
+        }
+        if pictures && t == calm-240 {
+            std.sys.Fs.write_atomic("prism-results/arena/view-1.png",rakt.spatial.png(arena_picture(host,bots[0],false) ?? return .None)) ?? return .None
+            std.sys.Fs.write_atomic("prism-results/arena/view-2.png",rakt.spatial.png(arena_picture(host,bots[0],true) ?? return .None)) ?? return .None
+        }
+    }
+    let r = ArenaRow {players:players,weather:w,ticks:ticks,joins:host.joins,down_bytes_s:0.0,up_bytes_s:0.0,fix_p50_m:0.0,fix_p95_m:0.0,fix_max_m:0.0,fix_over_2cm_pct:0.0,confirm_p50_ms:0,confirm_p95_ms:0,shots:host.shots,claimed:host.claimed,agreed_pct:0.0,agreed_without_pct:0.0,forged:0,replayed:0,malformed:0,refused_states:0,bad_commands:host.bad,net_p50_ns:0,net_p95_ns:0,physics_p50_ns:0,mismatches:0,things_compared:0,greeted:0,back_after_ms:back}
+    let seconds = ticks.to_f64()/120.0*players.to_f64()
+    r.down_bytes_s = down_bytes.to_f64()/seconds
+    r.up_bytes_s = up_bytes.to_f64()/seconds
+    let things = arena_things(host) ?? return .None
+    for b in bots {
+        for x in b.fixes { fixes.push(x) }
+        for x in b.response { response.push(x) }
+        r.refused_states += b.rejected
+        if b.greeting.starts_with("welcome") { r.greeted += 1 }
+        let me = rakt.physics.body(host.world,b.player) ?? return .None
+        for q in things {
+            let d = rakt.spatial.minus(q.place,rakt.spatial.v(me.center.x,0.0,me.center.z))
+            if std.f64.sqrt(rakt.spatial.dot(d,d)) > ARENA_REACH*0.98 { continue }
+            r.things_compared += 1
+            let got = rakt.replica.read(b.mirror,q.id) ?? { r.mismatches += 1; continue }
+            for i in 0..got.len() { if q.kind == 0 && q.id != b.player && (i == 2 || i == 3) { if got[i] != 0 { r.mismatches += 1 } } else if got[i] != q.values[i] { r.mismatches += 1; break } }
+        }
+    }
+    let c = rakt.netlink.host_tally(host.net)
+    r.forged = c.forged
+    r.replayed = c.replayed
+    r.malformed = c.malformed
+    fixes.sort()
+    response.sort()
+    net.sort()
+    steps.sort()
+    if fixes.len() < 100 || response.len() < 100 { return .None }
+    r.fix_p50_m = fixes[fixes.len()/2]
+    r.fix_p95_m = fixes[fixes.len()*95/100]
+    r.fix_max_m = fixes[fixes.len()-1]
+    let over = 0u64
+    for x in fixes { if x > 0.02 { over += 1 } }
+    r.fix_over_2cm_pct = over.to_f64()*100.0/fixes.len().to_f64()
+    r.confirm_p50_ms = response[response.len()/2]
+    r.confirm_p95_ms = response[response.len()*95/100]
+    r.net_p50_ns = net[net.len()/2]
+    r.net_p95_ns = net[net.len()*95/100]
+    r.physics_p50_ns = steps[steps.len()/2]
+    if host.claimed > 0 { r.agreed_pct = host.agreed.to_f64()*100.0/host.claimed.to_f64(); r.agreed_without_pct = host.agreed_now.to_f64()*100.0/host.claimed.to_f64() }
+    .Some(r)
+}
+
+/// The room from above: the host's truth, or what one player has been told.
+priv fn arena_picture(h:ArenaHost,b:ArenaBot,mirror:bool) -> Option<rakt.spatial.View> {
+    let f = rakt.spatial.scaled(.{eye:rakt.spatial.v(0.0,27.0,-20.0),yaw:0.0,pitch:-0.95,focal_px:190.0},2)
+    for i in 0..f.canvas.rgb.len() { f.canvas.rgb[i] = 0x1b2230 }
+    for x in 0u64..18 { for z in 0u64..18 {
+        let u = x.to_f64()*2.0-18.0
+        let v = z.to_f64()*2.0-18.0
+        let d = std.f64.sqrt((u+1.0-b.x)*(u+1.0-b.x)+(v+1.0-b.z)*(v+1.0-b.z))
+        let k = (if (x+z)%2 == 0 { 0.62 } else { 0.56 })*(if mirror && d > ARENA_REACH { 0.35 } else { 1.0 })
+        trip_face(mut f,rakt.spatial.v(u,0.0,v),rakt.spatial.v(u+2.0,0.0,v),rakt.spatial.v(u+2.0,0.0,v+2.0),rakt.spatial.v(k,k,k*1.04),1)
+        trip_face(mut f,rakt.spatial.v(u,0.0,v),rakt.spatial.v(u+2.0,0.0,v+2.0),rakt.spatial.v(u,0.0,v+2.0),rakt.spatial.v(k,k,k*1.04),1)
+    } }
+    for i in 0..ARENA_CRATES {
+        let q = rakt.physics.body(h.world,100+i) ?? return .None
+        let place = q.center
+        let turn = q.rotation
+        if mirror { let s = rakt.replica.sample(b.mirror,100+i,b.screen,4) ?? continue; place = .{x:s.reals[0],y:s.reals[1],z:s.reals[2]}; let t = s.turns[3]; turn = .{scalar:t.w,axis:.{x:t.x,y:t.y,z:t.z}} }
+        trip_box(mut f,place,turn,.{x:0.4,y:0.4,z:0.4},rakt.spatial.v(0.78,0.52,0.28),2)
+    }
+    for s in h.seats {
+        let q = rakt.physics.body(h.world,s.player) ?? return .None
+        let place = q.center
+        if mirror { if s.player == b.player { place = .{x:b.x,y:0.4,z:b.z} } else { let m = rakt.replica.sample(b.mirror,s.player,b.screen,4) ?? continue; place = .{x:m.reals[0],y:0.4,z:m.reals[1]} } }
+        let a = s.player.to_f64()*0.9
+        let ink = if s.player == b.player { rakt.spatial.v(1.0,0.95,0.35) } else { rakt.spatial.v(0.45+0.35*std.f64.sin(a),0.55+0.3*std.f64.sin(a+2.1),0.6+0.35*std.f64.sin(a+4.2)) }
+        for ring in 0u64..4 { for k in 0u64..12 {
+            let at = [ring.to_f64()*0.7854-1.5708,(ring+1).to_f64()*0.7854-1.5708]
+            let go = [k.to_f64()*0.5236,(k+1).to_f64()*0.5236]
+            let p:Vec<rakt.spatial.Point> = []
+            for m in [(0u64,0u64),(0,1),(1,1),(1,0)] { p.push(rakt.spatial.v(place.x+0.5*std.f64.cos(at[m.0])*std.f64.cos(go[m.1]),0.5+0.5*std.f64.sin(at[m.0]),place.z+0.5*std.f64.cos(at[m.0])*std.f64.sin(go[m.1]))) }
+            trip_face(mut f,p[0],p[1],p[2],ink,3)
+            trip_face(mut f,p[0],p[2],p[3],ink,3)
+        } }
+    }
+    .Some(move f)
+}
+
+// ---- Real sockets
+
+@derive(std.Json)
+priv struct ArenaWire { ok:bool, seconds:f64, joined:u64, states:u64, bytes:u64, confirm_p50_ms:u64, mismatches:u64 }
+
+/// Two players and a host in one program, but every byte passes through the
+/// computer's own network.
+priv fn arena_loopback() -> Option<ArenaWire> needs { std.sys.Net,std.sys.Clock,std.sys.Random } {
+    let a = rakt.netlink.open_port(0,false) ?? return .None
+    let b = rakt.netlink.open_port(0,false) ?? { rakt.netlink.close_port(move a); return .None }
+    let c = rakt.netlink.open_port(0,false) ?? { rakt.netlink.close_port(move a); rakt.netlink.close_port(move b); return .None }
+    let r = arena_wired(a,b,c)
+    rakt.netlink.close_port(move a)
+    rakt.netlink.close_port(move b)
+    rakt.netlink.close_port(move c)
+    r
+}
+priv fn arena_wired(port:rakt.netlink.Port,first:rakt.netlink.Port,second:rakt.netlink.Port) -> Option<ArenaWire> needs { std.sys.Net,std.sys.Clock,std.sys.Random } {
+    let seed = arena_random() ?? return .None
+    let identity = arena_random() ?? return .None
+    let to = rakt.netlink.Address {b:0x7f000001,port:rakt.netlink.port_number(port) ?? return .None}
+    let start = std.sys.Clock.now()
+    let host = arena_open(identity,seed,1000) ?? return .None
+    let bots:Vec<ArenaBot> = []
+    for i in 0u64..2 { bots.push(arena_join(i+1,rakt.netlink.public_key(identity),arena_random() ?? return .None,1000) ?? return .None) }
+    let r = ArenaWire {ok:false,seconds:0.0,joined:0,states:0,bytes:0,confirm_p50_ms:0,mismatches:0}
+    for t in 1u64..361 {
+        while std.sys.Clock.now()-start < t*8333333 { std.sys.Clock.sleep(std.time.millis(1)) }
+        let now = 1000+(std.sys.Clock.now()-start)/1000000
+        if t == 300 { for i in 0u64..2 { bots[i].quiet = true } }
+        let inbox:Vec<(rakt.netlink.Address,std.bytes.Bytes)> = []
+        while inbox.len() < 200 { let q = rakt.netlink.receive(port) ?? break; inbox.push(move q) }
+        let list3 = arena_host(mut host,now,inbox.view_of()) ?? return .None
+        for p in list3 { r.bytes += p.bytes.len(); let _ = rakt.netlink.post(port,p.to,p.bytes.view_of()) }
+        for i in 0u64..2 {
+            let post:Vec<std.bytes.Bytes> = []
+            while post.len() < 200 { let (_,b) = (if i == 0 { rakt.netlink.receive(first) } else { rakt.netlink.receive(second) }) ?? break; post.push(move b) }
+            let list4 = arena_bot(mut bots[i],now,post.view_of()) ?? return .None
+            for b in list4 { r.bytes += b.len(); let _ = if i == 0 { rakt.netlink.post(first,to,b.view_of()) } else { rakt.netlink.post(second,to,b.view_of()) } }
+        }
+    }
+    r.seconds = (std.sys.Clock.now()-start).to_f64()/1.0e9
+    let response:Vec<u64> = []
+    let things = arena_things(host) ?? return .None
+    for b in bots {
+        if b.ready && b.greeting.starts_with("welcome") { r.joined += 1 }
+        r.states += b.fixes.len()
+        for x in b.response { response.push(x) }
+        let mine = rakt.replica.read(b.mirror,b.player) ?? return .None
+        for q in things { if q.id == b.player && (mine[0] != q.values[0] || mine[1] != q.values[1]) { r.mismatches += 1 } }
+    }
+    response.sort()
+    if response.is_empty() { return .Some(r) }
+    r.confirm_p50_ms = response[response.len()/2]
+    r.ok = r.joined == 2 && r.states > 100
+    .Some(r)
+}
+/// Host the room for players on other computers.
+pub fn arena_serve(port:u64,seconds:u64) -> str needs { std.sys.Net,std.sys.Clock,std.sys.Random,std.sys.Stdio } {
+    let p = rakt.netlink.open_port(port,true) ?? return "{\"ok\":false,\"reason\":\"port\"}"
+    let r = arena_serving(p,seconds) ?? "{\"ok\":false,\"reason\":\"stopped\"}"
+    rakt.netlink.close_port(move p)
+    r
+}
+priv fn arena_serving(p:rakt.netlink.Port,seconds:u64) -> Option<str> needs { std.sys.Net,std.sys.Clock,std.sys.Random,std.sys.Stdio } {
+    let identity = arena_random() ?? return .None
+    let host = arena_open(identity,arena_random() ?? return .None,1000) ?? return .None
+    std.sys.Stdio.write_out("key ${std.enc.hex_32(rakt.netlink.public_key(identity))}\n") ?? return .None
+    let start = std.sys.Clock.now()
+    for t in 1..seconds*120+1 {
+        while std.sys.Clock.now()-start < t*8333333 { std.sys.Clock.sleep(std.time.millis(1)) }
+        let inbox:Vec<(rakt.netlink.Address,std.bytes.Bytes)> = []
+        while inbox.len() < 400 { let q = rakt.netlink.receive(p) ?? break; inbox.push(move q) }
+        let mail = arena_host(mut host,1000+(std.sys.Clock.now()-start)/1000000,inbox.view_of()) ?? return .None
+        for m in mail { let _ = rakt.netlink.post(p,m.to,m.bytes.view_of()) }
+    }
+    .Some("{\"ok\":${if host.joins > 0 { "true" } else { "false" }},\"joins\":${host.joins},\"players\":${host.seats.len()},\"shots\":${host.shots}}")
+}
+
+/// Join a room, for example at 192.168.1.20:7777, with the key it printed.
+pub fn arena_visit(place:str,key:str,player:u64,seconds:u64) -> str needs { std.sys.Net,std.sys.Clock,std.sys.Random } {
+    let p = rakt.netlink.open_port(0,true) ?? return "{\"ok\":false,\"reason\":\"port\"}"
+    let r = arena_visiting(p,place,key,player,seconds) ?? "{\"ok\":false,\"reason\":\"address or key\"}"
+    rakt.netlink.close_port(move p)
+    r
+}
+priv fn arena_visiting(p:rakt.netlink.Port,place:str,key:str,player:u64,seconds:u64) -> Option<str> needs { std.sys.Net,std.sys.Clock,std.sys.Random } {
+    let to = rakt.netlink.address(place) ?? return .None
+    let raw = std.enc.hex_decode_vec(key) ?? return .None
+    if raw.len() != 32 { return .None }
+    let k:[u8;32] = [0;32]
+    for i in 0u64..32 { k[i] = raw[i] }
+    let b = arena_join(player,k,arena_random() ?? return .None,1000) ?? return .None
+    let start = std.sys.Clock.now()
+    for t in 1..seconds*120+1 {
+        while std.sys.Clock.now()-start < t*8333333 { std.sys.Clock.sleep(std.time.millis(1)) }
+        let post:Vec<std.bytes.Bytes> = []
+        while post.len() < 200 { let (_,m) = rakt.netlink.receive(p) ?? break; post.push(move m) }
+        let mail = arena_bot(mut b,1000+(std.sys.Clock.now()-start)/1000000,post.view_of()) ?? return .None
+        for m in mail { let _ = rakt.netlink.post(p,to,m.view_of()) }
+    }
+    if rakt.netlink.client_close(mut b.net,1000+seconds*1000) is .Some(bye) { let _ = rakt.netlink.post(p,to,bye.view_of()) }
+    b.fixes.sort()
+    b.response.sort()
+    if b.fixes.is_empty() || b.response.is_empty() { return .Some("{\"ok\":false,\"reason\":\"no answer\"}") }
+    .Some("{\"ok\":true,\"greeting\":\"${b.greeting}\",\"states\":${b.fixes.len()},\"seen\":${rakt.replica.everyone(b.mirror).len()},\"fix_p95_m\":${b.fixes[b.fixes.len()*95/100]},\"confirm_p50_ms\":${b.response[b.response.len()/2]}}")
+}
+
+priv fn arena_random() -> Option<[u8;32]> needs { std.sys.Random } { let v = std.sys.Random.bytes(32) ?? return .None; let k:[u8;32] = [0;32]; if v.len() != 32 { return .None }; for i in 0u64..32 { k[i] = v[i] }; .Some(k) }
+
+@derive(std.Json)
+priv struct ArenaReport { ok:bool, rows:Vec<ArenaRow>, repeat:bool, wire:ArenaWire }
+
+pub fn arena_route() -> str needs { std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Random } {
+    let _ = std.sys.Fs.make_dir_all("prism-results/arena") ?? return "{\"ok\":false,\"reason\":\"folder\"}"
+    let fair = ArenaWeather {loss_pct:2,delay_ms:25,jitter_ms:10,twice_pct:1,broken_pct:0}
+    let foul = ArenaWeather {loss_pct:8,delay_ms:50,jitter_ms:40,twice_pct:6,broken_pct:20}
+    let rows:Vec<ArenaRow> = [arena_run(2,2400,fair,false) ?? return "{\"ok\":false,\"reason\":\"two\"}",arena_run(16,2400,foul,true) ?? return "{\"ok\":false,\"reason\":\"sixteen\"}"]
+    let again = arena_run(2,2400,fair,false) ?? return "{\"ok\":false,\"reason\":\"again\"}"
+    let same = again.down_bytes_s == rows[0].down_bytes_s && again.fix_max_m == rows[0].fix_max_m && again.shots == rows[0].shots
+    let wire = arena_loopback() ?? return "{\"ok\":false,\"reason\":\"sockets\"}"
+    let r = ArenaReport {ok:same && wire.ok,rows:move rows,repeat:same,wire:move wire}
+    for q in r.rows { if q.mismatches != 0 || q.greeted != q.players || q.joins != q.players+1 { r.ok = false } }
+    std.json.encode(r)
+}
