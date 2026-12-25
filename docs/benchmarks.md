@@ -41,6 +41,7 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | [Pose budgets](pose-budget.md) | Compare four clip encodings, the 1, 32 and 256 rig stair runs at three rates and an isolated vertex skinning probe with `--metal`. |
 | [Tarn atmosphere](atmosphere.md) | Compare dawn through night, shelter, fog range, wind, solar shadow, reflected sky, history rejection and packed volume layers. Add matched Metal draws with `--metal`. |
 | [Quay lighting](quay-lighting.md) | Compare nine software targets against full geometry, measure nearby lamp response and ridge isolation, move a blocker, track a post in two mirrors and report pass timings and live target bytes. |
+| [Room lighting](indirect.md) | Compare 4 and 64 samples against 1,024 across a thin wall. Check emissive panel moves, a geometry edit and cave teleport. On Metal compare six device results with the CPU at the same budgets. |
 | [Cloth and articulation](flex.md) | Repeat a partial-body impact, recover a free root and pull a cape through a doorway. Compare solver budgets, contact, angular limits, pinning, stretch and clipping. |
 | [Courier animation](motion.md) | At 1, 32 and 256 rigs, verify eleven markers, a physics landing, hand contact and sub-millimetre placement limits across a turn, uphill sprint, jump and reach. Record CPU cost in ns. |
 | [Action map and UI](inputs.md) | Run the Harbour Lights puzzle through four synthetic device routes and headless actions. Verify releases, focus, 200% German text, feedback requests and CPU frame time. |
