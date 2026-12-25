@@ -1,0 +1,435 @@
+namespace rakt.physics
+
+@derive(Copy,Eq,std.Json)
+pub enum LinkKind { Ball, Hinge, Slider, Fixed, Spring }
+
+/// Join body A to body B. Anchors are metres from each centre of mass and
+/// axes are unit vectors, both in body coordinates. Position is the hinge
+/// angle in radians or the slider distance of A from B in metres.
+@derive(Copy,std.Json)
+pub struct Link {
+    pub id:u64
+    pub kind:LinkKind
+    pub a:u64
+    pub b:u64
+    pub anchor_a:V = .{}
+    pub anchor_b:V = .{}
+    pub axis_a:V = .{y:1.0}
+    pub axis_b:V = .{y:1.0}
+    /// Position limits. The hinge range stays inside half a turn each way.
+    pub limited:bool = false
+    pub low:f64 = 0.0
+    pub high:f64 = 0.0
+    /// Motor speed per second and its largest torque or force. Zero is off.
+    pub speed:f64 = 0.0
+    pub strength:f64 = 0.0
+    /// Spring only: rest length, newtons per metre and newton seconds per metre.
+    pub rest:f64 = 0.0
+    pub stiffness:f64 = 0.0
+    pub damping:f64 = 0.0
+    /// Break when the anchor carries more than this many newtons. Zero never breaks.
+    pub breaks:f64 = 0.0
+    /// Let the two bodies touch each other.
+    pub collide:bool = false
+}
+
+@derive(Copy,std.Json)
+priv struct Held {
+    link:Link
+    /// Orientation of A in B when connected.
+    base:Rotation
+    pull:V = .{}
+    twist:V = .{}
+    motor:f64 = 0.0
+    stop:f64 = 0.0
+    force:f64 = 0.0
+}
+
+@derive(Copy,std.Json)
+pub struct LinkState {
+    pub id:u64
+    pub position:f64
+    pub anchor_error:f64
+    pub force:f64
+    pub motor_effort:f64
+}
+
+@derive(Copy,std.Json)
+pub struct Snap { pub tick:u64, pub id:u64, pub force:f64 }
+
+/// Slots 0 to 2 hold the anchor, 3 to 5 the orientation, 6 the motor, 7 the stop.
+@derive(Copy)
+priv struct Row {
+    link:u64
+    slot:u64
+    a:u64
+    b:u64
+    line:V = .{}
+    arm_a:V = .{}
+    arm_b:V = .{}
+    error:f64 = 0.0
+    target:f64 = 0.0
+    soft:f64 = 0.0
+    least:f64 = -1.0e30
+    most:f64 = 1.0e30
+    mass:f64 = 0.0
+    sum:f64 = 0.0
+}
+
+priv fn multiply(a:Rotation,b:Rotation) -> Rotation {
+    .{scalar:a.scalar*b.scalar-dot(a.axis,b.axis),
+      axis:add(add(mul(b.axis,a.scalar),mul(a.axis,b.scalar)),cross(a.axis,b.axis))}
+}
+priv fn inverse(q:Rotation) -> Rotation { .{scalar:q.scalar,axis:mul(q.axis,-1.0)} }
+
+/// World rotation that carries the connected pose to the current pose of A.
+priv fn drift(a:Body,b:Body,base:Rotation) -> Rotation {
+    multiply(a.rotation,inverse(multiply(b.rotation,base)))
+}
+
+priv fn position(a:Body,b:Body,h:Held) -> f64 {
+    let axis = turn(b.rotation,h.link.axis_b)
+    if h.link.kind == .Hinge {
+        let q = drift(a,b,h.base)
+        let angle = 2.0*std.f64.atan2(dot(q.axis,axis),q.scalar)
+        if angle > 3.141592653589793 { return angle-6.283185307179586 }
+        if angle < -3.141592653589793 { return angle+6.283185307179586 }
+        return angle
+    }
+    let d = sub(add(a.center,turn(a.rotation,h.link.anchor_a)),add(b.center,turn(b.rotation,h.link.anchor_b)))
+    if h.link.kind == .Slider { return dot(d,axis) }
+    if h.link.kind == .Spring { return length(d) }
+    0.0
+}
+
+priv fn line_row(h:Held,k:u64,slot:u64,i:u64,j:u64,n:V,ra:V,rb:V,error:f64) -> Row {
+    .{link:k,slot:slot,a:i,b:j,line:n,arm_a:cross(ra,n),arm_b:mul(cross(rb,n),-1.0),error:error}
+}
+priv fn turn_row(k:u64,slot:u64,i:u64,j:u64,n:V,error:f64) -> Row {
+    .{link:k,slot:slot,a:i,b:j,arm_a:n,arm_b:mul(n,-1.0),error:error}
+}
+
+/// Equality rows first, then motor and stop. Position passes use the errors
+/// and skip the motor.
+priv fn rows(w:World,k:u64,dt:f64,mut out:Vec<Row>) -> bool {
+    let h = w.links[k]
+    let l = h.link
+    let i = find(w,l.a) ?? return false
+    let j = find(w,l.b) ?? return false
+    let a = w.bodies[i]
+    let b = w.bodies[j]
+    let ra = turn(a.rotation,l.anchor_a)
+    let rb = turn(b.rotation,l.anchor_b)
+    let gap = sub(add(a.center,ra),add(b.center,rb))
+    let axis = turn(b.rotation,l.axis_b)
+    let side = unit(cross(axis,if std.f64.abs(axis.x) < 0.7 { .{x:1.0} } else { .{z:1.0} }))
+    let along = cross(axis,side)
+    if l.kind == .Spring {
+        let d = length(gap)
+        let n = if d > 0.000001 { mul(gap,1.0/d) } else { V {y:1.0} }
+        let r = line_row(h,k,0,i,j,n,ra,rb,0.0)
+        r.soft = 1.0/(dt*(l.damping+dt*l.stiffness))
+        r.target = -(d-l.rest)*dt*l.stiffness*r.soft
+        r.sum = h.pull.x
+        out.push(r)
+        return true
+    }
+    if l.kind == .Slider {
+        // B carries the rail, so its arm reaches the point of A on the rail.
+        let far = add(rb,gap)
+        out.push(line_row(h,k,0,i,j,side,ra,far,dot(gap,side)))
+        out.push(line_row(h,k,1,i,j,along,ra,far,dot(gap,along)))
+    } else {
+        out.push(line_row(h,k,0,i,j,.{x:1.0},ra,rb,gap.x))
+        out.push(line_row(h,k,1,i,j,.{y:1.0},ra,rb,gap.y))
+        out.push(line_row(h,k,2,i,j,.{z:1.0},ra,rb,gap.z))
+    }
+    if l.kind == .Hinge {
+        let c = cross(axis,turn(a.rotation,l.axis_a))
+        out.push(turn_row(k,3,i,j,side,dot(c,side)))
+        out.push(turn_row(k,4,i,j,along,dot(c,along)))
+    } else if l.kind == .Fixed || l.kind == .Slider {
+        let q = drift(a,b,h.base)
+        let e = mul(q.axis,if q.scalar < 0.0 { -2.0 } else { 2.0 })
+        out.push(turn_row(k,3,i,j,.{x:1.0},e.x))
+        out.push(turn_row(k,4,i,j,.{y:1.0},e.y))
+        out.push(turn_row(k,5,i,j,.{z:1.0},e.z))
+    }
+    if l.kind == .Hinge || l.kind == .Slider {
+        let free = if l.kind == .Hinge { turn_row(k,6,i,j,axis,0.0) } else { line_row(h,k,6,i,j,axis,ra,add(rb,gap),0.0) }
+        if l.strength > 0.0 {
+            let m = free
+            m.target = l.speed
+            m.least = -l.strength*dt
+            m.most = l.strength*dt
+            m.sum = h.motor
+            out.push(m)
+        }
+        if l.limited {
+            // Only the nearer stop can act. A distant stop allows free travel.
+            let at = position(a,b,h)
+            let s = free
+            s.slot = 7
+            if at-l.low < l.high-at {
+                s.target = (l.low-at)/dt
+                s.error = std.num.min(0.0,at-l.low)
+                s.least = 0.0
+                s.sum = std.num.max(0.0,h.stop)
+            } else {
+                s.target = (l.high-at)/dt
+                s.error = std.num.max(0.0,at-l.high)
+                s.most = 0.0
+                s.sum = std.num.min(0.0,h.stop)
+            }
+            // Position passes repair overshoot, so do not add speed for it.
+            if s.error != 0.0 { s.target = 0.0 }
+            out.push(s)
+        }
+    }
+    true
+}
+
+priv fn row_speed(w:World,r:Row) -> f64 {
+    let a = w.bodies[r.a]
+    let b = w.bodies[r.b]
+    dot(r.line,sub(a.velocity,b.velocity))+dot(r.arm_a,a.spin)+dot(r.arm_b,b.spin)
+}
+
+priv fn row_mass(w:World,inertia:[Sym],r:Row) -> f64 {
+    let ma = mass(w.bodies[r.a])
+    let mb = mass(w.bodies[r.b])
+    let k = (ma+mb)*dot(r.line,r.line)+r.soft
+    if ma > 0.0 { k += dot(r.arm_a,apply_sym(inertia[r.a],r.arm_a)) }
+    if mb > 0.0 { k += dot(r.arm_b,apply_sym(inertia[r.b],r.arm_b)) }
+    if k > 0.0 { 1.0/k } else { 0.0 }
+}
+
+priv fn row_push(mut w:World,inertia:[Sym],r:Row,j:f64) {
+    let a = w.bodies[r.a]
+    let b = w.bodies[r.b]
+    if mass(a) > 0.0 {
+        a.velocity = add(a.velocity,mul(r.line,j*a.inverse_mass))
+        a.spin = add(a.spin,mul(apply_sym(inertia[r.a],r.arm_a),j))
+        w.bodies[r.a] = a
+    }
+    if mass(b) > 0.0 {
+        b.velocity = sub(b.velocity,mul(r.line,j*b.inverse_mass))
+        b.spin = add(b.spin,mul(apply_sym(inertia[r.b],r.arm_b),j))
+        w.bodies[r.b] = b
+    }
+}
+
+priv fn link_rows(mut w:World,inertia:[Sym],dt:f64) -> Vec<Row> {
+    let list:Vec<Row> = []
+    for k in 0..w.links.len() {
+        let first = list.len()
+        if !rows(w,k,dt,mut list) { continue }
+        let h = w.links[k]
+        let live = mass(w.bodies[list[first].a])+mass(w.bodies[list[first].b]) > 0.0
+        if !live { list.truncate(first); continue }
+        for i in first..list.len() {
+            let r = list[i]
+            r.mass = row_mass(w,inertia,r)
+            if r.slot == 0 { r.sum = h.pull.x }
+            else if r.slot == 1 { r.sum = h.pull.y }
+            else if r.slot == 2 { r.sum = h.pull.z }
+            else if r.slot == 3 { r.sum = h.twist.x }
+            else if r.slot == 4 { r.sum = h.twist.y }
+            else if r.slot == 5 { r.sum = h.twist.z }
+            r.sum = std.num.clamp(r.sum,r.least,r.most)
+            list[i] = r
+            row_push(mut w,inertia,r,r.sum)
+        }
+    }
+    list
+}
+
+priv fn solve_rows(mut w:World,inertia:[Sym],mut list:Vec<Row>,back:bool) {
+    for x in 0..list.len() {
+        let i = if back { list.len()-1-x } else { x }
+        let r = list[i]
+        let sum = std.num.clamp(r.sum+(r.target-row_speed(w,r)-r.soft*r.sum)*r.mass,r.least,r.most)
+        row_push(mut w,inertia,r,sum-r.sum)
+        list[i].sum = sum
+    }
+}
+
+/// Move bodies straight onto their joints. Velocity is untouched, so a repair
+/// cannot add kinetic energy.
+priv fn seat_links(mut w:World,inertia:[Sym],dt:f64,back:bool) {
+    for x in 0..w.links.len() {
+        let k = if back { w.links.len()-1-x } else { x }
+        if w.links[k].link.kind == .Spring { continue }
+        let list:Vec<Row> = []
+        if !rows(w,k,dt,mut list) { continue }
+        for r in list {
+            if r.slot == 6 || r.error == 0.0 { continue }
+            let a = w.bodies[r.a]
+            let b = w.bodies[r.b]
+            let j = -r.error*row_mass(w,inertia,r)*0.8
+            if mass(a) > 0.0 {
+                a.center = add(a.center,mul(r.line,j*a.inverse_mass))
+                if a.shape != 0 { a.rotation = tilt_by(a.rotation,mul(apply_sym(inertia[r.a],r.arm_a),j)) }
+                w.bodies[r.a] = a
+            }
+            if mass(b) > 0.0 {
+                b.center = sub(b.center,mul(r.line,j*b.inverse_mass))
+                if b.shape != 0 { b.rotation = tilt_by(b.rotation,mul(apply_sym(inertia[r.b],r.arm_b),j)) }
+                w.bodies[r.b] = b
+            }
+        }
+    }
+}
+
+/// Keep impulses for the next step and remove overloaded links.
+priv fn settle_links(mut w:World,list:[Row],dt:f64) {
+    for r in list {
+        let h = w.links[r.link]
+        if r.slot == 0 { h.pull.x = r.sum }
+        else if r.slot == 1 { h.pull.y = r.sum }
+        else if r.slot == 2 { h.pull.z = r.sum }
+        else if r.slot == 3 { h.twist.x = r.sum }
+        else if r.slot == 4 { h.twist.y = r.sum }
+        else if r.slot == 5 { h.twist.z = r.sum }
+        else if r.slot == 6 { h.motor = r.sum }
+        else { h.stop = r.sum }
+        h.force = length(h.pull)/dt
+        if h.link.kind == .Slider { h.force = std.f64.sqrt(h.force*h.force+(h.stop/dt)*(h.stop/dt)) }
+        w.links[r.link] = h
+    }
+    let keep:Vec<Held> = []
+    for h in w.links {
+        if h.link.breaks > 0.0 && h.force > h.link.breaks {
+            w.snaps.push(.{tick:w.tick,id:h.link.id,force:h.force})
+            wake(mut w,h.link.a)
+            wake(mut w,h.link.b)
+        } else { keep.push(h) }
+    }
+    w.links = move keep
+}
+
+priv fn wake(mut w:World,id:u64) {
+    let i = find(w,id) ?? return
+    w.bodies[i].asleep = false
+    w.bodies[i].quiet = 0
+}
+
+priv fn link_at(w:World,id:u64) -> Option<u64> {
+    for i in 0..w.links.len() { if w.links[i].link.id == id { return .Some(i) } }
+    .None
+}
+
+priv fn link_ok(w:World,l:Link) -> bool {
+    let a = body(w,l.a) ?? return false
+    let b = body(w,l.b) ?? return false
+    for v in [l.anchor_a,l.anchor_b,l.axis_a,l.axis_b] { if !finite(v) { return false } }
+    for x in [l.low,l.high,l.speed,l.strength,l.rest,l.stiffness,l.damping,l.breaks] { if !std.f64.is_finite(x) { return false } }
+    if l.id == 0 || l.a == l.b || a.trigger || b.trigger || a.inverse_mass+b.inverse_mass == 0.0 ||
+       (a.inverse_mass > 0.0 && a.shape == 0) || (b.inverse_mass > 0.0 && b.shape == 0) ||
+       std.f64.abs(length(l.axis_a)-1.0) > 0.000001 || std.f64.abs(length(l.axis_b)-1.0) > 0.000001 ||
+       l.strength < 0.0 || l.breaks < 0.0 || l.rest < 0.0 || l.stiffness < 0.0 || l.damping < 0.0 { return false }
+    if l.kind == .Spring { return l.stiffness > 0.0 && !l.limited && l.strength == 0.0 }
+    let moves = l.kind == .Hinge || l.kind == .Slider
+    if (l.limited || l.strength > 0.0) && !moves { return false }
+    !l.limited || (l.low <= l.high && (l.kind != .Hinge || (l.low > -3.0 && l.high < 3.0)))
+}
+
+/// Connect two bodies in their current pose, which becomes position zero for
+/// a hinge. Moving bodies need a registered shape for their inertia.
+pub fn connect(mut w:World,l:Link) -> bool {
+    if w.links.len() >= 65536 || !link_ok(w,l) || link_at(w,l.id) is .Some(_) { return false }
+    let a = body(w,l.a) ?? return false
+    let b = body(w,l.b) ?? return false
+    w.links.push(.{link:l,base:multiply(inverse(b.rotation),a.rotation)})
+    wake(mut w,l.a)
+    wake(mut w,l.b)
+    true
+}
+
+pub fn disconnect(mut w:World,id:u64) -> bool {
+    let k = link_at(w,id) ?? return false
+    let h = w.links[k]
+    let last = w.links.len()-1
+    for i in k..last { let next = w.links[i+1]; w.links[i] = next }
+    w.links.truncate(last)
+    wake(mut w,h.link.a)
+    wake(mut w,h.link.b)
+    true
+}
+
+/// Change a running motor. Zero strength lets the joint move freely.
+pub fn drive(mut w:World,id:u64,speed:f64,strength:f64) -> bool {
+    let k = link_at(w,id) ?? return false
+    let l = w.links[k].link
+    l.speed = speed
+    l.strength = strength
+    if !link_ok(w,l) { return false }
+    w.links[k].link = l
+    wake(mut w,l.a)
+    wake(mut w,l.b)
+    true
+}
+
+pub fn links(w:World) -> Vec<LinkState> {
+    let list:Vec<LinkState> = []
+    for h in w.links {
+        let a = body(w,h.link.a) ?? continue
+        let b = body(w,h.link.b) ?? continue
+        let gap = sub(add(a.center,turn(a.rotation,h.link.anchor_a)),add(b.center,turn(b.rotation,h.link.anchor_b)))
+        if h.link.kind == .Slider {
+            let axis = turn(b.rotation,h.link.axis_b)
+            gap = sub(gap,mul(axis,dot(gap,axis)))
+        }
+        list.push(.{id:h.link.id,position:position(a,b,h),anchor_error:if h.link.kind == .Spring { 0.0 } else { length(gap) },
+            force:h.force,motor_effort:h.motor*4.0/seconds()})
+    }
+    list
+}
+
+/// Links that broke during the last step.
+pub fn snaps(w:World) -> Vec<Snap> { w.snaps.clone() }
+
+@derive(std.Json)
+priv struct Saved {
+    format:u64
+    tick:u64
+    shapes:u64
+    bodies:Vec<Body>
+    joints:Vec<Joint>
+    links:Vec<Held>
+    grips:Vec<Grip>
+}
+
+/// Bodies, joints and solver memory. Shapes stay with the game.
+pub fn snapshot(w:World) -> str {
+    std.json.encode(Saved {format:1,tick:w.tick,shapes:w.solids.len(),bodies:w.bodies.clone(),joints:w.joints.clone(),
+        links:w.links.clone(),grips:w.grips.clone()})
+}
+
+/// Register the same shapes in the same order first. A failed restore leaves
+/// the world unchanged.
+pub fn restore(mut w:World,raw:str) -> bool {
+    let s = std.json.decode<Saved>(raw) ?? return false
+    if s.format != 1 || s.shapes != w.solids.len() || s.tick == std.u64.MAX { return false }
+    let last = 0u64
+    for b in s.bodies {
+        if !valid(b) || b.id <= last || b.shape > w.solids.len() || (is_mesh(w,b) && b.inverse_mass != 0.0) { return false }
+        last = b.id
+    }
+    let next = World {tick:s.tick,bodies:s.bodies.clone(),grips:s.grips.clone()}
+    for g in s.grips {
+        if !finite(g.at) || !std.f64.is_finite(g.normal) || !std.f64.is_finite(g.side) || !std.f64.is_finite(g.along) { return false }
+    }
+    for j in s.joints { if !attach(mut next,j) { return false } }
+    for h in s.links {
+        let q = h.base
+        if !link_ok(next,h.link) || link_at(next,h.link.id) is .Some(_) || !finite(h.pull) || !finite(h.twist) ||
+           !std.f64.is_finite(h.motor) || !std.f64.is_finite(h.stop) || !std.f64.is_finite(h.force) ||
+           !(std.f64.abs(q.scalar*q.scalar+dot(q.axis,q.axis)-1.0) < 0.000001) { return false }
+        next.links.push(h)
+    }
+    next.solids = std.mem.take(mut w.solids)
+    reindex(mut next,0.0)
+    w = move next
+    true
+}
