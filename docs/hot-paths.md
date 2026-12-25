@@ -57,6 +57,8 @@ The speed check builds the hot path benchmark from both revisions. It runs one s
 | Unclear | A middle slowdown that does not repeat, or pairs that disagree by more than 25% | No. It makes no claim |
 | Steady, Faster | Everything else | No |
 
+Both sides build with `--lto full`. A plain `--release` build splits the program into units, and adding an unrelated file can move the split. Importing models did that: contacts between 400 spheres ran 1.17 times slower with no change to the physics source, and 1.02 times with `--lto full`. Build games with `--lto full` for steadier speed.
+
 A change below 10% can pass unnoticed, so several small slowdowns can add up. Compare with an older revision to check for that.
 
 Prove the alarm works with `blood run rakt.compare -- HEAD --plant slow`, which gives skinning about 20% more work, and `--plant alloc`, which allocates once in 240 frames. Both must exit 1. Comparing `HEAD` with itself must exit 0.
