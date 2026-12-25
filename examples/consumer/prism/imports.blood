@@ -1,0 +1,249 @@
+namespace prism
+
+/// Import four original models, pose them and compare every position and
+/// picture with numbers that three.js produced from the same files.
+@derive(std.Json)
+priv struct ShotPart { node:u64, part:u64, vertices:u64, low:Vec<f64>, high:Vec<f64>, points:Vec<f64>, normals:Vec<f64> }
+@derive(std.Json)
+priv struct Shot { model:str, clip:u64, seconds:f64, nodes:Vec<Vec<f64>>, parts:Vec<ShotPart> }
+@derive(std.Json)
+priv struct Reference { made_with:str, every:u64, shots:Vec<Shot> }
+
+const IMPORT_MODELS:[str;4] = ["courtyard","walker","mask","figure"]
+/// Model, clip and time of each picture, matching reference.png.
+priv struct Still { model:u64, clip:u64, seconds:f64 }
+priv fn stills() -> Vec<Still> {
+    [.{model:0,clip:0,seconds:0.0},.{model:1,clip:0,seconds:0.0},.{model:1,clip:1,seconds:0.5},
+     .{model:1,clip:2,seconds:1.3},.{model:2,clip:0,seconds:0.0},.{model:2,clip:1,seconds:0.95},
+     .{model:3,clip:0,seconds:0.0},.{model:3,clip:1,seconds:0.3},.{model:3,clip:2,seconds:0.5}]
+}
+
+/// Wrap a document and its embedded buffer as a binary container.
+priv fn container(text:str) -> Option<Vec<u8>> {
+    let from = std.text.find(text,",\"uri\":\"data:application/octet-stream;base64,") ?? return .None
+    let start = from+45
+    let end = std.text.find_from(text,"\"",start) ?? return .None
+    let raw:[u8] = text
+    let bin = rakt.gltf.base64(raw[start..end],1048576) ?? return .None
+    let json = raw[0..from].to_vec()
+    for i in end+1..raw.len() { json.push(raw[i]) }
+    while json.len()%4 != 0 { json.push(32) }
+    while bin.len()%4 != 0 { bin.push(0) }
+    let out = std.bytes.Bytes.new()
+    for w in [0x46546c67u32,2,(28+json.len()+bin.len()).to_u32(),json.len().to_u32(),0x4e4f534a] { out.push_u32_le(w) }
+    out.push_bytes(json)
+    out.push_u32_le(bin.len().to_u32())
+    out.push_u32_le(0x004e4942)
+    out.push_bytes(bin)
+    .Some(out.view_of().to_vec())
+}
+
+priv fn import_pose(s:rakt.gltf.Scene,clip:u64,seconds:f64) -> rakt.gltf.Pose {
+    let p = rakt.gltf.rest(s)
+    if clip != 0 { let _ = rakt.gltf.animate(s,clip,seconds,mut p) }
+    p
+}
+
+priv fn far(a:f64,b:f64) -> f64 { std.f64.abs(a-b) }
+
+/// Largest difference from the reference, or none when counts disagree.
+priv fn import_error(s:rakt.gltf.Scene,shot:Shot,every:u64) -> Option<(f64,u64)> {
+    let pose = import_pose(s,shot.clip,shot.seconds)
+    let bones = rakt.gltf.world(s,pose)
+    if bones.len() != shot.nodes.len() { return .None }
+    let worst = 0.0
+    let checked = 0u64
+    for i in 0..bones.len() {
+        let m = bones[i]
+        let e = shot.nodes[i].view_of()
+        let mine = [m.x.x,m.x.y,m.x.z,m.y.x,m.y.y,m.y.z,m.z.x,m.z.y,m.z.z,m.t.x,m.t.y,m.t.z]
+        for k in 0u64..12 { worst = std.f64.max(worst,far(mine[k],e[k])); checked += 1 }
+    }
+    let parts = 0u64
+    for n in s.nodes { if n.mesh != 0 { parts += s.meshes[n.mesh-1].parts.len() } }
+    if parts != shot.parts.len() { return .None }
+    for q in shot.parts {
+        let f = rakt.gltf.surface(s,q.node,q.part,pose,bones.view_of()) ?? return .None
+        let source = s.meshes[s.nodes[q.node-1].mesh-1].parts[q.part]
+        let flat = q.normals.is_empty() && s.nodes[q.node-1].skin == 0 && shot.model == "courtyard"
+        if !flat && source.positions.len() != q.vertices { return .None }
+        let low:[f64;3] = [1.0e30,1.0e30,1.0e30]
+        let high:[f64;3] = [-1.0e30,-1.0e30,-1.0e30]
+        for p in f.positions {
+            let at = [p.x,p.y,p.z]
+            for k in 0u64..3 { low[k] = std.f64.min(low[k],at[k]); high[k] = std.f64.max(high[k],at[k]) }
+        }
+        for k in 0u64..3 { worst = std.f64.max(worst,std.f64.max(far(low[k],q.low[k]),far(high[k],q.high[k]))); checked += 2 }
+        // Parts without normals gain corners, so only their bounds compare.
+        if flat { continue }
+        for i in 0..q.points.len()/3 {
+            let p = f.positions[i*every]
+            for e in [far(p.x,q.points[i*3]),far(p.y,q.points[i*3+1]),far(p.z,q.points[i*3+2])] { worst = std.f64.max(worst,e); checked += 1 }
+        }
+        for i in 0..q.normals.len()/3 {
+            let p = f.normals[i*every]
+            for e in [far(p.x,q.normals[i*3]),far(p.y,q.normals[i*3+1]),far(p.z,q.normals[i*3+2])] { worst = std.f64.max(worst,e); checked += 1 }
+        }
+    }
+    .Some((worst,checked))
+}
+
+priv fn byte(x:f64) -> u32 { std.f64.floor(std.num.clamp<f64>(x,0.0,1.0)*255.0+0.5).to_u32() }
+
+/// One color per triangle from its material, corner colors and face normal.
+priv fn import_draw(s:rakt.gltf.Scene,still:Still) -> Option<rakt.spatial.View> {
+    let pose = import_pose(s,still.clip,still.seconds)
+    let bones = rakt.gltf.world(s,pose)
+    let camera = rakt.spatial.Camera {eye:if s.skins.is_empty() { rakt.spatial.v(0.0,1.4,-3.2) } else { rakt.spatial.v(0.4,0.8,-2.6) },focal_px:200.0,near_m:0.1}
+    for i in 0..s.nodes.len() { if rakt.gltf.view(s,i+1,bones.view_of()) is .Some(c) { camera = c } }
+    let f = rakt.spatial.begin(camera)
+    for i in 0..f.canvas.rgb.len() { f.canvas.rgb[i] = 0x9bc2cb }
+    let sun = rakt.spatial.v(0.36,0.8,0.48)
+    let shown = rakt.gltf.shown(s)
+    for i in 0..s.nodes.len() {
+        if !shown[i] || s.nodes[i].mesh == 0 { continue }
+        for k in 0..s.meshes[s.nodes[i].mesh-1].parts.len() {
+            let q = s.meshes[s.nodes[i].mesh-1].parts[k]
+            let g = rakt.gltf.surface(s,i+1,k,pose,bones.view_of()) ?? return .None
+            let base = if q.material == 0 { rakt.gltf.Rgba {} } else { s.materials[q.material-1].base }
+            for t in 0..q.indices.len()/3 {
+                let id = [q.indices[t*3].to_u64(),q.indices[t*3+1].to_u64(),q.indices[t*3+2].to_u64()]
+                let a = g.positions[id[0]]
+                let b = g.positions[id[1]]
+                let c = g.positions[id[2]]
+                let n = rakt.spatial.cross(rakt.spatial.minus(b,a),rakt.spatial.minus(c,a))
+                let size = std.f64.sqrt(rakt.spatial.dot(n,n))
+                if size == 0.0 { continue }
+                let toward = if rakt.spatial.dot(n,rakt.spatial.minus(rakt.gltf.facing(camera.eye),a)) < 0.0 { -1.0 } else { 1.0 }
+                let light = 0.35+0.65*std.f64.max(0.0,rakt.spatial.dot(n,sun)*toward/size)
+                let tint = [base.r,base.g,base.b]
+                if !q.colors.is_empty() { for x in 0u64..3 { tint[x] = tint[x]*(q.colors[id[0]][x]+q.colors[id[1]][x]+q.colors[id[2]][x])/3.0 } }
+                let ink = (byte(tint[0]*light)<<16)|(byte(tint[1]*light)<<8)|byte(tint[2]*light)
+                rakt.spatial.triangle(mut f,rakt.gltf.facing(a),rakt.gltf.facing(b),rakt.gltf.facing(c),ink,(i+1).to_u32())
+            }
+        }
+    }
+    .Some(move f)
+}
+
+/// Damage a container in fixed ways. Each result must be a scene or a named
+/// problem. A trap would end the process.
+priv fn import_damage(glb:[u8]) -> (u64,u64) {
+    let refused = 0u64
+    let tried = 0u64
+    let seed = 0x9e3779b9u64
+    for i in 0u64..400 {
+        let raw = glb.to_vec()
+        seed = (seed*1103515245+12345)&0x7fffffff
+        let at = seed%raw.len()
+        if i%4 == 0 { raw.truncate(at) }
+        else {
+            for k in 0..i%4 {
+                seed = (seed*1103515245+12345)&0x7fffffff
+                raw[(at+k*7)%glb.len()] = ((seed>>8)&255).to_u8()
+            }
+        }
+        tried += 1
+        match rakt.gltf.import(raw,[],.{}) {
+            .Err(e) => { if !e.code.is_empty() && !e.at.is_empty() { refused += 1 } }
+            .Ok(s) => {
+                let p = import_pose(s,s.clips.len(),0.4)
+                let bones = rakt.gltf.world(s,p)
+                for n in 0..s.nodes.len() { let _ = rakt.gltf.surface(s,n+1,0,p,bones.view_of()) }
+            }
+        }
+    }
+    (tried,refused)
+}
+
+@derive(std.Json)
+priv struct ImportRow { model:str, nodes:u64, vertices:u64, triangles:u64, materials:u64, clips:u64, targets:u64, cameras:u64, lights:u64, containers_match:bool, import_ns:u64 }
+@derive(std.Json)
+priv struct ImportReport { ok:bool, made_with:str, rows:Vec<ImportRow>, shots:u64, compared:u64, worst:f64, pixels:u64, different:u64, largest_step:u64, damaged:u64, refused:u64, pictures:str, missed:Vec<str> }
+
+/// Everything a scene holds that a pose or picture can depend on.
+priv fn import_digest(s:rakt.gltf.Scene) -> str {
+    let h = std.hash.Blake3.new()
+    for n in s.nodes { h.update(std.json.encode(n)) }
+    for m in s.materials { h.update(std.json.encode(m)) }
+    for m in s.images { h.update(m.data.view_of()) }
+    for c in 0..s.clips.len()+1 {
+        let p = import_pose(s,c,0.4)
+        let bones = rakt.gltf.world(s,p)
+        for i in 0..s.nodes.len() {
+            if s.nodes[i].mesh == 0 { continue }
+            for k in 0..s.meshes[s.nodes[i].mesh-1].parts.len() {
+                let g = rakt.gltf.surface(s,i+1,k,p,bones.view_of()) ?? return ""
+                for q in g.positions { h.update("${q.x},${q.y},${q.z};") }
+            }
+        }
+    }
+    std.enc.hex_32(h.finish())
+}
+
+pub fn import_route() -> str needs { std.sys.Fs,std.sys.Clock } fails { std.sys.IoError,std.Malformed } {
+    let source = std.sys.Fs.read_text("prism/gltf/reference.json")?
+    let known = std.json.decode<Reference>(source) ?? return "{\"ok\":false,\"reason\":\"reference\"}"
+    // One IDAT chunk of unfiltered 960 by 540 RGB rows, nine pictures of 320 by 180.
+    let sheet = std.sys.Fs.read("prism/gltf/reference.png")?
+    if sheet.len() < 57 { return "{\"ok\":false,\"reason\":\"sheet\"}" }
+    let packed = std.bytes.load_u32_be(sheet.view_of(),33).to_u64()
+    if packed > sheet.len()-41 { return "{\"ok\":false,\"reason\":\"sheet\"}" }
+    let plain = std.compress.deflate.inflate_zlib(sheet.view_of()[41..41+packed],.{max_out:1555740}) ?? return "{\"ok\":false,\"reason\":\"sheet\"}"
+    if plain.len() != 1555740 { return "{\"ok\":false,\"reason\":\"sheet\"}" }
+    std.sys.Fs.make_dir_all("prism-results/imports")?
+    let r = ImportReport {ok:true,made_with:known.made_with.clone(),rows:[],shots:known.shots.len(),compared:0,worst:0.0,pixels:0,different:0,largest_step:0,damaged:0,refused:0,pictures:"",missed:[]}
+    let scenes:Vec<rakt.gltf.Scene> = []
+    for name in IMPORT_MODELS {
+        let text = std.sys.Fs.read_text("prism/gltf/$name.gltf.json")?
+        let start = std.sys.Clock.now()
+        let first = rakt.gltf.import(text,[],.{})
+        let took = std.sys.Clock.now()-start
+        let .Ok(s) = move first else { return "{\"ok\":false,\"reason\":\"import $name\"}" }
+        let glb = container(text) ?? return "{\"ok\":false,\"reason\":\"container $name\"}"
+        std.sys.Fs.write_atomic("prism-results/imports/$name.glb",glb.view_of())?
+        let same = if rakt.gltf.import(glb,[],.{}) is .Ok(b) { import_digest(b) == import_digest(s) && !import_digest(s).is_empty() } else { false }
+        let (tried,refused) = import_damage(glb)
+        r.damaged += tried
+        r.refused += refused
+        let row = ImportRow {model:name.clone(),nodes:s.nodes.len(),vertices:0,triangles:0,materials:s.materials.len(),clips:s.clips.len(),targets:0,cameras:s.cameras.len(),lights:s.lights.len(),containers_match:same,import_ns:took}
+        for m in s.meshes { for q in m.parts { row.vertices += q.positions.len(); row.triangles += q.indices.len()/3; row.targets += q.targets.len() } }
+        if !same { r.ok = false }
+        r.rows.push(move row)
+        for shot in known.shots {
+            if shot.model != name { continue }
+            let (e,n) = import_error(s,shot,known.every) ?? { r.ok = false; continue }
+            r.worst = std.f64.max(r.worst,e)
+            if e > 0.00001 { r.missed.push("$name ${shot.clip} ${shot.seconds} $e") }
+            r.compared += n
+        }
+        scenes.push(move s)
+    }
+    let film = std.hash.Blake3.new()
+    let reference = plain.view_of()
+    let list = stills()
+    for i in 0..list.len() {
+        let f = import_draw(scenes[list[i].model],list[i]) ?? return "{\"ok\":false,\"reason\":\"draw $i\"}"
+        let image = rakt.spatial.png(f)
+        film.update(image.view_of())
+        std.sys.Fs.write_atomic("prism-results/imports/still-$i.png",image)?
+        for y in 0u64..180 {
+            for x in 0u64..320 {
+                let ink = f.canvas.rgb[(179-y)*320+x]
+                let at = (y+(i/3)*180)*2881+1+(x+(i%3)*320)*3
+                let step = 0u64
+                for c in 0u64..3 {
+                    let a = ((ink>>(16-8*c.to_u32()))&255).to_i64()
+                    let b = reference[at+c].to_i64()
+                    step = std.num.max<u64>(step,(if a > b { a-b } else { b-a }).to_u64())
+                }
+                r.pixels += 1
+                // Rounding may move a color by one or two of 255.
+                if step > 2 { r.different += 1 } else { r.largest_step = std.num.max<u64>(r.largest_step,step) }
+            }
+        }
+    }
+    r.pictures = std.enc.hex_32(film.finish())
+    if r.worst > 0.00001 || r.different*200 > r.pixels || r.refused == 0 { r.ok = false }
+    std.json.encode(r)
+}

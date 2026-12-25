@@ -50,7 +50,7 @@ Input to image runs from the start of the frame that samples input until the ima
 
 ## Check it
 
-The **Frame crew** row in the [shared suite](benchmarks.md) requests 1, 2, 4 and 8 workers. It requires identical hashes of the simulation and of every image at each width and in both schedules. Blood limits the pool to the processors it finds, so eight requested workers ran as four on this machine. In an exported SDK:
+The **Frame crew** row in the [shared suite](benchmarks.md) requests 1, 2, 4 and 8 workers and runs 90 frames of each schedule. The table above used 180. It requires identical hashes of the simulation and of every image at each width and in both schedules. Blood limits the pool to the processors it finds, so eight requested workers ran as four on this machine. In an exported SDK:
 
 ```sh
 blood build crewcheck.main --release -o crew-check
