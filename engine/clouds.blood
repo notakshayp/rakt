@@ -1,0 +1,161 @@
+namespace rakt.clouds
+
+/// A layer of clouds, marched on its own because it lies far beyond the fog.
+/// The eye may stand below, above or inside.
+@derive(Copy,std.Json)
+pub struct Layer {
+    pub low:f64 = 800.0
+    pub high:f64 = 1800.0
+    /// Part of the sky that is covered, from 0 to 1.
+    pub cover:f64 = 0.5
+    pub thick:f64 = 0.03
+    /// Metres that the layer has drifted.
+    pub x:f64 = 0.0
+    pub z:f64 = 0.0
+    pub ahead:f64 = 0.7
+    pub seed:u64 = 1
+}
+pub fn sound(l:Layer) -> bool { l.high > l.low+10.0 && l.low > -10000.0 && l.high < 50000.0 && l.cover >= 0.0 && l.cover <= 1.0 && l.thick > 0.0 && l.thick < 1.0 && l.ahead > -0.95 && l.ahead < 0.95 && std.f64.is_finite(l.x+l.z) }
+
+/// Smooth noise that repeats after 32 cells, kept as a table.
+pub struct Noise { value:Vec<f32> }
+const CELLS:u64 = 32
+pub fn noise(seed:u64) -> Noise {
+    let out = Noise {value:Vec.with_capacity(CELLS*CELLS*CELLS)}
+    let v = (seed*2654435761+12345)%4294967296
+    for _ in 0..CELLS*CELLS*CELLS { v = (v*1664525+1013904223)%4294967296; out.value.push(((v>>8)%65536).to_f64().to_f32()/65535.0) }
+    out
+}
+priv fn at(n:Noise,x:f64,y:f64,z:f64) -> f64 {
+    let i = std.f64.floor(x)
+    let j = std.f64.floor(y)
+    let k = std.f64.floor(z)
+    let u = x-i
+    let v = y-j
+    let w = z-k
+    u = u*u*(3.0-2.0*u)
+    v = v*v*(3.0-2.0*v)
+    w = w*w*(3.0-2.0*w)
+    let a = (i.to_i64()&31).to_u64()
+    let b = (j.to_i64()&31).to_u64()
+    let c = (k.to_i64()&31).to_u64()
+    let sum = 0.0
+    for q in 0u64..8 { sum += n.value[(((c+(q>>2))&31)*32+((b+((q>>1)&1))&31))*32+((a+(q&1))&31)].to_f64()*(if q&1 == 0 { 1.0-u } else { u })*(if q&2 == 0 { 1.0-v } else { v })*(if q&4 == 0 { 1.0-w } else { w }) }
+    sum
+}
+
+/// The noise value where cloud begins, measured for each tenth of cover. A
+/// column counts as covered when less than half of the light comes through.
+const EDGE:[f64;11] = [0.72,0.612,0.578,0.555,0.533,0.513,0.489,0.467,0.440,0.410,0.28]
+priv fn edge(cover:f64) -> f64 { let k = std.num.clamp<f64>(cover,0.0,1.0)*10.0; let i = std.num.min<u64>(std.f64.floor(k).to_u64(),9); EDGE[i]+(EDGE[i+1]-EDGE[i])*(k-i.to_f64()) }
+
+/// Thickness a metre at a place.
+pub fn thickness(l:Layer,n:Noise,p:rakt.spatial.Point) -> f64 {
+    if p.y <= l.low || p.y >= l.high || l.cover <= 0.0 { return 0.0 }
+    let h = (p.y-l.low)/(l.high-l.low)
+    let x = p.x-l.x
+    let z = p.z-l.z
+    // The weather map decides where clouds stand at all.
+    let map = at(n,x/2600.0,3.5,z/2600.0)*0.65+at(n,x/900.0,9.5,z/900.0)*0.35
+    let start = edge(l.cover)
+    // Flat below, round above.
+    let shape = std.f64.min(h*8.0,1.0)*std.f64.min((1.0-h)*1.6,1.0)
+    // Most of the sky is empty, whatever the detail says.
+    if (map*0.55+0.45)*(0.55+0.45*shape) <= start { return 0.0 }
+    let body = at(n,x/420.0,p.y/420.0,z/420.0)*0.6+at(n,x/170.0,p.y/170.0,z/170.0)*0.28+at(n,x/70.0,p.y/70.0,z/70.0)*0.12
+    let v = (map*0.55+body*0.45)*(0.55+0.45*shape)-start
+    if v <= 0.0 { return 0.0 }
+    l.thick*std.f64.min(v*9.0,1.0)*std.f64.min(shape*2.0,1.0)
+}
+
+/// Thickness between a place and the sun, added up over `steps`.
+priv fn towards(l:Layer,n:Noise,p:rakt.spatial.Point,to:rakt.spatial.Point,steps:u64) -> f64 {
+    if to.y <= 0.02 { return 50.0 }
+    let far = std.f64.min((l.high-p.y)/to.y,1600.0)
+    let sum = 0.0
+    // Short steps near the place, where they matter most.
+    for i in 0..steps {
+        let a = (i.to_f64()/steps.to_f64())
+        let b = ((i+1).to_f64()/steps.to_f64())
+        let d0 = a*a*far
+        let d1 = b*b*far
+        sum += thickness(l,n,rakt.motion.plus(p,rakt.motion.scale(to,(d0+d1)*0.5)))*(d1-d0)
+    }
+    sum
+}
+
+@derive(Copy,std.Json)
+pub struct Seen { pub light:rakt.spatial.Point, pub clear:f64, pub far:f64, pub samples:u64 }
+
+/// Look into the layer along a unit direction. `to` points at the sun.
+/// `shift` from 0 to 1 moves the steps, so that they never line up as bands.
+pub fn look(l:Layer,n:Noise,eye:rakt.spatial.Point,way:rakt.spatial.Point,most:f64,to:rakt.spatial.Point,sun:rakt.spatial.Point,sky:rakt.spatial.Point,steps:u64,light_steps:u64,shift:f64) -> Seen {
+    let out = Seen {light:rakt.spatial.v(0.0,0.0,0.0),clear:1.0,far:0.0,samples:0}
+    let a = 0.0
+    let b = most
+    if std.f64.abs(way.y) < 0.00001 { if eye.y <= l.low || eye.y >= l.high { return out } }
+    else {
+        let s = (l.low-eye.y)/way.y
+        let t = (l.high-eye.y)/way.y
+        a = std.f64.max(a,std.f64.min(s,t))
+        b = std.f64.min(b,std.f64.max(s,t))
+    }
+    if b <= a || steps == 0 { return out }
+    // Never look further than detail makes sense.
+    b = std.f64.min(b,a+14000.0)
+    let cosine = rakt.spatial.dot(way,to)
+    let d = (b-a)/steps.to_f64()
+    let weight = 0.0
+    for i in 0..steps {
+        let t = a+(i.to_f64()+shift)*d
+        let p = rakt.motion.plus(eye,rakt.motion.scale(way,t))
+        let thick = thickness(l,n,p)
+        if thick <= 0.0 { continue }
+        out.samples += 1
+        let deep = towards(l,n,p,to,light_steps)
+        // Light that bounced more often goes deeper and forgets its direction.
+        let bright = 0.0
+        let part = 1.0
+        let ahead = l.ahead
+        let block = 1.0
+        for _ in 0u64..4 { bright += part*std.f64.exp(-deep*block)*(0.8*rakt.haze.turned(cosine,ahead)+0.2*rakt.haze.turned(cosine,-0.25*ahead)); part *= 0.55; ahead *= 0.5; block *= 0.32 }
+        let h = (p.y-l.low)/(l.high-l.low)
+        let pass = std.f64.exp(-thick*d)
+        let gain = out.clear*(1.0-pass)
+        let open = 0.07957747154594767*(0.45+0.55*h)
+        out.light = rakt.motion.plus(out.light,rakt.motion.scale(rakt.motion.plus(rakt.motion.scale(sun,bright),rakt.motion.scale(sky,open*3.0)),gain))
+        out.far += t*gain
+        weight += gain
+        out.clear *= pass
+        if out.clear < 0.003 { out.clear = 0.0; break }
+    }
+    out.far = if weight > 0.0 { out.far/weight } else { b }
+    out
+}
+
+/// How much sun comes through above each place, as a flat map. It needs a new
+/// drawing only as the clouds drift.
+pub struct Shade { pub side:u64, pub metres:f64, pub x:f64, pub z:f64, pub clear:Vec<f32> }
+pub fn shade(l:Layer,n:Noise,to:rakt.spatial.Point,x:f64,z:f64,metres:f64,side:u64) -> Option<Shade> {
+    if !sound(l) || side < 8 || side > 4096 || !(metres > 0.0) || !(to.y > 0.02) { return .None }
+    let out = Shade {side:side,metres:metres,x:x,z:z,clear:Vec.with_capacity(side*side)}
+    for j in 0..side { for i in 0..side {
+        let p = rakt.spatial.v(x+(i.to_f64()+0.5)/side.to_f64()*metres,0.0,z+(j.to_f64()+0.5)/side.to_f64()*metres)
+        let start = rakt.motion.plus(p,rakt.motion.scale(to,l.low/to.y))
+        let d = (l.high-l.low)/to.y/24.0
+        let sum = 0.0
+        for k in 0u64..24 { sum += thickness(l,n,rakt.motion.plus(start,rakt.motion.scale(to,(k.to_f64()+0.5)*d)))*d }
+        out.clear.push(std.f64.exp(-sum).to_f32())
+    } }
+    .Some(move out)
+}
+/// Sun at a place below the clouds. Outside the map the edge goes on.
+pub fn sunny(s:Shade,to:rakt.spatial.Point,p:rakt.spatial.Point) -> f64 {
+    let x = (p.x-to.x/to.y*p.y-s.x)/s.metres*s.side.to_f64()-0.5
+    let z = (p.z-to.z/to.y*p.y-s.z)/s.metres*s.side.to_f64()-0.5
+    let i = std.f64.floor(x)
+    let j = std.f64.floor(z)
+    let sum = 0.0
+    for q in 0u64..4 { let a = std.num.clamp<f64>(i+(q&1).to_f64(),0.0,(s.side-1).to_f64()).to_u64(); let b = std.num.clamp<f64>(j+(q>>1).to_f64(),0.0,(s.side-1).to_f64()).to_u64(); sum += s.clear[b*s.side+a].to_f64()*(if q&1 == 0 { 1.0-(x-i) } else { x-i })*(if q&2 == 0 { 1.0-(z-j) } else { z-j }) }
+    sum
+}

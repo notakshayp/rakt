@@ -1,0 +1,211 @@
+namespace rakt.haze
+
+/// Fog that light shines through. The view is cut into small boxes. Each box
+/// learns how much fog it holds and how much light that fog sends to the eye,
+/// and remembers most of it from the frame before.
+@derive(Copy,std.Json)
+pub struct Air {
+    /// Thickness a metre at height `ground`. It thins by e over 1/`fall` metres.
+    pub thick:f64 = 0.0
+    pub ground:f64 = 0.0
+    pub fall:f64 = 0.0
+    /// Part of the light that is passed on instead of lost.
+    pub tint:rakt.spatial.Point = .{x:0.95,y:0.95,z:0.95}
+    /// How much light keeps its direction, from -0.9 to 0.9.
+    pub ahead:f64 = 0.4
+}
+/// A box or a ball of thicker fog with a soft edge.
+@derive(Copy,std.Json)
+pub struct Puff { pub place:rakt.spatial.Point, pub half:rakt.spatial.Point, pub round:bool = false, pub thick:f64, pub edge:f64 = 0.2 }
+/// Thickness from a simulation, such as smoke.
+pub struct Cells { pub low:rakt.spatial.Point, pub cell:f64, pub nx:u64, pub ny:u64, pub nz:u64, pub thick:Vec<f64> }
+pub struct Medium { pub air:Air = .{}, pub puffs:Vec<Puff> = [], pub cells:Option<Cells> = .None }
+
+pub fn thickness(m:Medium,p:rakt.spatial.Point) -> f64 {
+    let sum = if m.air.thick > 0.0 { m.air.thick*std.f64.exp(-std.f64.max(p.y-m.air.ground,-20.0)*m.air.fall) } else { 0.0 }
+    for q in m.puffs {
+        let d = rakt.spatial.minus(p,q.place)
+        let out = if q.round { let k = std.f64.sqrt((d.x*d.x)/(q.half.x*q.half.x)+(d.y*d.y)/(q.half.y*q.half.y)+(d.z*d.z)/(q.half.z*q.half.z)); (1.0-k)*std.f64.min(q.half.x,std.f64.min(q.half.y,q.half.z)) } else { std.f64.min(q.half.x-std.f64.abs(d.x),std.f64.min(q.half.y-std.f64.abs(d.y),q.half.z-std.f64.abs(d.z))) }
+        if out > 0.0 { let t = std.f64.min(out/std.f64.max(q.edge,0.0001),1.0); sum += q.thick*t*t*(3.0-2.0*t) }
+    }
+    if m.cells is .Some(c) {
+        let x = (p.x-c.low.x)/c.cell-0.5
+        let y = (p.y-c.low.y)/c.cell-0.5
+        let z = (p.z-c.low.z)/c.cell-0.5
+        if x > -0.5 && y > -0.5 && z > -0.5 && x < c.nx.to_f64()-0.5 && y < c.ny.to_f64()-0.5 && z < c.nz.to_f64()-0.5 {
+            let i = std.f64.floor(x)
+            let j = std.f64.floor(y)
+            let k = std.f64.floor(z)
+            for q in 0u64..8 {
+                let u = std.num.clamp<f64>(i+(q&1).to_f64(),0.0,(c.nx-1).to_f64()).to_u64()
+                let v = std.num.clamp<f64>(j+((q>>1)&1).to_f64(),0.0,(c.ny-1).to_f64()).to_u64()
+                let w = std.num.clamp<f64>(k+(q>>2).to_f64(),0.0,(c.nz-1).to_f64()).to_u64()
+                sum += c.thick[(w*c.ny+v)*c.nx+u]*(if q&1 == 0 { 1.0-(x-i) } else { x-i })*(if q&2 == 0 { 1.0-(y-j) } else { y-j })*(if q&4 == 0 { 1.0-(z-k) } else { z-k })
+            }
+        }
+    }
+    sum
+}
+
+/// Share of light that turns by an angle, over all directions one.
+pub fn turned(cosine:f64,ahead:f64) -> f64 { let g = std.num.clamp<f64>(ahead,-0.9,0.9); let d = 1.0+g*g-2.0*g*cosine; (1.0-g*g)/(12.566370614359172*d*std.f64.sqrt(d)) }
+
+@derive(Copy,std.Json)
+pub struct Sky { pub way:rakt.spatial.Point, pub sun:rakt.spatial.Point, pub around:rakt.spatial.Point }
+
+/// Light that reaches a place and turns towards the eye. `way` points from the
+/// eye to the place.
+priv fn gathered(m:Medium,s:Sky,sun:rakt.lamps.Sun,lamps:[rakt.lamps.Lamp],list:[u32],a:rakt.lamps.Atlas,p:rakt.spatial.Point,way:rakt.spatial.Point,z:f64) -> rakt.spatial.Point {
+    let none = rakt.spatial.v(0.0,0.0,0.0)
+    let sum = rakt.motion.scale(s.around,0.07957747154594767)
+    if s.sun.x+s.sun.y+s.sun.z > 0.0 { let k = rakt.lamps.sunlit(sun,p,none,z); if k > 0.0 { sum = rakt.motion.plus(sum,rakt.motion.scale(s.sun,k*turned(-rakt.spatial.dot(way,s.way),m.air.ahead))) } }
+    for i in list {
+        let l = lamps[i.to_u64()]
+        let (k,to) = rakt.lamps.incoming(l,p)
+        if k <= 0.0 { continue }
+        let free = rakt.lamps.lit(a,l,p,none)
+        if free > 0.0 { sum = rakt.motion.plus(sum,rakt.motion.scale(l.power,k*free*turned(rakt.spatial.dot(way,to),m.air.ahead))) }
+    }
+    rakt.spatial.v(sum.x*m.air.tint.x,sum.y*m.air.tint.y,sum.z*m.air.tint.z)
+}
+
+pub struct Boxes { pub wide:u64, pub tall:u64, pub deep:u64, glow:Vec<f64>, old:Vec<f64>, sum:Vec<f64>, eye:Option<rakt.lamps.Eye> = .None, frame:u64 = 0, pub reused:u64 = 0 }
+pub fn boxes(wide:u64,tall:u64,deep:u64) -> Option<Boxes> { if wide < 8 || tall < 8 || deep < 8 || wide*tall*deep > 4000000 { return .None }; let n = wide*tall*deep*4; .Some(.{wide:wide,tall:tall,deep:deep,glow:Vec.filled<f64>(n,0.0),old:Vec.filled<f64>(n,0.0),sum:Vec.filled<f64>(wide*tall*(deep+1)*4,0.0)}) }
+pub fn bytes(b:Boxes) -> u64 { (b.glow.len()+b.old.len()+b.sum.len())*8 }
+/// Forget the past, for example after a cut.
+pub fn forget(mut b:Boxes) { b.eye = .None }
+
+priv fn spread(b:Boxes,e:rakt.lamps.Eye) -> f64 { b.deep.to_f64()/std.f64.ln(e.far/e.near) }
+priv fn part(i:u64,base:u64) -> f64 { let f:f64 = 1.0; let r:f64 = 0.0; let k = i; while k > 0 { f /= base.to_f64(); r += f*(k%base).to_f64(); k /= base }; r }
+
+/// The farthest solid depth in each column of boxes, from a depth picture
+/// that holds one over the depth. Zero means open sky.
+pub fn solid(b:Boxes,depth:[f64],wide:u64,tall:u64,far:f64) -> Vec<f64> {
+    let out = Vec.filled<f64>(b.wide*b.tall,0.0)
+    if depth.len() != wide*tall { return Vec.filled<f64>(b.wide*b.tall,far) }
+    for y in 0..tall { for x in 0..wide { let k = (y*b.tall/tall)*b.wide+x*b.wide/wide; let d = depth[y*wide+x]; out[k] = std.f64.max(out[k],if d > 0.0 { 1.0/d } else { far }) } }
+    out
+}
+
+/// Work out one frame. `walls` comes from `solid`. Light behind a wall never
+/// enters the fog before it. `steady` keeps the past. Without it every frame stands
+/// alone and shows its steps.
+pub fn fill(mut b:Boxes,e:rakt.lamps.Eye,m:Medium,s:Sky,sun:rakt.lamps.Sun,lamps:[rakt.lamps.Lamp],near:rakt.lamps.Boxes,a:rakt.lamps.Atlas,walls:[f64],steady:bool) {
+    if walls.len() != b.wide*b.tall { return }
+    std.mem.swap(mut b.glow,mut b.old)
+    let scale = spread(b,e)
+    b.frame += 1
+    b.reused = 0
+    let shift:[f64;3] = if steady { [part(b.frame%16+1,2)-0.5,part(b.frame%16+1,3)-0.5,part(b.frame%16+1,5)-0.5] } else { [0.0,0.0,0.0] }
+    let past:Option<rakt.lamps.Eye> = if steady { b.eye } else { .None }
+    for k in 0..b.deep {
+        let z = e.near*std.f64.exp((k.to_f64()+0.5+shift[2])/scale)
+        let mid = e.near*std.f64.exp((k.to_f64()+0.5)/scale)
+        for j in 0..b.tall { for i in 0..b.wide {
+            // Stay in front of what is solid.
+            let z = std.f64.min(z,walls[j*b.wide+i]*0.985)
+            let u = (i.to_f64()+0.5+shift[0])/b.wide.to_f64()
+            let v = (j.to_f64()+0.5+shift[1])/b.tall.to_f64()
+            let way = rakt.motion.plus(e.forward,rakt.motion.plus(rakt.motion.scale(e.side,(u*2.0-1.0)*e.wide),rakt.motion.scale(e.up,(v*2.0-1.0)*e.tall)))
+            let p = rakt.motion.plus(e.eye,rakt.motion.scale(way,z))
+            let t = thickness(m,p)
+            let at = ((k*b.tall+j)*b.wide+i)*4
+            let g = rakt.spatial.v(0.0,0.0,0.0)
+            if t > 0.0 {
+                let (from,to) = rakt.lamps.near(near,u,v,z)
+                g = rakt.motion.scale(gathered(m,s,sun,lamps,near.list.view_of()[from..to],a,p,rakt.motion.scale(way,1.0/std.f64.sqrt(rakt.spatial.dot(way,way))),z),t)
+            }
+            let new = [g.x,g.y,g.z,t]
+            if past is .Some(q) {
+                // Where the middle of this box was a frame ago.
+                let c = rakt.motion.plus(e.eye,rakt.motion.scale(rakt.motion.plus(e.forward,rakt.motion.plus(rakt.motion.scale(e.side,((i.to_f64()+0.5)/b.wide.to_f64()*2.0-1.0)*e.wide),rakt.motion.scale(e.up,((j.to_f64()+0.5)/b.tall.to_f64()*2.0-1.0)*e.tall))),mid))
+                let d = rakt.spatial.minus(c,q.eye)
+                let oz = rakt.spatial.dot(d,q.forward)
+                if oz > q.near {
+                    let x = (rakt.spatial.dot(d,q.side)/(oz*q.wide)*0.5+0.5)*b.wide.to_f64()-0.5
+                    let y = (rakt.spatial.dot(d,q.up)/(oz*q.tall)*0.5+0.5)*b.tall.to_f64()-0.5
+                    let w = std.f64.ln(oz/q.near)*scale-0.5
+                    if x > -0.5 && y > -0.5 && x < b.wide.to_f64()-0.5 && y < b.tall.to_f64()-0.5 && w < b.deep.to_f64()-0.5 {
+                        let was = blend(b.old,b.wide,b.tall,b.deep,x,y,w)
+                        // A large change is news. Small ones are noise.
+                        let n = new[0]+new[1]+new[2]+new[3]*0.02
+                        let o = was[0]+was[1]+was[2]+was[3]*0.02
+                        let change = std.num.clamp<f64>((std.f64.abs(n-o)/(std.f64.max(n,o)+0.0001)-0.15)/0.35,0.0,1.0)
+                        let keep = 0.92-0.72*change
+                        for c2 in 0u64..4 { new[c2] += (was[c2]-new[c2])*keep }
+                        b.reused += 1
+                    }
+                }
+            }
+            for c in 0u64..4 { b.glow[at+c] = new[c] }
+        } }
+    }
+    b.eye = .Some(e)
+    // Add up along each ray, from the eye outwards.
+    for j in 0..b.tall { for i in 0..b.wide {
+        let x = ((i.to_f64()+0.5)/b.wide.to_f64()*2.0-1.0)*e.wide
+        let y = ((j.to_f64()+0.5)/b.tall.to_f64()*2.0-1.0)*e.tall
+        let long = std.f64.sqrt(1.0+x*x+y*y)
+        let sum:[f64;4] = [0.0,0.0,0.0,1.0]
+        for k in 0..b.deep {
+            let from = ((k*b.tall+j)*b.wide+i)*4
+            for c in 0u64..4 { b.sum[from+c] = sum[c] }
+            let z0 = if k == 0 { 0.0 } else { e.near*std.f64.exp(k.to_f64()/scale) }
+            let z1 = e.near*std.f64.exp((k+1).to_f64()/scale)
+            step(mut sum,[b.glow[from],b.glow[from+1],b.glow[from+2]],b.glow[from+3],(z1-z0)*long)
+        }
+        let end = ((b.deep*b.tall+j)*b.wide+i)*4
+        for c in 0u64..4 { b.sum[end+c] = sum[c] }
+    } }
+}
+
+/// Pass through one even piece. Exact for any length.
+priv fn step(mut sum:[f64;4],glow:[f64;3],thick:f64,metres:f64) {
+    if thick <= 0.0 { return }
+    let t = std.f64.exp(-thick*metres)
+    for c in 0u64..3 { sum[c] += sum[3]*glow[c]*(1.0-t)/thick }
+    sum[3] *= t
+}
+
+priv fn blend(v:Vec<f64>,wide:u64,tall:u64,deep:u64,x:f64,y:f64,z:f64) -> [f64;4] {
+    let i = std.f64.floor(x)
+    let j = std.f64.floor(y)
+    let k = std.f64.floor(z)
+    let out:[f64;4] = [0.0,0.0,0.0,0.0]
+    for q in 0u64..8 {
+        let w = (if q&1 == 0 { 1.0-(x-i) } else { x-i })*(if q&2 == 0 { 1.0-(y-j) } else { y-j })*(if q&4 == 0 { 1.0-(z-k) } else { z-k })
+        if w == 0.0 { continue }
+        let a = std.num.clamp<f64>(i+(q&1).to_f64(),0.0,(wide-1).to_f64()).to_u64()
+        let b = std.num.clamp<f64>(j+((q>>1)&1).to_f64(),0.0,(tall-1).to_f64()).to_u64()
+        let c = std.num.clamp<f64>(k+(q>>2).to_f64(),0.0,(deep-1).to_f64()).to_u64()
+        let at = ((c*tall+b)*wide+a)*4
+        for n in 0u64..4 { out[n] += v[at+n]*w }
+    }
+    out
+}
+
+/// Fog between the eye and a place in the view: the light it adds, and the
+/// part of what lies behind that still shows.
+pub fn through(b:Boxes,u:f64,v:f64,z:f64) -> (rakt.spatial.Point,f64) {
+    let e = b.eye ?? return (rakt.spatial.v(0.0,0.0,0.0),1.0)
+    let k = if z <= e.near { 0.0 } else { std.f64.min(std.f64.ln(z/e.near)*spread(b,e),b.deep.to_f64()) }
+    let r = blend(b.sum,b.wide,b.tall,b.deep+1,u*b.wide.to_f64()-0.5,v*b.tall.to_f64()-0.5,k)
+    (rakt.spatial.v(r[0],r[1],r[2]),r[3])
+}
+
+/// The slow way for comparison: many even steps along one ray.
+pub fn march(e:rakt.lamps.Eye,m:Medium,s:Sky,sun:rakt.lamps.Sun,lamps:[rakt.lamps.Lamp],near:rakt.lamps.Boxes,a:rakt.lamps.Atlas,u:f64,v:f64,z:f64,steps:u64) -> (rakt.spatial.Point,f64) {
+    let way = rakt.motion.plus(e.forward,rakt.motion.plus(rakt.motion.scale(e.side,(u*2.0-1.0)*e.wide),rakt.motion.scale(e.up,(v*2.0-1.0)*e.tall)))
+    let long = std.f64.sqrt(rakt.spatial.dot(way,way))
+    let sum:[f64;4] = [0.0,0.0,0.0,1.0]
+    for i in 0..steps {
+        let d = (i.to_f64()+0.5)/steps.to_f64()*z
+        let p = rakt.motion.plus(e.eye,rakt.motion.scale(way,d))
+        let t = thickness(m,p)
+        if t <= 0.0 { continue }
+        let (from,to) = rakt.lamps.near(near,u,v,d)
+        let g = gathered(m,s,sun,lamps,near.list.view_of()[from..to],a,p,rakt.motion.scale(way,1.0/long),d)
+        step(mut sum,[g.x*t,g.y*t,g.z*t],t,z/steps.to_f64()*long)
+    }
+    (rakt.spatial.v(sum[0],sum[1],sum[2]),sum[3])
+}
