@@ -1,0 +1,283 @@
+namespace prism
+
+/// One frame is 15 jobs. Simulation jobs write the next tick while render jobs
+/// read an immutable snapshot of the previous one, so both can run at once.
+const CREW_PHYSICS:u64 = 0
+const CREW_SOUND:u64 = 1
+const CREW_SPARKS:u64 = 2
+const CREW_ACTORS:u64 = 3
+const CREW_VIEWS:u64 = 11
+const CREW_JOBS:u64 = 15
+const CREW_FRAMES:u64 = 180
+
+@derive(std.Default)
+priv struct CrewState {
+    world:rakt.physics.World = .{}
+    mixer:Vec<rakt.acoustics.Mixer> = []
+    block:Vec<rakt.acoustics.Stereo> = []
+    pcm:std.bytes.Bytes = std.bytes.Bytes.new()
+    sparks:Vec<rakt.particles.System> = []
+    page:Vec<rakt.particles.Impact> = []
+    contacts:u64 = 0
+    players:Vec<rakt.motion.Player> = []
+    joints:Vec<rakt.motion.Transform> = []
+    bones:Vec<rakt.motion.Bone> = []
+    markers:Vec<u64> = []
+    skins:Vec<Vec<rakt.motion.Skinned>> = []
+    picture:Vec<rakt.pixels.Canvas> = []
+    failed:bool = false
+}
+
+/// Everything a view may read. Nothing writes it while a stage runs.
+priv struct CrewSnapshot { tick:u64 = 0, bodies:Vec<rakt.physics.Body> = [], skins:Vec<Vec<rakt.motion.Skinned>> = [] }
+
+priv struct CrewAssets { course:Course, mesh:rakt.motion.Skin, choice:rakt.motion.Choice, ticks:u64 }
+
+priv fn crew_jobs(overlap:bool) -> Vec<rakt.crew.Job> {
+    // 1 to 11 are simulation results, 100 is the snapshot, 200 up are images.
+    let jobs:Vec<rakt.crew.Job> = []
+    for i in 0..CREW_JOBS {
+        if i < CREW_VIEWS {
+            jobs.push(.{writes:[i+1],priority:if i == CREW_PHYSICS { 5 } else { 1 },scratch:1048576})
+            continue
+        }
+        let reads:Vec<u64> = [100]
+        // Without a snapshot a view must wait for the tick it draws.
+        if !overlap { for k in 0..CREW_VIEWS { reads.push(k+1) } }
+        jobs.push(.{reads:move reads,writes:[200+i],priority:9,scratch:4194304})
+    }
+    jobs
+}
+
+priv fn crew_states(a:CrewAssets) -> Option<Vec<CrewState>> {
+    let list:Vec<CrewState> = []
+    for i in 0..CREW_JOBS {
+        let s = CrewState {}
+        if i == CREW_PHYSICS {
+            let crate = rakt.physics.box(mut s.world,.{x:0.35,y:0.35,z:0.35}) ?? return .None
+            let items:Vec<rakt.physics.Body> = [.{id:1,center:.{y:-0.5},half:.{x:12.0,y:0.5,z:12.0}}]
+            for k in 0u64..150 {
+                items.push(.{id:k+2,center:.{x:(k%5).to_f64()*0.9-1.8+(k%3).to_f64()*0.05,y:0.6+(k/25).to_f64()*0.95,
+                    z:((k/5)%5).to_f64()*0.9-1.8+(k%7).to_f64()*0.02},shape:crate.id,inverse_mass:0.5})
+            }
+            if !rakt.physics.insert(mut s.world,items.view_of()) { return .None }
+        } else if i == CREW_SOUND {
+            let m = rakt.acoustics.open(8,4096,1) ?? return .None
+            for k in 0u64..8 {
+                if !rakt.acoustics.queue(mut m,.{id:k+1,at:0,frames:400000,source:.{position:.{x:k.to_f64()-3.5,z:3.0}},gain:0.08}) { return .None }
+            }
+            s.mixer.push(move m)
+            for k in 0u64..4096 { s.pcm.push_u16_le(((k*37)%4000).to_u16()) }
+        } else if i == CREW_SPARKS {
+            let effects:Vec<rakt.particles.Effect> = []
+            for k in 0u64..16 {
+                effects.push(.{seed:(k*977+5).to_u32(),x:k.to_i64()*20,y:60,spread:24,floor_y:-20,vx:0,vy:2,jitter:2,
+                    ax:0,ay:-1,life:32,radius:1,color:0xffffff,kind:0,priority:500})
+            }
+            let .Ok(p) = rakt.particles.create(.{slots:40000,bursts:16,page:40000},move effects) else { return .None }
+            s.sparks.push(move p)
+        } else if i < CREW_VIEWS {
+            for k in 0u64..32 {
+                let p = rakt.motion.player(a.course.animation)
+                let start = rakt.motion.Choice {clip:a.choice.clip,frame:(i*5+k*3)%a.ticks}
+                if !rakt.motion.transition(a.course.animation,mut p,start,0) { return .None }
+                s.players.push(move p)
+                s.skins.push([])
+            }
+        }
+        list.push(move s)
+    }
+    .Some(move list)
+}
+
+priv fn crew_actors(a:CrewAssets,mut s:CrewState) -> bool {
+    for i in 0..s.players.len() {
+        if rakt.motion.advance_into(a.course.animation,mut s.players[i],1,mut s.markers) is .None ||
+           !rakt.motion.world_into(a.course.animation.rig.view_of(),s.players[i].pose,mut s.joints) ||
+           !rakt.motion.palette(a.course.rest.view_of(),s.joints.view_of(),mut s.bones) ||
+           !rakt.motion.skin_into(s.bones.view_of(),a.mesh,mut s.skins[i]) { return false }
+        if rakt.motion.frame(s.players[i]) == a.ticks {
+            s.players[i].pose.root = rakt.spatial.v(0.0,0.0,0.0)
+            s.players[i].pose.facing = .{}
+            if !rakt.motion.transition(a.course.animation,mut s.players[i],a.choice,0) { return false }
+        }
+    }
+    true
+}
+
+priv fn crew_view(view:u64,shot:CrewSnapshot) -> Option<rakt.pixels.Canvas> {
+    let angle = view.to_f64()*1.5707963267948966+0.4
+    let camera = rakt.spatial.Camera {eye:rakt.spatial.v(-9.0*std.f64.sin(angle),4.6,-9.0*std.f64.cos(angle)),yaw:angle,pitch:-0.33,focal_px:175.0}
+    let sun = rakt.spatial.Camera {eye:rakt.spatial.v(-9.0,17.0,-10.0),yaw:0.72,pitch:-0.90,focal_px:150.0}
+    let probe = rakt.spatial.inspect_geometry(camera,sun)
+    for i in 0..shot.bodies.len() {
+        let b = shot.bodies[i]
+        let h = if i == 0 { b.half } else { rakt.physics.V {x:0.35,y:0.35,z:0.35} }
+        let ink = if i == 0 { 0x01566b74 } else if i%3 == 0 { 0x01c64f3c } else if i%3 == 1 { 0x01c98a45 } else { 0x013f8f96 }
+        let m = rakt.spatial.Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+        for k in 0u64..8 {
+            let p = tumble_turn(b.rotation,.{x:if k&1 == 0 { -h.x } else { h.x },y:if k&2 == 0 { -h.y } else { h.y },
+                z:if k&4 == 0 { -h.z } else { h.z }})
+            rakt.spatial.append_world(mut m.vertices,rakt.spatial.v(b.center.x+p.x,b.center.y+p.y,b.center.z+p.z),ink)
+        }
+        for k in 0u64..12 { face(mut m,TUMBLE_BOX[k*3].to_u32(),TUMBLE_BOX[k*3+1].to_u32(),TUMBLE_BOX[k*3+2].to_u32()) }
+        if !rakt.spatial.submit_probe(mut probe,m,(i+1).to_u32(),2,0x268ca6,true,true) { return .None }
+    }
+    // Couriers stand in a ring around the crates.
+    for i in 0..shot.skins.len() {
+        if shot.skins[i].is_empty() { continue }
+        let turn = i.to_f64()*0.0245436926
+        let far = 5.0+(i%4).to_f64()*1.1
+        let m = rakt.spatial.Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+        for v in shot.skins[i] {
+            rakt.spatial.append_world(mut m.vertices,rakt.spatial.v(far*std.f64.sin(turn)+v.p.x,v.p.y,far*std.f64.cos(turn)+v.p.z),0x01e8dcc0)
+        }
+        for k in 0..shot.skins[i].len()/3 { face(mut m,(k*3).to_u32(),(k*3+1).to_u32(),(k*3+2).to_u32()) }
+        if !rakt.spatial.submit_probe(mut probe,m,(i+1000).to_u32(),2,0x268ca6,true,true) { return .None }
+    }
+    let maps = rakt.spatial.lit_inspection(probe,60.0,0x9bc2cb,.None) ?? return .None
+    .Some(maps.color.clone())
+}
+
+priv fn crew_work(a:CrewAssets,shot:CrewSnapshot,job:u64,mut s:CrewState) {
+    if job >= CREW_VIEWS {
+        s.picture.truncate(0)
+        let image = crew_view(job-CREW_VIEWS,shot) ?? { s.failed = true; return }
+        s.picture.push(move image)
+    } else if job == CREW_PHYSICS {
+        if !rakt.physics.step(mut s.world,.{y:-9.81}).is_empty() || !rakt.physics.step(mut s.world,.{y:-9.81}).is_empty() { s.failed = true }
+    } else if job == CREW_SOUND {
+        for i in 0u64..8 {
+            let w = rakt.acoustics.writable(s.mixer[0],i+1) ?? continue
+            if !rakt.acoustics.feed(mut s.mixer[0],i+1,w.first,s.pcm.view_of()[0..w.count*2]) { s.failed = true }
+        }
+        let room = rakt.acoustics.Geometry {}
+        if !rakt.acoustics.render_into(mut s.mixer[0],room,.{motion:.{position:.{}}},800,mut s.block) { s.failed = true }
+    } else if job == CREW_SPARKS {
+        for i in 0u64..16 { let _ = rakt.particles.enqueue(mut s.sparks[0],i,70) }
+        if !rakt.particles.publish(mut s.sparks[0]).is_empty() || !rakt.particles.advance(mut s.sparks[0]).is_empty() { s.failed = true }
+        while rakt.particles.counters(s.sparks[0]).pending > 0 { s.contacts += rakt.particles.drain_into(mut s.sparks[0],mut s.page) }
+    } else if !crew_actors(a,mut s) { s.failed = true }
+}
+
+@derive(std.Json)
+priv struct CrewReport {
+    overlap:bool
+    width:u64
+    stages:u64
+    state:str
+    images:str
+    p50_ns:u64
+    p95_ns:u64
+    worst_ns:u64
+    idle_ns:u64
+    busy_ns:u64
+    /// Input is sampled at the start of a frame. This is the median time until
+    /// the image that contains it is complete.
+    input_ns:u64
+}
+
+/// Hash simulation after each tick, and hash images by the tick they show.
+/// Both must match for every worker count and for either schedule.
+priv fn crew_run(a:CrewAssets,overlap:bool,save:bool) -> Option<CrewReport> needs { std.sys.Clock,std.sys.Fs,std.tasks.Tasks } {
+    let jobs = crew_jobs(overlap)
+    let .Ok(plan) = rakt.crew.plan(jobs.view_of(),67108864) else { return .None }
+    let states = crew_states(a) ?? return .None
+    let list = rakt.crew.lanes(plan,move states) ?? return .None
+    let place:Vec<u64> = []
+    for j in 0..CREW_JOBS { place.push(rakt.crew.lane_of(plan,j) ?? return .None) }
+    let shot = CrewSnapshot {}
+    crew_publish(place.view_of(),mut list,mut shot,0)
+    let hash = std.hash.Blake3.new()
+    let film = std.hash.Blake3.new()
+    let costs:Vec<u64> = []
+    let busy:Vec<u64> = []
+    let idle:Vec<u64> = []
+    let began:Vec<u64> = []
+    let delay:Vec<u64> = []
+    for t in 1..CREW_FRAMES+1 {
+        let start = std.sys.Clock.now()
+        began.push(start)
+        let load = rakt.crew.Load {}
+        for k in 0..plan.stages.len() {
+            let stage = rakt.crew.begin(plan,k) ?? return .None
+            std.tasks.par_for_chunks_mut(mut list.slice_mut(stage.first,stage.end),1) { i, lane =>
+                rakt.crew.enter(mut lane[0])
+                crew_work(a,shot,lane[0].job,mut lane[0].state)
+                rakt.crew.leave(mut lane[0])
+            }
+            rakt.crew.finish(stage,list.view_of(),mut load)
+            // Without overlap the views wait for this tick's snapshot.
+            if !overlap && k == 0 { crew_publish(place.view_of(),mut list,mut shot,t) }
+        }
+        let shown = shot.tick
+        let end = std.sys.Clock.now()
+        if shown > 0 && t > 20 { delay.push(end-began[shown-1]) }
+        if overlap { crew_publish(place.view_of(),mut list,mut shot,t) }
+        let total = std.sys.Clock.now()-start
+        if t > 20 { costs.push(total); busy.push(load.busy_ns); idle.push(load.idle_ns) }
+        for l in list { if l.state.failed { return .None } }
+        crew_digest(place.view_of(),list.view_of(),mut hash)
+        // The last overlapped tick has no later frame to show it.
+        if shown > 0 && shown < CREW_FRAMES {
+            film.update("$shown")
+            for v in CREW_VIEWS..CREW_JOBS { film.update(rakt.pixels.png(list[place[v]].state.picture[0]).view_of()) }
+        }
+        if save && shown == 60 {
+            for v in CREW_VIEWS..CREW_JOBS {
+                std.sys.Fs.write_atomic("prism-results/crew/view-${v-CREW_VIEWS}.png",rakt.pixels.png(list[place[v]].state.picture[0])) ?? return .None
+            }
+        }
+    }
+    costs.sort()
+    busy.sort()
+    idle.sort()
+    delay.sort()
+    let n = costs.len()
+    .Some(.{overlap:overlap,width:std.tasks.Tasks.width(),stages:plan.stages.len(),state:std.enc.hex_32(hash.finish()),
+        images:std.enc.hex_32(film.finish()),p50_ns:costs[n/2],p95_ns:costs[n*95/100],worst_ns:costs[n-1],
+        idle_ns:idle[n/2],busy_ns:busy[n/2],input_ns:delay[delay.len()/2]})
+}
+
+/// Copy finished results on the calling thread, in job order.
+priv fn crew_publish(place:[u64],mut list:Vec<rakt.crew.Lane<CrewState>>,mut shot:CrewSnapshot,tick:u64) {
+    shot.tick = tick
+    shot.bodies = rakt.physics.debug_shapes(list[place[CREW_PHYSICS]].state.world)
+    let k = 0u64
+    for j in CREW_ACTORS..CREW_VIEWS {
+        for i in 0..list[place[j]].state.skins.len() {
+            if k == shot.skins.len() { shot.skins.push([]) }
+            shot.skins[k].truncate(0)
+            shot.skins[k].append_copy(list[place[j]].state.skins[i])
+            k += 1
+        }
+    }
+}
+
+priv fn crew_digest(place:[u64],list:[rakt.crew.Lane<CrewState>],mut hash:std.hash.Blake3) {
+    for b in rakt.physics.debug_shapes(list[place[CREW_PHYSICS]].state.world) { hash.update("${b.center.x},${b.center.y},${b.spin.z}") }
+    let sound = list[place[CREW_SOUND]].state.block.view_of()
+    hash.update("${sound[0].left},${sound[799].right}")
+    let c = rakt.particles.counters(list[place[CREW_SPARKS]].state.sparks[0])
+    hash.update("${c.live},${c.collisions},${list[place[CREW_SPARKS]].state.contacts}")
+    for j in CREW_ACTORS..CREW_VIEWS {
+        for s in list[place[j]].state.skins { hash.update("${s[83].p.x},${s[83].p.y},${s[40].normal.z}") }
+    }
+}
+
+pub fn crew_route() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.tasks.Tasks } {
+    let raw = std.sys.Fs.read_text("prism/courier.json") ?? return 3
+    std.sys.Fs.make_dir_all("prism-results/crew") ?? return 3
+    let course = courier_course(raw) ?? return 1
+    let mesh = rakt.motion.skin_mesh(course.mesh.view_of(),course.rest.len()) ?? return 1
+    let choice = rakt.motion.Choice {clip:course.animation.clips[0].id}
+    let ticks = course.animation.clips[0].ticks
+    let assets = CrewAssets {course:move course,mesh:move mesh,choice:choice,ticks:ticks}
+    let rows:Vec<str> = []
+    for overlap in [false,true] {
+        let r = crew_run(assets,overlap,overlap) ?? { std.sys.Stdio.eprintln("crew_$overlap"); return 1 }
+        rows.push(std.json.encode(r))
+    }
+    std.sys.Stdio.write_out("{\"ok\":true,\"runs\":[${std.text.join(rows,",")}]}\n") ?? return 3
+    0
+}

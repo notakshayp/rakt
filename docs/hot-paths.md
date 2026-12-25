@@ -1,0 +1,72 @@
+# Hot paths
+
+[Benchmark](../examples/consumer/prism/hotpaths.blood) · [Solver](../engine/physics_crowd.blood) · [Skinning](../engine/motion_pose.blood)
+
+The systems every game runs each frame should not allocate once they reach working size. The **Hot paths** row in the [shared suite](benchmarks.md) measures seven of them on the CPU and fails if any one allocates in its measured frames. In an exported SDK, run `blood run prism.hotpaths --release`.
+
+## Before and after
+
+Each system warms up, then runs 240 measured frames. Values are the median of five interleaved runs of f633d4b and this change on one Linux x86-64 virtual machine, in release builds. Lower rank costs more. Counts are per frame.
+
+| Rank | System and work | p50 ms | p95 ms | p99 ms | Allocations | Bytes |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Spheres, 400 awake spheres | 1.966 → 1.262 | 2.410 → 1.582 | 2.552 → 1.624 | 93 → 0 | 2,543,397 → 0 |
+| 2 | Particles, 74,000 live particles | 1.962 → 1.205 | 2.791 → 1.838 | 3.221 → 2.095 | 1 → 0 | 30,729 → 0 |
+| 3 | Skinning, 21,504 vertices | 1.063 → 0.264 | 1.306 → 0.312 | 1.439 → 0.375 | 1,536 → 0 | 3,108,864 → 0 |
+| 4 | Crates, 100 awake crates | 0.518 → 0.292 | 0.775 → 0.331 | 0.810 → 0.351 | 5,264 → 0 | 2,035,180 → 0 |
+| 5 | Mixing, 16 voices, 800 samples | 0.140 → 0.147 | 0.158 → 0.166 | 0.171 → 0.200 | 1 → 0 | 12,808 → 0 |
+| 6 | Animation, 256 players sampled and posed | 0.130 → 0.108 | 0.152 → 0.124 | 0.167 → 0.135 | 1,088 → 0 | 612,693 → 0 |
+| 7 | Culling, 10,000 bounds | 0.053 → 0.055 | 0.064 → 0.066 | 0.070 → 0.078 | 0 → 0 | 0 → 0 |
+
+Culling was already free of allocations and is unchanged. Mixing lost its allocation but not its cost. Treat small differences in either as noise.
+
+## What changed
+
+- **Contacts.** A step no longer copies the world. It keeps the previous state in reused buffers and restores it if the step is refused. Overlapping solids are measured along their least axis first, so a resting box needs no closest-point search. The solver reads velocity, spin and mass from a compact list, skips contacts whose impulse did not change, and never turns a ball with a push through its centre.
+- **Skinning.** `palette` turns each joint into one matrix. `skin_mesh` checks vertices once. `skin_into` blends two matrices and transforms with four SIMD lanes. `skin` stays as the scalar reference, and a test bounds the difference below 10⁻¹² m.
+- **Particles.** Contact depends on height alone. Skip the sideways samples, and skip the vertical jitter while no jitter could reach the floor.
+- **Animation.** Sampling writes into the player's own pose and finds its key by bisection.
+
+## Reuse storage in a game
+
+Keep one list per system and pass it every frame. The original calls still return a new list.
+
+| Allocates | Reuses |
+| --- | --- |
+| `rakt.motion.world` | `world_into(rig,pose,mut list)` |
+| `rakt.motion.skin` | `palette(bind,posed,mut bones)`, then `skin_into(bones,mesh,mut list)` |
+| `rakt.motion.advance` | `advance_into(graph,mut player,cadence,mut markers)` |
+| `rakt.particles.drain` | `drain_into(mut system,mut page)` |
+| `rakt.acoustics.render` | `render_into(mut mixer,geometry,ear,count,mut block)` |
+
+Physics reuses its own storage and needs no change. A world still allocates while its contact lists grow. Worlds with links allocate a few lists per substep. `contacts`, `links` and `debug_shapes` return new lists when called. These figures cover CPU work only.
+
+## Catch a regression
+
+Two checks run on every pull request.
+
+1. **Reviewed baselines** runs in the shared suite on Linux and macOS. [The file](../bench/baselines.json) lists counters such as draws, triangles, uploaded bytes and allocations with the most each may reach. They depend on the work and not on the machine, so one unit over the ceiling fails and names the counter. A missing counter also fails. Lower a ceiling when a change improves it. Raise one only in a reviewed change that explains why.
+2. **Speed against the base revision** runs on Linux in the same job, so both versions share one machine. Reproduce it from a committed checkout with `blood run rakt.compare -- HEAD^1`, or name any revision.
+
+The speed check builds the hot path benchmark from both revisions. It runs one system at a time, old and new back to back, in twelve pairs of alternating order. Each run contributes its fastest tenth of frames, because other work on the host can only add time.
+
+| Result | Rule | Fails |
+| --- | --- | --- |
+| Slower | At least 10% slower in the middle pair, and at least 5% slower in all but the two best pairs | Yes |
+| Allocates | More allocations than the base in any run | Yes |
+| Unclear | A middle slowdown that does not repeat, or pairs that disagree by more than 25% | No. It makes no claim |
+| Steady, Faster | Everything else | No |
+
+A change below 10% can pass unnoticed, so several small slowdowns can add up. Compare with an older revision to check for that.
+
+Prove the alarm works with `blood run rakt.compare -- HEAD --plant slow`, which gives skinning about 20% more work, and `--plant alloc`, which allocates once in 240 frames. Both must exit 1. Comparing `HEAD` with itself must exit 0.
+
+One trial on a shared four-core Linux virtual machine compared this revision with itself.
+
+| Runs | Planted | Exit 1 | Skinning, new / old |
+| ---: | --- | ---: | --- |
+| 10 | Nothing | 0 | Not flagged |
+| 5 | About 20% more skinning work | 5 | 1.202 to 1.204 |
+| 1 | One allocation in 240 frames | 1 | 1.000 |
+
+Clean runs reported between zero and five of the seven systems as unclear, depending on how busy the host was. An unclear system is not checked for speed in that run.

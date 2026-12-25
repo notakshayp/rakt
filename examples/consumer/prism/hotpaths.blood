@@ -1,0 +1,213 @@
+namespace prism
+
+/// Seven systems, each run for a warm period and then measured alone.
+/// A frame is one simulation or presentation step of that system.
+@derive(std.Json)
+priv struct HotRow {
+    name:str
+    work:u64
+    frames:u64
+    /// Fastest tenth. Other work on the host can only add time.
+    p10_ns:u64
+    p50_ns:u64
+    p95_ns:u64
+    p99_ns:u64
+    allocations:u64
+    bytes:u64
+    check:str
+}
+
+priv struct Meter { costs:Vec<u64>, start:u64 = 0, heap:u64 = 0, size:u64 = 0, allocations:u64 = 0, bytes:u64 = 0 }
+
+priv fn meter(frames:u64) -> Meter { .{costs:Vec.with_capacity<u64>(frames)} }
+
+priv fn begin_frame(mut m:Meter) needs { std.sys.Clock } {
+    m.heap = std.perf.heap_allocs()
+    m.size = std.perf.heap_bytes()
+    m.start = std.sys.Clock.now()
+}
+
+priv fn end_frame(mut m:Meter) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    m.allocations += std.perf.heap_allocs()-m.heap
+    m.bytes += std.perf.heap_bytes()-m.size
+    m.costs.push(now-m.start)
+}
+
+priv fn hot_row(mut m:Meter,name:str,work:u64,check:str) -> HotRow {
+    m.costs.sort()
+    let n = m.costs.len()
+    .{name:name.clone(),work:work,frames:n,p10_ns:m.costs[n/10],p50_ns:m.costs[n/2],p95_ns:m.costs[n*95/100],p99_ns:m.costs[n*99/100],
+        allocations:m.allocations,bytes:m.bytes,check:check.clone()}
+}
+
+priv fn hot_physics(crates:bool) -> Option<HotRow> needs { std.sys.Clock } {
+    let w = rakt.physics.World {}
+    let shape = 0u64
+    if crates { shape = (rakt.physics.box(mut w,.{x:0.35,y:0.35,z:0.35}) ?? return .None).id }
+    let items:Vec<rakt.physics.Body> = [.{id:1,center:.{y:-0.5},half:.{x:5.0,y:0.5,z:5.0}},
+        .{id:2,center:.{x:-4.5,y:20.0},half:.{x:0.5,y:20.0,z:5.0}},.{id:3,center:.{x:4.5,y:20.0},half:.{x:0.5,y:20.0,z:5.0}},
+        .{id:4,center:.{z:-4.5,y:20.0},half:.{x:5.0,y:20.0,z:0.5}},.{id:5,center:.{z:4.5,y:20.0},half:.{x:5.0,y:20.0,z:0.5}}]
+    let n = if crates { 100u64 } else { 400 }
+    for i in 0..n {
+        let p = rakt.physics.V {x:(i%7).to_f64()*1.1-3.3+(i%5).to_f64()*0.02,y:0.7+(i/49).to_f64()*1.1,z:((i/7)%7).to_f64()*1.1-3.3+(i%3).to_f64()*0.02}
+        items.push(.{id:i+10,center:p,shape:shape,radius:if crates { 0.0 } else { 0.45 },inverse_mass:1.0})
+    }
+    if !rakt.physics.insert(mut w,items.view_of()) { return .None }
+    let m = meter(240)
+    for t in 0u64..840 {
+        // Keep the pile awake so every measured step does full work.
+        if t%60 == 59 { let _ = rakt.physics.impulse(mut w,10+t%n,.{y:3.0},.{x:0.1}) }
+        if t >= 600 { begin_frame(mut m) }
+        let error = rakt.physics.step(mut w,.{y:-9.81})
+        if t >= 600 { end_frame(mut m) }
+        if !error.is_empty() { return .None }
+    }
+    let end = std.enc.hex_32(std.hash.blake3(std.json.encode(rakt.physics.debug_shapes(w))))
+    .Some(hot_row(mut m,if crates { "Crates" } else { "Spheres" },n,end))
+}
+
+priv fn hot_animation(course:Course) -> Option<HotRow> needs { std.sys.Clock } {
+    let players:Vec<rakt.motion.Player> = []
+    let id = course.animation.clips[0].id
+    let ticks = course.animation.clips[0].ticks
+    let choice = rakt.motion.Choice {clip:id}
+    for _ in 0u64..256 {
+        let p = rakt.motion.player(course.animation)
+        if !rakt.motion.transition(course.animation,mut p,choice,0) { return .None }
+        players.push(move p)
+    }
+    let m = meter(240)
+    let bones:Vec<rakt.motion.Transform> = []
+    let markers:Vec<u64> = []
+    let sum = 0.0
+    for t in 0u64..260 {
+        if t >= 20 { begin_frame(mut m) }
+        for i in 0u64..256 {
+            let _ = rakt.motion.advance_into(course.animation,mut players[i],1,mut markers) ?? return .None
+            if !rakt.motion.world_into(course.animation.rig.view_of(),players[i].pose,mut bones) { return .None }
+            sum += bones[14].p.y
+            if rakt.motion.frame(players[i]) == ticks {
+                // Loop in place. The clip starts from the origin again.
+                players[i].pose.root = rakt.spatial.v(0.0,0.0,0.0)
+                players[i].pose.facing = .{}
+                if !rakt.motion.transition(course.animation,mut players[i],choice,0) { return .None }
+            }
+        }
+        if t >= 20 { end_frame(mut m) }
+    }
+    .Some(hot_row(mut m,"Animation",256,"$sum"))
+}
+
+/// Plants prove that the comparison notices a slowdown or one allocation.
+priv fn hot_skinning(course:Course,plant:str) -> Option<HotRow> needs { std.sys.Clock } {
+    let copies = if plant == "slow" { 308u64 } else { 256 }
+    let p = rakt.motion.player(course.animation)
+    if !rakt.motion.transition(course.animation,mut p,.{clip:course.animation.clips[0].id},0) { return .None }
+    for _ in 0u64..7 { let _ = rakt.motion.advance(course.animation,mut p,1) ?? return .None }
+    let bones = rakt.motion.world(course.animation.rig.view_of(),p.pose) ?? return .None
+    let m = meter(240)
+    let sum = 0.0
+    let matrices:Vec<rakt.motion.Bone> = []
+    let mesh = rakt.motion.skin_mesh(course.mesh.view_of(),course.rest.len()) ?? return .None
+    let skin:Vec<rakt.motion.Skinned> = []
+    for t in 0u64..260 {
+        if t >= 20 { begin_frame(mut m) }
+        if plant == "alloc" && t == 100 { let extra = Vec.filled<u64>(4,t); sum += extra[0].to_f64()*0.0 }
+        for _ in 0..copies {
+            if !rakt.motion.palette(course.rest.view_of(),bones.view_of(),mut matrices) ||
+               !rakt.motion.skin_into(matrices.view_of(),mesh,mut skin) { return .None }
+            sum += skin[83].p.y+skin[83].normal.x
+        }
+        if t >= 20 { end_frame(mut m) }
+    }
+    .Some(hot_row(mut m,"Skinning",256*84,"$sum"))
+}
+
+priv fn hot_particles() -> Option<HotRow> needs { std.sys.Clock } {
+    let effects:Vec<rakt.particles.Effect> = []
+    for i in 0u64..64 {
+        effects.push(.{seed:(i*977+5).to_u32(),x:(i%8).to_i64()*40,y:60+(i/8).to_i64()*20,spread:24,floor_y:-20,vx:0,vy:2,jitter:2,
+            ax:0,ay:-1,life:32,radius:1,color:0xffffff,kind:0,priority:500,gameplay:i%4 == 0})
+    }
+    let .Ok(s) = rakt.particles.create(.{slots:120000,bursts:64,page:65536},move effects) else { return .None }
+    let m = meter(240)
+    let hits = 0u64
+    let page:Vec<rakt.particles.Impact> = []
+    for t in 0u64..340 {
+        if t >= 100 { begin_frame(mut m) }
+        for i in 0u64..64 { let _ = rakt.particles.enqueue(mut s,i,60) }
+        if !rakt.particles.publish(mut s).is_empty() || !rakt.particles.advance(mut s).is_empty() { return .None }
+        while rakt.particles.counters(s).pending > 0 { hits += rakt.particles.drain_into(mut s,mut page) }
+        if t >= 100 { end_frame(mut m) }
+    }
+    let live = rakt.particles.counters(s).live
+    .Some(hot_row(mut m,"Particles",live,"$live/$hits"))
+}
+
+priv fn hot_culling() -> Option<HotRow> needs { std.sys.Clock } {
+    let bounds:Vec<rakt.spatial.DetailBounds> = []
+    for i in 0u64..10000 {
+        bounds.push(.{center:rakt.spatial.v((i%100).to_f64()*4.0-200.0,1.0,(i/100).to_f64()*4.0-200.0),radius_m:1.0})
+    }
+    let history = rakt.spatial.detail_history(10000)
+    let policy = rakt.spatial.DetailPolicy {}
+    let m = meter(240)
+    let shown = 0u64
+    for t in 0u64..260 {
+        let lens = rakt.spatial.projection(.{eye:rakt.spatial.v(0.0,8.0,0.0),yaw:t.to_f64()*0.02},1280,720)
+        if t >= 20 { begin_frame(mut m) }
+        let c = rakt.spatial.select_detail(mut history,lens,bounds.view_of(),policy)
+        if t >= 20 { end_frame(mut m) }
+        shown += c.total-c.hidden
+    }
+    .Some(hot_row(mut m,"Culling",10000,"$shown"))
+}
+
+priv fn hot_mixing() -> Option<HotRow> needs { std.sys.Clock } {
+    let m = rakt.acoustics.open(16,4096,1) ?? return .None
+    let g = rakt.acoustics.Geometry {}
+    let ear = rakt.acoustics.Listener {motion:.{position:.{}}}
+    for i in 0u64..16 {
+        if !rakt.acoustics.queue(mut m,.{id:i+1,at:0,frames:400000,source:.{position:.{x:(i%4).to_f64()-1.5,z:2.0+(i/4).to_f64()}},gain:0.05}) { return .None }
+    }
+    let pcm = std.bytes.Bytes.new()
+    for i in 0u64..4096 { pcm.push_u16_le(((i*37)%4000).to_u16()) }
+    let t = meter(240)
+    let hash = std.hash.Blake3.new()
+    let out:Vec<rakt.acoustics.Stereo> = []
+    for f in 0u64..260 {
+        if f >= 20 { begin_frame(mut t) }
+        for i in 0u64..16 {
+            let w = rakt.acoustics.writable(m,i+1) ?? continue
+            if !rakt.acoustics.feed(mut m,i+1,w.first,pcm.view_of()[0..w.count*2]) { return .None }
+        }
+        if !rakt.acoustics.render_into(mut m,g,ear,800,mut out) { return .None }
+        if f >= 20 { end_frame(mut t) }
+        hash.update("${out[799].left}/${out[400].right}")
+    }
+    if rakt.acoustics.metrics(m).underruns != 0 { return .None }
+    let end = std.enc.hex_32(hash.finish())
+    .Some(hot_row(mut t,"Mixing",16*800,end))
+}
+
+pub fn hotpaths() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env } {
+    provide { std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemStdio,std.sys.SystemEnv } {
+        let args = std.os.args()
+        // Optional: one system by index, then a planted fault.
+        let only = if args.is_empty() { std.u64.MAX } else { std.text.parse_u64(args[0]) ?? return 2 }
+        let plant = if args.len() < 2 { "" } else { args[1].clone() }
+        let raw = std.sys.Fs.read_text("prism/courier.json") ?? return 3
+        let course = courier_course(raw) ?? { std.sys.Stdio.eprintln("courier_setup"); return 1 }
+        let rows:Vec<str> = []
+        for i in 0u64..7 {
+            if only != std.u64.MAX && i != only { continue }
+            let r = if i == 0 { hot_physics(false) } else if i == 1 { hot_physics(true) } else if i == 2 { hot_animation(course) }
+                else if i == 3 { hot_skinning(course,plant) } else if i == 4 { hot_particles() } else if i == 5 { hot_culling() } else { hot_mixing() }
+            let row = r ?? { std.sys.Stdio.eprintln("hot_$i"); return 1 }
+            rows.push(std.json.encode(row))
+        }
+        std.sys.Stdio.write_out("{\"ok\":true,\"rows\":[${std.text.join(rows,",")}]}\n") ?? return 3
+        0
+    }
+}

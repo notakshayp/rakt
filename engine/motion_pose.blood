@@ -109,16 +109,23 @@ pub fn joint(rig:[Joint],role:u64) -> Option<u64> {
 }
 
 pub fn world(rig:[Joint],pose:Pose) -> Option<Vec<Transform>> {
-    if pose.local.len() != rig.len() || !finite(pose.root) || !valid_rotation(pose.facing) { return .None }
     let result:Vec<Transform> = []
+    if world_into(rig,pose,mut result) { .Some(move result) } else { .None }
+}
+
+/// The same transforms in caller-owned storage. Reuse one list per thread to
+/// avoid allocating every frame. A refused pose leaves the list incomplete.
+pub fn world_into(rig:[Joint],pose:Pose,mut result:Vec<Transform>) -> bool {
+    result.truncate(0)
+    if pose.local.len() != rig.len() || !finite(pose.root) || !valid_rotation(pose.facing) { return false }
     for i in 0..rig.len() {
-        if rig[i].parent > i || !valid_rotation(pose.local[i]) { return .None }
+        if rig[i].parent > i || !valid_rotation(pose.local[i]) { return false }
         let a = if rig[i].parent == 0 { Transform {p:pose.root,q:pose.facing} } else { result[rig[i].parent-1] }
         let p = plus(a.p,rotate(a.q,rig[i].offset))
-        if !finite(p) { return .None }
+        if !finite(p) { return false }
         result.push(.{p:p,q:product(a.q,pose.local[i])})
     }
-    .Some(move result)
+    true
 }
 
 @derive(Copy,std.Json)
@@ -150,6 +157,69 @@ pub fn skin(bind:[Transform],posed:[Transform],vertices:[Vertex]) -> Option<Vec<
         result.push(.{p:mix(x,y,v.weight),normal:unit(n)})
     }
     .Some(move result)
+}
+
+/// A joint's bind-to-pose matrix as four columns of four lanes.
+@derive(Copy)
+pub struct Bone { c:[f64;16] }
+
+/// Turn each joint into one matrix, so vertices need only multiply and add.
+pub fn palette(bind:[Transform],posed:[Transform],mut bones:Vec<Bone>) -> bool {
+    bones.truncate(0)
+    if bind.len() != posed.len() { return false }
+    for i in 0..bind.len() {
+        let q = product(posed[i].q,inverse(bind[i].q))
+        let x = rotate(q,rakt.spatial.v(1.0,0.0,0.0))
+        let y = rotate(q,rakt.spatial.v(0.0,1.0,0.0))
+        let z = rotate(q,rakt.spatial.v(0.0,0.0,1.0))
+        let t = delta(posed[i].p,rotate(q,bind[i].p))
+        if !finite(x) || !finite(y) || !finite(z) || !finite(t) { return false }
+        bones.push(.{c:[x.x,x.y,x.z,0.0,y.x,y.y,y.z,0.0,z.x,z.y,z.z,0.0,t.x,t.y,t.z,0.0]})
+    }
+    true
+}
+
+/// Vertices checked once for a joint count, ready for fast skinning.
+pub struct Skin { joints:u64, vertices:Vec<Vertex> }
+
+pub fn skin_mesh(vertices:[Vertex],joints:u64) -> Option<Skin> {
+    let list = Vec.with_capacity<Vertex>(vertices.len())
+    for v in vertices {
+        if v.a >= joints || v.b >= joints || !(v.weight >= 0.0 && v.weight <= 1.0) || !finite(v.bind) || !finite(v.normal) { return .None }
+        list.push(v)
+    }
+    .Some(.{joints:joints,vertices:move list})
+}
+
+/// Linear blend skinning into caller-owned storage. It blends the two joint
+/// matrices, then transforms once with four lanes. `skin` is the scalar
+/// reference and the tests bound the difference.
+pub fn skin_into(bones:[Bone],mesh:Skin,mut out:Vec<Skinned>) -> bool {
+    if bones.len() != mesh.joints { out.truncate(0); return false }
+    let n = mesh.vertices.len()
+    if out.len() > n { out.truncate(n) }
+    while out.len() < n { out.push(.{p:rakt.spatial.v(0.0,0.0,0.0),normal:rakt.spatial.v(1.0,0.0,0.0)}) }
+    for i in 0..n {
+        let v = mesh.vertices[i]
+        let c0 = std.simd.f64x4.load_slice(bones[v.a].c,0)
+        let c1 = std.simd.f64x4.load_slice(bones[v.a].c,4)
+        let c2 = std.simd.f64x4.load_slice(bones[v.a].c,8)
+        let c3 = std.simd.f64x4.load_slice(bones[v.a].c,12)
+        if v.weight > 0.0 {
+            let k = std.simd.f64x4.splat(v.weight)
+            c0 = std.simd.f64x4.fma(std.simd.f64x4.sub(std.simd.f64x4.load_slice(bones[v.b].c,0),c0),k,c0)
+            c1 = std.simd.f64x4.fma(std.simd.f64x4.sub(std.simd.f64x4.load_slice(bones[v.b].c,4),c1),k,c1)
+            c2 = std.simd.f64x4.fma(std.simd.f64x4.sub(std.simd.f64x4.load_slice(bones[v.b].c,8),c2),k,c2)
+            c3 = std.simd.f64x4.fma(std.simd.f64x4.sub(std.simd.f64x4.load_slice(bones[v.b].c,12),c3),k,c3)
+        }
+        let p = std.simd.f64x4.fma(c0,std.simd.f64x4.splat(v.bind.x),std.simd.f64x4.fma(c1,std.simd.f64x4.splat(v.bind.y),
+            std.simd.f64x4.fma(c2,std.simd.f64x4.splat(v.bind.z),c3)))
+        let m = std.simd.f64x4.fma(c0,std.simd.f64x4.splat(v.normal.x),std.simd.f64x4.fma(c1,std.simd.f64x4.splat(v.normal.y),
+            std.simd.f64x4.mul(c2,std.simd.f64x4.splat(v.normal.z))))
+        out[i] = .{p:rakt.spatial.v(std.simd.f64x4.lane(p,0),std.simd.f64x4.lane(p,1),std.simd.f64x4.lane(p,2)),
+            normal:unit(rakt.spatial.v(std.simd.f64x4.lane(m,0),std.simd.f64x4.lane(m,1),std.simd.f64x4.lane(m,2)))}
+    }
+    true
 }
 
 /// Match simulated world rotations to the rig before blending. World

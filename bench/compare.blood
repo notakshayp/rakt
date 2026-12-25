@@ -1,0 +1,126 @@
+namespace rakt.checks
+
+const PAIRS:u64 = 12
+
+priv enum Speed { Steady, Faster, Slower, Unclear }
+
+/// Ratios compare new with old in one back-to-back pair. A slowdown must be
+/// large in the middle and present in nearly every pair. Everything else that
+/// looks slow is unclear, which is reported without failing.
+priv fn judge(mut ratios:Vec<f64>) -> Speed {
+    let n = ratios.len()
+    if n < 8 { return .Unclear }
+    ratios.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let middle = (ratios[(n-1)/2]+ratios[n/2])*0.5
+    let low = ratios[n/6]
+    let high = ratios[n-1-n/6]
+    if middle >= 1.10 { return if low >= 1.05 { .Slower } else { .Unclear } }
+    if middle <= 0.90 { return if high <= 0.95 { .Faster } else { .Unclear } }
+    if high-low > 0.25 { .Unclear } else { .Steady }
+}
+
+/// Export one revision with its SDK and build only the benchmark.
+priv fn stage_hot(rev:str,dir:str) -> Option<str> needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let _ = output(".","mkdir",["-p","$dir/src"]) ?? return .None
+    let _ = output(".","git",["archive","--format=tar","-o","$dir/source.tar",rev.clone()]) ?? return .None
+    let _ = output(".","tar",["-xf","$dir/source.tar","-C","$dir/src"]) ?? return .None
+    let consumer = "$dir/src/examples/consumer"
+    let source = std.sys.Fs.read_text("$consumer/prism/hotpaths.blood") ?? ""
+    // Earlier benchmarks cannot run one system or report its fastest tenth.
+    if !source.contains("p10_ns") { return .Some("") }
+    let _ = output("$dir/src","cp",["-R","LICENSE","engine","examples/consumer/kit/"]) ?? return .None
+    let _ = output("$dir/src","mkdir",["-p","examples/consumer/kit/platform"]) ?? return .None
+    let _ = output("$dir/src","cp",["platform/cocoa.blood","platform/device.blood","platform/window.blood",
+        "platform/scene.blood","platform/scene.metal","examples/consumer/kit/platform/"]) ?? return .None
+    let _ = output(consumer,"blood",["build","prism.hotpaths","--release","-o","hot"]) ?? return .None
+    .Some(move consumer)
+}
+
+priv fn hot_sample(dir:str,system:u64,plant:str) -> std.json.Value needs { std.sys.Process,std.sys.Stdio } {
+    let args:Vec<str> = ["$system"]
+    if !plant.is_empty() { args.push(plant.clone()) }
+    obj(parse(output(dir,"./hot",args) ?? ""),"rows").at(0) ?? .Null
+}
+
+pub fn versus(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let plant = if args.len() == 3 && args[1] == "--plant" && (args[2] == "slow" || args[2] == "alloc") { args[2].clone() } else { "" }
+    if args.is_empty() || args[0].starts_with("-") || (args.len() != 1 && plant.is_empty()) {
+        std.sys.Stdio.eprintln("Use blood run rakt.compare -- REVISION (add --plant slow or --plant alloc to test the alarm)")
+        return 2
+    }
+    let old = output(".","git",["rev-parse","--verify","${args[0]}^{commit}"]) ?? return 2
+    let new = output(".","git",["rev-parse","--verify","HEAD"]) ?? return 2
+    std.sys.Fs.make_dir_all("out/compare") ?? return 3
+    let dir = output(".","mktemp",["-d","out/compare/run-XXXXXX"]) ?? return 3
+    let before = stage_hot(old,"$dir/old") ?? return 2
+    let after = stage_hot(new,"$dir/new") ?? return 2
+    if after.is_empty() { std.sys.Stdio.eprintln("This revision has no comparable benchmark"); return 2 }
+    let md = "# Speed against the base revision\n\n`$old` to `$new`\n\n"
+    if before.is_empty() {
+        md.push("**Skipped.** The base revision has no comparable benchmark.\n")
+        std.sys.Fs.write_atomic("out/compare/report.md",md) ?? return 3
+        std.sys.Stdio.eprintln("Skipped. The base revision has no comparable benchmark")
+        return 0
+    }
+    md.push("| System | Result | New / old | Old p10 ns | New p10 ns | Allocations |\n| --- | --- | ---: | ---: | ---: | ---: |\n")
+    let failed = 0u64
+    let unclear = 0u64
+    let s = 0u64
+    while true {
+        // One system at a time keeps both halves of a pair close together.
+        let x:Vec<u64> = []
+        let y:Vec<u64> = []
+        let ratios:Vec<f64> = []
+        let name = ""
+        let was = 0u64
+        let now = 0u64
+        for i in 0..PAIRS {
+            let p = std.json.Value.Null
+            let q = std.json.Value.Null
+            // Old, new, new, old cancels a steady drift in host speed.
+            for k in 0u64..2 {
+                if (i+k)%2 == 0 { p = hot_sample(before,s,"") } else { q = hot_sample(after,s,plant) }
+            }
+            if q is .Null { break }
+            name = rakt.host.string(q,"name")
+            if num(p,"p10_ns") == 0 || num(q,"p10_ns") == 0 || rakt.host.string(p,"name") != name {
+                std.sys.Stdio.eprintln("Missing result for $name")
+                return 1
+            }
+            ratios.push(num(q,"p10_ns").to_f64()/num(p,"p10_ns").to_f64())
+            x.push(num(p,"p10_ns"))
+            y.push(num(q,"p10_ns"))
+            was = std.num.max(was,num(p,"allocations"))
+            now = std.num.max(now,num(q,"allocations"))
+        }
+        if ratios.is_empty() { break }
+        s += 1
+        let speed = judge(mut ratios)
+        x.sort()
+        y.sort()
+        let word = match speed { .Steady => "steady", .Faster => "faster", .Slower => "**slower**", .Unclear => "unclear" }
+        if speed is .Slower { failed += 1 }
+        if speed is .Unclear { unclear += 1 }
+        if now > was { word = "**allocates**"; failed += 1 }
+        let middle = std.f64.round((ratios[(PAIRS-1)/2]+ratios[PAIRS/2])*500.0)/1000.0
+        md.push("| $name | $word | $middle | ${x[PAIRS/2]} | ${y[PAIRS/2]} | $was → $now |\n")
+        std.sys.Stdio.eprintln("$name $word $middle x (${std.f64.round(ratios[0]*1000.0)/1000.0} to ${std.f64.round(ratios[ratios.len()-1]*1000.0)/1000.0}) · allocations $was to $now")
+    }
+    if s == 0 { std.sys.Stdio.eprintln("No results"); return 1 }
+    md.push("\n$PAIRS alternating pairs on one machine. Slower means at least 10% in the middle and 5% in nearly every pair. Unclear results do not fail and make no claim.\n")
+    std.sys.Fs.write_atomic("out/compare/report.md",md) ?? return 3
+    std.sys.Stdio.eprintln("$failed slower or allocating · $unclear unclear · out/compare/report.md")
+    std.sys.Fs.remove_tree(dir) ?? return 3
+    if failed == 0 { 0 } else { 1 }
+}
+
+test "the speed verdict needs a large and repeated slowdown" {
+    let same:Vec<f64> = [1.0,0.98,1.03,1.01,0.99,1.02,0.97,1.0,1.04,0.99,1.01,1.0]
+    let slow:Vec<f64> = [1.2,1.18,1.22,1.19,1.04,1.21,1.2,1.17,1.23,1.2,1.19,1.3]
+    let mixed:Vec<f64> = [1.2,0.9,1.3,1.0,1.4,0.95,1.2,1.01,1.3,1.2,1.0,1.2]
+    let quick:Vec<f64> = [0.5,0.52,0.51,0.5,0.49,0.6,0.5,0.5,0.51,0.5,0.5,0.5]
+    assert judge(mut same) is .Steady && judge(mut slow) is .Slower
+    assert judge(mut mixed) is .Unclear && judge(mut quick) is .Faster
+    same.truncate(5)
+    assert judge(mut same) is .Unclear
+}
