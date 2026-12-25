@@ -1,0 +1,347 @@
+namespace rakt.vehicles
+
+/// Vehicles push a body in rakt.physics. Body space is +X right, +Y up and +Z
+/// forward, in metres from the centre of mass. Call step once before every
+/// physics tick.
+@derive(Copy,std.Json)
+pub struct Wheel {
+    /// Top of the suspension. It hangs down by travel plus radius.
+    pub mount:rakt.physics.V
+    pub radius:f64 = 0.33
+    pub travel:f64 = 0.35
+    /// Newtons per metre and newton seconds per metre.
+    pub stiffness:f64 = 38000.0
+    pub damping:f64 = 3800.0
+    /// Angle at full steering, in radians. Negative steers the other way.
+    pub steer:f64 = 0.0
+    /// Share of engine torque.
+    pub drive:f64 = 0.0
+    /// Largest foot and hand brake torque, in newton metres.
+    pub brake:f64 = 1800.0
+    pub hand:f64 = 0.0
+    /// Multiplies the friction of the surface it touches.
+    pub grip:f64 = 1.0
+    pub inertia:f64 = 1.2
+}
+
+@derive(std.Json)
+pub struct Engine {
+    /// Largest torque in newton metres, at peak rpm.
+    pub torque:f64 = 260.0
+    pub idle:f64 = 900.0
+    pub peak:f64 = 4000.0
+    pub limit:f64 = 6500.0
+    /// Forward ratios, first gear first. Reverse uses the first.
+    pub gears:Vec<f64> = [3.4,2.1,1.45,1.1,0.86]
+    pub axle:f64 = 3.7
+    pub up:f64 = 5400.0
+    pub down:f64 = 2200.0
+}
+
+/// An upright box that displaces water. Split a hull into several so it can
+/// pitch and roll.
+@derive(Copy,std.Json)
+pub struct Float { pub at:rakt.physics.V, pub size:rakt.physics.V, pub glide:f64 = 0.05 }
+
+/// Pushes along +Z. A water screw works only below the surface. Swing turns
+/// the push at full steering.
+@derive(Copy,std.Json)
+pub struct Screw { pub at:rakt.physics.V, pub force:f64, pub swing:f64 = 0.0, pub water:bool = false,
+    /// Speed at which the push has faded to nothing.
+    pub fade:f64 = 90.0 }
+
+/// A lifting surface. Up is its lift direction at rest. Pitch, roll and yaw
+/// give the angle, in radians, that each full control adds.
+@derive(Copy,std.Json)
+pub struct Wing { pub at:rakt.physics.V, pub up:rakt.physics.V = .{y:1.0}, pub area:f64, pub angle:f64 = 0.0, pub slope:f64 = 5.0, pub stall:f64 = 0.27,
+    pub aspect:f64 = 7.0, pub pitch:f64 = 0.0, pub roll:f64 = 0.0, pub yaw:f64 = 0.0 }
+
+@derive(std.Json)
+pub struct Craft {
+    pub body:u64
+    pub wheels:Vec<Wheel> = []
+    pub engine:Engine = .{}
+    pub floats:Vec<Float> = []
+    pub screws:Vec<Screw> = []
+    pub wings:Vec<Wing> = []
+    /// Drag coefficient times frontal area, in square metres.
+    pub drag:f64 = 0.7
+}
+
+/// Throttle from -1 to 1, brakes from 0 to 1 and the rest from -1 to 1.
+@derive(Copy,std.Json)
+pub struct Controls { pub throttle:f64 = 0.0, pub brake:f64 = 0.0, pub hand:f64 = 0.0, pub steer:f64 = 0.0,
+    pub pitch:f64 = 0.0, pub roll:f64 = 0.0, pub yaw:f64 = 0.0 }
+
+@derive(Copy,std.Json)
+pub struct Water { pub height:f64, pub flow:rakt.physics.V = .{} }
+
+@derive(Copy,std.Json)
+pub struct Turning {
+    /// Radians per second and accumulated angle.
+    pub rate:f64 = 0.0
+    pub angle:f64 = 0.0
+    pub squash:f64 = 0.0
+    /// Newtons on the ground. Zero in the air.
+    pub load:f64 = 0.0
+    /// Speed of the tyre against the ground, in metres per second.
+    pub slide:f64 = 0.0
+    pub friction:f64 = 0.0
+    pub ground:u64 = 0
+}
+
+/// Everything needed to continue a run exactly.
+@derive(std.Json)
+pub struct State { pub wheels:Vec<Turning>, pub rpm:f64 = 0.0, pub gear:u64 = 1, pub wait:u64 = 0,
+    /// Share of the floats under water and the largest wing angle to the air.
+    pub wet:f64 = 0.0, pub attack:f64 = 0.0, pub stalled:bool = false }
+
+priv fn cross(a:rakt.physics.V,b:rakt.physics.V) -> rakt.physics.V { .{x:a.y*b.z-a.z*b.y,y:a.z*b.x-a.x*b.z,z:a.x*b.y-a.y*b.x} }
+priv fn unit(a:rakt.physics.V) -> rakt.physics.V { let n = rakt.physics.length(a); if n < 0.000000001 { .{} } else { rakt.physics.mul(a,1.0/n) } }
+priv fn finite(a:rakt.physics.V) -> bool { std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z) }
+
+/// Turn a body-space vector into the world.
+pub fn outward(q:rakt.physics.Rotation,v:rakt.physics.V) -> rakt.physics.V {
+    let t = rakt.physics.mul(cross(q.axis,v),2.0)
+    rakt.physics.add(rakt.physics.add(v,rakt.physics.mul(t,q.scalar)),cross(q.axis,t))
+}
+priv fn inward(q:rakt.physics.Rotation,v:rakt.physics.V) -> rakt.physics.V { outward(.{scalar:q.scalar,axis:rakt.physics.mul(q.axis,-1.0)},v) }
+priv fn moving(b:rakt.physics.Body,arm:rakt.physics.V) -> rakt.physics.V { rakt.physics.add(b.velocity,cross(b.spin,arm)) }
+
+pub fn start(c:Craft) -> Option<State> {
+    if c.body == 0 || c.wheels.len() > 32 || c.floats.len() > 256 || c.screws.len() > 16 || c.wings.len() > 32 ||
+       !std.f64.is_finite(c.drag) || c.drag < 0.0 { return .None }
+    let e = c.engine
+    for x in [e.torque,e.idle,e.peak,e.limit,e.axle,e.up,e.down] { if !std.f64.is_finite(x) || x <= 0.0 { return .None } }
+    if e.gears.is_empty() || e.gears.len() > 16 || e.idle >= e.limit || e.down >= e.up { return .None }
+    for g in e.gears { if !std.f64.is_finite(g) || g <= 0.0 { return .None } }
+    let s = State {wheels:[]}
+    for w in c.wheels {
+        for x in [w.steer,w.drive] { if !std.f64.is_finite(x) { return .None } }
+        for x in [w.damping,w.brake,w.hand,w.grip] { if !std.f64.is_finite(x) || x < 0.0 { return .None } }
+        for x in [w.radius,w.travel,w.stiffness,w.inertia] { if !std.f64.is_finite(x) || x <= 0.0 { return .None } }
+        if !finite(w.mount) || w.drive < 0.0 { return .None }
+        s.wheels.push(.{})
+    }
+    for f in c.floats { if !finite(f.at) || !finite(f.size) || f.size.x <= 0.0 || f.size.y <= 0.0 || f.size.z <= 0.0 || !std.f64.is_finite(f.glide) || f.glide < 0.0 { return .None } }
+    for q in c.screws { if !finite(q.at) || !std.f64.is_finite(q.force) || !std.f64.is_finite(q.swing) || !std.f64.is_finite(q.fade) || q.fade <= 0.0 { return .None } }
+    for q in c.wings {
+        if !finite(q.at) || !finite(q.up) || std.f64.abs(rakt.physics.length(q.up)-1.0) > 0.000001 || !(q.area > 0.0) || !(q.stall > 0.0) || !(q.aspect > 0.0) { return .None }
+        for x in [q.area,q.angle,q.slope,q.stall,q.aspect,q.pitch,q.roll,q.yaw] { if !std.f64.is_finite(x) { return .None } }
+    }
+    .Some(move s)
+}
+
+/// World positions where the caller should measure the water, one per float.
+pub fn probes(w:rakt.physics.World,c:Craft) -> Vec<rakt.physics.V> {
+    let out:Vec<rakt.physics.V> = []
+    let b = rakt.physics.body(w,c.body) ?? return out
+    for f in c.floats { out.push(rakt.physics.add(b.center,outward(b.rotation,f.at))) }
+    out
+}
+
+priv fn pulled(e:Engine,rpm:f64) -> f64 {
+    if rpm >= e.limit { return 0.0 }
+    let x = (std.f64.max(rpm,e.idle)-e.peak)/e.peak
+    e.torque*std.f64.max(0.0,1.0-0.55*x*x)
+}
+
+/// Apply one tick of forces. Give one Water per float, in probe order. Keep
+/// the vehicle's own layer out of the filter. False changes nothing.
+pub fn step(mut world:rakt.physics.World,c:Craft,mut s:State,input:Controls,ground:rakt.physics.Filter,wind:rakt.physics.V,waters:[Water]) -> bool {
+    let b = rakt.physics.body(world,c.body) ?? return false
+    if b.inverse_mass <= 0.0 || !finite(wind) || waters.len() != c.floats.len() || s.wheels.len() != c.wheels.len() || s.gear == 0 || s.gear > c.engine.gears.len() { return false }
+    for q in waters { if !std.f64.is_finite(q.height) || !finite(q.flow) { return false } }
+    for x in [input.throttle,input.steer,input.pitch,input.roll,input.yaw] { if !std.f64.is_finite(x) || std.f64.abs(x) > 1.0 { return false } }
+    for x in [input.brake,input.hand] { if !std.f64.is_finite(x) || x < 0.0 || x > 1.0 { return false } }
+    let dt = rakt.physics.seconds()
+    let mass = 1.0/b.inverse_mass
+    // All forces read the same starting body, then act together.
+    let push:Vec<(u64,rakt.physics.V,rakt.physics.V)> = []
+    roll(world,c,mut s,input,ground,b,dt,mut push)
+    float(c,mut s,b,mass,dt,waters,mut push)
+    for q in c.screws {
+        let arm = outward(b.rotation,q.at)
+        if q.water {
+            // It bites where the nearest float is wet.
+            let near = 1.0e30
+            let height = -1.0e30
+            for i in 0..c.floats.len() {
+                let d = rakt.physics.sub(c.floats[i].at,q.at)
+                if rakt.physics.dot(d,d) < near { near = rakt.physics.dot(d,d); height = waters[i].height }
+            }
+            if b.center.y+arm.y > height { continue }
+        }
+        let a = -q.swing*input.steer
+        let way = outward(b.rotation,.{x:std.f64.sin(a),z:std.f64.cos(a)})
+        let speed = std.f64.abs(rakt.physics.dot(b.velocity,way))
+        push.push((c.body,rakt.physics.mul(way,q.force*input.throttle*std.f64.max(0.0,1.0-speed/q.fade)*dt),arm))
+    }
+    fly(c,mut s,input,b,wind,dt,mut push)
+    let air = rakt.physics.sub(b.velocity,wind)
+    push.push((c.body,rakt.physics.mul(air,-0.6125*c.drag*rakt.physics.length(air)*dt),.{}))
+    for p in push { if rakt.physics.dot(p.1,p.1) > 0.0 { let _ = rakt.physics.impulse(mut world,p.0,p.1,p.2) } }
+    true
+}
+
+priv fn roll(world:rakt.physics.World,c:Craft,mut s:State,input:Controls,ground:rakt.physics.Filter,b:rakt.physics.Body,dt:f64,mut push:Vec<(u64,rakt.physics.V,rakt.physics.V)>) {
+    if c.wheels.is_empty() { return }
+    let e = c.engine
+    let spin = 0.0
+    let share = 0.0
+    let size = 0.0
+    for i in 0..c.wheels.len() { let k = c.wheels[i].drive; spin += s.wheels[i].rate*k; size += c.wheels[i].radius*k; share += k }
+    let ratio = e.gears[s.gear-1]*e.axle
+    s.rpm = if share > 0.0 { std.f64.max(e.idle,std.f64.abs(spin/share)*ratio*9.549296585513721) } else { 0.0 }
+    let torque = 0.0
+    if s.wait > 0 { s.wait -= 1 } else if share > 0.0 {
+        torque = input.throttle*pulled(e,s.rpm)*ratio
+        if input.throttle == 0.0 { torque = -0.08*e.torque*ratio*std.num.clamp<f64>(spin/share,-1.0,1.0) }
+        // Shift on road speed. A spinning tyre must not change gear.
+        let road = std.f64.abs(rakt.physics.dot(b.velocity,outward(b.rotation,.{z:1.0})))*share/size*ratio*9.549296585513721
+        if road > e.up && s.gear < e.gears.len() && input.throttle > 0.0 { s.gear += 1; s.wait = 24 }
+        else if road < e.down && s.gear > 1 { s.gear -= 1; s.wait = 12 }
+    }
+    let up = outward(b.rotation,.{y:1.0})
+    for i in 0..c.wheels.len() {
+        let w = c.wheels[i]
+        let t = s.wheels[i]
+        let mount = outward(b.rotation,w.mount)
+        let reach = w.travel+w.radius
+        let q = rakt.physics.ray(world,rakt.physics.add(b.center,mount),rakt.physics.mul(up,-reach),ground)
+        let turn = if share > 0.0 { torque*w.drive/share } else { 0.0 }
+        let stop = w.brake*input.brake+w.hand*input.hand
+        let force = 0.0
+        t.load = 0.0
+        t.slide = 0.0
+        t.friction = 0.0
+        t.ground = 0
+        let squash = 0.0
+        if q.hit is .Some(hit) {
+            let under = rakt.physics.body(world,hit.id) ?? continue
+            squash = reach*(1.0-hit.fraction)
+            let arm = rakt.physics.sub(hit.point,b.center)
+            let other = rakt.physics.sub(hit.point,under.center)
+            let v = rakt.physics.sub(moving(b,arm),moving(under,other))
+            let load = std.f64.max(0.0,w.stiffness*squash-w.damping*rakt.physics.dot(v,hit.normal))*std.f64.max(0.0,rakt.physics.dot(up,hit.normal))
+            // Past the end of travel a stiff stop takes over.
+            if squash > w.travel { load += w.stiffness*8.0*(squash-w.travel) }
+            let a = w.steer*input.steer
+            let aim = outward(b.rotation,.{x:std.f64.sin(a),z:std.f64.cos(a)})
+            let ahead = unit(rakt.physics.sub(aim,rakt.physics.mul(hit.normal,rakt.physics.dot(aim,hit.normal))))
+            let side = cross(hit.normal,ahead)
+            let along = rakt.physics.dot(v,ahead)
+            let across = rakt.physics.dot(v,side)
+            let floor = std.f64.max(std.f64.abs(along),2.0)
+            let stiff = 12.0*load
+            // Solve wheel speed and tyre force together. A stiff tyre would
+            // otherwise make the wheel shake.
+            let k = dt/w.inertia
+            let tie = k*stiff*w.radius*w.radius/floor
+            let rate = (t.rate+k*(turn+stiff*w.radius*along/floor))/(1.0+tie)
+            let bite = k*stop/(1.0+tie)
+            rate = if rate > 0.0 { std.f64.max(0.0,rate-bite) } else { std.f64.min(0.0,rate+bite) }
+            force = stiff*(rate*w.radius-along)/floor
+            let slip = -10.0*load*across/floor
+            let most = under.friction*w.grip*load
+            let size = std.f64.sqrt(force*force+slip*slip)
+            if size > most {
+                force = force*most/size
+                slip = slip*most/size
+                rate = t.rate+k*(turn-force*w.radius)
+                rate = if rate > 0.0 { std.f64.max(0.0,rate-k*stop) } else { std.f64.min(0.0,rate+k*stop) }
+            }
+            t.rate = rate
+            t.load = load
+            t.friction = under.friction
+            t.ground = hit.id
+            let skid = rate*w.radius-along
+            t.slide = std.f64.sqrt(skid*skid+across*across)
+            let j = rakt.physics.mul(rakt.physics.add(rakt.physics.add(rakt.physics.mul(hit.normal,load),rakt.physics.mul(ahead,force)),rakt.physics.mul(side,slip)),dt)
+            push.push((c.body,j,arm))
+            if under.inverse_mass > 0.0 { push.push((hit.id,rakt.physics.mul(j,-1.0),other)) }
+        } else {
+            let rate = t.rate+dt/w.inertia*turn
+            let bite = dt/w.inertia*(stop+0.5)
+            t.rate = if rate > 0.0 { std.f64.max(0.0,rate-bite) } else { std.f64.min(0.0,rate+bite) }
+        }
+        t.squash = squash
+        t.angle += t.rate*dt
+        if std.f64.abs(t.angle) > 6.283185307179586 { t.angle -= 6.283185307179586*std.f64.trunc(t.angle/6.283185307179586) }
+        s.wheels[i] = t
+    }
+}
+
+priv fn float(c:Craft,mut s:State,b:rakt.physics.Body,mass:f64,dt:f64,waters:[Water],mut push:Vec<(u64,rakt.physics.V,rakt.physics.V)>) {
+    s.wet = 0.0
+    let n = c.floats.len()
+    for i in 0..n {
+        let f = c.floats[i]
+        let arm = outward(b.rotation,f.at)
+        let y = b.center.y+arm.y
+        let deep = std.num.clamp<f64>((waters[i].height-y)/f.size.y+0.5,0.0,1.0)
+        if deep <= 0.0 { continue }
+        s.wet += deep/n.to_f64()
+        push.push((c.body,.{y:9810.0*f.size.x*f.size.y*f.size.z*deep*dt},arm))
+        let v = inward(b.rotation,rakt.physics.sub(moving(b,arm),waters[i].flow))
+        // Water resists sideways and vertical motion far more than gliding.
+        let most = 0.35*mass/n.to_f64()
+        push.push((c.body,outward(b.rotation,.{x:resist(v.x,f.size.y*f.size.z*deep,1.0,most,dt),
+            y:resist(v.y,f.size.x*f.size.z*deep,1.2,most,dt),z:resist(v.z,f.size.x*f.size.y*deep,f.glide,most,dt)}),arm))
+    }
+}
+
+/// Drag impulse that can never reverse the motion in one tick.
+priv fn resist(speed:f64,area:f64,shape:f64,most:f64,dt:f64) -> f64 {
+    let j = (500.0*std.f64.abs(speed)+400.0)*area*shape*dt
+    -speed*std.f64.min(j,most)
+}
+
+priv fn fly(c:Craft,mut s:State,input:Controls,b:rakt.physics.Body,wind:rakt.physics.V,dt:f64,mut push:Vec<(u64,rakt.physics.V,rakt.physics.V)>) {
+    s.attack = 0.0
+    s.stalled = false
+    for q in c.wings {
+        let arm = outward(b.rotation,q.at)
+        let v = rakt.physics.sub(moving(b,arm),wind)
+        let speed = rakt.physics.length(v)
+        if speed < 0.5 { continue }
+        let up = outward(b.rotation,q.up)
+        let ahead = outward(b.rotation,.{z:1.0})
+        let along = rakt.physics.dot(v,ahead)
+        let a = std.f64.atan2(-rakt.physics.dot(v,up),along)+q.angle+q.pitch*input.pitch+q.roll*input.roll+q.yaw*input.yaw
+        let size = std.f64.abs(a)
+        // Lift follows the slope to the stall, then fades to a flat plate.
+        let clean = q.slope*a
+        let plate = 0.9*std.f64.sin(2.0*a)
+        let lost = std.num.clamp<f64>((size-q.stall)/0.12,0.0,1.0)
+        let lift = clean*(1.0-lost)+plate*lost
+        let sine = std.f64.sin(a)
+        let drag = 0.012+(1.0-lost)*clean*clean/(3.141592653589793*q.aspect*0.8)+lost*1.8*sine*sine
+        if size > std.f64.abs(s.attack) { s.attack = a }
+        if lost > 0.5 && speed > 5.0 { s.stalled = true }
+        let flow = rakt.physics.mul(v,1.0/speed)
+        let rise = unit(rakt.physics.sub(up,rakt.physics.mul(flow,rakt.physics.dot(up,flow))))
+        let force = 0.6125*speed*speed*q.area
+        push.push((c.body,rakt.physics.mul(rakt.physics.sub(rakt.physics.mul(rise,lift),rakt.physics.mul(flow,drag)),force*dt),arm))
+    }
+}
+
+/// Speed along the nose, in metres per second.
+pub fn speed(w:rakt.physics.World,c:Craft) -> f64 {
+    let b = rakt.physics.body(w,c.body) ?? return 0.0
+    rakt.physics.dot(b.velocity,outward(b.rotation,.{z:1.0}))
+}
+
+/// Centre and roll angle for drawing each wheel.
+pub struct Rim { pub center:rakt.physics.V, pub steer:f64, pub angle:f64 }
+pub fn rims(w:rakt.physics.World,c:Craft,s:State,input:Controls) -> Vec<Rim> {
+    let out:Vec<Rim> = []
+    let b = rakt.physics.body(w,c.body) ?? return out
+    if s.wheels.len() != c.wheels.len() { return out }
+    for i in 0..c.wheels.len() {
+        let q = c.wheels[i]
+        let p = rakt.physics.add(q.mount,.{y:s.wheels[i].squash-q.travel})
+        out.push(.{center:rakt.physics.add(b.center,outward(b.rotation,p)),steer:q.steer*input.steer,angle:s.wheels[i].angle})
+    }
+    out
+}
