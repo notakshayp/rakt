@@ -1,0 +1,385 @@
+namespace rakt.shatter
+
+/// Cut a closed mesh into convex pieces that fill it exactly. Run it when
+/// cooking assets. The same mesh and seed always give the same pieces.
+@derive(Copy)
+priv struct Plane { n:rakt.physics.V, d:f64 }
+
+priv struct Side { points:Vec<rakt.physics.V>, plane:Plane }
+priv struct Block { sides:Vec<Side> }
+
+@derive(Copy,std.Json)
+pub struct Triangle { pub a:rakt.physics.V, pub b:rakt.physics.V, pub c:rakt.physics.V }
+
+@derive(Copy,std.Json)
+pub struct Cut {
+    pub seed:u64 = 1
+    /// How many cells to cut the mesh into.
+    pub cells:u64 = 24
+    /// Pull this share of cells toward the focus, for smaller pieces there.
+    pub focus:rakt.physics.V = .{}
+    pub near:f64 = 0.0
+    pub spread:f64 = 0.5
+    pub most:u64 = 1024
+}
+
+/// One flat side. Outer sides lie on the original surface.
+@derive(std.Json)
+pub struct Face { pub points:Vec<rakt.physics.V>, pub normal:rakt.physics.V, pub outer:bool }
+
+@derive(std.Json)
+pub struct Piece {
+    /// Corners and faces are in the mesh's own coordinates.
+    pub corners:Vec<rakt.physics.V>
+    pub faces:Vec<Face>
+    pub center:rakt.physics.V
+    pub volume:f64
+    /// Pieces of one cell hold together more firmly.
+    pub cell:u64
+}
+
+/// Two pieces that touch, and the area between them in square metres.
+@derive(Copy,std.Json)
+pub struct Bond { pub a:u64, pub b:u64, pub area:f64, pub at:rakt.physics.V }
+
+/// Piece numbers are positions in the list and start at zero.
+@derive(std.Json)
+pub struct Recipe { pub pieces:Vec<Piece>, pub bonds:Vec<Bond>, pub volume:f64 }
+
+priv fn cross(a:rakt.physics.V,b:rakt.physics.V) -> rakt.physics.V { .{x:a.y*b.z-a.z*b.y,y:a.z*b.x-a.x*b.z,z:a.x*b.y-a.y*b.x} }
+priv fn finite(a:rakt.physics.V) -> bool { std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z) }
+priv fn before(a:rakt.physics.V,b:rakt.physics.V) -> bool { if a.x != b.x { a.x < b.x } else if a.y != b.y { a.y < b.y } else { a.z < b.z } }
+priv fn same(a:rakt.physics.V,b:rakt.physics.V) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+priv fn above(p:Plane,v:rakt.physics.V) -> f64 { rakt.physics.dot(p.n,v)-p.d }
+priv fn flip(p:Plane) -> Plane { .{n:rakt.physics.mul(p.n,-1.0),d:-p.d} }
+
+/// Where an edge crosses a plane. Both faces beside the edge must get the
+/// same bits, so always start from the same end.
+priv fn meet(p:Plane,a:rakt.physics.V,b:rakt.physics.V) -> rakt.physics.V {
+    let u = a
+    let v = b
+    if before(b,a) { u = b; v = a }
+    let x = above(p,u)
+    let y = above(p,v)
+    rakt.physics.add(u,rakt.physics.mul(rakt.physics.sub(v,u),x/(x-y)))
+}
+
+/// Keep the part of a polygon below a plane. Points within slack count as on.
+priv fn trim(points:[rakt.physics.V],p:Plane,slack:f64) -> Vec<rakt.physics.V> {
+    let out:Vec<rakt.physics.V> = []
+    let n = points.len()
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i+1)%n]
+        let x = above(p,a)
+        let y = above(p,b)
+        if x <= slack { out.push(a) }
+        if (x > slack && y < -slack) || (x < -slack && y > slack) { out.push(meet(p,a,b)) }
+    }
+    let on = true
+    for q in out { if above(p,q) < -slack { on = false } }
+    if on { return [] }
+    out
+}
+
+/// Keep the part of a block below a plane and close it with a new side.
+priv fn slice(b:Block,p:Plane,slack:f64) -> Option<Block> {
+    let out = Block {sides:[]}
+    let whole = true
+    let some = false
+    for s in b.sides { for q in s.points { let x = above(p,q); if x > slack { whole = false }; if x < -slack { some = true } } }
+    if !some { return .None }
+    if whole { return .Some(copy_of(b)) }
+    let rim:Vec<rakt.physics.V> = []
+    for s in b.sides {
+        let points = trim(s.points.view_of(),p,slack)
+        if points.len() < 3 { continue }
+        for q in points {
+            if std.f64.abs(above(p,q)) > slack { continue }
+            let known = false
+            for r in rim { if same(r,q) { known = true } }
+            if !known { rim.push(q) }
+        }
+        out.sides.push(.{points:move points,plane:s.plane})
+    }
+    if rim.len() < 3 { return .None }
+    let cap = around(rim.view_of(),p)
+    out.sides.push(.{points:move cap,plane:p})
+    .Some(move out)
+}
+
+/// Order points on a plane into one outward loop.
+priv fn around(rim:[rakt.physics.V],p:Plane) -> Vec<rakt.physics.V> {
+    let middle = rakt.physics.V {}
+    for q in rim { middle = rakt.physics.add(middle,rakt.physics.mul(q,1.0/rim.len().to_f64())) }
+    let axis = if std.f64.abs(p.n.x) < 0.6 { rakt.physics.V {x:1.0} } else { rakt.physics.V {y:1.0} }
+    let u = cross(p.n,axis)
+    let v = cross(p.n,u)
+    let list:Vec<(f64,rakt.physics.V)> = []
+    for q in rim { let d = rakt.physics.sub(q,middle); list.push((std.f64.atan2(rakt.physics.dot(d,v),rakt.physics.dot(d,u)),q)) }
+    list.sort_by(|a,b| if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if before(a.1,b.1) { .Less } else { .Greater })
+    let out:Vec<rakt.physics.V> = []
+    for q in list { out.push(q.1) }
+    out
+}
+
+/// Volume and centre of a closed convex block.
+priv fn weigh(b:Block) -> (f64,rakt.physics.V) {
+    let o = b.sides[0].points[0]
+    let volume = 0.0
+    let sum = rakt.physics.V {}
+    for s in b.sides {
+        for i in 1..s.points.len()-1 {
+            let x = rakt.physics.sub(s.points[0],o)
+            let y = rakt.physics.sub(s.points[i],o)
+            let z = rakt.physics.sub(s.points[i+1],o)
+            let d = rakt.physics.dot(x,cross(y,z))/6.0
+            volume += d
+            sum = rakt.physics.add(sum,rakt.physics.mul(rakt.physics.add(x,rakt.physics.add(y,z)),d*0.25))
+        }
+    }
+    (volume,if volume > 0.0 { rakt.physics.add(o,rakt.physics.mul(sum,1.0/volume)) } else { o })
+}
+
+priv struct Sheet { points:Vec<rakt.physics.V>, plane:Plane }
+
+/// Split space by the mesh's own faces until each part is all inside or all
+/// outside. The inside parts are convex.
+priv fn carve(move b:Block,move sheets:Vec<Sheet>,inside:bool,slack:f64,most:u64,depth:u64,mut out:Vec<Block>) -> bool {
+    if sheets.is_empty() {
+        if inside { out.push(move b) }
+        return out.len() <= most
+    }
+    if depth > 512 { return false }
+    // Prefer a face that cuts few others.
+    let best = 0u64
+    let least = std.u64.MAX
+    let step = sheets.len()/16+1
+    let i = 0u64
+    while i < sheets.len() {
+        let cost = 0u64
+        for s in sheets {
+            let up = false
+            let down = false
+            for q in s.points { let x = above(sheets[i].plane,q); if x > slack { up = true }; if x < -slack { down = true } }
+            if up && down { cost += 1 }
+        }
+        if cost < least { least = cost; best = i }
+        i += step
+    }
+    let p = sheets[best].plane
+    let low:Vec<Sheet> = []
+    let high:Vec<Sheet> = []
+    for s in sheets {
+        let up = false
+        let down = false
+        for q in s.points { let x = above(p,q); if x > slack { up = true }; if x < -slack { down = true } }
+        if !up && !down { continue }
+        if down { low.push(.{points:if up { trim(s.points.view_of(),p,slack) } else { s.points.clone() },plane:s.plane}) }
+        if up { high.push(.{points:if down { trim(s.points.view_of(),flip(p),slack) } else { s.points.clone() },plane:s.plane}) }
+    }
+    let under = slice(b,p,slack)
+    let over = slice(b,flip(p),slack)
+    if under is .Some(q) { if !carve(copy_of(q),move low,true,slack,most,depth+1,mut out) { return false } }
+    if over is .Some(q) { if !carve(copy_of(q),move high,false,slack,most,depth+1,mut out) { return false } }
+    true
+}
+
+priv fn copy_of(b:Block) -> Block {
+    let out = Block {sides:[]}
+    for s in b.sides { out.sides.push(.{points:s.points.clone(),plane:s.plane}) }
+    out
+}
+
+priv fn chance(mut x:u64) -> f64 {
+    let high = 0u64
+    for _ in 0u64..2 { x = ((x&0x7fffffff)*1103515245+12345)&0x7fffffff; high = (high<<12)|((x>>16)&0xfff) }
+    high.to_f64()/16777216.0
+}
+
+/// Adding zero makes both signs of zero read the same.
+priv fn edge_key(a:rakt.physics.V,b:rakt.physics.V) -> str { "${a.x+0.0},${a.y+0.0},${a.z+0.0}>${b.x+0.0},${b.y+0.0},${b.z+0.0}" }
+
+/// Every edge must run once each way, and faces must look outward.
+pub fn closed(mesh:[Triangle]) -> bool {
+    if mesh.len() < 4 { return false }
+    let seen:std.Map<str,u64> = std.Map.new()
+    for t in mesh {
+        for e in [(t.a,t.b),(t.b,t.c),(t.c,t.a)] {
+            if same(e.0,e.1) { return false }
+            let key = edge_key(e.0,e.1)
+            if seen.contains(key) { return false }
+            seen.insert(move key,1)
+        }
+    }
+    for t in mesh { for e in [(t.a,t.b),(t.b,t.c),(t.c,t.a)] { if !seen.contains(edge_key(e.1,e.0)) { return false } } }
+    mesh_volume(mesh) > 0.0
+}
+
+pub fn mesh_volume(mesh:[Triangle]) -> f64 {
+    let sum = 0.0
+    if mesh.is_empty() { return 0.0 }
+    let o = mesh[0].a
+    for t in mesh { sum += rakt.physics.dot(rakt.physics.sub(t.a,o),cross(rakt.physics.sub(t.b,o),rakt.physics.sub(t.c,o)))/6.0 }
+    sum
+}
+
+pub fn cook(mesh:[Triangle],c:Cut) -> Result<Recipe,str> {
+    if mesh.len() > 4096 || c.cells == 0 || c.cells > 512 || c.most == 0 || c.most > 4096 || !(c.near >= 0.0) || !(c.near <= 1.0) || !(c.spread > 0.0) || !finite(c.focus) { return .Err("cut") }
+    let low = rakt.physics.V {x:1.0e30,y:1.0e30,z:1.0e30}
+    let high = rakt.physics.V {x:-1.0e30,y:-1.0e30,z:-1.0e30}
+    for t in mesh { for q in [t.a,t.b,t.c] {
+        if !finite(q) || rakt.physics.length(q) > 5000.0 { return .Err("mesh") }
+        low = .{x:std.f64.min(low.x,q.x),y:std.f64.min(low.y,q.y),z:std.f64.min(low.z,q.z)}
+        high = .{x:std.f64.max(high.x,q.x),y:std.f64.max(high.y,q.y),z:std.f64.max(high.z,q.z)}
+    } }
+    if !closed(mesh) { return .Err("not_closed") }
+    let size = rakt.physics.length(rakt.physics.sub(high,low))
+    let slack = size*0.0000001
+    // Start from a box a little larger than the mesh.
+    let edge = size*0.05
+    let box = Block {sides:[]}
+    for a in 0u64..3 { for up in [false,true] {
+        let n = rakt.physics.V {x:if a == 0 { if up { 1.0 } else { -1.0 } } else { 0.0 },y:if a == 1 { if up { 1.0 } else { -1.0 } } else { 0.0 },z:if a == 2 { if up { 1.0 } else { -1.0 } } else { 0.0 }}
+        let rim:Vec<rakt.physics.V> = []
+        for k in 0u64..8 {
+            let q = rakt.physics.V {x:if k&1 == 0 { low.x-edge } else { high.x+edge },y:if k&2 == 0 { low.y-edge } else { high.y+edge },z:if k&4 == 0 { low.z-edge } else { high.z+edge }}
+            if ((k>>a.to_u8())&1 == 1) == up { rim.push(q) }
+        }
+        let p = Plane {n:n,d:rakt.physics.dot(n,rim[0])}
+        box.sides.push(.{points:around(rim.view_of(),p),plane:p})
+    } }
+    let sheets:Vec<Sheet> = []
+    for t in mesh {
+        let n = cross(rakt.physics.sub(t.b,t.a),rakt.physics.sub(t.c,t.a))
+        let area = rakt.physics.length(n)
+        if area < slack*size { return .Err("thin_triangle") }
+        n = rakt.physics.mul(n,1.0/area)
+        sheets.push(.{points:[t.a,t.b,t.c],plane:.{n:n,d:rakt.physics.dot(n,t.a)}})
+    }
+    let solid:Vec<Block> = []
+    if !carve(move box,move sheets,false,slack,c.most,0,mut solid) { return .Err("too_many_pieces") }
+    let x = (c.seed&0xffffffff)*2654435+97
+    let sites:Vec<rakt.physics.V> = []
+    for i in 0..c.cells {
+        let q = rakt.physics.V {x:low.x+(high.x-low.x)*chance(mut x),y:low.y+(high.y-low.y)*chance(mut x),z:low.z+(high.z-low.z)*chance(mut x)}
+        if i.to_f64() < c.near*c.cells.to_f64() {
+            let r = c.spread*chance(mut x)
+            let d = rakt.physics.V {x:chance(mut x)-0.5,y:chance(mut x)-0.5,z:chance(mut x)-0.5}
+            q = rakt.physics.add(c.focus,rakt.physics.mul(d,r*2.0))
+        }
+        sites.push(q)
+    }
+    let r = Recipe {pieces:[],bonds:[],volume:mesh_volume(mesh)}
+    for i in 0..sites.len() {
+        for b in solid {
+            let part = copy_of(b)
+            let gone = false
+            for j in 0..sites.len() {
+                if i == j { continue }
+                let d = rakt.physics.sub(sites[j],sites[i])
+                let far = rakt.physics.length(d)
+                if far <= slack { if j < i { gone = true; break }; continue }
+                let n = rakt.physics.mul(d,1.0/far)
+                let p = Plane {n:n,d:rakt.physics.dot(n,rakt.physics.mul(rakt.physics.add(sites[i],sites[j]),0.5))}
+                part = slice(part,p,slack) ?? { gone = true; break }
+            }
+            if gone { continue }
+            if !shape(move part,i,slack,c.most,mut r) { return .Err("too_many_pieces") }
+        }
+    }
+    if r.pieces.is_empty() { return .Err("empty") }
+    join(mut r,slack)
+    .Ok(move r)
+}
+
+/// The physics takes at most 24 corners, so halve anything rounder.
+priv fn shape(move b:Block,cell:u64,slack:f64,most:u64,mut r:Recipe) -> bool {
+    let corners:Vec<rakt.physics.V> = []
+    for s in b.sides { for q in s.points { let known = false; for k in corners { if same(k,q) { known = true } }; if !known { corners.push(q) } } }
+    let (volume,center) = weigh(b)
+    if corners.len() > 24 {
+        let best = rakt.physics.V {}
+        for q in corners { let d = rakt.physics.sub(q,center); if rakt.physics.length(d) > rakt.physics.length(best) { best = d } }
+        let n = rakt.physics.mul(best,1.0/rakt.physics.length(best))
+        let p = Plane {n:n,d:rakt.physics.dot(n,center)}
+        let one = slice(b,p,slack) ?? return false
+        let two = slice(b,flip(p),slack) ?? return false
+        return shape(move one,cell,slack,most,mut r) && shape(move two,cell,slack,most,mut r)
+    }
+    if r.pieces.len() >= most { return false }
+    let piece = Piece {corners:move corners,faces:[],center:center,volume:volume,cell:cell}
+    for s in b.sides { piece.faces.push(.{points:s.points.clone(),normal:s.plane.n,outer:true}) }
+    r.pieces.push(move piece)
+    true
+}
+
+priv fn area(points:[rakt.physics.V],n:rakt.physics.V) -> f64 {
+    let sum = 0.0
+    for i in 1..points.len()-1 { sum += rakt.physics.dot(n,cross(rakt.physics.sub(points[i],points[0]),rakt.physics.sub(points[i+1],points[0])))*0.5 }
+    sum
+}
+
+/// Bond pieces whose faces lie against each other, and mark inner faces.
+priv fn join(mut r:Recipe,slack:f64) {
+    let n = r.pieces.len()
+    let covered:Vec<Vec<f64>> = []
+    let low:Vec<rakt.physics.V> = []
+    let high:Vec<rakt.physics.V> = []
+    for p in r.pieces {
+        covered.push(Vec.filled<f64>(p.faces.len(),0.0))
+        let a = p.corners[0]
+        let b = a
+        for q in p.corners { a = .{x:std.f64.min(a.x,q.x),y:std.f64.min(a.y,q.y),z:std.f64.min(a.z,q.z)}; b = .{x:std.f64.max(b.x,q.x),y:std.f64.max(b.y,q.y),z:std.f64.max(b.z,q.z)} }
+        low.push(a)
+        high.push(b)
+    }
+    let wide = slack*20.0
+    for i in 0..n { for j in i+1..n {
+        if low[i].x > high[j].x+wide || low[j].x > high[i].x+wide || low[i].y > high[j].y+wide || low[j].y > high[i].y+wide || low[i].z > high[j].z+wide || low[j].z > high[i].z+wide { continue }
+        let total = 0.0
+        let at = rakt.physics.V {}
+        for f in 0..r.pieces[i].faces.len() { for g in 0..r.pieces[j].faces.len() {
+            let a = r.pieces[i].faces[f]
+            let b = r.pieces[j].faces[g]
+            if rakt.physics.dot(a.normal,b.normal) > -0.9999999 || std.f64.abs(rakt.physics.dot(a.normal,rakt.physics.sub(a.points[0],b.points[0]))) > wide { continue }
+            let part = a.points.clone()
+            for k in 0..b.points.len() {
+                let e = rakt.physics.sub(b.points[(k+1)%b.points.len()],b.points[k])
+                let side = cross(e,b.normal)
+                let len = rakt.physics.length(side)
+                if len <= slack { continue }
+                let m = rakt.physics.mul(side,1.0/len)
+                part = trim(part.view_of(),.{n:m,d:rakt.physics.dot(m,b.points[k])},slack)
+                if part.len() < 3 { break }
+            }
+            if part.len() < 3 { continue }
+            let s = area(part.view_of(),a.normal)
+            if s <= slack*slack { continue }
+            covered[i][f] = covered[i][f]+s
+            covered[j][g] = covered[j][g]+s
+            total += s
+            let middle = rakt.physics.V {}
+            for q in part { middle = rakt.physics.add(middle,rakt.physics.mul(q,1.0/part.len().to_f64())) }
+            at = rakt.physics.add(at,rakt.physics.mul(middle,s))
+        } }
+        if total > 0.0 { r.bonds.push(.{a:i,b:j,area:total,at:rakt.physics.mul(at,1.0/total)}) }
+    } }
+    for i in 0..n { for f in 0..r.pieces[i].faces.len() {
+        let whole = area(r.pieces[i].faces[f].points.view_of(),r.pieces[i].faces[f].normal)
+        r.pieces[i].faces[f].outer = covered[i][f] < whole*0.5
+    } }
+}
+
+/// Is one piece watertight? Each edge must be shared by exactly two faces.
+pub fn sealed(p:Piece) -> bool {
+    let list:Vec<(rakt.physics.V,rakt.physics.V)> = []
+    for f in p.faces { for i in 0..f.points.len() { list.push((f.points[i],f.points[(i+1)%f.points.len()])) } }
+    for e in list {
+        let forward = 0u64
+        let back = 0u64
+        for q in list { if same(e.0,q.0) && same(e.1,q.1) { forward += 1 }; if same(e.0,q.1) && same(e.1,q.0) { back += 1 } }
+        if forward != 1 || back != 1 { return false }
+    }
+    true
+}

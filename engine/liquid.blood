@@ -1,0 +1,547 @@
+namespace rakt.liquid
+
+/// Pouring, splashing water made of particles. Each one stands for the same
+/// small volume, so water is counted and never appears or disappears.
+@derive(Copy,std.Json)
+pub struct Settings {
+    /// Side of the cube of water one particle carries, in metres.
+    pub size:f64 = 0.04
+    pub most:u64 = 6000
+    /// Kilograms per cubic metre.
+    pub density:f64 = 1000.0
+    /// Zero flows like water. One flows like syrup.
+    pub thick:f64 = 0.02
+    pub steps:u64 = 3
+    pub passes:u64 = 2
+    pub friction:f64 = 0.05
+}
+
+/// A solid box in the water. Body zero never moves by itself. Any other body
+/// feels the water push back.
+@derive(Copy,std.Json)
+pub struct Box { pub center:rakt.physics.V, pub half:rakt.physics.V, pub rotation:rakt.physics.Rotation = .{},
+    pub velocity:rakt.physics.V = .{}, pub spin:rakt.physics.V = .{}, pub body:u64 = 0,
+    /// Point the box turns around. Several boxes of one bucket share it.
+    pub pivot:rakt.physics.V = .{} }
+
+/// Adds water through a disk, in cubic metres per second.
+@derive(Copy,std.Json)
+pub struct Tap { pub at:rakt.physics.V, pub velocity:rakt.physics.V, pub radius:f64, pub rate:f64 }
+
+/// Water inside this box leaves.
+@derive(Copy,std.Json)
+pub struct Drain { pub low:rakt.physics.V, pub high:rakt.physics.V }
+
+/// Cubic metres. In equals now plus out, plus what taps still owe.
+@derive(Copy,std.Json)
+pub struct Ledger { pub poured:f64 = 0.0, pub held:f64 = 0.0, pub drained:f64 = 0.0, pub owed:f64 = 0.0, pub refused:f64 = 0.0 }
+
+@derive(Copy,std.Json)
+pub struct Drop { pub p:rakt.physics.V, pub v:rakt.physics.V, pub foam:f64 = 0.0 }
+
+@derive(std.Json)
+pub struct Pool {
+    pub settings:Settings
+    pub drops:Vec<Drop> = []
+    added:u64 = 0
+    gone:u64 = 0
+    owed:Vec<f64> = []
+    refused:f64 = 0.0
+    turn:u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct Report {
+    pub live:u64 = 0, pub pairs:u64 = 0, pub near_solid:u64 = 0,
+    /// Average squeeze of drops that are packed together, as a share.
+    pub squeeze:f64 = 0.0, pub worst_squeeze:f64 = 0.0,
+    /// Deepest drop centre inside a solid, in metres.
+    pub sunk:f64 = 0.0, pub fastest:f64 = 0.0, pub bytes:u64 = 0
+}
+
+priv fn finite(a:rakt.physics.V) -> bool { std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.z) }
+priv fn cross(a:rakt.physics.V,b:rakt.physics.V) -> rakt.physics.V { .{x:a.y*b.z-a.z*b.y,y:a.z*b.x-a.x*b.z,z:a.x*b.y-a.y*b.x} }
+priv fn volume(s:Settings) -> f64 { s.size*s.size*s.size }
+
+pub fn create(s:Settings) -> Option<Pool> {
+    if !(s.size >= 0.005) || !(s.size <= 1.0) || s.most == 0 || s.most > 65536 || !(s.density > 0.0) || !(s.density < 100000.0) || !(s.thick >= 0.0) || !(s.thick <= 1.0) ||
+       s.steps == 0 || s.steps > 16 || s.passes == 0 || s.passes > 16 || !(s.friction >= 0.0) || !(s.friction <= 1.0) { return .None }
+    .Some(.{settings:s})
+}
+
+/// Fill a box with still water. Returns cubic metres added.
+pub fn fill(mut l:Pool,low:rakt.physics.V,high:rakt.physics.V) -> f64 {
+    if !finite(low) || !finite(high) { return 0.0 }
+    let d = l.settings.size
+    let n = 0u64
+    let x = std.f64.round((high.x-low.x)/d).to_i64()
+    let y = std.f64.round((high.y-low.y)/d).to_i64()
+    let z = std.f64.round((high.z-low.z)/d).to_i64()
+    for j in 0..y { for k in 0..z { for i in 0..x {
+        if l.drops.len() >= l.settings.most { return n.to_f64()*volume(l.settings) }
+        l.drops.push(.{p:.{x:low.x+(i.to_f64()+0.5)*d,y:low.y+(j.to_f64()+0.5)*d,z:low.z+(k.to_f64()+0.5)*d},v:.{}})
+        l.added += 1
+        n += 1
+    } } }
+    n.to_f64()*volume(l.settings)
+}
+
+pub fn ledger(l:Pool) -> Ledger {
+    let v = volume(l.settings)
+    let owed = 0.0
+    for x in l.owed { owed += x }
+    .{poured:l.added.to_f64()*v,held:l.drops.len().to_f64()*v,drained:l.gone.to_f64()*v,owed:owed,refused:l.refused}
+}
+
+/// Surface points of a box, one drop apart, with the volume each stands for.
+priv fn skin(b:Box,d:f64) -> Vec<rakt.physics.V> {
+    let out:Vec<rakt.physics.V> = []
+    let h = [b.half.x,b.half.y,b.half.z]
+    for a in 0u64..3 {
+        let u = (a+1)%3
+        let v = (a+2)%3
+        let nu = std.f64.max(1.0,std.f64.round(2.0*h[u]/d)).to_u64()
+        let nv = std.f64.max(1.0,std.f64.round(2.0*h[v]/d)).to_u64()
+        for side in [-1.0f64,1.0] { for i in 0..nu { for j in 0..nv {
+            let q:[f64;3] = [0.0;3]
+            q[a] = side*std.f64.max(h[a]-d*0.5,0.0)
+            q[u] = h[u]*(2.0*(i.to_f64()+0.5)/nu.to_f64()-1.0)
+            q[v] = h[v]*(2.0*(j.to_f64()+0.5)/nv.to_f64()-1.0)
+            out.push(.{x:q[0],y:q[1],z:q[2]})
+        } } }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Touch { j:u64, x:f64, y:f64, z:f64, w:f64, g:f64 }
+
+/// Advance one 120 Hz tick. Call before the physics step. Boxes tied to a
+/// body take their place from the world. None means bad input.
+pub fn flow(mut l:Pool,mut world:rakt.physics.World,boxes:[Box],taps:[Tap],drains:[Drain],gravity:rakt.physics.V) -> Option<Report> {
+    if !finite(gravity) || boxes.len() > 256 || taps.len() > 64 { return .None }
+    for t in taps { if !finite(t.at) || !finite(t.velocity) || !(t.radius > 0.0) || !(t.rate >= 0.0) || !(t.rate < 100.0) { return .None } }
+    let solids:Vec<Box> = []
+    for b in boxes {
+        let q = b
+        if b.body != 0 { let r = rakt.physics.body(world,b.body) ?? return .None; q.center = r.center; q.pivot = r.center; q.rotation = r.rotation; q.velocity = r.velocity; q.spin = r.spin }
+        if !finite(q.center) || !finite(q.half) || !(q.half.x > 0.0) || !(q.half.y > 0.0) || !(q.half.z > 0.0) || !finite(q.velocity) || !finite(q.spin) { return .None }
+        solids.push(q)
+    }
+    let s = l.settings
+    let d = s.size
+    let tick = rakt.physics.seconds()
+    emit(mut l,taps,tick)
+    let r = Report {}
+    let dt = tick/s.steps.to_f64()
+    let mass = s.density*volume(s)
+    let reach = d*2.0
+    // Kernels are scaled so that a resting block of drops reads exactly one.
+    let unit = scale_of(d,reach)
+    let shells:Vec<Vec<rakt.physics.V>> = []
+    for b in solids { shells.push(skin(b,d)) }
+    for step in 0..s.steps {
+        let n = l.drops.len()
+        if n == 0 { break }
+        let from:Vec<rakt.physics.V> = Vec.with_capacity(n)
+        let limit = d*0.45/dt
+        for i in 0..n {
+            from.push(l.drops[i].p)
+            let v = rakt.physics.add(l.drops[i].v,rakt.physics.mul(gravity,dt))
+            let speed = rakt.physics.length(v)
+            if speed > limit { v = rakt.physics.mul(v,limit/speed) }
+            l.drops[i].p = rakt.physics.add(l.drops[i].p,rakt.physics.mul(v,dt))
+        }
+        // Solid skins move with their boxes.
+        let ahead = dt*(step+1).to_f64()
+        let low = l.drops[0].p
+        let high = low
+        for q in l.drops { low = .{x:std.f64.min(low.x,q.p.x),y:std.f64.min(low.y,q.p.y),z:std.f64.min(low.z,q.p.z)}; high = .{x:std.f64.max(high.x,q.p.x),y:std.f64.max(high.y,q.p.y),z:std.f64.max(high.z,q.p.z)} }
+        low = .{x:low.x-reach,y:low.y-reach,z:low.z-reach}
+        high = .{x:high.x+reach,y:high.y+reach,z:high.z+reach}
+        let wall:Vec<rakt.physics.V> = []
+        let owner:Vec<u64> = []
+        for k in 0..solids.len() {
+            let b = moved(solids[k],ahead)
+            for q in shells[k] {
+                let p = rakt.physics.add(b.center,rakt.vehicles.outward(b.rotation,q))
+                // Walls far from any water cost nothing.
+                if p.x < low.x || p.y < low.y || p.z < low.z || p.x > high.x || p.y > high.y || p.z > high.z { continue }
+                wall.push(p)
+                owner.push(k)
+            }
+        }
+        let grid = sorted(l.drops.view_of(),wall.view_of(),reach,low,high)
+        let start:Vec<u64> = [0]
+        let list:Vec<Touch> = []
+        for i in 0..n { gather(grid,l.drops[i].p,i,reach,unit,mut list); start.push(list.len()) }
+        r.pairs = std.num.max<u64>(r.pairs,list.len())
+        let push = Vec.filled<rakt.physics.V>(solids.len(),.{})
+        let twist = Vec.filled<rakt.physics.V>(solids.len(),.{})
+        let lambda = Vec.filled<f64>(n,0.0)
+        let shift = Vec.filled<rakt.physics.V>(n,.{})
+        for pass in 0..s.passes {
+            if pass > 0 { for i in 0..n { for k in start[i]..start[i+1] { let t = list[k]; let q = if t.j < n { l.drops[t.j].p } else { wall[t.j-n] }; list[k] = weigh(t.j,l.drops[i].p,q,reach,unit) } } }
+            let sum = 0.0
+            let packed:f64 = 0.0
+            for i in 0..n {
+                let rho = unit.x
+                let gx = 0.0
+                let gy = 0.0
+                let gz = 0.0
+                let squares = 0.0
+                for k in start[i]..start[i+1] {
+                    let t = list[k]
+                    rho += t.w
+                    gx += t.x*t.g
+                    gy += t.y*t.g
+                    gz += t.z*t.g
+                    if t.j < n { squares += t.g*t.g*(t.x*t.x+t.y*t.y+t.z*t.z) }
+                }
+                // Drops push apart when crowded and never pull together.
+                let c = std.f64.max(rho-1.0,0.0)
+                lambda[i] = -c/(squares+gx*gx+gy*gy+gz*gz+0.5/(d*d))
+                if pass+1 == s.passes && step+1 == s.steps && rho > 0.9 { sum += c; packed += 1.0; r.worst_squeeze = std.f64.max(r.worst_squeeze,c) }
+            }
+            if packed > 0.0 { r.squeeze = sum/packed }
+            for i in 0..n {
+                let x = 0.0
+                let y = 0.0
+                let z = 0.0
+                for k in start[i]..start[i+1] {
+                    let t = list[k]
+                    let g = t.g*(if t.j < n { lambda[i]+lambda[t.j] } else { lambda[i] })
+                    x += t.x*g
+                    y += t.y*g
+                    z += t.z*g
+                    if t.j < n || solids[owner[t.j-n]].body == 0 { continue }
+                    // The body gets the opposite push at the same place.
+                    let o = owner[t.j-n]
+                    let j = rakt.physics.V {x:-t.x*g*mass/dt,y:-t.y*g*mass/dt,z:-t.z*g*mass/dt}
+                    push[o] = rakt.physics.add(push[o],j)
+                    twist[o] = rakt.physics.add(twist[o],cross(rakt.physics.sub(wall[t.j-n],solids[o].center),j))
+                }
+                shift[i] = .{x:x,y:y,z:z}
+            }
+            for i in 0..n { l.drops[i].p = rakt.physics.add(l.drops[i].p,shift[i]) }
+            for k in 0..solids.len() { block(mut l,moved(solids[k],ahead),d*0.5,k,mass,dt,mut from,s.friction,mut push,mut twist,solids[k].body != 0) }
+        }
+        for i in 0..n { l.drops[i].v = rakt.physics.mul(rakt.physics.sub(l.drops[i].p,from[i]),1.0/dt) }
+        soften(mut l,start.view_of(),list.view_of(),n,s.thick,dt,reach)
+        for k in 0..solids.len() { if solids[k].body != 0 { shove(mut world,mut solids[k],push[k],twist[k]) } }
+    }
+    drain(mut l,drains)
+    for q in l.drops {
+        if !finite(q.p) || !finite(q.v) { return .None }
+        r.fastest = std.f64.max(r.fastest,rakt.physics.length(q.v))
+        for b in solids { let e = inside(moved(b,tick),q.p); if e > 0.0 { r.sunk = std.f64.max(r.sunk,e) } }
+    }
+    l.turn += 1
+    r.live = l.drops.len()
+    r.near_solid = 0
+    for h in shells { r.near_solid += h.len() }
+    r.bytes = l.settings.most*56+r.pairs*48
+    .Some(r)
+}
+
+/// Give a body a push and a twist. Two opposite pushes make the twist.
+priv fn shove(mut world:rakt.physics.World,mut b:Box,j:rakt.physics.V,t:rakt.physics.V) {
+    let _ = rakt.physics.impulse(mut world,b.body,j,.{})
+    let size = rakt.physics.length(t)
+    if size > 0.000000000001 {
+        let axis = rakt.physics.mul(t,1.0/size)
+        let side = if std.f64.abs(axis.x) < 0.7 { rakt.physics.V {x:1.0} } else { rakt.physics.V {y:1.0} }
+        let arm = cross(axis,side)
+        arm = rakt.physics.mul(arm,1.0/rakt.physics.length(arm))
+        let way = rakt.physics.mul(cross(axis,arm),size*0.5)
+        let _ = rakt.physics.impulse(mut world,b.body,way,arm)
+        let _ = rakt.physics.impulse(mut world,b.body,rakt.physics.mul(way,-1.0),rakt.physics.mul(arm,-1.0))
+    }
+    if rakt.physics.body(world,b.body) is .Some(r) { b.velocity = r.velocity; b.spin = r.spin }
+}
+
+priv fn moved(b:Box,t:f64) -> Box {
+    let q = b
+    let arm = rakt.physics.sub(b.center,b.pivot)
+    let size = rakt.physics.length(b.spin)
+    let turn = rakt.physics.Rotation {}
+    if size > 0.000000001 { let a = size*t*0.5; turn = .{scalar:std.f64.cos(a),axis:rakt.physics.mul(b.spin,std.f64.sin(a)/size)} }
+    q.center = rakt.physics.add(rakt.physics.add(b.pivot,rakt.physics.mul(b.velocity,t)),rakt.vehicles.outward(turn,arm))
+    // Turn after the box's own rotation.
+    let x = turn
+    let y = b.rotation
+    q.rotation = .{scalar:x.scalar*y.scalar-rakt.physics.dot(x.axis,y.axis),axis:rakt.physics.add(rakt.physics.add(rakt.physics.mul(y.axis,x.scalar),rakt.physics.mul(x.axis,y.scalar)),cross(x.axis,y.axis))}
+    q
+}
+
+priv fn local(b:Box,p:rakt.physics.V) -> rakt.physics.V { rakt.vehicles.outward(.{scalar:b.rotation.scalar,axis:rakt.physics.mul(b.rotation.axis,-1.0)},rakt.physics.sub(p,b.center)) }
+/// How far a point lies inside a box. Negative is outside.
+priv fn inside(b:Box,p:rakt.physics.V) -> f64 {
+    let q = local(b,p)
+    std.f64.min(b.half.x-std.f64.abs(q.x),std.f64.min(b.half.y-std.f64.abs(q.y),b.half.z-std.f64.abs(q.z)))
+}
+
+/// Push drops out of a box by the shortest way, measured from the side they
+/// came from when they were clearly outside.
+priv fn block(mut l:Pool,b:Box,skin_m:f64,k:u64,mass:f64,dt:f64,mut from:Vec<rakt.physics.V>,friction:f64,mut push:Vec<rakt.physics.V>,mut twist:Vec<rakt.physics.V>,feels:bool) {
+    let round = rakt.physics.length(b.half)+skin_m
+    let h = [b.half.x+skin_m,b.half.y+skin_m,b.half.z+skin_m]
+    for i in 0..l.drops.len() {
+        let p = l.drops[i].p
+        let d = rakt.physics.sub(p,b.center)
+        if rakt.physics.dot(d,d) > round*round { continue }
+        let q = local(b,p)
+        let x = [q.x,q.y,q.z]
+        if std.f64.abs(x[0]) >= h[0] || std.f64.abs(x[1]) >= h[1] || std.f64.abs(x[2]) >= h[2] { continue }
+        let was = local(b,from[i])
+        let w = [was.x,was.y,was.z]
+        // A drop that began deep inside was put there. Lift it out without speed.
+        let deep = std.f64.min(h[0]-std.f64.abs(w[0]),std.f64.min(h[1]-std.f64.abs(w[1]),h[2]-std.f64.abs(w[2]))) > skin_m*0.6
+        let axis = 0u64
+        let least = 1.0e30
+        for a in 0u64..3 {
+            // Prefer an axis on which the drop started outside.
+            let out = h[a]-std.f64.abs(x[a])
+            if std.f64.abs(w[a]) >= h[a]-0.0001 { out *= 0.01 }
+            if out < least { least = out; axis = a }
+        }
+        let side = if std.f64.abs(w[axis]) > h[axis]*0.2 { w[axis] } else { x[axis] }
+        x[axis] = if side < 0.0 { -h[axis] } else { h[axis] }
+        let to = rakt.physics.add(b.center,rakt.vehicles.outward(b.rotation,.{x:x[0],y:x[1],z:x[2]}))
+        // Drag along the wall a little.
+        let slide = rakt.physics.sub(to,from[i])
+        let n = rakt.vehicles.outward(b.rotation,.{x:if axis == 0 { 1.0 } else { 0.0 },y:if axis == 1 { 1.0 } else { 0.0 },z:if axis == 2 { 1.0 } else { 0.0 }})
+        let along = rakt.physics.sub(slide,rakt.physics.mul(n,rakt.physics.dot(slide,n)))
+        to = rakt.physics.sub(to,rakt.physics.mul(along,friction))
+        l.drops[i].p = to
+        if deep { from[i] = rakt.physics.add(from[i],rakt.physics.sub(to,p)); continue }
+        if feels {
+            let j = rakt.physics.mul(rakt.physics.sub(p,to),mass/dt)
+            push[k] = rakt.physics.add(push[k],j)
+            twist[k] = rakt.physics.add(twist[k],cross(rakt.physics.sub(p,b.center),j))
+        }
+    }
+}
+
+/// Kernel value at zero, and the factor that makes a full grid sum to one.
+@derive(Copy)
+priv struct Unit { x:f64, k:f64 }
+priv fn scale_of(d:f64,reach:f64) -> Unit {
+    let sum = 1.0
+    for a in 0u64..5 { for b in 0u64..5 { for c in 0u64..5 {
+        if a == 2 && b == 2 && c == 2 { continue }
+        let x = a.to_f64()-2.0
+        let y = b.to_f64()-2.0
+        let z = c.to_f64()-2.0
+        let q = 1.0-(x*x+y*y+z*z)*d*d/(reach*reach)
+        if q > 0.0 { sum += q*q*q }
+    } } }
+    .{x:1.0/sum,k:1.0/sum}
+}
+
+priv fn weigh(j:u64,p:rakt.physics.V,q:rakt.physics.V,reach:f64,u:Unit) -> Touch {
+    let x = p.x-q.x
+    let y = p.y-q.y
+    let z = p.z-q.z
+    let r2 = x*x+y*y+z*z
+    let e = 1.0-r2/(reach*reach)
+    if e <= 0.0 { return .{j:j,x:x,y:y,z:z,w:0.0,g:0.0} }
+    // Slope along the offset. A steeper form near zero keeps drops apart.
+    let r = std.f64.sqrt(r2)+0.000001
+    let near = 1.0-r/reach
+    .{j:j,x:x,y:y,z:z,w:u.k*e*e*e,g:-u.k*(6.0*e*e/(reach*reach)*0.5+3.0*near*near/(reach*r)*0.5)}
+}
+
+/// Cells of one reach each, filled by counting. Order depends only on drops.
+priv struct Grid { low:rakt.physics.V, cell:f64, nx:u64, ny:u64, nz:u64, first:Vec<u32>, items:Vec<u32>, xs:Vec<f64> }
+
+priv fn sorted(drops:[Drop],wall:[rakt.physics.V],reach:f64,low:rakt.physics.V,high:rakt.physics.V) -> Grid {
+    let n = drops.len()+wall.len()
+    let cell = reach
+    // Spray flung far apart must not ask for endless cells.
+    while (high.x-low.x)/cell*((high.y-low.y)/cell)*((high.z-low.z)/cell) > 400000.0 { cell *= 1.3 }
+    let g = Grid {low:low,cell:cell,nx:((high.x-low.x)/cell).to_u64()+1,ny:((high.y-low.y)/cell).to_u64()+1,nz:((high.z-low.z)/cell).to_u64()+1,first:[],items:Vec.filled<u32>(n,0),xs:Vec.filled<f64>(n*3,0.0)}
+    let count = Vec.filled<u32>(g.nx*g.ny*g.nz+1,0)
+    let home:Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = if i < drops.len() { drops[i].p } else { wall[i-drops.len()] }
+        let c = (((p.z-low.z)/cell).to_u64()*g.nx+((p.x-low.x)/cell).to_u64())*g.ny+((p.y-low.y)/cell).to_u64()
+        home.push(c.to_u32())
+        count[c+1] = count[c+1]+1
+    }
+    for c in 1..count.len() { count[c] = count[c]+count[c-1] }
+    g.first = count.clone()
+    for i in 0..n {
+        let c = home[i].to_u64()
+        let k = count[c].to_u64()
+        count[c] = count[c]+1
+        let p = if i < drops.len() { drops[i].p } else { wall[i-drops.len()] }
+        g.items[k] = i.to_u32()
+        g.xs[k*3] = p.x
+        g.xs[k*3+1] = p.y
+        g.xs[k*3+2] = p.z
+    }
+    g
+}
+
+priv fn gather(g:Grid,p:rakt.physics.V,i:u64,reach:f64,u:Unit,mut out:Vec<Touch>) {
+    let x = ((p.x-g.low.x)/g.cell).to_u64()
+    let y = ((p.y-g.low.y)/g.cell).to_u64()
+    let z = ((p.z-g.low.z)/g.cell).to_u64()
+    let y0 = std.num.max<u64>(y,1)-1
+    let y1 = std.num.min<u64>(y+2,g.ny)
+    let near = reach*reach
+    for c in std.num.max<u64>(z,1)-1..std.num.min<u64>(z+2,g.nz) { for a in std.num.max<u64>(x,1)-1..std.num.min<u64>(x+2,g.nx) {
+        // Cells above each other lie side by side in memory.
+        let row = (c*g.nx+a)*g.ny
+        for k in g.first[row+y0].to_u64()..g.first[row+y1].to_u64() {
+            let q = g.xs[k*3..k*3+3]
+            let dx = p.x-q[0]
+            let dy = p.y-q[1]
+            let dz = p.z-q[2]
+            if dx*dx+dy*dy+dz*dz >= near { continue }
+            let j = g.items[k].to_u64()
+            if j != i { out.push(weigh(j,p,.{x:q[0],y:q[1],z:q[2]},reach,u)) }
+        }
+    } }
+}
+
+/// Neighbours share speed. Foam marks drops that are thrown about or alone.
+priv fn soften(mut l:Pool,start:[u64],list:[Touch],n:u64,thick:f64,dt:f64,reach:f64) {
+    let next:Vec<rakt.physics.V> = Vec.with_capacity(n)
+    let fade = std.f64.exp(-dt*1.1)
+    for i in 0..n {
+        let v = l.drops[i].v
+        let sum = rakt.physics.V {}
+        let weight = 0.0
+        let rush = 0.0
+        for k in start[i]..start[i+1] {
+            let t = list[k]
+            if t.j >= n || t.w <= 0.0 { continue }
+            let d = rakt.physics.sub(l.drops[t.j].v,v)
+            sum = rakt.physics.add(sum,rakt.physics.mul(d,t.w))
+            weight += t.w
+            rush += rakt.physics.length(d)*t.w
+        }
+        next.push(if weight > 0.0 { rakt.physics.add(v,rakt.physics.mul(sum,thick)) } else { v })
+        let speed = rakt.physics.length(v)
+        let torn = std.num.clamp<f64>((rush/std.f64.max(weight,0.001)-0.9)*0.5,0.0,1.0)*std.num.clamp<f64>(speed-0.8,0.0,1.0)
+        let alone = if weight < 0.25 && speed > 1.5 { 0.8 } else { 0.0 }
+        l.drops[i].foam = std.f64.max(std.f64.max(torn,alone),l.drops[i].foam*fade)
+    }
+    for i in 0..n { l.drops[i].v = next[i] }
+}
+
+priv fn emit(mut l:Pool,taps:[Tap],dt:f64) {
+    while l.owed.len() < taps.len() { l.owed.push(0.0) }
+    let v = volume(l.settings)
+    for k in 0..taps.len() {
+        let t = taps[k]
+        l.owed[k] = l.owed[k]+t.rate*dt
+        while l.owed[k] >= v {
+            l.owed[k] = l.owed[k]-v
+            if l.drops.len() >= l.settings.most { l.refused += v; continue }
+            place(mut l,t,dt)
+        }
+    }
+}
+
+/// Millilitres in one drop, when that is a whole number. Lakes and runoff
+/// count whole millilitres, so choose a size that fits, such as 0.04 m.
+pub fn milliliters(s:Settings) -> Option<u64> {
+    let ml = volume(s)*1000000.0
+    let n = std.f64.round(ml)
+    if n < 1.0 || std.f64.abs(ml-n) > 0.000001*n { .None } else { .Some(n.to_u64()) }
+}
+
+/// Add whole drops through a tap's disk now. Returns how many found room.
+pub fn release(mut l:Pool,t:Tap,count:u64) -> u64 {
+    if !finite(t.at) || !finite(t.velocity) || !(t.radius > 0.0) { return 0 }
+    let n = 0u64
+    while n < count && l.drops.len() < l.settings.most { place(mut l,t,rakt.physics.seconds()); n += 1 }
+    n
+}
+pub fn drained(l:Pool) -> u64 { l.gone }
+
+/// A sunflower pattern spreads drops evenly over the disk.
+priv fn place(mut l:Pool,t:Tap,dt:f64) {
+    let speed = rakt.physics.length(t.velocity)
+    let n = if speed > 0.0 { rakt.physics.mul(t.velocity,1.0/speed) } else { rakt.physics.V {y:-1.0} }
+    let u = cross(n,if std.f64.abs(n.x) < 0.7 { .{x:1.0} } else { .{y:1.0} })
+    u = rakt.physics.mul(u,1.0/rakt.physics.length(u))
+    let w = cross(n,u)
+    let i = l.added%89
+    let r = t.radius*std.f64.sqrt((i.to_f64()+0.5)/89.0)
+    let a = i.to_f64()*2.399963229728653
+    let p = rakt.physics.add(t.at,rakt.physics.add(rakt.physics.mul(u,r*std.f64.cos(a)),rakt.physics.mul(w,r*std.f64.sin(a))))
+    l.drops.push(.{p:rakt.physics.add(p,rakt.physics.mul(t.velocity,dt*(l.added%7).to_f64()/7.0)),v:t.velocity})
+    l.added += 1
+}
+
+priv fn drain(mut l:Pool,drains:[Drain]) {
+    if drains.is_empty() { return }
+    let keep:Vec<Drop> = Vec.with_capacity(l.drops.len())
+    for q in l.drops {
+        let out = false
+        for d in drains { if q.p.x >= d.low.x && q.p.y >= d.low.y && q.p.z >= d.low.z && q.p.x <= d.high.x && q.p.y <= d.high.y && q.p.z <= d.high.z { out = true } }
+        if out { l.gone += 1 } else { keep.push(q) }
+    }
+    l.drops = move keep
+}
+
+/// Smooth amount of water around points, for drawing. One or more is inside.
+pub struct Skin { cell:f64, low:rakt.physics.V, nx:u64, ny:u64, nz:u64, amount:Vec<f64>, foam:Vec<f64> }
+
+pub fn surface(l:Pool) -> Option<Skin> {
+    if l.drops.is_empty() { return .None }
+    let c = l.settings.size
+    let low = l.drops[0].p
+    let high = low
+    for q in l.drops { low = .{x:std.f64.min(low.x,q.p.x),y:std.f64.min(low.y,q.p.y),z:std.f64.min(low.z,q.p.z)}; high = .{x:std.f64.max(high.x,q.p.x),y:std.f64.max(high.y,q.p.y),z:std.f64.max(high.z,q.p.z)} }
+    low = .{x:low.x-c*3.0,y:low.y-c*3.0,z:low.z-c*3.0}
+    let nx = std.f64.ceil((high.x-low.x)/c).to_u64()+5
+    let ny = std.f64.ceil((high.y-low.y)/c).to_u64()+5
+    let nz = std.f64.ceil((high.z-low.z)/c).to_u64()+5
+    if nx*ny*nz > 16000000 { return .None }
+    let s = Skin {cell:c,low:low,nx:nx,ny:ny,nz:nz,amount:Vec.filled<f64>(nx*ny*nz,0.0),foam:Vec.filled<f64>(nx*ny*nz,0.0)}
+    let u = scale_of(c,c*2.0)
+    for q in l.drops {
+        let i = ((q.p.x-low.x)/c).to_u64()
+        let j = ((q.p.y-low.y)/c).to_u64()
+        let k = ((q.p.z-low.z)/c).to_u64()
+        for a in 0u64..5 { for b in 0u64..5 { for e in 0u64..5 {
+            let x = low.x+(i+a-1).to_f64()*c-q.p.x
+            let y = low.y+(j+b-1).to_f64()*c-q.p.y
+            let z = low.z+(k+e-1).to_f64()*c-q.p.z
+            let w = 1.0-(x*x+y*y+z*z)/(c*c*4.0)
+            if w <= 0.0 { continue }
+            let m = ((k+e-1)*ny+j+b-1)*nx+i+a-1
+            s.amount[m] = s.amount[m]+w*w*w*u.k
+            s.foam[m] = s.foam[m]+w*w*w*u.k*q.foam
+        } } }
+    }
+    .Some(move s)
+}
+
+@derive(Copy)
+pub struct Wet { pub amount:f64 = 0.0, pub foam:f64 = 0.0 }
+pub fn look(s:Skin,p:rakt.physics.V) -> Wet {
+    let x = (p.x-s.low.x)/s.cell
+    let y = (p.y-s.low.y)/s.cell
+    let z = (p.z-s.low.z)/s.cell
+    if !(x >= 0.0) || !(y >= 0.0) || !(z >= 0.0) || x >= (s.nx-1).to_f64() || y >= (s.ny-1).to_f64() || z >= (s.nz-1).to_f64() { return .{} }
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let k = z.to_u64()
+    let fx = x-i.to_f64()
+    let fy = y-j.to_f64()
+    let fz = z-k.to_f64()
+    let r = Wet {}
+    for c in 0u64..8 {
+        let w = (if c&1 == 0 { 1.0-fx } else { fx })*(if c&2 == 0 { 1.0-fy } else { fy })*(if c&4 == 0 { 1.0-fz } else { fz })
+        let m = ((k+(c>>2))*s.ny+j+((c>>1)&1))*s.nx+i+(c&1)
+        r.amount += s.amount[m]*w
+        r.foam += s.foam[m]*w
+    }
+    r
+}

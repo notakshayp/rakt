@@ -1,0 +1,402 @@
+namespace rakt.flex
+
+/// Cloth, ropes and soft solids in one solver. Every kind is particles joined
+/// by bonds, and soft solids also keep the volume of small tetrahedra.
+/// Softness is metres of give per newton. Zero is as stiff as the steps allow.
+@derive(Copy,std.Json)
+pub struct Bond { pub a:u64, pub b:u64, pub rest:f64, pub soft:f64 = 0.0,
+    /// Only stops the pair from getting farther apart.
+    pub slack:bool = false }
+
+@derive(Copy,std.Json)
+pub struct Cell { pub a:u64, pub b:u64, pub c:u64, pub d:u64, pub volume:f64 }
+
+/// Ties a particle to a physics body. The pull acts on both.
+@derive(Copy,std.Json)
+pub struct Hook { pub particle:u64, pub body:u64, pub local:rakt.physics.V }
+
+/// Holds a particle at a point the game moves, such as a hand or a bone.
+@derive(Copy,std.Json)
+pub struct Hold { pub particle:u64, pub at:rakt.physics.V }
+
+@derive(std.Json)
+pub struct Soft {
+    pub nodes:Vec<Particle>
+    pub bonds:Vec<Bond> = []
+    pub cells:Vec<Cell> = []
+    pub faces:Vec<Face> = []
+    pub hooks:Vec<Hook> = []
+    pub holds:Vec<Hold> = []
+    /// Particles keep apart from others of the same soft.
+    pub touch:bool = true
+    pub friction:f64 = 0.4
+    /// Share of speed lost each second.
+    pub drag:f64 = 0.6
+    /// Newtons each hold and hook carried in the last tick.
+    pub pulls:Vec<rakt.physics.V> = []
+    shape:Vec<rakt.physics.V> = []
+}
+
+@derive(Copy,std.Json)
+pub struct Effort {
+    pub steps:u64 = 0, pub pairs:u64 = 0, pub contacts:u64 = 0,
+    /// Largest stretch of a bond, as a share of its length.
+    pub stretch:f64 = 0.0
+    /// Volume now over volume at rest, less one. Zero without cells.
+    pub volume_error:f64 = 0.0
+    pub inverted:u64 = 0
+    /// Deepest particle in the world, in metres.
+    pub sunk:f64 = 0.0
+    pub fastest:f64 = 0.0
+}
+
+/// Remember the starting shape. Neighbours that begin closer than their two
+/// radii are allowed to stay so.
+pub fn soft(move s:Soft) -> Option<Soft> {
+    let n = s.nodes.len()
+    if n == 0 || n > 8192 || s.bonds.len() > 65536 || s.cells.len() > 32768 || s.faces.len() > 32768 || !(s.friction >= 0.0) || !(s.friction <= 1.0) || !(s.drag >= 0.0) || !(s.drag < 100.0) { return .None }
+    for p in s.nodes { if !(p.mass > 0.0) || !(p.radius > 0.0) || !std.f64.is_finite(p.mass) || !std.f64.is_finite(p.radius) || !finite(p.p) || !finite(p.velocity) { return .None } }
+    for b in s.bonds { if b.a >= n || b.b >= n || b.a == b.b || !(b.rest > 0.0) || !(b.soft >= 0.0) || !std.f64.is_finite(b.rest) || !std.f64.is_finite(b.soft) { return .None } }
+    for c in s.cells { if c.a >= n || c.b >= n || c.c >= n || c.d >= n || !(c.volume > 0.0) { return .None } }
+    for f in s.faces { if f.a >= n || f.b >= n || f.c >= n { return .None } }
+    for h in s.hooks { if h.particle >= n || h.body == 0 || !finite(h.local) { return .None } }
+    for h in s.holds { if h.particle >= n || !finite(h.at) { return .None } }
+    s.shape = []
+    for p in s.nodes { s.shape.push(p.p) }
+    .Some(move s)
+}
+
+/// A sheet of cloth from three corners. Columns run along the first side.
+pub fn sheet(corner:rakt.physics.V,side:rakt.physics.V,drop:rakt.physics.V,columns:u64,rows:u64,mass:f64,radius:f64,bend:f64) -> Option<Soft> {
+    if columns < 2 || rows < 2 || columns*rows > 8192 || !(mass > 0.0) { return .None }
+    let s = Soft {nodes:[]}
+    for j in 0..rows { for i in 0..columns {
+        let u = i.to_f64()/(columns-1).to_f64()
+        let v = j.to_f64()/(rows-1).to_f64()
+        s.nodes.push(.{p:rakt.physics.add(corner,rakt.physics.add(rakt.physics.mul(side,u),rakt.physics.mul(drop,v))),mass:mass/(columns*rows).to_f64(),radius:radius})
+    } }
+    for j in 0..rows { for i in 0..columns {
+        let k = j*columns+i
+        if i+1 < columns { tie(mut s,k,k+1,0.0) }
+        if j+1 < rows { tie(mut s,k,k+columns,0.0) }
+        // Diagonals resist shear, and longer bonds resist folding.
+        if i+1 < columns && j+1 < rows { tie(mut s,k,k+columns+1,0.00002); tie(mut s,k+1,k+columns,0.00002); s.faces.push(.{a:k,b:k+columns,c:k+1}); s.faces.push(.{a:k+1,b:k+columns,c:k+columns+1}) }
+        if i+2 < columns { tie(mut s,k,k+2,bend) }
+        if j+2 < rows { tie(mut s,k,k+2*columns,bend) }
+    } }
+    soft(move s)
+}
+
+/// A rope of equal pieces. Bend is the give of bonds that skip one particle.
+pub fn rope(a:rakt.physics.V,b:rakt.physics.V,pieces:u64,mass:f64,radius:f64,bend:f64) -> Option<Soft> {
+    if pieces == 0 || pieces > 4096 || !(mass > 0.0) { return .None }
+    let s = Soft {nodes:[]}
+    for i in 0..pieces+1 { s.nodes.push(.{p:rakt.physics.add(a,rakt.physics.mul(rakt.physics.sub(b,a),i.to_f64()/pieces.to_f64())),mass:mass/(pieces+1).to_f64(),radius:radius}) }
+    for i in 0..pieces { tie(mut s,i,i+1,0.0); if i+2 <= pieces { tie(mut s,i,i+2,bend) } }
+    soft(move s)
+}
+
+/// A soft box of small cells. Stiffness comes from how little bonds give.
+pub fn jelly(center:rakt.physics.V,half:rakt.physics.V,columns:u64,rows:u64,layers:u64,mass:f64,give:f64) -> Option<Soft> {
+    if columns < 2 || rows < 2 || layers < 2 || columns*rows*layers > 8192 || !(mass > 0.0) || !(half.x > 0.0) || !(half.y > 0.0) || !(half.z > 0.0) { return .None }
+    let s = Soft {nodes:[]}
+    let n = columns*rows*layers
+    let step = std.num.min<f64>(half.x/(columns-1).to_f64(),std.num.min<f64>(half.y/(rows-1).to_f64(),half.z/(layers-1).to_f64()))
+    for k in 0..layers { for j in 0..rows { for i in 0..columns {
+        s.nodes.push(.{p:.{x:center.x+half.x*(2.0*i.to_f64()/(columns-1).to_f64()-1.0),y:center.y+half.y*(2.0*j.to_f64()/(rows-1).to_f64()-1.0),z:center.z+half.z*(2.0*k.to_f64()/(layers-1).to_f64()-1.0)},
+            mass:mass/n.to_f64(),radius:step*0.9})
+    } } }
+    let joined = Set.new<u64>()
+    for k in 0..layers-1 { for j in 0..rows-1 { for i in 0..columns-1 {
+        let q:[u64;8] = [0;8]
+        for b in 0u64..8 { q[b] = (k+(b>>2))*columns*rows+(j+((b>>1)&1))*columns+i+(b&1) }
+        // Five cells, mirrored in turn so that neighbours share diagonals.
+        let odd = (i+j+k)%2 == 1
+        let parts:[[u64;4];5] = if odd { [[1,0,3,5],[2,3,0,6],[4,5,6,0],[7,6,5,3],[0,3,5,6]] } else { [[0,1,2,4],[3,2,1,7],[5,4,7,1],[6,7,4,2],[1,2,4,7]] }
+        for t in parts {
+            let a = q[t[0]]
+            let b = q[t[1]]
+            let c = q[t[2]]
+            let d = q[t[3]]
+            let v = room(s.nodes[a].p,s.nodes[b].p,s.nodes[c].p,s.nodes[d].p)
+            if v < 0.0 { let x = c; c = d; d = x; v = -v }
+            s.cells.push(.{a:a,b:b,c:c,d:d,volume:v})
+            for e in [(a,b),(a,c),(a,d),(b,c),(b,d),(c,d)] {
+                let low = std.num.min<u64>(e.0,e.1)
+                let high = std.num.max<u64>(e.0,e.1)
+                if joined.contains(low*n+high) { continue }
+                joined.insert(low*n+high)
+                tie(mut s,low,high,give)
+            }
+        }
+    } } }
+    // The skin, facing outward.
+    for side in 0u64..6 {
+        let u = if side/2 == 0 { rows } else { columns }
+        let v = if side/2 == 2 { rows } else { layers }
+        for a in 0..u-1 { for b in 0..v-1 {
+            let p:[u64;4] = [0;4]
+            for m in 0u64..4 {
+                let x = a+(m&1)
+                let y = b+(m>>1)
+                let end = side%2 == 1
+                p[m] = if side/2 == 0 { y*columns*rows+x*columns+(if end { columns-1 } else { 0 }) } else if side/2 == 1 { y*columns*rows+(if end { rows-1 } else { 0 })*columns+x }
+                    else { (if end { layers-1 } else { 0 })*columns*rows+y*columns+x }
+            }
+            for t in [[p[0],p[1],p[3]],[p[0],p[3],p[2]]] {
+                let area = cross(rakt.physics.sub(s.nodes[t[1]].p,s.nodes[t[0]].p),rakt.physics.sub(s.nodes[t[2]].p,s.nodes[t[0]].p))
+                let out = rakt.physics.dot(area,rakt.physics.sub(s.nodes[t[0]].p,center)) > 0.0
+                s.faces.push(if out { .{a:t[0],b:t[1],c:t[2]} } else { .{a:t[0],b:t[2],c:t[1]} })
+            }
+        } }
+    }
+    soft(move s)
+}
+
+/// Tie one particle to all others by their distance in the starting shape.
+/// Do this for held particles of flat cloth and straight ropes. It keeps a
+/// light rope from stretching more than 1% or so under a heavy load.
+pub fn tether(mut s:Soft,particle:u64) -> bool {
+    if particle >= s.nodes.len() || s.shape.len() != s.nodes.len() || s.bonds.len()+s.nodes.len() > 65536 { return false }
+    for i in 0..s.nodes.len() {
+        let far = rakt.physics.length(rakt.physics.sub(s.shape[i],s.shape[particle]))
+        if i != particle && far > 0.0 { s.bonds.push(.{a:particle,b:i,rest:far*1.01,slack:true}) }
+    }
+    true
+}
+
+priv fn tie(mut s:Soft,a:u64,b:u64,give:f64) { let d = rakt.physics.length(rakt.physics.sub(s.nodes[a].p,s.nodes[b].p)); if d > 0.0 { s.bonds.push(.{a:a,b:b,rest:d,soft:give}) } }
+priv fn room(a:rakt.physics.V,b:rakt.physics.V,c:rakt.physics.V,d:rakt.physics.V) -> f64 { rakt.physics.dot(rakt.physics.sub(b,a),cross(rakt.physics.sub(c,a),rakt.physics.sub(d,a)))/6.0 }
+
+@derive(Copy)
+priv struct Pair { a:u64, b:u64, apart:f64 }
+
+/// Particles that could meet this tick, found on a grid.
+priv fn meetings(s:Soft,margin:f64) -> Vec<Pair> {
+    let out:Vec<Pair> = []
+    let most = 0.0
+    for p in s.nodes { most = std.num.max<f64>(most,p.radius) }
+    let size = most*2.0+margin
+    let grid:Vec<(i64,i64,i64,u64)> = Vec.with_capacity(s.nodes.len())
+    for i in 0..s.nodes.len() { let p = s.nodes[i].p; grid.push((std.f64.floor(p.x/size).to_i64(),std.f64.floor(p.y/size).to_i64(),std.f64.floor(p.z/size).to_i64(),i)) }
+    grid.sort()
+    // One row of cells at a time, compared with the rows that follow it.
+    let start:std.Map<(i64,i64,i64),u64> = std.Map.new()
+    for k in 0..grid.len() { let q = (grid[k].0,grid[k].1,grid[k].2); if k == 0 || grid[k-1].0 != q.0 || grid[k-1].1 != q.1 || grid[k-1].2 != q.2 { start.insert(q,k) } }
+    for k in 0..grid.len() {
+        let g = grid[k]
+        for d in 0u64..14 {
+            // Half of the neighbours, so each pair comes up once.
+            let e = d+13
+            let q = (g.0+(e/9).to_i64()-1,g.1+((e/3)%3).to_i64()-1,g.2+(e%3).to_i64()-1)
+            let at = if d == 0 { k+1 } else { start.get(q) ?? continue }
+            while at < grid.len() && grid[at].0 == q.0 && grid[at].1 == q.1 && grid[at].2 == q.2 {
+                let i = std.num.min<u64>(g.3,grid[at].3)
+                let j = std.num.max<u64>(g.3,grid[at].3)
+                at += 1
+                let apart = s.nodes[i].radius+s.nodes[j].radius
+                if rakt.physics.length(rakt.physics.sub(s.nodes[i].p,s.nodes[j].p)) > apart+margin { continue }
+                let rest = rakt.physics.length(rakt.physics.sub(s.shape[i],s.shape[j]))
+                out.push(.{a:i,b:j,apart:std.num.min<f64>(apart,rest)})
+            }
+        }
+    }
+    out
+}
+
+/// Advance one 120 Hz tick in small steps. Call before the physics step. More
+/// steps make everything stiffer. The world stays as it was on a None.
+pub fn flow(mut s:Soft,mut world:rakt.physics.World,filter:rakt.physics.Filter,gravity:rakt.physics.V,wind:rakt.physics.V,steps:u64) -> Option<Effort> {
+    if steps == 0 || steps > 64 || !finite(gravity) || !finite(wind) || s.shape.len() != s.nodes.len() { return .None }
+    for h in s.hooks { if rakt.physics.body(world,h.body) is .None { return .None } }
+    for h in s.holds { if !finite(h.at) { return .None } }
+    let n = s.nodes.len()
+    let tick = rakt.physics.seconds()
+    let dt = tick/steps.to_f64()
+    let r = Effort {steps:steps}
+    let light:Vec<f64> = Vec.with_capacity(n)
+    let small = 1.0e30
+    for p in s.nodes { light.push(1.0/p.mass); small = std.num.min<f64>(small,p.radius); r.fastest = std.num.max<f64>(r.fastest,rakt.physics.length(p.velocity)) }
+    let from:Vec<rakt.physics.V> = []
+    for h in s.holds { light[h.particle] = 0.0; from.push(s.nodes[h.particle].p) }
+    // Nobody may cross half of a thin sheet in one step.
+    let limit = small*0.5/dt
+    let reach = std.num.min<f64>(r.fastest*2.0*tick+small,limit*2.0*tick)
+    let pairs:Vec<Pair> = if s.touch { meetings(s,reach) } else { [] }
+    r.pairs = pairs.len()
+    // Only particles near something ask the world about contacts.
+    let near:Vec<u64> = []
+    for i in 0..n { if light[i] > 0.0 && rakt.physics.overlap(world,.{center:s.nodes[i].p,radius:s.nodes[i].radius+reach},filter,0).hit is .Some(_) { near.push(i) } }
+    s.pulls = Vec.filled<rakt.physics.V>(s.holds.len()+s.hooks.len(),.{})
+    let push = if s.faces.is_empty() || !s.cells.is_empty() { [] } else { gusts(s,wind) }
+    let slow = std.f64.exp(-s.drag*dt)
+    let old = Vec.filled<rakt.physics.V>(n,.{})
+    for step in 0..steps {
+        let share = (step+1).to_f64()/steps.to_f64()
+        for i in 0..n {
+            old[i] = s.nodes[i].p
+            if light[i] == 0.0 { continue }
+            let a = if push.is_empty() { gravity } else { rakt.physics.add(gravity,rakt.physics.mul(push[i],light[i])) }
+            let v = rakt.physics.add(rakt.physics.mul(s.nodes[i].velocity,slow),rakt.physics.mul(a,dt))
+            let speed = rakt.physics.length(v)
+            if speed > limit { v = rakt.physics.mul(v,limit/speed) }
+            s.nodes[i].p = rakt.physics.add(s.nodes[i].p,rakt.physics.mul(v,dt))
+        }
+        for k in 0..s.holds.len() { let h = s.holds[k]; s.nodes[h.particle].p = rakt.physics.add(from[k],rakt.physics.mul(rakt.physics.sub(h.at,from[k]),share)) }
+        for k in 0..s.hooks.len() {
+            let h = s.hooks[k]
+            let b = rakt.physics.body(world,h.body) ?? return .None
+            let arm = outward(b.rotation,h.local)
+            // The body has not moved yet, so follow its current speed.
+            let drift = rakt.physics.add(b.velocity,cross(b.spin,arm))
+            let at = rakt.physics.add(rakt.physics.add(b.center,arm),rakt.physics.mul(drift,tick*share))
+            let d = rakt.physics.sub(at,s.nodes[h.particle].p)
+            let far = rakt.physics.length(d)
+            if far < 0.000000001 { continue }
+            let along = rakt.physics.mul(d,1.0/far)
+            // A new speed also moves the point it would have reached by now.
+            let give = rakt.physics.yielding(world,h.body,along,arm)*(step+1).to_f64()
+            let w = light[h.particle]
+            if w+give <= 0.0 { continue }
+            let size = far/(w+give)
+            s.nodes[h.particle].p = rakt.physics.add(s.nodes[h.particle].p,rakt.physics.mul(along,size*w))
+            let j = rakt.physics.mul(along,-size/dt)
+            let _ = rakt.physics.impulse(mut world,h.body,j,arm)
+            s.pulls[s.holds.len()+k] = rakt.physics.add(s.pulls[s.holds.len()+k],rakt.physics.mul(j,1.0/tick))
+        }
+        // Keep one order. Changing it between steps gives slightly different
+        // answers, which would turn into speed and make cloth shiver.
+        for k in 0..s.bonds.len() { stretch(mut s,light.view_of(),k,dt) }
+        for k in 0..s.cells.len() { swell(mut s,light.view_of(),k) }
+        for q in pairs {
+            let d = rakt.physics.sub(s.nodes[q.b].p,s.nodes[q.a].p)
+            let far = rakt.physics.length(d)
+            let w = light[q.a]+light[q.b]
+            if far >= q.apart || far < 0.000000001 || w == 0.0 { continue }
+            let size = (q.apart-far)/(far*w)
+            s.nodes[q.a].p = rakt.physics.sub(s.nodes[q.a].p,rakt.physics.mul(d,size*light[q.a]))
+            s.nodes[q.b].p = rakt.physics.add(s.nodes[q.b].p,rakt.physics.mul(d,size*light[q.b]))
+            // Rubbing slows layers that slide over each other.
+            let slip = rakt.physics.sub(rakt.physics.sub(s.nodes[q.b].p,old[q.b]),rakt.physics.sub(s.nodes[q.a].p,old[q.a]))
+            let side = rakt.physics.sub(slip,rakt.physics.mul(d,rakt.physics.dot(slip,d)/(far*far)))
+            let k = s.friction*0.3/w
+            s.nodes[q.a].p = rakt.physics.add(s.nodes[q.a].p,rakt.physics.mul(side,k*light[q.a]))
+            s.nodes[q.b].p = rakt.physics.sub(s.nodes[q.b].p,rakt.physics.mul(side,k*light[q.b]))
+        }
+        for i in near {
+            let hit = rakt.physics.overlap(world,.{center:s.nodes[i].p,radius:s.nodes[i].radius},filter,0).hit ?? continue
+            if hit.penetration <= 0.0 { continue }
+            r.contacts += 1
+            let p = rakt.physics.add(s.nodes[i].p,rakt.physics.mul(hit.normal,hit.penetration))
+            let moved = rakt.physics.sub(p,old[i])
+            let side = rakt.physics.sub(moved,rakt.physics.mul(hit.normal,rakt.physics.dot(moved,hit.normal)))
+            let far = rakt.physics.length(side)
+            // Friction holds until the push along the surface is too large.
+            if far > 0.0 { p = rakt.physics.sub(p,rakt.physics.mul(side,std.num.min<f64>(1.0,s.friction*(hit.penetration+limit*dt*0.02)/far))) }
+            s.nodes[i].p = p
+        }
+        for i in 0..n { s.nodes[i].velocity = rakt.physics.mul(rakt.physics.sub(s.nodes[i].p,old[i]),1.0/dt) }
+    }
+    for k in 0..s.holds.len() {
+        // What the bonds do to a held particle is what the hand must resist.
+        let h = s.holds[k]
+        let sum = rakt.physics.mul(gravity,s.nodes[h.particle].mass)
+        s.pulls[k] = rakt.physics.add(s.pulls[k],sum)
+    }
+    measure(s,world,filter,mut r)
+    for p in s.nodes { if !finite(p.p) || !finite(p.velocity) { return .None } }
+    .Some(r)
+}
+
+priv fn outward(q:rakt.physics.Rotation,v:rakt.physics.V) -> rakt.physics.V {
+    let t = rakt.physics.mul(cross(q.axis,v),2.0)
+    rakt.physics.add(rakt.physics.add(v,rakt.physics.mul(t,q.scalar)),cross(q.axis,t))
+}
+
+priv fn stretch(mut s:Soft,light:[f64],k:u64,dt:f64) {
+    let b = s.bonds[k]
+    let x = light[b.a]
+    let y = light[b.b]
+    let d = rakt.physics.sub(s.nodes[b.b].p,s.nodes[b.a].p)
+    let far = rakt.physics.length(d)
+    if x+y == 0.0 || far < 0.000000001 || (b.slack && far <= b.rest) { return }
+    let size = (far-b.rest)/((x+y+b.soft/(dt*dt))*far)
+    s.nodes[b.a].p = rakt.physics.add(s.nodes[b.a].p,rakt.physics.mul(d,size*x))
+    s.nodes[b.b].p = rakt.physics.sub(s.nodes[b.b].p,rakt.physics.mul(d,size*y))
+    if x == 0.0 { drag_on(mut s,b.a,rakt.physics.mul(d,size/(dt*rakt.physics.seconds()))) }
+    if y == 0.0 { drag_on(mut s,b.b,rakt.physics.mul(d,-size/(dt*rakt.physics.seconds()))) }
+}
+priv fn drag_on(mut s:Soft,particle:u64,pull:rakt.physics.V) { for k in 0..s.holds.len() { if s.holds[k].particle == particle { s.pulls[k] = rakt.physics.add(s.pulls[k],pull) } } }
+
+/// Bring one cell back to its volume, moving each corner along its far face.
+priv fn swell(mut s:Soft,light:[f64],k:u64) {
+    let c = s.cells[k]
+    let a = s.nodes[c.a].p
+    let ab = rakt.physics.sub(s.nodes[c.b].p,a)
+    let ac = rakt.physics.sub(s.nodes[c.c].p,a)
+    let ad = rakt.physics.sub(s.nodes[c.d].p,a)
+    let gb = rakt.physics.mul(cross(ac,ad),1.0/6.0)
+    let gc = rakt.physics.mul(cross(ad,ab),1.0/6.0)
+    let gd = rakt.physics.mul(cross(ab,ac),1.0/6.0)
+    let ga = rakt.physics.mul(rakt.physics.add(gb,rakt.physics.add(gc,gd)),-1.0)
+    let w = light[c.a]*rakt.physics.dot(ga,ga)+light[c.b]*rakt.physics.dot(gb,gb)+light[c.c]*rakt.physics.dot(gc,gc)+light[c.d]*rakt.physics.dot(gd,gd)
+    if w < 1.0e-30 { return }
+    let size = (c.volume-rakt.physics.dot(ab,rakt.physics.mul(gb,1.0)))/w
+    s.nodes[c.a].p = rakt.physics.add(a,rakt.physics.mul(ga,size*light[c.a]))
+    s.nodes[c.b].p = rakt.physics.add(s.nodes[c.b].p,rakt.physics.mul(gb,size*light[c.b]))
+    s.nodes[c.c].p = rakt.physics.add(s.nodes[c.c].p,rakt.physics.mul(gc,size*light[c.c]))
+    s.nodes[c.d].p = rakt.physics.add(s.nodes[c.d].p,rakt.physics.mul(gd,size*light[c.d]))
+}
+
+priv fn gusts(s:Soft,wind:rakt.physics.V) -> Vec<rakt.physics.V> {
+    let out = Vec.filled<rakt.physics.V>(s.nodes.len(),.{})
+    for f in s.faces {
+        let area = cross(rakt.physics.sub(s.nodes[f.b].p,s.nodes[f.a].p),rakt.physics.sub(s.nodes[f.c].p,s.nodes[f.a].p))
+        let twice = rakt.physics.length(area)
+        if twice < 0.000000001 { continue }
+        let n = rakt.physics.mul(area,1.0/twice)
+        let v = rakt.physics.mul(rakt.physics.add(s.nodes[f.a].velocity,rakt.physics.add(s.nodes[f.b].velocity,s.nodes[f.c].velocity)),1.0/3.0)
+        let u = rakt.physics.dot(n,rakt.physics.sub(wind,v))
+        let push = rakt.physics.mul(n,u*std.f64.abs(u)*twice*0.1)
+        for i in [f.a,f.b,f.c] { out[i] = rakt.physics.add(out[i],push) }
+    }
+    out
+}
+
+priv fn measure(s:Soft,world:rakt.physics.World,filter:rakt.physics.Filter,mut r:Effort) {
+    for b in s.bonds { if b.soft == 0.0 { r.stretch = std.num.max<f64>(r.stretch,rakt.physics.length(rakt.physics.sub(s.nodes[b.a].p,s.nodes[b.b].p))/b.rest-1.0) } }
+    let now = 0.0
+    let rest = 0.0
+    for c in s.cells { let v = room(s.nodes[c.a].p,s.nodes[c.b].p,s.nodes[c.c].p,s.nodes[c.d].p); now += v; rest += c.volume; if v <= 0.0 { r.inverted += 1 } }
+    if rest > 0.0 { r.volume_error = now/rest-1.0 }
+    for p in s.nodes { if rakt.physics.overlap(world,.{center:p.p,radius:p.radius},filter,0).hit is .Some(h) { r.sunk = std.num.max<f64>(r.sunk,h.penetration) } }
+}
+
+/// How often the cloth passes through itself: edges that cross a face they do
+/// not belong to. Zero means a clean fold. Use it in tests, not in play.
+pub fn tangles(s:Soft) -> u64 {
+    let edges = Set.new<u64>()
+    let list:Vec<(u64,u64)> = []
+    let n = s.nodes.len()
+    for f in s.faces { for e in [(f.a,f.b),(f.b,f.c),(f.c,f.a)] {
+        let a = std.num.min<u64>(e.0,e.1)
+        let b = std.num.max<u64>(e.0,e.1)
+        if !edges.contains(a*n+b) { edges.insert(a*n+b); list.push((a,b)) }
+    } }
+    let count = 0u64
+    for e in list {
+        let p = s.nodes[e.0].p
+        let q = s.nodes[e.1].p
+        for f in s.faces {
+            if f.a == e.0 || f.b == e.0 || f.c == e.0 || f.a == e.1 || f.b == e.1 || f.c == e.1 { continue }
+            let a = s.nodes[f.a].p
+            if std.f64.abs(a.x-p.x) > 0.5 || std.f64.abs(a.y-p.y) > 0.5 || std.f64.abs(a.z-p.z) > 0.5 { continue }
+            let b = s.nodes[f.b].p
+            let c = s.nodes[f.c].p
+            if (room(a,b,c,p) > 0.0) == (room(a,b,c,q) > 0.0) { continue }
+            let x = room(p,q,a,b) > 0.0
+            if x == (room(p,q,b,c) > 0.0) && x == (room(p,q,c,a) > 0.0) { count += 1 }
+        }
+    }
+    count
+}

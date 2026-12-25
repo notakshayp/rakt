@@ -1,0 +1,115 @@
+namespace rakt.shutter
+
+/// Motion in pixels over one whole frame, with +X right and +Y down.
+@derive(Copy)
+pub struct Vector { pub x:f64 = 0.0, pub y:f64 = 0.0 }
+
+pub struct Frame {
+    pub width:u64
+    pub height:u64
+    pub color:Vec<rakt.look.RGB>
+    /// Metres from the camera.
+    pub depth:Vec<f64>
+    pub motion:Vec<Vector>
+}
+
+@derive(Copy,std.Json)
+pub struct Policy {
+    /// 180 degrees is the usual film look. 360 leaves the shutter open.
+    pub angle:f64 = 180.0
+    /// The accessibility switch. Off returns the frame unchanged.
+    pub on:bool = true
+    /// A player setting from 0 to 1.
+    pub strength:f64 = 1.0
+    pub samples:u64 = 24
+    /// Longest blur to either side, in pixels, and the size of a tile.
+    pub reach:u64 = 32
+}
+
+priv fn length(v:Vector) -> f64 { std.f64.sqrt(v.x*v.x+v.y*v.y) }
+
+/// Half the path a pixel travels while the shutter is open.
+priv fn half(v:Vector,k:f64,reach:f64) -> Vector {
+    let x = v.x*k
+    let y = v.y*k
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return .{} }
+    let n = std.f64.sqrt(x*x+y*y)
+    if n > reach { return .{x:x*reach/n,y:y*reach/n} }
+    .{x:x,y:y}
+}
+
+/// Blur each pixel along the fastest motion near it. A moving object spreads
+/// over what is behind it, and a still one in front stays sharp.
+pub fn blur(f:Frame,p:Policy) -> Option<Vec<rakt.look.RGB>> {
+    let n = f.width*f.height
+    if n == 0 || f.color.len() != n || f.depth.len() != n || f.motion.len() != n || !(p.angle >= 0.0) || !(p.angle <= 360.0) || !(p.strength >= 0.0) || !(p.strength <= 1.0) ||
+       p.samples < 2 || p.samples > 128 || p.reach == 0 || p.reach > 256 { return .None }
+    let k = p.angle/360.0*0.5*p.strength
+    if !p.on || k == 0.0 { return .Some(f.color.clone()) }
+    let reach = p.reach.to_f64()
+    let paths:Vec<Vector> = Vec.with_capacity(n)
+    for v in f.motion { paths.push(half(v,k,reach)) }
+    // Fastest path in each tile, then among its neighbours.
+    let across = (f.width+p.reach-1)/p.reach
+    let down = (f.height+p.reach-1)/p.reach
+    let tiles = Vec.filled<Vector>(across*down,.{})
+    for y in 0..f.height { for x in 0..f.width {
+        let t = y/p.reach*across+x/p.reach
+        let v = paths[y*f.width+x]
+        if length(v) > length(tiles[t]) { tiles[t] = v }
+    } }
+    let near = Vec.filled<Vector>(across*down,.{})
+    for y in 0..down { for x in 0..across {
+        let best = tiles[y*across+x]
+        for j in std.num.max<u64>(y,1)-1..std.num.min<u64>(y+2,down) { for i in std.num.max<u64>(x,1)-1..std.num.min<u64>(x+2,across) {
+            let v = tiles[j*across+i]
+            if length(v) > length(best) { best = v }
+        } }
+        near[y*across+x] = best
+    } }
+    let out:Vec<rakt.look.RGB> = Vec.with_capacity(n)
+    for y in 0..f.height { for x in 0..f.width {
+        let i = y*f.width+x
+        let main = near[y/p.reach*across+x/p.reach]
+        let far = length(main)
+        if far < 0.5 { out.push(f.color[i]); continue }
+        let own = length(paths[i])
+        let z = f.depth[i]
+        // Each pixel starts at its own offset, which turns bands into grain.
+        let grain = ((x*37+y*71)%16).to_f64()/16.0+0.03125
+        let weight = 1.0/std.f64.max(own,0.5)
+        let c = f.color[i]
+        let sum = rakt.look.RGB {r:c.r*weight,g:c.g*weight,b:c.b*weight}
+        for s in 0..p.samples {
+            // Every other sample follows the pixel's own path.
+            let along = if s%2 == 0 || own < 0.5 { main } else { paths[i] }
+            let t = (s.to_f64()+grain)/p.samples.to_f64()*2.0-1.0
+            let px = std.f64.floor(x.to_f64()+0.5+along.x*t)
+            let py = std.f64.floor(y.to_f64()+0.5+along.y*t)
+            if px < 0.0 || py < 0.0 || px >= f.width.to_f64() || py >= f.height.to_f64() { continue }
+            let j = py.to_u64()*f.width+px.to_u64()
+            if j == i { continue }
+            let away = std.f64.abs(t)*length(along)
+            let other = length(paths[j])
+            // Is the sample in front, or behind? Two percent of depth is a tie.
+            let soft = 0.02*std.f64.max(std.f64.min(z,f.depth[j]),0.01)
+            let front = std.num.clamp<f64>(1.0-(f.depth[j]-z)/soft,0.0,1.0)
+            let back = std.num.clamp<f64>(1.0-(z-f.depth[j])/soft,0.0,1.0)
+            // A sample in front counts if its own motion reaches this pixel. One
+            // behind counts if this pixel's motion uncovers it.
+            let w = front*cone(away,other)+back*cone(away,own)+cylinder(away,other)*cylinder(away,own)*2.0
+            if w <= 0.0 { continue }
+            let q = f.color[j]
+            weight += w
+            sum = .{r:sum.r+q.r*w,g:sum.g+q.g*w,b:sum.b+q.b*w}
+        }
+        out.push(.{r:sum.r/weight,g:sum.g/weight,b:sum.b/weight})
+    } }
+    .Some(move out)
+}
+
+priv fn cone(away:f64,path:f64) -> f64 { if path < 0.5 { 0.0 } else { std.num.clamp<f64>(1.0-away/path,0.0,1.0) } }
+priv fn cylinder(away:f64,path:f64) -> f64 {
+    let k = std.num.clamp<f64>((away-0.95*path)/std.f64.max(0.1*path,0.0001),0.0,1.0)
+    1.0-k*k*(3.0-2.0*k)
+}
