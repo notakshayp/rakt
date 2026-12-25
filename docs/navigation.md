@@ -1,5 +1,7 @@
 # Tiled navigation and crowd decisions
 
+For bridges, stairs, different agent sizes and separate goals, use [layered navigation](routes.md).
+
 [The public API](../engine/nav.blood) is in `rakt.nav`. The [standalone market](../examples/consumer/yard/crowd.blood) supplies its floor plan, bell, target changes, behaviour tree and queue policy. The engine has no renderer dependency.
 
 ## Build a route

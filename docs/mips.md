@@ -110,7 +110,7 @@ The same setup repeated the [96 original atlas frames](evidence/mip-atlas.json) 
 
 ## Limits
 
-- One transfer replaces a whole mip suffix from cooked memory. File I/O and sparse residency are outside this API. Size the transfer budget to cap CPU staging work.
+- One transfer replaces a whole mip suffix from cooked memory. File I/O and sparse residency are outside this API. See [streaming from disk](residency.md). Size the transfer budget to cap CPU staging work.
 - Peak accounting covers logical texel and staging bytes. Account separately for driver alignment, scene records and resources retained by earlier in-flight draws.
 - The sampler is bilinear within one level. Larger anisotropic footprints can extend past the last gutter.
 - The chain stops at the requested level. Distant surfaces below it can shimmer. More levels need wider gutters.

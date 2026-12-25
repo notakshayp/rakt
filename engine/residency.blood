@@ -1,0 +1,421 @@
+namespace rakt.residency
+
+/// Decides which level of every asset is in memory. Meshes, textures, clips
+/// and sounds share one CPU and one GPU budget. The manager reads no files and
+/// no clocks, so a replay makes the same choices.
+@derive(Copy,Eq,std.Json)
+pub enum Kind { Mesh, Texture, Clip, Sound }
+
+/// Level 0 is the smallest fallback. Error is how far it strays from the
+/// finest level, in metres at the asset.
+@derive(Copy,std.Json)
+pub struct Level {
+    pub error_m:f64
+    /// Bytes after decoding. Clips and sounds stay on the CPU.
+    pub bytes:u64
+    /// Where the packed bytes are, and their checksum.
+    pub file:u64 = 0
+    pub offset:u64
+    pub packed:u64
+    pub check:u64
+}
+
+@derive(std.Json)
+pub struct Asset { pub id:u64, pub kind:Kind, pub center:rakt.spatial.Point, pub radius:f64, pub levels:Vec<Level>,
+    /// Scales importance. A hero asset can outrank scenery at the same size.
+    pub weight:f64 = 1.0 }
+
+@derive(Copy,std.Json)
+pub struct Viewer { pub eye:rakt.spatial.Point, pub velocity:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}, pub focal_px:f64 = 900.0,
+    /// Seconds of motion to prepare for.
+    pub lead_s:f64 = 1.0, pub reach_m:f64 = 400.0 }
+
+@derive(Copy,std.Json)
+pub struct Limits {
+    pub cpu_bytes:u64
+    pub gpu_bytes:u64
+    /// Part of the CPU budget for data on its way to the GPU. Clips and sounds
+    /// use the rest, so passing data never pushes them out.
+    pub staging_bytes:u64
+    pub reads:u64 = 4
+    pub upload_bytes:u64 = 1048576
+    /// Accept this much visible error, in pixels.
+    pub error_px:f64 = 1.0
+    pub tries:u64 = 4
+    /// Ticks before the first retry. Each later wait doubles.
+    pub retry_ticks:u64 = 15
+}
+
+/// Why an asset shows what it shows.
+@derive(Copy,Eq,std.Json)
+pub enum Reason { Best, Unwanted, Waiting, Reading, Uploading, NoRoom, Retrying, Broken }
+
+@derive(Copy,Eq,std.Json)
+pub enum Pressure { Evicted, NoRoom, ReadFailed, GaveUp }
+@derive(Copy,std.Json)
+pub struct Event { pub tick:u64, pub asset:u64, pub level:u64, pub what:Pressure }
+
+/// One read for a worker. Send the result back with accept.
+@derive(Copy,std.Json)
+pub struct Errand { pub asset:u64, pub level:u64, pub lane:u64, pub ticket:u64, pub file:u64, pub offset:u64, pub packed:u64, pub bytes:u64, pub check:u64 }
+
+@derive(Copy,Eq)
+priv enum Stage { Absent, Reading, Dropping, Held, Live }
+
+priv struct Cell { stage:Stage = .Absent, ticket:u64 = 0, lane:u64 = 0, tries:u64 = 0, again:u64 = 0, broken:bool = false, data:Vec<u8> = [] }
+
+priv struct Item { asset:Asset, cells:Vec<Cell>, want:u64 = 0, score:f64 = 0.0, seen:bool = false, full:bool = false, told:bool = false, reason:Reason = .Unwanted }
+
+@derive(Copy,std.Json)
+pub struct Stats {
+    pub cpu_now:u64 = 0, pub staging_now:u64 = 0, pub cpu_peak:u64 = 0, pub gpu_now:u64 = 0, pub gpu_peak:u64 = 0,
+    pub reads:u64 = 0, pub read_bytes:u64 = 0, pub cancelled:u64 = 0, pub failed:u64 = 0, pub retried:u64 = 0, pub evicted:u64 = 0,
+    pub uploads:u64 = 0, pub upload_bytes:u64 = 0, pub upload_peak:u64 = 0, pub in_flight:u64 = 0, pub reads_peak:u64 = 0,
+    /// Asset ticks shown below the wanted level, and shown with nothing at all.
+    pub coarse_ticks:u64 = 0, pub blank_ticks:u64 = 0,
+}
+
+pub struct Store { limits:Limits, items:Vec<Item>, order:Vec<u64> = [], lanes:Vec<bool>, next:u64 = 1, tick:u64 = 0, totals:Stats = .{}, events:Vec<Event> = [],
+    /// One bit for each lane whose read was cancelled and not yet answered.
+    cancels:u64 = 0 }
+
+priv fn on_gpu(k:Kind) -> bool { k == .Mesh || k == .Texture }
+priv fn sound(p:rakt.spatial.Point) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z) && rakt.spatial.dot(p,p) < 1.0e14 }
+
+/// Assets are kept by ascending ID. Every fallback must fit in the budgets
+/// together, because fallbacks are never evicted while wanted.
+pub fn open(l:Limits,move assets:Vec<Asset>) -> Result<Store,str> {
+    if l.staging_bytes > l.cpu_bytes || l.reads == 0 || l.reads > 64 || l.upload_bytes == 0 || !(l.error_px > 0.0) || l.tries == 0 || l.tries > 16 || l.retry_ticks > 100000 { return .Err("limits") }
+    let items:Vec<Item> = []
+    let last = 0u64
+    for a in move assets {
+        if a.id <= last { return .Err("asset_order") }
+        last = a.id
+        if !sound(a.center) || !(a.radius >= 0.0) || !(a.radius < 1.0e7) || !(a.weight > 0.0) || !(a.weight < 1.0e6) || a.levels.is_empty() || a.levels.len() > 16 { return .Err("asset") }
+        let cells:Vec<Cell> = []
+        for i in 0..a.levels.len() {
+            let v = a.levels[i]
+            if v.bytes == 0 || v.packed == 0 || v.bytes > 1073741824 || v.packed > 1073741824 || !(v.error_m >= 0.0) || !(v.error_m < 1.0e7) ||
+               (i > 0 && v.error_m >= a.levels[i-1].error_m) { return .Err("level") }
+            if if on_gpu(a.kind) { v.bytes > l.gpu_bytes || v.bytes > l.staging_bytes } else { v.bytes > l.cpu_bytes-l.staging_bytes } { return .Err("level_over_budget") }
+            cells.push(.{})
+        }
+        items.push(.{asset:move a,cells:move cells})
+    }
+    .Ok(.{limits:l,items:move items,lanes:Vec.filled<bool>(l.reads,false)})
+}
+
+pub fn stats(s:Store) -> Stats { s.totals }
+/// Pressure since the previous update.
+pub fn events(s:Store) -> [Event] { s.events.view_of() }
+/// Whether a worker should stop reading this errand.
+pub fn revoked(s:Store,e:Errand) -> bool {
+    let i = find(s,e.asset) ?? return true
+    e.level >= s.items[i].cells.len() || s.items[i].cells[e.level].ticket != e.ticket || s.items[i].cells[e.level].stage != .Reading
+}
+
+priv fn find(s:Store,id:u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = s.items.len()
+    while lo < hi { let m = (lo+hi)/2; if s.items[m].asset.id < id { lo = m+1 } else { hi = m } }
+    if lo < s.items.len() && s.items[lo].asset.id == id { .Some(lo) } else { .None }
+}
+
+priv fn finest(t:Item) -> Option<u64> {
+    let best:Option<u64> = .None
+    for i in 0..t.cells.len() { if t.cells[i].stage == .Live { best = .Some(i) } }
+    best
+}
+
+/// The level to draw now. None means not even the fallback has arrived.
+pub fn best(s:Store,asset:u64) -> Option<u64> {
+    let i = find(s,asset) ?? return .None
+    finest(s.items[i])
+}
+pub fn wanted(s:Store,asset:u64) -> Option<u64> {
+    let i = find(s,asset) ?? return .None
+    if s.items[i].seen { .Some(s.items[i].want) } else { .None }
+}
+pub fn reason(s:Store,asset:u64) -> Option<Reason> {
+    let i = find(s,asset) ?? return .None
+    .Some(s.items[i].reason)
+}
+/// Decoded bytes of a clip or sound that stays on the CPU.
+pub fn payload(s:Store,asset:u64) -> Option<[u8]> {
+    let i = find(s,asset) ?? return .None
+    let l = finest(s.items[i]) ?? return .None
+    if on_gpu(s.items[i].asset.kind) { return .None }
+    .Some(s.items[i].cells[l].data.view_of())
+}
+
+priv fn grow(mut s:Store,cpu:u64,gpu:u64) {
+    s.totals.cpu_now += cpu
+    if gpu > 0 { s.totals.staging_now += cpu }
+    s.totals.gpu_now += gpu
+    s.totals.cpu_peak = std.num.max<u64>(s.totals.cpu_peak,s.totals.cpu_now)
+    s.totals.gpu_peak = std.num.max<u64>(s.totals.gpu_peak,s.totals.gpu_now)
+}
+
+priv fn shrink(mut s:Store,cpu:u64,passing:bool) { s.totals.cpu_now -= cpu; if passing { s.totals.staging_now -= cpu } }
+
+/// Free whatever one level holds. A read in flight keeps its CPU space until
+/// its worker answers, because the worker still owns that memory.
+priv fn release(mut s:Store,i:u64,l:u64) {
+    let n = s.items[i].asset.levels[l].bytes
+    let gpu = on_gpu(s.items[i].asset.kind)
+    let stage = s.items[i].cells[l].stage
+    if stage == .Reading {
+        s.items[i].cells[l].stage = .Dropping
+        s.totals.cancelled += 1
+        s.cancels = s.cancels|(1u64<<s.items[i].cells[l].lane.to_u8())
+        if gpu { s.totals.gpu_now -= n }
+        return
+    }
+    if stage == .Held { shrink(mut s,n,gpu); if gpu { s.totals.gpu_now -= n } }
+    if stage == .Live { if gpu { s.totals.gpu_now -= n } else { shrink(mut s,n,false) } }
+    if stage == .Held || stage == .Live { s.items[i].cells[l].stage = .Absent; s.items[i].cells[l].data = [] }
+}
+
+/// Size of an error on screen from the nearest viewer, now or soon.
+priv fn look(s:Store,i:u64,viewers:[Viewer]) -> (f64,f64) {
+    let a = s.items[i].asset
+    let scale = 0.0
+    let score = 0.0
+    for v in viewers {
+        for ahead in [0.0f64,0.5,1.0] {
+            let k = v.lead_s*ahead
+            let d = rakt.spatial.minus(a.center,rakt.spatial.v(v.eye.x+v.velocity.x*k,v.eye.y+v.velocity.y*k,v.eye.z+v.velocity.z*k))
+            let far = std.f64.max(std.f64.sqrt(rakt.spatial.dot(d,d))-a.radius,0.5)
+            if far > v.reach_m { continue }
+            // Prepare for later positions, but serve the present first.
+            let soon = 1.0-0.35*ahead
+            scale = std.f64.max(scale,v.focal_px/far)
+            score = std.f64.max(score,v.focal_px/far*std.f64.max(a.radius,0.1)*soon*a.weight)
+        }
+    }
+    (scale,score)
+}
+
+/// Choose levels, cancel reads that no longer help and return new reads.
+/// Call once per tick. A teleport needs nothing special.
+pub fn update(mut s:Store,tick:u64,viewers:[Viewer]) -> Option<Vec<Errand>> {
+    if tick <= s.tick || viewers.len() > 16 { return .None }
+    for v in viewers { if !sound(v.eye) || !sound(v.velocity) || !(v.focal_px > 0.0) || !(v.lead_s >= 0.0) || !(v.lead_s <= 60.0) || !(v.reach_m > 0.0) { return .None } }
+    s.tick = tick
+    s.events.truncate(0)
+    let order = std.mem.take(mut s.order)
+    order.truncate(0)
+    for i in 0..s.items.len() {
+        let (scale,score) = look(s,i,viewers)
+        s.items[i].seen = scale > 0.0
+        s.items[i].score = score
+        let n = s.items[i].cells.len()
+        let want = n-1
+        for l in 0..n { if s.items[i].asset.levels[l].error_m*scale <= s.limits.error_px { want = l; break } }
+        // Keep a finer level a little longer, so walking to and fro is calm.
+        if finest(s.items[i]) is .Some(now) { if now == want+1 && s.items[i].asset.levels[want].error_m*scale > s.limits.error_px*0.7 { want = now } }
+        s.items[i].want = want
+        for l in 0..n {
+            if s.items[i].cells[l].stage != .Reading { continue }
+            if !s.items[i].seen || l > want { release(mut s,i,l) }
+        }
+        if s.items[i].seen {
+            order.push(i)
+            if finest(s.items[i]) is .Some(l) { if l < want { s.totals.coarse_ticks += 1 } } else { s.totals.blank_ticks += 1 }
+        } else { s.items[i].reason = .Unwanted }
+    }
+    order.sort_by(|x,y| if s.items[x].score > s.items[y].score { .Less } else if s.items[x].score < s.items[y].score { .Greater } else if x < y { .Less } else { .Greater })
+    let out:Vec<Errand> = []
+    // Every fallback comes before any detail.
+    for pass in 0u64..2 {
+        for i in order {
+            let l = if pass == 0 { 0 } else { s.items[i].want }
+            if pass == 1 && l == 0 { settle(mut s,i); continue }
+            let n = out.len()
+            ask(mut s,i,l,mut out)
+            // Take the best level that does fit.
+            let k = l
+            while pass == 1 && s.items[i].full && k > 1 && out.len() == n { k -= 1; s.items[i].full = false; ask(mut s,i,k,mut out); if s.items[i].cells[k].stage != .Absent { s.items[i].full = true; break } }
+            if pass == 1 { settle(mut s,i); if !s.items[i].full { s.items[i].told = false } }
+        }
+    }
+    s.order = move order
+    .Some(move out)
+}
+
+priv fn settle(mut s:Store,i:u64) {
+    let t = s.items[i]
+    let l = t.want
+    let c = t.cells[l].stage
+    let known = finest(t)
+    s.items[i].reason = if known is .Some(k) && k >= l { Reason.Best } else if c == .Reading { .Reading } else if c == .Held { .Uploading } else if t.cells[l].broken { .Broken }
+        else if t.cells[l].again > s.tick { .Retrying } else if t.reason == .NoRoom { .NoRoom } else { .Waiting }
+}
+
+priv fn ask(mut s:Store,i:u64,l:u64,mut out:Vec<Errand>) {
+    let c = s.items[i].cells[l].stage
+    if c != .Absent { return }
+    if finest(s.items[i]) is .Some(k) { if k >= l { return } }
+    if s.items[i].cells[l].broken || s.items[i].cells[l].again > s.tick { return }
+    s.items[i].reason = .Waiting
+    let lane = s.lanes.len()
+    for k in 0..s.lanes.len() { if !s.lanes[k] { lane = k; break } }
+    if lane == s.lanes.len() { return }
+    let v = s.items[i].asset.levels[l]
+    let gpu = if on_gpu(s.items[i].asset.kind) { v.bytes } else { 0 }
+    // Passing data frees itself soon, so wait instead of evicting for it.
+    if gpu > 0 && s.totals.staging_now+v.bytes > s.limits.staging_bytes { return }
+    s.items[i].full = !room(mut s,i,l,v.bytes,gpu)
+    if s.items[i].full {
+        s.items[i].reason = .NoRoom
+        if !s.items[i].told { s.items[i].told = true; s.events.push(.{tick:s.tick,asset:s.items[i].asset.id,level:l,what:.NoRoom}) }
+        return
+    }
+    grow(mut s,v.bytes,gpu)
+    s.lanes[lane] = true
+    s.items[i].cells[l].stage = .Reading
+    s.items[i].cells[l].lane = lane
+    s.items[i].cells[l].ticket = s.next
+    if s.items[i].cells[l].tries > 0 { s.totals.retried += 1 }
+    s.totals.reads += 1
+    s.totals.in_flight += 1
+    s.totals.reads_peak = std.num.max<u64>(s.totals.reads_peak,s.totals.in_flight)
+    out.push(.{asset:s.items[i].asset.id,level:l,lane:lane,ticket:s.next,file:v.file,offset:v.offset,packed:v.packed,bytes:v.bytes,check:v.check})
+    s.next += 1
+}
+
+/// Make space by dropping what matters least, but only when that is enough.
+/// Never drop something nearly as important, or two assets would keep pushing
+/// each other out.
+priv fn room(mut s:Store,i:u64,l:u64,cpu:u64,gpu:u64) -> bool {
+    let video = gpu > 0
+    let need = if video { gpu } else { cpu }
+    let most = if video { s.limits.gpu_bytes } else { s.limits.cpu_bytes-s.limits.staging_bytes }
+    let used = if video { s.totals.gpu_now } else { s.totals.cpu_now-s.totals.staging_now }
+    if used+need <= most { return true }
+    let list:Vec<(f64,u64,u64)> = []
+    for k in 0..s.items.len() {
+        let t = s.items[k]
+        if on_gpu(t.asset.kind) != video { continue }
+        for q in 0..t.cells.len() {
+            if (t.cells[q].stage != .Live && t.cells[q].stage != .Held) || (k == i && q >= l) { continue }
+            // Unseen goes first, then detail nobody asked for.
+            let value = if !t.seen { -1.0e9+q.to_f64() } else if q > t.want { t.score*0.1 } else if q > 0 { t.score } else { continue }
+            if value < 0.0 || l == 0 || value <= s.items[i].score*0.8 { list.push((value,k,q)) }
+        }
+    }
+    list.sort_by(|a,b| if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 != b.1 { if a.1 < b.1 { .Less } else { .Greater } } else if a.2 > b.2 { .Less } else { .Greater })
+    let count = 0u64
+    for q in list {
+        if used+need <= most { break }
+        used -= s.items[q.1].asset.levels[q.2].bytes
+        count += 1
+    }
+    if used+need > most { return false }
+    for k in 0..count {
+        let q = list[k]
+        release(mut s,q.1,q.2)
+        s.totals.evicted += 1
+        s.events.push(.{tick:s.tick,asset:s.items[q.1].asset.id,level:q.2,what:.Evicted})
+    }
+    true
+}
+
+/// A worker's answer. Empty data is a failed read.
+pub struct Parcel { pub errand:Errand, pub data:Vec<u8> }
+
+/// Take one answer, in any order. Old tickets only free their memory.
+pub fn accept(mut s:Store,move p:Parcel) -> bool {
+    let e = p.errand
+    let i = find(s,e.asset) ?? return false
+    if e.level >= s.items[i].cells.len() || s.items[i].cells[e.level].ticket != e.ticket { return false }
+    let stage = s.items[i].cells[e.level].stage
+    if stage != .Reading && stage != .Dropping { return false }
+    let n = s.items[i].asset.levels[e.level].bytes
+    let lane = s.items[i].cells[e.level].lane
+    s.lanes[lane] = false
+    if s.cancels&(1u64<<lane.to_u8()) != 0 { s.cancels = s.cancels-(1u64<<lane.to_u8()) }
+    s.totals.in_flight -= 1
+    let passing = on_gpu(s.items[i].asset.kind)
+    if stage == .Dropping {
+        shrink(mut s,n,passing)
+        s.items[i].cells[e.level].stage = .Absent
+        return true
+    }
+    s.totals.read_bytes += e.packed
+    if p.data.len() != n {
+        shrink(mut s,n,passing)
+        if passing { s.totals.gpu_now -= n }
+        s.items[i].cells[e.level].stage = .Absent
+        s.items[i].cells[e.level].tries += 1
+        s.totals.failed += 1
+        let tries = s.items[i].cells[e.level].tries
+        s.items[i].cells[e.level].again = s.tick+(s.limits.retry_ticks<<(tries-1).to_u8())
+        if tries >= s.limits.tries { s.items[i].cells[e.level].broken = true }
+        s.events.push(.{tick:s.tick,asset:e.asset,level:e.level,what:if tries >= s.limits.tries { .GaveUp } else { .ReadFailed }})
+        return true
+    }
+    s.items[i].cells[e.level].tries = 0
+    s.items[i].cells[e.level].data = move p.data
+    s.items[i].cells[e.level].stage = if on_gpu(s.items[i].asset.kind) { .Held } else { .Live }
+    if !on_gpu(s.items[i].asset.kind) { shed(mut s,i,e.level) }
+    true
+}
+
+/// Once a finer level is ready, only the fallback stays beside it.
+priv fn shed(mut s:Store,i:u64,l:u64) { for k in 1..s.items[i].cells.len() { if k != l && s.items[i].cells[k].stage == .Live { release(mut s,i,k) } } }
+
+pub struct Upload { pub asset:u64, pub level:u64, pub data:Vec<u8> }
+
+/// Bytes to copy to the GPU now, most important first, within the tick limit.
+/// One upload larger than the limit may go alone.
+pub fn uploads(mut s:Store) -> Vec<Upload> {
+    let out:Vec<Upload> = []
+    let left = s.limits.upload_bytes
+    let sent = 0u64
+    for pass in 0u64..2 {
+        for k in 0..s.order.len() {
+            let i = s.order[k]
+            for l in 0..s.items[i].cells.len() {
+                if s.items[i].cells[l].stage != .Held || (pass == 0) != (l == 0) { continue }
+                let n = s.items[i].asset.levels[l].bytes
+                if n > left && !out.is_empty() { continue }
+                left -= std.num.min<u64>(left,n)
+                sent += n
+                s.items[i].cells[l].stage = .Live
+                shrink(mut s,n,true)
+                s.totals.uploads += 1
+                out.push(.{asset:s.items[i].asset.id,level:l,data:std.mem.take(mut s.items[i].cells[l].data)})
+                if l > 0 { shed(mut s,i,l) }
+            }
+        }
+    }
+    s.totals.upload_bytes += sent
+    s.totals.upload_peak = std.num.max<u64>(s.totals.upload_peak,sent)
+    out
+}
+
+/// Forget past failures, for example after the player repairs an install.
+pub fn retry(mut s:Store,asset:u64) -> bool {
+    let i = find(s,asset) ?? return false
+    for l in 0..s.items[i].cells.len() { s.items[i].cells[l].broken = false; s.items[i].cells[l].tries = 0; s.items[i].cells[l].again = 0 }
+    true
+}
+
+/// Recount memory from the parts. Tests compare it with the running totals.
+priv fn recount(s:Store) -> (u64,u64,u64) {
+    let cpu = 0u64
+    let passing = 0u64
+    let gpu = 0u64
+    for t in s.items {
+        let video = on_gpu(t.asset.kind)
+        for l in 0..t.cells.len() {
+            let n = t.asset.levels[l].bytes
+            let c = t.cells[l].stage
+            if c == .Reading || c == .Dropping || c == .Held || (c == .Live && !video) { cpu += n; if video { passing += n } }
+            if video && (c == .Reading || c == .Held || c == .Live) { gpu += n }
+        }
+    }
+    (cpu,passing,gpu)
+}
+pub fn exact(s:Store) -> bool { let (c,p,g) = recount(s); c == s.totals.cpu_now && p == s.totals.staging_now && g == s.totals.gpu_now }
