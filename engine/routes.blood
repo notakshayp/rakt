@@ -1,0 +1,426 @@
+namespace rakt.routes
+
+/// Walkable floors built from collision triangles. Several floors can share a
+/// column, so a bridge and the road under it both work. Metres, +Y up.
+@derive(Copy,std.Json)
+pub struct Kind { pub radius:f64, pub height:f64 }
+
+@derive(Copy,std.Json)
+pub struct Triangle { pub a:rakt.spatial.Point, pub b:rakt.spatial.Point, pub c:rakt.spatial.Point,
+    /// Index into the cost list. Steep and blocked triangles are never floors.
+    pub area:u64 = 0 }
+
+/// A box that blocks movement, such as a closed door. Boxes can come and go.
+@derive(Copy,std.Json)
+pub struct Block { pub id:u64, pub low:rakt.spatial.Point, pub high:rakt.spatial.Point }
+
+/// A jump, ladder or drop between two floors.
+@derive(Copy,std.Json)
+pub struct Link { pub id:u64, pub a:rakt.spatial.Point, pub b:rakt.spatial.Point, pub cost_m:f64 = 1.0, pub both:bool = true }
+
+@derive(std.Json)
+pub struct Settings {
+    pub origin:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}
+    pub cell:f64 = 0.25
+    /// Cells along one side of a tile.
+    pub side:u64 = 32
+    pub wide:u64 = 4
+    pub deep:u64 = 4
+    pub climb:f64 = 0.3
+    /// Smallest upward part of a floor normal. 0.7 is about 45 degrees.
+    pub level:f64 = 0.7
+    pub kinds:Vec<Kind> = [.{radius:0.35,height:1.8}]
+    /// Cost of a metre in each area. Zero closes the area.
+    pub costs:Vec<f64> = [1.0]
+}
+
+/// One floor in a column. Room is the free height above it. Fits has one bit
+/// for each kind that can stand here without touching anything.
+@derive(Copy)
+priv struct Floor { y:f64, room:f64, fits:u64, area:u64, cell:u64 }
+
+priv struct Tile { live:bool = false, dirty:bool = false, version:u64 = 0, base:u64 = 0, first:Vec<u32> = [], floors:Vec<Floor> = [] }
+
+pub struct Map {
+    settings:Settings
+    ground:Vec<Triangle> = []
+    /// Triangles that can touch each tile and its margin.
+    near:Vec<Vec<u64>> = []
+    blocks:Vec<Block> = []
+    links:Vec<Link> = []
+    ends:Vec<(u64,u64)> = []
+    tiles:Vec<Tile> = []
+    total:u64 = 0
+    margin:u64 = 0
+    scratch:Search = .{}
+}
+
+@derive(std.Default)
+priv struct Search { mark:Vec<u64> = [], shut:Vec<bool> = [], cost:Vec<f64> = [], from:Vec<u64> = [], heap:Vec<(f64,u64)> = [], turn:u64 = 0 }
+
+priv fn sound(p:rakt.spatial.Point) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z) && rakt.spatial.dot(p,p) < 1.0e12 }
+
+pub fn create(move s:Settings) -> Option<Map> {
+    if !sound(s.origin) || !(s.cell >= 0.02) || !(s.cell <= 5.0) || s.side < 8 || s.side > 128 || s.wide == 0 || s.deep == 0 || s.wide > 256 || s.deep > 256 ||
+       !(s.climb >= 0.0) || !(s.climb < 5.0) || !(s.level > 0.0) || !(s.level <= 1.0) || s.kinds.is_empty() || s.kinds.len() > 8 || s.costs.is_empty() || s.costs.len() > 64 { return .None }
+    let most = 0.0
+    for k in s.kinds { if !(k.radius > 0.0) || !(k.radius <= 10.0) || !(k.height > s.climb) || !(k.height <= 50.0) { return .None }; most = std.f64.max(most,k.radius) }
+    for c in s.costs { if !std.f64.is_finite(c) || (c != 0.0 && c < 1.0) || c > 1000.0 { return .None } }
+    let margin = std.f64.ceil(most/s.cell).to_u64()+2
+    if margin > s.side { return .None }
+    let n = s.wide*s.deep
+    let m = Map {settings:move s,margin:margin}
+    for _ in 0..n { m.tiles.push(.{}); m.near.push([]) }
+    .Some(move m)
+}
+
+/// Replace the ground. Tiles stay empty until build runs.
+pub fn ground(mut m:Map,triangles:[Triangle]) -> bool {
+    for t in triangles { if !sound(t.a) || !sound(t.b) || !sound(t.c) || t.area >= m.settings.costs.len() { return false } }
+    m.ground = triangles.to_vec()
+    let s = m.settings.cell*m.settings.side.to_f64()
+    let edge = m.margin.to_f64()*m.settings.cell
+    let ox = m.settings.origin.x
+    let oz = m.settings.origin.z
+    let wide = m.settings.wide
+    let deep = m.settings.deep
+    for i in 0..m.near.len() { m.near[i] = [] }
+    for i in 0..triangles.len() {
+        let t = triangles[i]
+        let x0 = std.f64.floor((std.num.min<f64>(t.a.x,std.num.min<f64>(t.b.x,t.c.x))-edge-ox)/s)
+        let x1 = std.f64.floor((std.num.max<f64>(t.a.x,std.num.max<f64>(t.b.x,t.c.x))+edge-ox)/s)
+        let z0 = std.f64.floor((std.num.min<f64>(t.a.z,std.num.min<f64>(t.b.z,t.c.z))-edge-oz)/s)
+        let z1 = std.f64.floor((std.num.max<f64>(t.a.z,std.num.max<f64>(t.b.z,t.c.z))+edge-oz)/s)
+        if x1 < 0.0 || z1 < 0.0 || x0 >= wide.to_f64() || z0 >= deep.to_f64() { continue }
+        for z in std.f64.max(z0,0.0).to_u64()..std.f64.min(z1,deep.to_f64()-1.0).to_u64()+1 {
+            for x in std.f64.max(x0,0.0).to_u64()..std.f64.min(x1,wide.to_f64()-1.0).to_u64()+1 { m.near[z*wide+x].push(i) }
+        }
+    }
+    for i in 0..m.tiles.len() { m.tiles[i].dirty = m.tiles[i].live }
+    true
+}
+
+/// Stream a tile in or out. A new tile waits for build.
+pub fn stream(mut m:Map,x:u64,z:u64,on:bool) -> bool {
+    if x >= m.settings.wide || z >= m.settings.deep { return false }
+    let i = z*m.settings.wide+x
+    if m.tiles[i].live == on { return true }
+    let version = m.tiles[i].version+1
+    m.tiles[i] = .{live:on,dirty:on,version:version}
+    number(mut m)
+    true
+}
+
+priv fn touched(mut m:Map,b:Block) {
+    let s = m.settings.cell*m.settings.side.to_f64()
+    let edge = m.margin.to_f64()*m.settings.cell
+    for i in 0..m.tiles.len() {
+        let x = m.settings.origin.x+(i%m.settings.wide).to_f64()*s
+        let z = m.settings.origin.z+(i/m.settings.wide).to_f64()*s
+        if b.high.x > x-edge && b.low.x < x+s+edge && b.high.z > z-edge && b.low.z < z+s+edge && m.tiles[i].live { m.tiles[i].dirty = true }
+    }
+}
+
+/// Add, move or remove a blocking box by ID. Only nearby tiles rebuild.
+pub fn block(mut m:Map,b:Block) -> bool {
+    if b.id == 0 || !sound(b.low) || !sound(b.high) || b.low.x >= b.high.x || b.low.y >= b.high.y || b.low.z >= b.high.z { return false }
+    let _ = clear(mut m,b.id)
+    m.blocks.push(b)
+    touched(mut m,b)
+    true
+}
+pub fn clear(mut m:Map,id:u64) -> bool {
+    for i in 0..m.blocks.len() {
+        if m.blocks[i].id != id { continue }
+        let old = m.blocks[i]
+        let _ = m.blocks.remove(i) ?? return false
+        touched(mut m,old)
+        return true
+    }
+    false
+}
+
+pub fn connect(mut m:Map,l:Link) -> bool {
+    if l.id == 0 || !sound(l.a) || !sound(l.b) || !(l.cost_m >= 0.0) || !(l.cost_m < 1000000.0) || m.links.len() >= 1024 { return false }
+    for q in m.links { if q.id == l.id { return false } }
+    m.links.push(l)
+    number(mut m)
+    true
+}
+pub fn disconnect(mut m:Map,id:u64) -> bool {
+    for i in 0..m.links.len() { if m.links[i].id == id { let _ = m.links.remove(i) ?? return false; number(mut m); return true } }
+    false
+}
+
+@derive(Copy)
+priv struct Span { low:f64, high:f64, walk:bool, area:u64 }
+
+/// Clip a polygon to one side of a line on X or Z.
+priv fn clip(p:[rakt.spatial.Point],on_x:bool,at:f64,above:bool,mut out:Vec<rakt.spatial.Point>) {
+    out.truncate(0)
+    for i in 0..p.len() {
+        let a = p[i]
+        let b = p[(i+1)%p.len()]
+        let da = ((if on_x { a.x } else { a.z })-at)*(if above { 1.0 } else { -1.0 })
+        let db = ((if on_x { b.x } else { b.z })-at)*(if above { 1.0 } else { -1.0 })
+        if da >= 0.0 { out.push(a) }
+        if (da > 0.0 && db < 0.0) || (da < 0.0 && db > 0.0) {
+            let t = da/(da-db)
+            out.push(rakt.spatial.v(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.z+(b.z-a.z)*t))
+        }
+    }
+}
+
+/// Keep spans sorted and joined. The higher top decides what the floor is.
+priv fn insert(mut list:Vec<Span>,s:Span) {
+    let n = s
+    let at = 0u64
+    let kept:Vec<Span> = []
+    for q in list {
+        if q.high < n.low-0.001 { kept.push(q); at += 1; continue }
+        if q.low > n.high+0.001 { kept.push(q); continue }
+        if q.high > n.high+0.001 { n.walk = q.walk; n.area = q.area }
+        else if q.high > n.high-0.001 {
+            // On one level the higher area number wins, even when it is closed.
+            if q.area > n.area { n.walk = q.walk; n.area = q.area } else if q.area == n.area { n.walk = n.walk || q.walk }
+        }
+        n.low = std.f64.min(n.low,q.low)
+        n.high = std.f64.max(n.high,q.high)
+    }
+    kept.push(n)
+    let i = kept.len()-1
+    while i > at { let t = kept[i-1]; kept[i-1] = kept[i]; kept[i] = t; i -= 1 }
+    list = move kept
+}
+
+/// Rebuild one tile with a margin, so its edges agree with its neighbours.
+priv fn rebuild(mut m:Map,index:u64) {
+    let c = m.settings.cell
+    let side = m.settings.side
+    let pad = m.margin
+    let n = side+2*pad
+    let ox = m.settings.origin.x+((index%m.settings.wide)*side).to_f64()*c-pad.to_f64()*c
+    let oz = m.settings.origin.z+((index/m.settings.wide)*side).to_f64()*c-pad.to_f64()*c
+    let spans:Vec<Vec<Span>> = []
+    for _ in 0..n*n { spans.push([]) }
+    let strip:Vec<rakt.spatial.Point> = []
+    let cut:Vec<rakt.spatial.Point> = []
+    let row:Vec<rakt.spatial.Point> = []
+    let part:Vec<rakt.spatial.Point> = []
+    for id in m.near[index] {
+        let t = m.ground[id]
+        let normal = rakt.spatial.cross(rakt.spatial.minus(t.b,t.a),rakt.spatial.minus(t.c,t.a))
+        let size = std.f64.sqrt(rakt.spatial.dot(normal,normal))
+        if size <= 0.0 { continue }
+        let flat = std.f64.abs(normal.y)/size >= m.settings.level
+        let walk = flat && m.settings.costs[t.area] > 0.0
+        let z0 = std.f64.floor((std.num.min<f64>(t.a.z,std.num.min<f64>(t.b.z,t.c.z))-oz)/c)
+        let z1 = std.f64.ceil((std.num.max<f64>(t.a.z,std.num.max<f64>(t.b.z,t.c.z))-oz)/c)
+        if z1 < 0.0 || z0 >= n.to_f64() { continue }
+        for z in std.f64.max(z0,0.0).to_u64()..std.f64.min(std.f64.max(z1,z0+1.0),n.to_f64()).to_u64() {
+            clip([t.a,t.b,t.c],false,oz+z.to_f64()*c,true,mut strip)
+            clip(strip.view_of(),false,oz+(z+1).to_f64()*c,false,mut row)
+            if row.is_empty() { continue }
+            let low = 1.0e30
+            let high = -1.0e30
+            for p in row { low = std.f64.min(low,p.x); high = std.f64.max(high,p.x) }
+            let x0 = std.f64.floor((low-ox)/c)
+            let x1 = std.f64.ceil((high-ox)/c)
+            if x1 < 0.0 || x0 >= n.to_f64() { continue }
+            for x in std.f64.max(x0,0.0).to_u64()..std.f64.min(std.f64.max(x1,x0+1.0),n.to_f64()).to_u64() {
+                clip(row.view_of(),true,ox+x.to_f64()*c,true,mut cut)
+                clip(cut.view_of(),true,ox+(x+1).to_f64()*c,false,mut part)
+                if part.is_empty() { continue }
+                let y0 = 1.0e30
+                let y1 = -1.0e30
+                for p in part { y0 = std.f64.min(y0,p.y); y1 = std.f64.max(y1,p.y) }
+                insert(mut spans[z*n+x],.{low:y0,high:y1,walk:walk,area:if flat { t.area } else { 0 }})
+            }
+        }
+    }
+    for b in m.blocks {
+        for z in 0..n {
+            let zz = oz+z.to_f64()*c
+            if b.high.z <= zz || b.low.z >= zz+c { continue }
+            for x in 0..n {
+                let xx = ox+x.to_f64()*c
+                if b.high.x <= xx || b.low.x >= xx+c { continue }
+                insert(mut spans[z*n+x],.{low:b.low.y,high:b.high.y,walk:false,area:0})
+            }
+        }
+    }
+    let first:Vec<u32> = [0]
+    let all:Vec<Floor> = []
+    for list in spans {
+        for i in 0..list.len() {
+            if !list[i].walk { continue }
+            all.push(.{y:list[i].high,room:if i+1 < list.len() { list[i+1].low-list[i].high } else { 1000.0 },fits:0,area:list[i].area,cell:0})
+        }
+        first.push(all.len().to_u32())
+    }
+    // For each kind, distance to where its floor stops, spreading inward.
+    let far = (pad.to_f64()+1.0)*c
+    let edges = Vec.filled<f64>(all.len(),0.0)
+    let side_of = Vec.filled<u32>(all.len()*4,0)
+    for q in 0..m.settings.kinds.len() {
+        let k = m.settings.kinds[q]
+        for z in 0..n { for x in 0..n { for i in first[z*n+x].to_u64()..first[z*n+x+1].to_u64() {
+            let rim = all[i].room < k.height
+            for d in 0u64..4 {
+                let to = 0u32
+                let edge = (d == 0 && x == 0) || (d == 1 && x+1 == n) || (d == 2 && z == 0) || (d == 3 && z+1 == n)
+                if !edge {
+                    let cell = if d == 0 { z*n+x-1 } else if d == 1 { z*n+x+1 } else if d == 2 { (z-1)*n+x } else { (z+1)*n+x }
+                    for j in first[cell].to_u64()..first[cell+1].to_u64() { if meets(all[i],all[j],m.settings.climb,k.height) { to = (j+1).to_u32() } }
+                    if to == 0 { rim = true }
+                }
+                side_of[i*4+d] = to
+            }
+            edges[i] = if rim { 0.0 } else { far }
+        } } }
+        // Sweep with straight and diagonal steps until nothing changes.
+        let again = true
+        while again {
+            again = false
+            for turn in 0..all.len()*2 {
+                let i = if turn < all.len() { turn } else { all.len()*2-1-turn }
+                let best = edges[i]
+                if best == 0.0 { continue }
+                for d in 0u64..4 {
+                    let j = side_of[i*4+d].to_u64()
+                    if j == 0 { continue }
+                    best = std.f64.min(best,edges[j-1]+c)
+                    for e in 0u64..2 {
+                        let o = side_of[(j-1)*4+(if d < 2 { 2 } else { 0 })+e].to_u64()
+                        if o != 0 { best = std.f64.min(best,edges[o-1]+c*1.4142135623730951) }
+                    }
+                }
+                if best < edges[i]-0.0000001 { edges[i] = best; again = true }
+            }
+        }
+        for i in 0..all.len() { if all[i].room >= k.height-0.0001 && edges[i] >= k.radius-0.0001 { all[i].fits = all[i].fits|(1u64<<q.to_u8()) } }
+    }
+    let keep = Tile {live:true,version:m.tiles[index].version+1,first:[0]}
+    for z in pad..pad+side { for x in pad..pad+side {
+        for i in first[z*n+x].to_u64()..first[z*n+x+1].to_u64() { let f = all[i]; f.cell = (z-pad)*side+x-pad; keep.floors.push(f) }
+        keep.first.push(keep.floors.len().to_u32())
+    } }
+    m.tiles[index] = move keep
+}
+
+priv fn meets(a:Floor,b:Floor,climb:f64,room:f64) -> bool {
+    std.f64.abs(a.y-b.y) <= climb+0.0001 && std.f64.min(a.y+a.room,b.y+b.room)-std.f64.max(a.y,b.y) >= room-0.0001
+}
+
+priv fn number(mut m:Map) {
+    let n = 1u64
+    for i in 0..m.tiles.len() { m.tiles[i].base = n; n += m.tiles[i].floors.len() }
+    m.total = n
+    m.ends = []
+    for l in m.links {
+        let a = nearest(m,l.a,0,1.0)
+        let b = nearest(m,l.b,0,1.0)
+        m.ends.push((a,b))
+    }
+}
+
+/// Rebuild up to this many waiting tiles. Returns how many still wait.
+pub fn build(mut m:Map,tiles:u64) -> u64 {
+    let left = tiles
+    let waiting = 0u64
+    let done = false
+    for i in 0..m.tiles.len() {
+        if !m.tiles[i].dirty { continue }
+        if left == 0 { waiting += 1; continue }
+        rebuild(mut m,i)
+        left -= 1
+        done = true
+    }
+    if done { number(mut m) }
+    waiting
+}
+
+/// A floor cell by number. Numbers change when any tile is rebuilt.
+@derive(Copy)
+priv struct Place { tile:u64, x:u64, z:u64, slot:u64 }
+
+priv fn floor_of(m:Map,id:u64) -> Floor {
+    let t = tile_of(m,id)
+    m.tiles[t].floors[id-m.tiles[t].base]
+}
+priv fn tile_of(m:Map,id:u64) -> u64 {
+    let lo = 0u64
+    let hi = m.tiles.len()
+    while hi-lo > 1 { let k = (lo+hi)/2; if m.tiles[k].base <= id { lo = k } else { hi = k } }
+    // Empty tiles share a number with the next one.
+    while m.tiles[lo].base+m.tiles[lo].floors.len() <= id { lo += 1 }
+    lo
+}
+priv fn place_of(m:Map,id:u64) -> Place {
+    let t = tile_of(m,id)
+    let slot = id-m.tiles[t].base
+    let lo = m.tiles[t].floors[slot].cell
+    let s = m.settings.side
+    .{tile:t,x:(t%m.settings.wide)*s+lo%s,z:(t/m.settings.wide)*s+lo/s,slot:slot}
+}
+
+/// Floors in a column, as a range of numbers.
+priv fn column(m:Map,x:u64,z:u64) -> (u64,u64) {
+    let s = m.settings.side
+    if x >= m.settings.wide*s || z >= m.settings.deep*s { return (0,0) }
+    let t = (z/s)*m.settings.wide+x/s
+    if m.tiles[t].floors.is_empty() { return (0,0) }
+    let c = (z%s)*s+x%s
+    (m.tiles[t].base+m.tiles[t].first[c].to_u64(),m.tiles[t].base+m.tiles[t].first[c+1].to_u64())
+}
+
+priv fn fits(m:Map,f:Floor,kind:u64) -> bool { f.fits&(1u64<<kind.to_u8()) != 0 }
+
+/// The connected floor beside this one that a kind can use, or zero.
+priv fn beside(m:Map,f:Floor,x:u64,z:u64,kind:u64) -> u64 {
+    let (a,b) = column(m,x,z)
+    for i in a..b {
+        let g = floor_of(m,i)
+        if fits(m,g,kind) && meets(f,g,m.settings.climb,m.settings.kinds[kind].height) { return i }
+    }
+    0
+}
+
+priv fn spot(m:Map,id:u64) -> rakt.spatial.Point {
+    let p = place_of(m,id)
+    let c = m.settings.cell
+    rakt.spatial.v(m.settings.origin.x+(p.x.to_f64()+0.5)*c,floor_of(m,id).y,m.settings.origin.z+(p.z.to_f64()+0.5)*c)
+}
+
+/// Closest usable floor within reach, or zero.
+priv fn nearest(m:Map,p:rakt.spatial.Point,kind:u64,reach:f64) -> u64 {
+    let c = m.settings.cell
+    let gx = (p.x-m.settings.origin.x)/c
+    let gz = (p.z-m.settings.origin.z)/c
+    let r = std.f64.ceil(reach/c)
+    let best = 1.0e30
+    let found = 0u64
+    let x0 = std.f64.max(0.0,std.f64.floor(gx-r))
+    let z0 = std.f64.max(0.0,std.f64.floor(gz-r))
+    if gx+r < 0.0 || gz+r < 0.0 { return 0 }
+    for z in z0.to_u64()..std.f64.floor(gz+r).to_u64()+1 { for x in x0.to_u64()..std.f64.floor(gx+r).to_u64()+1 {
+        let (a,b) = column(m,x,z)
+        for i in a..b {
+            let f = floor_of(m,i)
+            if !fits(m,f,kind) { continue }
+            let dx = std.f64.max(0.0,std.f64.abs(x.to_f64()+0.5-gx)-0.5)*c
+            let dz = std.f64.max(0.0,std.f64.abs(z.to_f64()+0.5-gz)-0.5)*c
+            let dy = f.y-p.y
+            let d = dx*dx+dz*dz+dy*dy*4.0
+            if std.f64.abs(dy) <= reach+m.settings.climb && d < best { best = d; found = i }
+        }
+    } }
+    found
+}
+
+/// Snap a point to the floor a kind can stand on.
+pub fn stand(m:Map,p:rakt.spatial.Point,kind:u64,reach:f64) -> Option<rakt.spatial.Point> {
+    if kind >= m.settings.kinds.len() || !sound(p) || !(reach >= 0.0) || !(reach < 100.0) { return .None }
+    let i = nearest(m,p,kind,reach)
+    if i == 0 { .None } else { .Some(spot(m,i)) }
+}

@@ -1,0 +1,512 @@
+namespace rakt.routes
+
+@derive(Copy,Eq,std.Json)
+pub enum Answer { Found, Blocked, Closed, Busy }
+
+/// Corners from start to goal. A jump ends at a corner listed in jumps.
+pub struct Path { pub answer:Answer, pub corners:Vec<rakt.spatial.Point> = [], pub jumps:Vec<u64> = [], pub metres:f64 = 0.0, pub visited:u64 = 0,
+    marks:Vec<(u64,u64)> = [] }
+
+priv fn push(mut h:Vec<(f64,u64)>,cost:f64,id:u64) {
+    h.push((cost,id))
+    let i = h.len()-1
+    while i > 0 {
+        let up = (i-1)/2
+        if h[up].0 < h[i].0 || (h[up].0 == h[i].0 && h[up].1 <= h[i].1) { break }
+        let t = h[up]
+        h[up] = h[i]
+        h[i] = t
+        i = up
+    }
+}
+priv fn pop(mut h:Vec<(f64,u64)>) -> u64 {
+    let top = h[0].1
+    let last = h[h.len()-1]
+    h.truncate(h.len()-1)
+    if h.is_empty() { return top }
+    h[0] = last
+    let i = 0u64
+    while true {
+        let k = i*2+1
+        if k >= h.len() { break }
+        if k+1 < h.len() && (h[k+1].0 < h[k].0 || (h[k+1].0 == h[k].0 && h[k+1].1 < h[k].1)) { k += 1 }
+        if h[i].0 < h[k].0 || (h[i].0 == h[k].0 && h[i].1 <= h[k].1) { break }
+        let t = h[k]
+        h[k] = h[i]
+        h[i] = t
+        i = k
+    }
+    top
+}
+
+/// Find the cheapest way for one kind. Visit at most this many cells, and
+/// answer Busy beyond that. Closed means no floor near an end.
+pub fn find(mut m:Map,from:rakt.spatial.Point,to:rakt.spatial.Point,kind:u64,visits:u64) -> Path {
+    if kind >= m.settings.kinds.len() || !sound(from) || !sound(to) { return .{answer:.Closed} }
+    let reach = m.settings.kinds[kind].radius*2.0+m.settings.cell*2.0
+    let start = nearest(m,from,kind,reach)
+    let goal = nearest(m,to,kind,reach)
+    if start == 0 || goal == 0 { return .{answer:.Closed} }
+    let q = std.mem.take(mut m.scratch)
+    let r = search(m,mut q,start,goal,kind,visits)
+    m.scratch = move q
+    if r.answer != .Found { return r }
+    pull(m,mut r,kind)
+    r
+}
+
+priv fn search(m:Map,mut q:Search,start:u64,goal:u64,kind:u64,visits:u64) -> Path {
+    if q.mark.len() < m.total {
+        q.mark = Vec.filled<u64>(m.total,0)
+        q.shut = Vec.filled<bool>(m.total,false)
+        q.cost = Vec.filled<f64>(m.total,0.0)
+        q.from = Vec.filled<u64>(m.total,0)
+        q.turn = 0
+    }
+    q.turn += 1
+    q.heap.truncate(0)
+    let c = m.settings.cell
+    let end = place_of(m,goal)
+    q.mark[start] = q.turn
+    q.shut[start] = false
+    q.cost[start] = 0.0
+    q.from[start] = 0
+    push(mut q.heap,0.0,start)
+    // A jump can beat walking, so only trust distance when there is none.
+    let guide = if m.links.is_empty() { 1.0 } else { 0.0 }
+    let r = Path {answer:.Blocked}
+    while !q.heap.is_empty() {
+        let id = pop(mut q.heap)
+        if q.shut[id] { continue }
+        q.shut[id] = true
+        r.visited += 1
+        if id == goal { r.answer = .Found; break }
+        if r.visited > visits { r.answer = .Busy; break }
+        let p = place_of(m,id)
+        let f = floor_of(m,id)
+        let straight:[u64;4] = [0;4]
+        for d in 0u64..12 {
+            let to = 0u64
+            let step = c
+            if d < 4 {
+                if (d == 0 && p.x == 0) || (d == 2 && p.z == 0) { continue }
+                to = beside(m,f,if d == 0 { p.x-1 } else if d == 1 { p.x+1 } else { p.x },if d == 2 { p.z-1 } else if d == 3 { p.z+1 } else { p.z },kind)
+                straight[d] = to
+            } else if d < 8 {
+                // Cut a corner only when both sides are open.
+                let a = straight[(d-4)%2]
+                let b = straight[2+(d-4)/2]
+                if a == 0 || b == 0 { continue }
+                let x = if d%2 == 0 { p.x-1 } else { p.x+1 }
+                let z = if d < 6 { p.z-1 } else { p.z+1 }
+                to = beside(m,floor_of(m,a),x,z,kind)
+                if to == 0 || beside(m,floor_of(m,b),x,z,kind) != to { continue }
+                step = c*1.4142135623730951
+            } else { break }
+            if to == 0 { continue }
+            visit(m,mut q,id,to,step*0.5*(m.settings.costs[f.area]+m.settings.costs[floor_of(m,to).area]),end,guide)
+        }
+        for k in 0..m.ends.len() {
+            let (a,b) = m.ends[k]
+            let to = if a == id { b } else if b == id && m.links[k].both { a } else { 0 }
+            if to != 0 && fits(m,floor_of(m,to),kind) { visit(m,mut q,id,to,m.links[k].cost_m,end,guide) }
+        }
+    }
+    if r.answer != .Found { return r }
+    r.metres = q.cost[goal]
+    let line:Vec<u64> = []
+    let k = goal
+    while k != 0 { line.push(k); k = q.from[k] }
+    line.reverse()
+    // Hold cells as places for now. Pull turns them into corners.
+    for i in 0..line.len() {
+        r.corners.push(spot(m,line[i]))
+        let t = tile_of(m,line[i])
+        let seen = false
+        for v in r.marks { if v.0 == t { seen = true } }
+        if !seen { r.marks.push((t,m.tiles[t].version)) }
+        if i > 0 {
+            let a = place_of(m,line[i-1])
+            let b = place_of(m,line[i])
+            if far(a.x,b.x) > 1 || far(a.z,b.z) > 1 || (a.x == b.x && a.z == b.z) { r.jumps.push(i) }
+        }
+    }
+    r
+}
+
+priv fn far(a:u64,b:u64) -> u64 { if a > b { a-b } else { b-a } }
+
+priv fn visit(m:Map,mut q:Search,id:u64,to:u64,cost:f64,end:Place,guide:f64) {
+    let total = q.cost[id]+cost
+    if q.mark[to] == q.turn && (q.shut[to] || q.cost[to] <= total) { return }
+    q.mark[to] = q.turn
+    q.shut[to] = false
+    q.cost[to] = total
+    q.from[to] = id
+    let p = place_of(m,to)
+    let dx = far(p.x,end.x).to_f64()
+    let dz = far(p.z,end.z).to_f64()
+    push(mut q.heap,total+guide*m.settings.cell*(std.f64.max(dx,dz)+0.41421356237309503*std.f64.min(dx,dz)),to)
+}
+
+/// Can this kind walk straight there without leaving the floor or crossing
+/// into a dearer area? Returns the floor it ends on, or zero.
+priv fn straight_to(m:Map,from:u64,a:rakt.spatial.Point,b:rakt.spatial.Point,kind:u64) -> u64 {
+    let c = m.settings.cell
+    let id = from
+    let area = floor_of(m,from).area
+    let dx = b.x-a.x
+    let dz = b.z-a.z
+    let x = std.f64.floor((a.x-m.settings.origin.x)/c).to_i64()
+    let z = std.f64.floor((a.z-m.settings.origin.z)/c).to_i64()
+    let ex = std.f64.floor((b.x-m.settings.origin.x)/c).to_i64()
+    let ez = std.f64.floor((b.z-m.settings.origin.z)/c).to_i64()
+    let sx = if dx > 0.0 { 1 } else { -1i64 }
+    let sz = if dz > 0.0 { 1 } else { -1i64 }
+    let tx = if dx == 0.0 { 1.0e30 } else { (m.settings.origin.x+(x+(if dx > 0.0 { 1 } else { 0 })).to_f64()*c-a.x)/dx }
+    let tz = if dz == 0.0 { 1.0e30 } else { (m.settings.origin.z+(z+(if dz > 0.0 { 1 } else { 0 })).to_f64()*c-a.z)/dz }
+    let ux = if dx == 0.0 { 1.0e30 } else { c/std.f64.abs(dx) }
+    let uz = if dz == 0.0 { 1.0e30 } else { c/std.f64.abs(dz) }
+    let steps = 0u64
+    while x != ex || z != ez {
+        steps += 1
+        if steps > 100000 { return 0 }
+        if std.f64.abs(tx-tz) < 0.000000001 && x != ex && z != ez {
+            // Through a corner exactly: both sides must be open.
+            if x+sx < 0 || z+sz < 0 { return 0 }
+            let p = beside(m,floor_of(m,id),(x+sx).to_u64(),z.to_u64(),kind)
+            let q = beside(m,floor_of(m,id),x.to_u64(),(z+sz).to_u64(),kind)
+            if p == 0 || q == 0 { return 0 }
+            id = beside(m,floor_of(m,p),(x+sx).to_u64(),(z+sz).to_u64(),kind)
+            x += sx
+            z += sz
+            tx += ux
+            tz += uz
+        } else if (tx < tz && x != ex) || z == ez { x += sx; tx += ux; if x < 0 { return 0 }; id = beside(m,floor_of(m,id),x.to_u64(),z.to_u64(),kind) }
+        else { z += sz; tz += uz; if z < 0 { return 0 }; id = beside(m,floor_of(m,id),x.to_u64(),z.to_u64(),kind) }
+        if id == 0 || floor_of(m,id).area != area { return 0 }
+    }
+    id
+}
+
+/// Replace cell steps with the fewest straight walks found by looking ahead.
+priv fn pull(m:Map,mut r:Path,kind:u64) {
+    let cells = std.mem.take(mut r.corners)
+    let jumps = std.mem.take(mut r.jumps)
+    r.corners.push(cells[0])
+    let i = 0u64
+    let j = 0u64
+    r.metres = 0.0
+    while i+1 < cells.len() {
+        let stop = cells.len()-1
+        if j < jumps.len() {
+            if jumps[j] == i+1 {
+                r.metres += length(cells[i],cells[i+1])
+                i += 1
+                j += 1
+                r.corners.push(cells[i])
+                r.jumps.push(r.corners.len()-1)
+                continue
+            }
+            stop = jumps[j]-1
+        }
+        let id = nearest(m,cells[i],kind,m.settings.cell*0.4)
+        // Double the reach while it works, then halve back to the last corner.
+        let good = i+1
+        let step = 2u64
+        while good < stop {
+            let next = std.num.min<u64>(i+step,stop)
+            if next > good && id != 0 && straight_to(m,id,cells[i],cells[next],kind) != 0 { good = next; step *= 2; continue }
+            break
+        }
+        let hi = std.num.min<u64>(i+step,stop)
+        while hi > good+1 {
+            let mid = (good+hi)/2
+            if id != 0 && straight_to(m,id,cells[i],cells[mid],kind) != 0 { good = mid } else { hi = mid }
+        }
+        r.metres += length(cells[i],cells[good])
+        i = good
+        r.corners.push(cells[i])
+    }
+}
+
+priv fn length(a:rakt.spatial.Point,b:rakt.spatial.Point) -> f64 { let d = rakt.spatial.minus(b,a); std.f64.sqrt(rakt.spatial.dot(d,d)) }
+
+/// False once any tile the path crosses has been rebuilt.
+pub fn current(m:Map,p:Path) -> bool {
+    for v in p.marks { if m.tiles[v.0].version != v.1 { return false } }
+    p.answer == .Found
+}
+
+/// One walking agent. Give it a goal and update moves it.
+pub struct Agent { pub id:u64, pub kind:u64, pub place:rakt.spatial.Point, pub goal:rakt.spatial.Point, pub speed:f64 = 1.4,
+    /// Metres to keep right of a corner where there is room. Opposing crowds
+    /// then use different sides.
+    pub lane:f64 = 0.0,
+    pub velocity:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}, pub arrived:bool = false, pub lost:bool = false, pub stuck_s:f64 = 0.0, pub walked_m:f64 = 0.0,
+    pub routes:u64 = 0, path:Path = .{answer:.Closed}, next:u64 = 1, wait:f64 = 0.0, look:f64 = 0.0, floor:u64 = 0, jumping:bool = false }
+
+@derive(Copy,std.Json)
+pub struct Work { pub routes:u64 = 0, pub visited:u64 = 0, pub waiting:u64 = 0 }
+
+/// Move everyone by one tick. Visits caps path cells searched this tick, and
+/// agents that miss out keep still and go first next time.
+pub fn update(mut m:Map,mut agents:Vec<Agent>,dt:f64,visits:u64) -> Option<Work> {
+    if !std.f64.is_finite(dt) || dt <= 0.0 || dt > 0.25 { return .None }
+    let w = Work {}
+    let order:Vec<u64> = []
+    for i in 0..agents.len() {
+        let a = agents[i]
+        if a.kind >= m.settings.kinds.len() || !sound(a.place) || !sound(a.goal) || !(a.speed >= 0.0) || !(a.speed < 100.0) { return .None }
+        if !a.arrived && !a.jumping && (!current(m,a.path) || a.lost) { order.push(i) }
+    }
+    order.sort_by(|x,y| if agents[x].wait > agents[y].wait { .Less } else if agents[x].wait < agents[y].wait { .Greater } else if x < y { .Less } else { .Greater })
+    for i in order {
+        if agents[i].lost && agents[i].wait < 1.0 { agents[i].wait += dt; continue }
+        if w.visited >= visits { agents[i].wait += dt; w.waiting += 1; continue }
+        let p = find(mut m,agents[i].place,agents[i].goal,agents[i].kind,1000000)
+        w.visited += p.visited
+        w.routes += 1
+        agents[i].routes += 1
+        agents[i].wait = 0.0
+        agents[i].lost = p.answer != .Found
+        agents[i].next = 1
+        agents[i].path = move p
+        if agents[i].lane > 0.0 { keep_right(m,mut agents[i]) }
+    }
+    // Neighbours come from a grid of buckets, in agent order.
+    let most = 0.0
+    for k in m.settings.kinds { most = std.f64.max(most,k.radius) }
+    let size = std.f64.max(most*2.0+3.0,2.0)
+    let across = std.f64.ceil((m.settings.wide*m.settings.side).to_f64()*m.settings.cell/size).to_u64()+1
+    let down = std.f64.ceil((m.settings.deep*m.settings.side).to_f64()*m.settings.cell/size).to_u64()+1
+    let buckets:Vec<Vec<u64>> = []
+    for _ in 0..across*down { buckets.push([]) }
+    let home:Vec<u64> = []
+    for i in 0..agents.len() {
+        let x = std.num.clamp<f64>((agents[i].place.x-m.settings.origin.x)/size,0.0,across.to_f64()-1.0).to_u64()
+        let z = std.num.clamp<f64>((agents[i].place.z-m.settings.origin.z)/size,0.0,down.to_f64()-1.0).to_u64()
+        home.push(z*across+x)
+        if !agents[i].arrived { buckets[z*across+x].push(i) }
+    }
+    let wish:Vec<rakt.spatial.Point> = []
+    for i in 0..agents.len() { wish.push(steer(m,agents.view_of(),i,buckets.view_of(),home[i],across,down,dt)) }
+    for i in 0..agents.len() { stride(m,mut agents[i],wish[i],dt) }
+    for _ in 0u64..8 { part_ways(m,mut agents,buckets.view_of(),home.view_of(),across,down) }
+    .Some(w)
+}
+
+/// Shift inner corners to the right of travel while both legs stay walkable.
+priv fn keep_right(m:Map,mut a:Agent) {
+    let n = a.path.corners.len()
+    if n < 3 { return }
+    for i in 1..n-1 {
+        let jump = false
+        for j in a.path.jumps { if j == i || j == i+1 { jump = true } }
+        if jump { continue }
+        let before = a.path.corners[i-1]
+        let here = a.path.corners[i]
+        let after = a.path.corners[i+1]
+        let dx = after.x-before.x
+        let dz = after.z-before.z
+        let size = std.f64.sqrt(dx*dx+dz*dz)
+        if size < 0.001 { continue }
+        for k in [1.0f64,0.6,0.3] {
+            let to = rakt.spatial.v(here.x+dz/size*a.lane*k,here.y,here.z-dx/size*a.lane*k)
+            let id = nearest(m,here,a.kind,m.settings.cell*0.4)
+            let start = nearest(m,before,a.kind,m.settings.cell*0.6)
+            if id == 0 || start == 0 { continue }
+            let end = straight_to(m,id,here,to,a.kind)
+            if end == 0 || straight_to(m,start,before,to,a.kind) != end || straight_to(m,end,to,after,a.kind) == 0 { continue }
+            a.path.corners[i] = rakt.spatial.v(to.x,floor_of(m,end).y,to.z)
+            break
+        }
+    }
+}
+
+priv fn aim(a:Agent) -> rakt.spatial.Point { if a.next < a.path.corners.len() { a.path.corners[a.next] } else { a.place } }
+
+/// Try the wanted velocity and a fan of others. Prefer the closest one that
+/// does not lead into somebody within the next 1.2 seconds.
+priv fn steer(m:Map,agents:[Agent],i:u64,buckets:[Vec<u64>],home:u64,across:u64,down:u64,dt:f64) -> rakt.spatial.Point {
+    let zero = rakt.spatial.v(0.0,0.0,0.0)
+    let a = agents[i]
+    if a.arrived || a.lost || a.jumping || a.path.answer != .Found { return zero }
+    let to = rakt.spatial.minus(aim(a),a.place)
+    let far = std.f64.sqrt(to.x*to.x+to.z*to.z)
+    if far < 0.000001 { return zero }
+    let pace = std.f64.min(a.speed,far/dt)
+    let want = rakt.spatial.v(to.x/far*pace,0.0,to.z/far*pace)
+    let mine = m.settings.kinds[a.kind]
+    let near:Vec<u64> = []
+    for dz in 0u64..3 { for dx in 0u64..3 {
+        let x = home%across+dx
+        let z = home/across+dz
+        if x == 0 || z == 0 || x > across || z > down { continue }
+        for j in buckets[(z-1)*across+x-1] {
+            if j == i || std.f64.abs(agents[j].place.y-a.place.y) > mine.height { continue }
+            let d = rakt.spatial.minus(agents[j].place,a.place)
+            if d.x*d.x+d.z*d.z < 25.0 { near.push(j) }
+        }
+    } }
+    if near.is_empty() { return want }
+    let best = zero
+    let least = 1.0e30
+    for k in 0u64..33 {
+        let v = want
+        if k > 0 {
+            // Angles fan out from the wanted heading, at two speeds.
+            let turn = ((k-1)%16/2+1).to_f64()*0.39269908169872414*(if k%2 == 0 { 1.0 } else { -1.0 })
+            let slow = if k > 16 { 0.5 } else { 1.0 }
+            v = rakt.spatial.v((want.x*std.f64.cos(turn)-want.z*std.f64.sin(turn))*slow,0.0,(want.x*std.f64.sin(turn)+want.z*std.f64.cos(turn))*slow)
+        }
+        let ex = v.x-want.x
+        let ez = v.z-want.z
+        let score = std.f64.sqrt(ex*ex+ez*ez)/std.f64.max(a.speed,0.1)
+        // Everyone leans the same way, so two people do not mirror each other.
+        if k > 0 && k%2 == 0 { score += 0.06 }
+        let hx = v.x-a.velocity.x
+        let hz = v.z-a.velocity.z
+        score += 0.15*std.f64.sqrt(hx*hx+hz*hz)/std.f64.max(a.speed,0.1)
+        for j in near {
+            let b = agents[j]
+            let r = mine.radius+m.settings.kinds[b.kind].radius+0.05
+            let d = rakt.spatial.minus(b.place,a.place)
+            // Each side takes half of the turn, so both read the average.
+            let rx = 2.0*v.x-a.velocity.x-b.velocity.x
+            let rz = 2.0*v.z-a.velocity.z-b.velocity.z
+            let cc = d.x*d.x+d.z*d.z-r*r
+            let toward = d.x*rx+d.z*rz
+            if cc <= 0.0 { if toward > 0.0 { score += 0.6 }; continue }
+            let speed = rx*rx+rz*rz
+            if toward <= 0.0 || speed < 0.000001 { continue }
+            let inside = toward*toward-speed*cc
+            if inside <= 0.0 { continue }
+            let t = (toward-std.f64.sqrt(inside))/speed
+            if t < 1.2 { score += 0.15*(1.2-t)/(t+0.25) }
+        }
+        if score < least-0.000000001 { least = score; best = v }
+    }
+    best
+}
+
+/// Slide along the floor. The body never enters a cell its kind cannot use.
+priv fn slide(m:Map,mut a:Agent,dx:f64,dz:f64) -> bool {
+    if a.floor == 0 || a.floor >= m.total { a.floor = nearest(m,a.place,a.kind,m.settings.kinds[a.kind].radius+m.settings.cell*2.0) }
+    if a.floor == 0 { return false }
+    let to = rakt.spatial.v(a.place.x+dx,a.place.y,a.place.z+dz)
+    let o = m.settings.origin
+    if to.x < o.x || to.z < o.z { return false }
+    // Areas may change under foot, so walk cell by cell here.
+    let id = a.floor
+    let p = place_of(m,id)
+    let x = std.f64.floor((to.x-o.x)/m.settings.cell).to_u64()
+    let z = std.f64.floor((to.z-o.z)/m.settings.cell).to_u64()
+    let guard = 0u64
+    while p.x != x || p.z != z {
+        guard += 1
+        if guard > 64 { return false }
+        let nx = if p.x < x { p.x+1 } else if p.x > x { p.x-1 } else { p.x }
+        let nz = if p.z < z { p.z+1 } else if p.z > z { p.z-1 } else { p.z }
+        let f = floor_of(m,id)
+        let next = 0u64
+        if nx != p.x && nz != p.z {
+            let side = beside(m,f,nx,p.z,a.kind)
+            let other = beside(m,f,p.x,nz,a.kind)
+            if side == 0 || other == 0 { return false }
+            next = beside(m,floor_of(m,side),nx,nz,a.kind)
+        } else { next = beside(m,f,nx,nz,a.kind) }
+        if next == 0 { return false }
+        id = next
+        p = place_of(m,id)
+    }
+    a.floor = id
+    let y = floor_of(m,id).y
+    a.place = rakt.spatial.v(to.x,a.place.y+(y-a.place.y)*0.35,to.z)
+    if std.f64.abs(a.place.y-y) < 0.002 { a.place.y = y }
+    true
+}
+
+/// Is the agent inside the cell of its floor, and not just near it?
+priv fn upon(m:Map,a:Agent) -> bool {
+    if a.floor == 0 { return false }
+    let p = place_of(m,a.floor)
+    std.f64.floor((a.place.x-m.settings.origin.x)/m.settings.cell) == p.x.to_f64() && std.f64.floor((a.place.z-m.settings.origin.z)/m.settings.cell) == p.z.to_f64()
+}
+
+priv fn stride(m:Map,mut a:Agent,v:rakt.spatial.Point,dt:f64) {
+    if a.arrived { a.velocity = rakt.spatial.v(0.0,0.0,0.0); return }
+    // A rebuild renumbers floors, so find the one under foot again.
+    a.floor = nearest(m,a.place,a.kind,m.settings.cell*1.5)
+    let was = a.place
+    if !a.jumping && !upon(m,a) {
+        // Something closed on this spot. Step out to the nearest floor.
+        let kind = m.settings.kinds[a.kind]
+        let id = nearest(m,a.place,a.kind,kind.radius*2.0+m.settings.cell*4.0)
+        if id == 0 { a.stuck_s += dt; return }
+        let to = rakt.spatial.minus(spot(m,id),a.place)
+        let far = std.f64.sqrt(rakt.spatial.dot(to,to))
+        let k = if far <= a.speed*dt { 1.0 } else { a.speed*dt/far }
+        a.place = rakt.spatial.v(a.place.x+to.x*k,a.place.y+to.y*k,a.place.z+to.z*k)
+        return
+    }
+    if a.jumping {
+        let to = rakt.spatial.minus(aim(a),a.place)
+        let far = std.f64.sqrt(rakt.spatial.dot(to,to))
+        let k = if far <= a.speed*dt { 1.0 } else { a.speed*dt/far }
+        a.place = rakt.spatial.v(a.place.x+to.x*k,a.place.y+to.y*k,a.place.z+to.z*k)
+        if k == 1.0 { a.jumping = false; a.next += 1; a.floor = 0 }
+    } else if !slide(m,mut a,v.x*dt,v.z*dt) { if !slide(m,mut a,v.x*dt,0.0) { let _ = slide(m,mut a,0.0,v.z*dt) } }
+    let moved = length(was,a.place)
+    a.walked_m += moved
+    a.velocity = rakt.spatial.v((a.place.x-was.x)/dt,0.0,(a.place.z-was.z)/dt)
+    if a.lost || a.path.answer != .Found { return }
+    if moved < a.speed*dt*0.1 { a.stuck_s += dt } else { a.stuck_s = 0.0 }
+    if a.jumping { return }
+    let to = rakt.spatial.minus(aim(a),a.place)
+    let far = std.f64.sqrt(to.x*to.x+to.z*to.z)
+    let last = a.next+1 >= a.path.corners.len()
+    if far < (if last { 0.15 } else { m.settings.cell }) && std.f64.abs(to.y) < 1.0 {
+        if last { a.arrived = true; return }
+        a.next += 1
+        for j in a.path.jumps { if j == a.next { a.jumping = true } }
+        return
+    }
+    // Cut to the following corner once it is in plain sight.
+    if !last && a.floor != 0 && far < 4.0 {
+        let jump = false
+        for j in a.path.jumps { if j == a.next || j == a.next+1 { jump = true } }
+        if !jump && straight_to(m,a.floor,a.place,a.path.corners[a.next+1],a.kind) != 0 { a.next += 1; return }
+    }
+    // Jostled out of sight of the corner? Look twice a second, then replan.
+    a.look += dt
+    if a.look >= 0.5 {
+        a.look = 0.0
+        if a.floor != 0 && far > m.settings.cell*2.0 && straight_to(m,a.floor,a.place,aim(a),a.kind) == 0 { a.path.answer = .Closed; return }
+    }
+    if a.stuck_s > 1.5 { a.path.answer = .Closed; a.stuck_s = 0.0 }
+}
+
+/// Ease overlapping bodies apart without leaving the floor.
+priv fn part_ways(m:Map,mut agents:Vec<Agent>,buckets:[Vec<u64>],home:[u64],across:u64,down:u64) {
+    for i in 0..agents.len() {
+        if agents[i].arrived || agents[i].jumping { continue }
+        for dz in 0u64..3 { for dx in 0u64..3 {
+            let x = home[i]%across+dx
+            let z = home[i]/across+dz
+            if x == 0 || z == 0 || x > across || z > down { continue }
+            for j in buckets[(z-1)*across+x-1] {
+                if j <= i || agents[j].arrived || agents[j].jumping { continue }
+                let r = m.settings.kinds[agents[i].kind].radius+m.settings.kinds[agents[j].kind].radius
+                let d = rakt.spatial.minus(agents[j].place,agents[i].place)
+                let far = std.f64.sqrt(d.x*d.x+d.z*d.z)
+                if far >= r || std.f64.abs(d.y) > 1.0 { continue }
+                let nx = if far > 0.0001 { d.x/far } else { 1.0 }
+                let nz = if far > 0.0001 { d.z/far } else { 0.0 }
+                let half = (r-far)*0.5
+                let one = slide(m,mut agents[i],-nx*half,-nz*half)
+                let _ = slide(m,mut agents[j],nx*(if one { half } else { half*2.0 }),nz*(if one { half } else { half*2.0 }))
+            }
+        } }
+    }
+}
