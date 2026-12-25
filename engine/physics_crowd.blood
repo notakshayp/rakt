@@ -4,7 +4,7 @@ namespace rakt.physics
 /// Smaller worlds use it only when exact impact ordering runs out of work.
 const CROWD:u64 = 32
 const ROUNDS:u64 = 12
-const SLOP:f64 = 0.0005
+const SLOP:f64 = 0.002
 const REACH:f64 = 0.005
 const CALM:f64 = 0.03
 /// Fraction of spin lost per second in contact. Exact spheres never stop
@@ -12,26 +12,61 @@ const CALM:f64 = 0.03
 const ROLL:f64 = 1.5
 
 @derive(Copy)
-priv struct Grip { key:u64, normal:f64, tangent:V }
+priv struct Grip { key:u64, at:V, normal:f64, side:f64, along:f64 }
 
 @derive(Copy)
 priv struct Touch {
     a:u64
     b:u64
     normal:V
-    point:V
+    /// Contact points on A and B, relative to each centre.
+    ra:V
+    rb:V
     gap:f64
+    part:u64 = 0
+    material:u64 = 0
+    trigger:bool = false
+    side:V = .{}
+    along:V = .{}
+    stiff:f64 = 0.0
+    grip_side:f64 = 0.0
+    grip_along:f64 = 0.0
     target:f64 = 0.0
     push:f64 = 0.0
-    drag:V = .{}
+    drag_side:f64 = 0.0
+    drag_along:f64 = 0.0
 }
 
 priv fn movable(b:Body) -> bool { b.inverse_mass > 0.0 }
 
 priv fn crowded(w:World) -> bool {
     let n = 0u64
-    for b in w.bodies { if movable(b) { n += 1 } }
+    for b in w.bodies {
+        if b.trigger { return true }
+        if !movable(b) { continue }
+        if b.shape != 0 { return true }
+        n += 1
+    }
     n > CROWD
+}
+
+priv fn world_inertia(w:World,b:Body) -> Sym {
+    if b.shape == 0 {
+        let k = if b.radius > 0.0 { inverse_inertia(b) } else { 0.0 }
+        return .{xx:k,yy:k,zz:k}
+    }
+    let m = w.solids[b.shape-1].inertia
+    let x = turn(b.rotation,apply_sym(m,unturn(b.rotation,.{x:1.0})))
+    let y = turn(b.rotation,apply_sym(m,unturn(b.rotation,.{y:1.0})))
+    let z = turn(b.rotation,apply_sym(m,unturn(b.rotation,.{z:1.0})))
+    let k = b.inverse_mass
+    .{xx:x.x*k,yy:y.y*k,zz:z.z*k,xy:x.y*k,xz:x.z*k,yz:y.z*k}
+}
+
+priv fn reach_of(w:World,b:Body) -> f64 {
+    if b.shape == 0 { return b.radius }
+    let s = w.solids[b.shape-1]
+    if s.triangles.is_empty() { s.high.x+s.margin } else { 0.0 }
 }
 
 priv fn root(mut links:Vec<u64>,i:u64) -> u64 {
@@ -52,14 +87,55 @@ priv fn join(mut links:Vec<u64>,a:u64,b:u64) {
 
 /// The separating plane at the closest points bounds a convex target, so a
 /// fast body cannot cross it. It can also stop short beside a sharp corner.
-priv fn consider(w:World,i:u64,k:u64,dt:f64,mut found:Vec<Touch>) {
+priv fn consider(w:World,forms:[Form],i:u64,k:u64,dt:f64,mut found:Vec<Touch>) {
     let p = w.bodies[i]
     let q = w.bodies[k]
     if (p.filter.mask & q.filter.layer) == 0 || (q.filter.mask & p.filter.layer) == 0 { return }
-    let gap = separation(.{center:p.center,radius:p.radius},q)
+    let trigger = p.trigger || q.trigger
     // Include surfaces behind the body. A bounce can send it back at full speed.
-    if gap.distance > REACH+length(sub(p.velocity,q.velocity))*dt { return }
-    found.push(.{a:i,b:k,normal:gap.normal,point:gap.point,gap:gap.distance})
+    let spin = length(p.spin)*reach_of(w,p)+length(q.spin)*reach_of(w,q)
+    let reach = if trigger { 0.0 } else { REACH+(length(sub(p.velocity,q.velocity))+spin)*dt }
+    if p.shape == 0 && q.shape == 0 && p.radius > 0.0 {
+        let gap = separation(.{center:p.center,radius:p.radius},q)
+        if gap.distance > reach { return }
+        found.push(.{a:i,b:k,normal:gap.normal,ra:mul(gap.normal,-p.radius),rb:sub(gap.point,q.center),
+            gap:gap.distance,trigger:trigger,material:q.material})
+        return
+    }
+    if !is_mesh(w,q) {
+        let hit = patch(forms[i],forms[k],reach) ?? return
+        for s in hit.spots {
+            found.push(.{a:i,b:k,normal:hit.normal,ra:sub(s.a,p.center),rb:sub(s.b,q.center),gap:s.gap,
+                trigger:trigger,material:q.material})
+        }
+        return
+    }
+    let s = w.solids[q.shape-1]
+    let area = box_of(forms[i],.{})
+    area.low = add(area.low,.{x:-reach,y:-reach,z:-reach})
+    area.high = add(area.high,.{x:reach,y:reach,z:reach})
+    let local = mesh_box(q,area)
+    let first = found.len()
+    for t in nearby(s,local.low,local.high) {
+        let f = triangle_form(s,q,t)
+        // One-sided. A body whose centre is behind the face passes out of it.
+        if dot(f.normals[0],sub(p.center,f.points[0])) <= 0.0 { continue }
+        let hit = patch(forms[i],f,reach) ?? continue
+        if dot(hit.normal,f.normals[0]) <= 0.0 { continue }
+        let near = Near {distance:hit.spots[0].gap,normal:hit.normal,a:hit.spots[0].a,b:hit.spots[0].b}
+        if level(s,t,f,mut near) { continue }
+        for spot in hit.spots {
+            let gap = spot.gap*dot(hit.normal,near.normal)
+            let copy = false
+            for j in first..found.len() {
+                let old = found[j]
+                if dot(old.normal,near.normal) > 0.99 && length(sub(add(old.ra,p.center),spot.a)) < 0.01 { copy = true }
+            }
+            if copy { continue }
+            found.push(.{a:i,b:k,normal:near.normal,ra:sub(spot.a,p.center),rb:sub(spot.b,q.center),gap:gap,part:t+1,
+                trigger:trigger,material:if s.materials.is_empty() { q.material } else { s.materials[t] }})
+        }
+    }
 }
 
 /// Sweep along X. Wide supports are tested against every body so that one
@@ -67,7 +143,14 @@ priv fn consider(w:World,i:u64,k:u64,dt:f64,mut found:Vec<Touch>) {
 priv fn touches(mut w:World,dt:f64) -> Vec<Touch> {
     arrange(mut w,dt,true)
     let widest = 0.0
-    for b in w.bodies { if movable(b) { widest = std.num.max(widest,b.radius) } }
+    let forms = Vec.with_capacity<Form>(w.bodies.len())
+    let solid = false
+    for b in w.bodies {
+        if movable(b) { widest = std.num.max(widest,reach_of(w,b)) }
+        if b.shape != 0 || b.trigger { solid = true }
+    }
+    // Sphere worlds never read these.
+    for b in w.bodies { forms.push(if solid && !is_mesh(w,b) { form(w,b) } else { .{} }) }
     let found:Vec<Touch> = []
     let near:Vec<Bounds> = []
     let wide:Vec<Bounds> = []
@@ -83,7 +166,7 @@ priv fn touches(mut w:World,dt:f64) -> Vec<Touch> {
                 if s.low.x > p.high.x+pad || s.high.x+pad < p.low.x || s.low.y > p.high.y+pad ||
                    s.high.y+pad < p.low.y || s.low.z > p.high.z+pad || s.high.z+pad < p.low.z { continue }
                 w.cost.candidates += 1
-                consider(w,p.index,s.index,dt,mut found)
+                consider(w,forms.view_of(),p.index,s.index,dt,mut found)
             }
         }
         for j in i+1..near.len() {
@@ -94,8 +177,8 @@ priv fn touches(mut w:World,dt:f64) -> Vec<Touch> {
             let other = movable(w.bodies[q.index])
             if !moves && !other { continue }
             w.cost.candidates += 1
-            if moves && (!other || p.index < q.index) { consider(w,p.index,q.index,dt,mut found) }
-            else { consider(w,q.index,p.index,dt,mut found) }
+            if moves && (!other || p.index < q.index) { consider(w,forms.view_of(),p.index,q.index,dt,mut found) }
+            else { consider(w,forms.view_of(),q.index,p.index,dt,mut found) }
         }
     }
     found
@@ -108,11 +191,13 @@ priv fn rouse(mut w:World,found:[Touch]) {
     let wake = Vec.filled<bool>(w.bodies.len(),false)
     for i in 0..w.bodies.len() { links.push(i) }
     for t in found {
+        if t.trigger { continue }
         if t.gap <= REACH { held[t.a] = true; held[t.b] = true }
         if w.bodies[t.a].asleep && w.bodies[t.b].asleep { join(mut links,t.a,t.b) }
     }
     for i in 0..w.bodies.len() { if w.bodies[i].asleep && !held[i] { wake[root(mut links,i)] = true } }
     for t in found {
+        if t.trigger { continue }
         let p = w.bodies[t.a]
         let q = w.bodies[t.b]
         if p.asleep == q.asleep && movable(q) { continue }
@@ -130,27 +215,45 @@ priv fn rouse(mut w:World,found:[Touch]) {
 
 priv fn mass(b:Body) -> f64 { if b.asleep { 0.0 } else { b.inverse_mass } }
 
-/// A fixed box needs no lever arm. It never receives an impulse.
-priv fn arm(b:Body,n:V,side:f64) -> V { mul(n,side*b.radius) }
-
-priv fn slip(a:Body,b:Body,n:V) -> V {
-    sub(add(a.velocity,cross(a.spin,arm(a,n,-1.0))),add(b.velocity,cross(b.spin,arm(b,n,1.0))))
+priv fn slip(a:Body,b:Body,t:Touch) -> V {
+    sub(add(a.velocity,cross(a.spin,t.ra)),add(b.velocity,cross(b.spin,t.rb)))
 }
 
-priv fn exchange(mut w:World,t:Touch,j:V) {
+priv fn exchange(mut w:World,inertia:[Sym],t:Touch,j:V) {
     let a = w.bodies[t.a]
     let b = w.bodies[t.b]
     if mass(a) > 0.0 {
         a.velocity = add(a.velocity,mul(j,a.inverse_mass))
-        a.spin = add(a.spin,mul(cross(arm(a,t.normal,-1.0),j),inverse_inertia(a)))
+        a.spin = add(a.spin,apply_sym(inertia[t.a],cross(t.ra,j)))
         w.bodies[t.a] = a
     }
     if mass(b) > 0.0 {
-        let back = mul(j,-1.0)
-        b.velocity = add(b.velocity,mul(back,b.inverse_mass))
-        b.spin = add(b.spin,mul(cross(arm(b,t.normal,1.0),back),inverse_inertia(b)))
+        b.velocity = sub(b.velocity,mul(j,b.inverse_mass))
+        b.spin = sub(b.spin,apply_sym(inertia[t.b],cross(t.rb,j)))
         w.bodies[t.b] = b
     }
+}
+
+/// Speed change along n per unit impulse at the contact.
+priv fn give(w:World,inertia:[Sym],t:Touch,n:V) -> f64 {
+    let sum = mass(w.bodies[t.a])+mass(w.bodies[t.b])
+    if mass(w.bodies[t.a]) > 0.0 { let r = cross(t.ra,n); sum += dot(r,apply_sym(inertia[t.a],r)) }
+    if mass(w.bodies[t.b]) > 0.0 { let r = cross(t.rb,n); sum += dot(r,apply_sym(inertia[t.b],r)) }
+    sum
+}
+
+/// Point fixed to a body. A ball touches with whichever point faces down.
+priv fn anchor(w:World,i:u64,start:Body,r:V) -> V {
+    let b = w.bodies[i]
+    if b.shape == 0 { return add(b.center,r) }
+    add(b.center,turn(b.rotation,unturn(start.rotation,r)))
+}
+
+priv fn tilt_by(q:Rotation,v:V) -> Rotation {
+    let scalar = q.scalar-0.5*dot(v,q.axis)
+    let axis = add(q.axis,mul(add(mul(v,q.scalar),cross(v,q.axis)),0.5))
+    let k = 1.0/std.f64.sqrt(scalar*scalar+dot(axis,axis))
+    .{scalar:scalar*k,axis:mul(axis,k)}
 }
 
 /// One fixed step for every body at once. Work is bounded by the number of
@@ -167,69 +270,110 @@ priv fn crowd(mut w:World,dt:f64,gravity:V) {
         let b = w.bodies[i]
         if mass(b) > 0.0 { w.bodies[i].velocity = add(b.velocity,mul(gravity,dt)) }
     }
+    let inertia = Vec.with_capacity<Sym>(w.bodies.len())
+    for b in w.bodies { inertia.push(if mass(b) > 0.0 { world_inertia(w,b) } else { .{} }) }
     let old = Map.new<u64,u64>()
-    for i in 0..w.grips.len() { old.insert(w.grips[i].key,i) }
+    for i in 0..w.grips.len() { if !old.contains(w.grips[i].key) { old.insert(w.grips[i].key,i) } }
     let live:Vec<Touch> = []
     for t in found {
         let a = w.bodies[t.a]
         let b = w.bodies[t.b]
+        if t.trigger {
+            w.events.push(.{tick:w.tick,body:a.id,other:b.id,point:add(a.center,t.ra),normal:t.normal,impulse:0.0,
+                penetration:std.num.max(0.0,-t.gap),material:t.material,part:t.part,trigger:true})
+            continue
+        }
         if mass(a)+mass(b) == 0.0 { continue }
         let next = t
-        let speed = dot(slip(a,b,t.normal),t.normal)
+        let n = t.normal
+        next.side = unit(cross(n,if std.f64.abs(n.x) < 0.7 { .{x:1.0} } else { .{z:1.0} }))
+        next.along = cross(n,next.side)
+        next.stiff = 1.0/give(w,inertia.view_of(),t,n)
+        next.grip_side = 1.0/give(w,inertia.view_of(),t,next.side)
+        next.grip_along = 1.0/give(w,inertia.view_of(),t,next.along)
+        let speed = dot(slip(a,b,t),n)
         let bounce = std.num.min(a.restitution,b.restitution)
         next.target = if t.gap > 0.0 { -t.gap/dt } else { 0.0 }
         if bounce > 0.0 && speed < -0.2 && speed < next.target { next.target = -bounce*speed }
-        let at = old.get(t.a*4294967296+t.b) ?? std.u64.MAX
-        if at != std.u64.MAX {
+        let key = t.a*4294967296+t.b
+        let at = old.get(key) ?? w.grips.len()
+        let local = if a.shape == 0 { V {} } else { unturn(a.rotation,t.ra) }
+        while at < w.grips.len() && w.grips[at].key == key {
             let g = w.grips[at]
+            at += 1
+            if length(sub(g.at,local)) > 0.03 { continue }
             next.push = g.normal
-            next.drag = sub(g.tangent,mul(t.normal,dot(g.tangent,t.normal)))
+            next.drag_side = g.side
+            next.drag_along = g.along
+            w.grips[at-1].at = .{x:1.0e30}
+            break
         }
         live.push(next)
     }
-    for t in live { exchange(mut w,t,add(mul(t.normal,t.push),t.drag)) }
+    for t in live {
+        exchange(mut w,inertia.view_of(),t,add(mul(t.normal,t.push),add(mul(t.side,t.drag_side),mul(t.along,t.drag_along))))
+    }
     for _ in 0..ROUNDS {
         w.cost.iterations += 1
-        for i in 0..live.len() {
+        // Alternate direction so a tall stack does not favour either end.
+        for v in 0..live.len() {
+            let i = if w.cost.iterations%2 == 0 { v } else { live.len()-1-v }
             let t = live[i]
             let a = w.bodies[t.a]
             let b = w.bodies[t.b]
-            let total = mass(a)+mass(b)
-            let n = t.normal
-            let push = std.num.max(0.0,t.push+(t.target-dot(slip(a,b,n),n))/total)
-            exchange(mut w,t,mul(n,push-t.push))
+            let rel = slip(a,b,t)
+            let side = t.drag_side-dot(rel,t.side)*t.grip_side
+            let along = t.drag_along-dot(rel,t.along)*t.grip_along
+            let size = std.f64.sqrt(side*side+along*along)
+            let limit = std.f64.sqrt(a.friction*b.friction)*t.push
+            if size > limit { let k = if size > 0.0 { limit/size } else { 0.0 }; side *= k; along *= k }
+            exchange(mut w,inertia.view_of(),t,add(mul(t.side,side-t.drag_side),mul(t.along,along-t.drag_along)))
+            t.drag_side = side
+            t.drag_along = along
+            let speed = dot(slip(w.bodies[t.a],w.bodies[t.b],t),t.normal)
+            let push = std.num.max(0.0,t.push+(t.target-speed)*t.stiff)
+            exchange(mut w,inertia.view_of(),t,mul(t.normal,push-t.push))
             t.push = push
-            let rel = slip(w.bodies[t.a],w.bodies[t.b],n)
-            let side = sub(rel,mul(n,dot(rel,n)))
-            let drag = sub(t.drag,mul(side,1.0/(total*3.5)))
-            let size = length(drag)
-            let limit = std.f64.sqrt(a.friction*b.friction)*push
-            if size > limit { drag = if size > 0.0 { mul(drag,limit/size) } else { .{} } }
-            exchange(mut w,t,sub(drag,t.drag))
-            t.drag = drag
             live[i] = t
         }
     }
+    let start = w.bodies.clone()
     integrate(mut w,dt)
-    for _ in 0u64..4 {
+    for pass in 0u64..4 {
         for t in live {
             let a = w.bodies[t.a]
             let b = w.bodies[t.b]
-            let hit = separation(.{center:a.center,radius:a.radius},b)
-            if hit.distance >= -SLOP { continue }
-            let move_by = mul(hit.normal,(-hit.distance-SLOP)*0.4/(mass(a)+mass(b)))
-            w.bodies[t.a].center = add(a.center,mul(move_by,mass(a)))
-            w.bodies[t.b].center = sub(b.center,mul(move_by,mass(b)))
+            let pa = anchor(w,t.a,start[t.a],t.ra)
+            let pb = anchor(w,t.b,start[t.b],t.rb)
+            let gap = dot(sub(pa,pb),t.normal)
+            if a.shape == 0 && b.shape == 0 { gap = separation(.{center:a.center,radius:a.radius},b).distance }
+            if pass == 0 { w.cost.peak_penetration = std.num.max(w.cost.peak_penetration,-gap) }
+            if gap >= -SLOP { continue }
+            let now = t
+            now.ra = sub(pa,a.center)
+            now.rb = sub(pb,b.center)
+            let j = mul(t.normal,std.num.min(0.05,(-gap-SLOP)*0.4)/give(w,inertia.view_of(),now,t.normal))
+            if mass(a) > 0.0 {
+                a.center = add(a.center,mul(j,a.inverse_mass))
+                if a.shape != 0 { a.rotation = tilt_by(a.rotation,apply_sym(inertia[t.a],cross(now.ra,j))) }
+                w.bodies[t.a] = a
+            }
+            if mass(b) > 0.0 {
+                b.center = sub(b.center,mul(j,b.inverse_mass))
+                if b.shape != 0 { b.rotation = tilt_by(b.rotation,apply_sym(inertia[t.b],cross(j,now.rb))) }
+                w.bodies[t.b] = b
+            }
         }
     }
     w.grips.truncate(0)
     for t in live {
         if t.push <= 0.0 { continue }
-        w.grips.push(.{key:t.a*4294967296+t.b,normal:t.push,tangent:t.drag})
-        let depth = std.num.max(0.0,-separation(.{center:w.bodies[t.a].center,radius:w.bodies[t.a].radius},w.bodies[t.b]).distance)
-        w.cost.peak_penetration = std.num.max(w.cost.peak_penetration,depth)
-        w.events.push(.{tick:w.tick,body:w.bodies[t.a].id,other:w.bodies[t.b].id,point:t.point,
-            normal:t.normal,impulse:t.push,penetration:depth})
+        let a = start[t.a]
+        w.grips.push(.{key:t.a*4294967296+t.b,at:if a.shape == 0 { V {} } else { unturn(a.rotation,t.ra) },
+            normal:t.push,side:t.drag_side,along:t.drag_along})
+        let gap = dot(sub(anchor(w,t.a,a,t.ra),anchor(w,t.b,start[t.b],t.rb)),t.normal)
+        w.events.push(.{tick:w.tick,body:a.id,other:w.bodies[t.b].id,point:add(a.center,t.ra),
+            normal:t.normal,impulse:t.push,penetration:std.num.max(0.0,-gap),material:t.material,part:t.part})
     }
     rest(mut w,live.view_of(),dt)
 }
@@ -249,8 +393,9 @@ priv fn rest(mut w:World,live:[Touch],dt:f64) {
     for i in 0..w.bodies.len() {
         let b = w.bodies[i]
         if mass(b) == 0.0 { continue }
-        if held[i] { w.bodies[i].spin = mul(b.spin,std.num.max(0.0,1.0-ROLL*dt)) }
-        let still = held[i] && length(b.velocity) < CALM && length(b.spin)*b.radius < CALM
+        let round = b.shape == 0 || w.solids[b.shape-1].points.len() == 2
+        if held[i] && round { w.bodies[i].spin = mul(b.spin,std.num.max(0.0,1.0-ROLL*dt)) }
+        let still = held[i] && length(b.velocity) < CALM && length(b.spin)*reach_of(w,b) < CALM
         w.bodies[i].quiet = if still { b.quiet+1 } else { 0 }
         let k = root(mut links,i)
         calm[k] = std.num.min(calm[k],w.bodies[i].quiet)

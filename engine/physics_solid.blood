@@ -1,0 +1,371 @@
+namespace rakt.physics
+
+/// A registered shape. Offset is the centre of mass in the coordinates the
+/// game supplied. Put a body at its origin plus this rotated offset.
+@derive(Copy,std.Json)
+pub struct Shape { pub id:u64, pub offset:V = .{}, pub volume:f64 = 0.0 }
+
+/// Symmetric 3 by 3 matrix.
+@derive(Copy)
+priv struct Sym { xx:f64 = 0.0, yy:f64 = 0.0, zz:f64 = 0.0, xy:f64 = 0.0, xz:f64 = 0.0, yz:f64 = 0.0 }
+
+/// Convex vertices, outward faces and distinct edge directions around the
+/// centre of mass. Margin rounds the whole shape.
+priv struct Solid {
+    points:Vec<V> = []
+    normals:Vec<V> = []
+    starts:Vec<u64> = []
+    loops:Vec<u64> = []
+    edges:Vec<V> = []
+    margin:f64 = 0.0
+    /// Inverse inertia for one kilogram.
+    inertia:Sym = .{}
+    /// Static triangles. Empty for a convex shape.
+    corners:Vec<V> = []
+    triangles:Vec<u64> = []
+    /// Bits 0 to 2 mark edges whose neighbour is flat or concave.
+    smooth:Vec<u64> = []
+    materials:Vec<u64> = []
+    cells:Vec<Vec<u64>> = []
+    low:V = .{}
+    high:V = .{}
+    side:f64 = 0.0
+    columns:u64 = 0
+}
+
+priv fn lower(a:V,b:V) -> V { .{x:std.num.min(a.x,b.x),y:std.num.min(a.y,b.y),z:std.num.min(a.z,b.z)} }
+priv fn upper(a:V,b:V) -> V { .{x:std.num.max(a.x,b.x),y:std.num.max(a.y,b.y),z:std.num.max(a.z,b.z)} }
+
+priv fn turn(q:Rotation,v:V) -> V {
+    if dot(q.axis,q.axis) == 0.0 { return v }
+    let t = mul(cross(q.axis,v),2.0)
+    add(v,add(mul(t,q.scalar),cross(q.axis,t)))
+}
+priv fn unturn(q:Rotation,v:V) -> V { turn(.{scalar:q.scalar,axis:mul(q.axis,-1.0)},v) }
+
+priv fn apply_sym(m:Sym,v:V) -> V {
+    .{x:m.xx*v.x+m.xy*v.y+m.xz*v.z,y:m.xy*v.x+m.yy*v.y+m.yz*v.z,z:m.xz*v.x+m.yz*v.y+m.zz*v.z}
+}
+
+priv fn invert(m:Sym) -> Option<Sym> {
+    let a = m.yy*m.zz-m.yz*m.yz
+    let b = m.xz*m.yz-m.xy*m.zz
+    let c = m.xy*m.yz-m.xz*m.yy
+    let d = m.xx*a+m.xy*b+m.xz*c
+    if !std.f64.is_finite(d) || d <= 0.0 { return .None }
+    let k = 1.0/d
+    .Some(.{xx:a*k,xy:b*k,xz:c*k,yy:(m.xx*m.zz-m.xz*m.xz)*k,yz:(m.xy*m.xz-m.xx*m.yz)*k,
+        zz:(m.xx*m.yy-m.xy*m.xy)*k})
+}
+
+/// Order the coplanar vertices of each supporting plane into one outward
+/// polygon. Point counts are small and this runs only at registration.
+priv fn enclose(mut s:Solid) -> bool {
+    let n = s.points.len()
+    let size = 0.0
+    for p in s.points { size = std.num.max(size,length(p)) }
+    let slack = size*0.000001
+    for i in 0..n {
+        for j in i+1..n {
+            for k in j+1..n {
+                let a = s.points[i]
+                let face = cross(sub(s.points[j],a),sub(s.points[k],a))
+                if length(face) <= slack*size { continue }
+                let normal = unit(face)
+                let above = false
+                let below = false
+                for p in s.points {
+                    let d = dot(normal,sub(p,a))
+                    if d > slack { above = true }
+                    if d < -slack { below = true }
+                }
+                if above && below { continue }
+                if !above && !below { return false }
+                if above { normal = mul(normal,-1.0) }
+                let known = false
+                for old in s.normals { if dot(old,normal) > 0.9999999 { known = true } }
+                if known { continue }
+                let ring:Vec<u64> = []
+                let middle = V {}
+                for t in 0..n {
+                    if std.f64.abs(dot(normal,sub(s.points[t],a))) <= slack {
+                        ring.push(t)
+                        middle = add(middle,s.points[t])
+                    }
+                }
+                middle = mul(middle,1.0/ring.len().to_f64())
+                let u = unit(sub(s.points[ring[0]],middle))
+                let v = cross(normal,u)
+                let angles:Vec<f64> = []
+                for t in ring {
+                    let d = sub(s.points[t],middle)
+                    angles.push(std.f64.atan2(dot(d,v),dot(d,u)))
+                }
+                for x in 1..ring.len() {
+                    let y = x
+                    while y > 0 && angles[y-1] > angles[y] {
+                        let f = angles[y]
+                        angles[y] = angles[y-1]
+                        angles[y-1] = f
+                        let r = ring[y]
+                        ring[y] = ring[y-1]
+                        ring[y-1] = r
+                        y -= 1
+                    }
+                }
+                s.normals.push(normal)
+                s.starts.push(s.loops.len())
+                for t in ring { s.loops.push(t) }
+            }
+        }
+    }
+    s.starts.push(s.loops.len())
+    if s.normals.len() < 4 { return false }
+    for f in 0..s.normals.len() {
+        let first = s.starts[f]
+        let count = s.starts[f+1]-first
+        for t in 0..count {
+            let d = unit(sub(s.points[s.loops[first+(t+1)%count]],s.points[s.loops[first+t]]))
+            let known = false
+            for e in s.edges { if std.f64.abs(dot(e,d)) > 0.9999999 { known = true } }
+            if !known { s.edges.push(d) }
+        }
+    }
+    true
+}
+
+/// Exact volume, centre and second moments from tetrahedra to the origin.
+priv fn weigh(mut s:Solid) -> Option<Shape> {
+    let volume:f64 = 0.0
+    let centre = V {}
+    for pass in 0u64..2 {
+        volume = 0.0
+        let first = V {}
+        let m = Sym {}
+        for f in 0..s.normals.len() {
+            for t in s.starts[f]+1..s.starts[f+1]-1 {
+                let a = s.points[s.loops[s.starts[f]]]
+                let b = s.points[s.loops[t]]
+                let c = s.points[s.loops[t+1]]
+                let d = dot(a,cross(b,c))
+                let sum = add(a,add(b,c))
+                volume += d/6.0
+                first = add(first,mul(sum,d/24.0))
+                for p in [a,b,c,sum] {
+                    m.xx += d*p.x*p.x/120.0
+                    m.yy += d*p.y*p.y/120.0
+                    m.zz += d*p.z*p.z/120.0
+                    m.xy += d*p.x*p.y/120.0
+                    m.xz += d*p.x*p.z/120.0
+                    m.yz += d*p.y*p.z/120.0
+                }
+            }
+        }
+        if !std.f64.is_finite(volume) || volume <= 0.0 { return .None }
+        if pass == 0 {
+            centre = mul(first,1.0/volume)
+            for i in 0..s.points.len() { s.points[i] = sub(s.points[i],centre) }
+            continue
+        }
+        let k = 1.0/volume
+        s.inertia = invert(.{xx:(m.yy+m.zz)*k,yy:(m.xx+m.zz)*k,zz:(m.xx+m.yy)*k,xy:-m.xy*k,xz:-m.xz*k,yz:-m.yz*k})
+            ?? return .None
+    }
+    .Some(.{id:0,offset:centre,volume:volume})
+}
+
+priv fn register(mut w:World,move s:Solid,report:Shape) -> Option<Shape> {
+    if w.solids.len() >= 4096 { return .None }
+    let size = V {}
+    let reach = 0.0
+    for p in s.points { reach = std.num.max(reach,length(p)) }
+    size = .{x:reach,y:reach,z:reach}
+    if s.triangles.is_empty() { s.low = mul(size,-1.0); s.high = size }
+    w.solids.push(move s)
+    let done = report
+    done.id = w.solids.len()
+    .Some(done)
+}
+
+/// A convex hull of 4 to 24 vertices. Interior points are not allowed.
+pub fn hull(mut w:World,points:[V]) -> Option<Shape> {
+    if points.len() < 4 || points.len() > 24 { return .None }
+    let s = Solid {}
+    for p in points {
+        if !finite(p) || length(p) > 10000.0 { return .None }
+        s.points.push(p)
+    }
+    if !enclose(mut s) { return .None }
+    let used = Vec.filled<bool>(points.len(),false)
+    for i in s.loops { used[i] = true }
+    for u in used { if !u { return .None } }
+    let report = weigh(mut s) ?? return .None
+    register(mut w,move s,report)
+}
+
+pub fn box(mut w:World,half:V) -> Option<Shape> {
+    if !finite(half) || half.x <= 0.0 || half.y <= 0.0 || half.z <= 0.0 { return .None }
+    let points:Vec<V> = []
+    for i in 0u64..8 {
+        points.push(.{x:if i&1 == 0 { -half.x } else { half.x },y:if i&2 == 0 { -half.y } else { half.y },
+            z:if i&4 == 0 { -half.z } else { half.z }})
+    }
+    hull(mut w,points.view_of())
+}
+
+/// The straight core runs along local Y. Half excludes the round caps.
+pub fn capsule(mut w:World,half:f64,radius:f64) -> Option<Shape> {
+    if !std.f64.is_finite(half) || !std.f64.is_finite(radius) || half <= 0.0 || radius <= 0.0 { return .None }
+    let pi = 3.141592653589793
+    let tube = 2.0*pi*radius*radius*half
+    let caps = 4.0*pi*radius*radius*radius/3.0
+    let total = tube+caps
+    let along = (tube*radius*radius*0.5+caps*radius*radius*0.4)/total
+    let across = (tube*(radius*radius*0.25+half*half/3.0)+
+        caps*(radius*radius*0.4+half*half+0.75*half*radius))/total
+    let s = Solid {points:[.{y:-half},.{y:half}],edges:[.{y:1.0}],margin:radius,
+        inertia:.{xx:1.0/across,yy:1.0/along,zz:1.0/across}}
+    register(mut w,move s,.{id:0,volume:total})
+}
+
+/// Static, one-sided triangles with counter-clockwise outward winding. Give
+/// one material per triangle or none. Bodies using a mesh cannot move freely.
+pub fn mesh(mut w:World,corners:[V],triangles:[u64],materials:[u64]) -> Option<Shape> {
+    let count = triangles.len()/3
+    if count == 0 || triangles.len()%3 != 0 || count > 1048576 || corners.len() > 1048576 ||
+       (!materials.is_empty() && materials.len() != count) { return .None }
+    let s = Solid {}
+    for p in corners { if !finite(p) || length(p) > 1000000.0 { return .None }; s.corners.push(p) }
+    s.low = corners[0]
+    s.high = corners[0]
+    for p in corners { s.low = lower(s.low,p); s.high = upper(s.high,p) }
+    for m in materials { s.materials.push(m) }
+    let shared = Map.new<u64,u64>()
+    for t in 0..count {
+        for e in 0u64..3 {
+            let i = triangles[t*3+e]
+            let j = triangles[t*3+(e+1)%3]
+            if i >= corners.len() || j >= corners.len() || i == j { return .None }
+            if shared.contains(i*1048576+j) { return .None }
+            shared.insert(i*1048576+j,t)
+            s.triangles.push(i)
+        }
+        let n = cross(sub(corners[triangles[t*3+1]],corners[triangles[t*3]]),
+            sub(corners[triangles[t*3+2]],corners[triangles[t*3]]))
+        if length(n) < 0.000000000001 { return .None }
+        s.normals.push(unit(n))
+    }
+    for t in 0..count {
+        let flags = 0u64
+        for e in 0u64..3 {
+            let i = triangles[t*3+e]
+            let j = triangles[t*3+(e+1)%3]
+            let other = shared.get(j*1048576+i) ?? continue
+            for k in 0u64..3 {
+                let p = triangles[other*3+k]
+                if p != i && p != j && dot(s.normals[t],sub(corners[p],corners[i])) > -0.000001 { flags |= 1<<e }
+            }
+        }
+        s.smooth.push(flags)
+    }
+    let wide = std.num.max(s.high.x-s.low.x,s.high.z-s.low.z)
+    let across = std.num.clamp(std.f64.sqrt(count.to_f64()*0.5),1.0,512.0)
+    s.side = std.num.max(0.001,wide/across)
+    s.columns = ((s.high.x-s.low.x)/s.side).to_u64()+1
+    let rows = ((s.high.z-s.low.z)/s.side).to_u64()+1
+    for _ in 0..s.columns*rows { s.cells.push([]) }
+    for t in 0..count {
+        let a = corners[triangles[t*3]]
+        let b = corners[triangles[t*3+1]]
+        let c = corners[triangles[t*3+2]]
+        let lo = lower(a,lower(b,c))
+        let hi = upper(a,upper(b,c))
+        for z in ((lo.z-s.low.z)/s.side).to_u64()..((hi.z-s.low.z)/s.side).to_u64()+1 {
+            for x in ((lo.x-s.low.x)/s.side).to_u64()..((hi.x-s.low.x)/s.side).to_u64()+1 {
+                s.cells[z*s.columns+x].push(t)
+            }
+        }
+    }
+    register(mut w,move s,.{id:0})
+}
+
+/// Row-major heights on a regular grid, centred on the body. Rows follow Z.
+pub fn heightfield(mut w:World,columns:u64,rows:u64,spacing:f64,heights:[f64]) -> Option<Shape> {
+    if columns < 2 || rows < 2 || columns > 1024 || rows > 1024 || heights.len() != columns*rows ||
+       !std.f64.is_finite(spacing) || spacing <= 0.0 { return .None }
+    let points:Vec<V> = []
+    let faces:Vec<u64> = []
+    for z in 0..rows {
+        for x in 0..columns {
+            points.push(.{x:(x.to_f64()-(columns-1).to_f64()*0.5)*spacing,y:heights[z*columns+x],
+                z:(z.to_f64()-(rows-1).to_f64()*0.5)*spacing})
+            if x+1 == columns || z+1 == rows { continue }
+            let i = z*columns+x
+            for k in [i,i+columns,i+1,i+1,i+columns,i+columns+1] { faces.push(k) }
+        }
+    }
+    mesh(mut w,points.view_of(),faces.view_of(),[])
+}
+
+priv fn is_mesh(w:World,b:Body) -> bool { b.shape != 0 && !w.solids[b.shape-1].triangles.is_empty() }
+
+/// Triangles whose cells touch a box in mesh coordinates, each once.
+priv fn nearby(s:Solid,low:V,high:V) -> Vec<u64> {
+    let list:Vec<u64> = []
+    if high.x < s.low.x || low.x > s.high.x || high.z < s.low.z || low.z > s.high.z ||
+       high.y < s.low.y || low.y > s.high.y { return list }
+    let rows = s.cells.len()/s.columns
+    let x0 = (std.num.max(0.0,low.x-s.low.x)/s.side).to_u64()
+    let z0 = (std.num.max(0.0,low.z-s.low.z)/s.side).to_u64()
+    let x1 = std.num.min(s.columns-1,(std.num.max(0.0,high.x-s.low.x)/s.side).to_u64())
+    let z1 = std.num.min(rows-1,(std.num.max(0.0,high.z-s.low.z)/s.side).to_u64())
+    for z in z0..z1+1 {
+        for x in x0..x1+1 {
+            for t in s.cells[z*s.columns+x] {
+                let a = s.corners[s.triangles[t*3]]
+                let b = s.corners[s.triangles[t*3+1]]
+                let c = s.corners[s.triangles[t*3+2]]
+                let lo = lower(a,lower(b,c))
+                let hi = upper(a,upper(b,c))
+                if lo.x > high.x || hi.x < low.x || lo.y > high.y || hi.y < low.y || lo.z > high.z || hi.z < low.z { continue }
+                // Report a triangle from the first query cell it occupies.
+                let cx = std.num.max(x0,((lo.x-s.low.x)/s.side).to_u64())
+                let cz = std.num.max(z0,((lo.z-s.low.z)/s.side).to_u64())
+                if cx == x && cz == z { list.push(t) }
+            }
+        }
+    }
+    list
+}
+
+test "hull mass properties match a box and reject flat or interior points" {
+    let w = World {}
+    let .Some(crate) = box(mut w,.{x:0.5,y:1.0,z:1.5}) else { assert false; return }
+    let s = w.solids[crate.id-1]
+    assert s.normals.len() == 6 && s.edges.len() == 3 && s.loops.len() == 24
+    assert std.f64.abs(crate.volume-6.0) < 0.000001 && length(crate.offset) < 0.000001
+    assert std.f64.abs(1.0/s.inertia.xx-(1.0+2.25)/3.0) < 0.000001
+    assert std.f64.abs(1.0/s.inertia.yy-(0.25+2.25)/3.0) < 0.000001
+    let wedge:Vec<V> = [.{},.{x:4.0},.{y:4.0},.{z:4.0}]
+    let .Some(t) = hull(mut w,wedge.view_of()) else { assert false; return }
+    assert std.f64.abs(t.volume-32.0/3.0) < 0.000001 && std.f64.abs(t.offset.x-1.0) < 0.000001
+    wedge.push(.{x:0.5,y:0.5,z:0.5})
+    assert hull(mut w,wedge.view_of()) is .None
+    let flat:Vec<V> = [.{},.{x:1.0},.{z:1.0},.{x:1.0,z:1.0}]
+    assert hull(mut w,flat.view_of()) is .None
+    assert capsule(mut w,0.5,0.25) is .Some(_) && capsule(mut w,0.0,0.25) is .None
+}
+
+test "mesh cells return each nearby triangle once and refuse broken indices" {
+    let w = World {}
+    let .Some(field) = heightfield(mut w,17,9,1.0,Vec.filled<f64>(153,2.0).view_of()) else { assert false; return }
+    let s = w.solids[field.id-1]
+    assert s.normals.len() == 256 && s.normals[0].y == 1.0
+    assert nearby(s,.{x:-100.0,y:-9.0,z:-100.0},.{x:100.0,y:9.0,z:100.0}).len() == 256
+    let few = nearby(s,.{x:0.1,y:1.0,z:0.1},.{x:0.2,y:3.0,z:0.2})
+    assert few.len() >= 1 && few.len() <= 2
+    assert nearby(s,.{x:0.1,y:3.0,z:0.1},.{x:0.2,y:4.0,z:0.2}).is_empty()
+    let corners:Vec<V> = [.{},.{z:1.0},.{x:1.0}]
+    assert mesh(mut w,corners.view_of(),[0,1,3],[]) is .None && mesh(mut w,corners.view_of(),[0,1],[]) is .None
+    assert mesh(mut w,corners.view_of(),[0,1,2],[7]) is .Some(_)
+}
