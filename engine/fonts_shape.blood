@@ -1,0 +1,645 @@
+namespace rakt.fonts
+
+/// One glyph on its way through a font's rules.
+@derive(Copy)
+priv struct Bit { g:u64, code:u32, cluster:u64, mask:u32, syllable:u32, sort:u8, place:u8, joined:bool = false, split:bool = false, liga:u32 = 0, part:u32 = 0, dx:i64 = 0, dy:i64 = 0, adv:i64 = 0, base:u64 = 0 }
+
+@derive(Copy,Eq)
+pub enum Script { Latin, Arabic, Devanagari }
+/// Placed glyphs in font units, in the order they are drawn from the left.
+@derive(Copy,std.Json)
+pub struct Placed { pub g:u64, pub cluster:u64, pub dx:i64, pub dy:i64, pub adv:i64 }
+
+pub fn script_of(c:u32) -> Option<Script> {
+    if (c >= 0x600 && c <= 0x6ff) || (c >= 0x750 && c <= 0x77f) || (c >= 0x8a0 && c <= 0x8ff) || (c >= 0xfb50 && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfeff) { return .Some(.Arabic) }
+    if c >= 0x900 && c <= 0x97f { return if c == 0x964 || c == 0x965 { .None } else { .Some(.Devanagari) } }
+    if (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || (c >= 0xc0 && c <= 0x24f) || (c >= 0x370 && c <= 0x52f) || (c >= 0x1e00 && c <= 0x1eff) { return .Some(.Latin) }
+    .None
+}
+
+priv fn covered(f:[u8],at:u64,g:u64) -> Option<u64> {
+    let n = b2(f,at+2)
+    let lo = 0u64
+    let hi = n
+    if b2(f,at) == 1 {
+        while lo < hi { let m = (lo+hi)/2; let v = b2(f,at+4+m*2); if v == g { return .Some(m) }; if v < g { lo = m+1 } else { hi = m } }
+        return .None
+    }
+    while lo < hi { let m = (lo+hi)/2; let r = at+4+m*6; if g < b2(f,r) { hi = m } else if g > b2(f,r+2) { lo = m+1 } else { return .Some(b2(f,r+4)+g-b2(f,r)) } }
+    .None
+}
+priv fn class_of(f:[u8],at:u64,g:u64) -> u64 {
+    if b2(f,at) == 1 { let first = b2(f,at+2); return if g >= first && g < first+b2(f,at+4) { b2(f,at+6+(g-first)*2) } else { 0 } }
+    let lo = 0u64
+    let hi = b2(f,at+2)
+    while lo < hi { let m = (lo+hi)/2; let r = at+4+m*6; if g < b2(f,r) { hi = m } else if g > b2(f,r+2) { lo = m+1 } else { return b2(f,r+4) } }
+    0
+}
+
+/// A lookup that is being applied, with what it skips.
+@derive(Copy)
+priv struct Rule { at:u64, sort:u64, flags:u64, set:u64, per_syllable:bool,
+    /// Look past invisible joiners.
+    loose:bool }
+
+priv fn skips(q:Font,r:Rule,b:Bit) -> bool {
+    if r.loose && !b.joined && (b.code == 0x200d || (b.code == 0x200c && !r.per_syllable)) { return true }
+    if r.flags&0xff1e == 0 { return false }
+    let f = q.raw.view_of()
+    let c = if q.classes == 0 { 0 } else { class_of(f,q.classes,b.g) }
+    if (c == 1 && r.flags&2 != 0) || (c == 2 && r.flags&4 != 0) || (c == 3 && r.flags&8 != 0) { return true }
+    if c != 3 { return false }
+    if r.flags&16 != 0 { if q.sets == 0 { return false }; let at = q.sets+b4(f,q.sets+4+r.set*4); return covered(f,at,b.g) is .None }
+    if r.flags&0xff00 != 0 && q.attach != 0 { return class_of(f,q.attach,b.g) != r.flags>>8 }
+    false
+}
+priv fn next(q:Font,r:Rule,run:[Bit],i:u64) -> Option<u64> { let k = i+1; while k < run.len() { if r.per_syllable && run[k].syllable != run[i].syllable { return .None }; if !skips(q,r,run[k]) { return .Some(k) }; k += 1 }; .None }
+priv fn prior(q:Font,r:Rule,run:[Bit],i:u64) -> Option<u64> { let k = i; while k > 0 { k -= 1; if r.per_syllable && run[k].syllable != run[i].syllable { return .None }; if !skips(q,r,run[k]) { return .Some(k) } }; .None }
+
+/// Counts work, so a hostile font cannot run for long.
+priv struct Work { left:u64, liga:u32 }
+
+/// Apply one lookup at one place. Returns where to go on, or nothing.
+priv fn change(q:Font,l:Layout,mut run:Vec<Bit>,id:u64,i:u64,per:bool,depth:u64,position:bool,mut w:Work) -> Option<u64> {
+    if id >= l.count || depth > 6 || w.left == 0 { return .None }
+    let f = q.raw.view_of()
+    let at = l.lookups+b2(f,l.lookups+2+id*2)
+    let subs = b2(f,at+4)
+    let r = Rule {at:at,sort:b2(f,at),flags:b2(f,at+2),set:b2(f,at+6+subs*2),per_syllable:per,loose:position}
+    if skips(q,r,run[i]) { return .None }
+    for k in 0..std.num.min<u64>(subs,256) {
+        if w.left == 0 { return .None }
+        w.left -= 1
+        let t = at+b2(f,at+6+k*2)
+        let sort = r.sort
+        if sort == (if position { 9u64 } else { 7 }) { sort = b2(f,t+2); t = t+b4(f,t+4) }
+        let done = if position { settle(q,l,mut run,r,sort,t,i,per,depth,mut w) } else { replace(q,l,mut run,r,sort,t,i,per,depth,mut w) }
+        if done is .Some(_) { return done }
+    }
+    .None
+}
+
+priv fn replace(q:Font,l:Layout,mut run:Vec<Bit>,r:Rule,sort:u64,t:u64,i:u64,per:bool,depth:u64,mut w:Work) -> Option<u64> {
+    let f = q.raw.view_of()
+    let form = b2(f,t)
+    if sort == 1 {
+        let c = covered(f,t+b2(f,t+2),run[i].g) ?? return .None
+        run[i].g = if form == 1 { (run[i].g+b2(f,t+4))%65536 } else { if c >= b2(f,t+4) { return .None }; b2(f,t+6+c*2) }
+        return .Some(i+1)
+    }
+    if sort == 2 {
+        let c = covered(f,t+b2(f,t+2),run[i].g) ?? return .None
+        if c >= b2(f,t+4) { return .None }
+        let s = t+b2(f,t+6+c*2)
+        let n = b2(f,s)
+        if n == 0 || n > 16 || run.len()+n > 65536 { return .None }
+        let b = run[i]
+        for k in 0..n {
+            let v = b
+            v.g = b2(f,s+2+k*2)
+            if n > 1 { v.split = true; v.joined = false }
+            if k == 0 { run[i] = v } else { let _ = run.insert(i+k,v) ?? return .None }
+        }
+        return .Some(i+n)
+    }
+    if sort == 4 {
+        let c = covered(f,t+b2(f,t+2),run[i].g) ?? return .None
+        if c >= b2(f,t+4) { return .None }
+        let s = t+b2(f,t+6+c*2)
+        for k in 0..std.num.min<u64>(b2(f,s),256) {
+            let one = s+b2(f,s+2+k*2)
+            let n = b2(f,one+2)
+            if n == 0 || n > 16 { continue }
+            let where_is:Vec<u64> = [i]
+            let at = i
+            let ok = true
+            for m in 1..n { at = next(q,r,run.view_of(),at) ?? { ok = false; break }; if run[at].g != b2(f,one+4+(m-1)*2) { ok = false; break }; where_is.push(at) }
+            if !ok { continue }
+            // Marks between the parts remember which part they sit on.
+            w.liga += 1
+            let all_marks = true
+            for m in where_is { if q.classes == 0 || class_of(f,q.classes,run[m].g) != 3 { all_marks = false } }
+            if !all_marks {
+                let part = 1u32
+                for m in i+1..run.len() {
+                    if q.classes == 0 || class_of(f,q.classes,run[m].g) != 3 { let is_part = false; for x in where_is { if x == m { is_part = true } }; if !is_part { break }; part += 1; continue }
+                    let used = false
+                    for x in where_is { if x == m { used = true } }
+                    if used { part += 1; continue }
+                    run[m].liga = w.liga
+                    run[m].part = part
+                }
+                run[i].liga = w.liga
+                run[i].part = 0
+            }
+            run[i].g = b2(f,one)
+            run[i].joined = true
+            run[i].split = false
+            let low = run[i].cluster
+            for m in where_is { low = std.num.min<u64>(low,run[m].cluster) }
+            let last = where_is[n-1]
+            for m in i..last+1 { low = std.num.min<u64>(low,run[m].cluster) }
+            for m in i..last+1 { run[m].cluster = low }
+            for m in 1..n { let _ = run.remove(where_is[n-m]) ?? return .None }
+            return .Some(last+2-n)
+        }
+        return .None
+    }
+    if sort == 5 || sort == 6 { return context(q,l,mut run,r,sort == 6,t,i,per,depth,false,mut w) }
+    .None
+}
+
+/// Does a list of glyphs, classes or coverages match from here on?
+priv fn follows(q:Font,r:Rule,run:[Bit],start:u64,ahead:bool,n:u64,values:u64,how:u64,base:u64,mut found:Vec<u64>) -> bool {
+    let f = q.raw.view_of()
+    let at = start
+    // A rule may name a joiner. Only one that it does not name is passed over.
+    let strict = r
+    strict.loose = false
+    let k = 0u64
+    while k < n {
+        at = (if ahead { next(q,strict,run,at) } else { prior(q,strict,run,at) }) ?? return false
+        let v = b2(f,values+k*2)
+        let good = if how == 0 { run[at].g == v } else if how == 1 { class_of(f,base,run[at].g) == v } else { covered(f,base+v,run[at].g) is .Some(_) }
+        if !good { if skips(q,r,run[at]) { continue }; return false }
+        found.push(at)
+        k += 1
+    }
+    true
+}
+
+priv fn context(q:Font,l:Layout,mut run:Vec<Bit>,rule:Rule,chain:bool,t:u64,i:u64,per:bool,depth:u64,position:bool,mut w:Work) -> Option<u64> {
+    let f = q.raw.view_of()
+    let r = rule
+    r.loose = true
+    let form = b2(f,t)
+    if form == 3 {
+        let p = t+2
+        let before = 0u64
+        let before_at = 0u64
+        if chain { before = b2(f,p); before_at = p+2; p = p+2+before*2 }
+        let n = b2(f,p)
+        let count = 0u64
+        let input = 0u64
+        let after = 0u64
+        let after_at = 0u64
+        let records = 0u64
+        if chain { input = p+2; p = input+n*2; after = b2(f,p); after_at = p+2; p = after_at+after*2; count = b2(f,p); records = p+2 } else { count = b2(f,p+2); input = p+4; records = input+n*2 }
+        if n == 0 || n > 32 || before > 32 || after > 32 { return .None }
+        let _ = covered(f,t+b2(f,input),run[i].g) ?? return .None
+        let hit:Vec<u64> = [i]
+        let away:Vec<u64> = []
+        if !follows(q,r,run.view_of(),i,true,n-1,input+2,2,t,mut hit) || !follows(q,r,run.view_of(),i,false,before,before_at,2,t,mut away) || !follows(q,r,run.view_of(),hit[hit.len()-1],true,after,after_at,2,t,mut away) { return .None }
+        return nested(q,l,mut run,hit,records,count,per,depth,position,mut w)
+    }
+    let c = covered(f,t+b2(f,t+2),run[i].g) ?? return .None
+    let how = if form == 2 { 1u64 } else { 0 }
+    let d0 = if form == 2 { t+b2(f,t+4) } else { 0 }
+    let d1 = if form == 2 && chain { t+b2(f,t+6) } else { d0 }
+    let d2 = if form == 2 && chain { t+b2(f,t+8) } else { d0 }
+    let head = if form == 1 { t+4 } else if chain { t+10 } else { t+6 }
+    let pick = if form == 2 { class_of(f,if chain { d1 } else { d0 },run[i].g) } else { c }
+    if pick >= b2(f,head) || b2(f,head+2+pick*2) == 0 { return .None }
+    let s = t+b2(f,head+2+pick*2)
+    for k in 0..std.num.min<u64>(b2(f,s),512) {
+        if w.left == 0 { return .None }
+        w.left -= 1
+        let p = s+b2(f,s+2+k*2)
+        let before = 0u64
+        let before_at = 0u64
+        if chain { before = b2(f,p); before_at = p+2; p = before_at+before*2 }
+        let n = b2(f,p)
+        let count = 0u64
+        let input = 0u64
+        let after = 0u64
+        let after_at = 0u64
+        let records = 0u64
+        if n == 0 || n > 32 || before > 32 { continue }
+        if chain { input = p+2; p = input+(n-1)*2; after = b2(f,p); after_at = p+2; p = after_at+after*2; count = b2(f,p); records = p+2 } else { count = b2(f,p+2); input = p+4; records = input+(n-1)*2 }
+        if after > 32 { continue }
+        let hit:Vec<u64> = [i]
+        let away:Vec<u64> = []
+        if !follows(q,r,run.view_of(),i,true,n-1,input,how,d1,mut hit) || !follows(q,r,run.view_of(),i,false,before,before_at,how,d0,mut away) || !follows(q,r,run.view_of(),hit[hit.len()-1],true,after,after_at,how,d2,mut away) { continue }
+        return nested(q,l,mut run,hit,records,count,per,depth,position,mut w)
+    }
+    .None
+}
+
+priv fn nested(q:Font,l:Layout,mut run:Vec<Bit>,hit:Vec<u64>,records:u64,count:u64,per:bool,depth:u64,position:bool,mut w:Work) -> Option<u64> {
+    let f = q.raw.view_of()
+    let spots = hit.clone()
+    let end = hit[hit.len()-1]+1
+    for k in 0..std.num.min<u64>(count,32) {
+        let which = b2(f,records+k*4)
+        if which >= spots.len() { continue }
+        let old = run.len()
+        if change(q,l,mut run,b2(f,records+k*4+2),spots[which],per,depth+1,position,mut w) is .None { continue }
+        if run.len() == old { continue }
+        // Places after a change of length move with it.
+        if run.len() > old {
+            let more = run.len()-old
+            end += more
+            let next:Vec<u64> = []
+            for m in 0..spots.len() { if m <= which { next.push(spots[m]) } else { next.push(spots[m]+more) }; if m == which { for x in 1..more+1 { next.push(spots[m]+x) } } }
+            spots = move next
+        } else {
+            let less = old-run.len()
+            end = if end > less { end-less } else { 0 }
+            let next:Vec<u64> = []
+            for m in 0..spots.len() { if m <= which { next.push(spots[m]) } else if m > which+less { next.push(spots[m]-less) } }
+            spots = move next
+        }
+    }
+    .Some(std.num.max<u64>(end,hit[0]+1))
+}
+
+priv fn anchor(f:[u8],at:u64) -> (i64,i64) { (s2(f,at+2),s2(f,at+4)) }
+priv fn value(f:[u8],at:u64,form:u64,mut b:Bit) { let p = at; if form&1 != 0 { b.dx += s2(f,p); p += 2 }; if form&2 != 0 { b.dy += s2(f,p); p += 2 }; if form&4 != 0 { b.adv += s2(f,p) } }
+priv fn ones(v:u64) -> u64 { let n = 0u64; for i in 0u8..16 { n += (v>>i)&1 }; n }
+
+priv fn settle(q:Font,l:Layout,mut run:Vec<Bit>,r:Rule,sort:u64,t:u64,i:u64,per:bool,depth:u64,mut w:Work) -> Option<u64> {
+    let f = q.raw.view_of()
+    let form = b2(f,t)
+    if sort == 1 {
+        let c = covered(f,t+b2(f,t+2),run[i].g) ?? return .None
+        let v = b2(f,t+4)
+        let b = run[i]
+        value(f,if form == 1 { t+6 } else { t+8+c*ones(v)*2 },v,mut b)
+        run[i] = b
+        return .Some(i+1)
+    }
+    if sort == 2 {
+        let c = covered(f,t+b2(f,t+2),run[i].g) ?? return .None
+        let j = next(q,r,run.view_of(),i) ?? return .None
+        let v1 = b2(f,t+4)
+        let v2 = b2(f,t+6)
+        let size = (ones(v1)+ones(v2))*2
+        let rec = 0u64
+        if form == 1 {
+            if c >= b2(f,t+8) { return .None }
+            let s = t+b2(f,t+10+c*2)
+            let lo = 0u64
+            let hi = b2(f,s)
+            while lo < hi { let m = (lo+hi)/2; let p = s+2+m*(size+2); let g = b2(f,p); if g == run[j].g { rec = p+2; break }; if g < run[j].g { lo = m+1 } else { hi = m } }
+            if rec == 0 { return .None }
+        } else {
+            let a = class_of(f,t+b2(f,t+8),run[i].g)
+            let b = class_of(f,t+b2(f,t+10),run[j].g)
+            if a >= b2(f,t+12) || b >= b2(f,t+14) { return .None }
+            rec = t+16+(a*b2(f,t+14)+b)*size
+        }
+        let x = run[i]
+        let y = run[j]
+        value(f,rec,v1,mut x)
+        value(f,rec+ones(v1)*2,v2,mut y)
+        run[i] = x
+        run[j] = y
+        return .Some(if v2 != 0 { j+1 } else { j })
+    }
+    if sort == 4 || sort == 5 || sort == 6 {
+        let c = covered(f,t+b2(f,t+2),run[i].g) ?? return .None
+        // Find what this mark sits on: a letter, or another mark.
+        let j = i
+        if sort == 6 {
+            j = prior(q,r,run.view_of(),i) ?? return .None
+            if q.classes != 0 && class_of(f,q.classes,run[j].g) != 3 { return .None }
+            let same = run[i].liga == run[j].liga
+            if same { if run[i].liga != 0 && run[i].part != run[j].part { return .None } } else if (run[i].liga != 0 && run[i].part == 0) || (run[j].liga != 0 && run[j].part == 0) {} else { return .None }
+        } else {
+            while true { if j == 0 { return .None }; j -= 1; if q.classes == 0 || class_of(f,q.classes,run[j].g) != 3 { break } }
+        }
+        let d = covered(f,t+b2(f,t+4),run[j].g) ?? return .None
+        let classes = b2(f,t+6)
+        let marks = t+b2(f,t+8)
+        let bases = t+b2(f,t+10)
+        let kind = b2(f,marks+2+c*4)
+        let mine = anchor(f,marks+b2(f,marks+2+c*4+2))
+        if kind >= classes || d >= b2(f,bases) { return .None }
+        let place = 0u64
+        if sort == 5 {
+            let s = bases+b2(f,bases+2+d*2)
+            let parts = b2(f,s)
+            if parts == 0 { return .None }
+            let k = if run[i].liga != 0 && run[i].liga == run[j].liga && run[i].part > 0 { std.num.min<u64>(run[i].part.to_u64(),parts) } else { parts }
+            let o = b2(f,s+2+((k-1)*classes+kind)*2)
+            if o == 0 { return .None }
+            place = s+o
+        } else { let o = b2(f,bases+2+(d*classes+kind)*2); if o == 0 { return .None }; place = bases+o }
+        let theirs = anchor(f,place)
+        run[i].dx = theirs.0-mine.0
+        run[i].dy = theirs.1-mine.1
+        run[i].base = i-j
+        return .Some(i+1)
+    }
+    if sort == 7 || sort == 8 { return context(q,l,mut run,r,sort == 8,t,i,per,depth,true,mut w) }
+    .None
+}
+
+const ALL:u32 = 1
+
+/// Lookups for some features at once, in the font's own order.
+priv fn stage(q:Font,l:Layout,script:Script,wanted:[(str,u32)],mut run:Vec<Bit>,per:bool,position:bool,mut w:Work) {
+    let tags = if script == .Arabic { [name("arab"),name("DFLT")] } else if script == .Devanagari { [name("dev2"),name("deva")] } else { [name("latn"),name("DFLT")] }
+    let who = 0u32
+    for t in tags { for k in l.features { if who == 0 && k.0 == t { who = t } } }
+    if who == 0 { for k in l.features { if k.0 == name("DFLT") { who = k.0 } } }
+    let list:Vec<(u64,u32)> = []
+    for k in l.features { if k.0 != who { continue }; for x in wanted { if name(x.0) == k.1 { for id in k.2 { list.push((id,x.1)) } } } }
+    list.sort()
+    let i = 0u64
+    while i < list.len() {
+        let id = list[i].0
+        let mask = 0u32
+        while i < list.len() && list[i].0 == id { mask = mask|list[i].1; i += 1 }
+        let at = 0u64
+        while at < run.len() {
+            if run[at].mask&mask == 0 { at += 1; continue }
+            let go = change(q,l,mut run,id,at,per,0,position,mut w) ?? at+1
+            at = std.num.max<u64>(go,at+1)
+        }
+    }
+}
+/// Would a feature change these glyphs on their own?
+priv fn would(q:Font,what:str,glyphs:[u64]) -> bool {
+    let run:Vec<Bit> = []
+    for g in glyphs { run.push(.{g:g,code:0,cluster:0,mask:ALL,syllable:0,sort:0,place:0}) }
+    let w = Work {left:2000,liga:0}
+    let n = run.len()
+    for k in q.gsub.features { if (k.0 != name("dev2")) || k.1 != name(what) { continue }; for id in k.2 { if change(q,q.gsub,mut run,id,0,false,0,false,mut w) is .Some(_) { if run.len() < n || n == 1 { return true } } } }
+    false
+}
+
+/// Shape one run of one script and direction. Text is in reading order, and
+/// the result runs from left to right.
+pub fn shape(q:Font,text:[(u32,u64)],script:Script,rtl:bool) -> Vec<Placed> {
+    let run:Vec<Bit> = []
+    for c in text { run.push(.{g:glyph(q,c.0),code:c.0,cluster:c.1,mask:ALL,syllable:0,sort:0,place:0}) }
+    let w = Work {left:20000+text.len()*4000,liga:0}
+    if script == .Arabic { arabic(q,mut run,mut w) }
+    else if script == .Devanagari { devanagari(q,mut run,mut w) }
+    else { stage(q,q.gsub,script,[("ccmp",ALL),("locl",ALL),("rlig",ALL),("calt",ALL),("clig",ALL),("liga",ALL),("rclt",ALL)],mut run,false,false,mut w) }
+    for i in 0..run.len() { run[i].adv = advance(q,run[i].g) }
+    let features:Vec<(str,u32)> = [("mark",ALL),("mkmk",ALL),("kern",ALL),("curs",ALL),("dist",ALL),("abvm",ALL),("blwm",ALL)]
+    stage(q,q.gpos,script,features.view_of(),mut run,false,true,mut w)
+    let f = q.raw.view_of()
+    if script != .Devanagari && q.classes != 0 { for i in 0..run.len() { if class_of(f,q.classes,run[i].g) == 3 { run[i].adv = 0 } } }
+    let out:Vec<Placed> = []
+    for i in 0..run.len() {
+        let dx = run[i].dx
+        let dy = run[i].dy
+        // A mark's place counts from what carries it, however far back.
+        let at = i
+        for _ in 0u64..16 {
+            if run[at].base == 0 { break }
+            let j = at-run[at].base
+            if rtl { for k in j+1..at+1 { dx += run[k].adv } } else { for k in j..at { dx -= run[k].adv } }
+            at = j
+            dx += run[at].dx
+            dy += run[at].dy
+        }
+        let c = run[i].code
+        // Joiners did their work and leave nothing behind.
+        if (c >= 0x200b && c <= 0x200f || c == 0x2060 || c == 0xfeff) && !run[i].joined { out.push(.{g:0xffff,cluster:run[i].cluster,dx:0,dy:0,adv:0}) } else { out.push(.{g:run[i].g,cluster:run[i].cluster,dx:dx,dy:dy,adv:run[i].adv}) }
+    }
+    if rtl { let back:Vec<Placed> = []; for i in 0..out.len() { back.push(out[out.len()-1-i]) }; return back }
+    out
+}
+
+// ---- Arabic
+
+/// 0 none, 1 both sides, 2 only the letter before it, 3 passes joining on,
+/// 4 joins both without being a letter.
+priv fn joins(c:u32) -> u64 {
+    if (c >= 0x610 && c <= 0x61a) || (c >= 0x64b && c <= 0x65f) || c == 0x670 || (c >= 0x6d6 && c <= 0x6dc) || (c >= 0x6df && c <= 0x6e4) || c == 0x6e7 || c == 0x6e8 || (c >= 0x6ea && c <= 0x6ed) { return 3 }
+    if c == 0x640 || c == 0x200d { return 4 }
+    if (c >= 0x622 && c <= 0x625) || c == 0x627 || c == 0x629 || (c >= 0x62f && c <= 0x632) || c == 0x648 || (c >= 0x671 && c <= 0x673) || (c >= 0x675 && c <= 0x677) || (c >= 0x688 && c <= 0x699) || c == 0x6c0 || (c >= 0x6c3 && c <= 0x6cb) || c == 0x6cd || c == 0x6cf || c == 0x6d2 || c == 0x6d3 || c == 0x6d5 || c == 0x6ee || c == 0x6ef { return 2 }
+    if c == 0x620 || c == 0x626 || c == 0x628 || (c >= 0x62a && c <= 0x62e) || (c >= 0x633 && c <= 0x63f) || (c >= 0x641 && c <= 0x647) || c == 0x649 || c == 0x64a || c == 0x66e || c == 0x66f || (c >= 0x678 && c <= 0x687) || (c >= 0x69a && c <= 0x6bf) || c == 0x6c1 || c == 0x6c2 || c == 0x6cc || c == 0x6ce || c == 0x6d0 || c == 0x6d1 || (c >= 0x6fa && c <= 0x6fc) || c == 0x6ff { return 1 }
+    0
+}
+/// Doubling comes before a vowel mark, whichever was typed first.
+priv fn rank(c:u32) -> u64 {
+    if c == 0x651 { return 27 }
+    if c >= 0x64b && c <= 0x650 { return (c-0x64b+28).to_u64() }
+    if c == 0x652 { return 34 }
+    if c == 0x670 { return 35 }
+    if c == 0x655 || c == 0x656 || c == 0x65c || c == 0x65f || c == 0x6e3 || c == 0x6ea || c == 0x6ed { return 220 }
+    if joins(c) == 3 { 230 } else { 0 }
+}
+priv fn arabic(q:Font,mut run:Vec<Bit>,mut w:Work) {
+    for i in 1..std.num.max<u64>(run.len(),1) { let k = i; while k > 0 && rank(run[k].code) != 0 && rank(run[k-1].code) > rank(run[k].code) { let t = run[k]; let c = std.num.min<u64>(t.cluster,run[k-1].cluster); run[k] = run[k-1]; run[k-1] = t; run[k].cluster = c; run[k-1].cluster = c; k -= 1 } }
+    let before = run.len()
+    let form:Vec<u64> = Vec.filled<u64>(run.len(),0)
+    for i in 0..run.len() {
+        let j = joins(run[i].code)
+        if j == 3 { continue }
+        let linked = before < run.len() && j != 0 && (joins(run[before].code) == 1 || joins(run[before].code) == 4)
+        // 1 alone, 2 last, 3 middle, 4 first.
+        form[i] = if j == 0 { 0 } else if linked { 2 } else { 1 }
+        if linked && form[before] != 0 { form[before] = if form[before] == 2 { 3 } else { 4 } }
+        before = i
+    }
+    for i in 0..run.len() { if form[i] > 0 { run[i].mask = run[i].mask|(1u32<<form[i].to_u8()) } }
+    stage(q,q.gsub,.Arabic,[("ccmp",ALL),("locl",ALL)],mut run,false,false,mut w)
+    for (x,m) in [("isol",2u32),("fina",4),("medi",8),("init",16)] { stage(q,q.gsub,.Arabic,[(x.clone(),m)],mut run,false,false,mut w) }
+    stage(q,q.gsub,.Arabic,[("rlig",ALL)],mut run,false,false,mut w)
+    stage(q,q.gsub,.Arabic,[("calt",ALL)],mut run,false,false,mut w)
+    stage(q,q.gsub,.Arabic,[("liga",ALL),("clig",ALL),("rclt",ALL)],mut run,false,false,mut w)
+    stage(q,q.gsub,.Arabic,[("mset",ALL)],mut run,false,false,mut w)
+}
+
+// ---- Devanagari
+
+/// Letters: 1 consonant, 2 ra, 3 vowel, 4 nukta, 5 halant, 6 non-joiner,
+/// 7 joiner, 8 vowel sign, 9 other signs, 10 accents, 11 placeholders.
+priv fn letter(c:u32) -> u8 {
+    if c == 0x930 { return 2 }
+    if (c >= 0x915 && c <= 0x939) || (c >= 0x958 && c <= 0x95f) || (c >= 0x978 && c <= 0x97f) { return 1 }
+    if (c >= 0x904 && c <= 0x914) || c == 0x960 || c == 0x961 || (c >= 0x972 && c <= 0x977) { return 3 }
+    if c == 0x93c { return 4 }
+    if c == 0x94d { return 5 }
+    if c == 0x200c { return 6 }
+    if c == 0x200d { return 7 }
+    if c == 0x93a || c == 0x93b || (c >= 0x93e && c <= 0x94c) || c == 0x94e || c == 0x94f || (c >= 0x955 && c <= 0x957) || c == 0x962 || c == 0x963 { return 8 }
+    if c >= 0x900 && c <= 0x903 { return 9 }
+    if c >= 0x951 && c <= 0x954 { return 10 }
+    if c == 0x25cc || c == 0xa0 { return 11 }
+    0
+}
+const REPH:u8 = 1
+const PRE_SIGN:u8 = 2
+const PRE:u8 = 3
+const BASE:u8 = 4
+const BELOW:u8 = 8
+const AFTER:u8 = 9
+const POST:u8 = 11
+const LAST:u8 = 14
+priv fn is_letter(s:u8) -> bool { s == 1 || s == 2 || s == 3 || s == 11 }
+
+/// Where a syllable that starts here ends.
+priv fn syllable(run:[Bit],i:u64) -> u64 {
+    let n = run.len()
+    let at = i
+    if !is_letter(run[i].sort) { return i+1 }
+    while true {
+        // A letter with its nukta, then a halant joins the next letter.
+        at += 1
+        if kind(run,at) == 7 { at += 1 }
+        while kind(run,at) == 4 { at += 1 }
+        let h = at
+        if kind(run,h) == 6 || kind(run,h) == 7 { h += 1 }
+        if kind(run,h) != 5 { break }
+        h += 1
+        if kind(run,h) == 7 { h += 1; if kind(run,h) == 4 { h += 1 } }
+        // A non-joiner ends the syllable.
+        else if kind(run,h) == 6 { at = h+1; break }
+        let k = kind(run,h)
+        if k == 1 || k == 2 || k == 11 || k == 3 { at = h; continue }
+        at = h
+        break
+    }
+    for _ in 0u64..4 {
+        let m = at
+        while kind(run,m) == 6 || kind(run,m) == 7 { m += 1 }
+        if kind(run,m) != 8 { break }
+        m += 1
+        if kind(run,m) == 4 { m += 1 }
+        if kind(run,m) == 5 { m += 1 }
+        at = m
+    }
+    let m = at
+    if kind(run,m) == 6 || kind(run,m) == 7 { m += 1 }
+    if kind(run,m) == 9 { m += 1; if kind(run,m) == 9 { m += 1 }; if kind(run,m) == 6 { m += 1 }; at = m }
+    while kind(run,at) == 10 { at += 1 }
+    std.num.min<u64>(at,n)
+}
+priv fn kind(run:[Bit],k:u64) -> u8 { if k < run.len() { run[k].sort } else { 0 } }
+
+const M_RPHF:u32 = 2
+const M_HALF:u32 = 4
+const M_BELOW:u32 = 8
+const M_AFTER:u32 = 16
+
+priv fn devanagari(q:Font,mut run:Vec<Bit>,mut w:Work) {
+    // Composed letters with a dot come apart, so the font sees both parts.
+    let out:Vec<Bit> = []
+    let dotted:[u32;8] = [0x915,0x916,0x917,0x91c,0x921,0x922,0x92b,0x92f]
+    for b in run {
+        // Three letters are their own characters once dotted.
+        if b.code == 0x93c && !out.is_empty() {
+            let v = out[out.len()-1]
+            if (v.code == 0x928 || v.code == 0x930 || v.code == 0x933) && glyph(q,v.code+1) != 0 { v.code += 1; v.g = glyph(q,v.code); out[out.len()-1] = v; continue }
+        }
+        if b.code >= 0x958 && b.code <= 0x95f { let v = b; v.code = dotted[(b.code-0x958).to_u64()]; v.g = glyph(q,v.code); out.push(v); v.code = 0x93c; v.g = glyph(q,0x93c); out.push(v) } else { out.push(b) }
+    }
+    run = move out
+    for i in 0..run.len() { run[i].sort = letter(run[i].code) }
+    let at = 0u64
+    let id = 1u32
+    while at < run.len() { let e = syllable(run.view_of(),at); for k in at..e { run[k].syllable = id }; id += 1; at = e }
+    stage(q,q.gsub,.Devanagari,[("locl",ALL),("ccmp",ALL)],mut run,true,false,mut w)
+    let halant = glyph(q,0x94d)
+    at = 0
+    while at < run.len() { let e = at; while e < run.len() && run[e].syllable == run[at].syllable { e += 1 }; arrange(q,mut run,at,e,halant); at = e }
+    for (x,m) in [("nukt",ALL),("akhn",ALL),("rphf",M_RPHF),("rkrf",ALL),("blwf",M_BELOW),("abvf",M_AFTER),("half",M_HALF),("pstf",M_AFTER),("vatu",ALL),("cjct",ALL)] { stage(q,q.gsub,.Devanagari,[(x.clone(),m)],mut run,true,false,mut w) }
+    at = 0
+    while at < run.len() { let e = at; while e < run.len() && run[e].syllable == run[at].syllable { e += 1 }; finish(mut run,at,e); at = e }
+    stage(q,q.gsub,.Devanagari,[("pres",ALL),("abvs",ALL),("blws",ALL),("psts",ALL),("haln",ALL)],mut run,true,false,mut w)
+    stage(q,q.gsub,.Devanagari,[("calt",ALL),("clig",ALL),("rlig",ALL),("rclt",ALL)],mut run,false,false,mut w)
+}
+
+/// Find the main letter, then put signs and half letters round it.
+priv fn arrange(q:Font,mut run:Vec<Bit>,start:u64,end:u64,halant:u64) {
+    if !is_letter(run[start].sort) { return }
+    let base = end
+    let limit = start
+    let reph = false
+    if start+3 <= end && run[start].sort == 2 && run[start+1].sort == 5 && run[start+2].sort != 6 && run[start+2].sort != 7 && would(q,"rphf",[run[start].g,run[start+1].g]) {
+        limit = start+2
+        while limit < end && (run[limit].sort == 6 || run[limit].sort == 7) { limit += 1 }
+        base = start
+        reph = true
+    }
+    for i in start..end {
+        let s = run[i].sort
+        run[i].place = if s == 1 || s == 2 { let below = would(q,"blwf",[halant,run[i].g]) || would(q,"blwf",[run[i].g,halant]) || would(q,"vatu",[halant,run[i].g]) || would(q,"vatu",[run[i].g,halant]); if below { BELOW } else if would(q,"pstf",[halant,run[i].g]) { POST } else { BASE } } else if s == 3 || s == 11 { BASE } else if s == 8 { if run[i].code == 0x93f || run[i].code == 0x94e { PRE_SIGN } else { AFTER } } else if s == 9 || s == 10 { LAST } else { 0 }
+    }
+    let i = end
+    let seen = false
+    while i > limit {
+        i -= 1
+        if is_letter(run[i].sort) {
+            if run[i].place != BELOW && (run[i].place != POST || seen) { base = i; break }
+            if run[i].place == BELOW { seen = true }
+            base = i
+        } else if start < i && run[i].sort == 7 && run[i-1].sort == 5 { break }
+    }
+    if reph && base == start && limit-base <= 2 { reph = false }
+    for k in start..base { run[k].place = std.num.min<u8>(PRE,run[k].place) }
+    if base < end { run[base].place = BASE }
+    if reph { run[start].place = REPH }
+    // Small signs stay with what they follow.
+    let last = 0u8
+    for k in start..end {
+        let s = run[k].sort
+        if s == 4 || s == 5 || s == 6 || s == 7 {
+            run[k].place = last
+            if s == 5 && last == PRE_SIGN { let j = k; while j > start { j -= 1; if run[j].place != PRE_SIGN { run[k].place = run[j].place; break } } }
+        } else if run[k].place != LAST { last = run[k].place }
+    }
+    let tail = base
+    for k in base+1..end {
+        if is_letter(run[k].sort) { for j in tail+1..k { if run[j].place < LAST { run[j].place = run[k].place } }; tail = k } else if run[k].sort == 8 { tail = k }
+    }
+    // Put them in order without swapping equals.
+    for k in start+1..end { let j = k; while j > start && run[j-1].place > run[j].place { let t = run[j]; run[j] = run[j-1]; run[j-1] = t; j -= 1 } }
+    base = end
+    for k in start..end { if run[k].place == BASE && base == end { base = k } }
+    for k in start..end {
+        if run[k].place == REPH { run[k].mask = run[k].mask|M_RPHF }
+        else if k < base { run[k].mask = run[k].mask|M_HALF|M_BELOW }
+        else if k > base { run[k].mask = run[k].mask|M_BELOW|M_AFTER }
+    }
+    // A non-joiner after a halant asks to see it, so no half form.
+    for k in start+1..end {
+        if run[k].sort != 6 { continue }
+        let j = k
+        while j > start { j -= 1; run[j].mask = run[j].mask&(0xffffffff-M_HALF); if is_letter(run[j].sort) { break } }
+    }
+}
+
+priv fn shift(mut run:Vec<Bit>,a:u64,b:u64) { let t = run[a]; let low = t.cluster; for k in a..b { run[k] = run[k+1] }; run[b] = t; for k in a..b+1 { low = std.num.min<u64>(low,run[k].cluster) }; for k in a..b+1 { run[k].cluster = low } }
+priv fn stop(b:Bit) -> bool { b.sort == 5 && !b.joined }
+
+/// After half letters have formed, signs before the letter and the raised
+/// ra move to their final places.
+priv fn finish(mut run:Vec<Bit>,start:u64,end:u64) {
+    if start >= end || run[start].syllable == 0 { return }
+    let base = start
+    while base < end && run[base].place < BASE { base += 1 }
+    if base < end && start < base && run[base].place > BASE { base -= 1 }
+    if base == end && start < base && run[base-1].sort == 7 { base -= 1 }
+    if base < end { while start < base && (run[base].sort == 4 || run[base].sort == 5) && !run[base].joined { base -= 1 } }
+    if start+1 < end && start < base {
+        let to = if base == end { if base >= start+2 { base-2 } else { start } } else { base-1 }
+        // Stop after a visible halant, but not after one that a joiner hides.
+        while to > start && (!(run[to].sort == 8 || run[to].sort == 5) || (stop(run[to]) && run[to].place != PRE_SIGN && to+1 < end && run[to+1].sort == 7)) { to -= 1 }
+        if !stop(run[to]) || run[to].place == PRE_SIGN { to = start }
+        if start < to && run[to].place != PRE_SIGN {
+            let i = to
+            while i > start { if run[i-1].place == PRE_SIGN { if i-1 < base && base <= to { base -= 1 }; shift(mut run,i-1,to); to -= 1 }; i -= 1 }
+        } else {
+            for i in start..base { if run[i].place == PRE_SIGN { let low = run[i].cluster; let e = std.num.min<u64>(end,base+1); for k in i..e { low = std.num.min<u64>(low,run[k].cluster) }; for k in i..e { run[k].cluster = low }; break } }
+        }
+    }
+    if start+1 < end && run[start].place == REPH && run[start].joined && !run[start].split {
+        let to = start+1
+        while to < base && !stop(run[to]) { to += 1 }
+        if to < base { if to+1 < base && (run[to+1].sort == 6 || run[to+1].sort == 7) { to += 1 } }
+        else {
+            to = end-1
+            while to > start && run[to].place == LAST { to -= 1 }
+            if stop(run[to]) { for k in base+1..to { if run[k].sort == 8 { to -= 1 } } }
+        }
+        shift(mut run,start,to)
+    }
+}
