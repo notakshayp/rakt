@@ -11,7 +11,7 @@ const CALM:f64 = 0.03
 /// rolling on a flat floor without it.
 const ROLL:f64 = 1.5
 
-@derive(Copy)
+@derive(Copy,std.Json)
 priv struct Grip { key:u64, at:V, normal:f64, side:f64, along:f64 }
 
 @derive(Copy)
@@ -40,6 +40,7 @@ priv struct Touch {
 priv fn movable(b:Body) -> bool { b.inverse_mass > 0.0 }
 
 priv fn crowded(w:World) -> bool {
+    if !w.links.is_empty() { return true }
     let n = 0u64
     for b in w.bodies {
         if b.trigger { return true }
@@ -184,6 +185,21 @@ priv fn touches(mut w:World,dt:f64) -> Vec<Touch> {
     found
 }
 
+/// Joined bodies overlap at their pivot, so they do not collide by default.
+priv fn unlinked(w:World,move found:Vec<Touch>) -> Vec<Touch> {
+    let skip = Set.new<u64>()
+    for h in w.links {
+        if h.link.collide { continue }
+        let i = find(w,h.link.a) ?? continue
+        let k = find(w,h.link.b) ?? continue
+        skip.insert(i*4294967296+k)
+        skip.insert(k*4294967296+i)
+    }
+    let keep:Vec<Touch> = []
+    for t in found { if t.trigger || !skip.contains(t.a*4294967296+t.b) { keep.push(t) } }
+    keep
+}
+
 /// Wake a whole sleeping island when a neighbour moves or support is lost.
 priv fn rouse(mut w:World,found:[Touch]) {
     let links:Vec<u64> = []
@@ -195,6 +211,20 @@ priv fn rouse(mut w:World,found:[Touch]) {
         if t.gap <= REACH { held[t.a] = true; held[t.b] = true }
         if w.bodies[t.a].asleep && w.bodies[t.b].asleep { join(mut links,t.a,t.b) }
     }
+    for h in w.links {
+        let i = find(w,h.link.a) ?? continue
+        let k = find(w,h.link.b) ?? continue
+        held[i] = true
+        held[k] = true
+        let p = w.bodies[i]
+        let q = w.bodies[k]
+        if p.asleep && q.asleep { join(mut links,i,k); continue }
+        // A partner that moves or was just woken keeps its island awake.
+        let fast = length(sub(p.velocity,q.velocity)) > CALM*2.0 || length(sub(p.spin,q.spin)) > CALM*2.0
+        if p.asleep && (fast || (movable(q) && q.quiet == 0)) { wake[i] = true }
+        if q.asleep && (fast || (movable(p) && p.quiet == 0)) { wake[k] = true }
+    }
+    for i in 0..w.bodies.len() { if w.bodies[i].asleep && wake[i] { wake[root(mut links,i)] = true } }
     for i in 0..w.bodies.len() { if w.bodies[i].asleep && !held[i] { wake[root(mut links,i)] = true } }
     for t in found {
         if t.trigger { continue }
@@ -265,6 +295,7 @@ priv fn crowd(mut w:World,dt:f64,gravity:V) {
     }
     if !active { return }
     let found = touches(mut w,dt)
+    if !w.links.is_empty() { found = unlinked(w,move found) }
     rouse(mut w,found.view_of())
     for i in 0..w.bodies.len() {
         let b = w.bodies[i]
@@ -310,11 +341,15 @@ priv fn crowd(mut w:World,dt:f64,gravity:V) {
         }
         live.push(next)
     }
+    let bars = link_rows(mut w,inertia.view_of(),dt)
     for t in live {
         exchange(mut w,inertia.view_of(),t,add(mul(t.normal,t.push),add(mul(t.side,t.drag_side),mul(t.along,t.drag_along))))
     }
-    for _ in 0..ROUNDS {
+    // A load that strikes something pulls against its cable. Too few passes
+    // leave a small energy gain in that step.
+    for _ in 0..(if w.links.is_empty() { ROUNDS } else { ROUNDS*2 }) {
         w.cost.iterations += 1
+        solve_rows(mut w,inertia.view_of(),mut bars,w.cost.iterations%2 == 0)
         // Alternate direction so a tall stack does not favour either end.
         for v in 0..live.len() {
             let i = if w.cost.iterations%2 == 0 { v } else { live.len()-1-v }
@@ -339,7 +374,9 @@ priv fn crowd(mut w:World,dt:f64,gravity:V) {
     }
     let start = w.bodies.clone()
     integrate(mut w,dt)
+    settle_links(mut w,bars.view_of(),dt)
     for pass in 0u64..4 {
+        seat_links(mut w,inertia.view_of(),dt,pass%2 == 1)
         for t in live {
             let a = w.bodies[t.a]
             let b = w.bodies[t.b]
@@ -390,6 +427,13 @@ priv fn rest(mut w:World,live:[Touch],dt:f64) {
         held[t.b] = true
         if mass(w.bodies[t.a]) > 0.0 && mass(w.bodies[t.b]) > 0.0 { join(mut links,t.a,t.b) }
     }
+    for h in w.links {
+        let i = find(w,h.link.a) ?? continue
+        let k = find(w,h.link.b) ?? continue
+        held[i] = true
+        held[k] = true
+        if mass(w.bodies[i]) > 0.0 && mass(w.bodies[k]) > 0.0 { join(mut links,i,k) }
+    }
     for i in 0..w.bodies.len() {
         let b = w.bodies[i]
         if mass(b) == 0.0 { continue }
@@ -400,10 +444,37 @@ priv fn rest(mut w:World,live:[Touch],dt:f64) {
         let k = root(mut links,i)
         calm[k] = std.num.min(calm[k],w.bodies[i].quiet)
     }
+    let needed = std.f64.round(0.5/dt).to_u64()
     for i in 0..w.bodies.len() {
-        if mass(w.bodies[i]) == 0.0 || calm[root(mut links,i)] < 60 { continue }
+        if mass(w.bodies[i]) == 0.0 || calm[root(mut links,i)] < needed { continue }
         w.bodies[i].asleep = true
         w.bodies[i].velocity = .{}
         w.bodies[i].spin = .{}
     }
+}
+
+/// Report one tick when it took several substeps. Impulses add up. Points come
+/// from the last substep in which a pair touched.
+priv fn merge_events(list:[Contact],marks:[u64]) -> Vec<Contact> {
+    let out:Vec<Contact> = []
+    for m in 0..marks.len() {
+        let end = if m+1 < marks.len() { marks[m+1] } else { list.len() }
+        let next:Vec<Contact> = []
+        for i in marks[m]..end { next.push(list[i]) }
+        for old in out {
+            let found = false
+            for k in 0..next.len() {
+                let c = next[k]
+                if c.body != old.body || c.other != old.other || c.trigger != old.trigger { continue }
+                found = true
+                c.impulse += old.impulse
+                c.penetration = std.num.max(c.penetration,old.penetration)
+                next[k] = c
+                break
+            }
+            if !found { next.push(old) }
+        }
+        out = move next
+    }
+    out
 }
