@@ -1,0 +1,641 @@
+namespace rakt.earth
+
+/// Smooth ground you can dig, tunnel and pile up. Each cell corner stores the
+/// distance to the surface in millimetres, negative inside the ground, and a
+/// material. Chunks are 16 cells on a side and exist only where needed.
+const SIDE:u64 = 16
+/// Corners stored along one side, with one before and two after the chunk so
+/// that neighbours build the same edge.
+const WIDE:u64 = 19
+const CLAMP:i64 = 32000
+
+@derive(Copy,Eq,Ord,std.Json)
+pub struct Spot { pub x:i64, pub y:i64, pub z:i64 }
+
+/// The untouched ground. Height is in metres at a world position.
+pub struct Land { pub cell:f64, pub columns:u64, pub rows:u64, pub spacing:f64, pub x:f64, pub z:f64, pub heights:Vec<f64>, pub soil:u8 = 1, pub rock:u8 = 2, pub soil_m:f64 = 1.2 }
+
+/// Corners a player has changed in one chunk, by position in the chunk.
+@derive(std.Default)
+priv struct Edit { at:Vec<u32> = [], distance:Vec<i64> = [], stuff:Vec<u8> = [], revision:u64 = 0 }
+
+pub struct Earth { land:Land, edits:std.Map<(i64,i64,i64),u64>, list:Vec<Edit>, homes:Vec<Spot>, revision:u64 = 0 }
+
+@derive(Copy,Eq,std.Json)
+pub enum Tool { Dig, Fill, Paint }
+@derive(Copy,std.Json)
+pub struct Stroke { pub from:rakt.spatial.Point, pub to:rakt.spatial.Point, pub radius:f64, pub tool:Tool, pub stuff:u8 = 1 }
+
+priv fn finite(p:rakt.spatial.Point) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z) && rakt.spatial.dot(p,p) < 1.0e10 }
+
+pub fn open(move land:Land) -> Option<Earth> {
+    if !(land.cell >= 0.05) || !(land.cell <= 10.0) || land.columns < 2 || land.rows < 2 || land.heights.len() != land.columns*land.rows || !(land.spacing > 0.0) || !std.f64.is_finite(land.x) || !std.f64.is_finite(land.z) || !(land.soil_m >= 0.0) { return .None }
+    for h in land.heights { if !std.f64.is_finite(h) || std.f64.abs(h) > 100000.0 { return .None } }
+    .Some(.{land:move land,edits:std.Map.new(),list:[],homes:[]})
+}
+pub fn revision(e:Earth) -> u64 { e.revision }
+pub fn chunk_of(e:Earth,p:rakt.spatial.Point) -> Spot { let s = e.land.cell*SIDE.to_f64(); .{x:std.f64.floor(p.x/s).to_i64(),y:std.f64.floor(p.y/s).to_i64(),z:std.f64.floor(p.z/s).to_i64()} }
+
+/// Original ground height, blended between the given points.
+pub fn untouched(e:Earth,x:f64,z:f64) -> f64 {
+    let l = e.land
+    let u = std.num.clamp<f64>((x-l.x)/l.spacing,0.0,(l.columns-1).to_f64()-0.000001)
+    let v = std.num.clamp<f64>((z-l.z)/l.spacing,0.0,(l.rows-1).to_f64()-0.000001)
+    let i = u.to_u64()
+    let j = v.to_u64()
+    let a = u-i.to_f64()
+    let b = v-j.to_f64()
+    let p = l.heights[j*l.columns+i]
+    let q = l.heights[j*l.columns+i+1]
+    let r = l.heights[(j+1)*l.columns+i]
+    let s = l.heights[(j+1)*l.columns+i+1]
+    p+(q-p)*a+(r-p)*b+(p-q-r+s)*a*b
+}
+
+/// Whole millimetres, never zero. A corner exactly on the surface would make
+/// points of different cells fall together.
+priv fn mm(x:f64) -> i64 {
+    let v = std.num.clamp<f64>(std.f64.round(x*1000.0),-CLAMP.to_f64(),CLAMP.to_f64()).to_i64()
+    if v == 0 { 1 } else { v }
+}
+
+@derive(Copy)
+priv struct Corner { d:i64, stuff:u8 }
+
+/// What nature put at a corner. Height differences are close to distances on
+/// gentle slopes, which is all the mesher needs.
+priv fn nature(e:Earth,h:f64,y:f64) -> Corner { .{d:mm((y-h)*0.8),stuff:if y > h-e.land.soil_m { e.land.soil } else { e.land.rock }} }
+
+priv fn floor_div(a:i64,b:i64) -> i64 { let q = a/b; if a%b != 0 && (a < 0) != (b < 0) { q-1 } else { q } }
+
+priv fn find(q:Edit,at:u32) -> Option<u64> {
+    let lo = 0u64
+    let hi = q.at.len()
+    while lo < hi { let m = (lo+hi)/2; if q.at[m] < at { lo = m+1 } else { hi = m } }
+    if lo < q.at.len() && q.at[lo] == at { .Some(lo) } else { .None }
+}
+
+/// One corner by world cell index.
+priv fn corner(e:Earth,x:i64,y:i64,z:i64) -> Corner {
+    let s = SIDE.to_i64()
+    let c = (floor_div(x,s),floor_div(y,s),floor_div(z,s))
+    if e.edits.contains(c) {
+        let k = e.edits.get(c) ?? 0
+        let at = (((z-c.2*s)*s+y-c.1*s)*s+x-c.0*s).to_u32()
+        if find(e.list[k],at) is .Some(m) { return .{d:e.list[k].distance[m],stuff:e.list[k].stuff[m]} }
+    }
+    let g = e.land.cell
+    nature(e,untouched(e,x.to_f64()*g,z.to_f64()*g),y.to_f64()*g)
+}
+
+/// Signed distance and material near a point, in metres. Negative is ground.
+@derive(Copy,std.Json)
+pub struct Sample { pub distance:f64, pub stuff:u8 }
+pub fn sample(e:Earth,p:rakt.spatial.Point) -> Option<Sample> {
+    if !finite(p) { return .None }
+    let g = e.land.cell
+    let x = std.f64.floor(p.x/g)
+    let y = std.f64.floor(p.y/g)
+    let z = std.f64.floor(p.z/g)
+    let sum = 0.0
+    let best = -1.0
+    let stuff:u8 = 0
+    for k in 0u64..8 {
+        let c = corner(e,x.to_i64()+(k&1).to_i64(),y.to_i64()+((k>>1)&1).to_i64(),z.to_i64()+(k>>2).to_i64())
+        let w = (if k&1 == 0 { 1.0-(p.x/g-x) } else { p.x/g-x })*(if k&2 == 0 { 1.0-(p.y/g-y) } else { p.y/g-y })*(if k&4 == 0 { 1.0-(p.z/g-z) } else { p.z/g-z })
+        sum += c.d.to_f64()*0.001*w
+        if c.d < 0 && w > best { best = w; stuff = c.stuff }
+    }
+    .Some(.{distance:sum,stuff:stuff})
+}
+
+/// Corners that a stroke changed, as a box of cell numbers.
+@derive(Copy,std.Json)
+pub struct Change { pub revision:u64, pub low:Spot, pub high:Spot, pub corners:u64 }
+
+/// Must this piece be built again after a change? Joins count too.
+pub fn touches(q:Change,p:Piece) -> bool {
+    if q.corners == 0 || p.level > 6 { return false }
+    let w = (1u64<<p.level.to_u8()).to_i64()
+    let s = SIDE.to_i64()*w
+    // One cell on the low side and two on the high side, or a coarse cell.
+    hit(p.chunk.x,q.low.x,q.high.x,s,w*2) && hit(p.chunk.y,q.low.y,q.high.y,s,w*2) && hit(p.chunk.z,q.low.z,q.high.z,s,w*2)
+}
+priv fn hit(c:i64,lo:i64,hi:i64,s:i64,edge:i64) -> bool { hi >= c*s-edge && lo <= (c+1)*s+edge }
+
+/// Dig, fill or paint along a rounded stroke.
+pub fn stroke(mut e:Earth,s:Stroke) -> Option<Change> {
+    if !finite(s.from) || !finite(s.to) || !(s.radius > 0.0) || !(s.radius <= 100.0) || (s.tool != .Dig && s.stuff == 0) { return .None }
+    let g = e.land.cell
+    let reach = s.radius+g*2.0
+    let lo = [std.f64.floor((std.f64.min(s.from.x,s.to.x)-reach)/g).to_i64(),std.f64.floor((std.f64.min(s.from.y,s.to.y)-reach)/g).to_i64(),std.f64.floor((std.f64.min(s.from.z,s.to.z)-reach)/g).to_i64()]
+    let hi = [std.f64.ceil((std.f64.max(s.from.x,s.to.x)+reach)/g).to_i64(),std.f64.ceil((std.f64.max(s.from.y,s.to.y)+reach)/g).to_i64(),std.f64.ceil((std.f64.max(s.from.z,s.to.z)+reach)/g).to_i64()]
+    if (hi[0]-lo[0]+1)*(hi[1]-lo[1]+1)*(hi[2]-lo[2]+1) > 4000000 { return .None }
+    let way = rakt.spatial.minus(s.to,s.from)
+    let long = rakt.spatial.dot(way,way)
+    let side = SIDE.to_i64()
+    e.revision += 1
+    let box = Change {revision:e.revision,low:.{x:1<<40,y:1<<40,z:1<<40},high:.{x:-(1<<40),y:-(1<<40),z:-(1<<40)},corners:0}
+    for cz in floor_div(lo[2],side)..floor_div(hi[2],side)+1 { for cy in floor_div(lo[1],side)..floor_div(hi[1],side)+1 { for cx in floor_div(lo[0],side)..floor_div(hi[0],side)+1 {
+        let at:Vec<u32> = []
+        let distance:Vec<i64> = []
+        let stuff:Vec<u8> = []
+        for z in std.num.max<i64>(lo[2],cz*side)..std.num.min<i64>(hi[2]+1,(cz+1)*side) { for y in std.num.max<i64>(lo[1],cy*side)..std.num.min<i64>(hi[1]+1,(cy+1)*side) { for x in std.num.max<i64>(lo[0],cx*side)..std.num.min<i64>(hi[0]+1,(cx+1)*side) {
+            let p = rakt.spatial.v(x.to_f64()*g,y.to_f64()*g,z.to_f64()*g)
+            let d = rakt.spatial.minus(p,s.from)
+            let k = if long > 0.0 { std.num.clamp<f64>(rakt.spatial.dot(d,way)/long,0.0,1.0) } else { 0.0 }
+            let q = rakt.spatial.minus(d,rakt.motion.scale(way,k))
+            let ball = mm(std.f64.sqrt(rakt.spatial.dot(q,q))-s.radius)
+            let was = corner(e,x,y,z)
+            let now = match s.tool {
+                .Dig => Corner {d:std.num.max<i64>(was.d,-ball),stuff:was.stuff},
+                .Fill => Corner {d:std.num.min<i64>(was.d,ball),stuff:if ball < was.d { s.stuff } else { was.stuff }},
+                .Paint => Corner {d:was.d,stuff:if ball < 0 { s.stuff } else { was.stuff }}
+            }
+            if now.d == was.d && now.stuff == was.stuff { continue }
+            box.low = .{x:std.num.min<i64>(box.low.x,x),y:std.num.min<i64>(box.low.y,y),z:std.num.min<i64>(box.low.z,z)}
+            box.high = .{x:std.num.max<i64>(box.high.x,x),y:std.num.max<i64>(box.high.y,y),z:std.num.max<i64>(box.high.z,z)}
+            box.corners += 1
+            at.push((((z-cz*side)*side+y-cy*side)*side+x-cx*side).to_u32())
+            distance.push(now.d)
+            stuff.push(now.stuff)
+        } } }
+        if at.is_empty() { continue }
+        merge(mut e,.{x:cx,y:cy,z:cz},.{at:move at,distance:move distance,stuff:move stuff,revision:e.revision})
+    } } }
+    .Some(box)
+}
+
+/// Lay new corners over old ones. Both lists are in order.
+priv fn merge(mut e:Earth,c:Spot,move n:Edit) {
+    let k = e.edits.get((c.x,c.y,c.z)) ?? { e.edits.insert((c.x,c.y,c.z),e.list.len()); e.homes.push(c); e.list.push(move n); return }
+    let o = Edit {at:[],distance:[],stuff:[],revision:n.revision}
+    let i = 0u64
+    let j = 0u64
+    while i < e.list[k].at.len() || j < n.at.len() {
+        let old = i < e.list[k].at.len() && (j == n.at.len() || e.list[k].at[i] < n.at[j])
+        if old { o.at.push(e.list[k].at[i]); o.distance.push(e.list[k].distance[i]); o.stuff.push(e.list[k].stuff[i]); i += 1; continue }
+        if i < e.list[k].at.len() && e.list[k].at[i] == n.at[j] { i += 1 }
+        o.at.push(n.at[j])
+        o.distance.push(n.distance[j])
+        o.stuff.push(n.stuff[j])
+        j += 1
+    }
+    e.list[k] = move o
+}
+
+/// A chunk's triangles, for drawing, contact and walking alike.
+pub struct Mesh { pub chunk:Spot, pub level:u64, pub revision:u64, pub points:Vec<rakt.spatial.Point>, pub normals:Vec<rakt.spatial.Point>, pub triangles:Vec<u32>, pub stuff:Vec<u8> }
+
+/// Detail around an eye. Level 1 cells are twice as large as level 0, level 2
+/// four times. A region splits while it is nearer than `reach` of its own
+/// sizes. At one or more, neighbours never differ by more than one level.
+@derive(Copy,std.Json)
+pub struct Detail { pub eye:rakt.spatial.Point, pub top:u64, pub reach:f64 = 1.5 }
+@derive(Copy,Eq,Ord,std.Json)
+pub struct Piece { pub level:u64, pub chunk:Spot }
+
+priv fn sane(v:Detail) -> bool { finite(v.eye) && v.top <= 6 && v.reach >= 1.0 && v.reach <= 64.0 }
+
+priv fn splits(e:Earth,v:Detail,c:Spot,level:u64) -> bool {
+    if level == 0 { return false }
+    let s = e.land.cell*(SIDE<<level.to_u8()).to_f64()
+    let far:f64 = 0.0
+    for q in [(v.eye.x,c.x),(v.eye.y,c.y),(v.eye.z,c.z)] { far = std.f64.max(far,std.f64.max(q.1.to_f64()*s-q.0,q.0-(q.1+1).to_f64()*s)) }
+    far < s*v.reach
+}
+
+/// Level that covers a cell.
+priv fn level_at(e:Earth,v:Detail,x:i64,y:i64,z:i64) -> u64 {
+    let k = v.top
+    while k > 0 {
+        let s = (SIDE<<k.to_u8()).to_i64()
+        if !splits(e,v,.{x:floor_div(x,s),y:floor_div(y,s),z:floor_div(z,s)},k) { return k }
+        k -= 1
+    }
+    0
+}
+
+/// The pieces that fill a box of the largest chunks, in a fixed order.
+pub fn cover(e:Earth,v:Detail,low:Spot,high:Spot) -> Option<Vec<Piece>> {
+    if !sane(v) || low.x > high.x || low.y > high.y || low.z > high.z || (high.x-low.x+1)*(high.y-low.y+1)*(high.z-low.z+1) > 100000 { return .None }
+    let open:Vec<Piece> = []
+    for z in low.z..high.z+1 { for y in low.y..high.y+1 { for x in low.x..high.x+1 { open.push(.{level:v.top,chunk:.{x:x,y:y,z:z}}) } } }
+    let out:Vec<Piece> = []
+    let i = 0u64
+    while i < open.len() {
+        let p = open[i]
+        i += 1
+        if !splits(e,v,p.chunk,p.level) { out.push(p); continue }
+        for k in 0u64..8 { open.push(.{level:p.level-1,chunk:.{x:p.chunk.x*2+(k&1).to_i64(),y:p.chunk.y*2+((k>>1)&1).to_i64(),z:p.chunk.z*2+(k>>2).to_i64()}}) }
+    }
+    out.sort()
+    .Some(move out)
+}
+
+/// Build one chunk with neighbours of the same level.
+pub fn build(e:Earth,c:Spot,level:u64) -> Option<Mesh> {
+    if level > 6 { return .None }
+    .Some(form(e,c,level,Vec.filled<i64>(27,0).view_of()))
+}
+
+/// A cell just before, inside or just after a chunk.
+priv fn beside(c:i64,d:i64,s:i64) -> i64 { if d < 0 { c*s-1 } else if d > 0 { (c+1)*s } else { c*s } }
+
+/// Build one piece of a cover. Where a neighbour is coarser, this piece makes
+/// the join from the neighbour's own points, so no gap can open.
+pub fn build_piece(e:Earth,v:Detail,p:Piece) -> Option<Mesh> {
+    if !sane(v) || p.level > v.top { return .None }
+    let s = (SIDE<<p.level.to_u8()).to_i64()
+    let around:Vec<i64> = []
+    for z in -1i64..2 { for y in -1i64..2 { for x in -1i64..2 {
+        let n = level_at(e,v,beside(p.chunk.x,x,s),beside(p.chunk.y,y,s),beside(p.chunk.z,z,s)).to_i64()-p.level.to_i64()
+        if n < -1 || n > 1 { return .None }
+        around.push(n)
+    } } }
+    .Some(form(e,p.chunk,p.level,around.view_of()))
+}
+
+/// The surface point of a cell, from its eight corners.
+@derive(Copy)
+priv struct Dot { p:rakt.spatial.Point, n:rakt.spatial.Point, stuff:u8 }
+priv fn dot_of(e:Earth,d:[i64;8],s:[u8;8],x:i64,y:i64,z:i64,step:i64) -> Option<Dot> {
+    let mask = 0u64
+    for k in 0u64..8 { if d[k] < 0 { mask = mask|(1u64<<k.to_u8()) } }
+    if mask == 0 || mask == 255 { return .None }
+    let sx:f64 = 0.0
+    let sy:f64 = 0.0
+    let sz:f64 = 0.0
+    let count:f64 = 0.0
+    for a in 0u64..3 { for k in 0u64..8 {
+        let bit = 1u64<<a.to_u8()
+        if k&bit != 0 { continue }
+        let p = d[k]
+        let q = d[k|bit]
+        if (p < 0) == (q < 0) { continue }
+        let t = p.to_f64()/(p-q).to_f64()
+        sx += if a == 0 { t } else { (k&1).to_f64() }
+        sy += if a == 1 { t } else { ((k>>1)&1).to_f64() }
+        sz += if a == 2 { t } else { (k>>2).to_f64() }
+        count += 1.0
+    } }
+    let gx:f64 = 0.0
+    let gy:f64 = 0.0
+    let gz:f64 = 0.0
+    let near = 4000000i64
+    let stuff:u8 = 0
+    for k in 0u64..8 {
+        let f = d[k].to_f64()
+        gx += if k&1 != 0 { f } else { -f }
+        gy += if k&2 != 0 { f } else { -f }
+        gz += if k&4 != 0 { f } else { -f }
+        if d[k] < 0 && -d[k] < near { near = -d[k]; stuff = s[k] }
+    }
+    let len = std.f64.sqrt(gx*gx+gy*gy+gz*gz)
+    let g = e.land.cell
+    let w = step.to_f64()
+    // Whole cell numbers first, so every chunk computes the same bits.
+    .Some(.{p:rakt.spatial.v((x.to_f64()+sx/count*w)*g,(y.to_f64()+sy/count*w)*g,(z.to_f64()+sz/count*w)*g),n:if len > 0.0 { rakt.spatial.v(gx/len,gy/len,gz/len) } else { rakt.spatial.v(0.0,1.0,0.0) },stuff:stuff})
+}
+
+/// A coarse cell's point as its own chunk makes it. When only the finer side
+/// sees the surface there, average what the finer cells see.
+priv fn coarse_dot(e:Earth,x:i64,y:i64,z:i64,step:i64) -> Option<Dot> {
+    let d:[i64;8] = [0;8]
+    let s:[u8;8] = [0;8]
+    for k in 0u64..8 { let c = corner(e,x+(k&1).to_i64()*step,y+((k>>1)&1).to_i64()*step,z+(k>>2).to_i64()*step); d[k] = c.d; s[k] = c.stuff }
+    if dot_of(e,d,s,x,y,z,step) is .Some(q) { return .Some(q) }
+    let h = step/2
+    let sum = Dot {p:rakt.spatial.v(0.0,0.0,0.0),n:rakt.spatial.v(0.0,0.0,0.0),stuff:0}
+    let n:f64 = 0.0
+    for m in 0u64..8 {
+        let fx = x+(m&1).to_i64()*h
+        let fy = y+((m>>1)&1).to_i64()*h
+        let fz = z+(m>>2).to_i64()*h
+        for k in 0u64..8 { let c = corner(e,fx+(k&1).to_i64()*h,fy+((k>>1)&1).to_i64()*h,fz+(k>>2).to_i64()*h); d[k] = c.d; s[k] = c.stuff }
+        if dot_of(e,d,s,fx,fy,fz,h) is .Some(q) { sum = .{p:rakt.motion.plus(sum.p,q.p),n:rakt.motion.plus(sum.n,q.n),stuff:q.stuff}; n += 1.0 }
+    }
+    if n == 0.0 { return .None }
+    sum.p = rakt.motion.scale(sum.p,1.0/n)
+    let len = std.f64.sqrt(rakt.spatial.dot(sum.n,sum.n))
+    sum.n = if len > 0.0 { rakt.motion.scale(sum.n,1.0/len) } else { rakt.spatial.v(0.0,1.0,0.0) }
+    .Some(sum)
+}
+
+priv fn which(k:u64) -> u64 { if k == 0 { 0 } else if k > SIDE { 2 } else { 1 } }
+
+priv fn form(e:Earth,c:Spot,level:u64,around:[i64]) -> Mesh {
+    let step = (1u64<<level.to_u8()).to_i64()
+    let cell = e.land.cell
+    let side = SIDE.to_i64()
+    let ox = c.x*side*step
+    let oy = c.y*side*step
+    let oz = c.z*side*step
+    let m = Mesh {chunk:c,level:level,revision:e.revision,points:[],normals:[],triangles:[],stuff:[]}
+    // Skip chunks that nature left empty or full.
+    let low = 1.0e30
+    let high = -1.0e30
+    let heights:Vec<f64> = Vec.with_capacity(WIDE*WIDE)
+    for z in 0..WIDE { for x in 0..WIDE { let h = untouched(e,(ox+(x.to_i64()-1)*step).to_f64()*cell,(oz+(z.to_i64()-1)*step).to_f64()*cell); heights.push(h); low = std.f64.min(low,h); high = std.f64.max(high,h) } }
+    let bottom = (oy-step).to_f64()*cell
+    let top = (oy+(side+1)*step).to_f64()*cell
+    if (bottom > high || top < low-0.01) && !edited(e,ox-step,oy-step,oz-step,(side+3)*step) { return m }
+    let d:Vec<i64> = Vec.with_capacity(WIDE*WIDE*WIDE)
+    let s:Vec<u8> = Vec.with_capacity(WIDE*WIDE*WIDE)
+    for z in 0..WIDE { for y in 0..WIDE { for x in 0..WIDE {
+        let q = nature(e,heights[z*WIDE+x],(oy+(y.to_i64()-1)*step).to_f64()*cell)
+        d.push(q.d)
+        s.push(q.stuff)
+    } } }
+    overlay(e,ox-step,oy-step,oz-step,step,mut d,mut s)
+    // One point inside every cell the surface passes through.
+    let n = SIDE+2
+    let slot = Vec.filled<u32>(n*n*n,0)
+    let shared:std.Map<(i64,i64,i64),u32> = std.Map.new()
+    for z in 0..n { for y in 0..n { for x in 0..n {
+        let i = (z*WIDE+y)*WIDE+x
+        let p:[i64;8] = [d[i],d[i+1],d[i+WIDE],d[i+WIDE+1],d[i+WIDE*WIDE],d[i+WIDE*WIDE+1],d[i+WIDE*WIDE+WIDE],d[i+WIDE*WIDE+WIDE+1]]
+        let any = false
+        for k in 1u64..8 { if (p[k] < 0) != (p[0] < 0) { any = true } }
+        if !any { continue }
+        let cx = ox+(x.to_i64()-1)*step
+        let cy = oy+(y.to_i64()-1)*step
+        let cz = oz+(z.to_i64()-1)*step
+        let side_of = around[(which(z)*3+which(y))*3+which(x)]
+        if side_of < 0 { continue }
+        if side_of > 0 {
+            // This cell belongs to a coarser neighbour. Use its point.
+            let w = step*2
+            let home = (floor_div(cx,w)*w,floor_div(cy,w)*w,floor_div(cz,w)*w)
+            if shared.contains(home) { slot[(z*n+y)*n+x] = shared.get(home) ?? 0; continue }
+            let q = coarse_dot(e,home.0,home.1,home.2,w) ?? continue
+            m.points.push(q.p)
+            m.normals.push(q.n)
+            m.stuff.push(q.stuff)
+            shared.insert(home,m.points.len().to_u32())
+            slot[(z*n+y)*n+x] = m.points.len().to_u32()
+            continue
+        }
+        let t:[u8;8] = [s[i],s[i+1],s[i+WIDE],s[i+WIDE+1],s[i+WIDE*WIDE],s[i+WIDE*WIDE+1],s[i+WIDE*WIDE+WIDE],s[i+WIDE*WIDE+WIDE+1]]
+        let q = dot_of(e,p,t,cx,cy,cz,step) ?? continue
+        m.points.push(q.p)
+        m.normals.push(q.n)
+        m.stuff.push(q.stuff)
+        slot[(z*n+y)*n+x] = m.points.len().to_u32()
+    } } }
+    // Triangles around every crossed edge. The finest chunk that touches an
+    // edge makes them. Among equals it is the one with the highest cell.
+    for z in 1..SIDE+2 { for y in 1..SIDE+2 { for x in 1..SIDE+2 {
+        let i = (z*WIDE+y)*WIDE+x
+        for a in 0u64..3 {
+            if (if a == 0 { x } else if a == 1 { y } else { z }) > SIDE { continue }
+            let q = d[i+(if a == 0 { 1 } else if a == 1 { WIDE } else { WIDE*WIDE })]
+            if (d[i] < 0) == (q < 0) { continue }
+            let c0 = (z*n+y)*n+x
+            let u = if a == 0 { n } else if a == 1 { n*n } else { 1 }
+            let v = if a == 0 { n*n } else if a == 1 { 1 } else { n }
+            let owner = 3u64
+            let finer = false
+            for k in 0u64..4 {
+                let x1 = x-(if (a == 1 && k&2 != 0) || (a == 2 && k&1 != 0) { 1 } else { 0 })
+                let y1 = y-(if (a == 0 && k&1 != 0) || (a == 2 && k&2 != 0) { 1 } else { 0 })
+                let z1 = z-(if (a == 1 && k&1 != 0) || (a == 0 && k&2 != 0) { 1 } else { 0 })
+                let where_is = (which(z1)*3+which(y1))*3+which(x1)
+                if around[where_is] < 0 { finer = true }
+                if around[where_is] == 0 && owner == 3 { owner = if where_is == 13 { 0 } else { 1 } }
+            }
+            if finer || owner != 0 { continue }
+            let p = [slot[c0-u-v],slot[c0-v],slot[c0],slot[c0-u]]
+            if p[0] == 0 || p[1] == 0 || p[2] == 0 || p[3] == 0 { continue }
+            let out = d[i] < 0
+            // Split along the shorter diagonal.
+            let l = rakt.spatial.minus(m.points[p[0].to_u64()-1],m.points[p[2].to_u64()-1])
+            let r = rakt.spatial.minus(m.points[p[1].to_u64()-1],m.points[p[3].to_u64()-1])
+            let order:[u64;6] = if rakt.spatial.dot(l,l) <= rakt.spatial.dot(r,r) { [0,1,2,0,2,3] } else { [1,2,3,1,3,0] }
+            for t in 0u64..2 {
+                let one = p[order[t*3]]
+                let two = p[order[t*3+1]]
+                let three = p[order[t*3+2]]
+                // Two cells of a join can share one coarse point.
+                if one == two || two == three || one == three { continue }
+                m.triangles.push(one-1)
+                m.triangles.push(if out { two-1 } else { three-1 })
+                m.triangles.push(if out { three-1 } else { two-1 })
+            }
+        }
+    } } }
+    m
+}
+
+/// Corners and triangles for `rakt.physics.mesh`. Slivers are left out, and
+/// surfaces that only meet along an edge are taken apart. Corners are around
+/// `center`, where the body goes, to keep its bounds tight.
+pub struct Solid { pub center:rakt.physics.V, pub corners:Vec<rakt.physics.V>, pub triangles:Vec<u64>, pub materials:Vec<u64> }
+pub fn solid(m:Mesh) -> Solid {
+    let out = Solid {center:.{},corners:[],triangles:[],materials:[]}
+    if m.points.is_empty() { return out }
+    let low = m.points[0]
+    let high = low
+    for p in m.points { low = rakt.spatial.v(std.f64.min(low.x,p.x),std.f64.min(low.y,p.y),std.f64.min(low.z,p.z)); high = rakt.spatial.v(std.f64.max(high.x,p.x),std.f64.max(high.y,p.y),std.f64.max(high.z,p.z)) }
+    out.center = .{x:(low.x+high.x)*0.5,y:(low.y+high.y)*0.5,z:(low.z+high.z)*0.5}
+    for p in m.points { out.corners.push(.{x:p.x-out.center.x,y:p.y-out.center.y,z:p.z-out.center.z}) }
+    let edges:std.Map<(u64,u64),bool> = std.Map.new()
+    for t in 0..m.triangles.len()/3 {
+        let k:[u64;3] = [m.triangles[t*3].to_u64(),m.triangles[t*3+1].to_u64(),m.triangles[t*3+2].to_u64()]
+        let b = rakt.physics.sub(out.corners[k[1]],out.corners[k[0]])
+        let c = rakt.physics.sub(out.corners[k[2]],out.corners[k[0]])
+        let n = rakt.physics.V {x:b.y*c.z-b.z*c.y,y:b.z*c.x-b.x*c.z,z:b.x*c.y-b.y*c.x}
+        if rakt.physics.length(n) < 0.00000001 { continue }
+        if edges.contains((k[0],k[1])) || edges.contains((k[1],k[2])) || edges.contains((k[2],k[0])) {
+            for j in 0u64..3 { out.corners.push(out.corners[k[j]]); k[j] = out.corners.len()-1 }
+        }
+        edges.insert((k[0],k[1]),true)
+        edges.insert((k[1],k[2]),true)
+        edges.insert((k[2],k[0]),true)
+        for j in k { out.triangles.push(j) }
+        out.materials.push(m.stuff[m.triangles[t*3].to_u64()].to_u64())
+    }
+    out
+}
+
+/// Triangles for `rakt.routes.patch`.
+pub fn floors(m:Mesh) -> Vec<rakt.routes.Triangle> {
+    let out:Vec<rakt.routes.Triangle> = Vec.with_capacity(m.triangles.len()/3)
+    for t in 0..m.triangles.len()/3 { out.push(.{a:m.points[m.triangles[t*3].to_u64()],b:m.points[m.triangles[t*3+1].to_u64()],c:m.points[m.triangles[t*3+2].to_u64()]}) }
+    out
+}
+
+/// Can a plant still stand here? True while the ground is where it was.
+pub fn rooted(e:Earth,p:rakt.spatial.Point,give:f64) -> bool {
+    let a = sample(e,.{x:p.x,y:p.y-give,z:p.z}) ?? return false
+    let b = sample(e,.{x:p.x,y:p.y+give,z:p.z}) ?? return false
+    a.distance < 0.0 && b.distance >= 0.0
+}
+
+priv fn edited(e:Earth,x:i64,y:i64,z:i64,size:i64) -> bool {
+    let s = SIDE.to_i64()
+    for c in floor_div(z,s)..floor_div(z+size-1,s)+1 { for b in floor_div(y,s)..floor_div(y+size-1,s)+1 { for a in floor_div(x,s)..floor_div(x+size-1,s)+1 { if e.edits.contains((a,b,c)) { return true } } } }
+    false
+}
+
+/// Put changed corners over the natural ones.
+priv fn overlay(e:Earth,x:i64,y:i64,z:i64,step:i64,mut d:Vec<i64>,mut s:Vec<u8>) {
+    let side = SIDE.to_i64()
+    let size = (WIDE.to_i64()-1)*step
+    for c in floor_div(z,side)..floor_div(z+size,side)+1 { for b in floor_div(y,side)..floor_div(y+size,side)+1 { for a in floor_div(x,side)..floor_div(x+size,side)+1 {
+        let k = e.edits.get((a,b,c)) ?? continue
+        for m in 0..e.list[k].at.len() {
+            let at = e.list[k].at[m].to_i64()
+            let dx = a*side+at%side-x
+            let dy = b*side+(at/side)%side-y
+            let dz = c*side+at/(side*side)-z
+            if dx < 0 || dy < 0 || dz < 0 || dx > size || dy > size || dz > size || dx%step != 0 || dy%step != 0 || dz%step != 0 { continue }
+            let i = (((dz/step)*WIDE.to_i64()+dy/step)*WIDE.to_i64()+dx/step).to_u64()
+            d[i] = e.list[k].distance[m]
+            s[i] = e.list[k].stuff[m]
+        }
+    } } }
+}
+
+/// Where a line first enters the ground, in metres along it.
+pub fn ray(e:Earth,from:rakt.spatial.Point,way:rakt.spatial.Point,most:f64) -> Option<f64> {
+    if !finite(from) || !finite(way) || !(most > 0.0) || !(most < 100000.0) { return .None }
+    let size = std.f64.sqrt(rakt.spatial.dot(way,way))
+    if size == 0.0 { return .None }
+    let n = rakt.motion.scale(way,1.0/size)
+    let g = e.land.cell
+    let t = 0.0
+    let last = 0.0
+    while t <= most {
+        let s = sample(e,rakt.motion.plus(from,rakt.motion.scale(n,t))) ?? return .None
+        if s.distance < 0.0 {
+            let a = last
+            let b = t
+            for _ in 0u64..24 { let m = (a+b)*0.5; if (sample(e,rakt.motion.plus(from,rakt.motion.scale(n,m))) ?? return .None).distance < 0.0 { b = m } else { a = m } }
+            return .Some(b)
+        }
+        last = t
+        t += std.num.clamp<f64>(s.distance*0.6,g*0.25,g*4.0)
+    }
+    .None
+}
+
+/// Chunks that players changed after a revision, in order. Zero saves them
+/// all. Untouched ground costs nothing.
+pub fn save(e:Earth,after:u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x31485452)
+    let order:Vec<(Spot,u64)> = []
+    for i in 0..e.homes.len() { if e.list[i].revision > after && !e.list[i].at.is_empty() { order.push((e.homes[i],i)) } }
+    order.sort()
+    out.push_u32_le(order.len().to_u32())
+    for q in order {
+        let k = e.list[q.1]
+        for v in [q.0.x,q.0.y,q.0.z] { out.push_u64_le((v+4611686018427387904).to_u64()) }
+        let raw = std.bytes.Bytes.new()
+        let last = 0u32
+        for i in 0..k.at.len() { raw.push_u16_le((k.at[i]-last).to_u16()); last = k.at[i] }
+        for v in k.distance { raw.push_u16_le((v+32768).to_u16()) }
+        for v in k.stuff { raw.push_byte(v) }
+        let pack = std.compress.deflate.deflate_zlib(raw.view_of())
+        out.push_u32_le(k.at.len().to_u32())
+        out.push_u32_le(pack.len().to_u32())
+        out.push_bytes(pack.view_of())
+    }
+    out
+}
+
+/// Lay saved chunks over the ground. Each one replaces that chunk's changes,
+/// so a later partial save works too. A damaged file changes nothing.
+pub fn load(mut e:Earth,raw:[u8]) -> bool {
+    if raw.len() < 8 || std.bytes.load_u32_le(raw,0) != 0x31485452 { return false }
+    let count = std.bytes.load_u32_le(raw,4).to_u64()
+    if count > 1000000 { return false }
+    let list:Vec<Edit> = []
+    let homes:Vec<Spot> = []
+    let at = 8u64
+    for _ in 0..count {
+        if raw.len()-at < 32 { return false }
+        let c:[i64;3] = [0;3]
+        for k in 0u64..3 { let v = std.bytes.load_u64_le(raw,at+k*8); if v < 4611686018327387904 || v > 4611686018527387904 { return false }; c[k] = v.to_i64()-4611686018427387904 }
+        let n = std.bytes.load_u32_le(raw,at+24).to_u64()
+        let size = std.bytes.load_u32_le(raw,at+28).to_u64()
+        at += 32
+        if n == 0 || n > SIDE*SIDE*SIDE || size > raw.len()-at { return false }
+        let data = std.compress.deflate.inflate_zlib(raw[at..at+size],.{max_out:n*5}) ?? return false
+        at += size
+        if data.len() != n*5 { return false }
+        let b = data.view_of()
+        let q = Edit {at:[],distance:[],stuff:[],revision:e.revision+1}
+        let last = 0u64
+        for i in 0..n {
+            let step = std.bytes.load_u16_le(b,i*2).to_u64()
+            last += step
+            if last >= SIDE*SIDE*SIDE || (i > 0 && step == 0) { return false }
+            q.at.push(last.to_u32())
+            let v = std.bytes.load_u16_le(b,n*2+i*2).to_i64()-32768
+            if v < -CLAMP || v > CLAMP || v == 0 { return false }
+            q.distance.push(v)
+            q.stuff.push(b[n*4+i])
+        }
+        let home = Spot {x:c[0],y:c[1],z:c[2]}
+        if !homes.is_empty() && home <= homes[homes.len()-1] { return false }
+        homes.push(home)
+        list.push(move q)
+    }
+    if at != raw.len() { return false }
+    e.revision += 1
+    for i in 0..list.len() {
+        let c = homes[i]
+        let q = std.mem.take(mut list[i])
+        if e.edits.contains((c.x,c.y,c.z)) { let k = e.edits.get((c.x,c.y,c.z)) ?? return false; e.list[k] = move q; continue }
+        e.edits.insert((c.x,c.y,c.z),e.list.len())
+        e.homes.push(c)
+        e.list.push(move q)
+    }
+    true
+}
+
+/// Free a distant chunk's changes after saving them. Load brings them back.
+pub fn release(mut e:Earth,c:Spot) -> bool {
+    let k = e.edits.get((c.x,c.y,c.z)) ?? return false
+    if e.list[k].at.is_empty() { return false }
+    e.list[k] = .{}
+    true
+}
+
+/// Bytes held for changes.
+pub fn bytes(e:Earth) -> u64 { let n = 0u64; for q in e.list { n += q.at.len()*13+96 }; n }
+
+/// Chunks that hold changes, for loading only those nearby.
+pub fn changed(e:Earth) -> Vec<Spot> {
+    let out:Vec<Spot> = []
+    for i in 0..e.homes.len() { if !e.list[i].at.is_empty() { out.push(e.homes[i]) } }
+    out.sort()
+    out
+}
+
+/// Count edges that no neighbour closes, between two x and two z positions.
+/// Points match by their exact bits, so zero means no crack at all.
+pub fn gaps(list:[Mesh],x0:f64,x1:f64,z0:f64,z1:f64) -> u64 {
+    let edges:std.Map<((u64,u64,u64),(u64,u64,u64)),i64> = std.Map.new()
+    for m in list { for t in 0..m.triangles.len()/3 { for k in 0u64..3 {
+        let p = m.points[m.triangles[t*3+k].to_u64()]
+        let q = m.points[m.triangles[t*3+(k+1)%3].to_u64()]
+        let a = (std.f64.to_bits(p.x),std.f64.to_bits(p.y),std.f64.to_bits(p.z))
+        let b = (std.f64.to_bits(q.x),std.f64.to_bits(q.y),std.f64.to_bits(q.z))
+        let key = if a > b { (b,a) } else { (a,b) }
+        let n = edges.lookup(key) ?? 0
+        edges.insert(key,n+(if a > b { -1 } else { 1 }))
+    } } }
+    let bad = 0u64
+    let keys = edges.keys_view()
+    let counts = edges.values_view()
+    for i in 0..keys.len() {
+        if counts[i] == 0 { continue }
+        let x = std.f64.from_bits(keys[i].0.0)
+        let z = std.f64.from_bits(keys[i].0.2)
+        if x >= x0 && x <= x1 && z >= z0 && z <= z1 { bad += 1 }
+    }
+    bad
+}
