@@ -40,3 +40,33 @@ Keep one list per system and pass it every frame. The original calls still retur
 | `rakt.acoustics.render` | `render_into(mut mixer,geometry,ear,count,mut block)` |
 
 Physics reuses its own storage and needs no change. A world still allocates while its contact lists grow. Worlds with links allocate a few lists per substep. `contacts`, `links` and `debug_shapes` return new lists when called. These figures cover CPU work only.
+
+## Catch a regression
+
+Two checks run on every pull request.
+
+1. **Reviewed baselines** runs in the shared suite on Linux and macOS. [The file](../bench/baselines.json) lists counters such as draws, triangles, uploaded bytes and allocations with the most each may reach. They depend on the work and not on the machine, so one unit over the ceiling fails and names the counter. A missing counter also fails. Lower a ceiling when a change improves it. Raise one only in a reviewed change that explains why.
+2. **Speed against the base revision** runs on Linux in the same job, so both versions share one machine. Reproduce it from a committed checkout with `blood run rakt.compare -- HEAD^1`, or name any revision.
+
+The speed check builds the hot path benchmark from both revisions. It runs one system at a time, old and new back to back, in twelve pairs of alternating order. Each run contributes its fastest tenth of frames, because other work on the host can only add time.
+
+| Result | Rule | Fails |
+| --- | --- | --- |
+| Slower | At least 10% slower in the middle pair, and at least 5% slower in all but the two best pairs | Yes |
+| Allocates | More allocations than the base in any run | Yes |
+| Unclear | A middle slowdown that does not repeat, or pairs that disagree by more than 25% | No. It makes no claim |
+| Steady, Faster | Everything else | No |
+
+A change below 10% can pass unnoticed, so several small slowdowns can add up. Compare with an older revision to check for that.
+
+Prove the alarm works with `blood run rakt.compare -- HEAD --plant slow`, which gives skinning about 20% more work, and `--plant alloc`, which allocates once in 240 frames. Both must exit 1. Comparing `HEAD` with itself must exit 0.
+
+One trial on a shared four-core Linux virtual machine compared this revision with itself.
+
+| Runs | Planted | Exit 1 | Skinning, new / old |
+| ---: | --- | ---: | --- |
+| 10 | Nothing | 0 | Not flagged |
+| 5 | About 20% more skinning work | 5 | 1.202 to 1.204 |
+| 1 | One allocation in 240 frames | 1 | 1.000 |
+
+Clean runs reported between zero and five of the seven systems as unclear, depending on how busy the host was. An unclear system is not checked for speed in that run.
