@@ -1,0 +1,406 @@
+namespace rakt.physics
+
+/// A convex shape in world coordinates. One or two points describe spheres
+/// and capsules. Rounding lies outside the core.
+priv struct Form {
+    points:Vec<V> = []
+    normals:Vec<V> = []
+    starts:Vec<u64> = []
+    loops:Vec<u64> = []
+    edges:Vec<V> = []
+    margin:f64 = 0.0
+}
+
+/// Normal points from B towards A. Spots lie on the two rounded surfaces.
+@derive(Copy)
+priv struct Spot { a:V, b:V, gap:f64 }
+
+priv struct Patch { normal:V = .{y:1.0}, spots:Vec<Spot> = [] }
+
+@derive(Copy)
+priv struct Near { distance:f64, normal:V, a:V, b:V }
+
+const BOX_LOOPS:[u64;24] = [0,4,6,2, 1,3,7,5, 0,1,5,4, 2,6,7,3, 0,2,3,1, 4,5,7,6]
+
+/// An edge pair must beat every face by this depth. Nearly parallel boxes
+/// otherwise alternate between a face and a single edge point.
+const EDGE:f64 = 0.001
+
+priv fn box_form(center:V,half:V,tilt:f64) -> Form {
+    let f = Form {}
+    for i in 0u64..8 {
+        let p = V {x:if i&1 == 0 { -half.x } else { half.x },y:if i&2 == 0 { -half.y } else { half.y },
+            z:if i&4 == 0 { -half.z } else { half.z }}
+        f.points.push(add(center,rotate(p,tilt)))
+    }
+    let axes:Vec<V> = [rotate(.{x:1.0},tilt),rotate(.{y:1.0},tilt),.{z:1.0}]
+    for i in 0u64..3 {
+        f.normals.push(mul(axes[i],-1.0))
+        f.normals.push(axes[i])
+        f.starts.push(i*8)
+        f.starts.push(i*8+4)
+    }
+    f.starts.push(24)
+    for k in BOX_LOOPS { f.loops.push(k) }
+    f.edges = move axes
+    f
+}
+
+priv fn form(w:World,b:Body) -> Form {
+    if b.shape == 0 {
+        if b.radius > 0.0 { return .{points:[b.center],margin:b.radius} }
+        return box_form(b.center,b.half,b.tilt)
+    }
+    let s = w.solids[b.shape-1]
+    let f = Form {starts:s.starts.clone(),loops:s.loops.clone(),margin:s.margin}
+    for p in s.points { f.points.push(add(b.center,turn(b.rotation,p))) }
+    for n in s.normals { f.normals.push(turn(b.rotation,n)) }
+    for e in s.edges { f.edges.push(turn(b.rotation,e)) }
+    f
+}
+
+priv fn triangle_form(s:Solid,b:Body,t:u64) -> Form {
+    let n = turn(b.rotation,s.normals[t])
+    let f = Form {normals:[n],starts:[0,3],loops:[0,1,2]}
+    for k in 0u64..3 { f.points.push(add(b.center,turn(b.rotation,s.corners[s.triangles[t*3+k]]))) }
+    for k in 0u64..3 { f.edges.push(unit(sub(f.points[(k+1)%3],f.points[k]))) }
+    f
+}
+
+priv fn support(points:[V],d:V) -> u64 {
+    let best = 0u64
+    let far = dot(points[0],d)
+    for i in 1..points.len() {
+        let x = dot(points[i],d)
+        if x > far { far = x; best = i }
+    }
+    best
+}
+
+@derive(Copy)
+priv struct Vertex { a:V, b:V, p:V, share:f64 = 1.0 }
+
+priv fn segment_weights(p:V,q:V) -> f64 {
+    let d = sub(q,p)
+    let size = dot(d,d)
+    if size <= 0.0 { return 0.0 }
+    std.num.clamp(-dot(p,d)/size,0.0,1.0)
+}
+
+/// Closest point of a triangle to the origin as barycentric shares.
+priv fn triangle_weights(a:V,b:V,c:V) -> V {
+    let ab = sub(b,a)
+    let ac = sub(c,a)
+    let d1 = -dot(ab,a)
+    let d2 = -dot(ac,a)
+    if d1 <= 0.0 && d2 <= 0.0 { return .{x:1.0} }
+    let d3 = -dot(ab,b)
+    let d4 = -dot(ac,b)
+    if d3 >= 0.0 && d4 <= d3 { return .{y:1.0} }
+    let vc = d1*d4-d3*d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { let t = d1/(d1-d3); return .{x:1.0-t,y:t} }
+    let d5 = -dot(ab,c)
+    let d6 = -dot(ac,c)
+    if d6 >= 0.0 && d5 <= d6 { return .{z:1.0} }
+    let vb = d5*d2-d1*d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { let t = d2/(d2-d6); return .{x:1.0-t,z:t} }
+    let va = d3*d6-d5*d4
+    if va <= 0.0 && d4-d3 >= 0.0 && d5-d6 >= 0.0 { let t = (d4-d3)/((d4-d3)+(d5-d6)); return .{y:1.0-t,z:t} }
+    let k = 1.0/(va+vb+vc)
+    .{x:va*k,y:vb*k,z:vc*k}
+}
+
+/// Reduce a simplex to the feature nearest the origin. True means the
+/// origin is enclosed.
+priv fn reduce(mut s:Vec<Vertex>) -> bool {
+    let n = s.len()
+    if n == 1 { s[0].share = 1.0; return false }
+    let keep:Vec<Vertex> = []
+    if n == 2 {
+        let t = segment_weights(s[0].p,s[1].p)
+        s[0].share = 1.0-t
+        s[1].share = t
+    } else if n == 3 {
+        let k = triangle_weights(s[0].p,s[1].p,s[2].p)
+        s[0].share = k.x
+        s[1].share = k.y
+        s[2].share = k.z
+    } else {
+        let best = 1.0e30
+        let outside = false
+        let chosen:Vec<Vertex> = []
+        for skip in 0u64..4 {
+            let f:Vec<Vertex> = []
+            for i in 0u64..4 { if i != skip { f.push(s[i]) } }
+            let m = cross(sub(f[1].p,f[0].p),sub(f[2].p,f[0].p))
+            let origin = -dot(m,f[0].p)
+            let other = dot(m,sub(s[skip].p,f[0].p))
+            if origin*other > 0.0 { continue }
+            outside = true
+            let k = triangle_weights(f[0].p,f[1].p,f[2].p)
+            let q = add(mul(f[0].p,k.x),add(mul(f[1].p,k.y),mul(f[2].p,k.z)))
+            if dot(q,q) >= best { continue }
+            best = dot(q,q)
+            f[0].share = k.x
+            f[1].share = k.y
+            f[2].share = k.z
+            chosen = move f
+        }
+        if !outside { return true }
+        s = move chosen
+    }
+    for v in s { if v.share > 0.0 { keep.push(v) } }
+    s = move keep
+    false
+}
+
+/// Closest points of two cores, moving A by shift. None means they overlap.
+priv fn closest(a:Form,b:Form,shift:V) -> Option<Near> {
+    let first = add(a.points[0],shift)
+    let s:Vec<Vertex> = [.{a:first,b:b.points[0],p:sub(first,b.points[0])}]
+    let pa = first
+    let pb = b.points[0]
+    let v = sub(pa,pb)
+    for _ in 0u64..32 {
+        if reduce(mut s) { return .None }
+        pa = .{}
+        pb = .{}
+        for x in s { pa = add(pa,mul(x.a,x.share)); pb = add(pb,mul(x.b,x.share)) }
+        v = sub(pa,pb)
+        let size = dot(v,v)
+        if size < 0.00000000000001 { return .None }
+        let x = add(a.points[support(a.points.view_of(),mul(v,-1.0))],shift)
+        let y = b.points[support(b.points.view_of(),v)]
+        let p = sub(x,y)
+        if size-dot(v,p) <= size*0.0000000001 { break }
+        let known = false
+        for old in s { if old.p.x == p.x && old.p.y == p.y && old.p.z == p.z { known = true } }
+        if known || s.len() == 4 { break }
+        s.push(.{a:x,b:y,p:p})
+    }
+    let d = length(v)
+    .Some(.{distance:d,normal:mul(v,1.0/d),a:pa,b:pb})
+}
+
+priv fn spread(f:Form,n:V,shift:V) -> V {
+    let lo = dot(add(f.points[0],shift),n)
+    let hi = lo
+    for p in f.points {
+        let d = dot(add(p,shift),n)
+        lo = std.num.min(lo,d)
+        hi = std.num.max(hi,d)
+    }
+    .{x:lo,y:hi}
+}
+
+/// Least overlap over faces and edge pairs. A one-sided triangle only pushes
+/// along its outward face, so a body cannot be pulled underneath it.
+priv fn deepest(a:Form,b:Form,shift:V) -> Near {
+    let best = -1.0e30
+    let normal = V {y:1.0}
+    let sided = b.normals.len() == 1
+    for n in b.normals {
+        let gap = spread(a,n,shift).x-spread(b,n,.{}).y
+        if gap > best { best = gap; normal = n }
+    }
+    if !sided {
+        for n in a.normals {
+            let m = mul(n,-1.0)
+            let gap = spread(a,m,shift).x-spread(b,m,.{}).y
+            if gap > best+0.000001 { best = gap; normal = m }
+        }
+        for e in a.edges {
+            for f in b.edges {
+                let c = cross(e,f)
+                if dot(c,c) < 0.000001 { continue }
+                let n = unit(c)
+                let x = spread(a,n,shift)
+                let y = spread(b,n,.{})
+                if x.x-y.y > best+EDGE { best = x.x-y.y; normal = n }
+                if y.x-x.y > best+EDGE { best = y.x-x.y; normal = mul(n,-1.0) }
+            }
+        }
+        if best == -1.0e30 { best = 0.0 }
+    }
+    // Two crossed edges touch between their ends. Separate the shapes by a
+    // hair along the normal and read the closest points there.
+    let lift = mul(normal,0.0001-best)
+    if closest(a,b,add(shift,lift)) is .Some(near) {
+        return .{distance:best,normal:normal,a:sub(near.a,lift),b:near.b}
+    }
+    let p = add(a.points[support(a.points.view_of(),mul(normal,-1.0))],shift)
+    .{distance:best,normal:normal,a:p,b:sub(p,mul(normal,best))}
+}
+
+priv fn between(a:Form,b:Form,shift:V) -> Near {
+    let near = closest(a,b,shift) ?? deepest(a,b,shift)
+    near.distance -= a.margin+b.margin
+    near.a = sub(near.a,mul(near.normal,a.margin))
+    near.b = add(near.b,mul(near.normal,b.margin))
+    near
+}
+
+priv fn facing(f:Form,n:V) -> Option<u64> {
+    let best = 0u64
+    let most = -2.0
+    for i in 0..f.normals.len() {
+        let d = dot(f.normals[i],n)
+        if d > most+0.000001 { most = d; best = i }
+    }
+    if most == -2.0 { .None } else { .Some(best) }
+}
+
+/// Polygon or segment most opposed to the reference direction.
+priv fn outline(f:Form,n:V) -> Vec<V> {
+    let ring:Vec<V> = []
+    if facing(f,n) is .Some(i) && (f.normals.len() > 1 || dot(f.normals[i],n) > 0.0) {
+        for k in f.starts[i]..f.starts[i+1] { ring.push(f.points[f.loops[k]]) }
+        return ring
+    }
+    for p in f.points { ring.push(p) }
+    ring
+}
+
+/// Keep up to four contact points around the shared area, so a box rests on
+/// its corners and a capsule on both ends.
+priv fn patch(a:Form,b:Form,reach:f64) -> Option<Patch> {
+    let near = between(a,b,.{})
+    if near.distance > reach { return .None }
+    let n = near.normal
+    let result = Patch {normal:n}
+    let on_b = if facing(b,n) is .Some(i) { dot(b.normals[i],n) } else { -2.0 }
+    let on_a = if facing(a,mul(n,-1.0)) is .Some(i) { -dot(a.normals[i],n) } else { -2.0 }
+    if std.num.max(on_a,on_b) < 0.985 || (a.points.len() == 1) || (b.points.len() == 1) {
+        result.spots.push(.{a:near.a,b:near.b,gap:near.distance})
+        return .Some(move result)
+    }
+    let flip = on_a > on_b+0.0001
+    let face = if flip { outline(a,mul(n,-1.0)) } else { outline(b,n) }
+    let ring = if flip { outline(b,n) } else { outline(a,mul(n,-1.0)) }
+    let index = if flip { facing(a,mul(n,-1.0)) } else { facing(b,n) }
+    let .Some(i) = index else { return .None }
+    let up = if flip { a.normals[i] } else { b.normals[i] }
+    let open = ring.len() == 2
+    for e in 0..face.len() {
+        let p = face[e]
+        let wall = cross(sub(face[(e+1)%face.len()],p),up)
+        let next:Vec<V> = []
+        let count = if open && ring.len() == 2 { 1 } else { ring.len() }
+        for k in 0..count {
+            let x = ring[k]
+            let y = ring[(k+1)%ring.len()]
+            let dx = dot(wall,sub(x,p))
+            let dy = dot(wall,sub(y,p))
+            if dx <= 0.0 { next.push(x) }
+            if (dx < 0.0 && dy > 0.0) || (dx > 0.0 && dy < 0.0) { next.push(add(x,mul(sub(y,x),dx/(dx-dy)))) }
+            if open && dy <= 0.0 { next.push(y) }
+        }
+        ring = move next
+        if ring.is_empty() { break }
+    }
+    let level = dot(up,face[0])
+    let raw:Vec<Spot> = []
+    for p in ring {
+        let height = dot(up,p)-level
+        if height-a.margin-b.margin > reach { continue }
+        let q = sub(p,mul(up,height))
+        let x = if flip { q } else { p }
+        let y = if flip { p } else { q }
+        raw.push(.{a:sub(x,mul(n,a.margin)),b:add(y,mul(n,b.margin)),gap:height-a.margin-b.margin})
+    }
+    if raw.is_empty() { raw.push(.{a:near.a,b:near.b,gap:near.distance}) }
+    if raw.len() <= 4 { result.spots = move raw; return .Some(move result) }
+    // Deepest, farthest from it, then the two widest sides of that line.
+    let pick = 0u64
+    for k in 0..raw.len() { if raw[k].gap < raw[pick].gap-0.000001 { pick = k } }
+    let far = 0u64
+    for k in 0..raw.len() {
+        if length(sub(raw[k].a,raw[pick].a)) > length(sub(raw[far].a,raw[pick].a))+0.000001 { far = k }
+    }
+    let line = sub(raw[far].a,raw[pick].a)
+    let left = pick
+    let right = pick
+    let high = 0.000001
+    let low = -0.000001
+    for k in 0..raw.len() {
+        let side = dot(cross(line,sub(raw[k].a,raw[pick].a)),n)
+        if side > high { high = side; left = k }
+        if side < low { low = side; right = k }
+    }
+    result.spots.push(raw[pick])
+    if far != pick { result.spots.push(raw[far]) }
+    if left != pick { result.spots.push(raw[left]) }
+    if right != pick { result.spots.push(raw[right]) }
+    .Some(move result)
+}
+
+/// Remove the sideways push that a ball or box would feel when it crosses an
+/// interior edge of a flat or concave mesh. True means the neighbouring face
+/// owns this contact.
+priv fn level(s:Solid,t:u64,f:Form,mut near:Near) -> bool {
+    let up = f.normals[0]
+    if dot(near.normal,up) > 0.9999 { return false }
+    let q = near.b
+    for e in 0u64..3 {
+        if (s.smooth[t]&(1<<e)) == 0 { continue }
+        let p = f.points[e]
+        let along = f.edges[e]
+        let off = sub(sub(q,p),mul(along,dot(sub(q,p),along)))
+        if length(off) > 0.00001 { continue }
+        let gap = near.distance*dot(near.normal,up)
+        near.normal = up
+        near.distance = gap
+        near.b = sub(near.a,mul(up,gap))
+        return true
+    }
+    false
+}
+
+test "closest features agree with known shapes from separation to overlap" {
+    let base = box_form(.{},.{x:1.0,y:1.0,z:1.0},0.0)
+    let ball = Form {points:[.{x:4.0,y:5.0}],margin:1.0}
+    let n = between(ball,base,.{})
+    assert std.f64.abs(n.distance-4.0) < 0.000001 && std.f64.abs(n.normal.x-0.6) < 0.000001
+    let rod = Form {points:[.{y:1.5,x:-3.0},.{y:1.5,x:3.0}],edges:[.{x:1.0}],margin:0.5}
+    let flat = between(rod,base,.{})
+    assert std.f64.abs(flat.distance) < 0.000001 && flat.normal.y > 0.999999
+    let rest = patch(rod,base,0.01) ?? { assert false; return }
+    assert rest.spots.len() == 2 && std.f64.abs(std.f64.abs(rest.spots[0].a.x)-1.0) < 0.000001
+    let top = box_form(.{x:0.5,y:1.99},.{x:1.0,y:1.0,z:1.0},0.0)
+    let stack = patch(top,base,0.01) ?? { assert false; return }
+    assert stack.normal.y > 0.999999 && stack.spots.len() == 4
+    for s in stack.spots { assert std.f64.abs(s.gap+0.01) < 0.000001 && s.a.x > -0.500001 && s.a.x < 1.000001 }
+    let sharp = box_form(.{y:1.0+std.f64.sqrt(2.0)},.{x:1.0,y:1.0,z:1.0},0.7853981633974483)
+    let edge = patch(sharp,base,0.001) ?? { assert false; return }
+    assert edge.normal.y > 0.999999 && edge.spots.len() == 2 && std.f64.abs(edge.spots[0].gap) < 0.000001
+    assert patch(sharp,base,-0.001) is .None
+    // Two crossed bars overlap by 1 cm at the middle of both.
+    let bar = box_form(.{},.{x:0.1,y:0.1,z:2.0},0.7853981633974483)
+    let q = Rotation {scalar:0.7071067811865476,axis:.{y:0.7071067811865476}}
+    let over = box_form(.{},.{x:0.1,y:0.1,z:2.0},0.7853981633974483)
+    let high = V {y:0.2*std.f64.sqrt(2.0)-0.01}
+    for i in 0..over.points.len() { over.points[i] = add(high,turn(q,over.points[i])) }
+    for i in 0..over.normals.len() { over.normals[i] = turn(q,over.normals[i]) }
+    for i in 0..over.edges.len() { over.edges[i] = turn(q,over.edges[i]) }
+    let cross_over = patch(over,bar,0.0) ?? { assert false; return }
+    assert cross_over.spots.len() == 1 && std.f64.abs(cross_over.spots[0].gap+0.01) < 0.000001
+    let at = cross_over.spots[0].b
+    assert cross_over.normal.y > 0.999999 && std.f64.abs(at.x) < 0.001 && std.f64.abs(at.z) < 0.001
+}
+
+test "a seeded sweep of box pairs keeps separation consistent along its normal" {
+    let seed = 91u64
+    let base = box_form(.{},.{x:0.7,y:0.4,z:1.1},0.35)
+    for _ in 0u64..4000 {
+        let r:Vec<f64> = []
+        for _ in 0u64..4 { seed = (seed*48271)%2147483647; r.push(seed.to_f64()/2147483647.0*4.0-2.0) }
+        let other = box_form(.{x:r[0],y:r[1],z:r[2]},.{x:0.5,y:0.3,z:0.6},r[3])
+        let n = between(other,base,.{})
+        assert std.f64.abs(length(n.normal)-1.0) < 0.000001
+        // Moving clear along the normal must leave the same shapes touching.
+        let moved = between(other,base,mul(n.normal,0.01-n.distance))
+        assert std.f64.abs(moved.distance-0.01) < 0.0001
+        let separated = spread(other,n.normal,.{}).x-spread(base,n.normal,.{}).y
+        assert std.f64.abs(separated-n.distance) < 0.00001
+    }
+}

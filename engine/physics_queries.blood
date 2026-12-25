@@ -1,7 +1,7 @@
 namespace rakt.physics
 
-/// SI units. The shared world uses Y up. Dynamic bodies are solid spheres.
-/// Zero inverse mass gives a fixed or linearly driven sphere or tilted box.
+/// SI units. The shared world uses Y up. A body is a sphere, a fixed box or a
+/// registered shape. Zero inverse mass gives a fixed or linearly driven body.
 @derive(Copy,std.Json)
 pub struct V { pub x:f64 = 0.0, pub y:f64 = 0.0, pub z:f64 = 0.0 }
 
@@ -48,6 +48,11 @@ pub struct Body {
     pub spin:V = .{}
     pub rotation:Rotation = .{}
     pub filter:Filter = .{}
+    /// A registered solid. Zero keeps the sphere or fixed box fields above.
+    pub shape:u64 = 0
+    pub material:u64 = 0
+    /// Report contact without pushing anything.
+    pub trigger:bool = false
     pub asleep:bool = false
     pub quiet:u64 = 0
 }
@@ -67,6 +72,9 @@ pub struct Hit {
     pub normal:V
     pub point:V
     pub penetration:f64
+    pub material:u64 = 0
+    /// One-based mesh triangle. Zero for other shapes.
+    pub part:u64 = 0
 }
 
 @derive(Copy,std.Json)
@@ -84,7 +92,23 @@ priv struct Bounds {
     prefix:f64 = 0.0
 }
 
-priv fn extents(b:Body) -> V {
+priv fn extents(w:World,b:Body) -> V {
+    if b.shape != 0 {
+        let s = w.solids[b.shape-1]
+        let most = V {}
+        for p in s.points {
+            let q = turn(b.rotation,p)
+            most = upper(most,.{x:std.f64.abs(q.x),y:std.f64.abs(q.y),z:std.f64.abs(q.z)})
+        }
+        if s.points.is_empty() {
+            for i in 0u64..8 {
+                let q = turn(b.rotation,.{x:if i&1 == 0 { s.low.x } else { s.high.x },
+                    y:if i&2 == 0 { s.low.y } else { s.high.y },z:if i&4 == 0 { s.low.z } else { s.high.z }})
+                most = upper(most,.{x:std.f64.abs(q.x),y:std.f64.abs(q.y),z:std.f64.abs(q.z)})
+            }
+        }
+        return add(most,.{x:s.margin,y:s.margin,z:s.margin})
+    }
     if b.radius > 0.0 { return .{x:b.radius,y:b.radius,z:b.radius} }
     let c = std.f64.abs(std.f64.cos(b.tilt))
     let s = std.f64.abs(std.f64.sin(b.tilt))
@@ -101,11 +125,19 @@ priv fn bounds(index:u64,p:V,h:V,delta:V) -> Bounds {
 
 /// Sorted sweep intervals and prefix maxima let a query skip *both* ends
 /// without losing long surfaces that start well before the query.
-priv fn reindex(mut w:World,seconds:f64) {
-    let list:Vec<Bounds> = []
-    for i in 0..w.bodies.len() {
+priv fn reindex(mut w:World,seconds:f64) { arrange(mut w,seconds,false) }
+
+/// Around covers any direction a body could leave in after a bounce.
+priv fn arrange(mut w:World,seconds:f64,around:bool) {
+    // The previous order is nearly sorted, which keeps insertion cheap.
+    let list = Vec.with_capacity<Bounds>(w.bodies.len())
+    let known = w.sorted.len() == w.bodies.len()
+    for k in 0..w.bodies.len() {
+        let i = if known { w.sorted[k].index } else { k }
         let b = w.bodies[i]
-        let entry = bounds(i,b.center,extents(b),mul(b.velocity,seconds))
+        let grow = length(b.velocity)*seconds
+        let entry = if around { bounds(i,b.center,add(extents(w,b),.{x:grow,y:grow,z:grow}),.{}) }
+            else { bounds(i,b.center,extents(w,b),mul(b.velocity,seconds)) }
         let j = list.len()
         list.push(entry)
         while j > 0 && list[j-1].low.x > entry.low.x {
@@ -190,7 +222,7 @@ priv fn sweep_pair(shape:Capsule,travel:V,b:Body,motion:V,overlap:bool) -> Optio
         if gap.distance <= 0.000000001 {
             if !overlap && t == 0.0 && gap.distance >= -0.000000001 && closing <= 0.000000000001 { return .None }
             return .Some(.{id:b.id,fraction:t,normal:gap.normal,point:add(gap.point,mul(motion,t)),
-                          penetration:std.num.max(0.0,-gap.distance)})
+                          penetration:std.num.max(0.0,-gap.distance),material:b.material})
         }
         if closing <= 0.000000000001 { return .None }
         t += gap.distance/closing
@@ -200,12 +232,94 @@ priv fn sweep_pair(shape:Capsule,travel:V,b:Body,motion:V,overlap:bool) -> Optio
     .None
 }
 
+/// The same advancement for any convex core against one convex target.
+priv fn sweep_core(a:Form,path:V,b:Form,overlap:bool) -> Option<Hit> {
+    let t = 0.0
+    for _ in 0u64..48 {
+        let gap = between(a,b,mul(path,t))
+        let closing = -dot(path,gap.normal)
+        if gap.distance <= 0.000001 {
+            if !overlap && t == 0.0 && gap.distance >= -0.000001 && closing <= 0.000000000001 { return .None }
+            return .Some(.{id:0,fraction:t,normal:gap.normal,point:gap.b,penetration:std.num.max(0.0,-gap.distance)})
+        }
+        if closing <= 0.000000000001 { return .None }
+        t += (gap.distance-0.0000005)/closing
+        if t > 1.000000001 { return .None }
+        t = std.num.min(1.0,t)
+    }
+    .None
+}
+
+priv fn box_of(f:Form,delta:V) -> Bounds {
+    let lo = f.points[0]
+    let hi = lo
+    for p in f.points { lo = lower(lo,p); hi = upper(hi,p) }
+    let pad = f.margin+0.00000001
+    lo = add(lower(lo,add(lo,delta)),.{x:-pad,y:-pad,z:-pad})
+    hi = add(upper(hi,add(hi,delta)),.{x:pad,y:pad,z:pad})
+    .{index:0,low:lo,high:hi}
+}
+
+/// Bounds of a world box in the coordinates of a rotated mesh.
+priv fn mesh_box(b:Body,box:Bounds) -> Bounds {
+    let lo = V {x:1.0e30,y:1.0e30,z:1.0e30}
+    let hi = mul(lo,-1.0)
+    for i in 0u64..8 {
+        let p = V {x:if i&1 == 0 { box.low.x } else { box.high.x },y:if i&2 == 0 { box.low.y } else { box.high.y },
+            z:if i&4 == 0 { box.low.z } else { box.high.z }}
+        let q = unturn(b.rotation,sub(p,b.center))
+        lo = lower(lo,q)
+        hi = upper(hi,q)
+    }
+    .{index:0,low:lo,high:hi}
+}
+
+priv fn sweep_solid(w:World,a:Form,travel:V,b:Body,motion:V,overlap:bool) -> Option<Hit> {
+    let path = sub(travel,motion)
+    let best:Option<Hit> = .None
+    if !is_mesh(w,b) {
+        best = sweep_core(a,path,form(w,b),overlap)
+    } else {
+        let s = w.solids[b.shape-1]
+        let area = mesh_box(b,box_of(a,path))
+        for t in nearby(s,area.low,area.high) {
+            let f = triangle_form(s,b,t)
+            let hit = sweep_core(a,path,f,overlap) ?? continue
+            // A mesh is one-sided. Ignore a face approached from behind.
+            if dot(hit.normal,f.normals[0]) <= 0.0 { continue }
+            let near = Near {distance:0.0,normal:hit.normal,a:hit.point,b:hit.point}
+            let _ = level(s,t,f,mut near)
+            hit.normal = near.normal
+            if !overlap && dot(path,hit.normal) >= 0.0 && hit.fraction == 0.0 { continue }
+            hit.part = t+1
+            hit.material = if s.materials.is_empty() { b.material } else { s.materials[t] }
+            if best is .Some(old) && (old.fraction < hit.fraction ||
+                (old.fraction == hit.fraction && old.penetration >= hit.penetration)) { continue }
+            best = .Some(hit)
+        }
+    }
+    let result = best ?? return .None
+    result.id = b.id
+    if result.part == 0 { result.material = b.material }
+    result.point = add(result.point,mul(motion,result.fraction))
+    .Some(result)
+}
+
 priv fn cast(w:World,c:Capsule,delta:V,f:Filter,ignore:u64,seconds:f64,overlap:bool) -> Query {
-    let result = Query {}
     if c.half < 0.0 || c.radius < 0.0 || !finite(c.center) || !finite(delta) ||
-        !std.f64.is_finite(c.half) || !std.f64.is_finite(c.radius) { return result }
+        !std.f64.is_finite(c.half) || !std.f64.is_finite(c.radius) { return .{} }
     let r = c.radius+0.00000001
     let box = bounds(0,c.center,.{x:r,y:c.half+r,z:r},delta)
+    search(w,.Some(c),upright(c),box,delta,f,ignore,seconds,overlap)
+}
+
+priv fn upright(c:Capsule) -> Form {
+    if c.half == 0.0 { return .{points:[c.center],margin:c.radius} }
+    .{points:[sub(c.center,.{y:c.half}),add(c.center,.{y:c.half})],edges:[.{y:1.0}],margin:c.radius}
+}
+
+priv fn search(w:World,c:Option<Capsule>,shape:Form,box:Bounds,delta:V,f:Filter,ignore:u64,seconds:f64,overlap:bool) -> Query {
+    let result = Query {}
     let lo = 0u64
     let hi = w.sorted.len()
     while lo < hi {
@@ -220,9 +334,14 @@ priv fn cast(w:World,c:Capsule,delta:V,f:Filter,ignore:u64,seconds:f64,overlap:b
         if proxy.high.x < box.low.x || proxy.low.y > box.high.y || proxy.high.y < box.low.y ||
            proxy.low.z > box.high.z || proxy.high.z < box.low.z { continue }
         let target = w.bodies[proxy.index]
-        if target.id == ignore || (f.mask & target.filter.layer) == 0 || (target.filter.mask & f.layer) == 0 { continue }
+        if target.id == ignore || target.trigger || (f.mask & target.filter.layer) == 0 ||
+           (target.filter.mask & f.layer) == 0 { continue }
         result.candidates += 1
-        let .Some(hit) = sweep_pair(c,delta,target,mul(target.velocity,seconds),overlap) else { continue }
+        let motion = mul(target.velocity,seconds)
+        let found:Option<Hit> = .None
+        if c is .Some(simple) && target.shape == 0 { found = sweep_pair(simple,delta,target,motion,overlap) }
+        else { found = sweep_solid(w,shape,delta,target,motion,overlap) }
+        let hit = found ?? continue
         if result.hit is .Some(old) && (old.fraction < hit.fraction ||
             (old.fraction == hit.fraction && old.id < hit.id)) { continue }
         result.hit = .Some(hit)
@@ -240,4 +359,14 @@ pub fn ray(w:World,start:V,delta:V,f:Filter) -> Query {
 
 pub fn overlap(w:World,c:Capsule,f:Filter,ignore:u64) -> Query {
     cast(w,c,.{},f,ignore,0.0,true)
+}
+
+/// Sweep a registered convex shape without rotating it on the way. A zero
+/// delta with overlap reports the deepest side of the first body touched.
+pub fn sweep_shape(w:World,shape:u64,center:V,rotation:Rotation,delta:V,f:Filter,ignore:u64,overlap:bool) -> Option<Query> {
+    if shape == 0 || shape > w.solids.len() || !w.solids[shape-1].triangles.is_empty() || !finite(center) || !finite(delta) ||
+       std.f64.abs(rotation.scalar*rotation.scalar+dot(rotation.axis,rotation.axis)-1.0) > 0.000001 { return .None }
+    let core = form(w,.{id:1,center:center,rotation:rotation,shape:shape})
+    let box = box_of(core,delta)
+    .Some(search(w,.None,core,box,delta,f,ignore,0.0,overlap))
 }
