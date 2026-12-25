@@ -1,0 +1,346 @@
+namespace rakt.ocean
+
+/// Open water in every direction. Repeating tiles of wind waves of different
+/// sizes add up to a sea that does not look repeated. Metres, seconds, +Y up.
+@derive(Copy,std.Json)
+pub struct Sea {
+    /// Wind at 10 m, in metres per second. Share it with rakt.atmosphere.
+    pub east:f64 = 7.0
+    pub north:f64 = 0.0
+    /// Open water upwind, in metres. More makes longer waves.
+    pub fetch:f64 = 60000.0
+    /// How far crests lean forward. Zero gives round waves.
+    pub choppy:f64 = 1.0
+    /// Cells along one side of a tile, a power of two.
+    pub side:u64 = 64
+    pub large:f64 = 160.0
+    pub middle:f64 = 37.0
+    pub small:f64 = 8.3
+    pub seed:u64 = 1
+    pub level:f64 = 0.0
+    /// Seconds for foam to fade.
+    pub foam_s:f64 = 3.0
+}
+
+/// Ground under the water, row by row along X. Outside it the water is deep.
+pub struct Shore { pub x:f64, pub z:f64, pub cell:f64, pub columns:u64, pub rows:u64, pub ground:Vec<f64> }
+
+@derive(std.Default)
+priv struct Frame { h:Vec<f64> = [], x:Vec<f64> = [], z:Vec<f64> = [] }
+
+priv struct Tile {
+    size:f64
+    /// Starting amplitudes, their mirror, and turning rates.
+    ar:Vec<f64>
+    ai:Vec<f64>
+    br:Vec<f64>
+    bi:Vec<f64>
+    rate:Vec<f64>
+    old:Frame = .{}
+    new:Frame = .{}
+    foam:Vec<f64> = []
+    /// Typical wave number, for shallow water.
+    typical:f64
+}
+
+pub struct Ocean { sea:Sea, shore:Shore, tiles:Vec<Tile>, step:u64 = 0, ready:bool = false, re:Vec<f64> = [], im:Vec<f64> = [], turn_r:Vec<f64>, turn_i:Vec<f64>, variance:f64 }
+
+const G:f64 = 9.81
+const TAU:f64 = 6.283185307179586
+/// New wave frames each second. Queries blend between two.
+const RATE:f64 = 30.0
+
+priv fn next(mut x:u64) -> f64 { x = ((x&0x7fffffff)*1103515245+12345)&0x7fffffff; ((x>>8)&0x7fffff).to_f64()/8388608.0 }
+priv fn normal(mut x:u64) -> f64 {
+    let u = std.f64.max(next(mut x),0.0000001)
+    std.f64.sqrt(-2.0*std.f64.ln(u))*std.f64.cos(TAU*next(mut x))
+}
+
+/// Energy per wave number for a wind sea that is still growing (JONSWAP),
+/// spread around the wind direction.
+priv fn energy(s:Sea,kx:f64,kz:f64) -> f64 {
+    let k = std.f64.sqrt(kx*kx+kz*kz)
+    let wind = std.f64.sqrt(s.east*s.east+s.north*s.north)
+    if k < 0.000001 || wind < 0.1 { return 0.0 }
+    let w = std.f64.sqrt(G*k)
+    let x = G*s.fetch/(wind*wind)
+    let peak = 22.0*std.f64.pow(G*G/(wind*s.fetch),1.0/3.0)
+    let a = 0.076*std.f64.pow(x,-0.22)
+    let r = peak/w
+    let sigma = if w <= peak { 0.07 } else { 0.09 }
+    let q = (w-peak)/(sigma*peak)
+    let spectrum = a*G*G/(w*w*w*w*w)*std.f64.exp(-1.25*r*r*r*r)*std.f64.pow(3.3,std.f64.exp(-0.5*q*q))
+    // Half the circle, as cosine squared.
+    let c = (kx*s.east+kz*s.north)/(k*wind)
+    let spread = if c > 0.0 { 2.0/3.141592653589793*c*c } else { 0.0 }
+    // From frequency to an area of wave numbers.
+    spectrum*spread*(0.5*G/w)/k
+}
+
+pub fn create(s:Sea,move shore:Shore) -> Option<Ocean> {
+    for x in [s.east,s.north,s.fetch,s.choppy,s.large,s.middle,s.small,s.level,s.foam_s,shore.x,shore.z,shore.cell] { if !std.f64.is_finite(x) || std.f64.abs(x) > 1.0e7 { return .None } }
+    if !(s.fetch > 0.0) || s.choppy < 0.0 || s.choppy > 2.0 || !(s.foam_s > 0.0) || s.side < 16 || s.side > 512 || s.side&(s.side-1) != 0 || !(s.small > 0.5) || !(s.middle > s.small*1.5) || !(s.large > s.middle*1.5) ||
+       std.f64.abs(s.east)+std.f64.abs(s.north) > 80.0 { return .None }
+    if shore.columns*shore.rows != shore.ground.len() || (!shore.ground.is_empty() && (!(shore.cell > 0.0) || shore.columns < 2 || shore.rows < 2)) { return .None }
+    for y in shore.ground { if !std.f64.is_finite(y) { return .None } }
+    let n = s.side
+    let o = Ocean {sea:s,shore:move shore,tiles:[],turn_r:[],turn_i:[],variance:0.0}
+    for i in 0..n/2 { let a = TAU*i.to_f64()/n.to_f64(); o.turn_r.push(std.f64.cos(a)); o.turn_i.push(std.f64.sin(a)) }
+    let sizes = [s.large,s.middle,s.small]
+    let x = s.seed&0x7fffffff
+    for t in 0u64..3 {
+        let step = TAU/sizes[t]
+        // Each tile takes over where the larger one runs out of detail.
+        let low = if t == 0 { 0.0 } else { TAU/sizes[t-1]*n.to_f64()*0.25 }
+        let high = if t == 2 { 1.0e30 } else { step*n.to_f64()*0.25 }
+        let q = Tile {size:sizes[t],ar:Vec.filled<f64>(n*n,0.0),ai:Vec.filled<f64>(n*n,0.0),br:Vec.filled<f64>(n*n,0.0),bi:Vec.filled<f64>(n*n,0.0),rate:Vec.filled<f64>(n*n,0.0),
+            foam:Vec.filled<f64>(n*n,0.0),typical:0.0}
+        let sum = 0.0
+        let weight = 0.0
+        for j in 0..n { for i in 0..n {
+            let kx = wave(i,n)*step
+            let kz = wave(j,n)*step
+            let k = std.f64.sqrt(kx*kx+kz*kz)
+            let u = normal(mut x)
+            let v = normal(mut x)
+            q.rate[j*n+i] = std.f64.sqrt(G*k)
+            if k <= low || k > high || i == n/2 || j == n/2 { continue }
+            let e = energy(s,kx,kz)*step*step
+            // Two random parts, and each wave also returns as its partner's mirror.
+            let a = 0.5*std.f64.sqrt(e)
+            q.ar[j*n+i] = u*a
+            q.ai[j*n+i] = v*a
+            o.variance += e
+            sum += e*k
+            weight += e
+        } }
+        for j in 0..n { for i in 0..n { let m = ((n-j)%n)*n+(n-i)%n; q.br[j*n+i] = q.ar[m]; q.bi[j*n+i] = -q.ai[m] } }
+        q.typical = if weight > 0.0 { sum/weight } else { TAU/sizes[t]*4.0 }
+        o.tiles.push(move q)
+    }
+    .Some(move o)
+}
+
+priv fn wave(i:u64,n:u64) -> f64 { if i < n/2 { i.to_f64() } else { i.to_f64()-n.to_f64() } }
+
+/// Significant wave height the wind should raise: four standard deviations.
+pub fn expected_height(o:Ocean) -> f64 { 4.0*std.f64.sqrt(o.variance) }
+
+/// Inverse transform in place over rows, then columns.
+priv fn transform(mut re:Vec<f64>,mut im:Vec<f64>,n:u64,cr:[f64],ci:[f64]) {
+    for pass in 0u64..2 {
+        let stride = if pass == 0 { 1 } else { n }
+        let jump = if pass == 0 { n } else { 1 }
+        for line in 0..n {
+            let o = line*jump
+            let j = 0u64
+            for i in 1..n {
+                let bit = n>>1
+                while j&bit != 0 { j = j^bit; bit = bit>>1 }
+                j = j|bit
+                if i < j {
+                    let a = o+i*stride
+                    let b = o+j*stride
+                    let r = re[a]
+                    re[a] = re[b]
+                    re[b] = r
+                    let s = im[a]
+                    im[a] = im[b]
+                    im[b] = s
+                }
+            }
+            let half = 1u64
+            while half < n {
+                let skip = n/(half*2)
+                let start = 0u64
+                while start < n {
+                    for k in 0..half {
+                        let a = o+(start+k)*stride
+                        let b = a+half*stride
+                        let wr = cr[k*skip]
+                        let wi = ci[k*skip]
+                        let xr = re[b]*wr-im[b]*wi
+                        let xi = re[b]*wi+im[b]*wr
+                        re[b] = re[a]-xr
+                        im[b] = im[a]-xi
+                        re[a] = re[a]+xr
+                        im[a] = im[a]+xi
+                    }
+                    start += half*2
+                }
+                half *= 2
+            }
+        }
+    }
+}
+
+/// Heights and sideways shifts of one tile at one moment.
+priv fn paint(o:Ocean,t:u64,seconds:f64,mut re:Vec<f64>,mut im:Vec<f64>,mut f:Frame) {
+    let n = o.sea.side
+    let q = o.tiles[t]
+    let step = TAU/q.size
+    for pass in 0u64..2 {
+        re.truncate(0)
+        im.truncate(0)
+        for j in 0..n { for i in 0..n {
+            let m = j*n+i
+            let w = q.rate[m]*seconds
+            let c = std.f64.cos(w)
+            let s = std.f64.sin(w)
+            // Forward wave plus the mirror of its partner, so results are real.
+            let hr = q.ar[m]*c+q.ai[m]*s+q.br[m]*c-q.bi[m]*s
+            let hi = q.ai[m]*c-q.ar[m]*s+q.bi[m]*c+q.br[m]*s
+            if pass == 0 { re.push(hr); im.push(hi); continue }
+            let kx = wave(i,n)*step
+            let kz = wave(j,n)*step
+            let k = std.f64.sqrt(kx*kx+kz*kz)
+            if k == 0.0 { re.push(0.0); im.push(0.0); continue }
+            // x = i k/|k| h. Pack x and z into one transform as x + i z.
+            let xr = -hi*kx/k
+            let xi = hr*kx/k
+            let zr = -hi*kz/k
+            let zi = hr*kz/k
+            re.push(xr-zi)
+            im.push(xi+zr)
+        } }
+        transform(mut re,mut im,n,o.turn_r.view_of(),o.turn_i.view_of())
+        if pass == 0 { f.h.truncate(0); for v in re { f.h.push(v) } }
+        else { f.x.truncate(0); f.z.truncate(0); for v in re { f.x.push(v*o.sea.choppy) }; for v in im { f.z.push(v*o.sea.choppy) } }
+    }
+}
+
+/// How much one cell is squeezed. Below zero the surface folds over.
+priv fn squeeze(f:Frame,n:u64,cell:f64,i:u64,j:u64) -> f64 {
+    let e = j*n+(i+1)%n
+    let w = j*n+(i+n-1)%n
+    let u = ((j+1)%n)*n+i
+    let d = ((j+n-1)%n)*n+i
+    let xx = (f.x[e]-f.x[w])/(2.0*cell)
+    let zz = (f.z[u]-f.z[d])/(2.0*cell)
+    let xz = (f.x[u]-f.x[d])/(2.0*cell)
+    let zx = (f.z[e]-f.z[w])/(2.0*cell)
+    (1.0+xx)*(1.0+zz)-xz*zx
+}
+
+/// Bring the waves to a time. Going back in time restarts the foam. Returns
+/// how many wave frames were made.
+pub fn advance(mut o:Ocean,seconds:f64) -> Option<u64> {
+    if !std.f64.is_finite(seconds) || seconds < 0.0 || seconds > 1.0e7 { return .None }
+    let step = std.f64.floor(seconds*RATE).to_u64()
+    if o.ready && step == o.step { return .Some(0) }
+    let near = o.ready && step == o.step+1
+    let re = std.mem.take(mut o.re)
+    let im = std.mem.take(mut o.im)
+    let n = o.sea.side
+    let made = 0u64
+    for t in 0u64..3 {
+        let a = std.mem.take(mut o.tiles[t].old)
+        let b = std.mem.take(mut o.tiles[t].new)
+        if near { std.mem.swap(mut a,mut b) } else { paint(o,t,step.to_f64()/RATE,mut re,mut im,mut a); made += 1 }
+        paint(o,t,(step+1).to_f64()/RATE,mut re,mut im,mut b)
+        made += 1
+        let cell = o.tiles[t].size/n.to_f64()
+        let fade = if near { std.f64.exp(-1.0/(RATE*o.sea.foam_s)) } else { 0.0 }
+        for j in 0..n { for i in 0..n {
+            let torn = std.num.clamp<f64>((0.55-squeeze(b,n,cell,i,j))*1.6,0.0,1.0)
+            o.tiles[t].foam[j*n+i] = std.f64.max(torn,o.tiles[t].foam[j*n+i]*fade)
+        } }
+        o.tiles[t].old = move a
+        o.tiles[t].new = move b
+    }
+    o.re = move re
+    o.im = move im
+    o.step = step
+    o.ready = true
+    .Some(made)
+}
+
+@derive(Copy)
+priv struct Pick { a:u64, b:u64, c:u64, d:u64, u:f64, v:f64 }
+
+priv fn pick(size:f64,n:u64,x:f64,z:f64) -> Pick {
+    let gx = x/size*n.to_f64()
+    let gz = z/size*n.to_f64()
+    let fx = std.f64.floor(gx)
+    let fz = std.f64.floor(gz)
+    let mask = (n-1).to_i64()
+    let i = (fx.to_i64()&mask).to_u64()
+    let j = (fz.to_i64()&mask).to_u64()
+    let k = (i+1)&(n-1)
+    let l = (j+1)&(n-1)
+    .{a:j*n+i,b:j*n+k,c:l*n+i,d:l*n+k,u:gx-fx,v:gz-fz}
+}
+priv fn read(f:[f64],p:Pick) -> f64 {
+    let x = f[p.a]+(f[p.b]-f[p.a])*p.u
+    let y = f[p.c]+(f[p.d]-f[p.c])*p.u
+    x+(y-x)*p.v
+}
+
+/// Depth of still water. Negative on land.
+pub fn depth(o:Ocean,x:f64,z:f64) -> f64 {
+    let s = o.shore
+    if s.ground.is_empty() { return 1000.0 }
+    let gx = (x-s.x)/s.cell
+    let gz = (z-s.z)/s.cell
+    if gx < 0.0 || gz < 0.0 || gx > (s.columns-1).to_f64() || gz > (s.rows-1).to_f64() { return 1000.0 }
+    let i = std.num.min<u64>(gx.to_u64(),s.columns-2)
+    let j = std.num.min<u64>(gz.to_u64(),s.rows-2)
+    let p = Pick {a:j*s.columns+i,b:j*s.columns+i+1,c:(j+1)*s.columns+i,d:(j+1)*s.columns+i+1,u:gx-i.to_f64(),v:gz-j.to_f64()}
+    o.sea.level-read(s.ground.view_of(),p)
+}
+
+/// The surface above one point, and how its water moves.
+@derive(Copy,std.Json)
+pub struct Surface { pub height:f64, pub depth:f64, pub flow:rakt.spatial.Point, pub foam:f64, pub shift:rakt.spatial.Point }
+
+/// Where the sheet that started at (x, z) is now, relative to there.
+priv fn moved(o:Ocean,x:f64,z:f64,mix:f64,deep:f64) -> Surface {
+    let n = o.sea.side
+    let r = Surface {height:0.0,depth:deep,flow:rakt.spatial.v(0.0,0.0,0.0),foam:0.0,shift:rakt.spatial.v(0.0,0.0,0.0)}
+    for q in o.tiles {
+        // Long waves feel the bottom first and die out toward the beach.
+        let k = if deep >= 1000.0 { 1.0 } else { tanh(std.f64.max(deep,0.0)*q.typical*1.5) }
+        if k <= 0.0 { continue }
+        let p = pick(q.size,n,x,z)
+        let h0 = read(q.old.h.view_of(),p)
+        let h1 = read(q.new.h.view_of(),p)
+        let x0 = read(q.old.x.view_of(),p)
+        let x1 = read(q.new.x.view_of(),p)
+        let z0 = read(q.old.z.view_of(),p)
+        let z1 = read(q.new.z.view_of(),p)
+        r.height += (h0+(h1-h0)*mix)*k
+        r.shift.x += (x0+(x1-x0)*mix)*k
+        r.shift.z += (z0+(z1-z0)*mix)*k
+        r.flow.x += (x1-x0)*RATE*k
+        r.flow.y += (h1-h0)*RATE*k
+        r.flow.z += (z1-z0)*RATE*k
+        r.foam += read(q.foam.view_of(),p)*k
+    }
+    r
+}
+
+priv fn tanh(x:f64) -> f64 { if x > 18.0 { 1.0 } else { let e = std.f64.exp(2.0*x); (e-1.0)/(e+1.0) } }
+
+/// Water height above a world point at the time last given to advance or
+/// slightly later. Crests lean, so this looks for the water that has moved
+/// here. Everything a game asks uses the same waves as the picture.
+pub fn surface(o:Ocean,x:f64,z:f64,seconds:f64) -> Option<Surface> {
+    if !o.ready || !std.f64.is_finite(x) || !std.f64.is_finite(z) || std.f64.abs(x) > 1.0e7 || std.f64.abs(z) > 1.0e7 { return .None }
+    let mix = std.num.clamp<f64>(seconds*RATE-o.step.to_f64(),0.0,1.0)
+    let deep = depth(o,x,z)
+    // Dry land. Report the ground, so nothing floats on it.
+    if deep <= 0.0 { return .Some(.{height:o.sea.level-deep,depth:deep,flow:rakt.spatial.v(0.0,0.0,0.0),foam:0.0,shift:rakt.spatial.v(0.0,0.0,0.0)}) }
+    let r = moved(o,x,z,mix,deep)
+    for _ in 0u64..4 { r = moved(o,x-r.shift.x,z-r.shift.z,mix,deep) }
+    r.height += o.sea.level
+    // Waves break when they stand higher than most of the depth.
+    if deep < 4.0 {
+        let rise = std.f64.max(0.0,r.height-o.sea.level)
+        r.foam = std.f64.max(r.foam,std.num.clamp<f64>((rise/deep-0.35)*2.2,0.0,1.0))
+    }
+    r.foam = std.num.clamp<f64>(r.foam,0.0,1.0)
+    .Some(r)
+}
+
+/// Memory held by the wave tiles and the shore.
+pub fn bytes(o:Ocean) -> u64 { 3*o.sea.side*o.sea.side*12*8+o.sea.side*o.sea.side*16+o.shore.ground.len()*8 }

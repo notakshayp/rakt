@@ -1,0 +1,288 @@
+namespace prism
+
+/// Sail a boat through swell, turn across its own wake, then run up a beach.
+const SAIL_TICKS:u64 = 11400
+const SAIL_BOAT:u64 = 10
+
+priv struct Sail {
+    world:rakt.physics.World
+    craft:rakt.vehicles.Craft
+    state:rakt.vehicles.State
+    sea:rakt.ocean.Ocean
+    wake:rakt.ocean.Wake
+    clock:rakt.physics.Clock = .{}
+    tick:u64 = 0
+    input:rakt.vehicles.Controls = .{}
+    log:SailLog = .{}
+}
+
+@derive(Copy,std.Json)
+priv struct SailLog {
+    upright:f64 = 1.0, lowest_gap_m:f64 = 1.0e9, heave_m:f64 = 0.0, top_mps:f64 = 0.0, wake_m:f64 = 0.0, own_wake_m:f64 = 0.0, crossed_s:f64 = 0.0,
+    beach_s:f64 = 0.0, stop_x:f64 = 0.0, foam_peak:f64 = 0.0, water_kept_m3:f64 = 0.0, wave_frames:u64 = 0 }
+
+/// The bed rises toward positive X and breaks the surface near x = 330.
+priv fn sail_bed(x:f64,z:f64) -> f64 { (x-330.0)*0.045+0.35*std.f64.sin(z*0.05)-(if x < 230.0 { (230.0-x)*0.10 } else { 0.0 }) }
+
+priv fn sail_open() -> Option<Sail> {
+    let ground:Vec<f64> = []
+    for j in 0u64..101 { for i in 0u64..151 { ground.push(sail_bed(100.0+i.to_f64()*2.0,j.to_f64()*2.0-100.0)) } }
+    let shore = rakt.ocean.Shore {x:100.0,z:-100.0,cell:2.0,columns:151,rows:101,ground:ground.clone()}
+    let sea = rakt.ocean.create(.{east:8.0,north:2.5,seed:9},move shore) ?? return .None
+    let wake = rakt.ocean.wake(0.5,160) ?? return .None
+    let w = rakt.physics.World {}
+    let floor = rakt.physics.heightfield(mut w,151,101,2.0,ground.view_of()) ?? return .None
+    let hull = rakt.physics.box(mut w,.{x:1.1,y:0.5,z:2.6}) ?? return .None
+    let east = rakt.physics.Rotation {scalar:0.7071067811865476,axis:.{y:0.7071067811865475}}
+    if !rakt.physics.insert(mut w,[.{id:1,center:.{x:250.0},shape:floor.id,friction:0.6},
+        .{id:SAIL_BOAT,center:.{x:-20.0,y:0.4},rotation:east,shape:hull.id,inverse_mass:1.0/1600.0,friction:0.4,filter:.{layer:2}}]) { return .None }
+    let c = rakt.vehicles.Craft {body:SAIL_BOAT,drag:1.5,screws:[.{at:.{y:-0.45,z:-2.4},force:8000.0,swing:0.6,water:true,fade:18.0}]}
+    for i in 0u64..10 { c.floats.push(.{at:.{x:if i%2 == 0 { -0.6 } else { 0.6 },y:-0.2,z:(i/2).to_f64()*1.05-2.1},size:.{x:0.95,y:0.6,z:1.0}}) }
+    let s = rakt.vehicles.start(c) ?? return .None
+    .Some(.{world:move w,craft:move c,state:move s,sea:move sea,wake:move wake})
+}
+
+/// East, a full turn to the left that crosses the straight wake, then the beach.
+priv fn sail_steer(mut s:Sail,b:rakt.physics.Body) {
+    let t = s.tick.to_f64()/120.0
+    let v = rakt.vehicles.speed(s.world,s.craft)
+    s.log.top_mps = std.f64.max(s.log.top_mps,v)
+    if t < 16.0 { s.input = .{throttle:0.9,steer:trip_aim(b,b.center.x+40.0,0.0,1.2)} }
+    else if t < 41.0 { s.input = .{throttle:0.9,steer:-1.0} }
+    else { s.input = .{throttle:0.9,steer:trip_aim(b,b.center.x+40.0,b.center.z*0.6,1.4)} }
+    let deep = rakt.ocean.depth(s.sea,b.center.x,b.center.z)
+    if deep < 0.45 { s.input.throttle = 0.0; if s.log.beach_s == 0.0 && std.f64.abs(v) < 0.5 { s.log.beach_s = t } }
+}
+
+/// Sea and wake together, as a boat feels them.
+priv fn sail_height(s:Sail,x:f64,z:f64,t:f64) -> Option<(f64,rakt.spatial.Point,f64)> {
+    let a = rakt.ocean.surface(s.sea,x,z,t) ?? return .None
+    let r = rakt.ocean.trace(s.wake,x,z)
+    .Some((a.height+r.height,a.flow,std.f64.max(a.foam,r.foam)))
+}
+
+priv fn sail_tick(mut s:Sail) -> Option<()> {
+    let t = s.tick.to_f64()/120.0
+    s.log.wave_frames += rakt.ocean.advance(mut s.sea,t) ?? return .None
+    let b = rakt.physics.body(s.world,SAIL_BOAT) ?? return .None
+    sail_steer(mut s,b)
+    let n = trip_nose(b)
+    if s.tick%4 == 0 {
+        // Four physics ticks share one ripple step.
+        if !rakt.ocean.follow(mut s.wake,b.center.x,b.center.z) { return .None }
+        let yaw = std.f64.atan2(n.x,n.z)
+        for q in rakt.vehicles.probes(s.world,s.craft) {
+            let a = rakt.ocean.surface(s.sea,q.x,q.z,t) ?? return .None
+            rakt.ocean.press(mut s.wake,q.x,q.z,yaw,1.1,1.1,std.num.clamp<f64>(a.height-(q.y-0.3),0.0,0.6))
+        }
+        if !rakt.ocean.ripple(mut s.wake,s.sea,1.0/30.0) { return .None }
+        let k = rakt.ocean.stir(s.wake)
+        s.log.wake_m = std.f64.max(s.log.wake_m,k.highest)
+        s.log.water_kept_m3 = std.f64.max(s.log.water_kept_m3,std.f64.abs(k.volume))
+    }
+    // Ahead of the bow, only an older wake can be there.
+    let ahead = rakt.ocean.trace(s.wake,b.center.x+n.x*6.0,b.center.z+n.z*6.0)
+    if t > 28.0 && t < 60.0 && std.f64.abs(ahead.height) > s.log.own_wake_m { s.log.own_wake_m = std.f64.abs(ahead.height); s.log.crossed_s = t }
+    let water:Vec<rakt.vehicles.Water> = []
+    let mean = 0.0
+    for q in rakt.vehicles.probes(s.world,s.craft) {
+        let (h,flow,foam) = sail_height(s,q.x,q.z,t) ?? return .None
+        water.push(.{height:h,flow:.{x:flow.x,y:flow.y,z:flow.z}})
+        mean += h*0.1
+        s.log.foam_peak = std.f64.max(s.log.foam_peak,foam)
+    }
+    if t > 4.0 && rakt.ocean.depth(s.sea,b.center.x,b.center.z) > 2.0 {
+        s.log.heave_m = std.f64.max(s.log.heave_m,std.f64.abs(b.center.y))
+        s.log.upright = std.f64.min(s.log.upright,trip_up(b).y)
+        s.log.lowest_gap_m = std.f64.min(s.log.lowest_gap_m,b.center.y+0.5-mean)
+    }
+    let c = s.input
+    if !rakt.vehicles.step(mut s.world,s.craft,mut s.state,c,.{mask:1},.{x:8.0,z:2.5},water.view_of()) { return .None }
+    if !rakt.physics.step(mut s.world,.{y:-9.81}).is_empty() { return .None }
+    s.log.stop_x = b.center.x
+    s.tick += 1
+    .Some(())
+}
+
+priv fn sail_hash(i:i64,j:i64) -> f64 {
+    let x = (i&0xffff).to_u64()*73856093+(j&0xffff).to_u64()*19349663
+    x = (x&0x7fffffff)*1103515245+12345
+    ((x>>13)&0xffff).to_f64()/65535.0
+}
+priv fn sail_noise(x:f64,z:f64) -> f64 {
+    let i = std.f64.floor(x)
+    let j = std.f64.floor(z)
+    let u = x-i
+    let v = z-j
+    u = u*u*(3.0-2.0*u)
+    v = v*v*(3.0-2.0*v)
+    let a = sail_hash(i.to_i64(),j.to_i64())
+    let b = sail_hash(i.to_i64()+1,j.to_i64())
+    let c = sail_hash(i.to_i64(),j.to_i64()+1)
+    let d = sail_hash(i.to_i64()+1,j.to_i64()+1)
+    a+(b-a)*u+(c-a)*v+(a-b-c+d)*u*v
+}
+
+priv fn sail_sky(d:rakt.spatial.Point) -> rakt.spatial.Point {
+    let k = std.f64.pow(1.0-std.num.clamp<f64>(d.y,0.0,1.0),4.0)
+    let sun = std.f64.max(0.0,d.x*0.52+d.y*0.40+d.z*0.755)
+    let glow = std.f64.pow(sun,8.0)*0.25+std.f64.pow(sun,350.0)*6.0
+    rakt.spatial.v(0.16+0.52*k+glow,0.30+0.42*k+glow*0.82,0.52+0.26*k+glow*0.55)
+}
+
+/// Follow each pixel to the sea and shade it with the same heights the boat
+/// uses. The boat and the bed come from the triangle view.
+priv fn sail_picture(s:Sail,eye:rakt.spatial.Point,yaw:f64,pitch:f64) -> Option<rakt.spatial.View> {
+    let f = rakt.spatial.scaled(.{eye:eye,yaw:yaw,pitch:pitch,focal_px:210.0},2)
+    let t = s.tick.to_f64()/120.0
+    let b = rakt.physics.body(s.world,SAIL_BOAT) ?? return .None
+    let pale = rakt.spatial.v(0.93,0.91,0.86)
+    trip_box(mut f,b.center,b.rotation,.{x:1.1,y:0.42,z:2.6},pale,2)
+    trip_box(mut f,rakt.physics.add(b.center,rakt.vehicles.outward(b.rotation,.{y:0.66,z:-0.35})),b.rotation,.{x:0.72,y:0.34,z:0.8},rakt.spatial.v(0.80,0.24,0.18),3)
+    for i in 0u64..150 { for j in 0u64..100 {
+        let x = 100.0+i.to_f64()*2.0
+        let z = j.to_f64()*2.0-100.0
+        if sail_bed(x,z) < -3.0 { continue }
+        let p = [rakt.spatial.v(x,sail_bed(x,z),z),rakt.spatial.v(x+2.0,sail_bed(x+2.0,z),z),rakt.spatial.v(x+2.0,sail_bed(x+2.0,z+2.0),z+2.0),rakt.spatial.v(x,sail_bed(x,z+2.0),z+2.0)]
+        let sand = rakt.spatial.v(0.86,0.76,0.56)
+        trip_face(mut f,p[0],p[1],p[2],sand,1)
+        trip_face(mut f,p[0],p[2],p[3],sand,1)
+    } }
+    for i in 0..f.canvas.rgb.len() {
+        let x = ((i%f.width).to_f64()+0.5)/f.scale.to_f64()
+        let y = ((i/f.width).to_f64()+0.5)/f.scale.to_f64()
+        let ray = rakt.motion.plus(rakt.motion.plus(f.forward,rakt.motion.scale(f.side,(x-160.0)/210.0)),rakt.motion.scale(f.up,(y-90.0)/210.0))
+        let size = std.f64.sqrt(rakt.spatial.dot(ray,ray))
+        let d = rakt.motion.scale(ray,1.0/size)
+        let solid = if f.depth[i] > 0.0 { size/f.depth[i] } else { 1.0e9 }
+        let color = sail_sky(d)
+        let word = f.canvas.rgb[i]
+        if solid < 1.0e8 { color = rakt.spatial.v(((word>>16)&255).to_f64()/255.0,((word>>8)&255).to_f64()/255.0,(word&255).to_f64()/255.0); color = rakt.spatial.v(color.x*color.x,color.y*color.y,color.z*color.z) }
+        if d.y < -0.004 {
+            let far = eye.y/-d.y
+            for _ in 0u64..5 {
+                let (h,_,_) = sail_height(s,eye.x+d.x*far,eye.z+d.z*far,t) ?? return .None
+                far += (eye.y+d.y*far-h)/std.f64.max(-d.y,0.12)*0.8
+            }
+            let px = eye.x+d.x*far
+            let pz = eye.z+d.z*far
+            if far > 0.3 && far < solid && rakt.ocean.depth(s.sea,px,pz) > 0.0 {
+                // Wider steps far away keep distant water from sparkling.
+                let e = std.f64.max(0.12,far*0.006)
+                let (h,_,foam) = sail_height(s,px,pz,t) ?? return .None
+                let (hx,_,_) = sail_height(s,px+e,pz,t) ?? return .None
+                let (hz,_,_) = sail_height(s,px,pz+e,t) ?? return .None
+                let n = rakt.spatial.v(-(hx-h)/e,1.0,-(hz-h)/e)
+                n = rakt.motion.scale(n,1.0/std.f64.sqrt(rakt.spatial.dot(n,n)))
+                let facing = std.num.clamp<f64>(-rakt.spatial.dot(n,d),0.0,1.0)
+                let mirror = 0.02+0.98*std.f64.pow(1.0-facing,5.0)
+                let up = rakt.motion.plus(d,rakt.motion.scale(n,2.0*facing))
+                if up.y < 0.02 { up.y = 0.02 }
+                let sky = sail_sky(up)
+                let lift = std.num.clamp<f64>(0.45+h*0.35,0.1,1.0)
+                let body = rakt.spatial.v(0.012*lift,0.085*lift,0.115*lift)
+                // Clear shallow water shows the sand.
+                let deep = std.f64.max(rakt.ocean.depth(s.sea,px,pz)+h,0.0)
+                let clear = std.f64.exp(-deep*1.1)
+                body = rakt.spatial.v(body.x+(0.50*clear)*0.75,body.y+(0.44*clear)*0.95,body.z+(0.27*clear)*1.0)
+                let c = rakt.spatial.v(body.x+(sky.x-body.x)*mirror,body.y+(sky.y-body.y)*mirror,body.z+(sky.z-body.z)*mirror)
+                // Foam breaks into patches as it thins.
+                let lace = 0.55*sail_noise(px*1.9,pz*1.9)+0.30*sail_noise(px*4.7+9.0,pz*4.7)+0.15*sail_noise(px*11.0,pz*11.0+5.0)
+                let white = std.num.clamp<f64>((foam*1.3-lace)*1.5,0.0,0.80)
+                color = rakt.spatial.v(c.x+(0.80-c.x)*white,c.y+(0.84-c.y)*white,c.z+(0.87-c.z)*white)
+            }
+        }
+        let ink = 0u32
+        for v in [color.x,color.y,color.z] { ink = (ink<<8)|(255.0*std.f64.sqrt(std.num.clamp<f64>(v,0.0,1.0))).to_u32() }
+        f.canvas.rgb[i] = ink
+    }
+    .Some(move f)
+}
+
+@derive(std.Json)
+priv struct SailReport { ok:bool, expected_m:f64, measured_m:f64, seam_m:f64, states:Vec<str>, log:SailLog, wave_ns:u64, ripple_ns:u64, query_ns:u64, bytes:u64, calm_ratio:f64, trace:Vec<str> }
+
+/// Four standard deviations of the surface over time and place.
+priv fn sail_measure(mut o:rakt.ocean.Ocean) -> Option<f64> {
+    let sum = 0.0
+    let square = 0.0
+    let n:f64 = 0.0
+    for k in 0u64..10 {
+        let t = k.to_f64()*11.3
+        let _ = rakt.ocean.advance(mut o,t) ?? return .None
+        for i in 0u64..900 {
+            let h = (rakt.ocean.surface(o,(i%30).to_f64()*11.7-5000.0,(i/30).to_f64()*9.1,t) ?? return .None).height
+            sum += h
+            square += h*h
+            n += 1.0
+        }
+    }
+    .Some(4.0*std.f64.sqrt(square/n-sum*sum/(n*n)))
+}
+
+pub fn sailing_route(trace:bool) -> str needs { std.sys.Fs,std.sys.Clock } {
+    let _ = std.sys.Fs.make_dir_all("prism-results/sailing") ?? return "{\"ok\":false,\"reason\":\"folder\"}"
+    let r = SailReport {ok:true,expected_m:0.0,measured_m:0.0,seam_m:0.0,states:[],log:.{},wave_ns:0,ripple_ns:0,query_ns:0,bytes:0,calm_ratio:0.0,trace:[]}
+    let probe = sail_open() ?? return "{\"ok\":false,\"reason\":\"open\"}"
+    r.expected_m = rakt.ocean.expected_height(probe.sea)
+    r.measured_m = sail_measure(mut probe.sea) ?? return "{\"ok\":false,\"reason\":\"measure\"}"
+    // Cross every tile border along a line and look for a jump.
+    for size in [160.0f64,37.0,8.3] { for i in 0u64..60 {
+        let z = i.to_f64()*2.9-3000.0
+        let a = rakt.ocean.surface(probe.sea,-size*20.0-0.0005,z,101.7) ?? return "{\"ok\":false,\"reason\":\"seam\"}"
+        let b = rakt.ocean.surface(probe.sea,-size*20.0+0.0005,z,101.7) ?? return "{\"ok\":false,\"reason\":\"seam\"}"
+        r.seam_m = std.f64.max(r.seam_m,std.f64.abs(a.height-b.height))
+    } }
+    for rate in [30u64,144] {
+        let s = sail_open() ?? return "{\"ok\":false,\"reason\":\"open\"}"
+        while s.tick < SAIL_TICKS {
+            let due = rakt.physics.due(mut s.clock,1000000000/rate+(s.tick%7)*200000) ?? return "{\"ok\":false,\"reason\":\"clock\"}"
+            for _ in 0..due {
+                if s.tick == SAIL_TICKS { break }
+                let _ = sail_tick(mut s) ?? return "{\"ok\":false,\"reason\":\"tick ${s.tick}\"}"
+                if rate != 144 { continue }
+                let b = rakt.physics.body(s.world,SAIL_BOAT) ?? return "{\"ok\":false,\"reason\":\"boat\"}"
+                if trace && s.tick%360 == 0 { r.trace.push("${s.tick/120}s ${std.f64.round(b.center.x*10.0)/10.0} ${std.f64.round(b.center.y*100.0)/100.0} ${std.f64.round(b.center.z*10.0)/10.0} v${std.f64.round(rakt.vehicles.speed(s.world,s.craft)*10.0)/10.0} up${std.f64.round(trip_up(b).y*100.0)/100.0}") }
+                let shot = if s.tick == 1500 { 1u64 } else if s.tick == 4680 { 2 } else if s.tick == 10380 { 3 } else { 0 }
+                if shot == 0 { continue }
+                let p = b.center
+                let image = if shot == 1 { sail_picture(s,rakt.spatial.v(p.x-9.0,3.4,p.z-9.0),0.72,-0.16) } else if shot == 2 { sail_picture(s,rakt.spatial.v(p.x-24.0,17.0,p.z-20.0),0.85,-0.50) } else { sail_picture(s,rakt.spatial.v(p.x-12.0,3.6,p.z-10.0),0.95,-0.17) }
+                let done = image ?? return "{\"ok\":false,\"reason\":\"picture\"}"
+                std.sys.Fs.write_atomic("prism-results/sailing/view-$shot.png",rakt.spatial.png(done)) ?? return "{\"ok\":false,\"reason\":\"write\"}"
+            }
+        }
+        let h = std.hash.Blake3.new()
+        h.update(rakt.physics.snapshot(s.world))
+        h.update(std.json.encode(s.log))
+        h.update("${rakt.ocean.stir(s.wake).energy}")
+        r.states.push(std.enc.hex_32(h.finish()))
+        r.log = s.log
+        if rate == 144 {
+            let costs:Vec<u64> = []
+            let waves:Vec<u64> = []
+            for k in 1u64..40 {
+                let a = std.sys.Clock.now()
+                let _ = rakt.ocean.advance(mut s.sea,81.0+k.to_f64()/30.0)
+                let b = std.sys.Clock.now()
+                let _ = rakt.ocean.ripple(mut s.wake,s.sea,1.0/30.0)
+                waves.push(b-a)
+                costs.push(std.sys.Clock.now()-b)
+            }
+            waves.sort()
+            costs.sort()
+            r.wave_ns = waves[20]
+            r.ripple_ns = costs[20]
+            let a = std.sys.Clock.now()
+            let sum = 0.0
+            for k in 0u64..10000 { sum += (rakt.ocean.surface(s.sea,k.to_f64()*0.37,5.0,82.3) ?? return "").height }
+            r.query_ns = (std.sys.Clock.now()-a)/10000+(if sum == 12345.0 { 1 } else { 0 })
+            // With nobody pushing, the wake must die down.
+            let before = rakt.ocean.stir(s.wake).energy
+            for _ in 0u64..600 { let _ = rakt.ocean.ripple(mut s.wake,s.sea,1.0/30.0) }
+            r.calm_ratio = rakt.ocean.stir(s.wake).energy/std.f64.max(before,0.000000000001)
+            r.bytes = rakt.ocean.bytes(s.sea)+rakt.ocean.wake_bytes(s.wake)
+        }
+    }
+    if r.states[0] != r.states[1] { r.ok = false }
+    std.json.encode(r)
+}
