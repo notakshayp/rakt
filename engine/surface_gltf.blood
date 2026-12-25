@@ -1,0 +1,106 @@
+namespace rakt.surface
+
+priv struct Sheet {
+    image:u64
+    wrap:rakt.gltf.Wrap
+    atlas:rakt.spatial.TextureAtlas
+}
+
+/// One self-contained, resident CPU material. Texture indices inside this
+/// object are one-based slots in sheets. The original scene is unchanged.
+pub struct MappedSurface {
+    sheets:Vec<Sheet>
+    color:rakt.gltf.Map
+    normal:rakt.gltf.Map
+    metal:rakt.gltf.Map
+    occlusion:rakt.gltf.Map
+    glow:rakt.gltf.Map
+    base:rakt.gltf.Rgba
+    roughness:f64
+    metallic:f64
+    emission:rakt.spatial.Point
+    scale:f64
+    strength:f64
+}
+
+priv fn cook_map(scene:rakt.gltf.Scene,mut sheets:Vec<Sheet>,map:rakt.gltf.Map,
+                 role:rakt.spatial.AtlasRole) -> Option<rakt.gltf.Map> {
+    if map.texture == 0 { return .Some(map) }
+    if map.texture > scene.textures.len() || map.set > 1 { return .None }
+    let t = scene.textures[map.texture-1]
+    if t.image == 0 || t.image > scene.images.len() || t.u != t.v || t.nearest { return .None }
+    let slot = map
+    // A packed ORM map can serve both references. Never share its linear
+    // mip chain with sRGB or tangent-space data from the same source.
+    for i in 0..sheets.len() {
+        if sheets[i].image == t.image && sheets[i].wrap == t.u && sheets[i].atlas.plan.role == role {
+            slot.texture = i+1
+            return .Some(slot)
+        }
+    }
+    let img = scene.images[t.image-1]
+    if img.mime != "image/png" || img.data.is_empty() { return .None }
+    let wrap:rakt.spatial.AtlasWrap = if t.u == .Mirror { .Mirror } else if t.u == .Clamp { .Clamp } else { .Repeat }
+    let atlas = rakt.assets.png_wrapped(img.data.view_of(),role,wrap) ?? return .None
+    sheets.push(.{image:t.image,wrap:t.u,atlas:move atlas})
+    slot.texture = sheets.len()
+    .Some(slot)
+}
+
+/// Use an imported one-based material ID. An omitted map supplies neutral
+/// values, but an explicitly referenced image must be present and decodable.
+pub fn from_gltf(scene:rakt.gltf.Scene,id:u64) -> Option<MappedSurface> {
+    if id == 0 || id > scene.materials.len() { return .None }
+    let m = scene.materials[id-1]
+    if m.unlit || m.alpha != .Opaque || !valid_light(m.emissive) { return .None }
+    let sheets:Vec<Sheet> = []
+    let color = cook_map(scene,mut sheets,m.base_map,.Color) ?? return .None
+    let normal = cook_map(scene,mut sheets,m.normal_map,.Tangent) ?? return .None
+    let metal = cook_map(scene,mut sheets,m.metal_map,.Mask) ?? return .None
+    let occlusion = cook_map(scene,mut sheets,m.occlusion_map,.Mask) ?? return .None
+    let glow = cook_map(scene,mut sheets,m.emissive_map,.Color) ?? return .None
+    .Some(.{sheets:move sheets,color:color,normal:normal,metal:metal,occlusion:occlusion,glow:glow,
+        base:m.base,roughness:m.roughness,metallic:m.metallic,emission:m.emissive,
+        scale:m.normal_scale,strength:m.occlusion_strength})
+}
+
+pub fn mapped_bytes(m:MappedSurface) -> u64 {
+    let bytes = 0u64
+    for s in m.sheets { bytes += s.atlas.data.len() }
+    bytes
+}
+
+priv fn map_texel(m:MappedSurface,map:rakt.gltf.Map,uv:[rakt.gltf.Uv],level:u64) -> Option<rakt.spatial.Point> {
+    if map.texture == 0 { return .Some(.{x:1.0,y:1.0,z:1.0}) }
+    if map.set >= uv.len() { return .None }
+    let q = uv[map.set]
+    let x = q.u*map.scale_u
+    let y = q.v*map.scale_v
+    let a = std.f64.cos(map.turn)
+    let b = std.f64.sin(map.turn)
+    let u = map.offset_u+a*x-b*y
+    let v = map.offset_v+b*x+a*y
+    let atlas = m.sheets[map.texture-1].atlas
+    let i = std.num.min(level,atlas.levels.len()-1)
+    if atlas.plan.role == .Tangent { return rakt.spatial.atlas_normal(atlas,0,i,u,v) }
+    let p = rakt.spatial.atlas_sample(atlas,0,i,u,v) ?? return .None
+    .Some(.{x:p.r,y:p.g,z:p.b})
+}
+
+/// Supply interpolated coordinates in TEXCOORD order. Sample one explicit
+/// bilinear mip per map. The normal and light directions use tangent space.
+pub fn mapped_sample(m:MappedSurface,uv:[rakt.gltf.Uv],level:u64) -> Option<Sample> {
+    let base = map_texel(m,m.color,uv,level) ?? return .None
+    let orm = map_texel(m,m.metal,uv,level) ?? return .None
+    let ao = map_texel(m,m.occlusion,uv,level) ?? return .None
+    let glow = map_texel(m,m.glow,uv,level) ?? return .None
+    let normal = rakt.spatial.v(0.0,0.0,1.0)
+    if m.normal.texture != 0 {
+        let n = map_texel(m,m.normal,uv,level) ?? return .None
+        normal = normalized(.{x:m.scale*n.x,y:m.scale*n.y,z:n.z}) ?? return .None
+    }
+    .Some(.{albedo:.{x:m.base.r*base.x,y:m.base.g*base.y,z:m.base.b*base.z},
+        normal:normal,roughness:std.num.max(0.05,m.roughness*orm.y),metalness:m.metallic*orm.z,
+        occlusion:mix(1.0,ao.x,m.strength),alpha:1.0,
+        emission:.{x:m.emission.x*glow.x,y:m.emission.y*glow.y,z:m.emission.z*glow.z}})
+}
