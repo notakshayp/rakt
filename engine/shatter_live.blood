@@ -1,0 +1,172 @@
+namespace rakt.shatter
+
+@derive(Copy,std.Json)
+pub struct Settings {
+    /// Kilograms per cubic metre.
+    pub density:f64 = 2200.0
+    /// Impulse in newton seconds that breaks one square metre of bond.
+    pub strength:f64 = 900.0
+    /// How much firmer bonds inside one cell are.
+    pub firm:f64 = 4.0
+    pub friction:f64 = 0.6
+    /// Most loose pieces kept as bodies, and ticks one may lie still.
+    pub loose:u64 = 128
+    pub rest:u64 = 600
+    /// Smaller pieces become dust instead of bodies, in cubic metres.
+    pub dust:f64 = 0.00002
+    pub filter:rakt.physics.Filter = .{}
+}
+
+@derive(Copy,Eq,std.Json)
+pub enum State { Held, Loose, Gone, Dust }
+
+/// Pieces touching an anchor box never fall by themselves.
+@derive(Copy,std.Json)
+pub struct Anchor { pub low:rakt.physics.V, pub high:rakt.physics.V }
+
+/// One placed object. Piece i is body base + i, for as long as it exists.
+@derive(std.Json)
+pub struct Object {
+    pub base:u64
+    pub origin:rakt.physics.V
+    pub rotation:rakt.physics.Rotation
+    pub states:Vec<State>
+    settings:Settings
+    shapes:Vec<u64>
+    masses:Vec<f64>
+    anchored:Vec<bool>
+    left:Vec<f64>
+    born:Vec<u64>
+    still:Vec<u64>
+}
+
+/// Kilograms by state. The four parts always add up to the cooked object.
+@derive(Copy,std.Json)
+pub struct Tally { pub held:f64 = 0.0, pub loose:f64 = 0.0, pub gone:f64 = 0.0, pub dust:f64 = 0.0, pub pieces_loose:u64 = 0 }
+
+priv fn turned(q:rakt.physics.Rotation,v:rakt.physics.V) -> rakt.physics.V { rakt.vehicles.outward(q,v) }
+
+/// Register every piece and stand the object up as fixed bodies. IDs from
+/// base upward must be free.
+pub fn place(mut w:rakt.physics.World,r:Recipe,s:Settings,base:u64,origin:rakt.physics.V,rotation:rakt.physics.Rotation,anchors:[Anchor]) -> Option<Object> {
+    if base == 0 || !finite(origin) || !(s.density > 0.0) || !(s.strength > 0.0) || !(s.firm > 0.0) || !(s.dust >= 0.0) || s.loose == 0 { return .None }
+    let o = Object {base:base,origin:origin,rotation:rotation,states:[],settings:s,shapes:[],masses:[],anchored:[],left:[],born:[],still:[]}
+    let bodies:Vec<rakt.physics.Body> = []
+    for i in 0..r.pieces.len() {
+        let p = r.pieces[i]
+        let tiny = p.volume < s.dust
+        let shape = 0u64
+        let center = p.center
+        if !tiny {
+            let q = rakt.physics.hull(mut w,p.corners.view_of()) ?? return .None
+            shape = q.id
+            center = q.offset
+            bodies.push(.{id:base+i,center:rakt.physics.add(origin,turned(rotation,center)),rotation:rotation,shape:shape,friction:s.friction,filter:s.filter})
+        }
+        let fixed = false
+        for a in anchors { for c in p.corners { if c.x >= a.low.x && c.y >= a.low.y && c.z >= a.low.z && c.x <= a.high.x && c.y <= a.high.y && c.z <= a.high.z { fixed = true } } }
+        o.shapes.push(shape)
+        o.masses.push(p.volume*s.density)
+        o.anchored.push(fixed)
+        o.states.push(.Held)
+        o.born.push(0)
+        o.still.push(0)
+    }
+    for b in r.bonds { o.left.push(b.area*s.strength*(if r.pieces[b.a].cell == r.pieces[b.b].cell { s.firm } else { 1.0 })) }
+    if !rakt.physics.insert(mut w,bodies.view_of()) { return .None }
+    .Some(move o)
+}
+
+pub fn tally(o:Object) -> Tally {
+    let t = Tally {}
+    for i in 0..o.states.len() {
+        let m = o.masses[i]
+        match o.states[i] {
+            .Held => { t.held += m }
+            .Loose => { t.loose += m; t.pieces_loose += 1 }
+            .Gone => { t.gone += m }
+            .Dust => { t.dust += m }
+        }
+    }
+    t
+}
+
+/// Hit the object at a world point. Bonds near it weaken or break, everything
+/// that has lost its support falls, and freed pieces share the impulse by
+/// mass. Velocity and spin are the object's own motion. Returns freed pieces.
+pub fn strike(mut w:rakt.physics.World,mut o:Object,r:Recipe,at:rakt.physics.V,impulse:rakt.physics.V,radius:f64,velocity:rakt.physics.V,spin:rakt.physics.V) -> Option<Vec<u64>> {
+    if !finite(at) || !finite(impulse) || !(radius > 0.0) || !finite(velocity) || !finite(spin) || r.bonds.len() != o.left.len() { return .None }
+    let force = rakt.physics.length(impulse)
+    for k in 0..r.bonds.len() {
+        if o.left[k] <= 0.0 { continue }
+        let p = rakt.physics.add(o.origin,turned(o.rotation,r.bonds[k].at))
+        let near = 1.0-rakt.physics.length(rakt.physics.sub(p,at))/radius
+        if near > 0.0 { o.left[k] = std.f64.max(0.0,o.left[k]-force*near*near) }
+    }
+    // Support spreads from anchors through bonds that still hold.
+    let n = o.states.len()
+    let ends:Vec<Vec<u64>> = []
+    for _ in 0..n { ends.push([]) }
+    for k in 0..r.bonds.len() {
+        let b = r.bonds[k]
+        if o.left[k] <= 0.0 || o.states[b.a] != .Held || o.states[b.b] != .Held { continue }
+        ends[b.a].push(b.b)
+        ends[b.b].push(b.a)
+    }
+    let safe = Vec.filled<bool>(n,false)
+    let todo:Vec<u64> = []
+    for i in 0..n { if o.states[i] == .Held && o.anchored[i] { safe[i] = true; todo.push(i) } }
+    let next = 0u64
+    while next < todo.len() {
+        let i = todo[next]
+        next += 1
+        for j in ends[i] { if !safe[j] { safe[j] = true; todo.push(j) } }
+    }
+    let freed:Vec<u64> = []
+    for i in 0..n { if o.states[i] == .Held && !safe[i] { freed.push(i) } }
+    let shares:Vec<f64> = []
+    let whole = 0.0
+    for i in freed {
+        let p = rakt.physics.add(o.origin,turned(o.rotation,r.pieces[i].center))
+        let near = std.f64.max(0.0,1.0-rakt.physics.length(rakt.physics.sub(p,at))/radius)
+        let share = if o.shapes[i] == 0 { 0.0 } else { near*near*o.masses[i] }
+        shares.push(share)
+        whole += share
+    }
+    for k in 0..freed.len() {
+        let i = freed[k]
+        o.born[i] = rakt.physics.tick(w)
+        if o.shapes[i] == 0 { o.states[i] = .Dust; continue }
+        let b = rakt.physics.body(w,o.base+i) ?? return .None
+        let arm = rakt.physics.sub(b.center,o.origin)
+        b.velocity = rakt.physics.add(velocity,cross(spin,arm))
+        if whole > 0.0 { b.velocity = rakt.physics.add(b.velocity,rakt.physics.mul(impulse,shares[k]/whole/o.masses[i])) }
+        b.spin = spin
+        b.inverse_mass = 1.0/o.masses[i]
+        b.asleep = false
+        b.quiet = 0
+        if !rakt.physics.change(mut w,b) { return .None }
+        o.states[i] = .Loose
+    }
+    .Some(move freed)
+}
+
+/// Retire pieces that have lain still long enough, and the oldest ones over
+/// the budget. Call once per tick. Returns the pieces taken away.
+pub fn tidy(mut w:rakt.physics.World,mut o:Object) -> Vec<u64> {
+    let out:Vec<u64> = []
+    let live:Vec<(u64,u64,u64)> = []
+    for i in 0..o.states.len() {
+        if o.states[i] != .Loose { continue }
+        let b = rakt.physics.body(w,o.base+i) ?? continue
+        o.still[i] = if b.asleep { o.still[i]+1 } else { 0 }
+        if o.still[i] >= o.settings.rest { out.push(i) } else { live.push((if b.asleep { 0 } else { 1 },o.born[i],i)) }
+    }
+    if live.len() > o.settings.loose {
+        // Sleeping pieces go first, then the ones that broke off earliest.
+        live.sort()
+        for k in 0..live.len()-o.settings.loose { out.push(live[k].2) }
+    }
+    for i in out { if rakt.physics.remove(mut w,o.base+i) { o.states[i] = .Gone } }
+    out
+}
