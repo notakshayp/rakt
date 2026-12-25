@@ -1,0 +1,185 @@
+namespace rakt.spatial
+
+/// Report the colour, texture coordinate and alpha-test channels carried
+/// by the actual indexed vertex stream. A validator can use the result to
+/// compare authored requirements with the packed layout before submission.
+pub fn material_channels(mesh:Indexed) -> u64 {
+    if chunk_layout(mesh) is .None { return 0 }
+    let data = mesh.vertices.view_of()
+    let ids = mesh.indices.view_of()
+    let channels:u64 = 1
+    for j in 0..ids.len()/4 {
+        let at = std.bytes.load_u32_le(ids,j*4).to_u64()*16
+        let word = std.bytes.load_u32_le(data,at+12)
+        if (word & 0x80000000) != 0 { channels = channels | 2 }
+        if (word & 0xc0000000) == 0xc0000000 { channels = channels | 4 }
+    }
+    channels
+}
+
+/// A declared asset class, instance ID and LOD identify an authored row.
+/// Channel bits are defined by the importing client and tested independently
+/// of visibility. View bits are light 1, reflection 2, main 4.
+@derive(Copy,std.Json)
+pub struct SceneEntry {
+    pub id:u64
+    pub category:u64
+    pub tier:u64
+    pub supplied:bool = true
+    pub handle:Option<ChunkHandle> = .None
+    pub required_channels:u64 = 0
+    pub accepted_channels:u64 = 0
+    pub required_views:u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct SceneTally {
+    pub category:u64
+    pub tier:u64
+    pub view:u64
+    pub expected:u64 = 0
+    pub supplied:u64 = 0
+    pub missing:u64 = 0
+    pub rejected:u64 = 0
+    pub unsupported:u64 = 0
+    pub accepted:u64 = 0
+    pub outside:u64 = 0
+    pub water_clipped:u64 = 0
+    pub submitted:u64 = 0
+    pub triangles:u64 = 0
+    pub absent_required:u64 = 0
+}
+
+@derive(std.Json)
+pub struct SceneDecision {
+    pub id:u64
+    pub group:u64
+    pub submitted:bool = false
+    pub triangles:u64 = 0
+    pub missing_channels:u64 = 0
+    pub missing_view:bool = false
+    pub reason:str = ""
+}
+
+@derive(std.Json)
+pub struct SceneAudit {
+    pub ready:bool = true
+    pub untracked:u64 = 0
+    pub groups:Vec<SceneTally> = []
+    pub decisions:Vec<SceneDecision> = []
+    pub target_bytes:u64
+    pub geometry:ChunkStats
+}
+
+priv fn audit_view(mut result:SceneAudit,store:ChunkStore,pass:ChunkPass,
+                   entries:[SceneEntry],water:f64,bit:u64) {
+    let members = Vec.filled<u64>(store.entries.len(),0)
+    for draw in pass.draws { members[draw.handle.slot] = draw.indices/3 }
+    for e in entries {
+        let group = result.groups.len()
+        for j in 0..result.groups.len() {
+            let current = result.groups[j]
+            if current.view == bit && current.tier == e.tier && current.category == e.category {
+                group = j
+                break
+            }
+        }
+        if group == result.groups.len() { result.groups.push(.{category:e.category,tier:e.tier,view:bit}) }
+        let s = result.groups[group]
+        let d = SceneDecision {id:e.id,group:group}
+        s.expected += 1
+        if e.supplied { s.supplied += 1 }
+        if !e.supplied {
+            s.missing += 1
+            d.reason = "missing_input"
+            result.ready = false
+        } else if e.handle is .Some(h) && chunk_exists(store,h) {
+            s.accepted += 1
+            d.missing_channels = e.required_channels ^ (e.accepted_channels & e.required_channels)
+            if d.missing_channels != 0 { s.unsupported += 1; result.ready = false }
+            d.triangles = members[h.slot]
+            d.submitted = d.triangles != 0
+            if d.submitted {
+                s.submitted += 1
+                s.triangles += d.triangles
+                d.reason = "submitted"
+            } else {
+                let b = store.entries[h.slot].bounds
+                if bit == 2 && ((pass.clip_sign > 0.0 && b.high.y < water) ||
+                                  (pass.clip_sign < 0.0 && b.low.y > water)) {
+                    s.water_clipped += 1
+                    d.reason = "water_plane"
+                } else {
+                    s.outside += 1
+                    d.reason = "outside_view"
+                }
+            }
+        } else {
+            s.rejected += 1
+            d.reason = "no_live_handle"
+            result.ready = false
+        }
+        if (e.required_views & bit) != 0 && !d.submitted {
+            d.missing_view = true
+            s.absent_required += 1
+            result.ready = false
+        }
+        result.groups[group] = s
+        result.decisions.push(move d)
+    }
+}
+
+/// Audits the renderer's actual three selection lists. A submission does
+/// not guarantee fragment coverage. Use matched captures for the latter.
+/// Duplicate identities and aliased handles are invalid evidence.
+pub fn audit_scene(store:ChunkStore,views:SceneViews,entries:[SceneEntry]) -> Result<SceneAudit,str> {
+    if entries.is_empty() || entries.len() > 4096 { return .Err("inventory_size") }
+    let .Ok(plan) = scene_plan(store,views) else { return .Err("scene_plan") }
+    let stats = chunk_stats(store)
+    let out = SceneAudit {target_bytes:plan.target_bytes,geometry:stats,untracked:stats.live}
+    let owned = Vec.filled<bool>(store.entries.len(),false)
+    let ids:Vec<u64> = []
+    for e in entries {
+        if e.id == 0 || e.category == 0 || e.required_views > 7 || (!e.supplied && e.handle is .Some(_)) {
+            return .Err("inventory_entry")
+        }
+        ids.push(e.id)
+        if e.handle is .Some(h) && chunk_exists(store,h) {
+            if owned[h.slot] { return .Err("duplicate_handle") }
+            owned[h.slot] = true
+            out.untracked -= 1
+        }
+    }
+    ids.sort()
+    for i in 1..ids.len() { if ids[i] == ids[i-1] { return .Err("duplicate_id") } }
+    if out.untracked != 0 { out.ready = false }
+    audit_view(mut out,store,plan.shadow,entries,views.water_y,1)
+    audit_view(mut out,store,plan.mirror,entries,views.water_y,2)
+    audit_view(mut out,store,plan.camera,entries,views.water_y,4)
+    .Ok(move out)
+}
+
+test "required classes, missing channels, unregistered and stale handles block comparison" {
+    let s = ChunkStore {}
+    let .Some(layout) = chunk_layout(chunk_triangle(4.0)) else { assert false; return }
+    let .Ok(a) = commit_chunk(mut s,layout,.None) else { assert false; return }
+    let p = projection(.{eye:v(0.0,1.0,0.0)},320,180)
+    let vws = SceneViews {camera:p,light:p,water_y:0.0}
+    let rows:Vec<SceneEntry> = [.{id:4,category:1,tier:2,handle:.Some(a),required_channels:7,accepted_channels:7,required_views:5}]
+    let .Ok(clean) = audit_scene(s,vws,rows.view_of()) else { assert false; return }
+    assert clean.ready && clean.groups[2].triangles == 1
+    rows[0].accepted_channels = 3
+    let .Ok(bad) = audit_scene(s,vws,rows.view_of()) else { assert false; return }
+    assert !bad.ready && bad.decisions[2].missing_channels == 4 && bad.groups[2].unsupported == 1
+    rows[0].handle = .None
+    rows[0].supplied = false
+    let .Ok(gap) = audit_scene(s,vws,rows.view_of()) else { assert false; return }
+    assert !gap.ready && gap.untracked == 1 && gap.groups[2].missing == 1
+    assert retire_chunk(mut s,a)
+    rows[0].supplied = true
+    rows[0].handle = .Some(a)
+    let .Ok(stale) = audit_scene(s,vws,rows.view_of()) else { assert false; return }
+    assert !stale.ready && stale.groups[2].rejected == 1 && stale.groups[2].absent_required == 1
+    rows.push(.{id:4,category:2,tier:1})
+    assert audit_scene(s,vws,rows.view_of()) is .Err("duplicate_id")
+}

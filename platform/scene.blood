@@ -100,9 +100,17 @@ priv fn scene_surfaces(mut g:Renderer,v:rakt.spatial.SceneViews) -> Result<u64,s
     .Ok(scene_bytes(a)+scene_bytes(b)+scene_bytes(c))
 }
 
-priv fn scene_constants(g:Renderer,pass:rakt.spatial.ChunkPass,t:f64,y:f64,role:f64) -> u64 needs { Cocoa } {
+priv fn scene_constants(g:Renderer,pass:rakt.spatial.ChunkPass,t:f64,y:f64,role:f64,source:Option<rakt.lighting.Light>) -> u64 needs { Cocoa } {
     let bytes = chunk_record(pass,t,y)
     vector(mut bytes,rakt.spatial.v(g.mask_cutoff.to_f64()/255.0,role,0.0),0.0)
+    let zero = rakt.spatial.v(0.0,0.0,0.0)
+    if source is .Some(lamp) {
+        vector(mut bytes,lamp.origin ?? return 0,lamp.range_m)
+        vector(mut bytes,lamp.radiance,0.0)
+    } else {
+        vector(mut bytes,zero,0.0)
+        vector(mut bytes,zero,0.0)
+    }
     buffer(g.device,bytes)
 }
 
@@ -124,7 +132,7 @@ priv fn resolve_scene(g:Renderer,cmd:u64,target:u64,camera:u64,light:u64) -> boo
 }
 
 priv fn draw_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,live:bool,frame:u64,
-                   queued:bool,observe:bool) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
+                   queued:bool,observe:bool,pump:bool) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
     let start = std.sys.Clock.now()
     if !g.scene_mode { return .Err("scene_required") }
     if (queued || observe) && frame == 0 { return .Err("invalid_frame") }
@@ -146,15 +154,15 @@ priv fn draw_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,live:bool,fram
     let pool = Cocoa.pool()
     defer Cocoa.drain(pool)
     if live {
-        if g.scene_window != 0 && !poll_window(g.scene_window) { return .Err("closed") }
+        if pump && g.scene_window != 0 && !poll_window(g.scene_window) { return .Err("closed") }
         if !resize(mut g,w,h) { return .Err("resize") }
     }
     let old = scene_bytes(g.main)+scene_bytes(g.mirror)+scene_bytes(g.light)+scene_spare(g)
     let .Ok(added) = scene_surfaces(mut g,v) else { return .Err("scene_targets") }
     if spare == 0 && scene_spare(g) != 0 { drop_scene_spare(mut g) }
-    let light = scene_constants(g,plan.shadow,t,v.water_y,0.0)
-    let mirror = scene_constants(g,plan.mirror,t,v.water_y,1.0)
-    let camera = scene_constants(g,plan.camera,t,v.water_y,2.0)
+    let light = scene_constants(g,plan.shadow,t,v.water_y,0.0,v.point)
+    let mirror = scene_constants(g,plan.mirror,t,v.water_y,1.0,v.point)
+    let camera = scene_constants(g,plan.camera,t,v.water_y,2.0,v.point)
     defer drop_object(light)
     defer drop_object(mirror)
     defer drop_object(camera)
@@ -221,24 +229,30 @@ priv fn draw_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,live:bool,fram
 }
 
 pub fn capture_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
-    draw_scene(mut g,v,t,false,0,false,false)
+    draw_scene(mut g,v,t,false,0,false,false,false)
 }
 
 pub fn present_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
-    draw_scene(mut g,v,t,true,0,false,false)
+    draw_scene(mut g,v,t,true,0,false,false,true)
 }
 
 /// Commit a complete multipass draw. Collect its GPU result by ID via
 /// collect_indexed. The queue holds at most two outstanding submissions.
 pub fn queue_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,frame:u64) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
-    draw_scene(mut g,v,t,true,frame,true,false)
+    draw_scene(mut g,v,t,true,frame,true,false,true)
 }
 
 /// Also retain a display receipt. Copies are opt-in via enable_display_copies.
 /// Collect each receipt with collect_display after retiring the GPU work.
 pub fn observe_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,frame:u64,
                      queued:bool) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
-    draw_scene(mut g,v,t,true,frame,queued,true)
+    draw_scene(mut g,v,t,true,frame,queued,true,true)
+}
+
+/// Use after scene_keys. Events arriving during simulation and encoding
+/// remain queued for the next input sample.
+pub fn present_after_input(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64) -> Result<SceneFrame,str> needs { Cocoa,std.sys.Clock } {
+    draw_scene(mut g,v,t,true,0,false,false,false)
 }
 
 test "scene queue rotates all three target pairs and charges both slots" {
@@ -611,4 +625,65 @@ test "scene material references cannot outlive the table" {
     assert bound_materials(0,0) && !bound_materials(0,1)
     assert bound_materials(64,std.u64.MAX) && !bound_materials(63,std.u64.MAX)
     assert bound_materials(3,5) && !bound_materials(2,5)
+}
+
+/// Inspect the same resident chunks used by capture_scene and present_scene.
+pub fn inspect_resident(g:Renderer,v:rakt.spatial.SceneViews,entries:[rakt.spatial.SceneEntry])
+    -> Result<rakt.spatial.SceneAudit,str> {
+    if !g.scene_mode { return .Err("scene_required") }
+    rakt.spatial.audit_scene(g.chunks,v,entries)
+}
+
+@derive(Copy)
+pub struct ScenePress {
+    pub code:u64
+    pub repeated:bool = false
+}
+
+/// Collect queued press events once before presentation. Leave event
+/// dispatch, keyboard ownership and close decisions with the application.
+pub fn scene_keys(g:Renderer) -> Option<Vec<ScenePress>> needs { Cocoa } {
+    if g.scene_window == 0 { return .None }
+    let application = Cocoa.send(Cocoa.cls(c"NSApplication"),Cocoa.sel(c"sharedApplication"))
+    let mode = string(c"kCFRunLoopDefaultMode")
+    let keys:Vec<ScenePress> = []
+    for _ in 0u64..64 {
+        let event = Cocoa.event(application,Cocoa.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),std.u64.MAX,0,mode,1)
+        if event == 0 { break }
+        if Cocoa.send(event,Cocoa.sel(c"type")) == 10 {
+            let key = Cocoa.key(event,Cocoa.sel(c"keyCode")).to_u64()
+            if key == 53 { return .None }
+            keys.push(.{code:key,repeated:Cocoa.flag(event,Cocoa.sel(c"isARepeat")) != 0})
+        } else { let _ = Cocoa.one(application,Cocoa.sel(c"sendEvent:"),event) }
+    }
+    let _ = Cocoa.send(application,Cocoa.sel(c"updateWindows"))
+    if Cocoa.flag(g.scene_window,Cocoa.sel(c"isVisible")) == 0 { return .None }
+    .Some(move keys)
+}
+
+/// One retained, decoded clip. This is a device playback sink for an
+/// existing recording. The simulation owns its trigger tick.
+pub struct SoundClip { handle:u64 = 0 }
+
+pub fn load_clip(data:[u8]) -> Option<SoundClip> needs { Cocoa } {
+    if data.is_empty() || data.len() > 16777216 { return .None }
+    let raw = Cocoa.bytes(Cocoa.cls(c"NSData"),Cocoa.sel(c"dataWithBytes:length:"),data)
+    if raw == 0 { return .None }
+    let obj = Cocoa.one(alloc(c"NSSound"),Cocoa.sel(c"initWithData:"),raw)
+    if obj == 0 { return .None }
+    .Some(.{handle:obj})
+}
+
+pub fn trigger_clip(clip:SoundClip) -> bool needs { Cocoa } {
+    if clip.handle == 0 { return false }
+    let _ = Cocoa.flag(clip.handle,Cocoa.sel(c"stop"))
+    Cocoa.flag(clip.handle,Cocoa.sel(c"play")) != 0
+}
+
+pub fn close_clip(mut clip:SoundClip) needs { Cocoa } {
+    if clip.handle != 0 {
+        let _ = Cocoa.flag(clip.handle,Cocoa.sel(c"stop"))
+        drop_object(clip.handle)
+        clip.handle = 0
+    }
 }

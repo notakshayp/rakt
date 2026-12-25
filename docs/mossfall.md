@@ -1,0 +1,78 @@
+# Mossfall
+
+A moving geometry and interaction test in an external Blood game. A courier waits by a lamp on the lakeshore. At 30 ticks per second, the automatic path takes 36 seconds. The camera walks through a shelter, looks through an opening and approaches the courier. The interaction changes the lamp and face colours. The last turn looks across the water.
+
+## Inspect the geometry
+
+These are the actual 320 × 180 CPU diagnostic images from the [Linux run at d45e3fd](https://github.com/notakshayp/rakt/actions/runs/51539994996/job/159286348028). The camera projection for the scene is 1280 × 720. The images use face normals, a shadow probe and flat swatches for mapped materials. Use them to find lost triangles or selection errors. They do not measure Metal appearance or frame time.
+
+| 0 · Approach | 420 · Shelter | 564 · Look right |
+| --- | --- | --- |
+| ![Path to the shelter](evidence/mossfall-0.png) | ![Under the roof](evidence/mossfall-420.png) | ![Opening toward the lake](evidence/mossfall-564.png) |
+
+| 775 · In reach | 825 · Interaction | 1079 · Falls |
+| --- | --- | --- |
+| ![Courier before interaction](evidence/mossfall-775.png) | ![Courier at the trigger](evidence/mossfall-825.png) | ![Cliffs and falling water](evidence/mossfall-1079.png) |
+
+Two 1,080-tick simulations produced the same gameplay digest, triangle totals and geometry traffic. The shelter ray hit on 267 ticks, the original reach ray hit on 352 and the near mesh was selected on 429. The manual control test also requires the courier to be in the player's forward cone. Only tick 825 triggered the automatic cue. Across the three views, 2,154 instances omitted from the main camera still contributed to the shadow or reflection list. The 12 slots peaked at 376,760 bytes of packed geometry. The initial upload was 362,760 bytes and the total including all replacements was 81,890,496 bytes. These counts exclude textures, driver allocations and other renderer resources.
+
+Run `blood run rakt.bench` from the repository root at a committed revision with Blood 0.0.19. The suite writes `mossfall-<tick>.json` and eight PNGs per pose beside the benchmark report. For a portable replay in isolation, run the following from the root.
+
+```sh
+set -eu
+stage=$(mktemp -d)
+git archive HEAD examples/consumer | tar -xf - -C "$stage"
+root="$stage/examples/consumer"
+git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/kit"
+cp docs/evidence/ember.wav "$root/"
+cd "$root"
+blood check
+blood test
+blood run prism.mossfall
+```
+
+The export writes `prism-results/mossfall/pose-<tick>.json` with the camera, inputs, simulation flags, inventory and 36 decisions. In [audit_scene](../engine/scene_audit.blood) the view bits are 1 for the light, 2 for the reflection and 4 for the main camera. Each view lists one decision per asset in inventory order. The game declares its channel requirements before selection. The engine checks the live handle and accounts for missing inputs separately from visibility.
+
+[The gallery](../examples/consumer/prism/hollow_gallery.blood) compares every pixel of all seven outputs against the same pose submitted without culling. The eighth file, `all`, retains the reference colour. Read labels as 24-bit RGB integers. Zero in `owners` marks the background.
+
+| Suffix | Meaning |
+| --- | --- |
+| `color` | Shadowed geometry with diagnostic material colours |
+| `depth` | Linear eye depth from white at zero to black at 68 m |
+| `normals` | Camera-facing world face normal mapped from −1…1 to RGB |
+| `material` | High byte of the first vertex's packed material word |
+| `shadow` | White for lit surfaces, dark grey for a blocker in the light probe |
+| `owners` | One-based game asset ID |
+| `detail` | Selected tier plus one |
+
+## Run the Apple silicon build
+
+The shared device check is `blood run rakt.bench -- --metal`. For manual control, continue in the exported directory on a Mac with a graphical session.
+
+```sh
+test "$(uname -sm)" = "Darwin arm64"
+app=Mossfall.app/Contents
+mkdir -p "$app/MacOS" "$app/Resources"
+cp prism/Info.plist "$app/"
+cp kit/platform/scene.metal ember.wav "$app/Resources/"
+blood build prism.main -o "$app/MacOS/prism"
+echo play > "$app/Resources/mossfall.txt"
+codesign --force --sign - Mossfall.app
+codesign --verify --strict Mossfall.app
+open -n -W Mossfall.app
+```
+
+The app checks for the native arm64 executable produced by this build before opening Cocoa. The app starts on the automatic path. W and S step along the route, A and D turn and Space toggles the lamp when in reach. Any of those keys takes control. R clears the manual turn and resumes the route. If you stepped past the encounter without interacting, R returns to the encounter. A successful manual interaction consumes the automatic cue. Repeated Space events are ignored. Escape exits. The manual session ends after six minutes. The recording is the existing [Ember effect](evidence/ember.wav).
+
+To switch modes change the marker, sign again and reopen. Check `prism-results/mossfall-<mode>.json` for a fresh success report. The app uses the same resident scene renderer in each mode.
+
+* `proof` captures six pairs with culling enabled and disabled, checks the planned draw counts and records the replay digest. The comparison is between two Metal submissions at each pose.
+* `walk` plays the automatic route in a window and fires the sound. It records work time including synchronization, completion intervals, GPU timing and peak RSS. Completion times do not establish display pacing.
+* `film` writes 1,080 fixed-step frames in `prism-results/mossfall/`. To mux the existing cue at tick 825 after a successful capture, run the command below. This is an offline export.
+* `play` accepts input. The gameplay digest can diverge from the automatic route.
+
+```sh
+ffmpeg -framerate 30 -start_number 0 -i prism-results/mossfall/frame-%d.png -itsoffset 27.5 -i ember.wav -map_metadata -1 -c:v libx264 -pix_fmt yuv420p -c:a aac -t 36 Mossfall.mp4
+```
+
+The automated hardware pass requires a fresh gameplay digest match, six paired images, the cue at tick 825 and 1,080 GPU timings. Device execution, the film, actual display pacing and the M5 budget remain unverified here. This fixture uses procedural moving geometry and a colour change at the lamp. Skinned facial animation, finite-range lighting, glass and the final surface and weather treatment still need integration for [#3](https://github.com/notakshayp/rakt/issues/3).

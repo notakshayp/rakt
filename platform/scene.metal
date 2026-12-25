@@ -2,7 +2,7 @@
 using namespace metal;
 
 struct Lens {
-    float4 eye, side, up, forward, lens, water, settings;
+    float4 eye, side, up, forward, lens, water, settings, point, energy;
 };
 
 struct SurfaceVertex {
@@ -153,6 +153,18 @@ fragment float4 developScene(Screen v [[stage_in]], constant Lens &c [[buffer(0)
     if (rz <= 0.f) return float4(sqrt(sky),1.f);
     const float4 base = material.read(pixel);
     float3 rgb = base.rgb*visibility(world,normal,light,shadow);
+    // Finite window and near-field clamp match rakt.lighting.incident.
+    // The resolve handles two-sided surfaces. A disabled source has radius zero.
+    if (c.point.w > 0.f) {
+        const float3 delta = c.point.xyz - world;
+        const float distance2 = dot(delta,delta);
+        const float radius2 = c.point.w*c.point.w;
+        if (distance2 < radius2 && distance2 > 1.e-14f) {
+            const float window = 1.f - distance2/radius2;
+            const float cosNL = abs(dot(normal,delta*rsqrt(distance2)));
+            rgb += base.rgb*c.energy.rgb*(window*window*cosNL/max(0.01f,distance2));
+        }
+    }
     if (base.a >= 0.5f) {
         // Eye and basis reflected together. A point on the plane maps to the same pixel.
         const float4 reflection = mirror.read(pixel);
