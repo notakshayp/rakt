@@ -1,0 +1,172 @@
+namespace rakt.crew
+
+/// One piece of a frame. Resources are numbers the game assigns. Two jobs
+/// conflict when either writes something the other touches. A conflicting job
+/// waits for every earlier job in the list that it conflicts with.
+@derive(std.Json)
+pub struct Job {
+    pub reads:Vec<u64> = []
+    pub writes:Vec<u64> = []
+    /// Higher starts first among jobs that are ready together.
+    pub priority:u64 = 0
+    /// Most bytes this job may keep in its own lane.
+    pub scratch:u64 = 0
+}
+
+/// Jobs in one stage never conflict. The plan depends only on the job list,
+/// so every machine runs the same stages.
+@derive(std.Json)
+pub struct Plan {
+    pub stages:Vec<Vec<u64>>
+    pub scratch:u64
+    stage_of:Vec<u64>
+}
+
+/// Time measured around each job. Idle is worker time left unused while a
+/// stage waits for its longest job.
+@derive(Copy,std.Json)
+pub struct Load {
+    pub wall_ns:u64 = 0
+    pub busy_ns:u64 = 0
+    pub idle_ns:u64 = 0
+    pub longest_ns:u64 = 0
+}
+
+priv fn meets(a:[u64],b:[u64]) -> bool {
+    for x in a { for y in b { if x == y { return true } } }
+    false
+}
+
+pub fn conflict(a:Job,b:Job) -> bool {
+    meets(a.writes.view_of(),b.writes.view_of()) || meets(a.writes.view_of(),b.reads.view_of()) ||
+        meets(a.reads.view_of(),b.writes.view_of())
+}
+
+/// Refuse unbounded frames before any work starts.
+pub fn plan(jobs:[Job],scratch_limit:u64) -> Result<Plan,str> {
+    if jobs.is_empty() || jobs.len() > 256 { return .Err("job_count") }
+    let total = 0u64
+    let stage_of:Vec<u64> = []
+    let last = 0u64
+    for i in 0..jobs.len() {
+        if jobs[i].reads.len()+jobs[i].writes.len() > 64 { return .Err("job_resources") }
+        if jobs[i].scratch > scratch_limit || total > scratch_limit-jobs[i].scratch { return .Err("scratch_budget") }
+        total += jobs[i].scratch
+        let at = 0u64
+        for k in 0..i { if stage_of[k] >= at && conflict(jobs[k],jobs[i]) { at = stage_of[k]+1 } }
+        stage_of.push(at)
+        last = std.num.max(last,at)
+    }
+    let stages:Vec<Vec<u64>> = []
+    for s in 0..last+1 {
+        let list:Vec<u64> = []
+        for i in 0..jobs.len() {
+            if stage_of[i] != s { continue }
+            let k = list.len()
+            list.push(i)
+            while k > 0 && jobs[list[k-1]].priority < jobs[i].priority {
+                let older = list[k-1]
+                list[k] = older
+                k -= 1
+            }
+            list[k] = i
+        }
+        stages.push(move list)
+    }
+    .Ok(.{stages:move stages,scratch:total,stage_of:move stage_of})
+}
+
+/// State owned by one job, and by whichever worker runs it. Workers never
+/// share a lane, so results cannot depend on how many workers there are.
+pub struct Lane<L> { pub job:u64, pub state:L, pub start_ns:u64 = 0, pub busy_ns:u64 = 0 }
+
+/// Put lanes in the order of the plan: by stage, then by priority.
+pub fn lanes<L: std.Storable>(p:Plan,move states:Vec<L>) -> Option<Vec<Lane<L>>> {
+    if states.len() != p.stage_of.len() { return .None }
+    let slots:Vec<Option<L>> = []
+    for s in move states { slots.push(.Some(move s)) }
+    let list:Vec<Lane<L>> = []
+    for stage in p.stages {
+        for j in stage {
+            let old = std.Vec.replace(mut slots,j,.None) ?? return .None
+            let .Some(state) = move old else { return .None }
+            list.push(.{job:j,state:move state})
+        }
+    }
+    .Some(move list)
+}
+
+/// The lanes of one stage and when it began. Pass exactly this range to
+/// `std.tasks.par_for_chunks_mut` with a chunk length of one.
+@derive(Copy)
+pub struct Stage { pub first:u64, pub end:u64, start:u64 }
+
+pub fn begin(p:Plan,index:u64) -> Option<Stage> {
+    let s = range(p,index) ?? return .None
+    s.start = std.perf.now_ns()
+    .Some(s)
+}
+
+priv fn range(p:Plan,index:u64) -> Option<Stage> {
+    if index >= p.stages.len() { return .None }
+    let first = 0u64
+    for s in 0..index { first += p.stages[s].len() }
+    .Some(.{first:first,end:first+p.stages[index].len(),start:0})
+}
+
+/// Call at the start and end of a job, on the worker that runs it.
+pub fn enter<L>(mut lane:Lane<L>) { lane.start_ns = std.perf.now_ns() }
+pub fn leave<L>(mut lane:Lane<L>) { lane.busy_ns = std.perf.now_ns()-lane.start_ns }
+
+/// Add a finished stage to the frame's totals.
+pub fn finish<L>(s:Stage,list:[Lane<L>],mut load:Load) needs { std.tasks.Tasks } {
+    let wall = std.perf.now_ns()-s.start
+    let busy = 0u64
+    for i in s.first..s.end {
+        busy += list[i].busy_ns
+        load.longest_ns = std.num.max(load.longest_ns,list[i].busy_ns)
+    }
+    let width = std.num.min(std.num.max(1,std.tasks.Tasks.width()),s.end-s.first)
+    load.wall_ns += wall
+    load.busy_ns += busy
+    load.idle_ns += if wall*width > busy { wall*width-busy } else { 0 }
+}
+
+/// Lane of a job, for publishing in job order.
+pub fn lane_of(p:Plan,job:u64) -> Option<u64> {
+    let at = 0u64
+    for stage in p.stages { for j in stage { if j == job { return .Some(at) }; at += 1 } }
+    .None
+}
+
+test "jobs run together unless one writes what another touches" {
+    let jobs:Vec<Job> = [.{writes:[1]},.{reads:[9],writes:[2],priority:5},.{reads:[9],writes:[3]},.{reads:[1,2],writes:[4]},
+        .{reads:[9],priority:9},.{writes:[9]}]
+    let .Ok(p) = plan(jobs.view_of(),0) else { assert false; return }
+    assert std.json.encode(p.stages) == "[[4,1,0,2],[3,5]]"
+    assert lane_of(p,0) == .Some(2) && lane_of(p,5) == .Some(5) && lane_of(p,6) is .None
+    jobs[0].scratch = 100
+    jobs[1].scratch = 29
+    assert plan(jobs.view_of(),128) is .Err("scratch_budget") && plan(jobs.view_of(),129) is .Ok(_)
+    let none:Vec<Job> = []
+    assert plan(none.view_of(),0) is .Err("job_count")
+}
+
+test "lanes keep their own state and later stages see finished work" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let jobs:Vec<Job> = [.{writes:[1]},.{writes:[2]},.{reads:[1,2],writes:[3]}]
+        let .Ok(p) = plan(jobs.view_of(),0) else { assert false; return }
+        let states:Vec<u64> = [10,20,30]
+        let .Some(list) = lanes(p,move states) else { assert false; return }
+        for k in 0..p.stages.len() {
+            let .Some(s) = range(p,k) else { assert false; return }
+            std.tasks.par_for_chunks_mut(mut list.slice_mut(s.first,s.end),1) { i, lane =>
+                lane[0].state += lane[0].job+1
+            }
+        }
+        assert range(p,2) is .None
+        assert list[0].state == 11 && list[1].state == 22 && list[2].state == 33
+        let few:Vec<u64> = [1]
+        assert lanes(p,move few) is .None
+    }
+}
