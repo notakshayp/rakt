@@ -1,0 +1,148 @@
+namespace rakt.music
+
+/// Stereo music in a quarter of its size. Every block opens on its own, so a
+/// song can start, seek and loop anywhere.
+pub const BLOCK:u64 = 512
+const BLOCK_BYTES:u64 = 520
+const MAGIC:u32 = 0x31534d52
+
+const STEPS:[i64;89] = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767]
+const TURNS:[i64;8] = [-1,-1,-1,-1,2,4,6,8]
+
+priv fn follow(mut value:i64,mut index:i64,code:u64) {
+    let step = STEPS[index.to_u64()]
+    let d = step>>3
+    if code&4 != 0 { d += step }
+    if code&2 != 0 { d += step>>1 }
+    if code&1 != 0 { d += step>>2 }
+    value = std.num.clamp<i64>(if code&8 != 0 { value-d } else { value+d },-32768,32767)
+    index = std.num.clamp<i64>(index+TURNS[code&7],0,88)
+}
+
+/// Pack signed 16-bit stereo. A song loops from one frame to another, or
+/// plays once when both are zero.
+pub fn pack(pcm:[i64],rate:u64,loop_from:u64,loop_to:u64) -> Option<Vec<u8>> {
+    let frames = pcm.len()/2
+    if frames == 0 || pcm.len()%2 != 0 || frames > 268435456 || rate < 8000 || rate > 192000 || loop_to > frames || (loop_to > 0 && loop_from+64 > loop_to) { return .None }
+    let out = std.bytes.Bytes.new()
+    for v in [MAGIC,rate.to_u32(),frames.to_u32(),loop_from.to_u32(),loop_to.to_u32()] { out.push_u32_le(v) }
+    let index:[i64;2] = [20,20]
+    for b in 0..(frames+BLOCK-1)/BLOCK {
+        let value:[i64;2] = [0,0]
+        for c in 0u64..2 {
+            value[c] = std.num.clamp<i64>(pcm[b*BLOCK*2+c],-32768,32767)
+            out.push_u16_le((value[c]+32768).to_u16())
+            out.push_byte(index[c].to_u8())
+            out.push_byte(0)
+        }
+        for i in 0..BLOCK {
+            let byte = 0u64
+            for c in 0u64..2 {
+                let k = b*BLOCK+i
+                let want = if k < frames { std.num.clamp<i64>(pcm[k*2+c],-32768,32767) } else { 0 }
+                let step = STEPS[index[c].to_u64()]
+                let d = want-value[c]
+                let code = 0u64
+                if d < 0 { code = 8; d = -d }
+                if d >= step { code |= 4; d -= step }
+                if d >= step>>1 { code |= 2; d -= step>>1 }
+                if d >= step>>2 { code |= 1 }
+                let v = value[c]
+                let j = index[c]
+                follow(mut v,mut j,code)
+                value[c] = v
+                index[c] = j
+                byte |= code<<(c*4).to_u8()
+            }
+            out.push_byte(byte.to_u8())
+        }
+    }
+    .Some(out.view_of().to_vec())
+}
+
+pub struct Song { raw:Vec<u8>, pub rate:u64, pub frames:u64, pub loop_from:u64, pub loop_to:u64 }
+pub fn song(move raw:Vec<u8>) -> Option<Song> {
+    let r = raw.view_of()
+    if r.len() < 20+BLOCK_BYTES || std.bytes.load_u32_le(r,0) != MAGIC { return .None }
+    let rate = std.bytes.load_u32_le(r,4).to_u64()
+    let frames = std.bytes.load_u32_le(r,8).to_u64()
+    let a = std.bytes.load_u32_le(r,12).to_u64()
+    let b = std.bytes.load_u32_le(r,16).to_u64()
+    if rate < 8000 || rate > 192000 || frames == 0 || r.len() != 20+(frames+BLOCK-1)/BLOCK*BLOCK_BYTES || b > frames || (b > 0 && a+64 > b) { return .None }
+    let s = Song {raw:[],rate:rate,frames:frames,loop_from:a,loop_to:b}
+    s.raw = move raw
+    .Some(move s)
+}
+
+/// One playing song with one open block.
+priv struct Head { song:u64, at:u64, open:u64, page:Vec<rakt.acoustics.Stereo>, gain:f64, level:f64, slope:f64, done:bool }
+priv fn head(song:u64) -> Head { .{song:song,at:0,open:std.u64.MAX,page:Vec.filled<rakt.acoustics.Stereo>(BLOCK,.{}),gain:1.0,level:0.0,slope:0.0,done:true} }
+
+priv fn read(s:Song,mut h:Head) -> rakt.acoustics.Stereo {
+    if s.loop_to > 0 && h.at >= s.loop_to { h.at = s.loop_from+(h.at-s.loop_to) }
+    if h.at >= s.frames { h.done = true; return .{} }
+    let b = h.at/BLOCK
+    if b != h.open {
+        let r = s.raw.view_of()
+        let at = 20+b*BLOCK_BYTES
+        let value:[i64;2] = [std.bytes.load_u16_le(r,at).to_i64()-32768,std.bytes.load_u16_le(r,at+4).to_i64()-32768]
+        let index:[i64;2] = [std.num.min<i64>(r[at+2].to_i64(),88),std.num.min<i64>(r[at+6].to_i64(),88)]
+        for i in 0..BLOCK {
+            let byte = r[at+8+i].to_u64()
+            for c in 0u64..2 { let v = value[c]; let j = index[c]; follow(mut v,mut j,(byte>>(c*4).to_u8())&15); value[c] = v; index[c] = j }
+            h.page[i] = .{left:value[0].to_f64()/32768.0,right:value[1].to_f64()/32768.0}
+        }
+        h.open = b
+    }
+    let f = h.page[h.at%BLOCK]
+    h.at += 1
+    f
+}
+
+/// Two turntables. While one plays, the next can fade in on the other.
+pub struct Deck { songs:Vec<Song>, heads:Vec<Head>, now:u64 = 0, key:f64 = 0.0, duck:f64 = 1.0, pub depth:f64 = 0.35, pub gain:f64 = 1.0, rate:u64 }
+/// All songs must have the mixer's rate.
+pub fn deck(move songs:Vec<Song>,rate:u64) -> Option<Deck> { if songs.is_empty() || songs.len() > 64 { return .None }; for s in songs { if s.rate != rate { return .None } }; .Some(.{songs:move songs,heads:[head(0),head(0)],rate:rate}) }
+
+/// Start a song over `fade` frames while the last one fades out. A change
+/// during a fade goes on from the levels of that moment.
+pub fn play(mut d:Deck,song:u64,fade:u64) -> bool {
+    if song >= d.songs.len() || fade > 100000000 { return false }
+    if !d.heads[d.now].done && d.heads[d.now].song == song && d.heads[d.now].slope >= 0.0 { return true }
+    let other = 1-d.now
+    // Going back to a song that still fades out picks it up where it is.
+    if d.heads[other].done || d.heads[other].song != song { d.heads[other].song = song; d.heads[other].at = 0; d.heads[other].open = std.u64.MAX; d.heads[other].level = 0.0 }
+    d.heads[other].done = false
+    let step = 1.0/std.num.max<u64>(fade,1).to_f64()
+    d.heads[other].slope = step
+    d.heads[d.now].slope = -step
+    d.now = other
+    true
+}
+pub fn stop(mut d:Deck,fade:u64) { let step = 1.0/std.num.max<u64>(fade,1).to_f64(); for i in 0u64..2 { d.heads[i].slope = -step } }
+pub fn playing(d:Deck) -> Option<(u64,u64)> { let h = d.heads[d.now]; if h.done || h.slope < 0.0 { .None } else { .Some((h.song,h.at)) } }
+
+/// One frame of music. `speech` is how loud voices are now. Music steps back
+/// for them within 40 ms and returns over about a second.
+pub fn next(mut d:Deck,speech:f64) -> rakt.acoustics.Stereo {
+    let sum = rakt.acoustics.Stereo {}
+    for i in 0u64..2 {
+        if d.heads[i].done { continue }
+        let h = std.num.clamp<f64>(d.heads[i].level+d.heads[i].slope,0.0,1.0)
+        d.heads[i].level = h
+        if h == 0.0 && d.heads[i].slope < 0.0 { d.heads[i].done = true; continue }
+        let f = read(d.songs[d.heads[i].song],mut d.heads[i])
+        // Equal power, so the change has no dip in the middle.
+        let g = std.f64.sin(h*1.5707963267948966)
+        sum.left += f.left*g
+        sum.right += f.right*g
+    }
+    let r = d.rate.to_f64()
+    d.key = std.f64.max(std.f64.abs(speech),d.key*(1.0-4.0/r))
+    let want = if d.key > 0.02 { d.depth } else { 1.0 }
+    d.duck += (want-d.duck)*(if want < d.duck { 40.0/r } else { 3.0/r })
+    sum.left *= d.duck*d.gain
+    sum.right *= d.duck*d.gain
+    sum
+}
+pub fn ducked(d:Deck) -> f64 { d.duck }

@@ -1,0 +1,147 @@
+namespace rakt.speaker
+
+/// The way from the game's mixer to a sound device. One thread writes and
+/// one device callback reads. Neither waits for the other, takes a lock or
+/// allocates.
+const FADE:u64 = 96
+
+pub struct Line { slots:Vec<std.sync.Atomic<u64>>, written:std.sync.Atomic<u64>, read:std.sync.Atomic<u64>, gaps:std.sync.Atomic<u64>, silent:std.sync.Atomic<u64> }
+
+/// Room for some frames, a power of two from 64 to 65,536.
+pub fn line(frames:u64) -> Option<Line> {
+    if frames < 64 || frames > 65536 || frames&(frames-1) != 0 { return .None }
+    let slots:Vec<std.sync.Atomic<u64>> = Vec.with_capacity(frames)
+    for _ in 0..frames { slots.push(std.sync.Atomic.new(0u64)) }
+    .Some(.{slots:move slots,written:std.sync.Atomic.new(0u64),read:std.sync.Atomic.new(0u64),gaps:std.sync.Atomic.new(0u64),silent:std.sync.Atomic.new(0u64)})
+}
+pub fn waiting(l:Line) -> u64 { let w = l.written.load(.Acquire); w-std.num.min<u64>(l.read.load(.Acquire),w) }
+pub fn room(l:Line) -> u64 { l.slots.len()-waiting(l) }
+/// How often the device ran dry, and for how many frames.
+pub fn gaps(l:Line) -> u64 { l.gaps.load(.Relaxed) }
+pub fn silent(l:Line) -> u64 { l.silent.load(.Relaxed) }
+
+priv fn fold(f:rakt.acoustics.Stereo) -> u64 { (std.f32.to_bits(f.left.to_f32()).to_u64()<<32)|std.f32.to_bits(f.right.to_f32()).to_u64() }
+
+priv fn keep(a:std.sync.Atomic<u64>,v:u64) { a.store(v,.Relaxed) }
+priv fn peek(a:std.sync.Atomic<u64>) -> u64 { a.load(.Relaxed) }
+
+/// The game's side. Writes what fits and returns how much that was.
+pub fn push(l:Line,frames:[rakt.acoustics.Stereo]) -> u64 {
+    let at = l.written.load(.Relaxed)
+    let n = std.num.min<u64>(frames.len(),room(l))
+    let mask = l.slots.len()-1
+    for i in 0..n { keep(l.slots[(at+i)&mask],fold(frames[i])) }
+    l.written.store(at+n,.Release)
+    n
+}
+
+/// What the device callback remembers between calls.
+@derive(Copy)
+pub struct Ear { left:f32 = 0.0, right:f32 = 0.0, gain:f32 = 0.0, dry:bool = true, prime:u64 }
+/// Playing starts, and starts again after a gap, once `prime` frames wait.
+pub fn ear(prime:u64) -> Ear { .{prime:std.num.max<u64>(prime,1)} }
+
+/// The device's side. Always fills `out`, two numbers a frame. When frames
+/// run out the sound fades within 4 ms instead of clicking, and fades in when
+/// it returns.
+pub fn pull(l:Line,mut e:Ear,mut out:[f32]) {
+    let n = out.len()/2
+    let at = l.read.load(.Relaxed)
+    let ready = l.written.load(.Acquire)-at
+    let mask = l.slots.len()-1
+    if e.dry && ready >= e.prime { e.dry = false }
+    let take = if e.dry { 0 } else { std.num.min<u64>(n,ready) }
+    let step:f32 = 1.0/FADE.to_f64().to_f32()
+    for i in 0..n {
+        if i < take {
+            let v = peek(l.slots[(at+i)&mask])
+            e.left = std.f32.from_bits((v>>32).to_u32())
+            e.right = std.f32.from_bits((v&0xffffffff).to_u32())
+            if e.gain < 1.0 { e.gain = std.f32.min(1.0,e.gain+step) }
+        } else if e.gain > 0.0 { e.gain = std.f32.max(0.0,e.gain-step) }
+        out[i*2] = e.left*e.gain
+        out[i*2+1] = e.right*e.gain
+    }
+    if take < n {
+        if !e.dry { let _ = l.gaps.fetch_add(1,.Relaxed); e.dry = true }
+        let _ = l.silent.fetch_add(n-take,.Relaxed)
+    }
+    l.read.store(at+take,.Release)
+}
+/// Forget what waits, for example when a device comes back. Call it from the
+/// reading side, or while no device runs.
+pub fn drop_waiting(l:Line) { l.read.store(l.written.load(.Acquire),.Release) }
+
+// ---- Rates
+
+/// Changes the mixer's rate to the device's with exact fractions, so it never
+/// drifts. Up to a third of an octave below the limit passes unchanged.
+pub struct Rate { up:u64, down:u64, phase:u64 = 0, taps:u64, table:Vec<f64>, past:Vec<rakt.acoustics.Stereo>, at:u64 = 0 }
+priv fn shared(a:u64,b:u64) -> u64 { let x = a; let y = b; while y != 0 { let t = x%y; x = y; y = t }; x }
+pub fn rate(from:u64,to:u64) -> Option<Rate> {
+    if from < 8000 || from > 192000 || to < 8000 || to > 192000 { return .None }
+    let g = shared(from,to)
+    let up = to/g
+    let down = from/g
+    if up > 1024 || down > 1024 { return .None }
+    let taps = 48u64
+    let cut = if to < from { to.to_f64()/from.to_f64() } else { 1.0 }*0.92
+    let table:Vec<f64> = Vec.with_capacity(up*taps)
+    for p in 0..up {
+        let sum = 0.0
+        let row:Vec<f64> = []
+        for t in 0..taps {
+            let x = t.to_f64()-(taps/2-1).to_f64()-p.to_f64()/up.to_f64()
+            let w = x/(taps/2).to_f64()
+            let window = if std.f64.abs(w) >= 1.0 { 0.0 } else { 0.42+0.5*std.f64.cos(3.141592653589793*w)+0.08*std.f64.cos(6.283185307179586*w) }
+            let v = (if x == 0.0 { cut } else { std.f64.sin(3.141592653589793*cut*x)/(3.141592653589793*x) })*window
+            row.push(v)
+            sum += v
+        }
+        for v in row { table.push(v/sum) }
+    }
+    .Some(.{up:up,down:down,taps:taps,table:move table,past:Vec.filled<rakt.acoustics.Stereo>(taps,.{})})
+}
+/// Frames of delay, counted at the mixer's rate.
+pub fn lag(r:Rate) -> u64 { r.taps/2 }
+/// Convert a block. `out` keeps its memory between calls.
+pub fn convert(mut r:Rate,frames:[rakt.acoustics.Stereo],mut out:Vec<rakt.acoustics.Stereo>) {
+    out.truncate(0)
+    for f in frames {
+        r.past[r.at] = f
+        r.at = (r.at+1)%r.taps
+        while r.phase < r.up {
+            let l = 0.0
+            let q = 0.0
+            let row = r.phase*r.taps
+            for t in 0..r.taps { let k = (r.at+t)%r.taps; let w = r.table[row+t]; l += r.past[k].left*w; q += r.past[k].right*w }
+            out.push(.{left:l,right:q})
+            r.phase += r.down
+        }
+        r.phase -= r.up
+    }
+}
+
+// ---- The last step
+
+/// Keeps peaks below a ceiling. It sees 2 ms ahead, so it turns down before a
+/// peak and never cuts it off.
+pub struct Limiter { ceiling:f64, ahead:Vec<rakt.acoustics.Stereo>, at:u64 = 0, gain:f64 = 1.0, hold:u64 = 0, target:f64 = 1.0, pub lowest:f64 = 1.0 }
+pub fn limiter(ceiling:f64,ahead:u64) -> Option<Limiter> { if !(ceiling > 0.1) || !(ceiling <= 1.0) || ahead < 8 || ahead > 1024 { return .None }; .Some(.{ceiling:ceiling,ahead:Vec.filled<rakt.acoustics.Stereo>(ahead,.{})}) }
+pub fn limit(mut l:Limiter,f:rakt.acoustics.Stereo) -> rakt.acoustics.Stereo {
+    let n = l.ahead.len()
+    let peak = std.f64.max(std.f64.abs(f.left),std.f64.abs(f.right))
+    let need = if peak > l.ceiling { l.ceiling/peak } else { 1.0 }
+    if need < l.target { l.target = need; l.hold = n } else if need < 1.0 && need <= l.target*1.02 { l.hold = n } else if l.hold > 0 { l.hold -= 1 } else { l.target += (1.0-l.target)*0.0006 }
+    // Reach the target before the peak comes out.
+    if l.gain > l.target { l.gain += (l.target-l.gain)*(8.0/n.to_f64()) } else { l.gain += (l.target-l.gain)*0.002 }
+    let out = l.ahead[l.at]
+    l.ahead[l.at] = f
+    l.at = (l.at+1)%n
+    l.lowest = std.f64.min(l.lowest,l.gain)
+    let v = rakt.acoustics.Stereo {left:out.left*l.gain,right:out.right*l.gain}
+    // The slope leaves a trace of the peak. This last guard is exact.
+    let over = std.f64.max(std.f64.abs(v.left),std.f64.abs(v.right))
+    if over > l.ceiling { v.left *= l.ceiling/over; v.right *= l.ceiling/over }
+    v
+}
