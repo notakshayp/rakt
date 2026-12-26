@@ -1,0 +1,197 @@
+namespace rakt.finish
+
+/// One sample of a finish. RGB is linear. Distances are metres, absorption
+/// coefficients are inverse metres. Supply a tangent only for a brushed lobe.
+/// Zero thickness selects a sheet. A positive thickness is a parallel slab.
+@derive(Copy)
+pub struct Material {
+    pub sample:rakt.surface.Sample
+    pub coat:f64 = 0.0
+    pub coat_roughness:f64 = 0.18
+    pub sheen:f64 = 0.0
+    pub sheen_color:rakt.spatial.Point = .{x:1.0,y:1.0,z:1.0}
+    pub anisotropy:f64 = 0.0
+    pub tangent:rakt.spatial.Point = .{x:1.0,y:0.0,z:0.0}
+    pub flakes:f64 = 0.0
+    pub flake_color:rakt.spatial.Point = .{x:1.0,y:1.0,z:1.0}
+    pub flake_roughness:f64 = 0.25
+    pub transmission:f64 = 0.0
+    pub ior:f64 = 1.5
+    pub thickness_m:f64 = 0.0
+    pub absorption_m:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}
+}
+
+@derive(Copy,Eq)
+pub enum Quality { Economy, Air, Studio }
+
+@derive(Copy)
+pub struct Plan { count:u64, samples:u64 }
+
+/// Count filtered map reads per material, base first. Include sampled masks.
+/// Reject an excessive request before touching any texture or allocating.
+pub fn plan(q:Quality,reads:[u64]) -> Option<Plan> {
+    let cap:u64 = match q { .Economy => 1, .Air => 2, .Studio => 4 }
+    if reads.is_empty() || reads.len() > cap+1 { return .None }
+    let total = 0u64
+    for k in reads {
+        if k > cap*4-total { return .None }
+        total += k
+    }
+    .Some(.{count:reads.len(),samples:total})
+}
+
+pub fn samples(p:Plan) -> u64 { p.samples }
+
+/// Each mask covers the stack below it. Do this on radiance, not on
+/// interpolated roughness, normals or indices of refraction.
+pub fn weights(p:Plan,masks:[f64]) -> Option<[f64;5]> {
+    if masks.len() != p.count-1 { return .None }
+    let w = [0.0f64;5]
+    let remaining = 1.0
+    for k in 0..masks.len() {
+        let i = masks.len()-1-k
+        let f = masks[i]
+        if !(f >= 0.0 && f <= 1.0) { return .None }
+        w[i+1] = f*remaining
+        remaining *= 1.0-f
+    }
+    w[0] = remaining
+    .Some(w)
+}
+
+/// The direction starts at offset_m relative to the hit and goes toward
+/// the scene behind. The uncovered fraction instead sees the original ray.
+@derive(Copy)
+pub struct Transit {
+    pub direction:rakt.spatial.Point
+    pub offset_m:rakt.spatial.Point
+    pub weight:rakt.spatial.Point
+    pub uncovered:f64
+    pub emission:rakt.spatial.Point
+}
+
+@derive(Copy)
+priv struct Share {
+    coat:f64, sheen:f64, flakes:f64, through:f64, diffuse:f64, spec:rakt.spatial.Point
+}
+
+@derive(Copy)
+priv struct Lobe { ax:f64, ay:f64, factor:f64 }
+
+/// Opaque. Prepare once for all lights illuminating this point.
+@derive(Copy)
+pub struct Hit {
+    m:Material
+    n:rakt.spatial.Point
+    v:rakt.spatial.Point
+    x:rakt.spatial.Point
+    y:rakt.spatial.Point
+    nv:f64
+    fraction:f64
+    share:Share
+    base:Lobe
+    coat:Lobe
+    flakes:Lobe
+}
+
+pub struct Stack { count:u64, hits:[Option<Hit>;5] }
+
+priv fn bounded(p:rakt.spatial.Point,limit:f64) -> bool {
+    p.x >= 0.0 && p.x <= limit && p.y >= 0.0 && p.y <= limit && p.z >= 0.0 && p.z <= limit
+}
+
+priv fn valid(m:Material) -> bool {
+    let s = m.sample
+    for k in [s.metalness,s.alpha,s.occlusion,m.coat,m.sheen,m.anisotropy,m.flakes,m.transmission] {
+        if !(k >= 0.0 && k <= 1.0) { return false }
+    }
+    for r in [s.roughness,m.coat_roughness,m.flake_roughness] {
+        if !(r >= 0.05 && r <= 1.0) { return false }
+    }
+    bounded(s.albedo,1.0) && bounded(s.emission,65504.0) && bounded(m.sheen_color,1.0) &&
+        bounded(m.flake_color,1.0) && bounded(m.absorption_m,10000.0) &&
+        m.ior >= 1.0 && m.ior <= 3.0 && m.thickness_m >= 0.0 && m.thickness_m <= 10.0 &&
+        rakt.spatial.dot(m.tangent,m.tangent) <= 1.0e12
+}
+
+priv fn unit(p:rakt.spatial.Point) -> Option<rakt.spatial.Point> {
+    let d = rakt.spatial.dot(p,p)
+    if !(d >= 1.0e-12 && d <= 1.0e12) { return .None }
+    .Some(rakt.motion.scale(p,1.0/std.f64.sqrt(d)))
+}
+
+priv fn band(base:f64,f:f64,metal:f64,g:f64,available:f64) -> f64 {
+    available*((1.0-metal)*f+metal*(base+(1.0-base)*g))
+}
+
+/// At either end of a path these shares sum to at most one per channel.
+/// A lobe only spends the smaller of the two endpoint shares. This keeps
+/// reflection reciprocal even when a top coat steals light at grazing angles.
+priv fn divide(m:Material,cosine:f64) -> Share {
+    let edge = 1.0-cosine
+    let g = edge*edge*edge*edge*edge
+    let coat = m.coat*(0.04+0.96*g)
+    let pool = 1.0-coat
+    let sheen = if m.sheen > 0.0 { pool*m.sheen*(0.1+0.9*edge*edge*edge) } else { 0.0 }
+    pool -= sheen
+    let flakes = m.flakes*pool
+    pool -= flakes
+    let k = (m.ior-1.0)/(m.ior+1.0)
+    let f = if m.ior == 1.0 { 0.0 } else { k*k+(1.0-k*k)*g }
+    let metal = m.sample.metalness
+    let under = pool*(1.0-metal)*(1.0-f)
+    let c = m.sample.albedo
+    .{coat:coat,sheen:sheen,flakes:flakes,through:under*m.transmission,diffuse:under*(1.0-m.transmission),
+      spec:.{x:band(c.x,f,metal,g,pool),y:band(c.y,f,metal,g,pool),z:band(c.z,f,metal,g,pool)}}
+}
+
+priv fn lobe(ax:f64,ay:f64,x:f64,y:f64,z:f64) -> Lobe {
+    let s = if ax == ay { ax*ax*(1.0-z*z) } else { x*x*ax*ax+y*y*ay*ay }
+    let den = z+std.f64.sqrt(s+z*z)
+    .{ax:ax,ay:ay,factor:1.0/(3.141592653589793*ax*ay*den)}
+}
+
+pub fn prepare(m:Material,eye:rakt.spatial.Point) -> Option<Hit> {
+    if !valid(m) { return .None }
+    let v = unit(eye) ?? return .None
+    let n = unit(m.sample.normal) ?? return .None
+    let z = std.f64.min(1.0,rakt.spatial.dot(v,n))
+    if z < 1.0e-6 { return .None }
+    let x = rakt.spatial.v(0.0,0.0,0.0)
+    let y = x
+    let aspect = 1.0
+    if m.anisotropy > 0.0 {
+        let t = unit(m.tangent) ?? return .None
+        y = unit(rakt.spatial.cross(n,t)) ?? return .None
+        x = rakt.spatial.cross(y,n)
+        aspect = std.f64.sqrt(1.0-0.9*m.anisotropy)
+    }
+    let a = m.sample.roughness*m.sample.roughness
+    let base = lobe(a/aspect,a*aspect,rakt.spatial.dot(v,x),rakt.spatial.dot(v,y),z)
+    let c = m.coat_roughness*m.coat_roughness
+    let f = m.flake_roughness*m.flake_roughness
+    .Some(.{m:m,n:n,v:v,x:x,y:y,nv:z,fraction:1.0,share:divide(m,z),base:base,
+        coat:if m.coat > 0.0 { lobe(c,c,0.0,0.0,z) } else { base },
+        flakes:if m.flakes > 0.0 { lobe(f,f,0.0,0.0,z) } else { base }})
+}
+
+/// All inputs must be valid even when a later mask hides a broken layer.
+pub fn stack(p:Plan,items:[Material],masks:[f64],eye:rakt.spatial.Point) -> Option<Stack> {
+    if items.len() != p.count { return .None }
+    let w = weights(p,masks) ?? return .None
+    let s = Stack {count:p.count,hits:[.None;5]}
+    for i in 0..p.count {
+        let h = prepare(items[i],eye) ?? return .None
+        if w[i] > 0.0 {
+            h.fraction = w[i]
+            s.hits[i] = .Some(h)
+        }
+    }
+    .Some(move s)
+}
+
+/// Weighted part of a stack. Hidden layers and out-of-range indices have no work.
+pub fn part(s:Stack,index:u64) -> Option<Hit> {
+    if index >= s.count { return .None }
+    s.hits[index]
+}

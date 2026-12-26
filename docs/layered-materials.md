@@ -15,3 +15,79 @@ One sample means one logical filtered map read, including each sampled mask. A p
 For **each** of 20 materials, require a mean absolute error of **at most 0.02** in scene-linear RGB against a separately sampled path trace. Render a 32 × 32 orthographic swatch and count every channel of every covered pixel once. Do not dilute the error with the background or apply exposure, clipping, tone mapping or gamma before measurement. The candidate integrates incident light directions. The independent reference samples scattering paths toward a studio environment or through glass to a lit backdrop. Turning off the studio lights must miss the same threshold on every swatch. Test individual features separately and check reflected plus transmitted energy under white illumination, excluding deliberate emission.
 
 Report the CPU cost per feature against a plain sample, the number of paths and pixels, quality limits and allocations. Distinguish an offline demonstration from game performance. MacBook Air timing, shared shaders and matching results on graphics devices remain open until measured.
+
+## Use a finish
+
+[Model and limits](../engine/finish.blood) · [Direct light](../engine/finish_light.blood) · [Path sampling](../engine/finish_path.blood) · [Independent example](../examples/consumer/finishcheck) · [Shared check](../bench/finish.blood)
+
+1. Keep plain assets on the existing [surface route](surfaces.md). For a finish use a checked `rakt.surface.Sample` from `plain`, `sample` or an opaque lit [mapped glTF material](models.md#sample-an-imported-material). Inputs and outputs use scene-linear RGB. All vectors must be in the same frame. The eye and the source point out from the surface.
+2. Before sampling maps, call `rakt.finish.plan(.Air,[3,1,4])` for a three-read base and two overlays with one and four reads. Supply the resulting plan, three finishes, two masks and an eye to `stack`. Mask zero leaves the stack below intact. Mask one covers it. For masks 0.5 and 0.25 the three contributions are 0.375, 0.375 and 0.25. Each `part` already carries its share. Skip absent parts. For one unlayered finish `prepare` directly returns a hit.
+3. Sum `light(hit,source,radiance)` per visible lamp. The RGB argument includes the light's solid angle. Use `environment` for ambient contributions that should receive occlusion. This lets a point, spot or sun use the same finish by supplying the direction and power from `rakt.lighting.incident` after visibility. A rejected input returns `None`. A lamp behind an opaque face returns zero.
+4. For transmission, call `transit` once per hit. Trace from the hit plus `offset_m` along `direction` for the through color. The uncovered part looks along the original ray. Add `leaving(hit,through,behind)` once even in darkness. It includes the weighted transmission, uncovered background and emission. Tone map after adding the light from all parts.
+5. For a CPU path reference, call `walker` with the same material and eye. Pass two uniform coordinates in [0, 1) to `bounce`. Average the RGB weights times incoming radiance within each branch, including paths with zero weight. Sum those averages. Apply occlusion to indirect reflection only. Add emission times alpha and uncovered background once. The transmission branch is deterministic. See [the studio](../examples/consumer/finishcheck/studio.blood).
+
+| Input | Units and accepted range | Additional work and fallback |
+| --- | --- | --- |
+| Sample albedo, metalness, occlusion, alpha | Linear fractions 0–1 | Alpha is coverage. Use opaque paint at 1. |
+| Roughness for the base, coat and flakes | Perceptual width 0.05–1 | Width is squared for GGX, a distribution of microscopic mirror facets. |
+| Normal, eye, source | Vector length 0.000001–1,000,000 | Normalize once per hit or light. Require normalized eye dot normal at least 0.000001. |
+| Coat | 0–1 | One more reflection lobe. Set to 0 for uncoated paint. |
+| Sheen and sheen color | Strength and RGB 0–1 | A grazing tint sharing the diffuse direction. Set strength to 0 for matte cloth. |
+| Anisotropy and tangent | Stretch 0–1. Active tangent follows the normal's length bounds and must project to length at least 0.000001 after normalization. | Construct tangent axes and stretch the highlight. Zero uses circular highlights. |
+| Flakes and flake color | Coverage and RGB 0–1 | A second metallic width. Supply coverage in object coordinates. Zero skips this lobe. |
+| Transmission and index of refraction | 0–1 and 1–3 | At zero transmission no through ray is needed. A metal transmits nothing. |
+| Thickness and RGB absorption | 0–10 m and 0–10,000 per metre | At zero thickness use a thin sheet. Otherwise bend at entry and attenuate along the oblique path inside a parallel slab. |
+| Light, emission and background | Linear RGB 0–65,504 | Add glow once per hit. Use zero for an unlit emitter. |
+| Masks | Bottom to top, 0–1 | Each visible material gets its own response. A hidden one is validated and skipped for lighting. |
+
+The model first gives part of the available energy to clear coat, then sheen and flakes. It divides what remains among metallic reflection, dielectric reflection, diffuse color and transmission. Each reflected term uses the smaller share at the two ends of the path to preserve reciprocity. Diffuse integrates a normalized cosine. Each GGX reflection integrates at most one because it corresponds to drawing a visible facet, rejecting underside rays and applying a masking factor between zero and one. Absorption, tint and coverage can only decrease a contribution. The layers form a weighted average. Emission is a separate source.
+
+## Reproduce the comparison
+
+From the root run `blood run rakt.bench` on a committed revision. In an [exported consumer](visibility.md), run the following with Blood 0.0.19.
+
+```sh
+blood build finishcheck.main --release -o finish-check
+./finish-check verify
+./finish-check
+```
+
+The first invocation verifies the picture and allocations without recording timings. The second includes timing. Each run saves `finish-results/swatches.png`. Left of center are the 20 direct integrations. The same order on the right shows the independently traced paths.
+
+![Twenty samples in two groups, from clay and chalk to paint with salt spray](evidence/finish-swatches.png)
+
+The orthographic rays start at a curved 50 mm swatch. The direct sum uses 2,048 equal-area directions on a sphere. The path tracer uses 256 shifted low-discrepancy samples per active reflection branch and follows transmission through a local pane to a striped panel at −75 mm. It samples visible facets with the spherical cap method of Dupuy and Benyoub. It computes its own energy division, refraction, mask blending and visibility. The methods share the recipes, vector operations, input checks and studio lighting. Each run repeats both calculations and compares the unrounded channels, all readings and both displayed images.
+
+The table reports mean absolute RGB errors from the untimed Linux x86-64 release build. Every row has 812 covered pixels. The control turns the studio power to zero, including the rear panel. Emission stays on. The white test measures the largest channel from either method with the studio and the panel replaced by unit white and emission removed.
+
+| Sample | Direct vs paths | Studio off | Peak white |
+| --- | ---: | ---: | ---: |
+| Terracotta | 0.000297 | 0.2022 | 0.6108 |
+| Chalk | 0.000764 | 0.5166 | 0.8758 |
+| Brushed copper | 0.001557 | 0.2911 | 0.7542 |
+| Brushed brass | 0.001604 | 0.2767 | 0.7004 |
+| Blue lacquer | 0.000956 | 0.2075 | 0.5667 |
+| Violet silk | 0.000320 | 0.1875 | 0.4519 |
+| Ruby velvet | 0.000210 | 0.1373 | 0.4826 |
+| Amber film | 0.000326 | 0.3553 | 0.9877 |
+| Ocean glass | 0.000334 | 0.3604 | 0.8416 |
+| Crystal | 0.000378 | 0.5778 | 0.9354 |
+| Cobalt flake | 0.000492 | 0.2137 | 0.8943 |
+| Champagne flake | 0.000604 | 0.3029 | 0.9248 |
+| Wet slate | 0.000384 | 0.1582 | 0.3356 |
+| Dust on bronze | 0.000582 | 0.2185 | 0.8115 |
+| Snow on ice | 0.000364 | 0.3464 | 0.7661 |
+| Moss | 0.000202 | 0.1541 | 0.3731 |
+| Luminous enamel | 0.000938 | 0.2075 | 0.5668 |
+| Mother of pearl | 0.000542 | 0.3522 | 0.6067 |
+| Aged paint | 0.000275 | 0.1852 | 0.5049 |
+| Salt spray | 0.000300 | 0.2189 | 0.7607 |
+
+The probe also compares 512 eye directions with the same incident light. After eight warm-ups, record 64 calls per feature. Read `costs` for median and 95th-percentile wall time in ns per batch. It includes preparation and the light and background calculation. It excludes map reads and tracing the background. Each feature must change the accumulated light relative to the base, comparing the slab with the sheet. Every case, including the old plain path and two overlays, returned zero heap allocations and zero managed buffer copies.
+
+## Limits
+
+- The reference follows one scattering event to a luminous studio or through a parallel pane. It does not simulate multiple bounces in a room, curved solid glass exits, interference, polarization or caustics. Sheen and glitter are bounded artistic approximations. The numerical target applies to the fixed swatches, not arbitrary assets.
+- Existing rendering entry points and texture loaders are unchanged. Texture limits count declared reads and cannot audit a game's own sampler. Alter the visual recipe separately from `rakt.surface.Local`.
+- A future glTF adapter can populate coat, sheen, anisotropy, transmission, volume and index fields from their corresponding KHR material extensions after the loader validates them. Packed factors, scales, UV sets and color spaces must be tested against the owner’s mapping rules. The current route accepts an existing sample. It does not claim support for new file extensions.
+- The next graphics step is one [shared calculation](shared-shaders.md) with explicit linear float inputs for each visible layer, checked sizes and device comparisons against these same swatches. There is no graphics backend result, MacBook Air measurement or live frame-rate claim here.

@@ -1,0 +1,101 @@
+namespace rakt.finish
+
+/// The GGX normal density times separable Smith masking, divided by 4 N.V.
+/// This includes N.L. In the equivalent random walk an invisible reflected
+/// ray dies and the survivors are attenuated by the light's masking factor.
+priv fn specular(k:Lobe,x:f64,y:f64,z:f64,hx:f64,hy:f64,hz:f64) -> f64 {
+    let d = hz*hz
+    let s = z*z
+    if k.ax == k.ay {
+        d += (1.0-d)/(k.ax*k.ax)
+        s += (1.0-s)*k.ax*k.ax
+    } else {
+        d += hx*hx/(k.ax*k.ax)+hy*hy/(k.ay*k.ay)
+        s += x*x*k.ax*k.ax+y*y*k.ay*k.ay
+    }
+    k.factor*z/((z+std.f64.sqrt(s))*d*d)
+}
+
+priv fn lit(l:f64,base:f64,sheen:f64,flake:f64,a:f64,b:f64,matte:f64,fuzz:f64,
+            spark:f64,shine:f64,film:f64) -> f64 {
+    l*(base*matte+sheen*fuzz+flake*spark+std.f64.min(a,b)*shine+film)
+}
+
+/// One light. Source and eye point out from the surface. Radiance is RGB
+/// multiplied by the solid angle of this light. Add emission only once.
+pub fn light(h:Hit,source:rakt.spatial.Point,radiance:rakt.spatial.Point) -> Option<rakt.spatial.Point> {
+    if !bounded(radiance,65504.0) { return .None }
+    let l = unit(source) ?? return .None
+    let z = std.f64.min(1.0,rakt.spatial.dot(l,h.n))
+    let m = h.m
+    if z <= 0.0 || m.sample.alpha == 0.0 { return .Some(rakt.spatial.v(0.0,0.0,0.0)) }
+    let sum = rakt.motion.plus(h.v,l)
+    let len = std.f64.sqrt(rakt.spatial.dot(sum,sum))
+    if len == 0.0 { return .Some(rakt.spatial.v(0.0,0.0,0.0)) }
+    let nz = std.f64.min(1.0,(z+h.nv)/len)
+    let x = 0.0
+    let y = 0.0
+    let hx = 0.0
+    let hy = 0.0
+    if m.anisotropy > 0.0 {
+        x = rakt.spatial.dot(l,h.x)
+        y = rakt.spatial.dot(l,h.y)
+        hx = rakt.spatial.dot(sum,h.x)/len
+        hy = rakt.spatial.dot(sum,h.y)/len
+    }
+    let a = h.share
+    let b = divide(m,z)
+    let cosine = z/3.141592653589793
+    let shine = specular(h.base,x,y,z,hx,hy,nz)
+    let matte = std.f64.min(a.diffuse,b.diffuse)*cosine
+    let fuzz = std.f64.min(a.sheen,b.sheen)*cosine
+    let spark = if m.flakes > 0.0 { std.f64.min(a.flakes,b.flakes)*specular(h.flakes,0.0,0.0,z,0.0,0.0,nz) } else { 0.0 }
+    let film = if m.coat > 0.0 { std.f64.min(a.coat,b.coat)*specular(h.coat,0.0,0.0,z,0.0,0.0,nz) } else { 0.0 }
+    let c = m.sample.albedo
+    let s = m.sheen_color
+    let f = m.flake_color
+    let r = rakt.motion.scale(radiance,h.fraction*m.sample.alpha)
+    .Some(.{x:lit(r.x,c.x,s.x,f.x,a.spec.x,b.spec.x,matte,fuzz,spark,shine,film),
+            y:lit(r.y,c.y,s.y,f.y,a.spec.y,b.spec.y,matte,fuzz,spark,shine,film),
+            z:lit(r.z,c.z,s.z,f.z,a.spec.z,b.spec.z,matte,fuzz,spark,shine,film)})
+}
+
+/// Direction through a parallel pane. A thin sheet has one interface.
+/// For a solid slab apply Snell's law, Beer absorption along the oblique
+/// distance inside the medium, then loss at the second interface.
+pub fn transit(h:Hit) -> Transit {
+    let m = h.m
+    let alpha = h.fraction*m.sample.alpha
+    let t = Transit {direction:rakt.motion.scale(h.v,-1.0),offset_m:rakt.spatial.v(0.0,0.0,0.0),
+        weight:rakt.motion.scale(m.sample.albedo,alpha*h.share.through),
+        uncovered:h.fraction*(1.0-m.sample.alpha),emission:rakt.motion.scale(m.sample.emission,alpha)}
+    if h.share.through > 0.0 && m.thickness_m > 0.0 {
+        let d = rakt.motion.scale(rakt.spatial.minus(rakt.motion.scale(h.n,h.nv),h.v),1.0/m.ior)
+        let c = std.f64.sqrt(std.f64.max(0.0,1.0-rakt.spatial.dot(d,d)))
+        // When the indices match there is no refraction, including at grazing.
+        let path = m.thickness_m/(if m.ior == 1.0 { h.nv } else { c })
+        let k = (m.ior-1.0)/(m.ior+1.0)
+        let edge = 1.0-h.nv
+        let pass = if m.ior == 1.0 { 1.0 } else { (1.0-k*k)*(1.0-edge*edge*edge*edge*edge) }
+        t.offset_m = rakt.spatial.minus(rakt.motion.scale(d,path),rakt.motion.scale(h.n,m.thickness_m))
+        t.weight.x *= pass*std.f64.exp(-m.absorption_m.x*path)
+        t.weight.y *= pass*std.f64.exp(-m.absorption_m.y*path)
+        t.weight.z *= pass*std.f64.exp(-m.absorption_m.z*path)
+    }
+    t
+}
+
+/// Add once per hit, independent of how many lights illuminate the surface.
+pub fn leaving(h:Hit,through:rakt.spatial.Point,behind:rakt.spatial.Point) -> Option<rakt.spatial.Point> {
+    if !bounded(through,65504.0) || !bounded(behind,65504.0) { return .None }
+    let t = transit(h)
+    .Some(.{x:t.emission.x+t.weight.x*through.x+t.uncovered*behind.x,
+            y:t.emission.y+t.weight.y*through.y+t.uncovered*behind.y,
+            z:t.emission.z+t.weight.z*through.z+t.uncovered*behind.z})
+}
+
+/// Ambient occlusion attenuates indirect light only.
+pub fn environment(h:Hit,source:rakt.spatial.Point,radiance:rakt.spatial.Point) -> Option<rakt.spatial.Point> {
+    let c = light(h,source,radiance) ?? return .None
+    .Some(rakt.motion.scale(c,h.m.sample.occlusion))
+}
