@@ -39,7 +39,7 @@ The proof writes four packs, an index, a small preview and a reference file unde
 b7112474cc2e2c178d76313d6196715a670e65f0d181db516ce5eedffc9b49b0
 ```
 
-One untimed Linux `--proof` run recorded 851 ticks, 108,928 surface probes, 16,378,275 peak in-flight bytes and 16,777,216 bytes of planner staging reservations. A second read for `--gallery` took 831 ticks and reached exactly the same atlas digest. Both checks used one CPU with background tasks. Their tick counts reflect scheduling and should vary between runs.
+One untimed Linux `--proof` run with reusable lists recorded 438 ticks, 56,064 surface probes, 16,391,780 peak in-flight bytes and 16,777,216 bytes of planner staging reservations. A second read for `--gallery` took 372 ticks and reached the same atlas digest. Both checks ran with four worker tasks pinned to one CPU with background work. Their tick counts reflect scheduling and should vary between runs.
 
 - `./train --read` reads the existing packs again. A missing file, bad index or damaged tile must fail the full-route check. Run `./train --proof` to rebuild them.
 - `./train --replay` needs no large fixture. The short replay uses real files and controls delivery ticks to test recovery.
@@ -76,12 +76,41 @@ After the clock stops, the game also reconstructs each tick using the renderer's
 
 | Field | Interpretation |
 | --- | --- |
-| `cook_ns`, `setup_ns` | Fixture generation, then index and preview checks, planner creation and worker launch. |
+| `folder_ns`, `cook_ns` | Creating or checking the output directory, then generating, compressing and writing the game fixture. The load test begins once the files exist. |
+| `setup_ns` | Exact sum of `manifest_ns` for reading and validating the index, reference and preview, `planner_ns` for the catalog, queue, channels and retained storage, and `launch_ns` for entering the task scope, launching workers and reserving the cost list. |
+| `setup_allocations`, `setup_heap_bytes` | Cumulative Blood heap activity on the caller during the setup interval. This includes temporary reads and copies, so it can exceed the retained storage. |
+| `update_allocations`, `update_heap_bytes` | Sum of the caller's per-tick heap counts. The game checks that each sampled span ends on the same thread where it began. Disk reads, inflation and verification of individual blocks run on workers outside this counter. |
 | `metadata_bytes`, `trace_bytes` | On-disk metadata (9,288 bytes of index and 231 bytes of reference digests) and the separate post-run trace. Neither is a measurement of process memory. |
 | `elapsed_ns`, `mib_s` | From the start of the first update through the tick accepting the last page, including pacing at 60 Hz. Throughput excludes setup. The five-second loading target includes both `setup_ns` and `elapsed_ns`. Both measurements exclude fixture cooking, final reference comparison, logging and captures. |
 | `p50_ns`, `p95_ns`, `worst_ns`, `over_wait` | Whole game-thread updates including submission, nonblocking polls, atlas transfers and terrain probes. An update over 500,000 ns counts against the target even if the thread was doing useful work. Deliberate sleep to pace the next tick falls outside the update. |
 | `missed`, `within` | Updates finishing after their 60 Hz deadline and overall target verdict. The suite rejects inconsistent results and reports an honest target miss separately from correctness. |
 | `io.peak_bytes`, `staging_peak` | Peak payload reservation and the planner's own staging reservation. The latter covers requested output, including pending jobs. They overlap and are not additive. |
+
+### Investigate a long update
+
+Each trace row contains a `phase` object. These five consecutive wall-clock spans add up to the full `cost_ns` used for the 0.5 ms check. The time spent reading clocks and counters stays in the update. Sleeping to pace the train happens after the update.
+
+| Span | Work on the caller |
+| --- | --- |
+| `plan_ns` | Start the sample, move the viewer, rank assets and issue new requests. |
+| `dispatch_ns` | Withdraw invalid work, queue new requests, offer jobs to the workers. |
+| `accept_ns` | Collect ready replies without waiting and pass them to the planner. |
+| `publish_ns` | Move payloads into the atlas, refill the queue and check the budgets. |
+| `sample_ns` | Probe all 128 terrain tiles, append the tick and finish the heap sample. |
+
+In each row `asks` counts newly requested pages and `received` counts accepted replies. The suite reconciles these with the detailed tile count, checks the sixteen request lanes and eight active job slots and verifies that the per-tick `allocations` and `heap_bytes` add up to the reported totals. Each active page reserves exactly 1 MiB of output plus a compressed input shorter than 1 MiB. After refilling the queue, a nonempty backlog with zero reserved bytes is invalid. For ticks drawing only the preview, the suite independently samples the on-disk `coarse.bin` in travel order. The game checks all ticks, including those with mixed detail. An untimed proof still records requests, receipts and heap traffic. It sets every duration to zero.
+
+The planner reserves one sorting slot per asset on open. The game calls `update_into` and `uploads_into` with lists reserved for sixteen entries each. Accepted payloads move into the atlas before the list is cleared for the next tick. The game also reserves 2,048 snapshots and 2,048 update durations at setup. On the Linux proof above, setup made 433 Blood allocations totalling 1,541,481 bytes on the caller. Both the proof and the gallery recorded zero further caller allocations across their updates. This observation excludes worker heaps, the runtime and the later JSON encoding, reference checks and image generation.
+
+To inspect slow ticks in a timed run, save the game output and select those rows with the optional `jq` tool.
+
+```sh
+BLOOD_THREADS=4 ./train > run.json
+jq '.load.clock' run.json
+jq -c 'select(.cost_ns > 500000) | {tick, cost_ns, phase}' passage-results/trace.jsonl
+```
+
+The trace locates time lost during an update. Wall-clock samples include interruptions by the operating system. A long span alone cannot distinguish preemption from work performed by that thread.
 
 The [18-tick replay](../examples/consumer/passage/replay.blood) jumps away from a requested level, flips a byte in a second asset and delays a third past its deadline. The damaged file is restored before retry. The expected level table and source bytes are checked on every tick. The Linux run recorded one cancellation, one damaged block, one expiry, two retries, two recoveries, nine fallback ticks and zero wrong results. A second run matched exactly. Deliberately reversing priorities sent detail first and changed the dispatch digest, which the control caught.
 
@@ -101,6 +130,8 @@ Three consecutive release runs of the separate game at `47ce146` on Linux x86-64
 | 3 | 286.651 | 450.71 | 0.0689 | 1.4663 | 1.4663 | 6 | 0 |
 
 The throughput and total loading targets held for all three runs. Run 3 missed the per-update target six times. No 60 Hz deadline was missed. At 18 samples the nearest-rank p95 is the slowest update. Physical disk and MacBook Air results remain open.
+
+The six long updates occurred on ticks 11, 13, 14, 16, 17 and 18. The slowest was tick 14 at 1,466,277 ns. Even the last tick, which accepted only three pages, took 568,782 ns. This revision recorded one time per tick, so it cannot attribute those delays to a particular operation. Those observations motivated the separate spans and reusable lists above. The full-update threshold remains 500,000 ns.
 
 ## Limits
 

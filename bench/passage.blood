@@ -1,5 +1,73 @@
 namespace rakt.checks
 
+test "railway phases partition the full update and preserve the original wait limit" {
+    let row = r#"{"plan_ns":130,"dispatch_ns":200,"accept_ns":800,"publish_ns":79800,"sample_ns":420070,"allocations":2,"heap_bytes":72,"asks":8,"received":8}"#
+    assert passage_phases(parse(row),501000,8)
+    assert !passage_phases(parse(row),500000,8)
+    assert !passage_phases(parse(row.replace("79800","79801")),501000,8)
+    assert !passage_phases(parse(row.replace("130","18446744073709551615")),501000,8)
+    assert !passage_phases(parse(row.replace("heap_bytes","no_data")),501000,8)
+    assert !passage_phases(parse(row.replace("asks\":8","asks\":17")),501000,8)
+    assert !passage_phases(parse(row),501000,7)
+}
+
+test "railway setup includes reading the manifest, planning and launching workers" {
+    let row = r#"{"setup_ns":9900,"manifest_ns":5300,"planner_ns":3200,"launch_ns":1400,"setup_allocations":92,"setup_heap_bytes":400600}"#
+    assert passage_setup(parse(row))
+    assert !passage_setup(parse(row.replace("9900","9901")))
+    assert !passage_setup(parse(row.replace("planner_ns","missing")))
+    assert !passage_setup(parse(row.replace("setup_allocations","missing")))
+    assert !passage_setup(parse(row.replace("1400","18446744073709551615")))
+}
+
+test "railway traces reconcile submitted work and heap counts with and without clocks" {
+    let phase = r#"{"plan_ns":123,"dispatch_ns":101,"accept_ns":0,"publish_ns":0,"sample_ns":0,"allocations":2,"heap_bytes":72,"asks":8,"received":8}"#
+    let c = r#"{"timed":true,"update_allocations":32,"update_heap_bytes":1152}"#
+    let rows = ""
+    for i in 1u64..17 {
+        let fine = i*8
+        rows = "$rows{\"fine\":$fine,\"bytes\":0,\"cost_ns\":224,\"phase\":$phase}\n"
+    }
+    assert passage_work(rows,parse(c),[])
+    assert !passage_work(rows,parse(c.replace("32","31")),[])
+    assert !passage_work(rows,parse(c.replace("1152","1153")),[])
+    assert !passage_work(rows,parse(c.replace("1152","18446744073709551615")),[])
+    assert !passage_work(rows.replace("asks\":8","asks\":7"),parse(c),[])
+    assert !passage_work(rows.replace("received\":8","received\":7"),parse(c),[])
+    assert !passage_work(rows.replace("128","127"),parse(c),[])
+    assert !passage_work(rows.replace("72","18446744073709551615"),parse(c),[])
+    let proof = rows.replace("224","0").replace("123","0").replace("101","0")
+    assert !passage_work(proof,parse(c),[])
+    let untimed = parse(c.replace("true","false"))
+    assert passage_work(proof,untimed,[])
+    assert !passage_work(rows,untimed,[])
+    assert !passage_work(proof.replace("cost_ns","bad"),untimed,[])
+    assert !passage_work(rows.replace("bytes\":0","bytes\":12"),parse(c),[])
+}
+
+test "railway reservations must match the outstanding compressed page count" {
+    assert passage_reserved(0,0)
+    assert !passage_reserved(0,1)
+    assert !passage_reserved(1,0) && !passage_reserved(1,1048576)
+    assert passage_reserved(1,1048577) && passage_reserved(1,2097151)
+    assert !passage_reserved(1,2097152)
+    assert passage_reserved(16,16354830) && !passage_reserved(16,0)
+    assert !passage_reserved(16,16777216) && !passage_reserved(16,u64.MAX)
+}
+
+test "railway preview samples are checked independently of the enclosing trace digest" {
+    let low = Vec.filled<u8>(524288,1)
+    let expected = 128*16843009u64
+    assert passage_preview(low.view_of(),1,expected)
+    assert !passage_preview(low.view_of(),1,expected+1)
+    assert !passage_preview(low.view_of(),0,expected)
+    assert !passage_preview(low.view_of(),u64.MAX,expected)
+    low[0] = 2
+    assert !passage_preview(low.view_of(),1,expected) && passage_preview(low.view_of(),1,expected+1)
+    low.truncate(524287)
+    assert !passage_preview(low.view_of(),1,expected+1)
+}
+
 test "railway timing distinguishes a missed target from a false claim" {
     let one = r#"{"timed":true,"setup_ns":12000,"elapsed_ns":2000000000,"p50_ns":110000,"p95_ns":345000,"worst_ns":500000,"missed":0,"over_wait":0,"mib_s":64.0,"within":true}"#
     assert passage_clock(parse(one),120)
@@ -41,6 +109,76 @@ test "railway trace requires continuous movement, valid samples, recorded stalls
     assert !passage_trace(two.replace("\"fine\":128","\"fine\":127").replace("\"coarse\":0","\"coarse\":1"),2,16777216,clock)
 }
 
+/// Subtract disjoint spans to avoid overflowing when a trace is corrupt.
+priv fn passage_time(v:std.json.Value,n:u64,keys:[str]) -> bool {
+    if n == u64.MAX { return false }
+    let left = n
+    for k in keys {
+        let span = rakt.host.number(v,k)
+        if span > left { return false }
+        left -= span
+    }
+    left == 0
+}
+priv fn passage_setup(c:std.json.Value) -> bool {
+    num(c,"setup_ns") > 0 && passage_time(c,rakt.host.number(c,"setup_ns"),["manifest_ns","planner_ns","launch_ns"]) &&
+        rakt.host.number(c,"setup_allocations") != u64.MAX && rakt.host.number(c,"setup_heap_bytes") != u64.MAX
+}
+priv fn passage_phases(v:std.json.Value,cost:u64,received:u64) -> bool {
+    passage_time(v,cost,["plan_ns","dispatch_ns","accept_ns","publish_ns","sample_ns"]) &&
+        rakt.host.number(v,"allocations") != u64.MAX && rakt.host.number(v,"heap_bytes") != u64.MAX &&
+        rakt.host.number(v,"asks") <= 16 && rakt.host.number(v,"received") == received && received <= 8
+}
+/// The route uses compressed one-MiB blocks. The queue keeps up to eight
+/// active after each refill. Each reservation also covers its packed input.
+priv fn passage_reserved(unfinished:u64,n:u64) -> bool {
+    if unfinished == 0 { return n == 0 }
+    let running = std.num.min<u64>(unfinished,8)
+    unfinished <= 16 && n > running*1048576 && n < running*2097152
+}
+
+/// Check purely coarse ticks straight from the on-disk preview, which is
+/// stored in travel order. The game's own sampler checks mixed ticks too.
+priv fn passage_preview(low:[u8],tick:u64,want:u64) -> bool {
+    if low.len() != 524288 || tick == 0 || tick > 2048 { return false }
+    let total = 0u64
+    for k in 0u64..128 {
+        let column = k/8
+        let row = if column%2 == 0 { k%8 } else { 7-k%8 }
+        let tile = row*16+column
+        let x = ((19*tile+3*tick)/16)%32
+        let y = ((31*tile+tick)/16)%32
+        total += std.bytes.load_u32_le(low,4096*k+4*(32*y+x)).to_u64()
+    }
+    total == want
+}
+priv fn passage_work(text:str,c:std.json.Value,low:[u8]) -> bool {
+    let timed = obj(c,"timed").as_bool() ?? return false
+    let n = rakt.host.number(c,"update_allocations")
+    let b = rakt.host.number(c,"update_heap_bytes")
+    if n == u64.MAX || b == u64.MAX { return false }
+    let asked = 0u64
+    let fine = 0u64
+    for line in text.lines() {
+        let row = parse(line)
+        let detail = rakt.host.number(row,"fine")
+        let v = obj(row,"phase")
+        let cost = rakt.host.number(row,"cost_ns")
+        if detail < fine || detail > 128 || (cost > 0) != timed || !passage_phases(v,cost,detail-fine) { return false }
+        let count = rakt.host.number(v,"allocations")
+        let bytes = rakt.host.number(v,"heap_bytes")
+        if count > n || bytes > b { return false }
+        n -= count
+        b -= bytes
+        asked += num(v,"asks")
+        if asked > 128 || detail > asked || asked-fine > 16 { return false }
+        if !passage_reserved(asked-detail,rakt.host.number(row,"bytes")) { return false }
+        if detail == 0 && !passage_preview(low,num(row,"tick"),num(row,"sum")) { return false }
+        fine = detail
+    }
+    asked == 128 && fine == 128 && n == 0 && b == 0
+}
+
 /// Machine speed is an observation. Reject any inconsistent target claim.
 priv fn passage_clock(c:std.json.Value,ticks:u64) -> bool {
     let duration = num(c,"elapsed_ns")
@@ -67,8 +205,9 @@ priv fn passage_valid(d:std.json.Value) -> bool {
     let a = obj(d,"load")
     let q = obj(a,"io")
     let g = obj(d,"gallery")
-    if !yes(d,"ok") || num(d,"cook_ns") == 0 || !passage_replay(obj(d,"replay")) ||
-       !passage_clock(obj(a,"clock"),num(a,"ticks")) { return false }
+    if !yes(d,"ok") || rakt.host.number(d,"folder_ns") == u64.MAX ||
+       num(d,"cook_ns") == 0 || !passage_replay(obj(d,"replay")) ||
+       !passage_clock(obj(a,"clock"),num(a,"ticks")) || !passage_setup(obj(a,"clock")) { return false }
     for field in ["pending","running","bytes","cancelled","expired","failed"] {
         if rakt.host.number(q,field) != 0 { return false }
     }
@@ -124,10 +263,13 @@ priv fn passage_trace(text:str,ticks:u64,peak:u64,c:std.json.Value) -> bool {
 }
 
 priv fn passage_samples(consumer:str,folder:str,a:std.json.Value) -> bool needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_regular_bounded_nofollow("$consumer/passage-results/trace.jsonl",524288) ?? return false
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$consumer/passage-results/trace.jsonl",2097152) ?? return false
     if raw.len() != num(a,"trace_bytes") || std.enc.hex_32(std.hash.blake3(raw.view_of())) != rakt.host.string(a,"trace") { return false }
     let text = std.bytes.to_str(raw.view_of()) ?? return false
-    if !passage_trace(text,num(a,"ticks"),num(obj(a,"io"),"peak_bytes"),obj(a,"clock")) { return false }
+    let low = std.sys.Fs.read_regular_bounded_nofollow("$consumer/passage-results/coarse.bin",524288) ?? return false
+    if low.len() != 524288 { return false }
+    if !passage_trace(text,num(a,"ticks"),num(obj(a,"io"),"peak_bytes"),obj(a,"clock")) ||
+       !passage_work(text,obj(a,"clock"),low.view_of()) { return false }
     std.sys.Fs.write_atomic("$folder/passage-trace.jsonl",raw) ?? return false
     true
 }
@@ -159,5 +301,5 @@ priv fn passage_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.S
     let valid = passage_valid(d) && passage_samples(consumer,r.dir,a) && passage_pictures(consumer,r.dir,num(g,"changed"))
     let target = if yes(c,"within") { "met" } else { "missed" }
     metric(mut r,"Railway loading",valid,
-        "128 MiB verified · ${num(a,"packed")} B from 4 files · ${amount(c,"mib_s")} MiB/s · ${num(c,"elapsed_ns")} ns · game p50/p95/worst ${num(c,"p50_ns")}/${num(c,"p95_ns")}/${num(c,"worst_ns")} ns · ${num(c,"over_wait")} over 0.5 ms · ${num(c,"missed")} missed deadlines · ${num(q,"peak_bytes")} B in flight · targets $target · ${num(g,"changed")} pixels changed",d)
+        "128 MiB verified · ${num(a,"packed")} B from 4 files · ${amount(c,"mib_s")} MiB/s · setup ${num(c,"setup_ns")} ns · loading ${num(c,"elapsed_ns")} ns · game p50/p95/worst ${num(c,"p50_ns")}/${num(c,"p95_ns")}/${num(c,"worst_ns")} ns · ${num(c,"over_wait")} over 0.5 ms · ${num(c,"missed")} missed deadlines · ${num(c,"update_allocations")} game update allocations · ${num(q,"peak_bytes")} B in flight · targets $target · ${num(g,"changed")} pixels changed",d)
 }

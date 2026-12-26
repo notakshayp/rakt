@@ -23,6 +23,8 @@ for u in rakt.residency.uploads(mut store) { copy_to_gpu(u) }
 
 Start a few workers. Each one loops over `take`, `fetch` and `give`. A cancelled read stops at its next 64 KB piece. Draw the level that `best` returns, and use `payload` for clips and sounds.
 
+If the game owns persistent lists, `update_into` takes an extra `mut Vec<Errand>` argument and `uploads_into` takes a `mut Vec<Upload>`. Each returns a boolean and requires an empty destination. Consume the list before calling `truncate(0)` on it. A nonempty list is refused before the store advances or publishes anything. This protects unsubmitted requests and payloads awaiting a transfer. The [railway game](../examples/consumer/passage/load.blood) reserves sixteen entries per list and moves each accepted payload into its atlas. Other workloads may need extra capacity for uploads held across several ticks or for eviction events.
+
 - **Choice.** A level is fine enough when its error is below `error_px` on screen. `Viewer.velocity` and `lead_s` prepare for where the viewer will be.
 - **Order.** Small fallback levels load before detail, then by size on screen and `weight`.
 - **Pressure.** Unseen assets leave first, then the least important detail. Nothing leaves unless that makes enough room. If the wanted level does not fit, the next one down is tried.
