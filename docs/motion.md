@@ -1,5 +1,7 @@
 # Skeletal animation and contacts
 
+To choose and blend clips by data, see [animation graphs](animation-graph.md).
+
 [Graph](../engine/motion_graph.blood) · [Pose and skinning](../engine/motion_pose.blood) · [IK](../engine/motion_ik.blood) · [Original clips](../examples/consumer/prism/courier.json) · [Independent game](../examples/consumer/prism/courier.blood)
 
 The Prism courier turns 90 degrees, sprints 2.4 m uphill, jumps forward one metre, lands and reaches for a fixed grip. The portable test measures actual 3D joint and vertex positions. It requires no window or bundled game.
