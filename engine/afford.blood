@@ -1,0 +1,149 @@
+namespace rakt.afford
+
+/// Choose how much of each picture feature a machine can afford. Each feature
+/// offers steps from least to most, with what they cost on a reference
+/// machine. The choice follows measured times, because a real machine is
+/// faster or slower than the reference and slows down as it heats up. Only
+/// pictures change. Never let a rule of the game depend on a step.
+@derive(Copy,std.Json)
+pub struct Step { pub amount:f64, pub cpu_us:u64, pub gpu_us:u64, pub bytes:u64, pub worth:f64 }
+/// The first step is the least that still looks right. `worth` must rise.
+@derive(std.Json)
+pub struct Feature { pub name:str, pub steps:Vec<Step> }
+/// A kind of machine. `cpu_us` and `gpu_us` are what pictures may take of a
+/// frame. Leave room for the game itself, and more on a machine without a fan.
+@derive(std.Json)
+pub struct Class { pub name:str, pub hz:u64, pub cpu_us:u64, pub gpu_us:u64, pub bytes:u64 }
+
+/// What a set of steps costs on the reference machine.
+@derive(Copy,std.Json)
+pub struct Cost { pub cpu_us:u64 = 0, pub gpu_us:u64 = 0, pub bytes:u64 = 0 }
+@derive(Copy,std.Json)
+pub enum Why { Same, CpuLate, GpuLate, Room }
+/// `feature` moved to `step`. `None` when nothing changed.
+@derive(Copy,std.Json)
+pub struct Change { pub feature:Option<u64> = .None, pub step:u64 = 0, pub why:Why = .Same, pub at_floor:bool = false }
+
+pub struct Plan {
+    features:Vec<Feature>
+    class:Class
+    at:Vec<u64>
+    /// Measured over reference time, for each side.
+    cpu_pace:f64 = 1.0
+    gpu_pace:f64 = 1.0
+    cpu_hot:u64 = 0
+    gpu_hot:u64 = 0
+    calm:u64 = 0
+    hold:u64 = 0
+    /// Frames of calm that the next step up needs. It doubles after a step up
+    /// that had to be taken back.
+    patience:u64 = 0
+    since_up:u64 = 0
+    pub changes:u64 = 0
+}
+
+const LATE:u64 = 3
+const WAIT:u64 = 20
+
+priv fn sound(f:Feature) -> bool {
+    if f.steps.is_empty() || f.steps.len() > 16 { return false }
+    for i in 0..f.steps.len() {
+        let s = f.steps[i]
+        if !std.f64.is_finite(s.amount) || !std.f64.is_finite(s.worth) || s.worth < 0.0 || s.cpu_us > 1000000 || s.gpu_us > 1000000 || s.bytes > (1<<40) { return false }
+        if i > 0 { let o = f.steps[i-1]; if s.worth <= o.worth || s.cpu_us < o.cpu_us || s.gpu_us < o.gpu_us || s.bytes < o.bytes { return false } }
+    }
+    true
+}
+
+/// Start with the best steps that fit the class. `Err` names the reason: the
+/// input is not sound, or even the least of everything does not fit.
+pub fn plan(move features:Vec<Feature>,move class:Class) -> Result<Plan,str> {
+    if features.is_empty() || features.len() > 64 { return .Err("features") }
+    for f in features { if !sound(f) { return .Err("steps of ${f.name}") } }
+    if class.hz == 0 || class.hz > 1000 || class.cpu_us == 0 || class.gpu_us == 0 || class.cpu_us > 1000000/class.hz || class.gpu_us > 1000000/class.hz { return .Err("class") }
+    let p = Plan {at:Vec.filled<u64>(features.len(),0),features:move features,class:move class}
+    p.patience = p.class.hz*4
+    let c = cost(p)
+    if c.cpu_us > p.class.cpu_us || c.gpu_us > p.class.gpu_us { return .Err("time of the least steps") }
+    if c.bytes > p.class.bytes { return .Err("memory of the least steps") }
+    while better(p,1.0) is .Some(i) { p.at[i] += 1 }
+    .Ok(move p)
+}
+pub fn cost(p:Plan) -> Cost { let c = Cost {}; for i in 0..p.features.len() { let s = p.features[i].steps[p.at[i]]; c.cpu_us += s.cpu_us; c.gpu_us += s.gpu_us; c.bytes += s.bytes }; c }
+pub fn step(p:Plan,feature:u64) -> u64 { if feature < p.at.len() { p.at[feature] } else { 0 } }
+/// How much of a feature to use now.
+pub fn amount(p:Plan,name:str) -> Option<f64> { for i in 0..p.features.len() { if p.features[i].name == name { return .Some(p.features[i].steps[p.at[i]].amount) } }; .None }
+pub fn worth(p:Plan) -> f64 { let w = 0.0; for i in 0..p.features.len() { w += p.features[i].steps[p.at[i]].worth }; w }
+
+/// The step up that gives most for its share of what is scarce. All must fit
+/// into `part` of the class at the measured pace.
+priv fn better(p:Plan,part:f64) -> Option<u64> {
+    let c = cost(p)
+    let cpu = p.class.cpu_us.to_f64()
+    let gpu = p.class.gpu_us.to_f64()
+    let best:Option<u64> = .None
+    let most = 0.0
+    for i in 0..p.features.len() {
+        if p.at[i]+1 >= p.features[i].steps.len() { continue }
+        let a = p.features[i].steps[p.at[i]]
+        let b = p.features[i].steps[p.at[i]+1]
+        let x = (b.cpu_us-a.cpu_us).to_f64()*p.cpu_pace
+        let y = (b.gpu_us-a.gpu_us).to_f64()*p.gpu_pace
+        if c.cpu_us.to_f64()*p.cpu_pace+x > cpu*part || c.gpu_us.to_f64()*p.gpu_pace+y > gpu*part || c.bytes-a.bytes+b.bytes > p.class.bytes { continue }
+        let value = (b.worth-a.worth)/(x/cpu+y/gpu+(b.bytes-a.bytes).to_f64()/std.num.max<u64>(p.class.bytes,1).to_f64()+0.000001)
+        if value > most { most = value; best = .Some(i) }
+    }
+    best
+}
+/// The step down that saves most of the late side for what it takes away.
+priv fn cheaper(p:Plan,gpu:bool) -> Option<u64> {
+    let best:Option<u64> = .None
+    let most = 0.0
+    for i in 0..p.features.len() {
+        if p.at[i] == 0 { continue }
+        let a = p.features[i].steps[p.at[i]]
+        let b = p.features[i].steps[p.at[i]-1]
+        let saved = if gpu { a.gpu_us-b.gpu_us } else { a.cpu_us-b.cpu_us }
+        let value = saved.to_f64()/(a.worth-b.worth)
+        if value > most { most = value; best = .Some(i) }
+    }
+    best
+}
+
+/// Report what pictures took in the last frame. Pass `None` for the graphics
+/// time when it is unknown: then nothing is made better on that ground. At
+/// most one feature moves by one step.
+pub fn observe(mut p:Plan,cpu_us:u64,gpu_us:Option<u64>) -> Change {
+    if cpu_us == 0 || gpu_us == .Some(0) { return .{} }
+    let c = cost(p)
+    // The pace follows a slow machine at once and a fast one with care.
+    p.cpu_pace = follow(p.cpu_pace,cpu_us,c.cpu_us)
+    if gpu_us is .Some(g) { p.gpu_pace = follow(p.gpu_pace,g,c.gpu_us) }
+    let cpu_late = cpu_us > p.class.cpu_us
+    let gpu_late = (gpu_us ?? 0) > p.class.gpu_us
+    p.cpu_hot = if cpu_late { p.cpu_hot+1 } else { 0 }
+    p.gpu_hot = if gpu_late { p.gpu_hot+1 } else { 0 }
+    // An unknown time is no sign of room, but it does not end a calm stretch.
+    p.calm = if cpu_late || gpu_late { 0 } else if gpu_us is .None { p.calm } else { p.calm+1 }
+    p.since_up += 1
+    if p.hold > 0 { p.hold -= 1; return .{} }
+    if p.cpu_hot >= LATE || p.gpu_hot >= LATE {
+        let gpu = p.gpu_hot >= LATE && (p.cpu_hot < LATE || (gpu_us ?? 0)*p.class.cpu_us > cpu_us*p.class.gpu_us)
+        let i = cheaper(p,gpu) ?? return .{why:if gpu { .GpuLate } else { .CpuLate },at_floor:true}
+        p.at[i] -= 1
+        // A step up that did not hold makes the next one wait longer.
+        if p.since_up < p.class.hz*10 { p.patience = std.num.min<u64>(p.patience*2,p.class.hz*120) }
+        settle(mut p)
+        return .{feature:.Some(i),step:p.at[i],why:if gpu { .GpuLate } else { .CpuLate }}
+    }
+    if p.calm >= p.patience && gpu_us is .Some(_) {
+        let i = better(p,0.85) ?? return .{}
+        p.at[i] += 1
+        p.since_up = 0
+        settle(mut p)
+        return .{feature:.Some(i),step:p.at[i],why:.Room}
+    }
+    .{}
+}
+priv fn settle(mut p:Plan) { p.changes += 1; p.hold = WAIT; p.cpu_hot = 0; p.gpu_hot = 0; p.calm = 0 }
+priv fn follow(old:f64,took:u64,reference:u64) -> f64 { if reference == 0 { return old }; let k = std.num.clamp<f64>(took.to_f64()/reference.to_f64(),0.05,20.0); old+(k-old)*(if k > old { 0.25 } else { 0.03 }) }
