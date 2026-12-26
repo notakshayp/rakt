@@ -89,6 +89,19 @@ colours show why a cell is needed, with pending pages in white. The counter
 includes all active placements for both players, including those behind the
 camera. The mountains are a procedural backdrop. The film is silent.
 
+The [shared check](../bench/cell_world.blood) reads two regular files of
+at most 4 MiB each. Both must decode to opaque 1280 × 720 images. The
+landscape between rows 128 and 527 inclusive must contain more than one
+colour in each picture, and at least one of those pixels must change.
+Changing only the season label, the minimaps or the PNG encoding fails
+the check. Decoding and comparison take place outside the timed route.
+
+The Linux run changed 903,640 of 921,600 pixels in the full image and
+511,998 of 512,000 pixels in the landscape strip. The two captures
+repeated byte for byte after the boundary fix. The check rejected
+an identical image with a different PNG text chunk, a truncated file,
+a one-pixel image and two files with plausible but damaged headers.
+
 [Watch the ten-second film](evidence/cells.mp4) rendered on the CPU
 offline. To repeat the two five-second
 passes at 24 fps, run the following in the exported workspace. Each starts
@@ -145,6 +158,25 @@ All other scenery here is drawn by the game from its own data.
 The [owner](../engine/partition.blood) receives one to eight player
 positions in metres, velocities in metres per second and horizontal
 view directions. Supply an empty list to retire everything.
+
+For a grid with 1,001 mm cells, an X coordinate of 1.001 m belongs to
+column 1. A player at (1.001, 2.002) m on a four-column map belongs to
+cell 9. Moving east at 1.001 m/s predicts cell 10 one second later.
+The previous calculation multiplied those metres by 1,000 and rounded
+both coordinates down into cell 4.
+
+Use `cell` for the same lookup as `advance` and `ground`. Boundaries
+are the integer millimetre offsets divided by 1,000 once in `f64`.
+Compare against them in metres. A point one representable value below
+an edge still belongs to the previous cell. Each axis includes zero
+and excludes the far edge. Negative, infinite and NaN coordinates are
+invalid. A rejected player leaves the tick and selection unchanged.
+
+Run `blood test -k 'placed world'` at the root to check the lookup and
+picture controls. The tests cover all 65,536 positive boundaries on a
+maximum-length axis for widths of 1,000, 1,001, 1,122, 999,999 and
+1,000,000 mm. Each boundary has three probes, one on the edge and one
+at the adjacent representable value on each side.
 
 1. Poll ready completions and call `answer` for each with its original
    `Read` handle and exactly the requested slice of pack bytes. Pass an
@@ -269,7 +301,7 @@ The MacBook Air goal remains unmeasured.
 
 ### Release result
 
-The target is 1 ms at p95 on a MacBook Air. The following run used one owner thread on a Linux x86-64 AMD EPYC 9V45 virtual machine with a four-CPU quota and 16 GiB RAM. The exported SDK at `ec8cf3f` ran the same route alone.
+The target is 1 ms at p95 on a MacBook Air. The following run used one owner thread on a Linux x86-64 AMD EPYC 9V45 virtual machine with a four-CPU quota and 16 GiB RAM. The exported SDK at `ec8cf3f` ran the same route alone before the decimal boundary correction.
 
 ```sh
 blood build cellcheck.main --release -o cells
