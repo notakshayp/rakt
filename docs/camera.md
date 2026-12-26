@@ -52,3 +52,28 @@ Errors are root mean squares of displayed green, from 0 to 1, over four frames. 
 ## Limits
 
 The blur is a CPU reference and too slow for play. The Metal version, its GPU time and the link to the [look graph](looks.md) are not done. Thin objects that move fast blur less evenly than on film, and nothing outside the picture can blur into it. For exact results in exported video, use [film export](film.md).
+
+## Keep the camera clear of walls
+
+Use [`rakt.camera.boom`](../engine/camera_boom.blood) after the physics update. Give it the shoulder pivot, the desired eye, the lens clearance radius in metres and an outward travel limit per simulation tick. The sphere sweeps the line from the pivot to the desired eye. A wall pulls the eye in immediately and leaves one millimetre of backoff. When room opens up the eye moves outward at the requested rate. The result includes the resolved eye, distance and first blocker on the desired line. Pass the returned distance on the next tick, or pass `.None` after a deliberate camera cut.
+
+Use the physics filter and ignored body ID to pass through the player's collider. Choose a radius that covers the camera's near plane. Invalid coordinates or settings and an obstructed pivot return `.None`. Choose a different pivot or viewing mode in that case. Aim and project from the returned eye with the game's own camera. This query uses the supplied world snapshot and the physics shape rules, including one-sided meshes. Orientation, interpolation across moving pivots, and blending between camera rigs are separate.
+
+After [exporting the SDK](physics.md#run-the-independent-lab), run:
+
+```sh
+blood run prism.shoulder_boom --release
+```
+
+The fixture moves a shoulder alongside a wall for 18,000 fixed ticks, the equivalent of five minutes at 60 Hz. A trigger and an excluded layer lie on the centre line. The baseline checks the centre ray at each shoulder pose. The ray passes, but a separate point-to-box distance check finds the lens sphere inside the wall. The swept sphere clears all the checked poses. The test repeats the route and compares the exact eye, arm length and blocker at each tick.
+
+| Measured CPU result | Observed |
+| --- | ---: |
+| Clipped poses with a centre ray | 4,560 |
+| Clipped poses with a swept sphere | 0 |
+| Boom distance at the grazing pose with a 3 m target | 1,349 mm |
+| Largest outward recovery step | 80 mm |
+| Returns to full distance | 60 |
+| Identical replay poses | 18,000 |
+
+The **Shoulder camera** row in the [shared suite](benchmarks.md) reports the same checks. Route time includes preparing the test world, comparing collision against the wall and saving the pose trace. Live frame time and rig blending require separate checks.
