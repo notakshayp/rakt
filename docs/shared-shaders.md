@@ -151,6 +151,25 @@ zeros only motion. Look at the fine grid on the sign.
 | --- | --- |
 | ![CPU reference](evidence/history-reference.png) | ![Packed history](evidence/history-packed.png) |
 
+### Release timings
+
+The first target is a MacBook Air. The following observations used an AMD EPYC 9V45 Linux host with 16 GiB of RAM and a four-CPU quota, Blood 0.0.19 and llvmpipe (LLVM 19.1.7), at `fc3fd15`. Build the exported SDK example and run the same executable three times, one at a time.
+
+```sh
+blood build shadecheck.main --release -o shadecheck-run
+for n in 1 2 3; do ./shadecheck-run; done
+```
+
+| Route | Samples | Software Vulkan p50 / p95 / worst | One CPU core p50 / p95 / worst |
+| --- | ---: | ---: | ---: |
+| Moving | 69 | 4.98 / 7.48 / 87.76 ms | 8.42 / 11.66 / 42.21 ms |
+| Still | 360 | 4.54 / 7.55 / 42.99 ms | 8.22 / 12.08 / 48.08 ms |
+| 2560 × 1664 | 6 | 360.34 / 578.25 / 578.25 ms | 535.36 / 1107.61 / 1107.61 ms |
+
+These nearest-rank percentiles include first frames. In each large pair, the second frame reads history. That frame took 391.05, 419.18 and 578.25 ms on software Vulkan. The CPU interval covers `add`. The device interval covers the calculation, excluding setup, readback and the deliberately incorrect control. These timings describe a software test, with no claim of a live frame rate or measured MacBook Air performance.
+
+### Lamps
+
 `rakt.kernels.shine` does the work of [`rakt.lamps.arriving`](lamps.md) for every pixel: the short list of lamps for its box, their shadows, and the sun with its rings. Fog uses the same source for lamps and shadows. The CPU still draws the shadow pictures.
 
 | 640 × 360 pixels in the night market, with a low sun | 1 lamp | 32 | 256 |
