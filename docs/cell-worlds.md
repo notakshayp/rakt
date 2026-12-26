@@ -1,0 +1,281 @@
+# Placed worlds
+
+A world has a small directory and a separate stream of placement pages.
+A game can keep ground heights available, ask for the pages needed around
+each player and change a story, season or time-of-day layer without touching
+a file during a frame. This is the cell owner for [#273](https://github.com/notakshayp/rakt/issues/273).
+A file reader such as [the disk streamer](residency.md) runs separately.
+
+## Budget set before implementation
+
+The first target is a MacBook Air. Measure the owner on one CPU core, with
+a goal of 1 ms at the 95th percentile for planning and accepting replies.
+That time is a measurement to make on a physical Mac. The portable gates
+are fixed work and memory limits.
+
+- A square 8,000 m world, 80 × 80 cells and 1,000,000 explicit placements.
+  Two players cross it, walking and flying.
+- At most 96 live or reserved pages of 256 placements each. The directory,
+  placement storage, planning lists, 4,096 edits and read buffers must fit a
+  4 MiB data budget for this world. Account separately for the complete pack
+  held by the test reader, the control, the pictures and startup work.
+- At most eight reads and 65,536 bytes outstanding in all, including cancelled
+  reads until the reader gives them back. No more than eight new requests or
+  eight page completions in a frame.
+- Each of up to eight players can ask for nine adjacent cells including the
+  centre, one predicted cell and four linked destinations. At most 112 such
+  requests need ranking. A cell can touch at most nine owners. No sweep over
+  all placements or the directory during a frame.
+
+## Limits
+
+- At most 65,536 cells. A square cell is 1–1,000 metres wide. The full
+  index must also fit the chosen byte allowance. It can exceed 4 MiB
+  for a larger map. Sixteen independent layer bits are available.
+- An asset ID is a positive 32-bit integer. A placement is local to its
+  cell, with yaw from 0 through 359,999 thousandths of a degree and a
+  horizontal radius no greater than one cell width. Edits change a value
+  or mark a placement removed. Moving it to a new cell requires a recook.
+- Players have distinct, nonzero IDs. A tick can be at most 10¹². All
+  player inputs must be finite. Each velocity component has magnitude at
+  most 10,000 m/s. Look-ahead ranges from zero through ten seconds. The
+  horizontal look vector length must be between 0.000001 and 10,000.
+  Radius zero selects only the centre, prediction and links. Radius one
+  also asks for the eight neighbours.
+- Choose 1–96 page slots, 1–8 reads and 0–4,096 edits. Provision at least
+  nine slots per player, capped at the total number of cells. This ensures
+  even eight simultaneous centres with diagonal dependencies fit before
+  any lower priority request. Delayed pages can keep a cell unready.
+  The game decides how to present missing detail. It must still drain
+  workers that fail or are cancelled.
+- The game supplies assets, motion and its response to collision and
+  sound keys. A single bootstrap height cannot describe caves, mesh
+  collision or a walkable bridge. Asset decoding, far stand-ins, the disk
+  reader in [#275](https://github.com/notakshayp/rakt/issues/275) and
+  live GPU rendering are separate work. No MacBook Air or physical GPU
+  measurement was made here.
+
+## Try the game
+
+Run these commands at the repository root with Blood 0.0.19. The new
+consumer uses only the exported engine, the existing checked-in Noto Sans
+subset and its own game data.
+
+```sh
+mkdir -p out
+root="$(mktemp -d)"
+cp -R examples/consumer/. "$root/"
+tar -cf - LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/kit"
+cd "$root"
+blood run cellcheck.main --release
+```
+
+The [game package](../examples/consumer/cellcheck/main.blood) compiles
+`prism-results/cells/forest.rkw` and `forest.pages`, reads and verifies them,
+then gives the frame loop only the in-memory pack. The loop does not have
+the filesystem capability. It can return before **any** worker answers.
+The game writes and reads back `forest.save` after the route. The last
+step produces these game-only 1280 × 720 stills.
+
+| Autumn sun | Winter dusk |
+| --- | --- |
+| ![Autumn flight with the bridge closed](evidence/cells-autumn.png) | ![The same flight with snow, a new bridge and lit windows](evidence/cells-winter.png) |
+
+Both shots use frame 128 of the same short camera path, world key 273,
+the same two players and the same catalogue. The second shot enables the
+story bridge and its linked destination, seasonal details, snow, lamps
+and ambient sound references. Each map centres on one traveller. The
+colours show why a cell is needed, with pending pages in white. The counter
+includes all active placements for both players, including those behind the
+camera. The mountains are a procedural backdrop. The film is silent.
+
+[Watch the ten-second film](evidence/cells.mp4) rendered on the CPU
+offline. To repeat the two five-second
+passes at 24 fps, run the following in the exported workspace. Each starts
+at path frame 68. Frame 60 of the first pass and frame 180 of the complete
+sequence must match the two stills before video encoding.
+
+```sh
+blood run cellcheck.main --release -- --film
+cd prism-results/cells
+cmp autumn.png frame-60.png
+cmp winter.png frame-180.png
+ffmpeg -framerate 24 -i frame-%d.png -an -c:v libx264 -pix_fmt yuv420p -crf 23 -maxrate 5500k -bufsize 5500k -movflags +faststart cells.mp4
+```
+
+Use `--stills` to draw only the pair. Use `--untimed` to run the checks
+with every clock sample disabled. Playback rate does not measure rendering
+speed. Noto Sans remains under the
+[existing SIL Open Font License](../examples/consumer/prism/type/LICENSE.md).
+All other scenery here is drawn by the game from its own data.
+
+## Build and open a world
+
+1. Give [`rakt.partition.Grid`](../engine/partition_file.blood) a nonzero
+   key, positive width and height in cells, edge length in millimetres and
+   a mask of available layers. X and Z start at zero. Grid cells are row
+   major, with X varying fastest. The near edge belongs to a cell and its
+   far edge belongs to the next cell.
+2. Call `append` once for each cell, including empty ones, in ascending
+   order. Pass a mutable byte buffer, the grid, cell index, `Parts` and
+   up to 256 `Thing` records. A failed call appends nothing. Each record's
+   index in the list is its stable local identity. A thing belongs to
+   exactly one cell. Set its radius to cover the entire horizontal
+   footprint, including the reach of a rotated mesh.
+3. `Parts` carries the ground, collision and route asset keys, an always
+   available floor height, plus lamp and sound keys. The keys name **game
+   assets**. The directory need not embed a second copy of their geometry,
+   navigation mesh or samples. Set the optional lamp or sound key to zero
+   to omit it. `ambient` gates both by layer. The game names and interprets
+   the bits. This example uses 1 for the story, 2 for winter and 4 for
+   night. A record, ambient pair or directed link requires every set bit.
+4. Pass the returned page descriptors and sorted `Link` records to
+   `directory`. Links are unique, non-recursive and ordered by source,
+   then destination. Four directed links can leave a cell. Add an explicit
+   reverse link for two-way travel. Changing cell contents, order or links
+   changes the identity used for the edit file.
+5. `open` checks the directory, totals and allocation against `Limits`
+   before building the index. Call `audit` at import or before trusting a
+   new pack. It decodes every page, recomputes every overhang and checks
+   the exact pack length. Starting from a previously audited pack permits
+   a directory-only open. Each reply is still checked as it arrives.
+
+## One frame
+
+The [owner](../engine/partition.blood) receives one to eight player
+positions in metres, velocities in metres per second and horizontal
+view directions. Supply an empty list to retire everything.
+
+1. Poll ready completions and call `answer` for each with its original
+   `Read` handle and exactly the requested slice of pack bytes. Pass an
+   empty slice for a failed or cancelled job. Even a cancelled job must
+   answer once. The owner never waits for a missing reply. A failed page
+   gets one retry at its original priority. Further failures are retried
+   after fresh requests, oldest failed ticket first. This prevents a
+   broken page from keeping a single reader busy while another player
+   has a healthy page waiting.
+2. Call `advance` with a strictly increasing positive tick, the players
+   and the active layer mask. It validates all inputs before changing
+   demand. A player's current cell ranks first. The cell reached using
+   velocity times look-ahead ranks next, then neighbours in the forward
+   half-plane, enabled links and the remaining neighbours. Ties use
+   ascending cell ID then player ID. The union is independent of player
+   order.
+3. Pass each new descriptor from `reads` to a worker. Copy the descriptor
+   before the next owner mutation. The worker only needs the pack name,
+   offset and size. `revoked` lets the game stop unnecessary work. Stale,
+   duplicate and forged handles cannot free a different reservation.
+   A cancelled read retains its byte allowance and slot until answered.
+   Drain all pending jobs before disposing of a world or reusing its
+   reader for another session.
+4. `selected` explains direct demand. Each row identifies the cell,
+   player, reason, originating cell and readiness. Each direct cell also
+   needs every neighbouring owner whose footprint reaches it. The whole
+   group must fit or the lower-priority request is denied. The group
+   becomes visible only once every member is resident. The direct cell
+   stays hidden while a required neighbour is missing.
+5. Use `resources` on active cells. `ground` gives the registered bootstrap
+   floor even if a page failed. For placements, iterate `owners` once
+   and query `thing` from zero up to `count`. This exposes each object
+   once. An owner serving only a neighbouring cell reveals just the
+   objects crossing into a ready cell. `Across` explains that extra read.
+   Changing layers does not renumber placements or force a page reload.
+
+`change` addresses an item by cell and local index. It stores a new signed
+game value and a removal flag. The [journal](../engine/partition_edits.blood)
+keeps one edit per identity, replacing prior changes in place. Updates
+also apply to resident items immediately. A successful read applies all
+pending changes for that cell before publication. Call `save` outside the
+frame loop. Call `restore` on a fresh matching world before its first
+tick. Invalid fields, duplicate edits, wrong identities or a bad checksum
+reject the whole file before committing a single edit.
+
+## Binary format
+
+All words are unsigned little-endian. A signed field stores its value plus
+1,000,000,000. The accepted signed range is ±1,000,000,000. The checksums
+detect accidental damage. Authenticate untrusted content separately.
+
+| File | Layout |
+| --- | --- |
+| Directory | Eight 64-bit header words hold `RKWORLD1`, key, columns, rows, edge in mm, available bits, link count and total pack bytes. Then one 96-byte row per cell, one 24-byte row per link and an XXH64 of all preceding bytes seeded by the magic word. |
+| Cell row | Twelve 64-bit words hold index, contiguous byte offset, item count, page XXH64 seeded by cell index, coverage mask, ground, collision, route, lamp, sound, biased floor in mm and ambient bits. |
+| Link row | Three 64-bit words hold source, destination and required bits. |
+| Page | A dense sequence of 32-byte records. Each has eight 32-bit words for asset ID, local X and Z in mm, biased Y in mm, radius in mm, yaw in thousandths of a degree, required bits and biased game value. |
+| Edit file | Three 64-bit header words hold `RKEDIT1` with a trailing zero byte, directory checksum and record count. Each record holds cell index, ordinal, biased value and a removal flag, all 64-bit. A final 64-bit checksum uses the edit magic as seed. |
+
+The coverage mask has nine bits in row order around the owner. Bit 4
+identifies the centre. The mask is the union of axis-aligned bounds for
+all placements, including disabled ones. Empty pages have zero bits and
+need no read. A corner crossing can require a diagonal neighbour.
+
+## What the shared check measures
+
+The [Placed worlds row](../bench/cell_world.blood) invokes the same
+release command shown above. The long route is separate from the short
+inspection flight. It uses one simulated second per sample. The walker
+crosses all 80 columns at 2 m/s and the plane shuttles through all 80 rows
+at 40 m/s. After the east edge the walker returns to the starting cell.
+An independent integer reference scans all 6,400 locations at each of
+4,016 samples. The engine sees only the active lists.
+
+The control checks exact priorities, player and source IDs, owner order,
+readiness, ground, active resource keys, every visible field and every
+hidden ordinal. Cell 3,200 gets a changed value and a deletion on sample
+20. Both must survive eviction and a restart from the 96-byte save.
+The test reader withholds the entire first batch for eight samples. One
+otherwise valid 5,024-byte page loses its final byte. The game must reject
+that reply and retry. The alternate control of drawing only local
+placements would drop 23,023 visible crossings per pass. A second run
+reverses player and completion order, then compares state digests, all
+owner counters and journal bytes.
+
+| Check | Requirement | Observed on Linux x86-64 |
+| --- | --- | --- |
+| World | 8 km square, one million entries | 6,400 cells at 100 m per side, 1,000,000 entries |
+| Placement queries per pass | Match the exhaustive control | 15,532,636 comparisons, 7,933,436 visible results |
+| Ownership and layers | Preserve crossings, respect links and all eight masks | 23,023 crossings from outside the active area, 2,102 link selections, all masks |
+| Reads | ≤8 and ≤65,536 bytes in flight | 8 and 40,096 bytes at peak, 8,204 requested, 8,030 accepted, 173 cancelled replies released, one rejected short page |
+| Live pages | ≤96 | 28 at peak, zero after drain |
+| Owner with reader | ≤4,194,304 bytes | 2,947,432 measured and provisioned against a 2,950,880-byte reservation |
+| Frame heap | No allocations | Zero allocations, zero bytes |
+| Edit save | Same on replay and restart | Two edits, 96 bytes, identical on replay |
+
+The owner budget covers the world object, decoded directory, link and
+edit storage, page slots, decoded records, all planning vectors, new
+descriptors and an external descriptor plus a full 8,192-byte reply buffer
+per reader. It reserves an extra 4,096 bytes across the nine vectors for
+runtime allocation headers. The observed size combines 2,880,968 bytes
+reported by Blood's heap counter on open, the world object and the full
+external queue allowance. This is a data budget. Process RSS, call stacks,
+the game assets themselves and OS file caches are outside it.
+
+The **test reader** separately holds the 32,000,000-byte pack and the
+622,152-byte source directory. The reference, two fixed reply lists and
+4,016 timing slots use 100,024 additional bytes. The two reference runs
+open the worlds in sequence. Import, full-pack audit, journal parsing,
+serialization and offline rendering are separate phases. The picture
+pass uses a 1280 × 720 RGB-word canvas, depth and ID buffers totalling
+14,745,600 bytes, a 393,216-byte shadow mask and a 405,504-byte terrain
+light grid, plus font, geometry, scanline and PNG encoding scratch.
+Those views are absent from the measured loop.
+
+The timing sample includes accepting replies and advancing the owner.
+It excludes file I/O, simulated reader delays, player input generation,
+the exhaustive control, edit commands, saving and rendering. The first
+pass reports nearest-rank p50, p95, p99 and the maximum in nanoseconds.
+Compare machines and revisions using the [shared suite](benchmarks.md).
+The MacBook Air goal remains unmeasured.
+
+### Untimed reproduction
+
+This output came from the exported Linux consumer with Blood 0.0.19.
+The four zero timing fields mean timing was disabled.
+
+```sh
+blood run cellcheck.main --release -- --untimed
+```
+
+```json
+{"ok":true,"repeat":true,"restored":true,"journal_bytes":96,"directory_bytes":622152,"run":{"frames":4016,"stats":{"cells":6400,"placements":1000000,"pack_bytes":32000000,"reserved_bytes":2950880,"tick":4017,"resident":0,"peak_resident":28,"outstanding":0,"flight_bytes":0,"peak_flight":40096,"peak_reads":8,"peak_choices":20,"peak_owners":28,"read_bytes":41033728,"requested":8204,"accepted":8030,"cancelled":173,"late":173,"retired":8030,"corrupt":1,"denied":0,"edits":2},"walked":80,"flown":80,"checks":15532636,"visible":7933436,"crossings":23023,"links":2102,"layers":255,"returned":true,"withheld":8,"control_bytes":100024,"owner_heap_bytes":2880968,"owner_with_reader":2947432,"frame_allocations":0,"frame_bytes":0,"state":"d2a56338d1845eb726d2a40b93eed56d72425b00150156c74ee8fc356b596641","p50_ns":0,"p95_ns":0,"p99_ns":0,"worst_ns":0}}
+```
