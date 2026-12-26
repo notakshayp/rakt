@@ -1,0 +1,63 @@
+namespace rakt.checks
+
+/// A fixture writer exits after staging, at the boundary where a process
+/// interruption would leave a complete pending file but no published change.
+pub fn stage_gate_crash_probe() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } {
+    provide { std.sys.SystemEnv,std.sys.SystemFs,std.sys.SystemStdio } {
+        let args = std.os.args()
+        let refuse = args.len() == 3 && args[2] == "--refuse-publish"
+        if args.len() != 2 && !refuse { return 2 }
+        let .Some(t) = rakt.courtyard.gate_window_demo() else { return 3 }
+        t.inputs.push(.{})
+        t.expected.tick += 1
+        let .Ok(ticket) = rakt.host.stage_gate_crash(args[0],t) else { return 3 }
+        if refuse {
+            std.sys.Fs.write_atomic("${args[0]}/slot-1.pending",r#"{"crc32":"#) ?? return 3
+            if !(rakt.saves.publish(mut ticket) is .Err("pending")) { return 3 }
+            std.sys.Stdio.write_out("{\"published\":false,\"error\":\"pending\"}\n") ?? return 3
+            return 0
+        }
+        std.sys.Fs.write_atomic(args[1],std.json.encode(t)) ?? return 3
+        std.sys.Stdio.write_out("{\"staged\":true,\"tick\":${t.expected.tick}}\n") ?? return 3
+        0
+    }
+}
+
+priv fn crash_recovery_matches(row:std.json.Value,generation:u64,tick:u64,reason:Option<str>) -> bool {
+    yes(row,"ok") && num(row,"generation") == generation &&
+        obj(row,"recovery").encode() == std.json.encode(reason) &&
+        num(row,"verified_inputs") == tick-3481 && num(row,"checkpoint_tick") == 3481 &&
+        num(obj(row,"state"),"tick") == tick && num(obj(row,"state"),"x") == 110 &&
+        num(obj(row,"state"),"opened_at") == 3530
+}
+
+priv fn gate_crash_store_check(mut r:Run,root:str) needs { std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    let name = "Gate crash recovery"
+    let dir = "out/gate-crash-store"
+    let file = "out/gate-crash-window.json"
+    let next = "out/gate-crash-next.json"
+    if !build(root,"rakt.checks.stage_gate_crash_probe","out/gate-crash-stage") {
+        report(mut r,name,"fail","Could not build the staged writer","null")
+        return
+    }
+    let first = parse(output(root,"./rakt",["crash-window","checkpoint",file,dir.clone()]) ?? "")
+    let staged = parse(output(root,"./out/gate-crash-stage",[dir.clone(),next.clone()]) ?? "")
+    let kept = parse(output(root,"./rakt",["crash-window","recover",dir.clone()]) ?? "")
+    let refused = parse(output(root,"./out/gate-crash-stage",[dir.clone(),next.clone(),"--refuse-publish"]) ?? "")
+    let after_refusal = parse(output(root,"./rakt",["crash-window","recover",dir.clone()]) ?? "")
+    let second = parse(output(root,"./rakt",["crash-window","checkpoint",next,dir.clone()]) ?? "")
+    let latest = parse(output(root,"./rakt",["crash-window","recover",dir.clone()]) ?? "")
+    let damaged = try { std.sys.Fs.write_atomic("$root/$dir/slot-1-0.json",r#"{"crc32":"#)?; true }
+        catch { std.sys.IoError { .. } => false }
+    let recovered = parse(output(root,"./rakt",["crash-window","recover",dir]) ?? "")
+    let valid = yes(first,"ok") && num(first,"generation") == 1 && num(first,"tick") == 3601 &&
+        yes(staged,"staged") && num(staged,"tick") == 3602 &&
+        yes(second,"ok") && num(second,"generation") == 2 && num(second,"tick") == 3602 &&
+        crash_recovery_matches(kept,1,3601,.Some("interrupted")) &&
+        obj(refused,"published").as_bool() == .Some(false) && obj(refused,"error").as_str() == .Some("pending") &&
+        crash_recovery_matches(after_refusal,1,3601,.Some("interrupted")) &&
+        crash_recovery_matches(latest,2,3602,.None) && damaged &&
+        crash_recovery_matches(recovered,1,3601,.Some("envelope"))
+    let data = parse("{\"ok\":${std.json.encode(valid)},\"after_stage\":${kept.encode()},\"refusal\":${refused.encode()},\"after_refusal\":${after_refusal.encode()},\"after_publish\":${latest.encode()},\"after_damage\":${recovered.encode()}}")
+    metric(mut r,name,valid,"Replay 3601 after writer exit and refused publication · publish 3602 · recover 3601 after truncation",data)
+}
