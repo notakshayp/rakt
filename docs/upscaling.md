@@ -42,7 +42,7 @@ Errors are the root mean square difference from 64 samples a pixel, from 0 to 1,
 | Error where the ball stood a moment ago, at 25% | 0.046 |
 | Error in motion when the size changes every five frames | 0.031 |
 | Memory before and after those changes | 4.1 MB, the same |
-| Adding a frame, p95 | 24 ms |
+| Adding a frame, p95 | 13 ms, or 4 ms [on every core](frame-crew.md#share-the-picture-systems) |
 
 The scale was tested with modelled graphics times, 1,800 frames each. No graphics hardware was measured.
 

@@ -43,7 +43,7 @@ Differences are the mean over surface points, as a part of the mean light there.
 | Change in one frame when nothing moves | 0.01% |
 | Difference in the tunnel, with the car moving | 28% |
 | New probes when the grid moves by one step | 96 of 2,304 |
-| Updating 256 probes, p95 | 63 ms |
+| Updating 256 probes, p95 | 40 ms, or 12 ms [on every core](frame-crew.md#share-the-picture-systems) |
 | One surface point | 0.7 µs |
 | Memory for 1,638 probes | 3.2 MB |
 

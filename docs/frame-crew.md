@@ -48,6 +48,34 @@ Four workers finish a frame 2.8 times faster than one, or 3.1 times with overlap
 
 Input to image runs from the start of the frame that samples input until the image containing it is complete. Overlapped values include the benchmark's hashing between frames. Neither includes display time.
 
+## Share the picture systems
+
+Bounced light, fog, contact shadows, reflections and upscaling each have a second form that uses every core. Add `_shared` to the name of the call and provide `std.tasks.PoolTasks`:
+
+```blood
+let work = rakt.bounce.update_shared(mut probes,world,sky,lamps,256)
+```
+
+The light is the same to the bit on any number of workers, because both forms run the same code on the same pieces. The contact and reflection calls write into a list that you keep, so a warm frame needs no new room for pictures. Do not call them inside a crew job. Give them their own turn in the frame.
+
+p95 in ms for the frames of the example, on a shared four-core Linux x86-64 virtual machine in a release build:
+
+| System | Before | 1 worker | 2 workers | 4 workers |
+| --- | ---: | ---: | ---: | ---: |
+| Bounced light, 256 probes | 54.7 | 39.7 | 20.9 | 11.8 |
+| Fog, 110,592 boxes | 53.4 | 41.9 | 23.4 | 12.1 |
+| Contact shadows with smoothing, 160 × 90 | 49.8 | 24.9 | 14.3 | 7.0 |
+| Reflections with smoothing, 160 × 90 | 5.1 | 6.0 | 3.1 | 1.8 |
+| Upscaling to 320 × 180 | 23.8 | 12.6 | 7.5 | 4.1 |
+
+Before is the same example at `9f18898`, on one core. Reflections gained nothing on one core. Where the rest of the one-core gain comes from:
+
+- Bounced light looks up the direction of a surface once instead of once for each probe, skips one box test in three and adds four rays at a time.
+- Contact shadows work out the rays of the view once and use fewer sines and cosines.
+- Upscaling converts each color once instead of nine times and reuses the weights of rows and columns.
+
+Together these take over 35 ms a frame on four cores. A game at 30 Hz cannot spend that. Use smaller grids, or the graphics card.
+
 ## Check it
 
 The **Frame crew** row in the [shared suite](benchmarks.md) requests 1, 2, 4 and 8 workers and runs 90 frames of each schedule. The table above used 180. It requires identical hashes of the simulation and of every image at each width and in both schedules. Blood limits the pool to the processors it finds, so eight requested workers ran as four on this machine. In an exported SDK:
@@ -56,6 +84,13 @@ The **Frame crew** row in the [shared suite](benchmarks.md) requests 1, 2, 4 and
 blood build crewcheck.main --release -o crew-check
 BLOOD_THREADS=1 ./crew-check
 BLOOD_THREADS=4 ./crew-check
+```
+
+The **Picture systems on every core** row compares both forms after every frame at 1, 2, 4 and 8 requested workers and requires zero allocations on one core:
+
+```sh
+blood build briskcheck.main --release -o brisk-check
+BLOOD_THREADS=4 ./brisk-check
 ```
 
 Contact solving inside one physics world still runs on one worker. Metal command encoding is not split yet, and nothing here has been timed on Apple hardware.

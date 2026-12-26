@@ -18,6 +18,15 @@ In the plans, green things were drawn, orange ones are hidden, and dark ones lie
 
 A thing is left out only when it is certain to be hidden, so nothing pops in late. After a camera cut, start with a new `past`.
 
+## Move things
+
+`add`, `change` and `remove` alter single things. A thing keeps its number until you remove it. Writing to `things` directly alters nothing that is drawn. `stand_in` places a corner of a thing, and answers with `None` for a number that no thing has now. Call `refresh` once after the changes of a frame. Forgetting it costs time, never pixels.
+
+- `turn` spins a thing around the vertical axis. `lean` first turns it in any direction.
+- `blend` above 0 mixes two meshes while a thing passes from one to the other. Draw a pixel only when `shows` says so for the `show` of the item.
+- `adapt` rests the test for hidden things when it saves less than it costs, and looks again after 60 frames. The picture is the same either way.
+- `begin_shared`, `finish_shared` and `remember_shared` use every core and return exactly the same lists.
+
 `reasons` holds one entry for each thing: `Outside`, `Hidden`, `Seen` or `New`. `Steps` turns each saving on or off.
 
 ## Check it
@@ -32,34 +41,55 @@ blood run boroughcheck.main --release
 
 | Savings | Draws | Triangles | Choose | Draw |
 | --- | ---: | ---: | ---: | ---: |
-| All | 85 | 23,936 | 3.3 ms | 2.8 ms |
-| Without leaving out what is outside | 113 | 1,152,056 | 14.5 ms | 46.5 ms |
-| Without leaving out what is hidden | 72 | 660,151 | 18.5 ms | 49.6 ms |
-| Without simpler meshes | 62 | 237,410 | 3.4 ms | 14.5 ms |
-| Without leaving out what faces away | 114 | 39,068 | 3.0 ms | 5.0 ms |
-| Without drawing equal things together | 6,252 | 23,936 | 2.7 ms | 2.9 ms |
-| None | 660,000 | 14,448,920 | 17.3 ms | 801 ms |
+| All | 85 | 23,936 | 3.2 ms | 3.9 ms |
+| Without leaving out what is outside | 113 | 1,152,056 | 7.7 ms | 81.7 ms |
+| Without leaving out what is hidden | 72 | 660,151 | 9.1 ms | 75.9 ms |
+| Without simpler meshes | 62 | 237,410 | 3.6 ms | 23.3 ms |
+| Without leaving out what faces away | 114 | 39,068 | 3.0 ms | 6.3 ms |
+| Without drawing equal things together | 6,252 | 23,936 | 3.7 ms | 4.0 ms |
+| None | 660,000 | 14,448,920 | 33.6 ms | 1,339 ms |
 
 | All savings against none | Things | Triangles | Choose and draw |
 | --- | ---: | ---: | ---: |
-| Street | 1,000 | 3,323 of 143,872 | 1.8 ms instead of 11.5 ms |
-| Hill | 1,000 | 9,542 of 143,872 | 2.3 ms instead of 12.1 ms |
-| Street | 100,000 | 23,936 of 14,448,920 | 6.1 ms instead of 818 ms |
-| Hill | 100,000 | 711,556 of 14,448,920 | 79.9 ms instead of 877 ms |
+| Street | 1,000 | 3,323 of 143,872 | 2.1 ms instead of 16.2 ms |
+| Hill | 1,000 | 9,542 of 143,872 | 2.8 ms instead of 18.6 ms |
+| Street | 100,000 | 23,936 of 14,448,920 | 7.1 ms instead of 1,373 ms |
+| Hill | 100,000 | 711,556 of 14,448,920 | 97 ms instead of 1,408 ms |
 
 | Measured | Result |
 | --- | ---: |
-| Pixels whose color, thing or depth differs from drawing every thing with the same meshes | 0 in 60 frames and 28 pictures |
+| Pixels that differ from drawing every thing with the same meshes | 0 in 28 pictures |
 | Things that show although their reason says outside or hidden, 60 frames | 0 |
 | Pixels that show another thing because of simpler meshes, most | 4.8% |
-| Memory for 1,000 and 100,000 things | 0.2 and 10.7 MB |
+| Memory for 1,000 and 100,000 things | 0.4 and 26.4 MB |
 
-Times are single measurements from one core of a shared Linux x86-64 virtual machine, with the CPU renderer. That renderer gains nothing from fewer draws, unlike graphics hardware.
+The **Moving draw list** row moves 5,000 of the 100,000 things in every frame. 100 more leave and arrive.
+
+```sh
+blood build trafficcheck.main --release -o traffic-check
+BLOOD_THREADS=4 ./traffic-check
+```
+
+| Choosing while things move | 1 worker | 2 workers | 4 workers |
+| --- | ---: | ---: | ---: |
+| Street, p50 and p95 | 2.3 and 3.4 ms | 1.7 and 4.0 ms | 1.4 and 1.9 ms |
+| Hill, p50 and p95 | 8.7 and 14.7 ms | 5.3 and 9.4 ms | 3.5 and 6.2 ms |
+
+| Measured | Result |
+| --- | ---: |
+| Moving 5,000 things and swapping up to 100, p95 on one core | 3.7 ms |
+| Wrong pixels in 8 pictures compared with drawing everything | 0 |
+| Frames from the hill in which the hidden test rested | 33 of 40 |
+| Most pixels that change in one small step towards a tree, switching at once | 56 |
+| The same with mixed meshes | 12 |
+
+The slow frames from the hill are those that run the test to see whether it pays.
+
+Times in the first two tables are single measurements from one core of a shared Linux x86-64 virtual machine, with the CPU renderer. That renderer gains nothing from fewer draws, unlike graphics hardware.
 
 ## Limits
 
 - The Metal renderer does not use this yet. Selection on the GPU, indirect draws and GPU time are open.
-- From the hill almost everything shows, so testing for hidden things costs more than it saves. Turn it off for such views.
-- Things stand upright and turn around the vertical axis only.
-- The world is built once. Moving things need a new `world`, or their own small one.
-- Simpler meshes switch at once, without a blend.
+- Mixed meshes cost the triangles of both.
+- A thing may not bend. Characters need their own bounds.
+- Lists are made anew in every frame, which takes new memory.

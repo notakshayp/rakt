@@ -2,7 +2,7 @@
 
 [Benchmark](../examples/consumer/prism/hotpaths.blood) · [Solver](../engine/physics_crowd.blood) · [Skinning](../engine/motion_pose.blood)
 
-The systems every game runs each frame should not allocate once they reach working size. The **Hot paths** row in the [shared suite](benchmarks.md) measures seven of them on the CPU and fails if any one allocates in its measured frames. In an exported SDK, run `blood run prism.hotpaths --release`.
+The systems every game runs each frame should not allocate once they reach working size. The **Hot paths** row in the [shared suite](benchmarks.md) measures eleven of them on the CPU and fails if any one allocates in its measured frames. In an exported SDK, run `blood run prism.hotpaths --release`.
 
 ## Before and after
 
@@ -71,4 +71,4 @@ One trial on a shared four-core Linux virtual machine compared this revision wit
 | 5 | About 20% more skinning work | 5 | 1.202 to 1.204 |
 | 1 | One allocation in 240 frames | 1 | 1.000 |
 
-Clean runs reported between zero and five of the seven systems as unclear, depending on how busy the host was. An unclear system is not checked for speed in that run.
+Clean runs reported between zero and five of the first seven systems as unclear, depending on how busy the host was. An unclear system is not checked for speed in that run. A system that the base revision does not have is listed as new.
