@@ -117,7 +117,7 @@ Times are from three runs one after the other on an idle host, without the first
 | Pixels that differ by more than 0.02 | 0 |
 | Difference when the motion is left out | 2.0% to 2.6%, and none in the first frame after a cut |
 | Calls and memory of a frame, and the limits of the check | 1 call, 6.6 to 7.1 MiB. At most 1 and 8 MiB |
-| Time on a software device with four cores, and on one core of the CPU | 3 to 6 ms, 11 to 12 ms |
+| Time in three quiet runs on a software device with four cores, and on one core of the CPU | 3 to 5 ms, 11 to 13 ms |
 
 `rakt.kernels.shine` does the work of [`rakt.lamps.arriving`](lamps.md) for every pixel: the short list of lamps for its box, their shadows, and the sun with its rings. Fog uses the same source for lamps and shadows. The CPU still draws the shadow pictures.
 
@@ -127,8 +127,8 @@ Times are from three runs one after the other on an idle host, without the first
 | Pixels that differ by more than a tenth | 0 | 0 | 0 |
 | Difference when every shadow tile is taken from its neighbour | 2.6% | 3.7% | 1.2% to 1.4% |
 | Calls and memory, at most 1 and 48 MiB in the check | 1, 42.6 MiB | 1, 42.6 MiB | 1, 42.7 MiB |
-| Time on a software device with four cores | not known, the driver compiled | 11 ms | 19 ms |
-| Time of the CPU version on one core | 26 ms | 46 ms | 64 to 69 ms |
+| Time in three quiet runs on a software device with four cores | 7 ms | 10 ms | 16 to 19 ms |
+| Time of the CPU version on one core | 21 to 23 ms | 39 to 46 ms | 58 to 71 ms |
 
 The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the four rings of the sun.
 
