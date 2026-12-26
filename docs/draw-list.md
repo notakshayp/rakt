@@ -32,26 +32,26 @@ blood run boroughcheck.main --release
 
 | Savings | Draws | Triangles | Choose | Draw |
 | --- | ---: | ---: | ---: | ---: |
-| All | 81 | 22,682 | 3.9 ms | 3.2 ms |
-| Without leaving out what is outside | 113 | 335,667 | 16.7 ms | 22.2 ms |
-| Without leaving out what is hidden | 72 | 654,493 | 22.6 ms | 55.5 ms |
-| Without simpler meshes | 62 | 237,410 | 3.8 ms | 17.8 ms |
-| Without leaving out what faces away | 108 | 37,044 | 3.4 ms | 5.2 ms |
-| Without drawing equal things together | 6,236 | 22,682 | 3.7 ms | 3.1 ms |
-| None | 660,000 | 14,448,920 | 18.5 ms | 980 ms |
+| All | 85 | 23,936 | 3.3 ms | 2.8 ms |
+| Without leaving out what is outside | 113 | 1,152,056 | 14.5 ms | 46.5 ms |
+| Without leaving out what is hidden | 72 | 660,151 | 18.5 ms | 49.6 ms |
+| Without simpler meshes | 62 | 237,410 | 3.4 ms | 14.5 ms |
+| Without leaving out what faces away | 114 | 39,068 | 3.0 ms | 5.0 ms |
+| Without drawing equal things together | 6,252 | 23,936 | 2.7 ms | 2.9 ms |
+| None | 660,000 | 14,448,920 | 17.3 ms | 801 ms |
 
 | All savings against none | Things | Triangles | Choose and draw |
 | --- | ---: | ---: | ---: |
-| Street | 1,000 | 2,281 of 143,872 | 1.8 ms instead of 12.6 ms |
-| Hill | 1,000 | 7,662 of 143,872 | 2.5 ms instead of 15.0 ms |
-| Street | 100,000 | 22,682 of 14,448,920 | 7.1 ms instead of 998 ms |
-| Hill | 100,000 | 709,042 of 14,448,920 | 98 ms instead of 1,034 ms |
+| Street | 1,000 | 3,323 of 143,872 | 1.8 ms instead of 11.5 ms |
+| Hill | 1,000 | 9,542 of 143,872 | 2.3 ms instead of 12.1 ms |
+| Street | 100,000 | 23,936 of 14,448,920 | 6.1 ms instead of 818 ms |
+| Hill | 100,000 | 711,556 of 14,448,920 | 79.9 ms instead of 877 ms |
 
 | Measured | Result |
 | --- | ---: |
-| Pixels that differ from drawing every thing with the same meshes | 0 in 28 pictures |
+| Pixels whose color, thing or depth differs from drawing every thing with the same meshes | 0 in 60 frames and 28 pictures |
 | Things that show although their reason says outside or hidden, 60 frames | 0 |
-| Pixels that show another thing because of simpler meshes, most | 5.7% |
+| Pixels that show another thing because of simpler meshes, most | 4.8% |
 | Memory for 1,000 and 100,000 things | 0.2 and 10.7 MB |
 
 Times are single measurements from one core of a shared Linux x86-64 virtual machine, with the CPU renderer. That renderer gains nothing from fewer draws, unlike graphics hardware.
