@@ -51,12 +51,12 @@ Linux x86-64, one route of 900 ticks at 60 Hz, 15 joints, 10 clips, 12 nodes. Th
 | Largest turn of a leg joint in one tick, and the same without fades | 0.50, 1.53 rad |
 | Smallest stride from walk to run, and the same without step marks | 0.81, 0.56 m |
 | Memory of one character | 4,744 bytes |
-| Requests for memory in 900 ticks of 200 characters on one core | 0 |
+| Requests for memory in 900 ticks of 200 characters, on one core and on four | 0 |
 
-| 200 characters, one tick, three quiet runs | Half of the ticks take at most | 95% take at most |
+| 200 characters, one tick, four quiet runs | Half of the ticks take at most | 95% take at most |
 | --- | ---: | ---: |
 | One core | 0.18 ms | 0.20 to 0.21 ms |
-| Four cores | 0.09 to 0.10 ms | 0.12 ms |
+| Four cores | 0.09 to 0.10 ms | 0.12 to 0.14 ms |
 | Far away: a pose every fourth tick, no layers, one core | 0.06 ms | 0.14 to 0.15 ms |
 | Far away, four cores | 0.05 to 0.06 ms | 0.09 to 0.10 ms |
 
