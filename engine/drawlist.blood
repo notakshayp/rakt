@@ -10,8 +10,10 @@ pub struct Piece { pub from:u64, pub count:u64, pub low:rakt.spatial.Point, pub 
 /// mesh may be from the finest one, in metres.
 pub struct Level { pub points:Vec<rakt.spatial.Point>, pub pieces:Vec<Piece>, pub error:f64 }
 pub struct Model { pub levels:Vec<Level>, pub low:rakt.spatial.Point, pub high:rakt.spatial.Point }
+/// `lean` turns the thing first, in any direction. `turn` then spins it around
+/// the vertical axis.
 @derive(Copy,std.Json)
-pub struct Thing { pub id:u64, pub model:u64, pub place:rakt.spatial.Point, pub turn:f64 = 0.0, pub scale:f64 = 1.0 }
+pub struct Thing { pub id:u64, pub model:u64, pub place:rakt.spatial.Point, pub turn:f64 = 0.0, pub scale:f64 = 1.0, pub lean:rakt.motion.Q = .{} }
 
 priv fn least(a:rakt.spatial.Point,b:rakt.spatial.Point) -> rakt.spatial.Point { rakt.spatial.v(std.f64.min(a.x,b.x),std.f64.min(a.y,b.y),std.f64.min(a.z,b.z)) }
 priv fn most(a:rakt.spatial.Point,b:rakt.spatial.Point) -> rakt.spatial.Point { rakt.spatial.v(std.f64.max(a.x,b.x),std.f64.max(a.y,b.y),std.f64.max(a.z,b.z)) }
@@ -90,57 +92,179 @@ pub fn model(move levels:Vec<Level>) -> Option<Model> {
     .Some(.{levels:move levels,low:b.low,high:b.high})
 }
 
+/// Where the three axes of a thing point, with its scale.
 @derive(Copy)
-priv struct Cell { from:u64, count:u64, box:Box }
+priv struct Pose { x:rakt.spatial.Point, y:rakt.spatial.Point, z:rakt.spatial.Point }
+priv fn pose(t:Thing) -> Pose {
+    let c = std.f64.cos(t.turn)*t.scale
+    let s = std.f64.sin(t.turn)*t.scale
+    if t.lean.x == 0.0 && t.lean.y == 0.0 && t.lean.z == 0.0 { return .{x:rakt.spatial.v(c,0.0,-s),y:rakt.spatial.v(0.0,t.scale,0.0),z:rakt.spatial.v(s,0.0,c)} }
+    let n = 1.0/std.f64.sqrt(t.lean.x*t.lean.x+t.lean.y*t.lean.y+t.lean.z*t.lean.z+t.lean.w*t.lean.w)
+    let q = rakt.motion.Q {x:t.lean.x*n,y:t.lean.y*n,z:t.lean.z*n,w:t.lean.w*n}
+    let out = [rakt.spatial.v(1.0,0.0,0.0),rakt.spatial.v(0.0,1.0,0.0),rakt.spatial.v(0.0,0.0,1.0)]
+    for k in 0u64..3 { let a = rakt.motion.rotate(q,out[k]); out[k] = rakt.spatial.v(a.x*c+a.z*s,a.y*t.scale,-a.x*s+a.z*c) }
+    .{x:out[0],y:out[1],z:out[2]}
+}
+priv fn put(o:rakt.spatial.Point,q:Pose,p:rakt.spatial.Point) -> rakt.spatial.Point { rakt.spatial.v(o.x+p.x*q.x.x+p.y*q.y.x+p.z*q.z.x,o.y+p.x*q.x.y+p.y*q.y.y+p.z*q.z.y,o.z+p.x*q.x.z+p.y*q.y.z+p.z*q.z.z) }
+
+/// Things that stand in one square of the ground. Its box may be too large
+/// until `refresh`, never too small.
+priv struct Cell { box:Box, list:Vec<u32>, stale:bool = false }
+/// What the test for a back needs of a piece.
+@derive(Copy)
+priv struct Sight { way:rakt.spatial.Point, mid:rakt.spatial.Point, cut:f64, spread:f64, reach:f64, along:f64 }
 /// Things sorted into squares on the ground, so that whole squares can be
-/// left out at once.
-pub struct World { pub models:Vec<Model>, pub things:Vec<Thing>, boxes:Vec<Box>, cells:Vec<Cell> }
+/// left out at once. Each thing keeps its number for as long as it exists.
+pub struct World { pub models:Vec<Model>, pub things:Vec<Thing>, boxes:Vec<Box>, poses:Vec<Pose>, homes:Vec<(u32,u32)>, cells:Vec<Cell>, lookup:std.Map<(i64,i64),u32>, stale:Vec<u32>, free:Vec<u32>, sights:Vec<Vec<Vec<Sight>>>, size:f64, pub live:u64 = 0 }
+priv const NONE:u32 = 4294967295
+priv fn fits(models:u64,t:Thing) -> bool { t.model < models && t.scale > 0.0 && std.f64.is_finite(t.place.x+t.place.y+t.place.z+t.turn+t.scale) && std.f64.abs(t.place.x) < 1.0e9 && std.f64.abs(t.place.z) < 1.0e9 && { let n = t.lean.x*t.lean.x+t.lean.y*t.lean.y+t.lean.z*t.lean.z+t.lean.w*t.lean.w; n > 0.000001 && n < 1000000.0 } }
+priv fn sight(c:Piece) -> Sight {
+    let h = rakt.motion.scale(rakt.spatial.minus(c.high,c.low),0.5)
+    // How far the piece reaches along its own direction. Flat ones do not.
+    .{way:c.way,mid:rakt.motion.scale(rakt.motion.plus(c.low,c.high),0.5),cut:c.cut,spread:std.f64.sqrt(std.f64.max(1.0-c.cut*c.cut,0.0)),reach:std.f64.sqrt(rakt.spatial.dot(h,h)),along:std.f64.abs(h.x*c.way.x)+std.f64.abs(h.y*c.way.y)+std.f64.abs(h.z*c.way.z)}
+}
 pub fn world(move models:Vec<Model>,things:[Thing],cell:f64) -> Option<World> {
-    if models.is_empty() || !(cell > 0.0) || !std.f64.is_finite(cell) || things.len() > 4000000 { return .None }
+    if models.is_empty() || !(cell > 0.01) || !std.f64.is_finite(cell) || things.len() > 4000000 { return .None }
     let list:Vec<(i64,i64,u64)> = []
-    for i in 0..things.len() { let t = things[i]; if t.model >= models.len() || !(t.scale > 0.0) || !std.f64.is_finite(t.place.x+t.place.y+t.place.z+t.turn+t.scale) { return .None }; list.push((std.f64.floor(t.place.x/cell).to_i64(),std.f64.floor(t.place.z/cell).to_i64(),i)) }
+    for i in 0..things.len() { let t = things[i]; if !fits(models.len(),t) { return .None }; list.push((std.f64.floor(t.place.x/cell).to_i64(),std.f64.floor(t.place.z/cell).to_i64(),i)) }
     list.sort()
-    let w = World {models:move models,things:Vec.with_capacity(things.len()),boxes:Vec.with_capacity(things.len()),cells:[]}
+    let n = things.len()
+    let w = World {models:move models,things:Vec.with_capacity(n),boxes:Vec.with_capacity(n),poses:Vec.with_capacity(n),homes:Vec.with_capacity(n),cells:[],lookup:std.Map.new(),stale:[],free:[],sights:[],size:cell}
     for i in 0..w.models.len() {
         let bounds = checked_bounds(w.models[i].levels.view_of()) ?? return .None
         w.models[i].low = bounds.low
         w.models[i].high = bounds.high
+        let all:Vec<Vec<Sight>> = []
+        for l in w.models[i].levels { let one:Vec<Sight> = Vec.with_capacity(l.pieces.len()); for c in l.pieces { one.push(sight(c)) }; all.push(move one) }
+        w.sights.push(move all)
     }
-    for i in 0..list.len() {
-        let t = things[list[i].2]
-        let b = around(w.models[t.model],t)
-        w.things.push(t)
-        w.boxes.push(b)
-        if i == 0 || list[i].0 != list[i-1].0 || list[i].1 != list[i-1].1 { w.cells.push(.{from:i,count:1,box:b}) }
-        else { let k = w.cells.len()-1; w.cells[k].count += 1; w.cells[k].box = .{low:least(w.cells[k].box.low,b.low),high:most(w.cells[k].box.high,b.high)} }
-    }
+    // Neighbours get neighbouring numbers, which keeps reading quick.
+    for q in list { let _ = add(mut w,things[q.2]) }
+    let _ = refresh(mut w)
     .Some(move w)
 }
-pub fn bytes(w:World) -> u64 { let n = w.things.len()*(56+48)+w.cells.len()*64; for m in w.models { for l in m.levels { n += l.points.len()*24+l.pieces.len()*96 } }; n }
-pub fn stand(t:Thing,p:rakt.spatial.Point) -> rakt.spatial.Point { let c = std.f64.cos(t.turn)*t.scale; let s = std.f64.sin(t.turn)*t.scale; rakt.spatial.v(t.place.x+p.x*c+p.z*s,t.place.y+p.y*t.scale,t.place.z-p.x*s+p.z*c) }
-priv fn turned(t:Thing,low:rakt.spatial.Point,high:rakt.spatial.Point) -> Box { let b = Box {low:FAR,high:DEEP}; for k in 0u64..8 { let p = stand(t,rakt.spatial.v(if k&1 == 0 { low.x } else { high.x },if k&2 == 0 { low.y } else { high.y },if k&4 == 0 { low.z } else { high.z })); b.low = least(b.low,p); b.high = most(b.high,p) }; b }
-priv fn around(m:Model,t:Thing) -> Box { turned(t,m.low,m.high) }
+priv fn sane(w:World) -> bool {
+    let n = w.homes.len()
+    if w.things.len() != n || w.models.len() != w.sights.len() { return false }
+    for m in w.models { if m.levels.is_empty() || m.levels.len() > 8 { return false } }
+    true
+}
+priv fn join(mut w:World,i:u64) {
+    let t = w.things[i]
+    let key = (std.f64.floor(t.place.x/w.size).to_i64(),std.f64.floor(t.place.z/w.size).to_i64())
+    let k = w.lookup.get(key) ?? { let k = w.cells.len().to_u32(); w.lookup.insert(key,k); w.cells.push(.{box:.{low:FAR,high:DEEP},list:[]}); k }
+    let b = w.boxes[i]
+    w.homes[i] = (k,w.cells[k.to_u64()].list.len().to_u32())
+    w.cells[k.to_u64()].list.push(i.to_u32())
+    w.cells[k.to_u64()].box = .{low:least(w.cells[k.to_u64()].box.low,b.low),high:most(w.cells[k.to_u64()].box.high,b.high)}
+}
+priv fn spoil(mut w:World,k:u64) { if !w.cells[k].stale { w.cells[k].stale = true; w.stale.push(k.to_u32()) } }
+priv fn leave(mut w:World,i:u64) {
+    let (k,at) = w.homes[i]
+    let c = k.to_u64()
+    let last = w.cells[c].list.len()-1
+    let other = w.cells[c].list[last]
+    w.cells[c].list[at.to_u64()] = other
+    w.homes[other.to_u64()] = (k,at)
+    w.cells[c].list.truncate(last)
+    w.homes[i] = (NONE,0)
+    spoil(mut w,c)
+}
+/// Put a thing into the world. Returns its number.
+pub fn add(mut w:World,t:Thing) -> Option<u64> {
+    if !sane(w) || !fits(w.models.len(),t) || w.things.len() >= 4000000 && w.free.is_empty() { return .None }
+    let q = pose(t)
+    let b = turned(t,q,w.models[t.model].low,w.models[t.model].high)
+    let i = w.things.len()
+    if !w.free.is_empty() { i = w.free[w.free.len()-1].to_u64(); w.free.truncate(w.free.len()-1); w.things[i] = t; w.poses[i] = q; w.boxes[i] = b }
+    else { w.things.push(t); w.poses.push(q); w.boxes.push(b); w.homes.push((NONE,0)) }
+    join(mut w,i)
+    w.live += 1
+    .Some(i)
+}
+/// Replace a thing by the same thing in another place, size or turn. It may
+/// even take another model.
+pub fn change(mut w:World,i:u64,t:Thing) -> bool {
+    if !sane(w) || i >= w.homes.len() || w.homes[i].0 == NONE || !fits(w.models.len(),t) { return false }
+    let q = pose(t)
+    let b = turned(t,q,w.models[t.model].low,w.models[t.model].high)
+    let from = w.homes[i].0.to_u64()
+    w.things[i] = t
+    w.poses[i] = q
+    w.boxes[i] = b
+    let key = (std.f64.floor(t.place.x/w.size).to_i64(),std.f64.floor(t.place.z/w.size).to_i64())
+    if (w.lookup.get(key) ?? NONE).to_u64() == from {
+        w.cells[from].box = .{low:least(w.cells[from].box.low,b.low),high:most(w.cells[from].box.high,b.high)}
+        spoil(mut w,from)
+    } else { leave(mut w,i); join(mut w,i) }
+    true
+}
+/// Take a thing out. Its number may be given to a later one.
+pub fn remove(mut w:World,i:u64) -> bool {
+    if !sane(w) || i >= w.homes.len() || w.homes[i].0 == NONE { return false }
+    leave(mut w,i)
+    w.free.push(i.to_u32())
+    w.live -= 1
+    true
+}
+pub fn exists(w:World,i:u64) -> bool { i < w.homes.len() && w.homes[i].0 != NONE }
+/// Call once a frame after all changes. It fits the squares closely around
+/// their things again. Returns how many it looked at.
+pub fn refresh(mut w:World) -> u64 {
+    let n = w.stale.len()
+    for q in 0..n {
+        let k = w.stale[q].to_u64()
+        let b = Box {low:FAR,high:DEEP}
+        for i in w.cells[k].list { let o = w.boxes[i.to_u64()]; b.low = least(b.low,o.low); b.high = most(b.high,o.high) }
+        w.cells[k].box = b
+        w.cells[k].stale = false
+    }
+    w.stale.truncate(0)
+    n
+}
+pub fn bytes(w:World) -> u64 { let n = w.things.len()*(88+48+72+8+4)+w.cells.len()*(80+32); for m in w.models { for l in m.levels { n += l.points.len()*24+l.pieces.len()*(96+80) } }; n }
+pub fn stand(t:Thing,p:rakt.spatial.Point) -> rakt.spatial.Point { put(t.place,pose(t),p) }
+/// The same for a thing of a world, without working out its turn again.
+pub fn stand_in(w:World,i:u64,p:rakt.spatial.Point) -> rakt.spatial.Point { put(w.things[i].place,w.poses[i],p) }
+priv fn turned(t:Thing,q:Pose,low:rakt.spatial.Point,high:rakt.spatial.Point) -> Box { let b = Box {low:FAR,high:DEEP}; for k in 0u64..8 { let p = put(t.place,q,rakt.spatial.v(if k&1 == 0 { low.x } else { high.x },if k&2 == 0 { low.y } else { high.y },if k&4 == 0 { low.z } else { high.z })); b.low = least(b.low,p); b.high = most(b.high,p) }; b }
 
 /// Which steps run. `error_px` is the largest error of a simpler mesh on the
-/// screen.
+/// screen. `blend` above 0 mixes two meshes over that part of the way to the
+/// limit, so that none switches at once. `adapt` stops testing for hidden
+/// things where it does not pay, and looks again from time to time. A test
+/// should save the triangles of `test_worth`.
 @derive(Copy,std.Json)
-pub struct Steps { pub outside:bool = true, pub hidden:bool = true, pub detail:bool = true, pub facing:bool = true, pub together:bool = true, pub error_px:f64 = 1.0 }
+pub struct Steps { pub outside:bool = true, pub hidden:bool = true, pub detail:bool = true, pub facing:bool = true, pub together:bool = true, pub error_px:f64 = 1.0, pub blend:f64 = 0.0, pub adapt:bool = false, pub test_worth:f64 = 12.0 }
 @derive(Copy,Eq,std.Json)
 pub enum Reason { Outside, Hidden, Seen, New }
 /// What was visible a frame ago. Those things are drawn first, and the rest
 /// is tested against their depth.
-pub struct Past { seen:Vec<bool> }
+pub struct Past { seen:Vec<bool>, idle:bool = false, poor:u64 = 0, waited:u64 = 0 }
 pub fn past(w:World) -> Past { .{seen:Vec.filled<bool>(w.things.len(),false)} }
+/// Did the last frames skip the test for hidden things?
+pub fn idle(p:Past) -> bool { p.idle }
+/// `show` is 0 for a whole thing. While two meshes mix, pass it to `shows` for
+/// each pixel.
 @derive(Copy)
-pub struct Item { pub thing:u32, pub level:u8, pub piece:u32 }
+pub struct Item { pub thing:u32, pub level:u8, pub piece:u32, pub show:u8 = 0 }
+/// Does a mixed mesh own this pixel? The two meshes share all pixels.
+pub fn shows(show:u8,x:u64,y:u64) -> bool {
+    if show == 0 { return true }
+    let order = [0u64,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5][(y%4)*4+x%4]
+    let part = (show&31).to_u64()
+    if show >= 128 { order >= part } else { order < part }
+}
 /// Items that share a mesh follow each other. A group is one draw.
 @derive(Copy,std.Json)
 pub struct Group { pub model:u64, pub level:u64, pub piece:u64, pub from:u64, pub count:u64 }
 pub struct List { pub items:Vec<Item>, pub groups:Vec<Group>, pub triangles:u64 }
 @derive(Copy)
-pub struct Tally { pub things:u64 = 0, pub outside:u64 = 0, pub hidden:u64 = 0, pub seen:u64 = 0, pub fresh:u64 = 0, pub cells_outside:u64 = 0, pub cells_hidden:u64 = 0, pub pieces_away:u64 = 0, pub levels:[u64;8] = [0;8] }
+pub struct Tally { pub things:u64 = 0, pub outside:u64 = 0, pub hidden:u64 = 0, pub seen:u64 = 0, pub fresh:u64 = 0, pub cells_outside:u64 = 0, pub cells_hidden:u64 = 0, pub pieces_away:u64 = 0, pub levels:[u64;8] = [0;8], pub mixed:u64 = 0, pub tested:u64 = 0, pub saved:u64 = 0 }
 /// The state of one view between its two halves.
-pub struct Work { pub reasons:Vec<Reason>, waiting:Vec<u32>, waiting_cells:Vec<(u32,u32)>, pub tally:Tally, planes:Vec<rakt.spatial.ClipPlane>, lens:rakt.spatial.Projection, steps:Steps }
+pub struct Work { pub reasons:Vec<Reason>, waiting:Vec<u32>, spans:Vec<Span>, drawn:Vec<u32>, pub tally:Tally, planes:Vec<rakt.spatial.ClipPlane>, lens:rakt.spatial.Projection, steps:Steps, pixels:f64, count:u64 }
+/// Things of one square that wait for a test.
+@derive(Copy)
+priv struct Span { cell:u32, from:u32, count:u32 }
 
 priv fn beyond(planes:[rakt.spatial.ClipPlane],b:Box) -> bool {
     for p in planes {
@@ -151,60 +275,188 @@ priv fn beyond(planes:[rakt.spatial.ClipPlane],b:Box) -> bool {
     false
 }
 
+/// The work is always cut into the same portions, whatever runs them, so the
+/// lists come out the same on any number of cores.
+priv const PARTS:u64 = 32
+@derive(Copy)
+priv struct Pick { key:u32, thing:u32, show:u8, faces:u64 }
+priv struct Part { now:Vec<u32> = [], other:Vec<u32> = [], spans:Vec<Span> = [], picks:Vec<Pick> = [], items:Vec<Item> = [], groups:Vec<Group> = [], tally:Tally = .{}, triangles:u64 = 0 }
+priv fn parts() -> Vec<Part> { let out:Vec<Part> = Vec.with_capacity(PARTS); for _ in 0..PARTS { out.push(.{}) }; out }
+priv fn share(n:u64,i:u64) -> (u64,u64) { (n*i/PARTS,n*(i+1)/PARTS) }
+
 /// The first half: what to draw at once. Render it, then pass its depth to
 /// `finish`.
 pub fn begin(w:World,lens:rakt.spatial.Projection,steps:Steps,p:Past) -> (List,Work) {
+    let k = open(w,lens,steps,p)
+    let list = parts()
+    for i in 0..PARTS { look(w,k,p,i,mut list[i]) }
+    let now = take(mut k,list)
+    for i in 0..PARTS { pick(w,k,now,i,mut list[i]) }
+    let jobs = plan(w,mut k,list)
+    for i in 0..PARTS { write(w,k,jobs,i,mut list[i]) }
+    (join_up(mut k,list),move k)
+}
+/// The same on every core, with exactly the same lists.
+pub fn begin_shared(w:World,lens:rakt.spatial.Projection,steps:Steps,p:Past) -> (List,Work) needs { std.tasks.Tasks } {
+    let k = open(w,lens,steps,p)
+    let list = parts()
+    std.tasks.par_for_chunks_mut(mut list,1) { i, q => look(w,k,p,i,mut q[0]) }
+    let now = take(mut k,list)
+    std.tasks.par_for_chunks_mut(mut list,1) { i, q => pick(w,k,now,i,mut q[0]) }
+    let jobs = plan(w,mut k,list)
+    std.tasks.par_for_chunks_mut(mut list,1) { i, q => write(w,k,jobs,i,mut q[0]) }
+    (join_up(mut k,list),move k)
+}
+priv fn open(w:World,lens:rakt.spatial.Projection,steps:Steps,p:Past) -> Work {
     let f = rakt.spatial.projection_frustum(lens)
-    let k = Work {reasons:Vec.filled<Reason>(w.things.len(),.Outside),waiting:[],waiting_cells:[],tally:.{things:w.things.len()},planes:[],lens:lens,steps:steps}
+    let k = Work {reasons:Vec.filled<Reason>(w.things.len(),.Outside),waiting:[],spans:[],drawn:[],tally:.{things:w.live},planes:[],lens:lens,steps:steps,pixels:lens.camera.focal_px*lens.height.to_f64()/180.0,count:if sane(w) { w.cells.len() } else { 0 }}
+    if steps.adapt && p.idle { k.steps.hidden = false }
+    k.steps.blend = std.num.clamp<f64>(if std.f64.is_finite(steps.blend) { steps.blend } else { 0.0 },0.0,0.9)
     for q in f.planes { k.planes.push(q) }
-    let now:Vec<u32> = []
-    for c in 0..w.cells.len() {
-        let q = w.cells[c]
-        if steps.outside && beyond(k.planes.view_of(),q.box) { k.tally.outside += q.count; k.tally.cells_outside += 1; continue }
-        let from = k.waiting.len()
-        for i in q.from..q.from+q.count {
-            if steps.outside && beyond(k.planes.view_of(),w.boxes[i]) { k.tally.outside += 1; continue }
-            if !steps.hidden || p.seen.len() == w.things.len() && p.seen[i] { k.reasons[i] = .Seen; now.push(i.to_u32()) } else { k.waiting.push(i.to_u32()) }
+    k
+}
+priv fn look(w:World,k:Work,p:Past,part:u64,mut out:Part) {
+    let (a,b) = share(k.count,part)
+    for c in a..b {
+        let n = w.cells[c].list.len()
+        if n == 0 { continue }
+        if k.steps.outside && beyond(k.planes.view_of(),w.cells[c].box) { out.tally.outside += n; out.tally.cells_outside += 1; continue }
+        let from = out.other.len()
+        for i in w.cells[c].list {
+            if k.steps.outside && beyond(k.planes.view_of(),w.boxes[i.to_u64()]) { out.tally.outside += 1; continue }
+            if !k.steps.hidden || i.to_u64() < p.seen.len() && p.seen[i.to_u64()] { out.now.push(i) } else { out.other.push(i) }
         }
-        if k.waiting.len() > from { k.waiting_cells.push((c.to_u32(),(k.waiting.len()-from).to_u32())) }
+        if out.other.len() > from { out.spans.push(.{cell:c.to_u32(),from:from.to_u32(),count:(out.other.len()-from).to_u32()}) }
     }
-    (gather(w,mut k,now),move k)
+}
+/// Join what the parts found, in their order.
+priv fn take(mut k:Work,list:Vec<Part>) -> Vec<u32> {
+    let now:Vec<u32> = []
+    for q in list {
+        k.tally.outside += q.tally.outside
+        k.tally.cells_outside += q.tally.cells_outside
+        now.append_copy(q.now)
+        let base = k.waiting.len().to_u32()
+        for s in q.spans { k.spans.push(.{cell:s.cell,from:s.from+base,count:s.count}) }
+        k.waiting.append_copy(q.other)
+    }
+    for i in now { k.reasons[i.to_u64()] = .Seen }
+    k.tally.seen += now.len()
+    k.drawn.append_copy(now)
+    now
 }
 /// The second half: things that came into view. `depth` holds one over the
 /// depth of what the first half drew, bottom row first.
 pub fn finish(w:World,mut k:Work,depth:[f64]) -> List {
-    let now:Vec<u32> = []
-    if k.steps.hidden {
-        let v = rakt.spatial.OcclusionView {epoch:1,view_id:1,lens:k.lens}
-        let h = rakt.spatial.occlusion_hierarchy(v,depth)
-        let at = 0u64
-        let boxes:Vec<rakt.spatial.Aabb> = []
-        for q in k.waiting_cells { let b = w.cells[q.0.to_u64()].box; boxes.push(.{id:0,low:b.low,high:b.high}) }
-        let whole = rakt.spatial.occlusion_batch(h,v,boxes.view_of(),false)
-        for j in 0..k.waiting_cells.len() {
-            let n = k.waiting_cells[j].1.to_u64()
-            if whole.decisions[j].reason == .Occluded { k.tally.cells_hidden += 1; k.tally.hidden += n; for i in at..at+n { k.reasons[k.waiting[i].to_u64()] = .Hidden }; at += n; continue }
-            boxes.truncate(0)
-            for i in at..at+n { let b = w.boxes[k.waiting[i].to_u64()]; boxes.push(.{id:0,low:b.low,high:b.high}) }
-            let r = rakt.spatial.occlusion_batch(h,v,boxes.view_of(),false)
-            for i in 0..n { let t = k.waiting[at+i]; if r.decisions[i].reason == .Occluded { k.reasons[t.to_u64()] = .Hidden; k.tally.hidden += 1 } else { k.reasons[t.to_u64()] = .New; now.push(t) } }
-            at += n
+    if !k.steps.hidden || !sane(w) || w.things.len() != k.reasons.len() { return .{items:[],groups:[],triangles:0} }
+    let v = rakt.spatial.OcclusionView {epoch:1,view_id:1,lens:k.lens}
+    let h = rakt.spatial.occlusion_hierarchy(v,depth)
+    let list = parts()
+    for i in 0..PARTS { test_hidden(w,k,h,v,i,mut list[i]) }
+    let now = tested(mut k,list)
+    let list = parts()
+    for i in 0..PARTS { pick(w,k,now,i,mut list[i]) }
+    let jobs = plan(w,mut k,list)
+    for i in 0..PARTS { write(w,k,jobs,i,mut list[i]) }
+    join_up(mut k,list)
+}
+/// The same on every core, with exactly the same lists.
+pub fn finish_shared(w:World,mut k:Work,depth:[f64]) -> List needs { std.tasks.Tasks } {
+    if !k.steps.hidden || !sane(w) || w.things.len() != k.reasons.len() { return .{items:[],groups:[],triangles:0} }
+    let v = rakt.spatial.OcclusionView {epoch:1,view_id:1,lens:k.lens}
+    let h = rakt.spatial.occlusion_hierarchy(v,depth)
+    let list = parts()
+    std.tasks.par_for_chunks_mut(mut list,1) { i, q => test_hidden(w,k,h,v,i,mut q[0]) }
+    let now = tested(mut k,list)
+    let list = parts()
+    std.tasks.par_for_chunks_mut(mut list,1) { i, q => pick(w,k,now,i,mut q[0]) }
+    let jobs = plan(w,mut k,list)
+    std.tasks.par_for_chunks_mut(mut list,1) { i, q => write(w,k,jobs,i,mut q[0]) }
+    join_up(mut k,list)
+}
+priv fn test_hidden(w:World,k:Work,h:rakt.spatial.OcclusionHierarchy,v:rakt.spatial.OcclusionView,part:u64,mut out:Part) {
+    let q = rakt.spatial.occlusion_probe(h,v)
+    let (a,b) = share(k.spans.len(),part)
+    for s in a..b {
+        let c = k.spans[s]
+        let box = w.cells[c.cell.to_u64()].box
+        out.tally.tested += 1
+        let whole = rakt.spatial.occlusion_hidden(h,q,box.low,box.high)
+        if whole { out.tally.cells_hidden += 1 }
+        for j in c.from.to_u64()..(c.from+c.count).to_u64() {
+            let i = k.waiting[j]
+            if !whole { out.tally.tested += 1 }
+            if whole || rakt.spatial.occlusion_hidden(h,q,w.boxes[i.to_u64()].low,w.boxes[i.to_u64()].high) {
+                out.other.push(i)
+                // At least its simplest mesh is saved.
+                let m = w.things[i.to_u64()].model
+                out.tally.saved += w.models[m].levels[w.models[m].levels.len()-1].points.len()/3
+            } else { out.now.push(i) }
         }
     }
-    gather(w,mut k,now)
+}
+priv fn tested(mut k:Work,list:Vec<Part>) -> Vec<u32> {
+    let now:Vec<u32> = []
+    for q in list {
+        k.tally.cells_hidden += q.tally.cells_hidden
+        k.tally.tested += q.tally.tested
+        k.tally.saved += q.tally.saved
+        k.tally.hidden += q.other.len()
+        for i in q.other { k.reasons[i.to_u64()] = .Hidden }
+        now.append_copy(q.now)
+    }
+    for i in now { k.reasons[i.to_u64()] = .New }
+    k.tally.fresh += now.len()
+    k.drawn.append_copy(now)
+    now
 }
 /// After both halves, note what the finished picture shows. `depth` is that of
 /// the whole picture. Things that are now covered wait for a test next time.
 pub fn remember(w:World,mut k:Work,depth:[f64],mut p:Past) {
-    if p.seen.len() != w.things.len() { p.seen = Vec.filled<bool>(w.things.len(),false) }
-    if !k.steps.hidden { return }
+    if !before(w,k,mut p) { return }
     let v = rakt.spatial.OcclusionView {epoch:2,view_id:1,lens:k.lens}
     let h = rakt.spatial.occlusion_hierarchy(v,depth)
-    let list:Vec<u64> = []
-    let boxes:Vec<rakt.spatial.Aabb> = []
-    for i in 0..w.things.len() { p.seen[i] = false; if k.reasons[i] == .Seen || k.reasons[i] == .New { list.push(i); boxes.push(.{id:0,low:w.boxes[i].low,high:w.boxes[i].high}) } }
-    let r = rakt.spatial.occlusion_batch(h,v,boxes.view_of(),false)
-    for j in 0..list.len() { p.seen[list[j]] = r.decisions[j].reason != .Occluded }
+    let list = parts()
+    for i in 0..PARTS { recall(w,k,h,v,i,mut list[i]) }
+    after(k,list,mut p)
+}
+/// The same on every core, with exactly the same result.
+pub fn remember_shared(w:World,mut k:Work,depth:[f64],mut p:Past) needs { std.tasks.Tasks } {
+    if !before(w,k,mut p) { return }
+    let v = rakt.spatial.OcclusionView {epoch:2,view_id:1,lens:k.lens}
+    let h = rakt.spatial.occlusion_hierarchy(v,depth)
+    let list = parts()
+    std.tasks.par_for_chunks_mut(mut list,1) { i, q => recall(w,k,h,v,i,mut q[0]) }
+    after(k,list,mut p)
+}
+/// Frames without gain before the test rests, and how long it rests.
+priv const POOR:u64 = 8
+priv const REST:u64 = 60
+priv fn before(w:World,k:Work,mut p:Past) -> bool {
+    if !sane(w) || w.things.len() != k.reasons.len() { return false }
+    if p.seen.len() > w.things.len() { p.seen.truncate(w.things.len()) }
+    for i in 0..p.seen.len() { p.seen[i] = false }
+    while p.seen.len() < w.things.len() { p.seen.push(false) }
+    if !k.steps.hidden {
+        // Nothing was tested. All that was in view counts as seen.
+        for i in k.drawn { p.seen[i.to_u64()] = true }
+        if p.idle { p.waited += 1; if p.waited >= REST { p.idle = false; p.poor = POOR-3 } }
+        return false
+    }
+    true
+}
+priv fn recall(w:World,k:Work,h:rakt.spatial.OcclusionHierarchy,v:rakt.spatial.OcclusionView,part:u64,mut out:Part) {
+    let q = rakt.spatial.occlusion_probe(h,v)
+    let (a,b) = share(k.drawn.len(),part)
+    for j in a..b { let i = k.drawn[j]; let o = w.boxes[i.to_u64()]; if !rakt.spatial.occlusion_hidden(h,q,o.low,o.high) { out.now.push(i) } }
+}
+priv fn after(k:Work,list:Vec<Part>,mut p:Past) {
+    for q in list { for i in q.now { p.seen[i.to_u64()] = true } }
+    if !k.steps.adapt { return }
+    // Each drawn thing was tested once more, for the next frame.
+    let cost = (k.tally.tested+k.drawn.len()).to_f64()*k.steps.test_worth
+    p.poor = if k.tally.saved.to_f64() < cost { p.poor+1 } else { 0 }
+    if p.poor >= POOR { p.idle = true; p.waited = 0 }
 }
 
 /// Perspective can magnify a displacement along the viewing ray's depth
@@ -227,60 +479,112 @@ priv fn pixel_gain(b:Box,p:rakt.spatial.Projection,pixels:f64) -> Option<f64> {
     .Some(gain)
 }
 
-priv fn gather(w:World,mut k:Work,list:Vec<u32>) -> List {
-    let out = List {items:[],groups:[],triangles:0}
-    let keyed:Vec<(u64,u32)> = Vec.with_capacity(list.len())
-    let eye = k.lens.camera.eye
-    let pixels = k.lens.camera.focal_px*k.lens.height.to_f64()/180.0
-    for i in list {
-        let t = w.things[i.to_u64()]
-        let b = w.boxes[i.to_u64()]
-        if k.reasons[i.to_u64()] == .New { k.tally.fresh += 1 } else { k.tally.seen += 1 }
-        let l = 0u64
-        if k.steps.detail && pixel_gain(b,k.lens,pixels) is .Some(gain) {
-            let levels = w.models[t.model].levels.len()
-            while l+1 < levels && w.models[t.model].levels[l+1].error*t.scale*gain <= k.steps.error_px { l += 1 }
-        }
-        k.tally.levels[l] += 1
-        keyed.push((t.model*8+l,i))
+/// The mesh that fits, and how it mixes with the next finer one: 0 for not at
+/// all, else its part of 16 pixels.
+priv fn suited(w:World,k:Work,i:u64) -> (u64,u64) {
+    if !k.steps.detail { return (0,0) }
+    let gain = pixel_gain(w.boxes[i],k.lens,k.pixels) ?? return (0,0)
+    let m = w.things[i].model
+    let count = w.models[m].levels.len()
+    let size = w.things[i].scale*gain
+    let l = 0u64
+    while l+1 < count && w.models[m].levels[l+1].error*size <= k.steps.error_px { l += 1 }
+    if l == 0 || k.steps.blend <= 0.0 { return (l,0) }
+    let e = w.models[m].levels[l].error*size
+    let part = (k.steps.error_px-e)/(k.steps.error_px*k.steps.blend)*16.0
+    if part >= 16.0 { (l,0) } else { (l,std.f64.max(part,0.0).to_u64()+1) }
+}
+/// Choose the mesh of each thing, and the pieces that do not turn away.
+priv fn pick(w:World,k:Work,list:Vec<u32>,part:u64,mut out:Part) {
+    out.tally = .{}
+    let (a,b) = share(list.len(),part)
+    for j in a..b {
+        let i = list[j].to_u64()
+        let (l,mix) = suited(w,k,i)
+        out.tally.levels[l] += 1
+        let m = w.things[i].model
+        out.picks.push(.{key:(m*8+l).to_u32(),thing:list[j],show:mix.to_u8()%16,faces:facing(w,k,i,l,mut out.tally)})
+        // The finer mesh takes the other pixels. With all 16 there are none.
+        if mix > 0 && mix < 16 { out.tally.mixed += 1; out.picks.push(.{key:(m*8+l-1).to_u32(),thing:list[j],show:128+mix.to_u8(),faces:facing(w,k,i,l-1,mut out.tally)}) }
     }
-    if k.steps.together { keyed.sort() }
+}
+/// One bit for each of the first 64 pieces that may show its front.
+priv fn facing(w:World,k:Work,i:u64,l:u64,mut t:Tally) -> u64 {
+    let m = w.things[i].model
+    if !k.steps.facing || l >= w.sights[m].len() { return u64.MAX }
+    let q = w.poses[i]
+    // Bring the eye to the thing instead of the piece to the world.
+    let d = rakt.spatial.minus(k.lens.camera.eye,w.things[i].place)
+    let s = 1.0/(w.things[i].scale*w.things[i].scale)
+    let e = rakt.spatial.v(rakt.spatial.dot(d,q.x)*s,rakt.spatial.dot(d,q.y)*s,rakt.spatial.dot(d,q.z)*s)
+    let bits = u64.MAX
+    for n in 0..std.num.min<u64>(w.sights[m][l].len(),64) { if away(w.sights[m][l][n],e) { bits &= ~(1u64<<n.to_u8()); t.pieces_away += 1 } }
+    bits
+}
+/// Does a whole piece show its back to an eye in the space of its mesh?
+priv fn away(c:Sight,e:rakt.spatial.Point) -> bool {
+    if c.cut <= 0.0 { return false }
+    let v = rakt.spatial.minus(e,c.mid)
+    let front = rakt.spatial.dot(v,c.way)*c.cut
+    if front >= 0.0 { return false }
+    let far = std.f64.sqrt(rakt.spatial.dot(v,v))
+    front < -(c.spread*(far+c.reach)+c.along)-0.000001
+}
+
+/// All picks in the order of their meshes, and one job for each group.
+@derive(Copy)
+priv struct Job { key:u32, piece:u32, from:u64, end:u64 }
+priv struct Jobs { picks:Vec<Pick>, list:Vec<Job>, starts:Vec<u64> }
+priv fn plan(w:World,mut k:Work,list:Vec<Part>) -> Jobs {
+    let out = Jobs {picks:[],list:[],starts:[]}
+    let total = 0u64
+    let counts = Vec.filled<u64>(w.models.len()*8+1,0)
+    for q in list {
+        total += q.picks.len()
+        k.tally.pieces_away += q.tally.pieces_away
+        k.tally.mixed += q.tally.mixed
+        for l in 0u64..8 { k.tally.levels[l] += q.tally.levels[l] }
+        if k.steps.together { for c in q.picks { counts[c.key.to_u64()+1] += 1 } }
+    }
+    let weight = 0u64
+    let weights:Vec<u64> = []
+    if k.steps.together {
+        for i in 1..counts.len() { counts[i] += counts[i-1] }
+        let next = counts.clone()
+        out.picks = Vec.filled<Pick>(total,.{key:0,thing:0,show:0,faces:0})
+        for q in list { for c in q.picks { let at = next[c.key.to_u64()]; out.picks[at] = c; next[c.key.to_u64()] = at+1 } }
+        for m in 0..counts.len()-1 { if counts[m+1] > counts[m] { for q in 0..w.models[m/8].levels[m%8].pieces.len() { out.list.push(.{key:m.to_u32(),piece:q.to_u32(),from:counts[m],end:counts[m+1]}); weights.push(weight); weight += counts[m+1]-counts[m]+8 } } }
+    } else {
+        for q in list { out.picks.append_copy(q.picks) }
+        for i in 0..total { let m = out.picks[i].key.to_u64(); for q in 0..w.models[m/8].levels[m%8].pieces.len() { out.list.push(.{key:m.to_u32(),piece:q.to_u32(),from:i,end:i+1}); weights.push(weight); weight += 9 } }
+    }
+    // Portions of about the same work.
     let at = 0u64
-    while at < keyed.len() {
-        let to = at+1
-        while k.steps.together && to < keyed.len() && keyed[to].0 == keyed[at].0 { to += 1 }
-        let m = keyed[at].0/8
-        let l = keyed[at].0%8
-        for q in 0..w.models[m].levels[l].pieces.len() {
-            let c = w.models[m].levels[l].pieces[q]
-            let from = out.items.len()
-            for i in at..to {
-                let t = w.things[keyed[i].1.to_u64()]
-                if k.steps.facing && away(t,c,eye) { k.tally.pieces_away += 1; continue }
-                out.items.push(.{thing:keyed[i].1,level:l.to_u8(),piece:q.to_u32()})
-                out.triangles += c.count/3
-            }
-            if out.items.len() > from { out.groups.push(.{model:m,level:l,piece:q,from:from,count:out.items.len()-from}) }
-        }
-        at = to
-    }
+    for i in 0..PARTS { while at < weights.len() && weights[at] < weight*i/PARTS { at += 1 }; out.starts.push(at) }
+    out.starts.push(weights.len())
     out
 }
-/// Does a whole piece show its back to the eye?
-priv fn away(t:Thing,c:Piece,eye:rakt.spatial.Point) -> bool {
-    if c.cut <= 0.0 { return false }
-    // Bring the eye to the thing instead of the piece to the world.
-    let d = rakt.spatial.minus(eye,t.place)
-    let cs = std.f64.cos(t.turn)/t.scale
-    let sn = std.f64.sin(t.turn)/t.scale
-    let e = rakt.spatial.v(d.x*cs-d.z*sn,d.y/t.scale,d.x*sn+d.z*cs)
-    let mid = rakt.motion.scale(rakt.motion.plus(c.low,c.high),0.5)
-    let h = rakt.motion.scale(rakt.spatial.minus(c.high,c.low),0.5)
-    let v = rakt.spatial.minus(e,mid)
-    let r = std.f64.sqrt(rakt.spatial.dot(h,h))
-    let far = std.f64.sqrt(rakt.spatial.dot(v,v))
-    let spread = std.f64.sqrt(std.f64.max(1.0-c.cut*c.cut,0.0))
-    // How far the piece reaches along its own direction. Flat ones do not.
-    let along = std.f64.abs(h.x*c.way.x)+std.f64.abs(h.y*c.way.y)+std.f64.abs(h.z*c.way.z)
-    rakt.spatial.dot(v,c.way)*c.cut < -(spread*(far+r)+along)-0.000001
+priv fn write(w:World,k:Work,jobs:Jobs,part:u64,mut out:Part) {
+    for j in jobs.starts[part]..jobs.starts[part+1] {
+        let q = jobs.list[j]
+        let m = q.key.to_u64()/8
+        let l = q.key.to_u64()%8
+        let n = q.piece.to_u64()
+        let from = out.items.len()
+        for i in q.from..q.end { let c = jobs.picks[i]; if n >= 64 || (c.faces>>n.to_u8())&1 == 1 { out.items.push(.{thing:c.thing,level:l.to_u8(),piece:q.piece,show:c.show}) } }
+        if out.items.len() > from { out.groups.push(.{model:m,level:l,piece:n,from:from,count:out.items.len()-from}); out.triangles += w.models[m].levels[l].pieces[n].count/3*(out.items.len()-from) }
+    }
+}
+priv fn join_up(mut k:Work,list:Vec<Part>) -> List {
+    let n = 0u64
+    let g = 0u64
+    for q in list { n += q.items.len(); g += q.groups.len() }
+    let out = List {items:Vec.with_capacity(n),groups:Vec.with_capacity(g),triangles:0}
+    for q in list {
+        let base = out.items.len()
+        for c in q.groups { out.groups.push(.{model:c.model,level:c.level,piece:c.piece,from:c.from+base,count:c.count}) }
+        out.items.append_copy(q.items)
+        out.triangles += q.triangles
+    }
+    out
 }
