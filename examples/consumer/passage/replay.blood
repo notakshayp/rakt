@@ -1,0 +1,160 @@
+namespace passage
+
+test "railway fallback survives corrupt, late and cancelled real read completions" {
+    provide { std.sys.MemFs } {
+        let _ = std.sys.Fs.make_dir_all("passage-results")?
+        let proof = replay() ?? { assert false; return }
+        assert proof.cancelled == 1 && proof.expired == 1 && proof.damaged == 1
+        assert proof.retries == 2 && proof.recovered == 2 && proof.wrong == 0
+        assert proof.repeat && proof.priority_caught && proof.fallback_ticks > 0
+    }
+}
+
+@derive(std.Json)
+priv struct Replay {
+    cancelled:u64 = 0
+    expired:u64 = 0
+    damaged:u64 = 0
+    retries:u64 = 0
+    recovered:u64 = 0
+    fallback_ticks:u64 = 0
+    wrong:u64 = 0
+    first_level:u64 = 9
+    repeat:bool = false
+    priority_caught:bool = false
+    state:str = ""
+}
+
+priv fn probe_bytes(id:u64,l:u64) -> Vec<u8> {
+    let b = Vec.filled<u8>(if l == 0 { 1024 } else { 65536 },(id*2+l).to_u8())
+    for k in 0..b.len()/64 { b[k*64] = (k%251).to_u8() }
+    b
+}
+priv struct Probe {
+    index:rakt.travel.Directory
+    assets:Vec<rakt.residency.Asset>
+    names:Vec<str>
+    files:Vec<Vec<u8>>
+}
+priv fn probe() -> Option<Probe> needs { std.sys.Fs } {
+    let p = Probe {index:.{version:1,sizes:[],blocks:[]},assets:[],
+        names:["passage-results/a.bin","passage-results/b.bin"],files:[[],[]]}
+    for i in 0u64..3 {
+        let a = rakt.residency.Asset {id:i+1,kind:if i == 0 { .Sound } else { .Clip },
+            center:rakt.spatial.v(i.to_f64()*200.0,0.0,0.0),radius:4.0,levels:[]}
+        let f:u64 = if i == 0 { 0 } else { 1 }
+        for l in 0u64..2 {
+            let p0 = probe_bytes(i+1,l)
+            let block = rakt.travel.cook(p0.view_of(),i*2+l,i+1,l,f,p.files[f].len()) ?? return .None
+            p.files[f].append_copy(block.data)
+            a.levels.push(rakt.travel.level(block.block,if l == 0 { 1.0 } else { 0.0 }) ?? return .None)
+            p.index.blocks.push(block.block)
+        }
+        p.assets.push(move a)
+    }
+    for i in 0..p.files.len() {
+        p.index.sizes.push(p.files[i].len())
+        std.sys.Fs.write_atomic(p.names[i],p.files[i]) ?? return .None
+    }
+    .Some(move p)
+}
+
+/// The expected display comes from the independent script. A jump at tick 3
+/// leaves asset 1 coarse. Asset 2 recovers at 7 and asset 3 at 15.
+priv fn expected(id:u64,t:u64) -> Option<u64> {
+    if id == 1 { return if t < 2 { .None } else { .Some(0) } }
+    if id == 2 { return if t < 4 { .None } else if t < 7 { .Some(0) } else { .Some(1) } }
+    if t < 9 { .None } else if t < 15 { .Some(0) } else { .Some(1) }
+}
+
+priv struct Delayed { due:u64, reply:rakt.travel.Answer }
+
+/// Only the delivery ticks are simulated. Every reply is read and decoded
+/// from the same real files used for the control, including the damaged one.
+priv fn model(p:Probe,reverse:bool) -> Option<Replay> needs { std.sys.Fs } {
+    let .Ok(store) = rakt.residency.open(.{cpu_bytes:1048576,gpu_bytes:0,staging_bytes:0,
+        reads:6,retry_ticks:2},p.assets.clone()) else { return .None }
+    let .Ok(q) = rakt.travel.open(p.index.clone(),.{active:6,budget:1048576}) else { return .None }
+    let io = rakt.travel.desk()
+    defer rakt.travel.release(move io)
+    let seen = Replay {}
+    let script = std.hash.Blake3.new()
+    let held:Vec<Delayed> = []
+    let damaged = false
+    let missed = false
+    for t in 1u64..19 {
+        let x = if t < 3 { 0.0 } else if t < 8 { 200.0 } else { 400.0 }
+        let asks = rakt.residency.update(mut store,t,[.{eye:rakt.spatial.v(x,0.0,-5.0),reach_m:20.0}]) ?? return .None
+        rakt.travel.withdraw(mut q,store)
+        for e in asks {
+            let early = (e.level == 0) != reverse
+            let due = if e.asset == 3 && e.level == 1 && !missed { t+1 } else { t+8 }
+            if !rakt.travel.enqueue(mut q,e,if early { 2 } else { 1 },due) { return .None }
+        }
+        let old = rakt.travel.stats(q).dispatched
+        if !rakt.travel.pump(mut q,io,t) { return .None }
+        for _ in old..rakt.travel.stats(q).dispatched {
+            let work = rakt.travel.take(io) ?? return .None
+            let e = rakt.travel.request(work)
+            if seen.first_level == 9 { seen.first_level = e.level }
+            script.update("send $t ${e.ticket} ${e.asset} ${e.level}\n")
+            let damage = e.asset == 2 && e.level == 1 && !damaged
+            if damage {
+                let bad = p.files[e.file].clone()
+                bad[e.offset+e.packed/2] = bad[e.offset+e.packed/2]^1
+                std.sys.Fs.write_atomic(p.names[e.file],bad) ?? return .None
+                damaged = true
+            }
+            let reply = rakt.travel.read(io,work,p.names.view_of())
+            if damage { std.sys.Fs.write_atomic(p.names[e.file],p.files[e.file]) ?? return .None }
+            let late = e.asset == 3 && e.level == 1 && !missed
+            if late { missed = true }
+            held.push(.{due:if late || (e.asset == 1 && e.level == 1) { t+4 } else { t+1 },reply:move reply})
+        }
+        let i = 0u64
+        while i < held.len() {
+            if held[i].due != t { i += 1; continue }
+            let delivery = held.remove(i) ?? return .None
+            rakt.travel.send(io,move delivery.reply)
+        }
+        while rakt.travel.poll(mut q,io) is .Some(r) {
+            if r.status == .Damaged { seen.damaged += 1 }
+            let e = r.parcel.errand
+            if r.status == .Ready && e.level == 1 { seen.recovered += 1 }
+            script.update("receive $t ${e.ticket} ${std.json.encode(r.status)}\n")
+            if !rakt.residency.accept(mut store,move r.parcel) { return .None }
+        }
+        if !rakt.residency.exact(store) { return .None }
+        for id in 1u64..4 {
+            let have = rakt.residency.best(store,id)
+            if have != expected(id,t) { seen.wrong += 1 }
+            if have is .Some(l) {
+                let actual = rakt.residency.payload(store,id) ?? return .None
+                if actual != probe_bytes(id,l).view_of() { seen.wrong += 1 }
+                if id > 1 && l == 0 { seen.fallback_ticks += 1 }
+                script.update("show $t $id $l\n")
+            }
+        }
+    }
+    let s = rakt.travel.stats(q)
+    rakt.travel.close(io)
+    if !held.is_empty() || s.running != 0 || s.pending != 0 || s.bytes != 0 ||
+       s.failed != 1 || s.accepted != 5 || s.verified != 134144 { return .None }
+    seen.state = std.enc.hex_32(script.finish())
+    seen.cancelled = s.cancelled
+    seen.expired = s.expired
+    seen.retries = rakt.residency.stats(store).retried
+    .Some(move seen)
+}
+
+priv fn replay() -> Option<Replay> needs { std.sys.Fs } {
+    let p = probe() ?? return .None
+    let a = model(p,false) ?? return .None
+    let b = model(p,false) ?? return .None
+    let wrong = model(p,true) ?? return .None
+    a.repeat = std.json.encode(a) == std.json.encode(b)
+    a.priority_caught = a.first_level == 0 && wrong.first_level == 1 && a.state != wrong.state
+    if !a.repeat || !a.priority_caught || a.wrong != 0 || wrong.wrong != 0 || a.damaged != 1 ||
+       a.expired != 1 || a.cancelled != 1 || a.retries != 2 || a.recovered != 2 || a.fallback_ticks != 9 { return .None }
+    .Some(move a)
+}

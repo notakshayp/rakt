@@ -1,0 +1,97 @@
+# Reading a route from disk
+
+## Targets set before implementation
+
+For a route containing **128 MiB of verified output**, the target is at least **64 MiB/s**, a loading interval **under 5 seconds**, at most **16 MiB of in-flight payload storage** and **no game-thread wait above 0.5 ms**. One MiB is 1,048,576 bytes. The game keeps ticking and uses a verified lower level when a read runs late or a block fails validation.
+
+Count bytes after successful decoding and integrity checks, once per requested block. Charge all packed and decoded buffers in flight, including pending completions. Report setup, resident assets and metadata separately. Time the interval from the first submission through the last accepted block. Report actual game-thread update durations, including nonblocking submission and completion processing. Only one timed run may be active.
+
+## See the difference
+
+[Watch the 12 second railway film](evidence/passage.mp4) · [Train close-up](evidence/passage-carriage.png) · [Separate game](../examples/consumer/passage/main.blood) · [Shared benchmark](../bench/passage.blood)
+
+| Verified preview, 8 m per sample | Loaded terrain, 0.5 m per sample |
+| --- | --- |
+| ![The viaduct in a coarse alpine valley](evidence/passage-fallback.png) | ![Fine ridges, firs and lake reflections behind the train](evidence/passage-loaded.png) |
+
+Both views use frame 212, the same moving train, light, water and camera. Only the source atlas changes. Compare the skyline and the trees along the bank. On the Linux CPU run, 449,903 of 921,600 pixels changed. The game renders through `rakt.spatial` at 1920 × 1080, then resolves each frame to 1280 × 720. These are offline captures after the load test. The silent film shows the loaded route at 24 frames per second. It does not measure live frame rate.
+
+## Reproduce from a checkout
+
+Use Blood 0.0.19. Export the game and SDK from the same revision. The SDK leaves out the engine's games and command line program.
+
+```sh
+set -e
+stage=$(mktemp -d)
+git archive HEAD examples/consumer | tar -xf - -C "$stage"
+root="$stage/examples/consumer"
+git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/kit"
+cd "$root"
+blood test -k railway
+blood build passage.main -o train --release
+./train --proof
+./train --gallery
+```
+
+The proof writes four packs, an index, a small preview and a reference file under `passage-results/`. It then reads them through the worker queue, checks the atlas and runs the recovery replay. Look for `ok` true, equal `load.reference` and `load.state`, 128 accepted blocks, 134,217,728 verified bytes, zero pending jobs and zero wrong replay results. The observed Linux input was 125,958,962 packed bytes. The source and resulting atlas shared this BLAKE3 digest.
+
+```text
+b7112474cc2e2c178d76313d6196715a670e65f0d181db516ce5eedffc9b49b0
+```
+
+One untimed Linux `--proof` run recorded 851 ticks, 108,928 surface probes, 16,378,275 peak in-flight bytes and 16,777,216 bytes of planner staging reservations. A second read for `--gallery` took 831 ticks and reached exactly the same atlas digest. Both checks used one CPU with background tasks. Their tick counts reflect scheduling and should vary between runs.
+
+- `./train --read` reads the existing packs again. A missing file, bad index or damaged tile must fail the full-route check. Run `./train --proof` to rebuild them.
+- `./train --replay` needs no large fixture. The short replay uses real files and controls delivery ticks to test recovery.
+- `./train --gallery` writes the pair above, a wide crossing and a close-up. Use `./train --film` for 288 numbered PNGs. Allow about 1 GiB of free space for both the fixtures and frames. FFmpeg only encodes the rendered pictures.
+
+```sh
+./train --film
+ffmpeg -framerate 24 -i passage-results/frame-%d.png -frames:v 288 \
+  -vf 'scale=in_range=full:out_range=tv:out_color_matrix=bt709' \
+  -c:v libx264 -preset medium -threads 1 -crf 20 -maxrate 5900k -bufsize 7000k -pix_fmt yuv420p \
+  -colorspace bt709 -color_primaries bt709 -color_trc bt709 \
+  -movflags +faststart -an passage.mp4
+```
+
+## Use the queue in a game
+
+1. Cook one independently readable page per `(asset,level)` with [`rakt.travel.cook`](../engine/travel.blood). Split larger surfaces into multiple assets. Write pages contiguously in order of travel. Use `manifest` to write the directory and `directory` to validate it before any workers start. File names come from the game.
+2. Turn each block into a [residency](residency.md) level with `rakt.travel.level`. Open a store, a [queue](../engine/travel_queue.blood) and a dedicated [desk](../engine/travel_io.blood). Launch `worker` tasks with the trusted file paths, one path per file slot. Keep the paths and desk alive until every worker joins.
+3. On each tick call `residency.update`, then `travel.withdraw` to mark revoked jobs. Use `enqueue` for each new errand. Higher priorities win, then earlier deadlines, then earlier visits. The deadline tick itself is allowed. A pending job can change priority or deadline with `reprioritize`.
+4. Call `pump` before `poll` so expired and cancelled work loses even if a worker has already sent a valid answer. Pass each returned parcel to `residency.accept`, including empty answers. They release the lane and let the planner cancel or retry. Transfer `uploads` to the game, then pump again to fill freed slots. Keep the last verified level while waiting.
+5. Use `cancel` for an individual request. A running worker checks between 64 KiB reads and around decompression. A blocking system read already underway may finish first. A stopped request retains its lane and memory reservation until collected. On shutdown call `close`, join the workers, then `release`.
+
+The v1 index starts with the eight bytes `RAKTLOAD`. All following fields are unsigned little-endian 64-bit integers. The header gives the version, file count and block count, followed by file sizes. A block gives visit, asset, level, file slot, offset, stored size, expanded size and the first eight bytes of each BLAKE3 digest, stored then expanded. A final eight-byte digest covers the preceding index. These checks detect damage. They do not authenticate a publisher.
+
+The reader permits 1–64 files, 1–4,096 blocks, levels 0–15, priorities 0–255 and at most 1 MiB expanded per block. It rejects duplicate asset levels, unordered visits, gaps, overlapping spans and file size changes. Equal sizes mean a raw block. Smaller blocks must be a single complete zlib stream with exactly the declared output. The worker uses positioned reads from the same regular file descriptor it checked. It inflates into the output allocation or transfers the raw allocation directly.
+
+## What gets measured
+
+Run `blood run rakt.bench` from the repository root on the committed revision, or `./train` in the exported package for this one timed check. Run them separately. **Railway loading** uses four worker tasks, sixteen planner lanes and up to eight dispatched blocks. The route covers 4,096 by 2,048 metres. Each successive column of tiles runs in the opposite direction so adjacent visits stay neighbours. The queue may dispatch urgent blocks earlier.
+
+The timed game advances a train at 19 m/s and probes all 128 tiles every tick, using the validated 512 KiB preview until each detailed tile is ready. The game writes `passage-results/trace.jsonl` after timing. Each line records tick, distance in mm, coarse and fine counts, sampled value sum, in-flight payload bytes, update cost and elapsed time at completion in ns. Worker order and tick count may vary. The loaded atlas must match a separate digest computed from the uncompressed source pages in travel order. The suite checks the trace digest, rechecks progress, deadline misses and percentiles, and decodes both PNGs to recount changed pixels.
+
+After the clock stops, the game also reconstructs each tick using the renderer's world-space sampler and the recorded arrival time of every tile. Both the sampled sum and the number of fine and coarse tiles must match. The test changes one sum and one arrival tick separately to check that each mistake is visible.
+
+| Field | Interpretation |
+| --- | --- |
+| `cook_ns`, `setup_ns` | Fixture generation, then index and preview checks, planner creation and worker launch. |
+| `metadata_bytes`, `trace_bytes` | On-disk metadata (9,288 bytes of index and 231 bytes of reference digests) and the separate post-run trace. Neither is a measurement of process memory. |
+| `elapsed_ns`, `mib_s` | From the start of the first update through the tick accepting the last page, including pacing at 60 Hz. Throughput excludes setup. The five-second loading target includes both `setup_ns` and `elapsed_ns`. Both measurements exclude fixture cooking, final reference comparison, logging and captures. |
+| `p50_ns`, `p95_ns`, `worst_ns`, `over_wait` | Whole game-thread updates including submission, nonblocking polls, atlas transfers and terrain probes. An update over 500,000 ns counts against the target even if the thread was doing useful work. Deliberate sleep to pace the next tick falls outside the update. |
+| `missed`, `within` | Updates finishing after their 60 Hz deadline and overall target verdict. The suite rejects inconsistent results and reports an honest target miss separately from correctness. |
+| `io.peak_bytes`, `staging_peak` | Peak payload reservation and the planner's own staging reservation. The latter covers requested output, including pending jobs. They overlap and are not additive. |
+
+The [18-tick replay](../examples/consumer/passage/replay.blood) jumps away from a requested level, flips a byte in a second asset and delays a third past its deadline. The damaged file is restored before retry. The expected level table and source bytes are checked on every tick. The Linux run recorded one cancellation, one damaged block, one expiry, two retries, two recoveries, nine fallback ticks and zero wrong results. A second run matched exactly. Deliberately reversing priorities sent detail first and changed the dispatch digest, which the control caught.
+
+```console
+$ ./train --replay
+{"cancelled":1,"expired":1,"damaged":1,"retries":2,"recovered":2,"fallback_ticks":9,"wrong":0,"first_level":0,"repeat":true,"priority_caught":true,"state":"87b94855ceca6c4fe84c11a44ebb447f244ff0e747d29505a74879a82e3bb585"}
+```
+
+## Limits
+
+The Linux x86-64 test writes to an overlay filesystem on a virtual disk immediately before reading. Treat this as a warm-cache workload. Physical storage throughput, native asynchronous storage APIs, MacBook Air results, Windows, live renderer deadlines and device uploads remain open. Worker tasks use the Blood pool and may share a core. The test records how many distinct worker threads returned data.
+
+The 16 MiB limit covers packed and decoded page buffers through collection. It excludes allocator overhead, decoder scratch space, task stacks, metadata, the filesystem cache and resident data. The game moves the 128 MiB of accepted terrain textures into a CPU atlas at the planner's upload boundary. The preview stays resident separately. The replay also exercises clip and sound bytes. Passing real meshes and textures to the GPU, and feeding a running mixer and animation player, remain follow-up work for [#275](https://github.com/notakshayp/rakt/issues/275).

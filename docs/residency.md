@@ -4,6 +4,8 @@
 
 `rakt.residency` keeps the right detail of every asset in memory. Meshes, textures, animation clips and sounds share one budget, and files are read in the background so the game never waits for them.
 
+For travel-ordered files, deadlines and a bounded queue with cancellation, see [Reading a route from disk](travel-loading.md). Use the matching reader for each format. The original `pack` format always stores zlib data.
+
 ## Set it up
 
 1. Give each `Asset` a position, radius and `Level`s from coarse to fine. `error_m` says how far a level strays from the finest one. Compress a level with `pack` and store its offset, size and checksum.

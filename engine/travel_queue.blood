@@ -1,0 +1,210 @@
+namespace rakt.travel
+
+/// Sixty-four tickets match the residency planner. Only dispatched blocks
+/// reserve payload memory. A completion keeps that reservation until polled.
+@derive(Copy)
+pub struct Limits { pub active:u64 = 8, pub budget:u64 = 16777216 }
+@derive(Copy,Eq,std.Json)
+pub enum Status { Ready, Cancelled, Expired, Io, Damaged }
+@derive(Copy,std.Json)
+pub struct Stats {
+    pub pending:u64 = 0
+    pub running:u64 = 0
+    pub peak_running:u64 = 0
+    pub bytes:u64 = 0
+    pub peak_bytes:u64 = 0
+    pub dispatched:u64 = 0
+    pub accepted:u64 = 0
+    pub cancelled:u64 = 0
+    pub expired:u64 = 0
+    pub failed:u64 = 0
+    pub disk_bytes:u64 = 0
+    pub verified:u64 = 0
+}
+@derive(Copy)
+pub struct Work {
+    priv e:rakt.residency.Errand
+    priv b:Block
+    priv size:u64
+    priv priority:u64
+    priv deadline:u64
+}
+@derive(Copy)
+priv struct Slot { work:Work, running:bool = false, stop:Option<Status> = .None }
+pub struct Queue {
+    priv index:Directory
+    priv slots:Vec<Option<Slot>>
+    priv limits:Limits
+    priv tick:u64 = 0
+    priv totals:Stats = .{}
+}
+pub struct Receipt {
+    pub parcel:rakt.residency.Parcel
+    pub status:Status
+    pub worker:u64
+    pub read:u64
+}
+
+priv fn charge(b:Block) -> u64 { if b.packed == b.bytes { b.bytes } else { b.bytes+b.packed } }
+
+pub fn open(move index:Directory,limits:Limits) -> Result<Queue,str> {
+    if limits.active == 0 || limits.active > 64 || limits.budget == 0 || limits.budget > 16777216 { return .Err("limits") }
+    if !valid(index) { return .Err("layout") }
+    for b in index.blocks { if charge(b) > limits.budget { return .Err("budget") } }
+    .Ok(.{index:move index,slots:Vec.filled<Option<Slot>>(64,.None),limits:limits})
+}
+pub fn stats(q:Queue) -> Stats { q.totals }
+pub fn request(w:Work) -> rakt.residency.Errand { w.e }
+
+priv fn same(a:rakt.residency.Errand,b:rakt.residency.Errand) -> bool {
+    a.ticket == b.ticket && a.lane == b.lane && a.file == b.file && a.offset == b.offset &&
+        a.packed == b.packed && a.bytes == b.bytes && a.check == b.check && a.asset == b.asset && a.level == b.level
+}
+
+/// Resolve a residency request by file and offset, then check all other fields.
+priv fn lookup(index:Directory,e:rakt.residency.Errand) -> Option<Block> {
+    let lo = 0u64
+    let hi = index.blocks.len()
+    while lo < hi {
+        let mid = (lo+hi)/2
+        let b = index.blocks[mid]
+        if b.file < e.file || (b.file == e.file && b.offset < e.offset) { lo = mid+1 } else { hi = mid }
+    }
+    if lo >= index.blocks.len() { return .None }
+    let b = index.blocks[lo]
+    if b.file != e.file || b.offset != e.offset || b.asset != e.asset || b.level != e.level ||
+       b.bytes != e.bytes || b.packed != e.packed || b.check != e.check { return .None }
+    .Some(b)
+}
+
+/// Larger priority first, then earliest inclusive deadline, then visit order.
+pub fn enqueue(mut q:Queue,e:rakt.residency.Errand,priority:u64,deadline:u64) -> bool {
+    if e.ticket == 0 || e.lane >= q.slots.len() || priority > 255 || deadline == 0 ||
+       deadline < q.tick || q.slots[e.lane] is .Some(_) { return false }
+    let b = lookup(q.index,e) ?? return false
+    for item in q.slots {
+        let other = item ?? continue
+        if other.work.e.ticket == e.ticket || other.work.b.visit == b.visit { return false }
+    }
+    let w = Work {e:e,b:b,size:q.index.sizes[b.file],priority:priority,deadline:deadline}
+    q.slots[e.lane] = .Some(.{work:w})
+    q.totals.pending += 1
+    true
+}
+pub fn reprioritize(mut q:Queue,e:rakt.residency.Errand,priority:u64,deadline:u64) -> bool {
+    if e.lane >= q.slots.len() || priority > 255 || deadline == 0 || deadline < q.tick { return false }
+    let slot = q.slots[e.lane] ?? return false
+    if !same(slot.work.e,e) || slot.running || slot.stop is .Some(_) { return false }
+    slot.work.priority = priority
+    slot.work.deadline = deadline
+    q.slots[e.lane] = .Some(slot)
+    true
+}
+
+/// A cancelled ticket still yields one empty receipt. Its lane can be reused
+/// only after the worker answers and the game collects that receipt.
+pub fn cancel(mut q:Queue,e:rakt.residency.Errand) -> bool {
+    if e.lane >= q.slots.len() { return false }
+    let slot = q.slots[e.lane] ?? return false
+    if !same(slot.work.e,e) || slot.stop is .Some(_) { return false }
+    slot.stop = .Some(.Cancelled)
+    q.slots[e.lane] = .Some(slot)
+    true
+}
+
+/// Invoke after updating the viewer and before pumping the queue.
+pub fn withdraw(mut q:Queue,s:rakt.residency.Store) {
+    for i in 0..q.slots.len() {
+        let slot = q.slots[i] ?? continue
+        if slot.stop is .None && rakt.residency.revoked(s,slot.work.e) {
+            slot.stop = .Some(.Cancelled)
+            q.slots[i] = .Some(slot)
+        }
+    }
+}
+
+priv fn earlier(a:Work,b:Work) -> bool {
+    if a.priority != b.priority { return a.priority > b.priority }
+    if a.deadline != b.deadline { return a.deadline < b.deadline }
+    a.b.visit < b.b.visit
+}
+priv fn first(q:Queue) -> Option<Slot> {
+    let choice:Option<Slot> = .None
+    for row in q.slots {
+        let slot = row ?? continue
+        if slot.running || slot.stop is .Some(_) { continue }
+        if choice is .Some(best) && !earlier(slot.work,best.work) { continue }
+        choice = .Some(slot)
+    }
+    choice
+}
+
+/// Game thread. Mark expired jobs and notify workers before dispatch. Leave a
+/// large urgent job at the head if launching smaller ones would starve it.
+pub fn pump(mut q:Queue,io:Desk,tick:u64) -> bool {
+    if tick < q.tick || io.jobs.is_closed() { return false }
+    q.tick = tick
+    let bits = 0u64
+    for i in 0..q.slots.len() {
+        let slot = q.slots[i] ?? continue
+        if slot.stop is .None && tick > slot.work.deadline {
+            slot.stop = .Some(.Expired)
+            q.slots[i] = .Some(slot)
+        }
+        if slot.running && slot.stop is .Some(_) { bits = bits|(1u64<<i.to_u8()) }
+    }
+    io.stop.store(bits,.Release)
+    while q.totals.pending > 0 && q.totals.running < q.limits.active {
+        let slot = first(q) ?? break
+        let bytes = charge(slot.work.b)
+        if bytes > q.limits.budget-q.totals.bytes { break }
+        if io.jobs.try_send(slot.work) is .Err(_) { return false }
+        slot.running = true
+        q.slots[slot.work.e.lane] = .Some(slot)
+        q.totals.pending -= 1
+        q.totals.running += 1
+        q.totals.dispatched += 1
+        q.totals.bytes += bytes
+        q.totals.peak_bytes = std.num.max<u64>(q.totals.peak_bytes,q.totals.bytes)
+        q.totals.peak_running = std.num.max<u64>(q.totals.peak_running,q.totals.running)
+    }
+    true
+}
+
+priv fn complete(mut q:Queue,slot:Slot,move answer:Answer) -> Receipt {
+    let e = slot.work.e
+    let result = slot.stop ?? answer.result
+    if slot.running {
+        q.totals.running -= 1
+        q.totals.bytes -= charge(slot.work.b)
+    } else { q.totals.pending -= 1 }
+    q.slots[e.lane] = .None
+    q.totals.disk_bytes += answer.read
+    if result == .Ready {
+        q.totals.verified += e.bytes
+        q.totals.accepted += 1
+    } else {
+        answer.data = []
+        if result == .Expired { q.totals.expired += 1 }
+        else if result == .Cancelled { q.totals.cancelled += 1 }
+        else { q.totals.failed += 1 }
+    }
+    .{parcel:.{errand:e,data:move answer.data},status:result,read:answer.read,worker:answer.worker}
+}
+
+/// Game thread. No receive waits, disk reads, hashing or decompression.
+pub fn poll(mut q:Queue,io:Desk) -> Option<Receipt> {
+    if q.totals.pending > 0 {
+        for i in 0..q.slots.len() {
+            let slot = q.slots[i] ?? continue
+            if !slot.running && slot.stop is .Some(why) {
+                return .Some(complete(mut q,slot,.{work:slot.work,result:why,data:[],read:0,worker:0}))
+            }
+        }
+    }
+    while io.done.try_recv() is .Ok(a) {
+        let slot = q.slots[a.work.e.lane] ?? continue
+        if slot.running && same(slot.work.e,a.work.e) { return .Some(complete(mut q,slot,move a)) }
+    }
+    .None
+}

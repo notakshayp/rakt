@@ -1,0 +1,134 @@
+namespace passage
+
+test "railway travel pages follow the train across all four files exactly once" {
+    let ids = Vec.filled<bool>(128,false)
+    for i in 0u64..128 {
+        let id = route_asset(i)
+        assert id >= 1 && id <= 128 && !ids[id-1]
+        ids[id-1] = true
+        if i > 0 {
+            let a = route_asset(i-1)-1
+            let b = id-1
+            let dx = std.f64.abs((a%16).to_f64()-(b%16).to_f64())
+            let dz = std.f64.abs((a/16).to_f64()-(b/16).to_f64())
+            assert dx+dz == 1.0
+        }
+    }
+    assert route_asset(0) == 1 && route_asset(8) == 114 && route_asset(127) == 16
+}
+
+test "railway timing flags cannot turn a slow poll or a late load into a pass" {
+    let row = Clock {timed:true,elapsed_ns:2000000000,worst_ns:500000}
+    assert on_target(row)
+    row.setup_ns = 2999999999
+    assert on_target(row)
+    row.setup_ns = 3000000000
+    assert !on_target(row)
+    row.setup_ns = u64.MAX
+    assert !on_target(row)
+    row.setup_ns = 0
+    row.worst_ns += 1
+    assert !on_target(row)
+    row.worst_ns -= 1
+    row.elapsed_ns += 1
+    assert !on_target(row)
+    row.elapsed_ns = 1000000000
+    row.missed = 1
+    assert !on_target(row)
+    row.missed = 0
+    row.timed = false
+    assert !on_target(row)
+}
+
+/// Snake north and south while the railway moves west to east. Adjacent
+/// visits always share a tile edge, including at file boundaries.
+priv fn route_asset(i:u64) -> u64 {
+    let x = i/8
+    let z = if x%2 == 0 { i%8 } else { 7-i%8 }
+    z*16+x+1
+}
+
+@derive(std.Json)
+priv struct Seal { pages:str, preview:str, manifest:str }
+priv struct Route {
+    index:rakt.travel.Directory
+    names:Vec<str>
+    fallback:Atlas
+    expected:str
+    packed:u64
+    metadata_bytes:u64
+    compressed:u64
+}
+priv fn path(i:u64) -> str { "passage-results/land-$i.bin" }
+priv fn hash(bytes:[u8]) -> str { std.enc.hex_32(std.hash.blake3(bytes)) }
+
+/// Author each page once, keeping only the current pack in memory. The
+/// independent reference digest covers source pages before compression.
+priv fn prepare() -> bool needs { std.sys.Fs } {
+    let index = rakt.travel.Directory {version:1,sizes:[],blocks:[]}
+    let low:Vec<u8> = Vec.with_capacity(TILES*SMALL*SMALL*4)
+    let expected = std.hash.Blake3.new()
+    for f in 0u64..4 {
+        let archive:Vec<u8> = Vec.with_capacity(32*MB)
+        for i in f*32..f*32+32 {
+            let id = route_asset(i)
+            let raw = tile(id)
+            if raw.len() != MB { return false }
+            preview(raw.view_of(),mut low)
+            expected.update(raw.view_of())
+            let p = rakt.travel.cook(raw.view_of(),i,id,0,f,archive.len()) ?? return false
+            index.blocks.push(p.block)
+            archive.append_copy(p.data)
+        }
+        index.sizes.push(archive.len())
+        std.sys.Fs.write_atomic(path(f),archive) ?? return false
+    }
+    let raw = rakt.travel.manifest(index) ?? return false
+    let seal = Seal {pages:std.enc.hex_32(expected.finish()),preview:hash(low.view_of()),manifest:hash(raw.view_of())}
+    std.sys.Fs.write_atomic("passage-results/coarse.bin",low) ?? return false
+    std.sys.Fs.write_atomic("passage-results/route.idx",raw) ?? return false
+    std.sys.Fs.write_atomic("passage-results/route.json",std.json.encode(seal)) ?? return false
+    true
+}
+
+priv fn load_route() -> Option<Route> needs { std.sys.Fs } {
+    let meta = std.sys.Fs.read_regular_bounded_nofollow("passage-results/route.json",1024) ?? return .None
+    let seal = std.json.decode<Seal>(std.bytes.to_str(meta.view_of()) ?? return .None) ?? return .None
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("passage-results/route.idx",rakt.travel.MAX_INDEX) ?? return .None
+    let low = std.sys.Fs.read_regular_bounded_nofollow("passage-results/coarse.bin",TILES*SMALL*SMALL*4) ?? return .None
+    if low.len() != TILES*SMALL*SMALL*4 || hash(raw.view_of()) != seal.manifest ||
+       hash(low.view_of()) != seal.preview || seal.pages.len() != 64 { return .None }
+    let .Ok(index) = rakt.travel.directory(raw.view_of()) else { return .None }
+    if index.sizes.len() != 4 || index.blocks.len() != TILES { return .None }
+    let a = atlas(SMALL)
+    let compressed = 0u64
+    for i in 0..TILES {
+        let b = index.blocks[i]
+        if b.visit != i || b.asset != route_asset(i) || b.level != 0 || b.file != i/32 || b.bytes != MB { return .None }
+        if b.packed < b.bytes { compressed += 1 }
+        a.tiles[b.asset-1] = low.view_of()[i*SMALL*SMALL*4..(i+1)*SMALL*SMALL*4].to_vec()
+    }
+    let packed = 0u64
+    let names:Vec<str> = []
+    for i in 0u64..4 { names.push(path(i)); packed += index.sizes[i] }
+    .Some(.{index:move index,names:move names,fallback:move a,expected:move seal.pages,
+        packed:packed,metadata_bytes:raw.len()+meta.len(),compressed:compressed})
+}
+
+@derive(Copy,std.Json)
+priv struct Clock {
+    timed:bool = false
+    setup_ns:u64 = 0
+    elapsed_ns:u64 = 0
+    p50_ns:u64 = 0
+    p95_ns:u64 = 0
+    worst_ns:u64 = 0
+    missed:u64 = 0
+    over_wait:u64 = 0
+    mib_s:f64 = 0.0
+    within:bool = false
+}
+priv fn on_target(row:Clock) -> bool {
+    row.timed && row.elapsed_ns > 0 && row.elapsed_ns <= 2000000000 &&
+        row.setup_ns < 5000000000-row.elapsed_ns && row.worst_ns <= 500000 && row.missed == 0
+}
