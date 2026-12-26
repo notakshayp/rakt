@@ -27,11 +27,13 @@ A pawn that reaches the end becomes a queen. Press 2, 3 or 4 before that move fo
 
 Every picture is calculated by following light through the room, with real reflections, glass and soft shadows. While something moves, the game shows a smaller picture and calms its grain. When all is still it builds up a large one, which gets better for as long as you look.
 
+## Play on Linux
+
+Unpack `Last-Move-linux-x86_64.tar.gz` and start `play.sh`. It needs Vulkan 1.3, `glslangValidator` (package `glslang-tools`), ALSA and X11, and a graphics card to be fluent. It has no music yet, and the wheel and the right button take the place of the trackpad.
+
 ## Build it yourself
 
 `.github/workflows/last-move.yml` holds every step, for a Mac and for Linux. The models are not in this repository. [CREDITS](CREDITS.md) says who made them.
-
-On Linux it needs Vulkan 1.3, `glslangValidator` and ALSA, and a graphics card to be fluent. Start it with `last-move play FOLDER_WITH_MODELS`.
 
 ## Limits
 
