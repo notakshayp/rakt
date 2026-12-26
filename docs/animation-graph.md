@@ -17,9 +17,11 @@ blood build stridecheck.main -o stride-demo --release
 ./stride-demo --proof
 ./stride-demo --trace
 ./stride-demo
+blood build prism.courier -o courier --release
+./courier prism/courier.json
 ```
 
-The first command after the build checks replay without timing anything. The next writes three pictures and a 900-line recording in `prism-results/stride/`. The last adds timing for four crowd configurations. Run one timed scene at a time. The [shared suite](benchmarks.md) runs the release example and exports the recording as `stride-trace.jsonl`.
+The first command after the build checks replay without timing anything. The next writes three pictures and a 900-line recording in `prism-results/stride/`. Running it without arguments times four crowd configurations. The last two commands build and time the separate courier. Run one timed scene at a time. The [shared suite](benchmarks.md) runs the release example and exports the recording as `stride-trace.jsonl`.
 
 The [older Prism courier](motion.md) uses its own [chart](../examples/consumer/prism/courier-plan.json). Its independent control replays the original player for comparison. The delayed sprint control changes one transition in the data and the first difference appears at tick 13.
 
@@ -77,6 +79,27 @@ Linux x86-64, 900 ticks at 60 Hz, 15 joints, 10 clips, 12 nodes. The release rep
 The [replay](../examples/consumer/prism/stride_replay.blood) runs separately from timing. It compares every retained pose buffer and gameplay field between one and four lanes at each detail setting. Across detail settings it compares gameplay, including clocks, weights, state changes and markers. A temporary dial edit at tick 450 must be detected even though the displayed pose is unchanged.
 
 The targets for 200 characters are p95 at or below 1.0 ms on one lane and 0.4 ms on four. The report gives the nearest-rank p50 and p95 in nanoseconds, budget status, allocation count and maximum number of distinct worker threads observed in a tick. A requested lane count does not guarantee that many physical cores. Timing is an observation. The suite requires truthful budget status and zero allocations in each measured loop.
+
+### Isolated CPU timings
+
+The target machine is a MacBook Air. These observations used a Linux x86-64 AMD EPYC 9V45 VM with 16 GiB of memory and a quota of four CPUs, on revision `d9f1cc1`. Run `./stride-demo` and `./courier prism/courier.json` separately in the exported game.
+
+| Detail, 200 characters | Actual workers | p50 | p95 | p95 budget | Allocations |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Near | 1 | 145,551 ns | 219,553 ns | 1,000,000 ns | 0 |
+| Near | 4 | 85,109 ns | 120,863 ns | 400,000 ns | 0 |
+| Far | 1 | 61,223 ns | 155,746 ns | 1,000,000 ns | 0 |
+| Far | 4 | 48,924 ns | 122,526 ns | 400,000 ns | 0 |
+
+Game state agreed across all four configurations. The lower median for distant actors did not translate into a lower p95 on four workers in this run. The separate courier test includes contact solving and skinning.
+
+| Couriers | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| 1 | 11,047 ns | 12,259 ns | 68,945 ns |
+| 32 | 363,982 ns | 570,395 ns | 1,201,562 ns |
+| 256 | 3,145,410 ns | 3,850,169 ns | 4,695,911 ns |
+
+The largest measured grip, slide, foot or penetration error across these runs was below 5 × 10⁻¹⁴ m.
 
 ## Limits
 
