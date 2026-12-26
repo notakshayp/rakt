@@ -1,9 +1,5 @@
 namespace last_move
 
-/// The game in a window. The picture is grainy while something moves and clears
-/// up when all is still. While things move its size follows the speed of the
-/// device. At rest it is always the full one.
-priv const SIZES:[(u64,u64);6] = [(256,144),(384,216),(512,288),(768,432),(1024,576),(1280,720)]
 priv struct Voice { clip:u64, at:u64, loud:f64, side:f64 }
 /// Short sounds, made once, and what is playing now.
 priv struct Band { clips:Vec<Vec<f32>>, voices:Vec<Voice>, clock:u64 = 0 }
@@ -17,6 +13,7 @@ priv fn band() -> Band {
     b.clips.push(move c)
     b
 }
+priv fn voice_of(n:Noise,tick:u64) -> Voice { .{clip:if n.what == 1 { 0 } else if n.what == 3 { 4 } else { 1+tick%3 },at:0,loud:if n.what == 1 { 0.3 } else { 0.9 },side:std.num.clamp<f64>(-n.at.x*1.8,-0.7,0.7)} }
 priv fn mix(mut b:Band,mut out:Vec<f32>) {
     let n = out.len()/2
     for i in 0..out.len() { out[i] = 0.0 }
@@ -32,52 +29,110 @@ priv fn mix(mut b:Band,mut out:Vec<f32>) {
     b.voices = move keep
     for i in 0..out.len() { out[i] = std.num.clamp<f32>(out[i],-0.95,0.95) }
 }
-priv fn resize(mut s:Studio,k:u64) needs { vulkan.Heap } { s.wide = SIZES[k].0; s.tall = SIZES[k].1; pick(mut s,[]); s.frames = 0 }
+/// The device with its lists. `carry` does what a frame needs.
+priv struct Stage { d:vulkan.Device, p:vulkan.Pen, lists:Vec<vulkan.Buffer>, numbers:vulkan.Buffer, modules:Vec<u64>, pipelines:Vec<u64>, kernels:Vec<rakt.shade.Kernel>, images:Vec<vulkan.Image> }
+priv fn fault(e:vulkan.Fault) -> str { "${e.call} ${e.code}" }
+priv fn stage(r:rakt.paths.Rows,check:bool) -> Result<Stage,str> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs } {
+    let p = vulkan.pen(1048576) ?? return .Err("memory")
+    let d = match vulkan.open(mut p,"",check,vulkan.window_needs()) { .Ok(x) => x, .Err(e) => { return .Err(fault(e)) } }
+    let _ = std.sys.Fs.make_dir_all("last-move") ?? return .Err("folder")
+    let ks = kernels()
+    let modules:Vec<u64> = []
+    let pipelines:Vec<u64> = []
+    for k in ks {
+        let text = match rakt.shade.write(k,.Glsl) { .Ok(s) => move s, .Err(e) => { return .Err(move e) } }
+        let code = vulkan.compile(text,"comp","last-move/${k.name}") ?? return .Err("glslang")
+        let m = match vulkan.shader(d,mut p,code.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(fault(e)) } }
+        modules.push(m)
+        pipelines.push(match vulkan.compute(d,mut p,m) { .Ok(x) => x, .Err(e) => { return .Err(fault(e)) } })
+    }
+    let lists:Vec<vulkan.Buffer> = []
+    for n in sizes(r) { match vulkan.buffer(mut d,mut p,std.num.max<u64>(n,1)*4) { .Ok(b) => { lists.push(move b) }, .Err(e) => { return .Err(fault(e)) } } }
+    put_floats(lists[0],0,r.boxes.view_of())
+    put_words(lists[1],0,r.kids.view_of())
+    put_floats(lists[2],0,r.tris.view_of())
+    put_words(lists[3],0,r.faces.view_of())
+    put_floats(lists[4],0,r.looks.view_of())
+    put_floats(lists[5],0,r.stuff.view_of())
+    put_words(lists[6],0,r.texels.view_of())
+    let n = match vulkan.buffer(mut d,mut p,65536) { .Ok(x) => x, .Err(e) => { return .Err(fault(e)) } }
+    let images:Vec<vulkan.Image> = []
+    for z in SMALL { match vulkan.image(mut d,mut p,z.0,z.1,37) { .Ok(x) => { images.push(x) }, .Err(e) => { return .Err(fault(e)) } } }
+    match vulkan.image(mut d,mut p,LARGE.0,LARGE.1,37) { .Ok(x) => { images.push(x) }, .Err(e) => { return .Err(fault(e)) } }
+    .Ok(.{d:move d,p:move p,lists:move lists,numbers:move n,modules:move modules,pipelines:move pipelines,kernels:move ks,images:move images})
+}
+/// `Err` names what went wrong.
+priv fn carry(mut s:Stage,mut w:vulkan.Window,mut q:Session,list:[Order]) -> Result<bool,str> needs { vulkan.Vk, vulkan.Heap } {
+    let shown = false
+    for o in list { match o {
+        .Floats {to:t,v:v} => { put_floats(s.lists[t],0,v.view_of()) }
+        .Words {to:t,v:v} => { put_words(s.lists[t],0,v.view_of()) }
+        .Run {kernel:k,lists:l,numbers:v,count:c} => {
+            let raw = rakt.shade.pack(s.kernels[k],v.view_of()) ?? return .Err("numbers")
+            for i in 0..raw.len()/4 { let _ = vulkan.put32(s.numbers,i,std.bytes.load_u32_le(raw.view_of(),i*4)) }
+            if vulkan.begin(s.d,mut s.p) is .Err(e) { return .Err(fault(e)) }
+            let words = vulkan.words()
+            for i in l { vulkan.add_address(mut words,s.lists[i].address) }
+            vulkan.add_address(mut words,s.numbers.address)
+            let (across,down) = rakt.shade.spread(s.kernels[k],c) ?? return .Err("spread")
+            if !vulkan.run_rows(s.d,mut s.p,s.pipelines[k],words,across,down) { return .Err("dispatch") }
+            let ns = match vulkan.finish(mut s.d,mut s.p) { .Ok(x) => x, .Err(e) => { return .Err(fault(e)) } }
+            if k == TRACE { learn(mut q,c,ns) }
+        }
+        .Show {from:f,wide:a,tall:b} => {
+            let i = 6u64
+            for z in 0u64..6 { if SMALL[z].0 == a && SMALL[z].1 == b { i = z } }
+            if vulkan.begin(s.d,mut s.p) is .Err(e) { return .Err(fault(e)) }
+            if !vulkan.copy_in(s.d,mut s.p,s.lists[f],mut s.images[i]) { return .Err("copy") }
+            if vulkan.finish(mut s.d,mut s.p) is .Err(e) { return .Err(fault(e)) }
+            shown = match vulkan.present_as(mut s.d,mut s.p,mut w,mut s.images[i],true) { .Ok(x) => x, .Err(e) => { return .Err(fault(e)) } }
+        }
+    } }
+    .Ok(shown)
+}
+priv fn strike(move s:Stage) needs { vulkan.Vk, vulkan.Heap } {
+    let Stage {d:d,p:p,lists:lists,numbers:numbers,modules:modules,pipelines:pipelines,images:images,..} = move s
+    for i in images { vulkan.drop_image(d,i) }
+    for b in move lists { vulkan.drop_buffer(d,move b) }
+    vulkan.drop_buffer(d,move numbers)
+    for x in pipelines { vulkan.drop_pipeline(d,x) }
+    for x in modules { vulkan.drop_shader(d,x) }
+    vulkan.shut(move d)
+    vulkan.drop_pen(move p)
+}
 /// `seconds` makes a check of it: a click on e2 and one on e4 go to the window
-/// as the mouse would send them, and it ends when the answer has come and the
-/// picture is clear, or when the time is up. 0 lets it run.
-priv fn live(assets:str,seconds:u64) -> Result<str,str> needs { vulkan.Vk, vulkan.Heap, vulkan.X11, alsa.Sound, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+/// as the mouse would send them. It ends when the answer has come and the large
+/// picture is there, or when the time is up. 0 lets it run.
+priv fn live(assets:str,seconds:u64,check:bool) -> Result<str,str> needs { vulkan.Vk, vulkan.Heap, vulkan.X11, alsa.Sound, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     say("Last Move is getting ready.")
     let r = rakt.paths.rows()
     let m = match study(mut r,assets) { .Ok(x) => move x, .Err(e) => { return .Err(move e) } }
-    let keep = rakt.paths.places(r)
-    let s = match studio(move r,1280,720,false) { .Ok(x) => move x, .Err(e) => { return .Err("${e.call} ${e.code}") } }
-    let w = match vulkan.window(mut s.d,mut s.p,"Last Move",1280,720) { .Ok(x) => move x, .Err(e) => { return .Err("${e.call} ${e.code}") } }
-    let up = match vulkan.buffer(mut s.d,mut s.p,1280*720*4) { .Ok(x) => move x, .Err(e) => { return .Err("${e.call} ${e.code}") } }
-    let images:Vec<vulkan.Image> = []
-    for z in SIZES { match vulkan.image(mut s.d,mut s.p,z.0,z.1,37) { .Ok(x) => { images.push(x) }, .Err(e) => { return .Err("${e.call} ${e.code}") } } }
+    let places = rakt.paths.places(r)
+    let q = session(move m,move places,60000)
+    let s = match stage(r,check) { .Ok(x) => move x, .Err(e) => { return .Err(move e) } }
+    let w = match vulkan.window(mut s.d,mut s.p,"Last Move",1280,720) { .Ok(x) => move x, .Err(e) => { return .Err(fault(e)) } }
     // Without a sound device it plays in silence.
     let ear = match alsa.open("default",48000,60) { .Ok(d) => move d, .Err(_) => match alsa.open("null",48000,60) { .Ok(d) => move d, .Err(e) => { return .Err("sound $e") } } }
     let noise = band()
     let block = Vec.filled<f32>(960,0.0)
-    let g = game(begin_board(),60000)
-    let size = 1u64
-    resize(mut s,size)
     let begun = std.sys.Clock.now()
     let ticks = 0u64
-    let same = ""
-    let first:Vec<f32> = []
     let input = Input {}
     let turning = false
     let last = (0.0f64,0.0f64)
     let shown = 0u64
-    let pace = 0.0f64
-    let clear_at = 4u64
-    let said = 0u64
-    let log = 0u64
+    let first_large = 0u64
+    let told = ""
     let open = true
     let trouble = ""
-    let kept:Vec<f32> = []
-    let kept_size = size
-    let moving = size
-    let rest = false
     let sent = 0u64
     let wait_until = 0u64
+    let smallest = 99u64
     while open {
-        if seconds > 0 && shown > 2 && ticks > wait_until && sent < 2 && g.phase is .Yours && (sent == 0 || g.held == 12) {
-            if shown_at(g,seat(g,s.wide,s.tall),if sent == 0 { 12 } else { 28 }) is .Some(q) {
-                let x = (q.0*w.wide.to_f64()).to_u32()
-                let y = (q.1*w.tall.to_f64()).to_u32()
+        if seconds > 0 && shown > 2 && ticks > wait_until && sent < 2 && q.game.phase is .Yours && (sent == 0 || q.game.held == 12) {
+            if shown_at(q.game,small_shot(q),if sent == 0 { 12 } else { 28 }) is .Some(a) {
+                let x = (a.0*w.wide.to_f64()).to_u32()
+                let y = (a.1*w.tall.to_f64()).to_u32()
                 let _ = vulkan.act(mut s.p,w,6,0,x,y,ticks)
                 let _ = vulkan.act(mut s.p,w,4,1,x,y,ticks+1)
                 let _ = vulkan.act(mut s.p,w,5,1,x,y,ticks+2)
@@ -99,78 +154,33 @@ priv fn live(assets:str,seconds:u64) -> Result<str,str> needs { vulkan.Vk, vulka
                 .Button {which:b,down:d,x:_,y:_} => { if b == 1 && d { input.press = true }; if b == 3 { turning = d } }
                 .Wheel {steps:n} => { input.zoom -= n.to_f64()*0.08 }
                 .Key {code:c,down:d,again:_} => {
-                    if d { if c == 65307 { if g.held < 64 { input.back = true } else { open = false } } else if c == 115 { input.seat = true } else if c == 110 { input.again = true } else if c >= 50 && c <= 53 { input.turns = (c-48).to_u8() }
-                        else if c == 102 { if under(g,seat(g,s.wide,s.tall),input.x,input.y) is .Some(q) { let p = spot(q%8,q/8); g.aim = rakt.spatial.v(p.x,0.045,p.z); g.to_far = 0.42; g.to_tilt = 0.32 } } }
+                    if d { if c == 65307 { if q.game.held < 64 { input.back = true } else { open = false } } else if c == 115 { input.seat = true } else if c == 110 { input.again = true } else if c >= 50 && c <= 53 { input.turns = (c-48).to_u8() } else if c == 102 { focus_on(mut q.game,input.x,input.y) } }
                 }
                 _ => {}
             }
         }
-        let now = std.sys.Clock.now()
-        let due = (now-begun)/16666667
+        let due = (std.sys.Clock.now()-begun)/16666667
         // After a long frame it goes on from here, without a rush.
         if due > ticks+8 { ticks = due-8 }
-        while ticks < due {
-            forward(mut g,input,seat(g,s.wide,s.tall))
-            for n in g.noises { let side = std.num.clamp<f64>(-n.at.x*1.8,-0.7,0.7); noise.voices.push(.{clip:if n.what == 1 { 0 } else if n.what == 3 { 4 } else { 1+g.tick%3 },at:0,loud:if n.what == 1 { 0.3 } else { 0.9 },side:side}) }
-            input.press = false; input.back = false; input.turn = 0.0; input.tilt = 0.0; input.zoom = 0.0; input.seat = false; input.again = false
-            ticks += 1
-        }
-        if g.log.len() < log { log = 0 }
-        while log < g.log.len() { say("${log/2+1}${if log%2 == 0 { "." } else { "..." }} ${g.log[log]}"); log += 1 }
-        if g.phase is .Over && said != g.end { said = g.end; say(if g.end == 1 { "Checkmate. Press N for a new game." } else { "A draw. Press N for a new game." }) } else if !(g.phase is .Over) { said = 0 }
+        let list = plan(mut q,input,due-ticks) ?? { trouble = "plan"; break }
+        ticks = due
+        input = .{x:input.x,y:input.y,turns:input.turns}
+        for n in q.game.noises { noise.voices.push(voice_of(n,q.game.tick)) }
         for _ in 0u64..12 { if alsa.space(mut ear) < 480 { break }; mix(mut noise,mut block); if alsa.send(mut ear,block.view_of()) == 0 { break } }
-        // The day ends with the game.
-        let hour = std.f64.min(0.12+g.log.len().to_f64()*0.022,1.0)
-        let shot = seat(g,s.wide,s.tall)
-        light_at(hour,m.flame,mut shot)
-        let things = standing(m,g)
-        let key = "${shot.eye.x} ${shot.eye.y} ${shot.eye.z} ${shot.look.x} ${g.log.len()} "
-        for t in things { key.push("${t.at.x} ${t.at.y} ${t.at.z} ${t.turn.z};") }
-        if key != same { let placed = rakt.paths.stand(keep,things.view_of()) ?? { trouble = "stand"; break }; arrange(mut s,placed); same = move key; clear_at = 4; if rest { rest = false; size = moving; resize(mut s,size) } }
-        else if !rest && s.frames >= 8 && size < 5 { rest = true; size = 5; resize(mut s,size); clear_at = 4 }
-        // The size may have changed since.
-        shot.wide = s.wide
-        shot.tall = s.tall
-        // Two frames make two halves, which is enough to tell light from grain.
-        let start = std.sys.Clock.now()
-        if s.frames >= 1024 { std.sys.Clock.sleep(std.time.millis(8)) }
-        else if expose(mut s,shot,1) is .Err(e) { trouble = "${e.call} ${e.code}"; break }
-        let cost = (std.sys.Clock.now()-start).to_f64()/1000000.0
-        if !rest { pace = if pace == 0.0 { cost } else { pace*0.8+cost*0.2 } }
-        let wanted = s.frames == clear_at/2 || s.frames == clear_at || (s.frames <= 2 && !rest)
-        let f = if wanted { develop(s) } else { Film {light:[],ways:[],inks:[]} }
-        if s.frames == clear_at/2 { first = f.light.clone() }
-        if s.frames == clear_at && first.len() == f.light.len() {
-            // Every time the light has doubled it is cleaned well.
-            let b:Vec<f32> = Vec.with_capacity(f.light.len())
-            for i in 0..f.light.len() { b.push(f.light[i]*2.0-first[i]) }
-            kept = rakt.paths.clean(.{wide:s.wide,tall:s.tall,a:first.clone(),b:move b,ways:f.ways.clone(),inks:f.inks.clone()},if clear_at < 16 { 3 } else { 6 },1.1) ?? { trouble = "clean"; break }
-            kept_size = size
-            clear_at *= 2
-        } else if s.frames <= 2 && !rest { kept = f.light.clone(); kept_size = size }
-        if kept.is_empty() { continue }
-        let (pw,ph) = SIZES[kept_size]
-        let v = finish(kept,pw,ph,bright_at(hour)*(1.0+0.4*hour),shown,.Some((input.x,input.y)))
-        for y in 0..ph { let at = (ph-1-y)*(1+pw*3)+1; for x in 0..pw { let _ = vulkan.put32(up,y*pw+x,v[at+x*3].to_u32()|(v[at+x*3+1].to_u32()<<8)|(v[at+x*3+2].to_u32()<<16)|0xff000000) } }
-        if vulkan.begin(s.d,mut s.p) is .Err(e) { trouble = "${e.call} ${e.code}"; break }
-        let _ = vulkan.copy_in(s.d,mut s.p,up,mut images[kept_size])
-        if vulkan.finish(mut s.d,mut s.p) is .Err(e) { trouble = "${e.call} ${e.code}"; break }
-        if vulkan.present(mut s.d,mut s.p,mut w,mut images[kept_size]) is .Err(e) { trouble = "${e.call} ${e.code}"; break }
-        shown += 1
-        // Larger when there is time, smaller when there is not.
-        if !rest && s.frames <= 2 && shown%6 == 0 { if pace > 45.0 && size > 0 { size -= 1; moving = size; resize(mut s,size); pace = 0.0; same = "" } else if pace < 11.0 && size < 4 { size += 1; moving = size; resize(mut s,size); pace = 0.0; same = "" } }
-        if seconds > 0 && (std.sys.Clock.now()-begun > seconds*1000000000 || (g.log.len() >= 2 && rest && clear_at >= 16 && g.phase is .Yours)) {
+        match carry(mut s,mut w,mut q,list.view_of()) { .Ok(x) => { if x { shown += 1 } }, .Err(e) => { trouble = move e; break } }
+        if q.said != told { told = q.said.clone(); say(told) }
+        smallest = std.num.min<u64>(smallest,q.size)
+        if first_large == 0 && q.good > 0 { first_large = std.sys.Clock.now()-begun }
+        if seconds > 0 && (std.sys.Clock.now()-begun > seconds*1000000000 || (q.game.log.len() >= 2 && q.fade >= 1.0 && q.game.phase is .Yours)) {
             let b = vulkan.grab(w)
             let rows:Vec<u8> = []
-            if b.len() == w.wide*w.tall { for y in 0..w.tall { rows.push(0); for x in 0..w.wide { let c = b[y*w.wide+x]; for q in [16u8,8,0] { rows.push(((c>>q)&255).to_u8()) } } }; let _ = keep_file("last-move/window.png",rakt.pixels.png_rgb(w.wide.to_u32(),w.tall.to_u32(),rows.view_of())) }
+            if b.len() == w.wide*w.tall { for y in 0..w.tall { rows.push(0); for x in 0..w.wide { let c = b[y*w.wide+x]; for k in [16u8,8,0] { rows.push(((c>>k)&255).to_u8()) } } }; let _ = keep_file("last-move/window.png",rakt.pixels.png_rgb(w.wide.to_u32(),w.tall.to_u32(),rows.view_of())) }
             open = false
         }
     }
-    let end = "$shown pictures at ${s.wide} by ${s.tall}, ${std.f64.round(pace*10.0)/10.0} ms of light each, ${g.log.len()} moves"
+    let end = "$shown pictures, small ones ${SMALL[q.size].0} by ${SMALL[q.size].1}, ${std.f64.round(q.cost)} ns of light a pixel, ${q.done} ways in the large one, ${q.game.log.len()} moves"
     alsa.shut(move ear)
-    for i in images { vulkan.drop_image(s.d,i) }
-    vulkan.drop_buffer(s.d,move up)
     vulkan.drop_window(s.d,move w)
-    close(move s)
+    strike(move s)
     if trouble != "" { .Err(move trouble) } else { .Ok(move end) }
 }
