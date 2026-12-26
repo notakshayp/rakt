@@ -25,6 +25,16 @@ let part = rakt.gltf.surface(scene,node,0,pose,bones.view_of()) ?? return .None
 5. `surface` applies morph targets, then the skin or the node, and returns world positions and normals. It is a CPU reference. When `flipped` is true, the node is mirrored and front faces turn the other way.
 6. glTF looks along -Z and Rakt along +Z. Pass drawn points through `facing`. `view` turns a perspective camera node into a Rakt camera.
 
+## Sample an imported material
+
+For [#164](https://github.com/notakshayp/rakt/issues/164), pass the scene and the primitive's one-based material ID to [`rakt.surface.from_gltf`](../engine/surface_gltf.blood). It cooks the referenced PNGs into resident mip chains. Identical image, address mode and role share storage within a material. `mapped_bytes` counts the RGBA8 bytes including gutters at every level. It excludes encoded files and metadata.
+
+Call `mapped_sample` with the cooked surface, interpolated UVs in set order and a mip index. Each map uses its own transform, one bilinear lookup and a level clamped to its last mip. Pass the resulting sample to `rakt.surface.shade` with one tangent-space light. Base color and emission use sRGB, while tangent normals and occlusion, roughness and metalness use linear channels. Missing slots use glTF defaults. Missing referenced bytes or UVs reject the operation.
+
+This CPU path covers opaque lit materials and square power-of-two RGB8 or RGBA8 PNGs up to 1,024 pixels per side. Both axes must use the same wrap mode. Nearest magnification is unsupported. Use an explicit mip index regardless of the minification filter. The one-image asset bank, disk streaming and Metal drawing are unchanged.
+
+Run `blood run yard.mapped_banner` in the [exported consumer](visibility.md), or `blood run rakt.bench` at the root. [Yard](../examples/consumer/yard/mapped.blood) imports its skinned banner with five map uses sharing three 8 × 8 images. Check the normal across a mirrored tile at mip 3, missing resources, the neutral material and emission in darkness. Expect 16,320 bytes and `[600000,400000,300000,107930]` in parts per million for occlusion, roughness, metalness and red emission.
+
 ## What it reads
 
 | Part | Read |
