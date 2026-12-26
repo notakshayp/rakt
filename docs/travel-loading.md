@@ -90,6 +90,18 @@ $ ./train --replay
 {"cancelled":1,"expired":1,"damaged":1,"retries":2,"recovered":2,"fallback_ticks":9,"wrong":0,"first_level":0,"repeat":true,"priority_caught":true,"state":"87b94855ceca6c4fe84c11a44ebb447f244ff0e747d29505a74879a82e3bb585"}
 ```
 
+## Observed loading and update times
+
+Three consecutive release runs of the separate game at `47ce146` on Linux x86-64 used four workers on an AMD EPYC 9V45 virtual host with a four-CPU quota. The files had just been written to an overlay filesystem. This measures a warm-cache route. Each run verified 128 MiB in 18 game ticks, checked 2,304 terrain probes, matched the full atlas digest and peaked at 16 MiB of staged output.
+
+| Run | Total with setup ms | Verified MiB/s | Update p50 ms | Update p95 ms | Worst ms | Above 0.5 ms | Missed 60 Hz |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 286.380 | 451.56 | 0.0660 | 0.0728 | 0.0728 | 0 | 0 |
+| 2 | 287.446 | 451.59 | 0.0657 | 0.1583 | 0.1583 | 0 | 0 |
+| 3 | 286.651 | 450.71 | 0.0689 | 1.4663 | 1.4663 | 6 | 0 |
+
+The throughput and total loading targets held for all three runs. Run 3 missed the per-update target six times. No 60 Hz deadline was missed. At 18 samples the nearest-rank p95 is the slowest update. Physical disk and MacBook Air results remain open.
+
 ## Limits
 
 The Linux x86-64 test writes to an overlay filesystem on a virtual disk immediately before reading. Treat this as a warm-cache workload. Physical storage throughput, native asynchronous storage APIs, MacBook Air results, Windows, live renderer deadlines and device uploads remain open. Worker tasks use the Blood pool and may share a core. The test records how many distinct worker threads returned data.
