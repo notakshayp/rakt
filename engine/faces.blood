@@ -1,0 +1,192 @@
+namespace rakt.faces
+
+/// Meshes that follow bones and change shape, such as faces. The work is done
+/// once a frame. The camera, shadows and reflections then share the result.
+@derive(Copy)
+priv struct Point4 { p:[f32;4], n:[f32;4] }
+@derive(Copy)
+priv struct Change { at:u32, p:[f32;3], n:[f32;3] }
+@derive(Copy)
+priv struct Span { from:u64, count:u64 }
+pub struct Mesh { points:Vec<Point4>, joints:Vec<[u16;4]>, weights:Vec<[f32;4]>, changes:Vec<Change>, shapes:Vec<Span>, pub bones:u64 }
+/// Only vertices that a shape moves by more than `least` metres are stored.
+/// Weights are brought to a sum of one.
+pub fn mesh(p:rakt.gltf.Part,bones:u64,least:f64) -> Option<Mesh> {
+    let n = p.positions.len()
+    if n == 0 || p.normals.len() != n || p.joints.len() != n || p.weights.len() != n || bones == 0 || bones > 65535 || !(least >= 0.0) { return .None }
+    let m = Mesh {points:Vec.with_capacity(n),joints:Vec.with_capacity(n),weights:Vec.with_capacity(n),changes:[],shapes:[],bones:bones}
+    for i in 0..n {
+        let a = p.positions[i]
+        let b = p.normals[i]
+        if !std.f64.is_finite(a.x+a.y+a.z+b.x+b.y+b.z) { return .None }
+        m.points.push(.{p:[a.x.to_f32(),a.y.to_f32(),a.z.to_f32(),1.0],n:[b.x.to_f32(),b.y.to_f32(),b.z.to_f32(),0.0]})
+        let sum = 0.0
+        let j = [0u16;4]
+        let w = [0.0f32;4]
+        for k in 0u64..4 { let q = p.weights[i][k]; if !(q >= 0.0) || p.joints[i][k].to_u64() >= bones && q > 0.0 { return .None }; sum += q }
+        if sum <= 0.000001 { return .None }
+        for k in 0u64..4 { if p.weights[i][k] > 0.0 { j[k] = p.joints[i][k].to_u16(); w[k] = (p.weights[i][k]/sum).to_f32() } }
+        m.joints.push(j)
+        m.weights.push(w)
+    }
+    for s in p.targets {
+        if s.positions.len() != n || (!s.normals.is_empty() && s.normals.len() != n) { return .None }
+        let from = m.changes.len()
+        for i in 0..n {
+            let a = s.positions[i]
+            let b = if s.normals.is_empty() { rakt.spatial.v(0.0,0.0,0.0) } else { s.normals[i] }
+            if !std.f64.is_finite(a.x+a.y+a.z+b.x+b.y+b.z) { return .None }
+            if a.x*a.x+a.y*a.y+a.z*a.z <= least*least && b.x*b.x+b.y*b.y+b.z*b.z <= 0.0001 { continue }
+            m.changes.push(.{at:i.to_u32(),p:[a.x.to_f32(),a.y.to_f32(),a.z.to_f32()],n:[b.x.to_f32(),b.y.to_f32(),b.z.to_f32()]})
+        }
+        m.shapes.push(.{from:from,count:m.changes.len()-from})
+    }
+    .Some(move m)
+}
+pub fn vertices(m:Mesh) -> u64 { m.points.len() }
+pub fn shapes(m:Mesh) -> u64 { m.shapes.len() }
+pub fn bytes(m:Mesh) -> u64 { m.points.len()*(32+8+16)+m.changes.len()*28 }
+
+/// A mesh as it stands now, and where each vertex was a frame ago.
+pub struct Stand { pub now:Vec<[f32;4]>, pub out:Vec<[f32;4]>, pub before:Vec<[f32;4]>, work:Vec<Point4>, pub frame:u64 = 0 }
+pub fn stand(m:Mesh) -> Stand { let n = m.points.len(); .{now:Vec.filled<[f32;4]>(n,[0.0,0.0,0.0,1.0]),out:Vec.filled<[f32;4]>(n,[0.0,0.0,0.0,0.0]),before:Vec.filled<[f32;4]>(n,[0.0,0.0,0.0,1.0]),work:Vec.with_capacity(n)} }
+pub fn stand_bytes(s:Stand) -> u64 { s.now.len()*80 }
+/// A bone as four columns of four numbers. `now` is where a bone is, `rest` where it was when the mesh was made.
+pub fn bone(rest:rakt.motion.Transform,now:rakt.motion.Transform) -> [f32;16] {
+    let q = rakt.motion.product(now.q,rakt.motion.inverse(rest.q))
+    let x = rakt.motion.rotate(q,rakt.spatial.v(1.0,0.0,0.0))
+    let y = rakt.motion.rotate(q,rakt.spatial.v(0.0,1.0,0.0))
+    let z = rakt.motion.rotate(q,rakt.spatial.v(0.0,0.0,1.0))
+    let t = rakt.spatial.minus(now.p,rakt.motion.rotate(q,rest.p))
+    [x.x.to_f32(),x.y.to_f32(),x.z.to_f32(),0.0,y.x.to_f32(),y.y.to_f32(),y.z.to_f32(),0.0,z.x.to_f32(),z.y.to_f32(),z.z.to_f32(),0.0,t.x.to_f32(),t.y.to_f32(),t.z.to_f32(),1.0]
+}
+
+/// Bring a mesh to its new shape. `amounts` has one number for each shape.
+/// After a jump, such as a cut, pass `fresh` so that nothing seems to move.
+pub fn change(m:Mesh,bones:[[f32;16]],amounts:[f64],mut s:Stand,fresh:bool) -> bool {
+    let n = m.points.len()
+    if bones.len() != m.bones || amounts.len() != m.shapes.len() || s.now.len() != n { return false }
+    for a in amounts { if !std.f64.is_finite(a) { return false } }
+    std.mem.swap(mut s.now,mut s.before)
+    s.work.truncate(0)
+    for i in 0..n { s.work.push(m.points[i]) }
+    for k in 0..m.shapes.len() {
+        let a = amounts[k].to_f32()
+        if std.f32.abs(a) < 0.0005 { continue }
+        for c in m.changes.view_of()[m.shapes[k].from..m.shapes[k].from+m.shapes[k].count] {
+            let i = c.at.to_u64()
+            for q in 0u64..3 { s.work[i].p[q] += c.p[q]*a; s.work[i].n[q] += c.n[q]*a }
+        }
+    }
+    for i in 0..n {
+        let j = m.joints[i]
+        let w = m.weights[i]
+        let k0 = std.simd.f32x4.splat(w[0])
+        let b = j[0].to_u64()
+        let c0 = std.simd.f32x4.mul(std.simd.f32x4.load_slice(bones[b],0),k0)
+        let c1 = std.simd.f32x4.mul(std.simd.f32x4.load_slice(bones[b],4),k0)
+        let c2 = std.simd.f32x4.mul(std.simd.f32x4.load_slice(bones[b],8),k0)
+        let c3 = std.simd.f32x4.mul(std.simd.f32x4.load_slice(bones[b],12),k0)
+        for q in 1u64..4 {
+            if w[q] <= 0.0 { continue }
+            let e = j[q].to_u64()
+            let k = std.simd.f32x4.splat(w[q])
+            c0 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(bones[e],0),k,c0)
+            c1 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(bones[e],4),k,c1)
+            c2 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(bones[e],8),k,c2)
+            c3 = std.simd.f32x4.fma(std.simd.f32x4.load_slice(bones[e],12),k,c3)
+        }
+        let v = s.work[i]
+        let p = std.simd.f32x4.fma(c0,std.simd.f32x4.splat(v.p[0]),std.simd.f32x4.fma(c1,std.simd.f32x4.splat(v.p[1]),std.simd.f32x4.fma(c2,std.simd.f32x4.splat(v.p[2]),c3)))
+        let o = std.simd.f32x4.fma(c0,std.simd.f32x4.splat(v.n[0]),std.simd.f32x4.fma(c1,std.simd.f32x4.splat(v.n[1]),std.simd.f32x4.mul(c2,std.simd.f32x4.splat(v.n[2]))))
+        let d = std.simd.f32x4.mul(o,o)
+        let size = std.f32.sqrt(std.simd.f32x4.lane(d,0)+std.simd.f32x4.lane(d,1)+std.simd.f32x4.lane(d,2))
+        std.simd.f32x4.store_slice(p,mut s.now[i],0)
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(o,std.simd.f32x4.splat(if size > 0.000001 { 1.0/size } else { 0.0 })),mut s.out[i],0)
+    }
+    if fresh || s.frame == 0 { for i in 0..n { s.before[i] = s.now[i] } }
+    s.frame += 1
+    true
+}
+/// The plain way for comparison, in double precision and with every vertex of
+/// every shape.
+pub fn change_slow(p:rakt.gltf.Part,rest:[rakt.motion.Transform],now:[rakt.motion.Transform],amounts:[f64],i:u64) -> rakt.spatial.Point {
+    let a = p.positions[i]
+    for k in 0..p.targets.len() { a = rakt.motion.plus(a,rakt.motion.scale(p.targets[k].positions[i],amounts[k])) }
+    let sum = rakt.spatial.v(0.0,0.0,0.0)
+    let whole = 0.0
+    for k in 0u64..4 { let w = p.weights[i][k]; if w <= 0.0 { continue }; let j = p.joints[i][k].to_u64(); let q = rakt.motion.product(now[j].q,rakt.motion.inverse(rest[j].q)); sum = rakt.motion.plus(sum,rakt.motion.scale(rakt.motion.plus(now[j].p,rakt.motion.rotate(q,rakt.spatial.minus(a,rest[j].p))),w)); whole += w }
+    rakt.motion.scale(sum,1.0/whole)
+}
+
+// ---- Acting
+
+/// Mouths of speech. A game maps each to its own shapes.
+@derive(Copy,Eq,std.Json)
+pub enum Mouth { Rest, Closed, Open, Wide, Round, Teeth, Tongue }
+@derive(Copy,std.Json)
+pub struct Cue { pub at:f64, pub mouth:Mouth, pub strength:f64 = 1.0 }
+/// How strongly each mouth shows at a time. Neighbouring sounds run into each
+/// other, but lips always close fully for M, B and P.
+pub fn speak(cues:[Cue],seconds:f64) -> [f64;7] {
+    let out = [0.0f64;7]
+    let sum = 0.0
+    for i in 0..cues.len() {
+        let c = cues[i]
+        let before = if i > 0 { std.f64.min(c.at-cues[i-1].at,0.16) } else { 0.16 }
+        let after = if i+1 < cues.len() { std.f64.min(cues[i+1].at-c.at,0.20) } else { 0.20 }
+        let d = seconds-c.at
+        // The mouth moves ahead of the sound.
+        let t = if d < 0.0 { 1.0+d/std.f64.max(before,0.02) } else { 1.0-d/std.f64.max(after,0.02) }
+        if t <= 0.0 { continue }
+        let w = t*t*(3.0-2.0*t)*(if c.mouth == .Closed { 1.6 } else { 1.0 })
+        let k = place_of(c.mouth)
+        out[k] += w*c.strength
+        sum += w
+    }
+    if sum > 1.0 { for k in 0u64..7 { out[k] /= sum } }
+    out
+}
+priv fn place_of(m:Mouth) -> u64 { match m { .Rest => 0, .Closed => 1, .Open => 2, .Wide => 3, .Round => 4, .Teeth => 5, .Tongue => 6 } }
+
+/// Blinks come by themselves, at uneven times. Eyes jump to a new target, and
+/// a large jump brings a blink, as in life.
+pub struct Eyes { seed:u64, next:f64 = 1.2, start:f64 = -9.0, right:f64 = 0.0, up:f64 = 0.0, from_right:f64 = 0.0, from_up:f64 = 0.0, to_right:f64 = 0.0, to_up:f64 = 0.0, jump:f64 = -9.0, long:f64 = 0.03, pub blinks:u64 = 0 }
+pub fn eyes(seed:u64) -> Eyes { .{seed:seed,next:0.6+dice(seed)*2.5} }
+priv fn dice(n:u64) -> f64 { let h = ((n&4294967295)*2654435761+974711)&4294967295; h = ((h^(h>>15))*2246822519)&4294967295; ((h^(h>>13))&4294967295).to_f64()/4294967296.0 }
+@derive(Copy,std.Json)
+pub struct Gaze { pub right:f64, pub up:f64, pub closed:f64 }
+pub const EYE_SIDE:f64 = 0.55
+pub const EYE_UP:f64 = 0.38
+/// Look towards angles in radians. Call it with rising times.
+pub fn gaze(mut e:Eyes,seconds:f64,right:f64,up:f64) -> Gaze {
+    let r = std.num.clamp<f64>(right,-EYE_SIDE,EYE_SIDE)
+    let u = std.num.clamp<f64>(up,-EYE_UP,EYE_UP)
+    let far = std.f64.max(std.f64.abs(r-e.to_right),std.f64.abs(u-e.to_up))
+    // Small changes are followed smoothly, large ones with a jump.
+    if far > 0.05 && seconds >= e.jump+e.long {
+        e.from_right = e.right
+        e.from_up = e.up
+        e.to_right = r
+        e.to_up = u
+        e.jump = seconds
+        e.long = 0.022+0.12*std.f64.min(far,1.0)
+        if far > 0.35 { blink(mut e,seconds) }
+    } else if far <= 0.05 { e.to_right = r; e.to_up = u }
+    let t = std.num.clamp<f64>((seconds-e.jump)/e.long,0.0,1.0)
+    let k = t*t*(3.0-2.0*t)
+    e.right = e.from_right+(e.to_right-e.from_right)*k
+    e.up = e.from_up+(e.to_up-e.from_up)*k
+    if seconds >= e.next { blink(mut e,seconds) }
+    // Lids fall fast and rise more slowly.
+    let b = seconds-e.start
+    let closed = if b < 0.0 || b > 0.26 { 0.0 } else if b < 0.07 { smooth(b/0.07) } else if b < 0.10 { 1.0 } else { 1.0-smooth((b-0.10)/0.16) }
+    .{right:e.right,up:e.up,closed:closed}
+}
+priv fn smooth(t:f64) -> f64 { t*t*(3.0-2.0*t) }
+pub fn blink(mut e:Eyes,seconds:f64) { if seconds < e.start+0.26 { return }; e.start = seconds; e.blinks += 1; let r = dice(e.seed*7919+e.blinks); e.next = seconds+(if r < 0.12 { 0.35 } else { 1.6+r*3.6 }) }
+
+/// A mood that comes and goes. `amount` is how much of it shows.
+@derive(Copy,std.Json)
+pub struct Mood { pub from:f64, pub to:f64, pub rise:f64 = 0.35, pub fall:f64 = 0.6, pub amount:f64 = 1.0 }
+pub fn mood(m:Mood,seconds:f64) -> f64 { if seconds <= m.from || seconds >= m.to+m.fall { 0.0 } else { m.amount*smooth(std.num.clamp<f64>((seconds-m.from)/m.rise,0.0,1.0))*(1.0-smooth(std.num.clamp<f64>((seconds-m.to)/m.fall,0.0,1.0))) } }
