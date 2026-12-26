@@ -31,9 +31,15 @@ For [#164](https://github.com/notakshayp/rakt/issues/164), pass the scene and th
 
 Call `mapped_sample` with the cooked surface, interpolated UVs in set order and a mip index. Each map uses its own transform, one bilinear lookup and a level clamped to its last mip. Pass the resulting sample to `rakt.surface.shade` with one tangent-space light. Base color and emission use sRGB, while tangent normals and occlusion, roughness and metalness use linear channels. Missing slots use glTF defaults. Missing referenced bytes or UVs reject the operation.
 
-This CPU path covers opaque lit materials and square power-of-two RGB8 or RGBA8 PNGs up to 1,024 pixels per side. Both axes must use the same wrap mode. Nearest magnification is unsupported. Use an explicit mip index regardless of the minification filter. The one-image asset bank, disk streaming and Metal drawing are unchanged.
+This CPU path covers opaque lit materials and RGB8 or RGBA8 PNGs with power-of-two dimensions up to 1,024 pixels per side. Rectangular charts keep their aspect ratio and stop the mip chain when the short edge reaches one texel. Both axes must use the same wrap mode. Nearest magnification is unsupported. Use an explicit mip index regardless of the minification filter. The one-image asset bank, disk streaming and Metal drawing are unchanged.
 
 Run `blood run yard.mapped_banner` in the [exported consumer](visibility.md), or `blood run rakt.bench` at the root. [Yard](../examples/consumer/yard/mapped.blood) imports its skinned banner with five map uses sharing three 8 × 8 images. Check the normal across a mirrored tile at mip 3, missing resources, the neutral material and emission in darkness. Expect 16,320 bytes and `[600000,400000,300000,107930]` in parts per million for occlusion, roughness, metalness and red emission.
+
+Run `blood run yard.rectangular_banner` in the same export to replace only the packed ORM image with an 8 × 4 chart. The chart has three levels, ending at 2 × 1. The finest texel and the two last-level texels report distinct AO, roughness and metalness values. Sampling the repeated tile with a larger mip index clamps to the last level. Before the rectangular cook, the imported material was rejected. The three shared chains now occupy 12,224 bytes.
+
+```json
+{"ok":true,"orm":[8,4],"bytes":12224,"ppm":[[500000,200000,150000],[600000,300000,300000],[800000,400000,600000]]}
+```
 
 ## What it reads
 
