@@ -1,0 +1,258 @@
+namespace rakt.jpeg
+
+/// Read a JPEG photo as most cameras and tools write it: eight bits, gray or
+/// three colors, one pass over the picture or several. `most` is the largest
+/// number of pixels to accept. The result has red lowest and full cover.
+pub fn read(data:[u8],most:u64) -> Option<rakt.paths.Picture> { decode(data,most) }
+
+const ORDER:[u8;64] = [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
+priv struct Codes { most:Vec<i64>, first:Vec<i64>, at:Vec<i64>, values:Vec<u8> }
+priv struct Plane { id:u8, across:u64, down:u64, table:u64, dc:u64 = 0, ac:u64 = 0, last:i64 = 0, wide:u64 = 0, tall:u64 = 0, blocks:Vec<i32> = [] }
+priv struct Bits { at:u64, have:u32 = 0, held:u64 = 0, bad:bool = false }
+
+priv fn two(d:[u8],i:u64) -> u64 { if i+1 < d.len() { d[i].to_u64()*256+d[i+1].to_u64() } else { 0 } }
+priv fn codes(d:[u8],at:u64,end:u64) -> Option<(Codes,u64)> {
+    if at+16 > end { return .None }
+    let c = Codes {most:[],first:[],at:[],values:[]}
+    let code = 0i64
+    let n = 0u64
+    for i in 0u64..16 {
+        let k = d[at+i].to_i64()
+        c.first.push(code)
+        c.at.push(n.to_i64())
+        code += k
+        n += k.to_u64()
+        // -1 for no code of this length.
+        c.most.push(if k == 0 { -1 } else { code-1 })
+        if code > power(i+1) { return .None }
+        code = code*2
+    }
+    if at+16+n > end || n > 256 { return .None }
+    for i in 0..n { c.values.push(d[at+16+i]) }
+    .Some((move c,at+16+n))
+}
+priv fn bit(d:[u8],mut b:Bits) -> i64 {
+    if b.have == 0 {
+        if b.at >= d.len() { b.bad = true; return 0 }
+        let v = d[b.at]
+        if v == 255 {
+            // A marker ends the numbers. Zeros follow, as readers agreed on.
+            if b.at+1 >= d.len() || d[b.at+1] != 0 { b.held = 0; b.have = 8; b.have -= 1; return 0 }
+            b.at += 2
+        } else { b.at += 1 }
+        b.held = v.to_u64()
+        b.have = 8
+    }
+    b.have -= 1
+    ((b.held>>b.have.to_u8())&1).to_i64()
+}
+priv fn number(d:[u8],mut b:Bits,n:u64) -> i64 { let v = 0i64; for _ in 0..n { v = v*2+bit(d,mut b) }; v }
+priv fn grown(v:i64,n:u64) -> i64 { if n == 0 { 0 } else if v < power(n-1) { v-power(n)+1 } else { v } }
+priv fn next(d:[u8],mut b:Bits,c:Codes) -> u64 {
+    let code = 0i64
+    for i in 0u64..16 {
+        code = code*2+bit(d,mut b)
+        if c.most[i] >= 0 && code <= c.most[i] && code >= c.first[i] { return c.values[(c.at[i]+code-c.first[i]).to_u64()].to_u64() }
+    }
+    b.bad = true
+    0
+}
+priv struct Pass { from:u64, to:u64, high:u64, low:u64, skip:u64 = 0 }
+priv fn block(d:[u8],mut b:Bits,mut p:Plane,k:u64,dc:Codes,ac:Codes,mut s:Pass,several:bool) {
+    let o = k*64
+    if s.from == 0 {
+        if s.high == 0 { let n = next(d,mut b,dc); if n > 15 { b.bad = true; return }; p.last += grown(number(d,mut b,n),n); p.blocks[o] = (std.num.clamp<i64>(p.last,-32768,32767)*power(s.low)).to_i32() }
+        else if bit(d,mut b) == 1 { p.blocks[o] = p.blocks[o]|power(s.low).to_i32() }
+        if several { return }
+    }
+    let i = std.num.max<u64>(s.from,1)
+    if s.high == 0 {
+        if s.skip > 0 { s.skip -= 1; return }
+        while i <= s.to {
+            let q = next(d,mut b,ac)
+            if b.bad { return }
+            let run = q>>4
+            let n = q&15
+            if n == 0 {
+                if run == 15 { i += 16; continue }
+                if several && run > 0 { s.skip = (1u64<<run.to_u8())+number(d,mut b,run).to_u64()-1 }
+                break
+            }
+            i += run
+            if i > s.to { b.bad = true; return }
+            p.blocks[o+ORDER[i].to_u64()] = (grown(number(d,mut b,n),n)*power(s.low)).to_i32()
+            i += 1
+        }
+        return
+    }
+    // A later pass adds one more digit to what is there.
+    let one = power(s.low).to_i32()
+    if s.skip == 0 {
+        while i <= s.to {
+            let q = next(d,mut b,ac)
+            if b.bad { return }
+            let run = q>>4
+            let n = q&15
+            let fresh = 0i32
+            if n == 0 { if run < 15 { s.skip = (1u64<<run.to_u8())+number(d,mut b,run).to_u64(); break } }
+            else { fresh = if bit(d,mut b) == 1 { one } else { -one } }
+            while i <= s.to {
+                let at = o+ORDER[i].to_u64()
+                let v = p.blocks[at]
+                if v != 0 { if bit(d,mut b) == 1 && (size_of(v)&one) == 0 { p.blocks[at] = if v > 0 { v+one } else { v-one } } }
+                else { if run == 0 { if fresh != 0 { p.blocks[at] = fresh }; i += 1; break }; run -= 1 }
+                i += 1
+            }
+        }
+    }
+    if s.skip > 0 {
+        while i <= s.to { let at = o+ORDER[i].to_u64(); let v = p.blocks[at]; if v != 0 && bit(d,mut b) == 1 && (size_of(v)&one) == 0 { p.blocks[at] = if v > 0 { v+one } else { v-one } }; i += 1 }
+        s.skip -= 1
+    }
+}
+priv fn decode(d:[u8],most:u64) -> Option<rakt.paths.Picture> {
+    if d.len() < 4 || d[0] != 255 || d[1] != 216 { return .None }
+    let tables = Vec.filled<[i64;64]>(4,[0i64;64])
+    let dc:Vec<Option<Codes>> = [.None,.None,.None,.None]
+    let ac:Vec<Option<Codes>> = [.None,.None,.None,.None]
+    let planes:Vec<Plane> = []
+    let wide = 0u64
+    let tall = 0u64
+    let several = false
+    let again = 0u64
+    let across = 1u64
+    let down = 1u64
+    let color = -1i64
+    let seen = false
+    let i = 2u64
+    while i+3 < d.len() {
+        if d[i] != 255 { i += 1; continue }
+        let m = d[i+1]
+        if m == 255 { i += 1; continue }
+        if m == 0 || m == 1 || (m >= 208 && m <= 216) { i += 2; continue }
+        if m == 217 { break }
+        let size = two(d,i+2)
+        let end = i+2+size
+        if size < 2 || end > d.len() { return .None }
+        let p = i+4
+        if m == 219 {
+            while p < end { let deep = d[p]>>4; let t = (d[p]&15).to_u64(); p += 1; if t > 3 || p+(if deep == 0 { 64 } else { 128 }) > end { return .None }; for k in 0u64..64 { tables[t][ORDER[k].to_u64()] = if deep == 0 { d[p+k].to_i64() } else { two(d,p+k*2).to_i64() } }; p += if deep == 0 { 64 } else { 128 } }
+        } else if m == 196 {
+            while p < end { let t = (d[p]&15).to_u64(); let kind = d[p]>>4; if t > 3 || kind > 1 { return .None }; let (c,after) = codes(d,p+1,end) ?? return .None; if kind == 0 { dc[t] = .Some(move c) } else { ac[t] = .Some(move c) }; p = after }
+        } else if m == 192 || m == 193 || m == 194 {
+            if !planes.is_empty() || size < 8 || d[p] != 8 { return .None }
+            several = m == 194
+            tall = two(d,p+1)
+            wide = two(d,p+3)
+            let n = d[p+5].to_u64()
+            if wide == 0 || tall == 0 || wide*tall > most || (n != 1 && n != 3) || p+6+n*3 > end { return .None }
+            for k in 0..n {
+                let q = Plane {id:d[p+6+k*3],across:(d[p+7+k*3]>>4).to_u64(),down:(d[p+7+k*3]&15).to_u64(),table:d[p+8+k*3].to_u64()}
+                if q.across == 0 || q.across > 4 || q.down == 0 || q.down > 4 || q.across == 3 || q.down == 3 || q.table > 3 { return .None }
+                across = std.num.max<u64>(across,q.across)
+                down = std.num.max<u64>(down,q.down)
+                planes.push(move q)
+            }
+            for k in 0..n { let w = ((wide-1)/(8*across)+1)*planes[k].across; let h = ((tall-1)/(8*down)+1)*planes[k].down; planes[k].wide = w; planes[k].tall = h; planes[k].blocks = Vec.filled<i32>(w*h*64,0) }
+        } else if m == 221 { again = two(d,p) }
+        else if m == 238 { if size >= 14 && d[p] == 65 && d[p+1] == 100 { color = d[p+11].to_i64() } }
+        else if m == 218 {
+            let n = d[p].to_u64()
+            if planes.is_empty() || n == 0 || n > planes.len() || p+4+n*2 > end { return .None }
+            let which:Vec<u64> = []
+            for k in 0..n {
+                let found = planes.len()
+                for j in 0..planes.len() { if planes[j].id == d[p+1+k*2] { found = j } }
+                if found == planes.len() { return .None }
+                for w in which { if w == found { return .None } }
+                planes[found].dc = (d[p+2+k*2]>>4).to_u64()
+                planes[found].ac = (d[p+2+k*2]&15).to_u64()
+                if planes[found].dc > 3 || planes[found].ac > 3 { return .None }
+                which.push(found)
+            }
+            p += 1+n*2
+            let s = Pass {from:d[p].to_u64(),to:d[p+1].to_u64(),high:(d[p+2]>>4).to_u64(),low:(d[p+2]&15).to_u64()}
+            if !several { s = .{from:0,to:63,high:0,low:0} }
+            if s.to > 63 || s.from > s.to || s.low > 13 || (several && s.from > 0 && n != 1) || (several && s.from == 0 && s.to > 0) { return .None }
+            let blank = Codes {most:Vec.filled<i64>(16,-1),first:Vec.filled<i64>(16,0),at:Vec.filled<i64>(16,0),values:[]}
+            let b = Bits {at:end}
+            for w in which { planes[w].last = 0 }
+            let one = which[0]
+            // A pass over one color skips blocks that only fill up the edge.
+            let cols = if n == 1 { ((wide*planes[one].across-1)/across)/8+1 } else { (wide-1)/(8*across)+1 }
+            let lines = if n == 1 { ((tall*planes[one].down-1)/down)/8+1 } else { (tall-1)/(8*down)+1 }
+            let left = again
+            for u in 0..cols*lines {
+                if again > 0 && left == 0 {
+                    b.have = 0
+                    while b.at+1 < d.len() && !(d[b.at] == 255 && d[b.at+1] >= 208 && d[b.at+1] <= 215) { if d[b.at] == 255 && d[b.at+1] != 0 && d[b.at+1] != 255 { break }; b.at += 1 }
+                    if b.at+1 < d.len() && d[b.at+1] >= 208 && d[b.at+1] <= 215 { b.at += 2 }
+                    for w in which { planes[w].last = 0 }
+                    s.skip = 0
+                    left = again
+                }
+                left = if left > 0 { left-1 } else { 0 }
+                for w in which {
+                    let a = if n == 1 { 1 } else { planes[w].across }
+                    let e = if n == 1 { 1 } else { planes[w].down }
+                    let at_dc = planes[w].dc
+                    let at_ac = planes[w].ac
+                    for y in 0..e { for x in 0..a {
+                        let k = ((u/cols)*e+y)*planes[w].wide+(u%cols)*a+x
+                        block(d,mut b,mut planes[w],k,if dc[at_dc] is .Some(c) { c } else { blank },if ac[at_ac] is .Some(c) { c } else { blank },mut s,several)
+                        if b.bad { return .None }
+                    } }
+                }
+            }
+            seen = true
+            i = b.at
+            continue
+        } else if m >= 195 && m <= 207 && m != 200 && m != 204 { return .None }
+        i = end
+    }
+    if !seen { return .None }
+    let flat:Vec<Vec<u8>> = []
+    for p in planes { flat.push(back(p,tables[p.table])) }
+    let out = rakt.paths.Picture {wide:wide,tall:tall,dots:Vec.with_capacity(wide*tall)}
+    for y in 0..tall { for x in 0..wide {
+        let v = [0.0f64,0.0,0.0]
+        for k in 0..planes.len() { v[k] = if planes[k].across == across && planes[k].down == down { flat[k][y*planes[k].wide*8+x].to_f64() } else { between(planes[k],flat[k],(x.to_f64()+0.5)*planes[k].across.to_f64()/across.to_f64()-0.5,(y.to_f64()+0.5)*planes[k].down.to_f64()/down.to_f64()-0.5) } }
+        let c = if planes.len() == 1 { [v[0],v[0],v[0]] } else if color == 0 { v } else { [v[0]+1.402*(v[2]-128.0),v[0]-0.344136*(v[1]-128.0)-0.714136*(v[2]-128.0),v[0]+1.772*(v[1]-128.0)] }
+        out.dots.push(whole(c[0])|(whole(c[1])<<8)|(whole(c[2])<<16)|0xff000000)
+    } }
+    .Some(move out)
+}
+priv fn whole(v:f64) -> u32 { std.num.clamp<f64>(v+0.5,0.0,255.0).to_u32() }
+priv fn between(p:Plane,f:Vec<u8>,x:f64,y:f64) -> f64 {
+    let w = p.wide*8
+    let i = std.f64.max(std.f64.floor(x),0.0)
+    let j = std.f64.max(std.f64.floor(y),0.0)
+    let a = std.num.clamp<f64>(x-i,0.0,1.0)
+    let b = std.num.clamp<f64>(y-j,0.0,1.0)
+    let x0 = i.to_u64()
+    let y0 = j.to_u64()
+    let x1 = std.num.min<u64>(x0+1,w-1)
+    let y1 = std.num.min<u64>(y0+1,p.tall*8-1)
+    (f[y0*w+x0].to_f64()*(1.0-a)+f[y0*w+x1].to_f64()*a)*(1.0-b)+(f[y1*w+x0].to_f64()*(1.0-a)+f[y1*w+x1].to_f64()*a)*b
+}
+/// From waves back to dots, first across and then down.
+priv fn back(p:Plane,t:[i64;64]) -> Vec<u8> {
+    let w = p.wide*8
+    let out = Vec.filled<u8>(w*p.tall*8,0)
+    let waves = [0.0f64;64]
+    for u in 0u64..8 { for x in 0u64..8 { waves[u*8+x] = std.f64.cos((2*x+1).to_f64()*u.to_f64()*3.141592653589793/16.0)*(if u == 0 { 0.3535533905932738 } else { 0.5 }) } }
+    for k in 0..p.wide*p.tall {
+        let mid = [0.0f64;64]
+        for y in 0u64..8 {
+            let v = [0.0f64;8]
+            let any = false
+            for u in 0u64..8 { v[u] = (p.blocks[k*64+y*8+u].to_i64()*t[y*8+u]).to_f64(); if v[u] != 0.0 { any = true } }
+            if !any { continue }
+            for x in 0u64..8 { let s = 0.0; for u in 0u64..8 { s += v[u]*waves[u*8+x] }; mid[y*8+x] = s }
+        }
+        for x in 0u64..8 { for y in 0u64..8 { let s = 0.0; for u in 0u64..8 { s += mid[u*8+x]*waves[u*8+y] }; out[((k/p.wide)*8+y)*w+(k%p.wide)*8+x] = whole(s+128.0).to_u8() } }
+    }
+    out
+}
+priv fn size_of(v:i32) -> i32 { if v < 0 { -v } else { v } }
+priv fn power(n:u64) -> i64 { ((1u64)<<n.to_u8()).to_i64() }
