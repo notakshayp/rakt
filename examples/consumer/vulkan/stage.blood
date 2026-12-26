@@ -1,0 +1,80 @@
+namespace vulkan
+
+/// GLSL to words with glslang. The words are kept beside the text.
+pub fn compile(text_of:str,kind:str,at:str) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Fs } {
+    std.sys.Fs.write_atomic("$at.$kind",std.bytes.of_str(text_of)) ?? return .None
+    let c = std.sys.Command {program:"glslangValidator",args:["-V","--target-env","vulkan1.3","-S",kind.clone(),"$at.$kind","-o","$at.spv"],cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:60000000000}
+    let r = std.sys.Process.run(c) ?? return .None
+    if r.status != .Code(0) { return .None }
+    .Some(std.sys.Fs.read("$at.spv") ?? return .None)
+}
+const STAGE_HEAD:str = "#version 460\n#extension GL_EXT_buffer_reference : require\n#extension GL_EXT_scalar_block_layout : require\nstruct Placed { float x,y,z,c,s; uint id; };\nlayout(buffer_reference,scalar) readonly buffer Points { float at[]; };\nlayout(buffer_reference,scalar) readonly buffer Things { Placed at[]; };\nlayout(push_constant,scalar) uniform Push { vec4 side; vec4 up; vec4 ahead; Points points; Things things; uint first; uint thing; uint ink; } u;\n"
+const STAGE_VERTEX:str = "layout(location=0) flat out uint id;\nvoid main() { uint k = (u.first+gl_VertexIndex)*3u; vec3 p = vec3(u.points.at[k],u.points.at[k+1u],u.points.at[k+2u]); Placed t = u.things.at[u.thing+gl_InstanceIndex]; float size = length(vec2(t.c,t.s)); vec3 q = vec3(t.x+p.x*t.c+p.z*t.s,t.y+p.y*size,t.z-p.x*t.s+p.z*t.c); float z = dot(q,u.ahead.xyz); gl_Position = vec4(dot(q,u.side.xyz)*u.side.w,dot(q,u.up.xyz)*u.up.w,u.ahead.w,z); id = t.id; }\n"
+const STAGE_FRAGMENT:str = "layout(location=0) flat in uint id; layout(location=0) out vec4 color; layout(location=1) out uint thing;\nvoid main() { color = unpackUnorm4x8(u.ink); thing = id; }\n"
+
+/// Draws equal things together into color, number and depth images of one
+/// size. Everything it needs is made once, and a resize only remakes images.
+pub struct Stage { colors:Vec<Image>, deep:Image, out:Buffer, pipeline:u64, vertex:u64, fragment:u64, pub wide:u64, pub tall:u64 }
+/// Where the eye looks. The eye itself is taken away from all places first,
+/// so far places stay exact.
+@derive(Copy)
+pub struct Sight { pub side:[f64;3], pub up:[f64;3], pub ahead:[f64;3], pub lens_x:f64, pub lens_y:f64, pub near:f64 }
+/// One draw: some corners of a mesh for some things in one color.
+@derive(Copy)
+pub struct Draw { pub first:u64, pub corners:u64, pub thing:u64, pub things:u64, pub ink:u32 }
+priv struct Images { colors:Vec<Image>, deep:Image, out:Buffer }
+priv fn images(mut d:Device,mut p:Pen,wide:u64,tall:u64) -> Result<Images,Fault> needs { Heap, Vk } {
+    let colors:Vec<Image> = []
+    for k in [37u32,98] { match image(mut d,mut p,wide,tall,k) { .Ok(x) => { colors.push(x) }, .Err(e) => { return .Err(move e) } } }
+    let deep = match image(mut d,mut p,wide,tall,126) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let out = match buffer(mut d,mut p,wide*tall*12) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    .Ok(.{colors:move colors,deep:deep,out:out})
+}
+pub fn stage(mut d:Device,mut p:Pen,wide:u64,tall:u64,folder:str) -> Result<Stage,Fault> needs { Vk, Heap, std.sys.Process, std.sys.Fs } {
+    let a = compile("$STAGE_HEAD$STAGE_VERTEX","vert","$folder/stage-v") ?? return .Err(.{call:"glslang vertex",code:-1})
+    let b = compile("$STAGE_HEAD$STAGE_FRAGMENT","frag","$folder/stage-f") ?? return .Err(.{call:"glslang fragment",code:-1})
+    let v = match shader(d,mut p,a.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let f = match shader(d,mut p,b.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let q = match graphics(d,mut p,v,f,[37,98]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let m = match images(mut d,mut p,wide,tall) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    .Ok(.{colors:m.colors.clone(),deep:m.deep,out:m.out,pipeline:q,vertex:v,fragment:f,wide:wide,tall:tall})
+}
+priv fn drop_images(d:Device,s:Stage) needs { Vk } { for m in s.colors { drop_image(d,m) }; drop_image(d,s.deep); drop_buffer(d,s.out) }
+pub fn resize(mut d:Device,mut p:Pen,mut s:Stage,wide:u64,tall:u64) -> Result<bool,Fault> needs { Heap, Vk } {
+    if wide == 0 || tall == 0 { return .Ok(false) }
+    let m = match images(mut d,mut p,wide,tall) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    drop_images(d,s)
+    s.colors = m.colors.clone()
+    s.deep = m.deep
+    s.out = m.out
+    s.wide = wide
+    s.tall = tall
+    .Ok(true)
+}
+pub fn drop_stage(d:Device,s:Stage) needs { Vk } { drop_images(d,s); drop_pipeline(d,s.pipeline); drop_shader(d,s.vertex); drop_shader(d,s.fragment) }
+/// Draw a whole list. `points` holds three numbers a corner, `things` six for
+/// each thing: place, turn and id. Returns the time on the device in ns.
+pub fn show(mut d:Device,mut p:Pen,mut s:Stage,e:Sight,points:Buffer,things:Buffer,list:[Draw],sky:[f64;4]) -> Result<u64,Fault> needs { Heap, Vk } {
+    if begin(d,mut p) is .Err(x) { return .Err(move x) }
+    into(d,mut p,mut s.colors,mut s.deep,[sky,[0.0,0.0,0.0,0.0]])
+    let keep = p.at
+    for q in list {
+        let w = words()
+        for a in [(e.side,e.lens_x),(e.up,e.lens_y),(e.ahead,e.near)] { for v in a.0 { add_float(mut w,v) }; add_float(mut w,a.1) }
+        add_address(mut w,points.address)
+        add_address(mut w,things.address)
+        add_word(mut w,q.first.to_u32())
+        add_word(mut w,q.thing.to_u32())
+        add_word(mut w,q.ink)
+        // The call copies its words at once, so their room can be used again.
+        p.at = keep
+        if !draw(d,mut p,s.pipeline,w,q.corners,q.things) { return .Err(.{call:"draw words",code:-1}) }
+    }
+    done_drawing(d)
+    if !copy_to(d,mut p,mut s.colors[0],s.out,0) || !copy_to(d,mut p,mut s.colors[1],s.out,s.wide*s.tall*4) || !copy_to(d,mut p,mut s.deep,s.out,s.wide*s.tall*8) { return .Err(.{call:"copy",code:-1}) }
+    finish(mut d,mut p)
+}
+/// Pixels of the last picture, bottom row first.
+pub fn color_at(s:Stage,i:u64) -> u32 needs { Heap } { get32(s.out,i) }
+pub fn thing_at(s:Stage,i:u64) -> u32 needs { Heap } { get32(s.out,s.wide*s.tall+i) }
+pub fn depth_at(s:Stage,i:u64) -> f64 needs { Heap } { getf(s.out,s.wide*s.tall*2+i) }
