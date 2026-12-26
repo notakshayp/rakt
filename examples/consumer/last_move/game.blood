@@ -1,0 +1,234 @@
+namespace last_move
+
+/// The game at 60 steps a second. The same inputs always give the same game.
+/// `x` and `y` are the pointer from 0 to 1, with y down.
+@derive(Copy,std.Json)
+priv struct Input { x:f64 = 0.5, y:f64 = 0.5, press:bool = false, back:bool = false, turn:f64 = 0.0, tilt:f64 = 0.0, zoom:f64 = 0.0, seat:bool = false, again:bool = false, turns:u8 = 5 }
+/// A piece on its square or beside the board. It moves from one place to
+/// another in an arc.
+@derive(Copy)
+priv struct Man { kind:u64, white:bool, square:u64, out:bool = false, from:rakt.spatial.Point, to:rakt.spatial.Point, start:u64 = 0, long:u64 = 0, high:f64 = 0.0 }
+@derive(Copy,Eq)
+priv enum Phase { Yours, Moving, Theirs, Over }
+/// Things that a listener hears: 1 a lift, 2 a piece set down, 3 one set aside,
+/// 4 check, 5 the end.
+@derive(Copy)
+priv struct Noise { what:u64, at:rakt.spatial.Point }
+priv struct Game { board:Board, past:Vec<Board>, men:Vec<Man>, phase:Phase = .Yours, tick:u64 = 0, since:u64 = 0, held:u64 = 64, lift:f64 = 0.0, goals:Vec<Move> = [], log:Vec<str> = [], taken:[u64;2] = [0,0], end:u64 = 0, fallen:f64 = 0.0,
+    aim:rakt.spatial.Point = .{x:0.0,y:0.030,z:0.03}, yaw:f64 = 0.0, tilt:f64 = 0.50, far:f64 = 1.02, to_yaw:f64 = 0.0, to_tilt:f64 = 0.50, to_far:f64 = 1.02, noises:Vec<Noise> = [], level:u64, reply:Option<Move> = .None }
+priv const LIFT:f64 = 0.028
+priv fn game(b:Board,level:u64) -> Game { let g = Game {board:b,past:[b],men:[],level:level}; place_men(mut g); g }
+priv fn place_men(mut g:Game) {
+    g.men = []
+    for s in 0u64..64 { let c = g.board.cells[s]; if c != 0 { let p = spot(s%8,s/8); g.men.push(.{kind:(if c < 0 { -c } else { c }).to_u64()-1,white:c > 0,square:s,from:p,to:p}) } }
+}
+priv fn smooth_step(t:f64) -> f64 { let v = std.num.clamp<f64>(t,0.0,1.0); v*v*v*(v*(v*6.0-15.0)+10.0) }
+priv fn where_is(g:Game,m:Man) -> rakt.spatial.Point {
+    let p = m.to
+    if m.long > 0 && g.tick < m.start+m.long {
+        let t = if g.tick < m.start { 0.0 } else { (g.tick-m.start).to_f64()/m.long.to_f64() }
+        // Up first, then across, then down, as a hand does.
+        let a = smooth_step((t-0.12)/0.70)
+        p = rakt.motion.plus(rakt.motion.scale(m.from,1.0-a),rakt.motion.scale(m.to,a))
+        p.y += m.high*smooth_step(t/0.34)*(1.0-smooth_step((t-0.66)/0.34))
+    }
+    if !m.out && m.square == g.held && g.phase is .Yours { p.y += g.lift }
+    p
+}
+priv fn seat(g:Game,wide:u64,tall:u64) -> rakt.paths.Shot {
+    let look = g.aim
+    let c = std.f64.cos(g.tilt)
+    let eye = rakt.spatial.v(look.x+g.far*c*std.f64.sin(g.yaw),look.y+g.far*std.f64.sin(g.tilt),look.z-g.far*c*std.f64.cos(g.yaw))
+    let v = rakt.spatial.Point {x:0.0,y:0.0,z:0.0}
+    .{wide:wide,tall:tall,eye:eye,look:look,angle:0.66,lens:0.0035,focus:g.far*0.97,port:v,port_u:v,port_v:v,top:v,level:v,dusk:v,sun:v,sun_ink:v,lamp:v,lamp_ink:v}
+}
+/// The way from the eye through the pointer.
+priv fn toward(s:rakt.paths.Shot,x:f64,y:f64) -> rakt.spatial.Point {
+    let v = rakt.paths.numbers(s,0,1,0,1) ?? return rakt.spatial.v(0.0,-1.0,0.0)
+    let a = x*2.0-1.0
+    let b = 1.0-y*2.0
+    let d = rakt.spatial.v(v[16]+v[10]*a+v[13]*b,v[17]+v[11]*a+v[14]*b,v[18]+v[12]*a+v[15]*b)
+    rakt.motion.scale(d,1.0/std.f64.sqrt(rakt.spatial.dot(d,d)))
+}
+const TALL:[f64;6] = [0.066,0.100,0.124,0.097,0.136,0.152]
+/// The square under the pointer: a piece that it touches, else the board.
+priv fn under(g:Game,s:rakt.paths.Shot,x:f64,y:f64) -> Option<u64> {
+    let d = toward(s,x,y)
+    // With a piece in hand, a square that it may go to counts first, even when
+    // another piece stands before it.
+    if g.held < 64 { if square_at(s,d) is .Some(q) { for m in g.goals { if m.to.to_u64() == q { return .Some(q) } } } }
+    let best = 1.0e9
+    let found = 64u64
+    for m in g.men {
+        if m.out { continue }
+        let p = where_is(g,m)
+        // An upright post of the height of the piece.
+        let ox = s.eye.x-p.x
+        let oz = s.eye.z-p.z
+        let a = d.x*d.x+d.z*d.z
+        let b = ox*d.x+oz*d.z
+        let c = ox*ox+oz*oz-0.021*0.021
+        let q = b*b-a*c
+        if q < 0.0 || a < 0.000001 { continue }
+        let t = (-b-std.f64.sqrt(q))/a
+        let h = s.eye.y+d.y*t-p.y
+        if t > 0.0 && t < best && h > 0.0 && h < TALL[m.kind] { best = t; found = m.square }
+    }
+    if found < 64 { return .Some(found) }
+    square_at(s,d)
+}
+priv fn square_at(s:rakt.paths.Shot,d:rakt.spatial.Point) -> Option<u64> {
+    if d.y > -0.01 { return .None }
+    let t = (BOARD-s.eye.y)/d.y
+    let f = std.f64.floor(4.0-(s.eye.x+d.x*t)/SQUARE)
+    let r = std.f64.floor((s.eye.z+d.z*t)/SQUARE+4.0)
+    if f < 0.0 || f > 7.0 || r < 0.0 || r > 7.0 { .None } else { .Some((r*8.0+f).to_u64()) }
+}
+/// The place on the screen where a square, or the piece on it, is best met.
+priv fn shown_at(g:Game,s:rakt.paths.Shot,square:u64) -> Option<(f64,f64)> {
+    let list:Vec<(f64,f64)> = []
+    let a = 0.0f64
+    let b = 0.0f64
+    for y in 0u64..90 { for x in 0u64..160 { let u = (x.to_f64()+0.5)/160.0; let v = (y.to_f64()+0.5)/90.0; if under(g,s,u,v) == .Some(square) { list.push((u,v)); a += u; b += v } } }
+    if list.is_empty() { return .None }
+    let n = list.len().to_f64()
+    let best = list[0]
+    let near = 9.0f64
+    // The middle of all may lie on another piece that stands before it.
+    for q in list { let d = (q.0-a/n)*(q.0-a/n)*3.16+(q.1-b/n)*(q.1-b/n); if d < near { near = d; best = q } }
+    .Some(best)
+}
+priv fn man_on(g:Game,square:u64) -> Option<u64> { for i in 0..g.men.len() { if !g.men[i].out && g.men[i].square == square { return .Some(i) } }; .None }
+priv fn send(mut g:Game,i:u64,to:rakt.spatial.Point,wait:u64,high:f64) {
+    let from = where_is(g,g.men[i])
+    let d = rakt.spatial.minus(to,from)
+    let far = std.f64.sqrt(rakt.spatial.dot(d,d))
+    g.men[i].from = from
+    g.men[i].to = to
+    g.men[i].start = g.tick+wait
+    g.men[i].long = 34+(far*62.0).to_u64()
+    g.men[i].high = high
+}
+/// Put a checked move on the board and set the pieces going.
+priv fn play(mut g:Game,m:Move) {
+    let b = g.board
+    let from = m.from.to_u64()
+    let to = m.to.to_u64()
+    g.log.push(named(b,m,moves(b).view_of()))
+    let i = man_on(g,from) ?? return
+    let hit = if g.men[i].kind == 0 && from%8 != to%8 && b.cells[to] == 0 { if b.white { to-8 } else { to+8 } } else { to }
+    let wait = 0u64
+    let up = if g.men[i].kind == 1 || (b.cells[to] != 0) { 0.115 } else { 0.045 }
+    if man_on(g,hit) is .Some(k) {
+        let w = if g.men[k].white { 1u64 } else { 0 }
+        let n = g.taken[w]
+        g.taken[w] += 1
+        // Black pieces stand on the right of the board, white ones on the left.
+        let x = (0.400+(n/8).to_f64()*0.055)*(if w == 0 { -1.0 } else { 1.0 })
+        let z = ((n%8).to_f64()*0.056-0.24)*(if w == 0 { 1.0 } else { -1.0 })
+        g.men[k].out = true
+        send(mut g,k,rakt.spatial.v(x,0.0,z),0,0.13)
+        wait = 38
+    }
+    let was = from
+    g.men[i].square = to
+    // The held piece starts from where the hand has it.
+    let lifted = if g.held == was { g.lift } else { 0.0 }
+    send(mut g,i,spot(to%8,to/8),wait,up)
+    g.men[i].from.y = BOARD+lifted
+    if m.turns > 0 { g.men[i].kind = m.turns.to_u64()-1 }
+    if g.men[i].kind == 5 && (from+2 == to || to+2 == from) { let (x,y) = if to > from { (from+3,from+1) } else { (from-4,from-1) }; if man_on(g,x) is .Some(k) { g.men[k].square = y; send(mut g,k,spot(y%8,y/8),24,0.10) } }
+    g.board = after(b,m)
+    g.past.push(g.board)
+    g.held = 64
+    g.lift = 0.0
+    g.goals = []
+    g.phase = .Moving
+    g.since = g.tick
+}
+priv fn busy(g:Game) -> bool { for m in g.men { if m.long > 0 && g.tick < m.start+m.long { return true } }; false }
+priv fn forward(mut g:Game,i:Input,shot:rakt.paths.Shot) {
+    g.tick += 1
+    g.noises.truncate(0)
+    if i.again { let level = g.level; let (a,b,c) = (g.yaw,g.tilt,g.far); g = game(begin_board(),level); g.yaw = a; g.tilt = b; g.far = c; g.to_yaw = a; g.to_tilt = b; g.to_far = c; return }
+    // The head follows the hand softly.
+    g.to_yaw = std.num.clamp<f64>(g.to_yaw+i.turn,-2.6,2.6)
+    g.to_tilt = std.num.clamp<f64>(g.to_tilt+i.tilt,0.12,1.35)
+    g.to_far = std.num.clamp<f64>(g.to_far*(1.0+i.zoom),0.28,1.6)
+    if i.seat { g.aim = rakt.spatial.v(0.0,0.030,0.03); g.to_yaw = 0.0; g.to_tilt = 0.50; g.to_far = 1.02 }
+    let gap = std.f64.abs(g.to_yaw-g.yaw)+std.f64.abs(g.to_tilt-g.tilt)+std.f64.abs(g.to_far-g.far)
+    // It comes to rest, so that the picture can clear up.
+    if gap < 0.0004 { g.yaw = g.to_yaw; g.tilt = g.to_tilt; g.far = g.to_far } else { g.yaw += (g.to_yaw-g.yaw)*0.12; g.tilt += (g.to_tilt-g.tilt)*0.12; g.far += (g.to_far-g.far)*0.12 }
+    for k in 0..g.men.len() { let m = g.men[k]; if m.long > 0 && g.tick == m.start+m.long { g.noises.push(.{what:if m.out { 3 } else { 2 },at:m.to}) } }
+    if g.held < 64 { g.lift = if g.lift+0.0035 >= LIFT { LIFT } else { g.lift+0.0035 } }
+    match g.phase {
+        .Yours => {
+            if i.back && g.held < 64 { g.held = 64; g.lift = 0.0; g.goals = [] }
+            if i.press {
+                if under(g,shot,i.x,i.y) is .Some(s) {
+                    let chosen:Option<Move> = .None
+                    for m in g.goals { if m.to.to_u64() == s && (m.turns == 0 || m.turns == i.turns) { chosen = .Some(m) } }
+                    if chosen is .Some(m) { play(mut g,m) }
+                    else if mine(g.board.cells[s],g.board.white) && s != g.held { g.held = s; g.lift = 0.0; g.goals = []; for m in moves(g.board) { if m.from.to_u64() == s { g.goals.push(m) } }; g.noises.push(.{what:1,at:spot(s%8,s/8)}) }
+                    else if g.held < 64 { g.noises.push(.{what:2,at:spot(g.held%8,g.held/8)}); g.held = 64; g.lift = 0.0; g.goals = [] }
+                }
+            }
+        }
+        .Moving => {
+            if !busy(g) {
+                g.end = verdict(g.board,g.past.view_of())
+                if g.end > 0 { g.phase = .Over; g.since = g.tick; g.noises.push(.{what:5,at:spot(3,3)}) }
+                else {
+                    if in_check(g.board) { g.noises.push(.{what:4,at:spot(3,3)}) }
+                    g.phase = if g.board.white { .Yours } else { .Theirs }
+                    g.since = g.tick
+                }
+            }
+        }
+        .Theirs => {
+            if g.reply is .None { g.reply = answer(g.board,g.past.view_of(),g.level) }
+            // It takes its time, and a little more for a harder question.
+            if g.tick >= g.since+50+g.log.len()*7%40 { if g.reply is .Some(m) { play(mut g,m) }; g.reply = .None }
+        }
+        .Over => { if g.end == 1 { g.fallen = std.f64.min(g.fallen+(0.004+g.fallen*0.10),1.0) } }
+    }
+}
+/// All things to draw, with coins on the squares that a held piece may go to.
+/// Coins have been laid out beforehand and wait inside the table.
+priv fn standing(m:Room,g:Game) -> Vec<rakt.paths.Thing> {
+    let out = m.still.clone()
+    for q in g.men {
+        let at = where_is(g,q)
+        let first = out.len()
+        for t in piece(m,q.kind,q.white,at) { out.push(t) }
+        // The beaten king lies down.
+        if q.kind == 5 && q.white == g.board.white && g.fallen > 0.0 {
+            let a = g.fallen*1.44
+            out[first].turn = .{z:std.f64.sin(a*0.5),w:std.f64.cos(a*0.5)}
+            out[first].at.y += 0.026*std.f64.sin(a)
+        }
+    }
+    let n = 0u64
+    for q in g.goals { if q.turns == 0 || q.turns == 5 { let p = spot(q.to.to_u64()%8,q.to.to_u64()/8); if man_on(g,q.to.to_u64()) is .Some(_) { p.x += 0.024; p.z -= 0.024 }; out.push(.{model:m.coin,at:p}); n += 1 } }
+    out
+}
+
+test "a click picks a piece up, a second one moves it, and the answer comes" {
+    let g = game(begin_board(),2000)
+    let s = seat(g,1280,720)
+    let find = [0.0f64,0.0,0.0,0.0]
+    for (k,q) in [(0u64,12u64),(1,28)] { let p = shown_at(g,s,q) ?? { assert false; return }; find[k*2] = p.0; find[k*2+1] = p.1 }
+    assert under(g,s,find[0],find[1]) == .Some(12) && under(g,s,find[2],find[3]) == .Some(28) && under(g,s,0.5,0.0) is .None
+    forward(mut g,.{x:find[0],y:find[1],press:true},s)
+    assert g.held == 12 && g.goals.len() == 2
+    for _ in 0u64..20 { forward(mut g,.{},s) }
+    assert g.lift == LIFT
+    forward(mut g,.{x:find[2],y:find[3],press:true},s)
+    assert g.phase is .Moving && g.log[0] == "e4" && g.board.cells[28] == 1
+    for _ in 0u64..400 { if g.phase is .Yours { break }; forward(mut g,.{},s) }
+    assert g.phase is .Yours && g.log.len() == 2 && g.board.white && !busy(g)
+    // Every man stands where the board says.
+    let n = 0u64
+    for m in g.men { if !m.out { assert g.board.cells[m.square] == (if m.white { (m.kind+1).to_i8() } else { -(m.kind+1).to_i8() }); n += 1 } }
+    assert n == 32
+}
