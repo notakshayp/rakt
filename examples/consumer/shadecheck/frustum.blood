@@ -1,0 +1,97 @@
+namespace shadecheck
+
+@derive(std.Json)
+priv struct FrustumResult {
+    slots:u64
+    live:u64
+    view:str
+    cpu_visible:u64 = 0
+    candidates:u64 = 0
+    missed:u64 = 0
+    extra:u64 = 0
+    without_culling:u64 = 0
+    wrong_values:u64 = 0
+    calls:u64 = 1
+    bytes:u64 = 0
+    groups:u64 = 0
+    device_ns:u64 = 0
+}
+
+priv fn frustum_buffer(mut d:vulkan.Device,mut p:vulkan.Pen,bytes:[u8]) -> Result<vulkan.Buffer,vulkan.Fault>
+        needs { vulkan.Heap,vulkan.Vk } {
+    let .Ok(b) = vulkan.buffer(mut d,mut p,bytes.len()) else { return .Err(.{call:"frustum upload",code:-1}) }
+    for i in 0..bytes.len()/4 { let _ = vulkan.put32(b,i,std.bytes.load_u32_le(bytes,i*4)) }
+    .Ok(b)
+}
+
+priv fn frustum_case(mut d:vulkan.Device,mut p:vulkan.Pen,case:prism.BoroughFrustum,name:str)
+        -> Result<FrustumResult,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+    let q = case.packet
+    let .Ok(boxes) = frustum_buffer(mut d,mut p,q.bounds.view_of()) else { return .Err(.{call:"frustum boxes",code:-1}) }
+    defer vulkan.drop_buffer(d,move boxes)
+    let .Ok(planes) = frustum_buffer(mut d,mut p,q.planes.view_of()) else { return .Err(.{call:"frustum planes",code:-1}) }
+    defer vulkan.drop_buffer(d,move planes)
+    let .Ok(mask) = vulkan.buffer(mut d,mut p,q.slots*4) else { return .Err(.{call:"frustum result",code:-1}) }
+    defer vulkan.drop_buffer(d,move mask)
+    for i in 0..q.slots { let _ = vulkan.put32(mask,i,2) }
+    let k = rakt.drawlist.frustum_kernel()
+    let (across,down) = rakt.shade.spread(k,q.slots) ?? return .Err(.{call:"frustum group count",code:-1})
+    let result = FrustumResult {slots:q.slots,live:case.live,view:name.clone(),bytes:boxes.size+planes.size+mask.size+8,groups:across*down}
+    let at = [boxes.address,planes.address,mask.address]
+    match once(mut d,mut p,k,at,[q.slots.to_f64(),q.plane_count.to_f64()],q.slots) {
+        .Ok(ns) => { result.device_ns = ns },
+        .Err(e) => { return .Err(move e) }
+    }
+    for i in 0..q.slots {
+        let v = vulkan.get32(mask,i)
+        if v > 1 { result.wrong_values += 1 }
+        if case.reference[i] { result.cpu_visible += 1 }
+        if v == 1 { result.candidates += 1 }
+        if case.reference[i] && v != 1 { result.missed += 1 }
+        if !case.reference[i] && v == 1 { result.extra += 1 }
+    }
+    // The same dispatch with no planes is the unculled control. Reuse the
+    // output buffer and require every live slot, while holes stay empty.
+    if once(mut d,mut p,k,at,[q.slots.to_f64(),0.0],q.slots) is .Err(e) { return .Err(move e) }
+    for i in 0..q.slots {
+        let v = vulkan.get32(mask,i)
+        let live = std.bytes.load_u32_le(q.bounds.view_of(),i*32+12) != 0
+        if v == 1 { result.without_culling += 1 }
+        if v != (if live { 1u32 } else { 0u32 }) { result.wrong_values += 1 }
+    }
+    .Ok(move result)
+}
+
+priv fn frustum_check() -> u8 needs { vulkan.Heap,vulkan.Vk,std.sys.Fs,std.sys.Stdio,std.sys.Process } {
+    let _ = std.sys.Fs.make_dir_all("prism-results/shade") ?? return 2
+    let p = vulkan.pen(262144) ?? return 2
+    defer vulkan.drop_pen(move p)
+    let d = match vulkan.open(mut p,"",true,[]) {
+        .Ok(x) => x,
+        .Err(e) => { std.sys.Stdio.eprintln("frustum: ${e.call} ${e.code}"); return 1 }
+    }
+    defer vulkan.shut(move d)
+    let rows:Vec<FrustumResult> = []
+    for n in [1000u64,100000] { for hill in [false,true] {
+        let case = prism.borough_draw_frustum(n,hill) ?? return 2
+        match frustum_case(mut d,mut p,case,if hill { "hill" } else { "street" }) {
+            .Ok(row) => { rows.push(move row) },
+            .Err(e) => { std.sys.Stdio.eprintln("frustum: ${e.call} ${e.code}"); return 1 }
+        }
+    } }
+    let edge = prism.borough_frustum_edges() ?? return 2
+    match frustum_case(mut d,mut p,edge,"plane edge") {
+        .Ok(row) => { rows.push(move row) },
+        .Err(e) => { std.sys.Stdio.eprintln("frustum: ${e.call} ${e.code}"); return 1 }
+    }
+    let ok = true
+    for row in rows {
+        if row.missed != 0 || row.wrong_values != 0 || row.without_culling != row.live ||
+           row.cpu_visible == 0 || row.candidates >= row.live ||
+           (if row.view == "plane edge" { row.cpu_visible != 2 || row.extra != 1 } else { row.extra != 0 }) {
+            ok = false
+        }
+    }
+    std.sys.Stdio.write_out("{\"ok\":$ok,\"device\":${std.json.encode(d.name)},\"software\":${d.kind == 4},\"rows\":${std.json.encode(rows)}}\n") ?? return 3
+    if ok { 0 } else { 1 }
+}
