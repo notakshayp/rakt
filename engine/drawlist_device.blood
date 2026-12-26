@@ -1,0 +1,75 @@
+namespace rakt.drawlist
+
+/// Per-slot bounds for the first draw-list pass. Each bound and plane takes
+/// two float4 rows. Coordinates are relative to the supplied camera.
+pub struct FrustumRows {
+    pub bounds:std.bytes.Bytes
+    pub planes:std.bytes.Bytes
+    pub slots:u64
+    pub plane_count:u64
+}
+
+priv fn frustum_row(mut bytes:std.bytes.Bytes,p:rakt.spatial.Point,w:f64) -> bool {
+    // Bound both operands so the device can multiply and add in float32.
+    for v in [p.x,p.y,p.z] {
+        if !std.f64.is_finite(v) || std.f64.abs(v) > 1.0e18 { return false }
+    }
+    rakt.spatial.append_world(mut bytes,p,std.f32.to_bits(w.to_f32()))
+    true
+}
+
+/// Prepare the same resident bounds that the CPU draw list tests. Keep holes
+/// for removed slots. If a view or its coordinates do not fit, use the CPU.
+pub fn frustum_rows(w:World,lens:rakt.spatial.Projection) -> Option<FrustumRows> {
+    if !sane(w) || w.things.is_empty() { return .None }
+    let f = rakt.spatial.projection_frustum(lens)
+    if !f.valid { return .None }
+    let eye = lens.camera.eye
+    let planes = std.bytes.Bytes.with_capacity(f.planes.len()*32)
+    for p in f.planes {
+        if !frustum_row(mut planes,rakt.spatial.minus(p.origin,eye),0.0) ||
+           !frustum_row(mut planes,p.normal,0.0) { return .None }
+    }
+    let count = w.things.len()
+    let bounds = std.bytes.Bytes.with_capacity(count*32)
+    for i in 0..count {
+        if !exists(w,i) {
+            for _ in 0u64..8 { bounds.push_u32_le(0) }
+            continue
+        }
+        let box = w.boxes[i]
+        if !frustum_row(mut bounds,rakt.spatial.minus(box.low,eye),1.0) ||
+           !frustum_row(mut bounds,rakt.spatial.minus(box.high,eye),0.0) { return .None }
+    }
+    .Some(.{bounds:move bounds,planes:move planes,slots:count,plane_count:f.planes.len()})
+}
+
+/// A mask for frustum candidates, in draw-list slot order. Near a boundary
+/// the device keeps the candidate. Occlusion and mesh selection come later.
+pub fn frustum_kernel() -> rakt.shade.Kernel {
+    .{name:"draw_frustum",long:true,group:[64,1,1],
+      lists:[.{name:"bounds",of:.Float4},.{name:"planes",of:.Float4},.{name:"candidates",of:.Uint,written:true}],
+      numbers:[.{name:"slot_count",of:.Uint},.{name:"plane_count",of:.Uint}],
+      body:r#"
+void run(uint3 id) {
+    uint i = id.x;
+    if (i >= slot_count) return;
+    float4 low = bounds[2u*i];
+    float3 high = bounds[2u*i+1u].xyz;
+    candidates[i] = 0u;
+    if (low.w == 0.f) return;
+    for (uint j = 0u; j < plane_count; ++j) {
+        float3 origin = planes[2u*j].xyz;
+        float3 n = planes[2u*j+1u].xyz;
+        float3 c = float3(n.x > 0.f ? high.x : low.x,
+                          n.y > 0.f ? high.y : low.y,
+                          n.z > 0.f ? high.z : low.z);
+        // CPU rejection allows 0.0001. Widen that band for float conversion,
+        // subtraction, and the dot product without assuming they are fused.
+        float tolerance = 0.0001f + 0.000002f*dot(abs(c)+abs(origin),abs(n));
+        if (dot(c-origin,n) < -tolerance) return;
+    }
+    candidates[i] = 1u;
+}
+"#}
+}
