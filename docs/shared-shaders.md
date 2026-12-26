@@ -151,6 +151,10 @@ The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the f
 | Time in three quiet runs on a software device with four cores | 45 to 62 ms | 44 to 65 ms |
 | Time of the CPU version on one core | 85 to 89 ms | 89 to 104 ms |
 
+Use metres. The cell must be greater than 0.001 and at most the largest finite single-precision number (3.4028234663852886 × 10³⁸). `pool` refuses other values. The CPU may store a centre up to 32,000 cells from zero per axis. Before any conversion, `rows` refuses a live centre or half size outside the finite single-precision range, even when the pictures are already on the device. It checks the picture values when packing them too. Removing an unsupported decal makes the pool eligible again. Half sizes outside 0.000001 to 10⁹ metres within that range contribute to `left_out` and have zero strength.
+
+Keep receiver coordinates in the same finite range and near the local origin. A number that fits can still lose small offsets in single precision. Rebase large worlds before packing a pool and its points. The device guard for invalid points leaves the surface unchanged.
+
 Pack each point's owner and kinds with `rakt.decals.receiver`. An owner above 65,535 has no decals. Cut to 32 bits it could pass for one that has, so `receiver` turns it into a number that never matches. The example checks this on the device: 32 marked points, each also with four owners whose low bits match and at five places that are not finite or too far out. The 32 show their marks and the other 288 come back exactly as they went in. Packed as their low 32 bits, 64 of them got marks of another owner.
 
 ## Large pictures
