@@ -21,7 +21,7 @@ priv const DEEP:rakt.spatial.Point = .{x:-1.0e30,y:-1.0e30,z:-1.0e30}
 /// Cut a mesh into pieces of up to 64 triangles that face about the same way.
 /// Triangles show the side from which their corners run counterclockwise.
 pub fn level(points:[rakt.spatial.Point],error:f64) -> Option<Level> {
-    if points.is_empty() || points.len()%3 != 0 || !(error >= 0.0) { return .None }
+    if points.is_empty() || points.len()%3 != 0 || !(error >= 0.0) || !std.f64.is_finite(error) { return .None }
     let list:Vec<(u64,u64)> = []
     for i in 0..points.len()/3 {
         let n = rakt.spatial.cross(rakt.spatial.minus(points[i*3+1],points[i*3]),rakt.spatial.minus(points[i*3+2],points[i*3]))
@@ -54,27 +54,58 @@ pub fn level(points:[rakt.spatial.Point],error:f64) -> Option<Level> {
     }
     .Some(move l)
 }
-/// Levels run from fine to coarse, with rising error.
-pub fn model(move levels:Vec<Level>) -> Option<Model> {
-    if levels.is_empty() || levels.len() > 8 { return .None }
-    let m = Model {levels:move levels,low:FAR,high:DEEP}
-    for i in 0..m.levels.len() { if i > 0 && m.levels[i].error < m.levels[i-1].error { return .None }; for p in m.levels[i].pieces { m.low = least(m.low,p.low); m.high = most(m.high,p.high) } }
-    .Some(move m)
-}
-
 @derive(Copy)
 priv struct Box { low:rakt.spatial.Point, high:rakt.spatial.Point }
+
+/// Level and Model are public records. Check the same invariants for
+/// directly constructed meshes and meshes made with the helpers.
+priv fn checked_bounds(levels:[Level]) -> Option<Box> {
+    if levels.is_empty() || levels.len() > 8 { return .None }
+    let b = Box {low:FAR,high:DEEP}
+    let previous = 0.0
+    for l in levels {
+        if l.points.is_empty() || l.pieces.is_empty() || !std.f64.is_finite(l.error) || l.error < previous { return .None }
+        previous = l.error
+        let at = 0u64
+        for p in l.pieces {
+            if p.from != at || p.count == 0 || p.count%3 != 0 || p.count > l.points.len()-at { return .None }
+            if !std.f64.is_finite(p.low.x+p.low.y+p.low.z+p.high.x+p.high.y+p.high.z) { return .None }
+            at += p.count
+            for i in p.from..at {
+                let v = l.points[i]
+                if !(p.low.x <= v.x && v.x <= p.high.x && p.low.y <= v.y && v.y <= p.high.y &&
+                     p.low.z <= v.z && v.z <= p.high.z) { return .None }
+            }
+            b.low = least(b.low,p.low)
+            b.high = most(b.high,p.high)
+        }
+        if at != l.points.len() { return .None }
+    }
+    .Some(b)
+}
+
+/// Levels run from fine to coarse, with rising error.
+pub fn model(move levels:Vec<Level>) -> Option<Model> {
+    let b = checked_bounds(levels.view_of()) ?? return .None
+    .Some(.{levels:move levels,low:b.low,high:b.high})
+}
+
 @derive(Copy)
 priv struct Cell { from:u64, count:u64, box:Box }
 /// Things sorted into squares on the ground, so that whole squares can be
 /// left out at once.
 pub struct World { pub models:Vec<Model>, pub things:Vec<Thing>, boxes:Vec<Box>, cells:Vec<Cell> }
 pub fn world(move models:Vec<Model>,things:[Thing],cell:f64) -> Option<World> {
-    if models.is_empty() || !(cell > 0.0) || things.len() > 4000000 { return .None }
+    if models.is_empty() || !(cell > 0.0) || !std.f64.is_finite(cell) || things.len() > 4000000 { return .None }
     let list:Vec<(i64,i64,u64)> = []
     for i in 0..things.len() { let t = things[i]; if t.model >= models.len() || !(t.scale > 0.0) || !std.f64.is_finite(t.place.x+t.place.y+t.place.z+t.turn+t.scale) { return .None }; list.push((std.f64.floor(t.place.x/cell).to_i64(),std.f64.floor(t.place.z/cell).to_i64(),i)) }
     list.sort()
     let w = World {models:move models,things:Vec.with_capacity(things.len()),boxes:Vec.with_capacity(things.len()),cells:[]}
+    for i in 0..w.models.len() {
+        let bounds = checked_bounds(w.models[i].levels.view_of()) ?? return .None
+        w.models[i].low = bounds.low
+        w.models[i].high = bounds.high
+    }
     for i in 0..list.len() {
         let t = things[list[i].2]
         let b = around(w.models[t.model],t)
@@ -176,6 +207,26 @@ pub fn remember(w:World,mut k:Work,depth:[f64],mut p:Past) {
     for j in 0..list.len() { p.seen[list[j]] = r.decisions[j].reason != .Occluded }
 }
 
+/// Perspective can magnify a displacement along the viewing ray's depth
+/// axis as well as sideways. The largest local magnification is
+/// focal * distance / depth². Bound it over the whole box, which contains
+/// both levels and the segments between corresponding points.
+priv fn pixel_gain(b:Box,p:rakt.spatial.Projection,pixels:f64) -> Option<f64> {
+    let low = rakt.spatial.minus(b.low,p.camera.eye)
+    let high = rakt.spatial.minus(b.high,p.camera.eye)
+    let f = p.forward
+    let front = rakt.spatial.v(if f.x >= 0.0 { low.x } else { high.x },
+        if f.y >= 0.0 { low.y } else { high.y },if f.z >= 0.0 { low.z } else { high.z })
+    let depth = rakt.spatial.dot(front,f)
+    if !(depth > std.f64.max(p.camera.near_m,0.001)) { return .None }
+    let reach = rakt.spatial.v(std.f64.max(std.f64.abs(low.x),std.f64.abs(high.x)),
+        std.f64.max(std.f64.abs(low.y),std.f64.abs(high.y)),
+        std.f64.max(std.f64.abs(low.z),std.f64.abs(high.z)))
+    let gain = pixels*std.f64.sqrt(rakt.spatial.dot(reach,reach))/depth/depth
+    if !(gain > 0.0) || !std.f64.is_finite(gain) { return .None }
+    .Some(gain)
+}
+
 priv fn gather(w:World,mut k:Work,list:Vec<u32>) -> List {
     let out = List {items:[],groups:[],triangles:0}
     let keyed:Vec<(u64,u32)> = Vec.with_capacity(list.len())
@@ -186,12 +237,9 @@ priv fn gather(w:World,mut k:Work,list:Vec<u32>) -> List {
         let b = w.boxes[i.to_u64()]
         if k.reasons[i.to_u64()] == .New { k.tally.fresh += 1 } else { k.tally.seen += 1 }
         let l = 0u64
-        if k.steps.detail {
-            // Distance to the nearest point of the box.
-            let d = rakt.spatial.v(std.f64.max(std.f64.max(b.low.x-eye.x,eye.x-b.high.x),0.0),std.f64.max(std.f64.max(b.low.y-eye.y,eye.y-b.high.y),0.0),std.f64.max(std.f64.max(b.low.z-eye.z,eye.z-b.high.z),0.0))
-            let far = std.f64.sqrt(rakt.spatial.dot(d,d))
+        if k.steps.detail && pixel_gain(b,k.lens,pixels) is .Some(gain) {
             let levels = w.models[t.model].levels.len()
-            while l+1 < levels && w.models[t.model].levels[l+1].error*t.scale*pixels <= k.steps.error_px*far { l += 1 }
+            while l+1 < levels && w.models[t.model].levels[l+1].error*t.scale*gain <= k.steps.error_px { l += 1 }
         }
         k.tally.levels[l] += 1
         keyed.push((t.model*8+l,i))
