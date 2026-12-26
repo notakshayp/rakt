@@ -1,6 +1,18 @@
 namespace depot
 
-priv fn metal_input(folder:str,want:u32) -> Option<u64> needs { std.sys.Fs,rakt.mac.Cocoa } {
+@derive(Copy,std.Json)
+priv struct InputTimes {
+    total_ns:u64
+    read_ns:u64
+    decode_ns:u64
+    setup_ns:u64
+    setup:rakt.mac.SetupTimes
+    upload_ns:u64
+    first_readback_ns:u64
+    moved_readback_ns:u64
+}
+
+priv fn metal_input(folder:str,want:u32) -> Option<InputTimes> needs { std.sys.Fs,rakt.mac.Cocoa } {
     let start = std.perf.now_ns()
     let app = rakt.bundles.open(folder) ?? return .None
     let scene = rakt.bundles.read(app,1) ?? return .None
@@ -8,20 +20,28 @@ priv fn metal_input(folder:str,want:u32) -> Option<u64> needs { std.sys.Fs,rakt.
     if scene.view_of() != b"banner square" || command.view_of() != b"move_right" { return .None }
     let geometry = rakt.bundles.read(app,5) ?? return .None
     let sheet = rakt.bundles.read(app,6) ?? return .None
+    let source = rakt.bundles.read(app,2) ?? return .None
+    let read = std.perf.now_ns()
     let mesh = rakt.assets.position_mesh(geometry.view_of(),0) ?? return .None
     let atlas = rakt.assets.decode_color(sheet.view_of()) ?? return .None
-    let source = rakt.bundles.read(app,2) ?? return .None
     let shader = source.view_of().to_str() ?? return .None
+    let decoded = std.perf.now_ns()
     let pool = rakt.mac.Cocoa.pool()
     defer rakt.mac.Cocoa.drain(pool)
     let g = rakt.mac.Renderer {}
     defer rakt.mac.shutdown(mut g)
-    if !rakt.mac.open_indexed(mut g,shader).is_empty() || !rakt.mac.upload_mesh(mut g,mesh).is_empty() ||
+    if !rakt.mac.open_indexed(mut g,shader).is_empty() { return .None }
+    let ready = std.perf.now_ns()
+    if !rakt.mac.upload_mesh(mut g,mesh).is_empty() ||
        !rakt.mac.upload_atlas(mut g,atlas,0).is_empty() { return .None }
+    let uploaded = std.perf.now_ns()
     let .Ok(a) = rakt.mac.capture_indexed_words(mut g,.{eye:rakt.spatial.v(0.5,1.0,-4.0)},0.0,320,180) else { return .None }
+    let first = std.perf.now_ns()
     let .Ok(b) = rakt.mac.capture_indexed_words(mut g,.{eye:rakt.spatial.v(1.25,1.0,-4.0)},0.0,320,180) else { return .None }
     if (a[90*320+160]&0xffffff) != want || (b[90*320+160]&0xffffff) == want { return .None }
-    .Some(std.perf.now_ns()-start)
+    let end = std.perf.now_ns()
+    .Some(.{total_ns:end-start,read_ns:read-start,decode_ns:decoded-read,setup_ns:ready-decoded,
+        setup:g.setup,upload_ns:uploaded-ready,first_readback_ns:first-uploaded,moved_readback_ns:end-first})
 }
 
 pub fn main() -> u8 needs { std.sys.Fs,std.sys.Env,std.sys.Stdio } {
@@ -31,11 +51,22 @@ pub fn main() -> u8 needs { std.sys.Fs,std.sys.Env,std.sys.Stdio } {
     let app = std.path.parent(contents) ?? return 2
     let base = std.path.parent(app) ?? return 2
     let log = "$base/offline/metal.json"
-    let first = provide { rakt.mac.Cocoa } { metal_input("$base/offline/playable",0xff0000) }
-    let last = provide { rakt.mac.Cocoa } { metal_input("$base/offline/installed",0x00ff00) }
-    let a = first ?? 0
-    let b = last ?? 0
-    let ok = a > 0 && b > 0
-    std.sys.Fs.write_atomic(log,"{\"ok\":${std.json.encode(ok)},\"input_ns\":$a,\"patched_ns\":$b}") ?? return 3
-    if ok { 0 } else { 1 }
+    let order = std.sys.Fs.read_text("$contents/Resources/release-check.txt") ?? "original-first"
+    if order != "original-first" && order != "patch-first" { return 2 }
+    let original:Option<InputTimes> = .None
+    let patched:Option<InputTimes> = .None
+    for i in 0u64..2 {
+        if (i == 0) == (order == "original-first") {
+            original = provide { rakt.mac.Cocoa } { metal_input("$base/offline/playable",0xff0000) }
+        } else {
+            patched = provide { rakt.mac.Cocoa } { metal_input("$base/offline/installed",0x00ff00) }
+        }
+    }
+    if original is .Some(a) && patched is .Some(b) {
+        let data = "{\"ok\":true,\"order\":\"$order\",\"input_ns\":${a.total_ns},\"patched_ns\":${b.total_ns},\"original\":${std.json.encode(a)},\"patched\":${std.json.encode(b)}}"
+        std.sys.Fs.write_atomic(log,data) ?? return 3
+        return 0
+    }
+    std.sys.Fs.write_atomic(log,r#"{"ok":false}"#) ?? return 3
+    1
 }

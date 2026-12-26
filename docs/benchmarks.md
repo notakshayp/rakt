@@ -9,6 +9,7 @@
 | Review a pull request | Open the **Blood** workflow for the revision and read the Linux and macOS job summaries. Each one lists passes, failures and skips. Check the packaging step separately. |
 | Check a commit locally | Run `blood run rakt.bench` from the repository root. This is the same portable suite as CI. |
 | Compare visuals, GPU cost or pacing | Run `blood run rakt.bench -- --metal` in an Apple Silicon Mac desktop session. It includes the portable suite. |
+| Repeat Depot startup | Run `blood run rakt.bench -- --depot` on an Apple Silicon desktop for [20 alternating launches](bundles.md#repeating-the-depot-startup-trial) and the release checks alone. The repeated Mac measurements are pending. |
 | Inspect a single item | Open the [JSON report](evidence/benchmarks.json) and find its name in `checks`. Follow the guides below for individual debugging commands. |
 
 Use Git and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) on Linux x86-64 or macOS arm64. Keep the compiler's support files beside it and put its directory on `PATH`. On macOS install the command line developer tools. Only one checkout is needed. The [runner](../bench/checks.blood) exports the current commit into a fresh directory under `out/benchmarks`. It never looks up other contributors' worktrees. Run from a clean checkout so the runner itself matches the commit. Uncommitted game and engine edits are excluded.
