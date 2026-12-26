@@ -151,6 +151,8 @@ The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the f
 | Time in three quiet runs on a software device with four cores | 45 to 62 ms | 44 to 65 ms |
 | Time of the CPU version on one core | 85 to 89 ms | 89 to 104 ms |
 
+Pack each point's owner and kinds with `rakt.decals.receiver`. An owner above 65,535 has no decals. Cut to 32 bits it could pass for one that has, so `receiver` turns it into a number that never matches. The example checks this on the device: 32 marked points, each also with four owners whose low bits match and at five places that are not finite or too far out. The 32 show their marks and the other 288 come back exactly as they went in. Packed as their low 32 bits, 64 of them got marks of another owner.
+
 ## Large pictures
 
 A device needs to accept no more than 65,535 groups in a row. With 64 calls each that is 4,194,240 pixels, fewer than a 13 inch MacBook Air shows (2560 × 1664), and half of 4K. All kernels here are `long`: `rakt.shade.spread` says how many groups to ask for across and down, and the body still sees one count in `id.x`. 4K takes two rows and 8K eight.
