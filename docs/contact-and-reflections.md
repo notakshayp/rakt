@@ -46,7 +46,7 @@ blood run gallerycheck.main --release
 | Blending both with the past, p95 | 4.6 ms |
 | Memory for the past and the probe | 1.4 MB |
 
-Times are from one core of a shared Linux x86-64 virtual machine.
+The two ways to use every core are described [with the frame crew](frame-crew.md#share-the-picture-systems). The gallery times above are from one core of a shared Linux x86-64 virtual machine.
 
 ## Limits
 

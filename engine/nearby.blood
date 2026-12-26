@@ -20,20 +20,45 @@ priv fn unit(p:rakt.spatial.Point) -> rakt.spatial.Point { rakt.motion.scale(p,1
 /// Even noise for a pixel and a frame.
 pub fn shift(x:u64,y:u64,frame:u64) -> f64 { let f = (frame%64).to_f64()*5.588238; let v = 52.9829189*((0.06711056*(x.to_f64()+f)+0.00583715*(y.to_f64()+f))%1.0); v%1.0 }
 
+/// Rows that one core takes at a time.
+priv const ROWS:u64 = 4
+/// Rays of the view, worked out once for a picture. A place on the screen at
+/// depth `z` lies at `eye+ray*z`.
+@derive(Copy)
+priv struct Lens { f:rakt.spatial.Point, x:rakt.spatial.Point, y:rakt.spatial.Point, kx:f64, ky:f64 }
+priv fn lens(s:Shot) -> Lens { .{f:s.eye.forward,x:rakt.motion.scale(s.eye.side,s.eye.wide),y:rakt.motion.scale(s.eye.up,s.eye.tall),kx:2.0/s.wide.to_f64(),ky:2.0/s.tall.to_f64()} }
+priv fn ray(l:Lens,x:f64,y:f64) -> rakt.spatial.Point { let a = x*l.kx-1.0; let b = y*l.ky-1.0; rakt.spatial.v(l.f.x+l.x.x*a+l.y.x*b,l.f.y+l.x.y*a+l.y.y*b,l.f.z+l.x.z*a+l.y.z*b) }
+priv fn fit<T:std.Copy>(mut out:Vec<T>,n:u64,empty:T) { if out.len() > n { out.truncate(n) }; while out.len() < n { let e = empty; out.push(move e) } }
+
 /// The part of the sky above each surface that stays open within `radius`
 /// metres. It looks along `cuts` lines through each pixel for the highest
 /// thing on both sides.
 pub fn openness(s:Shot,radius:f64,cuts:u64,steps:u64,frame:u64) -> Vec<f64> {
-    let n = s.wide*s.tall
-    let out = Vec.filled<f64>(n,1.0)
-    if !sound(s) || cuts == 0 || steps == 0 { return out }
-    for y in 0..s.tall { for x in 0..s.wide {
+    let out = Vec.filled<f64>(s.wide*s.tall,1.0)
+    if sound(s) && cuts > 0 && steps > 0 { open_band(s,radius,cuts,steps,frame,0,mut out) }
+    out
+}
+/// The same on every core, with exactly the same result. `out` keeps its room
+/// from frame to frame.
+pub fn openness_shared(s:Shot,radius:f64,cuts:u64,steps:u64,frame:u64,mut out:Vec<f64>) -> bool needs { std.tasks.Tasks } {
+    if !sound(s) || cuts == 0 || steps == 0 { return false }
+    fit(mut out,s.depth.len(),1.0)
+    std.tasks.par_for_chunks_mut(mut out,s.wide*ROWS) { i, part => open_band(s,radius,cuts,steps,frame,i*ROWS,mut part) }
+    true
+}
+priv fn open_band(s:Shot,radius:f64,cuts:u64,steps:u64,frame:u64,first:u64,mut out:[f64]) {
+    let l = lens(s)
+    let right = s.wide.to_f64()
+    let top = s.tall.to_f64()
+    for y in first..first+out.len()/s.wide { for x in 0..s.wide {
         let i = y*s.wide+x
+        out[i-first*s.wide] = 1.0
         let z = s.depth[i]
         if z <= 0.0 { continue }
-        let p = place(s,x.to_f64()+0.5,y.to_f64()+0.5,z)
-        let v = unit(rakt.spatial.minus(s.eye.eye,p))
-        let reach = std.f64.min(radius/(z*2.0*s.eye.wide)*s.wide.to_f64(),s.wide.to_f64()*0.4)
+        // Everything here is seen from the eye.
+        let p = rakt.motion.scale(ray(l,x.to_f64()+0.5,y.to_f64()+0.5),z)
+        let v = unit(rakt.motion.scale(p,-1.0))
+        let reach = std.f64.min(radius/(z*2.0*s.eye.wide)*right,right*0.4)
         if reach < 1.0 { continue }
         let turn = shift(x,y,frame)
         let start = shift(y+17,x+5,frame)
@@ -44,105 +69,143 @@ pub fn openness(s:Shot,radius:f64,cuts:u64,steps:u64,frame:u64) -> Vec<f64> {
             let dx = std.f64.cos(a)
             let dy = std.f64.sin(a)
             // The plane through the eye and the line on the screen.
-            let along = unit(rakt.motion.plus(rakt.motion.scale(s.eye.side,dx*s.eye.wide/s.wide.to_f64()),rakt.motion.scale(s.eye.up,dy*s.eye.tall/s.tall.to_f64())))
+            let along = unit(rakt.motion.plus(rakt.motion.scale(l.x,dx*l.kx),rakt.motion.scale(l.y,dy*l.ky)))
             let flat = rakt.spatial.minus(along,rakt.motion.scale(v,rakt.spatial.dot(along,v)))
             let axis = unit(rakt.spatial.cross(flat,v))
             let m = rakt.spatial.minus(s.out[i],rakt.motion.scale(axis,rakt.spatial.dot(s.out[i],axis)))
             let size = std.f64.sqrt(std.f64.max(rakt.spatial.dot(m,m),0.0000001))
-            let bend = std.f64.acos(std.num.clamp<f64>(rakt.spatial.dot(m,v)/size,-1.0,1.0))*(if rakt.spatial.dot(m,flat) < 0.0 { -1.0 } else { 1.0 })
-            let edge = [0.0f64,0.0]
+            let cs = std.num.clamp<f64>(rakt.spatial.dot(m,v)/size,-1.0,1.0)
+            let lean = if rakt.spatial.dot(m,flat) < 0.0 { -1.0 } else { 1.0 }
+            let bend = std.f64.acos(cs)*lean
+            let sn = std.f64.sqrt(1.0-cs*cs)*lean
             for side in 0u64..2 {
                 let way = if side == 0 { -1.0 } else { 1.0 }
                 // Nothing lies below the surface itself.
-                let low = std.f64.cos(std.num.clamp<f64>(bend+way*1.5707963267948966,-3.141592653589793,3.141592653589793))
+                let low = if cs < 0.0 && way*lean > 0.0 { -1.0 } else { -way*sn }
                 let best = low
                 for k in 0..steps {
                     let r = (k.to_f64()+start)/steps.to_f64()
                     let far = std.f64.max(r*r*reach,1.0+k.to_f64()*0.5)
                     let qx = x.to_f64()+0.5+way*dx*far
                     let qy = y.to_f64()+0.5+way*dy*far
-                    if qx < 0.0 || qy < 0.0 || qx >= s.wide.to_f64() || qy >= s.tall.to_f64() { break }
-                    let ux = std.f64.floor(qx)
-                    let uy = std.f64.floor(qy)
-                    let j = uy.to_u64()*s.wide+ux.to_u64()
+                    if qx < 0.0 || qy < 0.0 || qx >= right || qy >= top { break }
+                    let ux = qx.to_u64()
+                    let uy = qy.to_u64()
+                    let j = uy*s.wide+ux
                     let d = s.depth[j]
                     if d <= 0.0 { continue }
                     // The line passes beside the middle of the pixel. Follow the
                     // surface there to the line.
-                    let ray = rakt.spatial.minus(place(s,qx,qy,1.0),s.eye.eye)
-                    let lean = rakt.spatial.dot(ray,s.out[j])
-                    if std.f64.abs(lean) > 0.02 { let e = rakt.spatial.dot(rakt.spatial.minus(place(s,ux+0.5,uy+0.5,d),s.eye.eye),s.out[j])/lean; if std.f64.abs(e-d) < d*0.3 { d = e } }
-                    let to = rakt.motion.plus(s.eye.eye,rakt.motion.scale(ray,d))
-                    to = rakt.spatial.minus(to,p)
-                    let l = std.f64.sqrt(rakt.spatial.dot(to,to))
-                    if l < 0.000001 || l > radius { continue }
-                    let cosine = rakt.spatial.dot(to,v)/l
+                    let to = ray(l,qx,qy)
+                    let tilt = rakt.spatial.dot(to,s.out[j])
+                    if std.f64.abs(tilt) > 0.02 { let e = rakt.spatial.dot(ray(l,ux.to_f64()+0.5,uy.to_f64()+0.5),s.out[j])*d/tilt; if std.f64.abs(e-d) < d*0.3 { d = e } }
+                    to = rakt.spatial.minus(rakt.motion.scale(to,d),p)
+                    let size2 = rakt.spatial.dot(to,to)
+                    if size2 < 0.000000000001 || size2 > radius*radius { continue }
+                    let size1 = std.f64.sqrt(size2)
+                    let cosine = rakt.spatial.dot(to,v)/size1
                     // Far things fade, so that no edge shows at the radius.
-                    let w = std.f64.min((1.0-l/radius)*3.0,1.0)
+                    let w = std.f64.min((1.0-size1/radius)*3.0,1.0)
                     best = std.f64.max(best,low+(cosine-low)*w)
                 }
-                edge[side] = way*std.f64.acos(std.num.clamp<f64>(best,-1.0,1.0))
+                // The open part of the half circle, without a second cosine.
+                let e = std.num.clamp<f64>(best,-1.0,1.0)
+                let h = way*std.f64.acos(e)
+                let turned = (2.0*e*e-1.0)*cs+2.0*e*way*std.f64.sqrt(1.0-e*e)*sn
+                if way*(h-bend) > 1.5707963267948966 { h = bend+way*1.5707963267948966; turned = -cs }
+                sum += size*0.25*(cs+2.0*h*sn-turned)
             }
-            let h0 = bend+std.f64.max(edge[0]-bend,-1.5707963267948966)
-            let h1 = bend+std.f64.min(edge[1]-bend,1.5707963267948966)
-            let sn = std.f64.sin(bend)
-            let cs = std.f64.cos(bend)
-            sum += size*0.25*((cs+2.0*h0*sn-std.f64.cos(2.0*h0-bend))+(cs+2.0*h1*sn-std.f64.cos(2.0*h1-bend)))
             // The same with nothing in the way.
             whole += size*(cs+bend*sn)
         }
-        out[i] = std.num.clamp<f64>(sum/std.f64.max(whole,0.000001),0.0,1.0)
+        out[i-first*s.wide] = std.num.clamp<f64>(sum/std.f64.max(whole,0.000001),0.0,1.0)
     } }
-    out
 }
 
 /// Average with neighbours that lie on the same surface. `same` is the least
 /// cosine between their directions: 0.8 suits contact shadows, and 0.995
 /// reflections, which change quickly over a curve.
 pub fn smooth(s:Shot,v:Vec<rakt.spatial.Point>,reach:u64,same:f64) -> Vec<rakt.spatial.Point> {
-    if !sound(s) || v.len() != s.depth.len() || reach == 0 || reach > 8 || same >= 1.0 { return v.clone() }
-    let out:Vec<rakt.spatial.Point> = Vec.with_capacity(v.len())
-    for y in 0..s.tall { for x in 0..s.wide {
+    let out = v.clone()
+    if smooths(s,v,reach,same) { smooth_band(s,v,reach,same,0,mut out) }
+    out
+}
+/// The same on every core, with exactly the same result.
+pub fn smooth_shared(s:Shot,v:Vec<rakt.spatial.Point>,reach:u64,same:f64,mut out:Vec<rakt.spatial.Point>) -> bool needs { std.tasks.Tasks } {
+    if !smooths(s,v,reach,same) { return false }
+    fit(mut out,v.len(),rakt.spatial.v(0.0,0.0,0.0))
+    std.tasks.par_for_chunks_mut(mut out,s.wide*ROWS) { i, part => smooth_band(s,v,reach,same,i*ROWS,mut part) }
+    true
+}
+priv fn smooths(s:Shot,v:Vec<rakt.spatial.Point>,reach:u64,same:f64) -> bool { sound(s) && v.len() == s.depth.len() && reach > 0 && reach <= 8 && same < 1.0 }
+priv fn smooth_band(s:Shot,v:Vec<rakt.spatial.Point>,reach:u64,same:f64,first:u64,mut out:[rakt.spatial.Point]) {
+    let l = lens(s)
+    for y in first..first+out.len()/s.wide { for x in 0..s.wide {
         let i = y*s.wide+x
         let z = s.depth[i]
-        if z <= 0.0 { out.push(v[i]); continue }
-        let p = place(s,x.to_f64()+0.5,y.to_f64()+0.5,z)
+        out[i-first*s.wide] = v[i]
+        if z <= 0.0 { continue }
+        // How far the surface is from the eye, along its own direction.
+        let n = s.out[i]
+        let f = rakt.spatial.dot(l.f,n)
+        let gx = rakt.spatial.dot(l.x,n)
+        let gy = rakt.spatial.dot(l.y,n)
+        let own = (f+gx*((x.to_f64()+0.5)*l.kx-1.0)+gy*((y.to_f64()+0.5)*l.ky-1.0))*z
         let sum = rakt.spatial.v(0.0,0.0,0.0)
         let total = 0.0
-        for b in (if y > reach { y-reach } else { 0 })..std.num.min<u64>(y+reach+1,s.tall) { for a in (if x > reach { x-reach } else { 0 })..std.num.min<u64>(x+reach+1,s.wide) {
-            let j = b*s.wide+a
-            if s.depth[j] <= 0.0 { continue }
-            let c = rakt.spatial.dot(s.out[i],s.out[j])
-            if c < same { continue }
-            let off = std.f64.abs(rakt.spatial.dot(rakt.spatial.minus(place(s,a.to_f64()+0.5,b.to_f64()+0.5,s.depth[j]),p),s.out[i]))
-            let w = std.f64.max(1.0-off/(z*0.02),0.0)*((c-same)/(1.0-same)+0.01)
-            sum = rakt.motion.plus(sum,rakt.motion.scale(v[j],w))
-            total += w
-        } }
-        out.push(if total > 0.0 { rakt.motion.scale(sum,1.0/total) } else { v[i] })
+        for b in (if y > reach { y-reach } else { 0 })..std.num.min<u64>(y+reach+1,s.tall) {
+            let line = f+gy*((b.to_f64()+0.5)*l.ky-1.0)
+            for a in (if x > reach { x-reach } else { 0 })..std.num.min<u64>(x+reach+1,s.wide) {
+                let j = b*s.wide+a
+                let d = s.depth[j]
+                if d <= 0.0 { continue }
+                let c = rakt.spatial.dot(n,s.out[j])
+                if c < same { continue }
+                let off = std.f64.abs((line+gx*((a.to_f64()+0.5)*l.kx-1.0))*d-own)
+                let w = std.f64.max(1.0-off/(z*0.02),0.0)*((c-same)/(1.0-same)+0.01)
+                sum = rakt.motion.plus(sum,rakt.motion.scale(v[j],w))
+                total += w
+            }
+        }
+        if total > 0.0 { out[i-first*s.wide] = rakt.motion.scale(sum,1.0/total) }
     } }
-    out
 }
 
 /// Results of earlier frames, found again after the view moved.
-pub struct Past { eye:Option<rakt.lamps.Eye> = .None, wide:u64 = 0, tall:u64 = 0, depth:Vec<f64> = [], value:Vec<rakt.spatial.Point> = [], count:Vec<f64> = [], pub kept:u64 = 0 }
+@derive(Copy)
+priv struct Was { value:rakt.spatial.Point, depth:f64, count:f64 }
+pub struct Past { eye:Option<rakt.lamps.Eye> = .None, wide:u64 = 0, tall:u64 = 0, now:Vec<Was> = [], old:Vec<Was> = [], pub kept:u64 = 0 }
 pub fn past() -> Past { .{} }
-pub fn past_bytes(p:Past) -> u64 { p.depth.len()*8+p.value.len()*24+p.count.len()*8 }
+pub fn past_bytes(p:Past) -> u64 { (p.now.len()+p.old.len())*40 }
 /// Blend a noisy result into the past. An old value that no longer fits what
 /// its neighbours show now is pulled towards them, so nothing drags behind.
 pub fn settle(mut p:Past,s:Shot,v:Vec<rakt.spatial.Point>,most:f64) {
     if !sound(s) || v.len() != s.depth.len() { return }
-    let n = v.len()
-    let next:Vec<rakt.spatial.Point> = Vec.with_capacity(n)
-    let counts:Vec<f64> = Vec.with_capacity(n)
-    p.kept = 0
-    for y in 0..s.tall { for x in 0..s.wide {
+    let out = turn(mut p,v.len())
+    let kept = settle_band(p,s,v,most,0,mut out)
+    close(mut p,s,move out,kept)
+}
+/// The same on every core, with exactly the same result.
+pub fn settle_shared(mut p:Past,s:Shot,v:Vec<rakt.spatial.Point>,most:f64) -> bool needs { std.tasks.Tasks } {
+    if !sound(s) || v.len() != s.depth.len() { return false }
+    let out = turn(mut p,v.len())
+    let kept = std.sync.Atomic<u64>.new(0)
+    std.tasks.par_for_chunks_mut(mut out,s.wide*ROWS) { i, part => let _ = kept.fetch_add(settle_band(p,s,v,most,i*ROWS,mut part),.Relaxed) }
+    close(mut p,s,move out,kept.load(.Acquire))
+    true
+}
+priv fn turn(mut p:Past,n:u64) -> Vec<Was> { std.mem.swap(mut p.now,mut p.old); let out = std.mem.replace(mut p.now,[]); fit(mut out,n,Was {value:.{x:0.0,y:0.0,z:0.0},depth:0.0,count:0.0}); out }
+priv fn close(mut p:Past,s:Shot,move out:Vec<Was>,kept:u64) { p.now = move out; p.kept = kept; p.wide = s.wide; p.tall = s.tall; p.eye = .Some(s.eye) }
+priv fn settle_band(p:Past,s:Shot,v:Vec<rakt.spatial.Point>,most:f64,first:u64,mut out:[Was]) -> u64 {
+    let l = lens(s)
+    let kept = 0u64
+    for y in first..first+out.len()/s.wide { for x in 0..s.wide {
         let i = y*s.wide+x
         let old = rakt.spatial.v(0.0,0.0,0.0)
         let weight = 0.0
         let age = 0.0
         if s.depth[i] > 0.0 && p.wide == s.wide && p.tall == s.tall { if p.eye is .Some(e) {
-            let q = place(s,x.to_f64()+0.5,y.to_f64()+0.5,s.depth[i])
+            let q = rakt.motion.plus(s.eye.eye,rakt.motion.scale(ray(l,x.to_f64()+0.5,y.to_f64()+0.5),s.depth[i]))
             if seen(e,s.wide,s.tall,q) is .Some(k) {
                 let a = std.f64.floor(k.0-0.5)
                 let b = std.f64.floor(k.1-0.5)
@@ -151,18 +214,19 @@ pub fn settle(mut p:Past,s:Shot,v:Vec<rakt.spatial.Point>,most:f64) {
                     let w = b+(c>>1).to_f64()
                     if u < 0.0 || w < 0.0 || u >= s.wide.to_f64() || w >= s.tall.to_f64() { continue }
                     let j = w.to_u64()*s.wide+u.to_u64()
-                    if p.depth[j] <= 0.0 || std.f64.abs(p.depth[j]-k.2) > k.2*0.02 { continue }
+                    let was = p.old[j]
+                    if was.depth <= 0.0 || std.f64.abs(was.depth-k.2) > k.2*0.02 { continue }
                     let g = (if c&1 == 0 { 1.0-(k.0-0.5-a) } else { k.0-0.5-a })*(if c&2 == 0 { 1.0-(k.1-0.5-b) } else { k.1-0.5-b })
-                    old = rakt.motion.plus(old,rakt.motion.scale(p.value[j],g))
-                    age += p.count[j]*g
+                    old = rakt.motion.plus(old,rakt.motion.scale(was.value,g))
+                    age += was.count*g
                     weight += g
                 }
             }
         } }
-        if weight < 0.3 { next.push(v[i]); counts.push(1.0); continue }
+        if weight < 0.3 { out[i-first*s.wide] = .{value:v[i],depth:s.depth[i],count:1.0}; continue }
         old = rakt.motion.scale(old,1.0/weight)
         age /= weight
-        p.kept += 1
+        kept += 1
         // Mean and spread of the neighbours now.
         let m = [0.0f64,0.0,0.0]
         let d = [0.0f64,0.0,0.0]
@@ -183,17 +247,13 @@ pub fn settle(mut p:Past,s:Shot,v:Vec<rakt.spatial.Point>,most:f64) {
             let k = std.num.clamp<f64>(o[c],m[c]-r,m[c]+r)
             o[c] = k+(now[c]-k)*fresh
         }
-        next.push(rakt.spatial.v(o[0],o[1],o[2]))
-        counts.push(std.f64.min(age+1.0,most))
+        out[i-first*s.wide] = .{value:rakt.spatial.v(o[0],o[1],o[2]),depth:s.depth[i],count:std.f64.min(age+1.0,most)}
     } }
-    p.value = move next
-    p.count = move counts
-    p.depth = s.depth.clone()
-    p.wide = s.wide
-    p.tall = s.tall
-    p.eye = .Some(s.eye)
+    kept
 }
-pub fn value(p:Past) -> Vec<rakt.spatial.Point> { p.value.clone() }
+pub fn value(p:Past) -> Vec<rakt.spatial.Point> { let out:Vec<rakt.spatial.Point> = Vec.with_capacity(p.now.len()); for q in p.now { out.push(q.value) }; out }
+/// One pixel of `value`.
+pub fn value_at(p:Past,i:u64) -> rakt.spatial.Point { p.now[i].value }
 
 /// Follow a ray over the screen. Returns the light where it meets something
 /// and how sure that is: less near the edges of the screen. `None` when it
@@ -329,9 +389,30 @@ pub struct Tally { pub rays:u64 = 0, pub screen:u64 = 0, pub probe:u64 = 0 }
 /// screen cannot.
 pub fn reflect(s:Shot,rough:[f64],q:Probe,most:f64,steps:u64,frame:u64,mut t:Tally) -> Vec<rakt.spatial.Point> {
     let out = Vec.filled<rakt.spatial.Point>(s.wide*s.tall,.{x:0.0,y:0.0,z:0.0})
-    if !sound(s) || rough.len() != s.depth.len() { return out }
-    for y in 0..s.tall { for x in 0..s.wide {
+    if sound(s) && rough.len() == s.depth.len() { let k = mirror_band(s,rough,q,most,steps,frame,0,mut out); t.rays += k.rays; t.screen += k.screen; t.probe += k.probe }
+    out
+}
+/// The same on every core, with exactly the same result.
+pub fn reflect_shared(s:Shot,rough:[f64],q:Probe,most:f64,steps:u64,frame:u64,mut t:Tally,mut out:Vec<rakt.spatial.Point>) -> bool needs { std.tasks.Tasks } {
+    if !sound(s) || rough.len() != s.depth.len() { return false }
+    fit(mut out,s.depth.len(),rakt.spatial.v(0.0,0.0,0.0))
+    let rays = std.sync.Atomic<u64>.new(0)
+    let screen = std.sync.Atomic<u64>.new(0)
+    std.tasks.par_for_chunks_mut(mut out,s.wide*ROWS) { i, part =>
+        let k = mirror_band(s,rough,q,most,steps,frame,i*ROWS,mut part)
+        let _ = rays.fetch_add(k.rays,.Relaxed)
+        let _ = screen.fetch_add(k.screen,.Relaxed)
+    }
+    t.rays += rays.load(.Acquire)
+    t.screen += screen.load(.Acquire)
+    t.probe += rays.load(.Acquire)-screen.load(.Acquire)
+    true
+}
+priv fn mirror_band(s:Shot,rough:[f64],q:Probe,most:f64,steps:u64,frame:u64,first:u64,mut out:[rakt.spatial.Point]) -> Tally {
+    let t = Tally {}
+    for y in first..first+out.len()/s.wide { for x in 0..s.wide {
         let i = y*s.wide+x
+        out[i-first*s.wide] = .{x:0.0,y:0.0,z:0.0}
         if s.depth[i] <= 0.0 || rough[i] < 0.0 { continue }
         let p = place(s,x.to_f64()+0.5,y.to_f64()+0.5,s.depth[i])
         let v = unit(rakt.spatial.minus(s.eye.eye,p))
@@ -344,7 +425,7 @@ pub fn reflect(s:Shot,rough:[f64],q:Probe,most:f64,steps:u64,frame:u64,mut t:Tal
         let left = 1.0
         if follow(s,from,d,most,steps,shift(x+11,y+3,frame)) is .Some(k) { sum = rakt.motion.scale(k.0,k.1); left = 1.0-k.1; t.screen += 1 } else { t.probe += 1 }
         if left > 0.0 { sum = rakt.motion.plus(sum,rakt.motion.scale(around(q,from,d,rough[i]*0.35),left)) }
-        out[i] = sum
+        out[i-first*s.wide] = sum
     } }
-    out
+    t
 }

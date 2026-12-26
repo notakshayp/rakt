@@ -41,7 +41,7 @@ blood run mistcheck.main --release
 | Light left 4 frames after the lamp goes out | 2.0% |
 | Light left after 12 frames | 1.0% |
 | Light in a closed room beside the sunlit one | 0 |
-| Filling all boxes, p95 | 80 ms |
+| Filling all boxes, p95 | 43 ms, or 12 ms [on every core](frame-crew.md#share-the-picture-systems) |
 
 | Clouds, against 800 steps a ray | Result |
 | --- | ---: |

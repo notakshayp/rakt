@@ -50,7 +50,7 @@ const ONE:u64 = 8*8*3+12*12*2
 @derive(Copy)
 priv struct Probe { cell:[i32;3], shift:rakt.spatial.Point, state:u8, age:u32, stir:u32, seen:u64, moved:bool = false }
 /// Settings and state of a grid. `step` is the distance between probes.
-pub struct Grid { pub nx:u64, pub ny:u64, pub nz:u64, pub step:f64, base:[i64;3], probes:Vec<Probe>, data:Vec<f32>, frame:u64 = 0, next:u64 = 0, reach:f64, made:[u64;3] }
+pub struct Grid { pub nx:u64, pub ny:u64, pub nz:u64, pub step:f64, base:[i64;3], probes:Vec<Probe>, data:Vec<f32>, frame:u64 = 0, next:u64 = 0, reach:f64, made:[u64;3], queue:Vec<(u64,u64)> = [], next_state:Vec<Fresh> = [] }
 /// Do the probes still fit the size?
 priv fn whole(g:Grid) -> bool { g.nx == g.made[0] && g.ny == g.made[1] && g.nz == g.made[2] && g.step > 0.0 }
 @derive(Copy,std.Json)
@@ -63,7 +63,7 @@ pub fn grid(nx:u64,ny:u64,nz:u64,step:f64,middle:rakt.spatial.Point) -> Option<G
     let _ = follow(mut g,middle)
     .Some(move g)
 }
-pub fn bytes(g:Grid) -> u64 { g.data.len()*4+g.probes.len()*64 }
+pub fn bytes(g:Grid) -> u64 { g.data.len()*4+g.probes.len()*64+g.queue.cap()*16+g.next_state.cap()*(ONE*4+80) }
 priv fn wrap(i:i64,n:u64) -> u64 { let m = i%n.to_i64(); (if m < 0 { m+n.to_i64() } else { m }).to_u64() }
 priv fn slot(g:Grid,i:i64,j:i64,k:i64) -> u64 { (wrap(k,g.nz)*g.ny+wrap(j,g.ny))*g.nx+wrap(i,g.nx) }
 /// Move the grid so that `middle` is in it. Probes that stay keep their light.
@@ -90,7 +90,10 @@ priv fn stand(g:Grid,p:Probe) -> rakt.spatial.Point { rakt.spatial.v(p.cell[0].t
 /// Direction to a place on a flat square and back.
 priv fn flat(d:rakt.spatial.Point) -> (f64,f64) { let s = std.f64.abs(d.x)+std.f64.abs(d.y)+std.f64.abs(d.z); let x = d.x/s; let y = d.y/s; if d.z < 0.0 { ((1.0-std.f64.abs(y))*(if x < 0.0 { -1.0 } else { 1.0 }),(1.0-std.f64.abs(x))*(if y < 0.0 { -1.0 } else { 1.0 })) } else { (x,y) } }
 priv fn round(x:f64,y:f64) -> rakt.spatial.Point { let z = 1.0-std.f64.abs(x)-std.f64.abs(y); let u = x; let v = y; if z < 0.0 { u = (1.0-std.f64.abs(y))*(if x < 0.0 { -1.0 } else { 1.0 }); v = (1.0-std.f64.abs(x))*(if y < 0.0 { -1.0 } else { 1.0 }) }; let s = 1.0/std.f64.sqrt(u*u+v*v+z*z); rakt.spatial.v(u*s,v*s,z*s) }
-priv fn fetch(g:Grid,at:u64,n:u64,parts:u64,d:rakt.spatial.Point) -> [f64;3] {
+/// The four texels around a direction and how much each counts.
+@derive(Copy)
+priv struct Four { at:[u64;4], w:[f64;4] }
+priv fn four(n:u64,d:rakt.spatial.Point) -> Four {
     let (x,y) = flat(d)
     let u = (x*0.5+0.5)*n.to_f64()-0.5
     let v = (y*0.5+0.5)*n.to_f64()-0.5
@@ -98,7 +101,7 @@ priv fn fetch(g:Grid,at:u64,n:u64,parts:u64,d:rakt.spatial.Point) -> [f64;3] {
     let j = std.f64.floor(v).to_i64()
     let a = u-std.f64.floor(u)
     let b = v-std.f64.floor(v)
-    let out = [0.0f64,0.0,0.0]
+    let out = Four {at:[0;4],w:[0.0;4]}
     let m = n.to_i64()
     for q in 0u64..4 {
         let s = i+(q&1).to_i64()
@@ -106,11 +109,18 @@ priv fn fetch(g:Grid,at:u64,n:u64,parts:u64,d:rakt.spatial.Point) -> [f64;3] {
         // Past an edge the square folds over.
         if s < 0 || s >= m { s = if s < 0 { 0 } else { m-1 }; t = m-1-t }
         if t < 0 || t >= m { t = if t < 0 { 0 } else { m-1 }; s = m-1-s }
-        let w = (if q&1 == 0 { 1.0-a } else { a })*(if q&2 == 0 { 1.0-b } else { b })
-        let k = at+(t.to_u64()*n+s.to_u64())*parts
-        for c in 0..parts { out[c] += g.data[k+c].to_f64()*w }
+        out.w[q] = (if q&1 == 0 { 1.0-a } else { a })*(if q&2 == 0 { 1.0-b } else { b })
+        out.at[q] = t.to_u64()*n+s.to_u64()
     }
     out
+}
+priv fn near_far(g:Grid,i:u64,d:rakt.spatial.Point) -> (f64,f64) {
+    let f = four(DEEP,d)
+    let base = i*ONE+SIDE*SIDE*3
+    let a = 0.0
+    let b = 0.0
+    for q in 0u64..4 { let k = base+f.at[q]*2; a += g.data[k].to_f64()*f.w[q]; b += g.data[k+1].to_f64()*f.w[q] }
+    (a,b)
 }
 
 /// Bounced light on a surface, over pi: multiply it with the ink. The second
@@ -134,6 +144,8 @@ pub fn light(g:Grid,p:rakt.spatial.Point,out:rakt.spatial.Point) -> (rakt.spatia
         cell[a] = std.num.clamp<i64>(cell[a],g.base[a],g.base[a]+count[a]-2)
         f[a] = std.num.clamp<f64>(f[a]-cell[a].to_f64(),0.0,1.0)
     }
+    // Every probe is asked for the same direction.
+    let toward = four(SIDE,out)
     for c in 0u64..8 {
         let s = slot(g,cell[0]+(c&1).to_i64(),cell[1]+((c>>1)&1).to_i64(),cell[2]+(c>>2).to_i64())
         let b = g.probes[s]
@@ -152,10 +164,11 @@ pub fn light(g:Grid,p:rakt.spatial.Point,out:rakt.spatial.Point) -> (rakt.spatia
             w *= std.f64.min(side*4.0,1.0)*(0.25+0.75*side)
             // How likely can the probe see the place? A probe outside a corner
             // sees near and far at once, so doubt has an upper limit.
-            let m = fetch(g,s*ONE+SIDE*SIDE*3,DEEP,2,rakt.motion.scale(to,1.0/far))
-            if far > m[0] { let spread = std.num.clamp<f64>(m[1]-m[0]*m[0],0.003*g.step*g.step,0.012*g.step*g.step); let d = far-m[0]; let see = spread/(spread+d*d); doubt = see < (if b.moved { 0.6 } else { 0.2 }); w *= see*see*see }
+            let m = near_far(g,s,rakt.motion.scale(to,1.0/far))
+            if far > m.0 { let spread = std.num.clamp<f64>(m.1-m.0*m.0,0.003*g.step*g.step,0.012*g.step*g.step); let d = far-m.0; let see = spread/(spread+d*d); doubt = see < (if b.moved { 0.6 } else { 0.2 }); w *= see*see*see }
         }
-        let l = fetch(g,s*ONE,SIDE,3,out)
+        let l = [0.0f64,0.0,0.0]
+        for q in 0u64..4 { let k = s*ONE+toward.at[q]*3; for e in 0u64..3 { l[e] += g.data[k+e].to_f64()*toward.w[q] } }
         // Doubtful probes, above all those that stood in a wall and had to
         // step out on one of its sides, help only where there is no better one.
         if doubt { spare = rakt.motion.plus(spare,rakt.motion.scale(rakt.spatial.v(l[0],l[1],l[2]),w)); little += w; continue }
@@ -178,8 +191,8 @@ pub fn changed(mut g:Grid,place:rakt.spatial.Point,radius:f64) -> u64 {
         let far = std.f64.sqrt(rakt.spatial.dot(to,to))
         if far < radius+g.step*1.5 { let _ = mark(mut g,i,14,true); n += 1; continue }
         if q.state != 1 || q.age == 0 { continue }
-        let m = fetch(g,i*ONE+SIDE*SIDE*3,DEEP,2,rakt.motion.scale(to,1.0/far))
-        if m[0] >= std.f64.min(far-radius,g.reach*0.8) { let _ = mark(mut g,i,14,false); n += 1 }
+        let m = near_far(g,i,rakt.motion.scale(to,1.0/far))
+        if m.0 >= std.f64.min(far-radius,g.reach*0.8) { let _ = mark(mut g,i,14,false); n += 1 }
     }
     n
 }
@@ -206,38 +219,147 @@ priv fn spread(i:u64,n:u64,turn:[f64;3]) -> rakt.spatial.Point {
 const RAYS:u64 = 128
 @derive(Copy)
 priv struct Ray { way:rakt.spatial.Point, glow:rakt.spatial.Point, far:f64 }
+/// All rays of one probe, side by side so that four can be added at a time.
+priv struct Seen { x:[f64;128], y:[f64;128], z:[f64;128], r:[f64;128], g:[f64;128], b:[f64;128], far:[f64;128] }
+/// What a probe becomes. Neighbours always work in different groups, like the
+/// colors of a chessboard. A group is stored before the next one starts, so
+/// light spreads quickly, and the order of the work within a group changes
+/// nothing.
+@derive(Copy)
+priv struct Fresh { at:u64, probe:Probe, rays:u64, lit:bool, data:[f32;480] }
+
+/// Even directions before they are turned.
+priv fn evenly() -> [rakt.spatial.Point;128] { let out = [rakt.spatial.Point {x:0.0,y:0.0,z:0.0};128]; for i in 0..RAYS { out[i] = spread(i,RAYS,[0.0,1.0,0.0]) }; out }
+/// The same turn that `spread` gives, as sines and cosines.
+priv fn leaning(turn:[f64;3]) -> [f64;6] { let a = turn[0]*6.283185307179586; let c = turn[2]*6.283185307179586; let k = turn[1]*2.0-1.0; [std.f64.cos(a),std.f64.sin(a),k,std.f64.sqrt(std.f64.max(1.0-k*k,0.0)),std.f64.cos(c),std.f64.sin(c)] }
+priv fn way(p:rakt.spatial.Point,t:[f64;6]) -> rakt.spatial.Point {
+    let x = p.x*t[0]-p.y*t[1]
+    let y = p.y*t[0]+p.x*t[1]
+    let u = x*t[2]+p.z*t[3]
+    rakt.spatial.v(u*t[4]-y*t[5],u*t[5]+y*t[4],p.z*t[2]-x*t[3])
+}
+/// Light from all rays on a surface that faces `d`. Returns the sum of the
+/// cosines.
+priv fn gather(s:Seen,d:rakt.spatial.Point,mut sum:[f64;3]) -> f64 {
+    let none = std.simd.f64x4.splat(0.0)
+    let dx = std.simd.f64x4.splat(d.x)
+    let dy = std.simd.f64x4.splat(d.y)
+    let dz = std.simd.f64x4.splat(d.z)
+    let r = none
+    let g = none
+    let b = none
+    let t = none
+    for i in 0u64..32 {
+        let k = i*4
+        let c = std.simd.f64x4.max(std.simd.f64x4.fma(std.simd.f64x4.load_slice(s.z,k),dz,std.simd.f64x4.fma(std.simd.f64x4.load_slice(s.y,k),dy,std.simd.f64x4.mul(std.simd.f64x4.load_slice(s.x,k),dx))),none)
+        r = std.simd.f64x4.fma(std.simd.f64x4.load_slice(s.r,k),c,r)
+        g = std.simd.f64x4.fma(std.simd.f64x4.load_slice(s.g,k),c,g)
+        b = std.simd.f64x4.fma(std.simd.f64x4.load_slice(s.b,k),c,b)
+        t = std.simd.f64x4.add(t,c)
+    }
+    sum[0] = std.simd.f64x4.reduce_add(r)
+    sum[1] = std.simd.f64x4.reduce_add(g)
+    sum[2] = std.simd.f64x4.reduce_add(b)
+    std.simd.f64x4.reduce_add(t)
+}
+/// Mean distance and its square around `d`, over a narrow cone.
+priv fn reach(s:Seen,d:rakt.spatial.Point) -> (f64,f64,f64) {
+    let a = 0.0
+    let b = 0.0
+    let total = 0.0
+    let dx = std.simd.f64x4.splat(d.x)
+    let dy = std.simd.f64x4.splat(d.y)
+    let dz = std.simd.f64x4.splat(d.z)
+    let c = [0.0f64;4]
+    for i in 0u64..32 {
+        let k = i*4
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(std.simd.f64x4.load_slice(s.z,k),dz,std.simd.f64x4.fma(std.simd.f64x4.load_slice(s.y,k),dy,std.simd.f64x4.mul(std.simd.f64x4.load_slice(s.x,k),dx))),mut c,0)
+        for q in 0u64..4 { if c[q] <= 0.8 { continue }; let e = c[q]*c[q]; e = e*e; e = e*e; e = e*e; e = e*e; let t = e*c[q]; let f = s.far[k+q]; a += f*t; b += f*f*t; total += t }
+    }
+    (a,b,total)
+}
 
 /// Bring up to `budget` probes up to date. Stirred ones go first, and a
 /// quarter of the budget always walks through all of them.
 pub fn update(mut g:Grid,w:World,s:Sky,lamps:[rakt.lamps.Lamp],budget:u64) -> Work {
     if !whole(g) { return .{} }
+    let out = choose(mut g,budget)
+    let list = std.mem.replace(mut g.next_state,[])
+    let even = evenly()
+    let from = 0u64
+    while from < list.len() {
+        let end = from
+        while end < list.len() && color(list[end].probe) == color(list[from].probe) { end += 1 }
+        for i in from..end { probe(g,w,s,lamps,even,mut list[i]) }
+        store(mut g,list.view_of()[from..end],mut out)
+        from = end
+    }
+    close(mut g,move list,mut out)
+    out
+}
+/// The same on every core, with exactly the same result.
+pub fn update_shared(mut g:Grid,w:World,s:Sky,lamps:[rakt.lamps.Lamp],budget:u64) -> Work needs { std.tasks.Tasks } {
+    if !whole(g) { return .{} }
+    let out = choose(mut g,budget)
+    let list = std.mem.replace(mut g.next_state,[])
+    let even = evenly()
+    let from = 0u64
+    while from < list.len() {
+        let end = from
+        while end < list.len() && color(list[end].probe) == color(list[from].probe) { end += 1 }
+        std.tasks.par_for_chunks_mut(mut list[from..end],1) { _, part => probe(g,w,s,lamps,even,mut part[0]) }
+        store(mut g,list.view_of()[from..end],mut out)
+        from = end
+    }
+    close(mut g,move list,mut out)
+    out
+}
+priv fn choose(mut g:Grid,budget:u64) -> Work {
     g.frame += 1
     let out = Work {}
-    let list:Vec<(u64,u64)> = []
-    for i in 0..g.probes.len() { let q = g.probes[i]; if q.state >= 2 && q.stir == 0 { continue }; if q.stir > 0 { out.stirred += 1; list.push((q.seen,i)) } }
-    list.sort()
-    let first = std.num.min<u64>(list.len(),budget-budget/4)
-    for i in 0..first { probe(mut g,w,s,lamps,list[i].1,mut out) }
+    g.queue.truncate(0)
+    g.next_state.truncate(0)
+    for i in 0..g.probes.len() { let q = g.probes[i]; if q.stir > 0 { out.stirred += 1; g.queue.push((q.seen,i)) } }
+    g.queue.sort()
+    for i in 0..std.num.min<u64>(g.queue.len(),budget-budget/4) { take(mut g,g.queue[i].1) }
     let tried = 0u64
-    while out.updated < budget && tried < g.probes.len() {
+    while g.next_state.len() < budget && tried < g.probes.len() {
         let i = g.next%g.probes.len()
         g.next = (g.next+1)%g.probes.len()
         tried += 1
         if g.probes[i].state >= 2 || g.probes[i].seen == g.frame { continue }
-        probe(mut g,w,s,lamps,i,mut out)
+        take(mut g,i)
     }
-    for q in g.probes { if q.state == 1 { out.awake += 1 } else if q.state == 2 { out.off += 1 } else if q.state == 3 { out.asleep += 1 } }
+    // In a fixed order, one color after the other.
+    g.queue.truncate(0)
+    for i in 0..g.next_state.len() { g.queue.push((color(g.next_state[i].probe),g.next_state[i].at)) }
+    g.queue.sort()
+    for i in 0..g.queue.len() { let at = g.queue[i].1; g.next_state[i].at = at; g.next_state[i].probe = g.probes[at] }
+    out.updated = g.next_state.len()
     out
 }
+priv fn color(p:Probe) -> u64 { (p.cell[0]&1).to_u64()+(p.cell[1]&1).to_u64()*2+(p.cell[2]&1).to_u64()*4 }
+priv fn take(mut g:Grid,i:u64) { g.probes[i].seen = g.frame; g.next_state.push(.{at:i,probe:g.probes[i],rays:0,lit:false,data:[0.0;480]}) }
+priv fn store(mut g:Grid,list:[Fresh],mut out:Work) {
+    for i in 0..list.len() {
+        let at = list[i].at
+        g.probes[at] = list[i].probe
+        out.rays += list[i].rays
+        if list[i].lit { for k in 0..ONE { g.data[at*ONE+k] = list[i].data[k] } }
+    }
+}
+priv fn close(mut g:Grid,move list:Vec<Fresh>,mut out:Work) {
+    g.next_state = move list
+    for q in g.probes { if q.state == 1 { out.awake += 1 } else if q.state == 2 { out.off += 1 } else if q.state == 3 { out.asleep += 1 } }
+}
 
-priv fn probe(mut g:Grid,w:World,s:Sky,lamps:[rakt.lamps.Lamp],i:u64,mut out:Work) {
-    let q = g.probes[i]
-    q.seen = g.frame
-    out.updated += 1
+priv fn probe(g:Grid,w:World,s:Sky,lamps:[rakt.lamps.Lamp],even:[rakt.spatial.Point;128],mut n:Fresh) {
+    let i = n.at
+    let q = n.probe
     let seed = i*31+g.frame*7919
     let turn = [dice(seed),dice(seed+1),dice(seed+2)]
     let p = stand(g,q)
-    let rays = [Ray {way:.{x:0.0,y:0.0,z:0.0},glow:.{x:0.0,y:0.0,z:0.0},far:0.0};128]
+    let rays = Seen {x:[0.0;128],y:[0.0;128],z:[0.0;128],r:[0.0;128],g:[0.0;128],b:[0.0;128],far:[0.0;128]}
     if q.state == 0 {
         // Find a good place first: not in a wall and not against one.
         q.moved = false
@@ -248,7 +370,7 @@ priv fn probe(mut g:Grid,w:World,s:Sky,lamps:[rakt.lamps.Lamp],i:u64,mut out:Wor
             let away = rakt.spatial.v(0.0,0.0,0.0)
             let exit = rakt.spatial.v(0.0,0.0,0.0)
             for k in 0u64..64 { let d = spread(k,64,[0.1,0.7,0.3]); if meet(w,p,d,g.reach*4.0) is .Some(m) { if m.back { backs += 1; if m.far < back_near { back_near = m.far; exit = rakt.motion.scale(d,m.far+g.step*0.15) } } else if m.far < near { near = m.far; away = rakt.motion.scale(d,-(g.step*0.2-m.far)) } } }
-            out.rays += 64
+            n.rays += 64
             let push = if backs > 12 { exit } else if near < g.step*0.2 { away } else { rakt.spatial.v(0.0,0.0,0.0) }
             if push.x == 0.0 && push.y == 0.0 && push.z == 0.0 { q.state = if near >= g.step*1.8 { 3 } else { 1 }; break }
             let to = rakt.motion.plus(q.shift,push)
@@ -258,12 +380,14 @@ priv fn probe(mut g:Grid,w:World,s:Sky,lamps:[rakt.lamps.Lamp],i:u64,mut out:Wor
             p = stand(g,q)
         }
         q.age = 0
-        if q.state != 1 { q.stir = 0; g.probes[i] = q; return }
+        if q.state != 1 { q.stir = 0; n.probe = q; return }
     }
+    let base = i*ONE
+    let lean = leaning(turn)
     for k in 0..RAYS {
-        let d = spread(k,RAYS,turn)
+        let d = way(even[k],lean)
         let r = Ray {way:d,glow:rakt.spatial.v(0.0,0.0,0.0),far:g.reach}
-        out.rays += 1
+        n.rays += 1
         if meet(w,p,d,1000.0) is .Some(m) {
             r.far = if m.back { m.far*0.2 } else { std.f64.min(m.far,g.reach) }
             if !m.back {
@@ -272,38 +396,42 @@ priv fn probe(mut g:Grid,w:World,s:Sky,lamps:[rakt.lamps.Lamp],i:u64,mut out:Wor
                 r.glow = rakt.spatial.v(m.stuff.glow.x+m.stuff.ink.x*sum.x,m.stuff.glow.y+m.stuff.ink.y*sum.y,m.stuff.glow.z+m.stuff.ink.z*sum.z)
             }
         } else { r.glow = above(s,d) }
-        rays[k] = r
+        rays.x[k] = d.x
+        rays.y[k] = d.y
+        rays.z[k] = d.z
+        rays.r[k] = r.glow.x
+        rays.g[k] = r.glow.y
+        rays.b[k] = r.glow.z
+        rays.far[k] = r.far
     }
+    n.lit = true
     // Young probes soon forget what they saw before the first bounces. Calm
     // ones change slowly, which hides the noise of single rays.
     let keep = if q.age == 0 { 0.0 } else if q.stir > 0 { std.f64.min(0.7,q.age.to_f64()/(q.age.to_f64()+1.0)) } else if q.age < 10 { 0.5 } else { std.f64.min(0.95,(q.age-8).to_f64()/(q.age-7).to_f64()) }
-    let base = i*ONE
     let before = 0.0
     let after = 0.0
     for y in 0..SIDE { for x in 0..SIDE {
         let d = round((x.to_f64()+0.5)/SIDE.to_f64()*2.0-1.0,(y.to_f64()+0.5)/SIDE.to_f64()*2.0-1.0)
         let sum = [0.0f64,0.0,0.0]
-        let total = 0.0
-        for k in 0..RAYS { let r = rays[k]; let c = d.x*r.way.x+d.y*r.way.y+d.z*r.way.z; if c <= 0.0 { continue }; sum[0] += r.glow.x*c; sum[1] += r.glow.y*c; sum[2] += r.glow.z*c; total += c }
-        for c in 0u64..3 { let o = base+(y*SIDE+x)*3+c; let old = g.data[o].to_f64(); let v = sum[c]/total; before += old; after += v; g.data[o] = (v+(old-v)*keep).to_f32() }
+        let total = gather(rays,d,mut sum)
+        for c in 0u64..3 { let o = (y*SIDE+x)*3+c; let old = g.data[base+o].to_f64(); let v = sum[c]/total; before += old; after += v; n.data[o] = (v+(old-v)*keep).to_f32() }
     } }
     for y in 0..DEEP { for x in 0..DEEP {
         let d = round((x.to_f64()+0.5)/DEEP.to_f64()*2.0-1.0,(y.to_f64()+0.5)/DEEP.to_f64()*2.0-1.0)
-        let a = 0.0
-        let b = 0.0
-        let total = 0.0
-        for k in 0..RAYS { let r = rays[k]; let c = d.x*r.way.x+d.y*r.way.y+d.z*r.way.z; if c <= 0.8 { continue }; let e = c*c; e = e*e; e = e*e; e = e*e; e = e*e; let t = e*c; a += r.far*t; b += r.far*r.far*t; total += t }
+        let o = SIDE*SIDE*3+(y*DEEP+x)*2
+        let (a,b,total) = reach(rays,d)
+        n.data[o] = g.data[base+o]
+        n.data[o+1] = g.data[base+o+1]
         if total <= 0.0 { continue }
-        let o = base+SIDE*SIDE*3+(y*DEEP+x)*2
-        g.data[o] = (a/total+(g.data[o].to_f64()-a/total)*keep).to_f32()
-        g.data[o+1] = (b/total+(g.data[o+1].to_f64()-b/total)*keep).to_f32()
+        n.data[o] = (a/total+(g.data[base+o].to_f64()-a/total)*keep).to_f32()
+        n.data[o+1] = (b/total+(g.data[base+o+1].to_f64()-b/total)*keep).to_f32()
     } }
     // A large change that nobody announced also stirs the probe.
     let change = std.f64.abs(after-before)/std.f64.max(std.f64.max(after,before),0.0001)
     q.age = std.num.min<u32>(q.age+1,1000)
     if q.stir > 0 { q.stir -= 1 }
     if change > 0.35 && q.stir < 4 && q.age > 1 { q.stir = 4 }
-    g.probes[i] = q
+    n.probe = q
 }
 
 /// The slow way for comparison: light that arrives at a surface, over pi, from

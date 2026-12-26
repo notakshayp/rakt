@@ -10,6 +10,16 @@ pub struct Dot { pub r:f64, pub g:f64, pub b:f64, pub depth:f64, pub move_x:f64 
 /// `react` is 1 for things without true motion, such as sparks.
 pub struct Frame { pub wide:u64, pub tall:u64, pub shift_x:f64, pub shift_y:f64, pub dots:Vec<Dot> }
 
+/// What a pixel keeps: its color with the weight of its past, how bright it
+/// usually is and how much that changes with its motion, and its depth.
+@derive(Copy)
+priv struct Spot { now:[f32;4], usual:[f32;4], depth:f32 }
+/// Where a full column or row falls in the small frame.
+@derive(Copy)
+priv struct Place { at:f64, own:u64, from:u64, end:u64, w:[f64;3] }
+priv const EMPTY:Spot = .{now:[0.0;4],usual:[0.0;4],depth:0.0}
+priv const NOWHERE:Place = .{at:0.0,own:0,from:0,end:0,w:[0.0;3]}
+
 /// The full picture and its past. All room is taken once, for the largest
 /// size, so a change of scale never needs more. Only the input frame may
 /// change shape. Create a new build to resize the output.
@@ -17,12 +27,11 @@ pub struct Build {
     pub wide:u64
     pub tall:u64
     extent:(u64,u64)
-    now:Vec<[f32;4]>
-    old:Vec<[f32;4]>
-    depth:Vec<f32>
-    old_depth:Vec<f32>
-    usual:Vec<[f32;4]>
-    old_usual:Vec<[f32;4]>
+    now:Vec<Spot>
+    old:Vec<Spot>
+    tints:Vec<[f64;3]>
+    columns:Vec<Place>
+    rows:Vec<Place>
     pub frame:u64 = 0
     fresh:bool = true
     pub kept:u64 = 0
@@ -30,15 +39,13 @@ pub struct Build {
 pub fn build(wide:u64,tall:u64) -> Option<Build> {
     if wide < 8 || tall < 8 || wide > 16384 || tall > 16384 { return .None }
     let n = wide*tall
-    .Some(.{wide:wide,tall:tall,extent:(wide,tall),
-        now:Vec.filled<[f32;4]>(n,[0.0;4]),old:Vec.filled<[f32;4]>(n,[0.0;4]),
-        depth:Vec.filled<f32>(n,0.0),old_depth:Vec.filled<f32>(n,0.0),
-        usual:Vec.filled<[f32;4]>(n,[0.0;4]),old_usual:Vec.filled<[f32;4]>(n,[0.0;4])})
+    .Some(.{wide:wide,tall:tall,extent:(wide,tall),now:Vec.filled<Spot>(n,EMPTY),old:Vec.filled<Spot>(n,EMPTY),
+        tints:Vec.filled<[f64;3]>(n,[0.0;3]),columns:Vec.filled<Place>(wide,NOWHERE),rows:Vec.filled<Place>(tall,NOWHERE)})
 }
-pub fn bytes(b:Build) -> u64 { b.now.cap()*32+b.depth.cap()*8+b.usual.cap()*32 }
+pub fn bytes(b:Build) -> u64 { (b.now.cap()+b.old.cap())*36+b.tints.cap()*24+(b.columns.cap()+b.rows.cap())*56 }
 /// Forget the past, for example after a cut.
 pub fn cut(mut b:Build) { b.fresh = true }
-pub fn color(b:Build,i:u64) -> [f64;3] { let c = b.now[i]; [c[0].to_f64(),c[1].to_f64(),c[2].to_f64()] }
+pub fn color(b:Build,i:u64) -> [f64;3] { let c = b.now[i].now; [c[0].to_f64(),c[1].to_f64(),c[2].to_f64()] }
 
 /// Where to look in frame `i`. Smaller frames need more different places.
 pub fn shift(i:u64,wide:u64,full:u64) -> (f64,f64) { let k = full.to_f64()/std.num.max<u64>(wide,1).to_f64(); let n = std.num.clamp<u64>(std.f64.ceil(8.0*k*k).to_u64(),8,64); let j = i%n+1; (part(j,2)-0.5,part(j,3)-0.5) }
@@ -55,51 +62,92 @@ priv fn join(c:[f64;3]) -> [f64;3] { [c[0]+c[1]-c[2],c[0]+c[2],c[0]-c[1]-c[2]] }
 priv fn recall(b:Build,x:f64,y:f64) -> [f64;4] {
     let i = std.f64.floor(x-0.5)
     let j = std.f64.floor(y-0.5)
-    let a = x-0.5-i
-    let c = y-0.5-j
-    let wx = cubic(a)
-    let wy = cubic(c)
-    let sum = [0.0f64,0.0,0.0,0.0]
-    let low = [1.0e9f64,1.0e9,1.0e9]
-    let high = [-1.0e9f64,-1.0e9,-1.0e9]
-    for q in 0u64..4 { for p in 0u64..4 {
-        let u = std.num.clamp<f64>(i+p.to_f64()-1.0,0.0,(b.wide-1).to_f64()).to_u64()
-        let v = std.num.clamp<f64>(j+q.to_f64()-1.0,0.0,(b.tall-1).to_f64()).to_u64()
-        let k = b.old[v*b.wide+u]
-        let w = wx[p]*wy[q]
-        for t in 0u64..4 { sum[t] += k[t].to_f64()*w }
-        if (p == 1 || p == 2) && (q == 1 || q == 2) { for t in 0u64..3 { low[t] = std.f64.min(low[t],k[t].to_f64()); high[t] = std.f64.max(high[t],k[t].to_f64()) } }
-    } }
+    let wx = cubic(x-0.5-i)
+    let wy = cubic(y-0.5-j)
+    let us = [0u64;4]
+    let right = (b.wide-1).to_f64()
+    let last = (b.tall-1).to_f64()
+    for p in 0u64..4 { us[p] = std.num.clamp<f64>(i+p.to_f64()-1.0,0.0,right).to_u64() }
+    let sum = [0.0f64;4]
+    let low = [1.0e9f64;3]
+    let high = [-1.0e9f64;3]
+    for q in 0u64..4 {
+        let row = std.num.clamp<f64>(j+q.to_f64()-1.0,0.0,last).to_u64()*b.wide
+        for p in 0u64..4 {
+            let k = b.old[row+us[p]].now
+            let w = wx[p]*wy[q]
+            for t in 0u64..4 { sum[t] += k[t].to_f64()*w }
+            if (p == 1 || p == 2) && (q == 1 || q == 2) { for t in 0u64..3 { low[t] = std.f64.min(low[t],k[t].to_f64()); high[t] = std.f64.max(high[t],k[t].to_f64()) } }
+        }
+    }
     // Never brighter or darker than the four nearest.
     for t in 0u64..3 { sum[t] = std.num.clamp<f64>(sum[t],low[t],high[t]) }
     sum
 }
 priv fn cubic(t:f64) -> [f64;4] { [t*(-0.5+t*(1.0-0.5*t)),1.0+t*t*(-2.5+1.5*t),t*(0.5+t*(2.0-1.5*t)),t*t*(-0.5+0.5*t)] }
 
-/// Add one small frame. `most` is how many full samples a pixel remembers.
-/// Reject invalid inputs before swapping history so the caller can retry.
-pub fn add(mut b:Build,f:Frame,most:f64) -> bool {
+/// Check a frame and work out what its rows share. Nothing changes when it
+/// is refused, so the caller can retry.
+priv fn ready(mut b:Build,f:Frame,most:f64) -> bool {
     if b.wide != b.extent.0 || b.tall != b.extent.1 { return false }
     if f.wide < 4 || f.tall < 4 || f.wide > b.wide || f.tall > b.tall ||
        f.dots.len() != f.wide*f.tall || !std.f64.is_finite(most) || most < 1.0 ||
        !(std.f64.abs(f.shift_x) <= 0.5 && std.f64.abs(f.shift_y) <= 0.5) { return false }
-    for d in f.dots {
+    for i in 0..f.dots.len() {
+        let d = f.dots[i]
         if !std.f64.is_finite(d.r) || !std.f64.is_finite(d.g) || !std.f64.is_finite(d.b) ||
            d.r < 0.0 || d.g < 0.0 || d.b < 0.0 || !(d.react >= 0.0 && d.react <= 1.0) ||
            !std.f64.is_finite(d.depth) || d.depth < 0.0 ||
            !std.f64.is_finite(d.move_x) || !std.f64.is_finite(d.move_y) { return false }
+        b.tints[i] = split(press([d.r,d.g,d.b]))
     }
-    std.mem.swap(mut b.now,mut b.old)
-    std.mem.swap(mut b.depth,mut b.old_depth)
-    std.mem.swap(mut b.usual,mut b.old_usual)
-    let kx = f.wide.to_f64()/b.wide.to_f64()
-    let ky = f.tall.to_f64()/b.tall.to_f64()
-    b.kept = 0
-    for y in 0..b.tall { for x in 0..b.wide {
-        let px = (x.to_f64()+0.5)*kx
-        let py = (y.to_f64()+0.5)*ky
-        let ci = std.num.clamp<f64>(std.f64.floor(px-f.shift_x),0.0,(f.wide-1).to_f64()).to_u64()
-        let cj = std.num.clamp<f64>(std.f64.floor(py-f.shift_y),0.0,(f.tall-1).to_f64()).to_u64()
+    for x in 0..b.wide { b.columns[x] = fall(x,b.wide,f.wide,f.shift_x) }
+    for y in 0..b.tall { b.rows[y] = fall(y,b.tall,f.tall,f.shift_y) }
+    true
+}
+/// The three nearest dots in one direction, and how much each counts there.
+priv fn fall(i:u64,full:u64,small:u64,shift:f64) -> Place {
+    let k = small.to_f64()/full.to_f64()
+    let at = (i.to_f64()+0.5)*k
+    let own = std.num.clamp<f64>(std.f64.floor(at-shift),0.0,(small-1).to_f64()).to_u64()
+    let from = std.num.max<u64>(own,1)-1
+    let end = std.num.min<u64>(own+2,small)
+    let w = [0.0f64;3]
+    // The distance to where the dot was really taken, in full pixels.
+    for q in from..end { let d = (q.to_f64()+0.5+shift-at)/k; w[q-from] = std.f64.exp(-2.4*d*d) }
+    .{at:at,own:own,from:from,end:end,w:w}
+}
+priv fn turn(mut b:Build) -> Vec<Spot> { std.mem.swap(mut b.now,mut b.old); std.mem.replace(mut b.now,[]) }
+priv fn close(mut b:Build,move done:Vec<Spot>,kept:u64) { b.now = move done; b.kept = kept; b.fresh = false; b.frame += 1 }
+
+/// Add one small frame. `most` is how many full samples a pixel remembers.
+pub fn add(mut b:Build,f:Frame,most:f64) -> bool {
+    if !ready(mut b,f,most) { return false }
+    let out = turn(mut b)
+    let kept = band(b,f,most,0,mut out)
+    close(mut b,move out,kept)
+    true
+}
+/// The same on every core, with exactly the same result.
+pub fn add_shared(mut b:Build,f:Frame,most:f64) -> bool needs { std.tasks.Tasks } {
+    if !ready(mut b,f,most) { return false }
+    let out = turn(mut b)
+    let kept = std.sync.Atomic<u64>.new(0)
+    let size = b.wide*ROWS
+    std.tasks.par_for_chunks_mut(mut out,size) { i, spots => let _ = kept.fetch_add(band(b,f,most,i*ROWS,mut spots),.Relaxed) }
+    close(mut b,move out,kept.load(.Acquire))
+    true
+}
+/// Rows that one core takes at a time.
+priv const ROWS:u64 = 4
+
+/// Work out whole rows from `first` on. Returns how many pixels kept a past.
+priv fn band(b:Build,f:Frame,most:f64,first:u64,mut out:[Spot]) -> u64 {
+    let kept = 0u64
+    for y in first..first+out.len()/b.wide { let row = b.rows[y]; for x in 0..b.wide {
+        let column = b.columns[x]
+        let ci = column.own
+        let cj = row.own
         let sum = [0.0f64,0.0,0.0]
         let total = 0.0
         let near = 0.0
@@ -108,13 +156,10 @@ pub fn add(mut b:Build,f:Frame,most:f64) -> bool {
         let count:f64 = 0.0
         let lead = f.dots[cj*f.wide+ci]
         let react = lead.react
-        for j in std.num.max<u64>(cj,1)-1..std.num.min<u64>(cj+2,f.tall) { for i in std.num.max<u64>(ci,1)-1..std.num.min<u64>(ci+2,f.wide) {
+        for j in row.from..row.end { for i in column.from..column.end {
             let d = f.dots[j*f.wide+i]
-            let c = split(press([d.r,d.g,d.b]))
-            // The distance to where the dot was really taken, in full pixels.
-            let dx = (i.to_f64()+0.5+f.shift_x-px)/kx
-            let dy = (j.to_f64()+0.5+f.shift_y-py)/ky
-            let w = std.f64.exp(-2.4*(dx*dx+dy*dy))
+            let c = b.tints[j*f.wide+i]
+            let w = column.w[i-column.from]*row.w[j-row.from]
             for t in 0u64..3 { sum[t] += c[t]*w; mean[t] += c[t]; square[t] += c[t]*c[t] }
             total += w
             near = std.f64.max(near,w)
@@ -126,8 +171,7 @@ pub fn add(mut b:Build,f:Frame,most:f64) -> bool {
         let own = f.dots[cj*f.wide+ci]
         // On one surface each dot knows its own motion best.
         if own.depth > 0.0 && lead.depth > own.depth*0.92 { lead = own }
-        let i = y*b.wide+x
-        let fresh = if total > 0.0000001 { [sum[0]/total,sum[1]/total,sum[2]/total] } else { split(press([own.r,own.g,own.b])) }
+        let fresh = if total > 0.0000001 { [sum[0]/total,sum[1]/total,sum[2]/total] } else { b.tints[cj*f.wide+ci] }
         let age = 0.0
         let c = fresh
         // Beside the edge of a mover this pixel borrows its motion. It must not
@@ -146,13 +190,13 @@ pub fn add(mut b:Build,f:Frame,most:f64) -> bool {
             // nearer before, or something that moved by itself stood here. A
             // still post in front of far ground is neither.
             let at = std.num.min<u64>(oy.to_u64(),b.tall-1)*b.wide+std.num.min<u64>(ox.to_u64(),b.wide-1)
-            let u = b.old_usual[at]
+            let u = b.old[at].usual
             let far_now = if own.depth > 0.0 { own.depth } else { 1.0e9 }
             let covered = true
             let i0 = std.f64.max(ox-1.0,0.0).to_u64()
             let j0 = std.f64.max(oy-1.0,0.0).to_u64()
-            for q in j0..std.num.min<u64>(j0+3,b.tall) { for p in i0..std.num.min<u64>(i0+3,b.wide) { let z = b.old_depth[q*b.wide+p].to_f64(); if z <= 0.0 || z > far_now*0.92 { covered = false } } }
-            let z = b.old_depth[at].to_f64()
+            for q in j0..std.num.min<u64>(j0+3,b.tall) { for p in i0..std.num.min<u64>(i0+3,b.wide) { let z = b.old[q*b.wide+p].depth.to_f64(); if z <= 0.0 || z > far_now*0.92 { covered = false } } }
+            let z = b.old[at].depth.to_f64()
             let mx = (u[2].to_f64()-own.move_x)*b.wide.to_f64()
             let my = (u[3].to_f64()-own.move_y)*b.tall.to_f64()
             if covered || z > 0.0 && z < far_now*0.92 && mx*mx+my*my > 0.64 { age = 0.0 }
@@ -178,19 +222,18 @@ pub fn add(mut b:Build,f:Frame,most:f64) -> bool {
                 // A dot close to this pixel says much, a far one little.
                 let gain = near/(age+near+0.0001)
                 for t in 0u64..3 { c[t] = o[t]+(fresh[t]-o[t])*gain }
-                b.kept += 1
+                kept += 1
             }
         }
-        b.now[i] = [c[0].to_f32(),c[1].to_f32(),c[2].to_f32(),std.f64.min(age+near,if edge { 1.5 } else { most }).to_f32()]
-        b.depth[i] = own.depth.to_f32()
-        b.usual[i] = [usual[0].to_f32(),usual[1].to_f32(),own.move_x.to_f32(),own.move_y.to_f32()]
+        out[(y-first)*b.wide+x] = .{
+            now:[c[0].to_f32(),c[1].to_f32(),c[2].to_f32(),std.f64.min(age+near,if edge { 1.5 } else { most }).to_f32()],
+            usual:[usual[0].to_f32(),usual[1].to_f32(),own.move_x.to_f32(),own.move_y.to_f32()],
+            depth:own.depth.to_f32()}
     } }
-    b.fresh = false
-    b.frame += 1
-    true
+    kept
 }
 /// The light of a finished pixel.
-pub fn shown(b:Build,i:u64) -> [f64;3] { let c = b.now[i]; let v = free(join([c[0].to_f64(),c[1].to_f64(),c[2].to_f64()])); [std.f64.max(v[0],0.0),std.f64.max(v[1],0.0),std.f64.max(v[2],0.0)] }
+pub fn shown(b:Build,i:u64) -> [f64;3] { let c = b.now[i].now; let v = free(join([c[0].to_f64(),c[1].to_f64(),c[2].to_f64()])); [std.f64.max(v[0],0.0),std.f64.max(v[1],0.0),std.f64.max(v[2],0.0)] }
 
 /// Pick the scale from measured graphics time. It drops at once when frames
 /// come late, and rises slowly when there is room.
