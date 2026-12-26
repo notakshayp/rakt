@@ -279,3 +279,18 @@ blood run nodecheck.main --release -- --film
 cd prism-results/nodes
 ffmpeg -framerate 24 -i frame-%d.png -an -c:v libx264 -pix_fmt yuv420p -crf 20 -maxrate 4500k -bufsize 4500k -movflags +faststart surface-graphs.mp4
 ```
+
+## Observed CPU cost
+
+One isolated Linux x86-64 run on an AMD EPYC 9V45 with a four-CPU quota used the release game at `38f04f7`. Each row covers 64 edits and 262,144 CPU samples. All 256 edits reused the existing shader and made zero measured heap allocations. Reproduce with `blood run nodecheck.main --release -- --benchmark` in the exported consumer.
+
+| Recipe | p50 ms | p95 ms | Slowest ms |
+| --- | ---: | ---: | ---: |
+| Brick | 0.3808 | 0.4111 | 0.5142 |
+| Water | 0.6068 | 0.7773 | 1.4765 |
+| Wet leaves | 0.3599 | 0.5477 | 0.9847 |
+| Car paint | 0.5103 | 0.5986 | 0.7619 |
+
+## Limits
+
+This is a CPU editor with an offline preview. The cost of submitting a draw, rasterizing a full-screen material and recompiling a new graph is outside the value-edit measurement. The operation count is an estimate. The four recipes use one editable scalar per instance. The command-line editor previews the first slot and can reload its file. The software Vulkan check validates the generated calculation. Native Metal, D3D12 and physical GPU execution and MacBook Air timing remain unmeasured.
