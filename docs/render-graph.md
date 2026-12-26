@@ -79,7 +79,7 @@ On an Apple silicon desktop run `blood run rakt.bench -- --metal`. The suite pac
 app=Dusk.app/Contents
 mkdir -p "$app/MacOS" "$app/Resources"
 cp dusk/Info.plist "$app"
-cp dusk/dusk.metal "$app/Resources"
+cp graph-cpu/dusk.metal "$app/Resources"
 blood build dusk.main -o "$app/MacOS/dusk"
 codesign --force --sign - Dusk.app
 codesign --verify --strict Dusk.app
