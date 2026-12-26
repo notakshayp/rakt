@@ -40,6 +40,19 @@ The timed route keeps velocities constant and takes a 1/32 second step. This mak
 - Hash the handle ID, local and world positions and light of every row at every tick. All worker counts must match. Separately load both original [Switchyard levels](../examples/consumer/prism/switchyard.json) and match all seven handles and world positions, including the follow camera.
 - Measure wall time with the clock around each update. Report nearest-rank percentiles in nanoseconds. Input construction, the independent calculation, hashing, file I/O and drawing are outside these intervals. Read Blood's per-thread heap and managed-copy counters on the caller and inside each worker. The caller may run part of the work, so keep both observations separate.
 
+### Release result
+
+The target machine is a MacBook Air. These measurements are from an isolated Linux x86-64 run on AMD EPYC 9V45, with 16 GiB of memory, five visible logical CPUs and a quota of four. Blood 0.0.19 built the exported consumer at `d046fad`. Run each worker count separately using the commands above.
+
+| Requested / actual workers | Motion p50 | Motion p95 | Slowest motion | Field p95 | Combined p95 | Process peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 / 1 | 815,466 ns | 1,100,769 ns | 5,844,431 ns | 1,198,456 ns | 2,285,115 ns | 80.91 MiB |
+| 2 / 2 | 652,839 ns | 763,488 ns | 6,384,570 ns | 1,008,630 ns | 1,893,771 ns | 80.91 MiB |
+| 4 / 4 | 464,624 ns | 887,125 ns | 2,945,025 ns | 934,006 ns | 2,411,556 ns | 80.85 MiB |
+| 8 / 5 | 430,803 ns | 838,372 ns | 9,890,765 ns | 1,127,730 ns | 1,740,148 ns | 80.91 MiB |
+
+All four traces agreed. Steady updates reported zero allocations and zero managed copies on the caller and workers. At four workers the combined p95 was 2.412 ms. Five workers had a 9.891 ms motion outlier. Four is the target configuration.
+
 ### Capture the film
 
 ```sh
