@@ -85,9 +85,34 @@ The table reports mean absolute RGB errors from the untimed Linux x86-64 release
 | Aged paint | 0.000275 | 0.1852 | 0.5049 |
 | Salt spray | 0.000300 | 0.2189 | 0.7607 |
 
-The probe also compares 512 eye directions with the same incident light. After eight warm-ups, record 64 calls per feature. Read `costs` for median and 95th-percentile wall time in ns per batch. It includes preparation and the light and background calculation. It excludes map reads and tracing the background. Each feature must change the accumulated light relative to the base, comparing the slab with the sheet. Every case, including the old plain path and two overlays, returned zero heap allocations and zero managed buffer copies.
+Across all 16,240 covered pixels, each untimed run traced 13,722,800 paths. Two Linux release processes produced the same `state` digest, `f063de303dbe67758c0837b8f39ef7524b81762aea9f46c39aec15b830ec6b68`. Reproduce within one build. The comparison across machines uses the error limits because math libraries may round differently.
+
+The probe also compares 512 eye directions with the same incident light. After eight warm-ups, record 64 batches per feature. Read `costs` for median and 95th-percentile wall time in ns per batch. It includes preparation and the light and background calculation. It excludes map reads and tracing the background. Each feature must change the accumulated light relative to the base, comparing the slab with the sheet. Every case, including the old plain path and two overlays, returned zero heap allocations and zero managed buffer copies.
+
+## CPU cost and budget check
+
+MacBook Air measurements are pending. These are the isolated single-threaded results for [8dbc05f](https://github.com/notakshayp/rakt/commit/8dbc05f2262fbe74fc8f7ee3cffdcee003b5e4a7) on Linux x86-64, AMD EPYC 9V45 virtual machine, 16 GiB RAM and a four-core quota. Run `./finish-check` without arguments in the release build above.
+
+| 512 samples | CPU p50 ns | CPU p95 ns |
+| --- | ---: | ---: |
+| Existing plain shade | 27,152 | 69,646 |
+| Base finish | 42,043 | 79,210 |
+| Clear coat | 43,376 | 56,326 |
+| Sheen | 42,374 | 44,237 |
+| Brushed highlight | 50,006 | 62,324 |
+| Thin sheet | 42,184 | 53,010 |
+| Solid slab | 55,424 | 69,385 |
+| Flakes | 43,516 | 63,967 |
+| Glow | 41,963 | 66,241 |
+| Two overlays | 149,347 | 238,282 |
+
+- Keep plain draws on the existing path. Its code and callers are unchanged, with zero extra branches, samples or allocations. Opting into the new base finish took about 55% longer at the median. The two-overlay stack took 5.5 times the plain median. The upper percentiles vary enough that subtracting them would give unreliable individual feature costs.
+- All 20 samples stayed below the 0.02 error budget. The worst mean error was 0.00160429. Every studio-off control exceeded 0.137. The largest white response was 0.987716. The timed run repeated the untimed digest.
+- The tests accepted the exact Economy, Air and Studio limits and rejected an extra layer or read at each level. The most expensive example uses the Air allowance of two overlays. Sampling actual texture files is outside these timings.
 
 ## Watch the second hand
+
+[Watch the 12-second CPU film](evidence/chronometer.mp4) · [Dial and hands](../examples/consumer/finishcheck/watch_dial.blood) · [Camera and lighting](../examples/consumer/finishcheck/watch_light.blood)
 
 | Existing surface shading | Layered finish |
 | --- | --- |
@@ -102,7 +127,9 @@ After building the example, run the following in the exported consumer.
 ```sh
 ./finish-check still
 ./finish-check film
-ffmpeg -framerate 24 -i finish-results/watch-%d.png -an -c:v libx264 -crf 19 -preset medium -pix_fmt yuv420p -movflags +faststart chronometer.mp4
+ffmpeg -threads 1 -framerate 24 -start_number 0 -i finish-results/watch-%d.png -frames:v 288 \
+  -map_metadata -1 -c:v libx264 -preset medium -threads 1 -crf 23 -pix_fmt yuv420p \
+  -movflags +faststart -an chronometer.mp4
 ```
 
 The first command writes `finish-results/plain.png` and `finish-results/finish.png` at four samples per pixel. The Linux x86-64 CPU run printed the following.
@@ -111,11 +138,24 @@ The first command writes `finish-results/plain.png` and `finish-results/finish.p
 frame 144  changed 426695 of 921600 pixels
 ```
 
-The film writes 288 frames at two samples per pixel. To resume a range, use `./finish-check film 144 288` for frames 144 through 287. FFmpeg is optional for encoding the silent 12-second clip. Each frame is rendered offline at 1280 × 720. The studio approximates a window by a patch around the mirror direction and applies a depth blur near the edges. Use the swatches above for numerical comparisons.
+The film writes 288 frames at two samples per pixel. To resume a range, use `./finish-check film 144 288` for frames 144 through 287. An independent run of frame 120 matched the original uncompressed pixel values exactly. FFmpeg is optional for encoding the silent 12-second clip. Each frame is rendered offline at 1280 × 720. The studio approximates a window by a patch around the mirror direction and applies a depth blur near the edges. Use the swatches above for numerical comparisons.
+
+## Integration plan
+
+Keep new file extensions behind the existing glTF validation boundary. A later adapter can combine checked scalar factors with sampled maps as follows. Count the requested reads, including separate UV transforms, before accepting a recipe. Reject unsupported required extensions and name them in diagnostics.
+
+| glTF extension | Proposed mapping and check |
+| --- | --- |
+| `KHR_materials_clearcoat` | Coat strength from red and roughness from green. A separate coat normal needs a separate validated tangent frame before enabling that option. |
+| `KHR_materials_sheen` | Convert the color texture from sRGB. Preserve the roughness channel separately until the model supports a fabric width. |
+| `KHR_materials_anisotropy` | Rotate the tangent and bitangent by the asset angle, decode direction from red and green and scale strength by blue. Check mirrored UV handedness. |
+| `KHR_materials_transmission` and `KHR_materials_ior` | Transmission uses the red channel and a material index of refraction. Preserve coverage separately. |
+| `KHR_materials_volume` | Scale thickness from green into metres. For positive attenuation distance convert each color channel to an absorption coefficient using −log(color) / distance. Check black channels, infinite distances and overflow explicitly. |
+
+For the [shared shader](shared-shaders.md), start from the already sampled inputs. Send only active features and keep plain draws on their existing path. Check the layer count and every buffer length before packing. Check every conversion to single precision before dispatch. Compare all covered pixels, including transmitted offsets and total light under white illumination, with the CPU reference in the same camera. Run the disabled-light control and record separate results for software and physical devices.
 
 ## Limits
 
-- The reference follows one scattering event to a luminous studio or through a parallel pane. It does not simulate multiple bounces in a room, curved solid glass exits, interference, polarization or caustics. Sheen and glitter are bounded artistic approximations. The numerical target applies to the fixed swatches, not arbitrary assets.
+- The reference follows one scattering event to a luminous studio or through a parallel pane. It does not simulate multiple bounces in a room, curved solid glass exits, interference, polarization or caustics. Sheen and glitter are bounded artistic approximations. The numerical target applies only to the fixed swatches.
 - Existing rendering entry points and texture loaders are unchanged. Texture limits count declared reads and cannot audit a game's own sampler. Alter the visual recipe separately from `rakt.surface.Local`.
-- A future glTF adapter can populate coat, sheen, anisotropy, transmission, volume and index fields from their corresponding KHR material extensions after the loader validates them. Packed factors, scales, UV sets and color spaces must be tested against the owner’s mapping rules. The current route accepts an existing sample. It does not claim support for new file extensions.
-- The next graphics step is one [shared calculation](shared-shaders.md) with explicit linear float inputs for each visible layer, checked sizes and device comparisons against these same swatches. There is no graphics backend result, MacBook Air measurement or live frame-rate claim here.
+- The current route accepts an existing sample. The extensions and shared shader described above are future work. There is no graphics backend result, MacBook Air measurement or live frame-rate claim here.
