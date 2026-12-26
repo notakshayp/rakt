@@ -60,6 +60,58 @@ checks their sizes and independently counts the RGB differences. It
 requires at least 20,000 changed pixels and the same count as the game.
 It keeps `ground-fallback.png` and `ground-restored.png` in the run folder.
 
+### Watch the level loss and repair
+
+[Watch Gull Point for twelve seconds](evidence/ground-recovery.mp4)
+
+The camera approaches the path through fully detailed terrain. At
+**4 seconds** the game removes all five height levels. The islands
+simplify, the path smooths out and the fence still touches the ground.
+The camera moves closer and returns. At **8 seconds** the
+game rebuilds the tile and continues past the original viewpoint.
+
+The game draws the terrain, objects, atmosphere and water from each
+new eye position. It uses the same camera for the frames on either
+side of each edit. Before encoding, frames 95 and 192 must match
+`restored.png` byte for byte. Frames 96 and 191 must match
+`fallback.png`. The 288-frame sequence has 252 fresh draws.
+It holds the camera briefly at each edit so the change is easy to see.
+Playback is 24 fps. This offline capture does not measure interactive speed.
+
+All 288 H.264 frames decoded. The source PNG comparisons were exact.
+For the compressed movie, FFmpeg measured structural similarity (SSIM)
+against the corresponding still converted to BT.709 YUV 4:2:0.
+
+| Frame | State | Decoded SSIM |
+| --- | --- | --- |
+| 95 | Original | 0.986515 |
+| 96 | Levels removed | 0.994585 |
+| 191 | Levels still absent | 0.982326 |
+| 192 | Levels rebuilt | 0.993966 |
+
+Use the SDK directory from the reproduction below. The storyboard draws
+nine selected frames for a quicker check. FFmpeg only encodes the movie.
+
+```sh
+(
+set -eu
+cd "$root/after"
+blood test -k 'Gull Point'
+../ground-after --storyboard
+../ground-after --film
+cd prism-results/ground
+cmp frame-95.png restored.png
+cmp frame-96.png fallback.png
+cmp frame-191.png fallback.png
+cmp frame-192.png restored.png
+ffmpeg -framerate 24 -threads 1 -i frame-%d.png -an -c:v libx264 -threads 1 \
+  -vf scale=out_color_matrix=bt709,format=yuv420p -colorspace bt709 \
+  -color_primaries bt709 -color_trc bt709 -crf 17 -maxrate 6500k \
+  -bufsize 9000k -force_key_frames 4,8 -movflags +faststart ground-recovery.mp4
+ffmpeg -v error -xerror -i ground-recovery.mp4 -f null -
+)
+```
+
 ## How the public calls behave
 
 The public fields and signatures stay available. Check the policy before
@@ -148,6 +200,12 @@ failed construction, singleton tiles, the exact 2⁵² boundary, selected
 versus unused mips and repaired values.
 
 ## Compare two revisions
+
+The [measurement revision](https://github.com/notakshayp/rakt/commit/e87c290778f427852a2c731b01ef5894e566ad15)
+precedes the film export. The follow-up adds the moving camera and
+recording path only. The engine and timed loops are unchanged. To match
+the measured program layout, use the measurement revision for the SDK
+export and both builds below.
 
 Use the same shell at the repository root and the temporary path above.
 The old SDK only receives precomputed valid queries through `--work`
