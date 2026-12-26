@@ -1,4 +1,4 @@
-# Vulkan on Linux
+# Linux: Vulkan, windows and sound
 
 [Package](../examples/consumer/vulkan) · [Example](../examples/consumer/vulkancheck/main.blood) · [Check](../bench/vulkan.blood)
 
@@ -11,7 +11,7 @@ The `vulkan` package draws with Vulkan 1.3, shows the result in an X11 window an
 On Ubuntu 24.04:
 
 ```sh
-sudo apt-get install mesa-vulkan-drivers libvulkan-dev libx11-dev glslang-tools vulkan-validationlayers xvfb
+sudo apt-get install mesa-vulkan-drivers libvulkan-dev libx11-dev glslang-tools vulkan-validationlayers xvfb libasound2-dev
 ```
 
 The device needs Vulkan 1.3 with dynamic rendering, the newer barriers and buffer addresses. `blood run vulkan.main` in an exported SDK names the one that would be used.
@@ -27,6 +27,14 @@ The device needs Vulkan 1.3 with dynamic rendering, the newer barriers and buffe
 Every call that can fail returns the name of the Vulkan call and its code. When `lost` is set, drop everything and open the device again.
 
 Raw memory stays inside the package. A game never sees an address that it could misuse, and each write to a buffer checks the end.
+
+## Sound
+
+The `alsa` package plays what [`rakt.speaker`](live-sound.md) prepares.
+
+1. `open` a device. The name `default` stands for what the desktop uses.
+2. Ask `wait` or `space` when it wants more, and `pull` that many frames from the line.
+3. `send` them. After a break it goes on by itself and counts it in `breaks`. When `lost` is set, open the device again.
 
 ## Check it
 
@@ -58,11 +66,20 @@ All these pixels lie on edges. Inside of things none differ.
 
 These times say nothing about graphics hardware.
 
+The **Sound on Linux** row runs `blood run alsacheck.main --release`. It sends two seconds of two tones through the mixer line, limiter and rate change to an ALSA device that writes a file.
+
+| Measured | Result |
+| --- | ---: |
+| Frames sent and written | 95,760 and 95,760 |
+| Numbers that changed on the way | 0 |
+| Left tone, asked for 440 Hz | 440.2 Hz |
+
 ## Limits
 
 - No graphics hardware was tried. Frame percentiles and memory on a named Linux GPU are open.
 - A lost device was not caused, only the way back from it was tried.
-- Wayland works only through its X11 layer. There is no sound yet.
+- Wayland works only through its X11 layer.
+- Sound was sent to a file device, which takes everything at once. No real sound card, delay or break was tried.
 - Shaders are compiled with `glslangValidator` when the program starts.
 - Each frame waits for the device. A game needs several frames in flight.
 - The renderer draws flat colors. Lights, textures and the rest of the picture are not ported.
