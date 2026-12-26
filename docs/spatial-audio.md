@@ -57,8 +57,9 @@ space becomes available in a 1,024-frame ring over 149 reads. It pulls 61, 127 a
 source read and one 400-frame pull per tick. Their WAV bytes, event logs
 and path readings must match. Neither run may clip or starve.
 
-`peak_buffer_bytes` counts allocated source rings, mono path histories
-and the stereo room history, in bytes. It excludes decoder scratch space,
+`peak_buffer_bytes` counts allocated source rings, mono path histories,
+headphone delay lines (512 bytes per queued voice when enabled) and the
+stereo room history, in bytes. It excludes decoder scratch space,
 metadata and the consumer's retained output. `rss_bytes` is the process
 high-water mark at the end of each pass, so it can include earlier work.
 `pull_p95_ns` measures all pulls and copying into the offline take for
