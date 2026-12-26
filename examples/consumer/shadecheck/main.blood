@@ -1,0 +1,80 @@
+namespace shadecheck
+
+@derive(std.Json)
+priv struct Row { name:str, frame:u64, pixels:u64, mean:f64, worst:f64, far:u64, plain:f64, device_ns:u64, cpu_ns:u64 }
+@derive(std.Json)
+priv struct Report { ok:bool, device:str, software:bool, rows:Vec<Row> }
+
+priv fn room(mut d:vulkan.Device,mut p:vulkan.Pen,v:[f64]) -> Result<vulkan.Buffer,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap } {
+    let b = match vulkan.buffer(mut d,mut p,std.num.max<u64>(v.len()*4,4)) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    for i in 0..v.len() { let _ = vulkan.putf(b,i,v[i]) }
+    .Ok(b)
+}
+/// Run a kernel once over all pixels.
+priv fn once(mut d:vulkan.Device,mut p:vulkan.Pen,k:rakt.shade.Kernel,lists:[u64],values:[f64],count:u64) -> Result<u64,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs } {
+    let .Ok(s) = rakt.shade.write(k,.Glsl) else { return .Err(.{call:"write",code:-1}) }
+    let words = vulkan.compile(s,"comp","prism-results/shade/run-${k.name}") ?? return .Err(.{call:"glslang",code:-1})
+    let m = match vulkan.shader(d,mut p,words.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let q = match vulkan.compute(d,mut p,m) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let raw = rakt.shade.pack(k,values) ?? return .Err(.{call:"numbers",code:-1})
+    let n = match vulkan.buffer(mut d,mut p,raw.len()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    for i in 0..raw.len()/4 { let _ = vulkan.put32(n,i,std.bytes.load_u32_le(raw.view_of(),i*4)) }
+    if vulkan.begin(d,mut p) is .Err(e) { return .Err(move e) }
+    let w = vulkan.words()
+    for a in lists { vulkan.add_address(mut w,a) }
+    vulkan.add_address(mut w,n.address)
+    if !vulkan.run(d,mut p,q,w,(count+k.group[0]-1)/k.group[0]) { return .Err(.{call:"dispatch",code:-1}) }
+    let ns = match vulkan.finish(mut d,mut p) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    vulkan.drop_buffer(d,move n)
+    vulkan.drop_pipeline(d,q)
+    vulkan.drop_shader(d,m)
+    .Ok(ns)
+}
+priv fn compare(name:str,frame:u64,want:[f64],b:vulkan.Buffer,ns:u64,cpu:u64) -> Row needs { vulkan.Heap } {
+    let r = Row {name:name.clone(),frame:frame,pixels:want.len(),mean:0.0,worst:0.0,far:0,plain:0.0,device_ns:ns,cpu_ns:cpu}
+    for i in 0..want.len() { let e = std.f64.abs(vulkan.getf(b,i)-want[i]); r.mean += e/want.len().to_f64(); r.worst = std.f64.max(r.worst,e); if e > 0.01 { r.far += 1 }; r.plain += std.f64.abs(1.0-want[i])/want.len().to_f64() }
+    r
+}
+priv fn play(mut p:vulkan.Pen,mut r:Report) -> Result<bool,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    r.device = d.name.clone()
+    r.software = d.kind == 4
+    for t in 0u64..3 {
+        let q = prism.shade_shot(320,180,t) ?? return .Err(.{call:"scene",code:-1})
+        let n = q.open.len()
+        let outs:Vec<f64> = Vec.with_capacity(n*3)
+        for v in q.s.out { outs.push(v.x); outs.push(v.y); outs.push(v.z) }
+        let none = Vec.filled<f64>(n,-7.0)
+        let lists:Vec<vulkan.Buffer> = []
+        for v in [q.s.depth.view_of(),outs.view_of(),none.view_of(),none.view_of()] { match room(mut d,mut p,v) { .Ok(x) => { lists.push(x) }, .Err(e) => { return .Err(move e) } } }
+        let a = rakt.kernels.lens(q.s)
+        for v in [q.s.eye.wide,q.radius,2.0,6.0,t.to_f64()] { a.push(v) }
+        let ns = match once(mut d,mut p,rakt.kernels.openness(),[lists[0].address,lists[1].address,lists[2].address],a.view_of(),n) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+        r.rows.push(compare("contact shadows",t,q.open.view_of(),lists[2],ns,q.cpu_ns))
+        let b = rakt.kernels.lens(q.s)
+        for v in [2.0f64,0.8] { b.push(v) }
+        let ns = match once(mut d,mut p,rakt.kernels.smooth(),[lists[0].address,lists[1].address,lists[2].address,lists[3].address],b.view_of(),n) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+        r.rows.push(compare("smoothed",t,q.calm.view_of(),lists[3],ns,q.cpu_ns))
+        if t == 0 {
+            let got:Vec<f64> = Vec.with_capacity(n)
+            for i in 0..n { got.push(vulkan.getf(lists[3],i)) }
+            let _ = std.sys.Fs.write_atomic("prism-results/shade/device.png",prism.shade_picture(got.view_of(),320,180)) ?? return .Err(.{call:"picture",code:-1})
+            let _ = std.sys.Fs.write_atomic("prism-results/shade/cpu.png",prism.shade_picture(q.calm.view_of(),320,180)) ?? return .Err(.{call:"picture",code:-1})
+        }
+        for x in move lists { vulkan.drop_buffer(d,move x) }
+    }
+    vulkan.shut(move d)
+    .Ok(true)
+}
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    provide { vulkan.Heap,vulkan.Vk } {
+        let _ = std.sys.Fs.make_dir_all("prism-results/shade") ?? return 2
+        let r = Report {ok:false,device:"",software:false,rows:[]}
+        let p = vulkan.pen(262144) ?? return 2
+        if play(mut p,mut r) is .Err(e) { std.sys.Stdio.write_out("{\"ok\":false,\"reason\":\"${e.call} ${e.code}\"}\n") ?? return 3; return 1 }
+        vulkan.drop_pen(move p)
+        r.ok = true
+        std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+        0
+    }
+}

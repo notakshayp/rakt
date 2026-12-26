@@ -1,0 +1,55 @@
+# One source for every graphics language
+
+[Code](../engine/shade.blood) · [Calculations](../engine/kernels.blood) · [Check](../bench/shade.blood)
+
+Metal, Vulkan and Direct3D 12 each want calculations in their own language. `rakt.shade` takes one body and writes all three texts: Metal, GLSL and HLSL.
+
+![Contact shadows of a gallery, from the CPU and from a Vulkan device](evidence/shared-shaders.png)
+
+Left: the CPU reference. Right: the same calculation on a device.
+
+## Write a calculation
+
+A `Kernel` has a name, lists, numbers, a group size and a body. The body names its lists and numbers directly:
+
+```blood
+let k = rakt.shade.Kernel {name:"brighten",
+    lists:[.{name:"dots",of:.Float4},.{name:"lit",of:.Float,written:true}],
+    numbers:[.{name:"count",of:.Uint},.{name:"gain",of:.Float}],group:[64,1,1],
+    body:"void run(uint3 id) { if (id.x < count) lit[id.x] = saturate(dots[id.x].x*gain); }"}
+let text = rakt.shade.write(k,.Metal)
+```
+
+1. Write in the part of C that the three share. Types are `float`, `float2` to `float4`, `uint`, `uint2` to `uint4` and `int`.
+2. Use `mix`, `fract`, `saturate`, `atan2`, `wrap` for a remainder, and `bits_of` and `float_of` to see a number as bits.
+3. An argument that a helper changes is `INOUT(float3) p`.
+4. `pack` turns the numbers of a call into bytes, in order. It refuses what does not fit the type.
+
+`problem` tells what is wrong before any compiler runs. A word that one language lacks or reads in another way is refused for all of them, with what to write instead.
+
+`tongue_of` gives the language of a backend in [`rakt.graph`](render-graph.md). `rakt.kernels` holds the calculations of the engine itself. Each follows its CPU reference line by line, in single precision.
+
+## Check it
+
+```sh
+blood run shadewrite.main
+blood run shadecheck.main --release
+```
+
+The first writes every text to `prism-results/shade`. The second runs contact shadows and their smoothing on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
+
+| Measured in three views of 320 × 180 | Contact shadows | Smoothed |
+| --- | ---: | ---: |
+| Mean difference from the CPU, of 1 | 0.00002 | 0.00001 |
+| Pixels that differ by more than 0.01, of 172,800 | 2 | 0 |
+| Largest difference | 0.11 | 0.007 |
+
+Two pixels lie on a border where single precision picks the neighbour.
+
+## Limits
+
+- Only contact shadows and their smoothing are written this way so far. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
+- The Vulkan device was a software one. No time on graphics hardware is known.
+- The HLSL text compiles with `glslangValidator`. Microsoft's compiler has not seen it, and it has not run.
+- Lists only. Pictures, samplers, counters and shared memory within a group are missing.
+- Drawing still has its own shaders on each system.

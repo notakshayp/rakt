@@ -1,0 +1,161 @@
+namespace rakt.shade
+
+/// One source for each calculation on graphics hardware. The body is written
+/// once, in the part of C that Metal, GLSL and HLSL share, and this wraps it
+/// for each of them. A body holds helper functions and `void run(uint3 id)`.
+/// It names its lists and numbers directly, as in `out_light[i] = strength;`.
+@derive(Copy,Eq,std.Json)
+pub enum Of { Float, Float2, Float4, Uint, Int }
+/// A list of numbers on the device. Only a list that is `written` may change.
+@derive(std.Json)
+pub struct List { pub name:str, pub of:Of, pub written:bool = false }
+/// A number that is the same for the whole call. `Float2` and `Float4` are not
+/// allowed, so every system packs them alike.
+@derive(std.Json)
+pub struct Number { pub name:str, pub of:Of }
+@derive(std.Json)
+pub struct Kernel { pub name:str, pub lists:Vec<List>, pub numbers:Vec<Number> = [], pub group:Vec<u64>, pub body:str }
+/// `Glsl` reaches its lists through addresses, as `vulkan` in the examples
+/// does. All of them come first, then the address of the numbers.
+@derive(Copy,Eq,std.Json)
+pub enum Tongue { Metal, Glsl, Hlsl }
+pub fn tongue_of(b:rakt.graph.Backend) -> Option<Tongue> { match b { .Cpu => .None, .Metal => .Some(.Metal), .Vulkan => .Some(.Glsl), .D3D12 => .Some(.Hlsl) } }
+
+priv fn word(o:Of,t:Tongue) -> str {
+    let g = t == .Glsl
+    match o { .Float => "float".clone(), .Float2 => (if g { "vec2" } else { "float2" }).clone(), .Float4 => (if g { "vec4" } else { "float4" }).clone(), .Uint => "uint".clone(), .Int => "int".clone() }
+}
+/// Bytes of one entry.
+pub fn bytes(o:Of) -> u64 { match o { .Float2 => 8, .Float4 => 16, _ => 4 } }
+
+priv fn letter(c:u8) -> bool { c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 }
+priv fn digit(c:u8) -> bool { c >= 48 && c <= 57 }
+priv fn named(s:str) -> bool {
+    if s.is_empty() || s.len() > 48 || !letter(s.byte(0)) || s.byte(0) == 95 { return false }
+    for i in 0..s.len() { if !letter(s.byte(i)) && !digit(s.byte(i)) { return false } }
+    !s.contains("__") && !s.starts_with("gl_")
+}
+/// Words that one of the three languages lacks or reads in another way, with
+/// what to write instead.
+priv fn banned() -> Vec<(str,str)> {
+    [("vec2","float2"),("vec3","float3"),("vec4","float4"),("mat3","three rows"),("mat4","four rows"),("double","float"),("half","float"),("long","uint"),("mod","wrap"),("lerp","mix"),("frac","fract"),("atan","atan2"),
+     ("inout","INOUT(type)"),("out","INOUT(type)"),("in","a plain argument"),("thread","INOUT(type)"),("device","a list"),("constant","a number"),("buffer","a list"),("uniform","a number"),("static","a number"),("discard","a kernel cannot"),
+     ("texture","a list"),("sampler","a list"),("goto","a loop"),("printf","nothing"),("asm","nothing"),("include","nothing"),("rsqrt","1.0/sqrt"),("ddx","nothing"),("dFdx","nothing"),("asuint","bits_of"),("asfloat","float_of"),
+     ("floatBitsToUint","bits_of"),("uintBitsToFloat","float_of"),("as_type","bits_of"),("groupshared","a list"),("shared","a list"),("sample","another name"),("point","another name"),("line","another name"),("triangle","another name"),
+     ("linear","another name"),("input","another name"),("output","another name"),("kernel","another name"),("vertex","another name"),("fragment","another name"),("register","another name"),("precise","another name"),("common","another name"),("filter","another name"),("active","another name"),("resource","another name"),("patch","another name"),("template","another name"),("union","another name"),("this","another name"),("class","another name"),("namespace","another name"),("operator","another name"),("auto","a type")]
+}
+
+/// `None` when the kernel is sound, else what is wrong with it.
+pub fn problem(k:Kernel) -> Option<str> {
+    if !named(k.name) { return .Some("name") }
+    if k.lists.is_empty() || k.lists.len() > 14 { return .Some("1 to 14 lists") }
+    if k.numbers.len() > 64 { return .Some("at most 64 numbers") }
+    if k.group.len() != 3 || k.group[0] == 0 || k.group[1] == 0 || k.group[2] == 0 || k.group[0] > 256 || k.group[1] > 256 || k.group[2] > 64 || k.group[0]*k.group[1]*k.group[2] > 256 { return .Some("group") }
+    let names:Vec<str> = [k.name.clone()]
+    let written = false
+    for l in k.lists { names.push(l.name.clone()); if l.written { written = true } }
+    if !written { return .Some("a list that is written") }
+    for n in k.numbers { if n.of is .Float2 || n.of is .Float4 { return .Some("number ${n.name}: one value only") }; names.push(n.name.clone()) }
+    let wrong = banned()
+    for i in 0..names.len() {
+        if !named(names[i]) || names[i] == "run" || names[i] == "id" { return .Some("name ${names[i]}") }
+        for q in wrong { if q.0 == names[i] { return .Some("name ${names[i]}") } }
+        for j in 0..i { if names[j] == names[i] { return .Some("name ${names[i]} twice") } }
+    }
+    if k.body.len() > 200000 || !k.body.contains("void run(uint3 id)") { return .Some("void run(uint3 id)") }
+    // Read the body word by word, without its comments.
+    let at = 0u64
+    let n = k.body.len()
+    let deep = 0i64
+    while at < n {
+        let c = k.body.byte(at)
+        if c > 126 || c < 32 && c != 10 && c != 9 { return .Some("plain letters only") }
+        if c == 35 || c == 34 || c == 39 || c == 92 { return .Some("no # or quotes") }
+        if c == 47 && at+1 < n && k.body.byte(at+1) == 47 { while at < n && k.body.byte(at) != 10 { at += 1 }; continue }
+        if c == 47 && at+1 < n && k.body.byte(at+1) == 42 { return .Some("comments with // only") }
+        if c == 123 { deep += 1 }
+        if c == 125 { deep -= 1; if deep < 0 { return .Some("braces") } }
+        if digit(c) { while at < n && (letter(k.body.byte(at)) || digit(k.body.byte(at)) || k.body.byte(at) == 46) { at += 1 }; continue }
+        if letter(c) {
+            let from = at
+            while at < n && (letter(k.body.byte(at)) || digit(k.body.byte(at))) { at += 1 }
+            let w = k.body[from..at]
+            for q in wrong { if q.0 == w { return .Some("$w: use ${q.1}") } }
+            continue
+        }
+        at += 1
+    }
+    if deep != 0 { return .Some("braces") }
+    .None
+}
+
+/// The same small set of names everywhere.
+priv const GLSL:str = "#define float2 vec2\n#define float3 vec3\n#define float4 vec4\n#define int2 ivec2\n#define int3 ivec3\n#define uint2 uvec2\n#define uint3 uvec3\n#define uint4 uvec4\n#define INOUT(t) inout t\n#define saturate(x) clamp(x,0.0,1.0)\n#define atan2(y,x) atan(y,x)\n#define bits_of(x) floatBitsToUint(x)\n#define float_of(x) uintBitsToFloat(x)\n"
+priv const HLSL:str = "#define mix lerp\n#define fract frac\n#define INOUT(t) inout t\n#define bits_of(x) asuint(x)\n#define float_of(x) asfloat(x)\n"
+priv const METAL:str = "#include <metal_stdlib>\nusing namespace metal;\n#define INOUT(t) thread t&\n#define bits_of(x) as_type<uint>(x)\n#define float_of(x) as_type<float>(x)\n"
+priv const WRAP:str = "float wrap(float a,float b) { return a-b*floor(a/b); }\n"
+
+/// The whole text for one language. `Err` names the problem.
+pub fn write(k:Kernel,t:Tongue) -> Result<str,str> {
+    if problem(k) is .Some(e) { return .Err(move e) }
+    let s = ""
+    match t {
+        .Glsl => {
+            s.push("#version 460\n#extension GL_EXT_buffer_reference : require\n#extension GL_EXT_scalar_block_layout : require\n$GLSL")
+            s.push("layout(local_size_x=${k.group[0]},local_size_y=${k.group[1]},local_size_z=${k.group[2]}) in;\n")
+            for l in k.lists { s.push("layout(buffer_reference,scalar) ${if l.written { "" } else { "readonly " }}buffer At_${l.name} { ${word(l.of,t)} at[]; };\n") }
+            if !k.numbers.is_empty() { s.push("layout(buffer_reference,scalar) readonly buffer Numbers {"); for n in k.numbers { s.push(" ${word(n.of,t)} at_${n.name};") }; s.push(" };\n") }
+            s.push("layout(push_constant,scalar) uniform Places {")
+            for l in k.lists { s.push(" At_${l.name} to_${l.name};") }
+            if !k.numbers.is_empty() { s.push(" Numbers to_numbers;") }
+            s.push(" } places;\n")
+            for l in k.lists { s.push("#define ${l.name} places.to_${l.name}.at\n") }
+            for n in k.numbers { s.push("#define ${n.name} places.to_numbers.at_${n.name}\n") }
+            s.push("$WRAP${k.body}\nvoid main() { run(gl_GlobalInvocationID); }\n")
+        }
+        .Hlsl => {
+            s.push(HLSL)
+            let r = 0u64
+            let u = 0u64
+            for l in k.lists { if l.written { s.push("RWStructuredBuffer<${word(l.of,t)}> ${l.name} : register(u$u);\n"); u += 1 } else { s.push("StructuredBuffer<${word(l.of,t)}> ${l.name} : register(t$r);\n"); r += 1 } }
+            if !k.numbers.is_empty() { s.push("cbuffer Numbers : register(b0) {"); for n in k.numbers { s.push(" ${word(n.of,t)} ${n.name};") }; s.push(" };\n") }
+            s.push("$WRAP${k.body}\n[numthreads(${k.group[0]},${k.group[1]},${k.group[2]})]\nvoid main(uint3 id : SV_DispatchThreadID) { run(id); }\n")
+        }
+        .Metal => {
+            // Metal has no global lists. Everything becomes part of a struct,
+            // so helpers reach the lists like everywhere else.
+            s.push(METAL)
+            if !k.numbers.is_empty() { s.push("struct Numbers_${k.name} {"); for n in k.numbers { s.push(" ${word(n.of,t)} at_${n.name};") }; s.push(" };\n") }
+            s.push("struct Of_${k.name} {\n")
+            for l in k.lists { s.push("${if l.written { "" } else { "const " }}device ${word(l.of,t)}* ${l.name};\n") }
+            if !k.numbers.is_empty() { s.push("constant Numbers_${k.name}& to_numbers;\n") }
+            for n in k.numbers { s.push("#define ${n.name} to_numbers.at_${n.name}\n") }
+            s.push("$WRAP${k.body}\n};\n")
+            for n in k.numbers { s.push("#undef ${n.name}\n") }
+            s.push("kernel void ${k.name}(")
+            for i in 0..k.lists.len() { let l = k.lists[i]; s.push("${if l.written { "" } else { "const " }}device ${word(l.of,t)}* a_${l.name} [[buffer($i)]],") }
+            if !k.numbers.is_empty() { s.push("constant Numbers_${k.name}& a_numbers [[buffer(${k.lists.len()})]],") }
+            s.push("uint3 id [[thread_position_in_grid]]) {\n    Of_${k.name} all = {")
+            for i in 0..k.lists.len() { if i > 0 { s.push(",") }; s.push("a_${k.lists[i].name}") }
+            if !k.numbers.is_empty() { s.push(",a_numbers") }
+            s.push("};\n    all.run(id);\n}\n")
+        }
+    }
+    .Ok(move s)
+}
+
+/// The numbers of one call as bytes, in the order of the kernel.
+pub fn pack(k:Kernel,values:[f64]) -> Option<std.bytes.Bytes> {
+    if values.len() != k.numbers.len() { return .None }
+    let b = std.bytes.Bytes.with_capacity(values.len()*4)
+    for i in 0..values.len() {
+        let v = values[i]
+        match k.numbers[i].of {
+            .Float => { if !std.f64.is_finite(v) || std.f64.abs(v) > 3.4e38 { return .None }; b.push_u32_le(std.f32.to_bits(v.to_f32())) }
+            .Uint => { if !(v >= 0.0 && v <= 4294967295.0) || std.f64.floor(v) != v { return .None }; b.push_u32_le(v.to_u32()) }
+            .Int => { if !(v >= -2147483648.0 && v <= 2147483647.0) || std.f64.floor(v) != v { return .None }; b.push_u32_le((v.to_i64()&0xffffffff).to_u32()) }
+            _ => { return .None }
+        }
+    }
+    .Some(move b)
+}
