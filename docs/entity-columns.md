@@ -29,7 +29,7 @@ for n in 1 2 4 8; do BLOOD_THREADS=$n ./snow-check; done
 BLOOD_THREADS=4 ./snow-check still
 ```
 
-Each worker count starts a fresh process. The task pool can provide fewer workers than requested. `./snow-check verify` runs the same checks without a clock. Its `timed` field is false and all timing fields are zero.
+Each requested pool size starts a fresh process. The task pool can be smaller than requested. `./snow-check verify` runs the same checks without a clock. Its `timed` field is false and all timing fields are zero.
 
 ### Check the result
 
@@ -37,21 +37,23 @@ The timed route keeps velocities constant and takes a 1/32 second step. This mak
 
 - On all 132 ticks, check every local position, world position and velocity to the bit. Check the complete ordered list of changed handles, the motion stamp, and every light sample and stamp. The route checks 13,200,000 rows, including 1,886 children per tick.
 - At the first measured tick, deliberately offset the last child's expected world Z by 0.125 m. The same comparison must detect that one difference. It leaves the real trace untouched.
-- Hash the handle ID, local and world positions and light of every row at every tick. All worker counts must match. Separately load both original [Switchyard levels](../examples/consumer/prism/switchyard.json) and match all seven handles and world positions, including the follow camera.
+- Hash the handle ID, local and world positions and light of every row at every tick. The traces must agree across all pool sizes. Separately load both original [Switchyard levels](../examples/consumer/prism/switchyard.json) and match all seven handles and world positions, including the follow camera.
 - Measure wall time with the clock around each update. Report nearest-rank percentiles in nanoseconds. Input construction, the independent calculation, hashing, file I/O and drawing are outside these intervals. Read Blood's per-thread heap and managed-copy counters on the caller and inside each worker. The caller may run part of the work, so keep both observations separate.
 
 ### Release result
 
-The target machine is a MacBook Air. These measurements are from an isolated Linux x86-64 run on AMD EPYC 9V45, with 16 GiB of memory, five visible logical CPUs and a quota of four. Blood 0.0.19 built the exported consumer at `d046fad`. Run each worker count separately using the commands above.
+The target machine is a MacBook Air. These measurements are from an isolated Linux x86-64 run on AMD EPYC 9V45, with 16 GiB of memory, five visible logical CPUs and a quota of four. Blood 0.0.19 built the exported consumer at `d046fad`. Run each pool size separately using the commands above.
 
-| Requested / actual workers | Motion p50 | Motion p95 | Slowest motion | Field p95 | Combined p95 | Process peak |
+The second number is the pool width reported by the runtime. The test does not count how many distinct threads executed each update.
+
+| Requested / reported pool width | Motion p50 | Motion p95 | Slowest motion | Field p95 | Combined p95 | Process peak |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 / 1 | 815,466 ns | 1,100,769 ns | 5,844,431 ns | 1,198,456 ns | 2,285,115 ns | 80.91 MiB |
 | 2 / 2 | 652,839 ns | 763,488 ns | 6,384,570 ns | 1,008,630 ns | 1,893,771 ns | 80.91 MiB |
 | 4 / 4 | 464,624 ns | 887,125 ns | 2,945,025 ns | 934,006 ns | 2,411,556 ns | 80.85 MiB |
 | 8 / 5 | 430,803 ns | 838,372 ns | 9,890,765 ns | 1,127,730 ns | 1,740,148 ns | 80.91 MiB |
 
-All four traces agreed. Steady updates reported zero allocations and zero managed copies on the caller and workers. At four workers the combined p95 was 2.412 ms. Five workers had a 9.891 ms motion outlier. Four is the target configuration.
+All four traces agreed. The 120 steady updates after 12 warm-ups reported zero allocations and zero managed copies on the caller and workers. The target pool width of four gave a combined p95 of 2.412 ms. At a width of five, one motion update took 9.891 ms.
 
 ### Capture the film
 
