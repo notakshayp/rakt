@@ -4,9 +4,11 @@ namespace shadecheck
 priv struct Row { name:str, frame:u64, pixels:u64, mean:f64, worst:f64, far:u64, plain:f64, device_ns:u64, cpu_ns:u64 }
 /// Differences as a part of the mean of what is compared. `lit` counts boxes
 /// with light. `wrong_seen` is the difference in light when one number of the
-/// call is wrong on purpose.
+/// call is wrong on purpose. `thick` is the thickness of even air, or -1 for the
+/// room with mist. `bad` counts numbers that are not finite. `calls` and `bytes`
+/// are what one frame asks of the device.
 @derive(std.Json)
-priv struct FogRow { frame:u64, boxes:u64, lit:u64, light_mean:f64, thick_mean:f64, sums_mean:f64, clear_worst:f64, far:u64, wrong_seen:f64, device_ns:u64, cpu_ns:u64 }
+priv struct FogRow { thick:f64, frame:u64, bad:u64, calls:u64, bytes:u64, boxes:u64, lit:u64, light_mean:f64, thick_mean:f64, sums_mean:f64, clear_worst:f64, far:u64, wrong_seen:f64, device_ns:u64, cpu_ns:u64 }
 @derive(std.Json)
 priv struct Report { ok:bool, device:str, software:bool, rows:Vec<Row>, fog:Vec<FogRow>, glow:Vec<GlowRow> }
 
@@ -78,25 +80,27 @@ priv fn fog_off(b:vulkan.Buffer,want:[f64],mut row:FogRow) -> (f64,f64) needs { 
     row.lit = 0
     row.far = 0
     for i in 0..want.len() {
+        if !std.f64.is_finite(vulkan.getf(b,i)) { row.bad += 1 }
         let c = if i%4 == 3 { 1u64 } else { 0 }
         let e = std.f64.abs(vulkan.getf(b,i)-want[i])
         off[c] += e
         whole[c] += want[i]
         if e > 0.02*(want[i]+0.005) { row.far += 1 }
-        if i%4 == 0 && want[i] > 0.0001 { row.lit += 1 }
+        if i%4 == 0 && want[i] > 0.0 { row.lit += 1 }
     }
-    (off[0]/std.f64.max(whole[0],0.000001),off[1]/std.f64.max(whole[1],0.000001))
+    (off[0]/std.f64.max(whole[0],0.000000001),off[1]/std.f64.max(whole[1],0.000000001))
 }
 /// Six frames of fog: a lamp that moves, then a door that opens to the sun.
 /// The device remembers its own frames, as the CPU does.
-priv fn fog(mut p:vulkan.Pen,mut r:Report) -> Result<bool,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn fog(mut p:vulkan.Pen,mut r:Report,thick:f64) -> Result<bool,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
-    let q = prism.shade_fog() ?? return .Err(.{call:"fog scene",code:-1})
+    let q = (if thick < 0.0 { prism.shade_fog() } else { prism.shade_fog_thin(thick) }) ?? return .Err(.{call:"fog scene",code:-1})
     let n = 64u64*36*48
     let glow:Vec<vulkan.Buffer> = []
     for size in [n*16,n*16,64u64*36*49*16] { match vulkan.buffer(mut d,mut p,size) { .Ok(x) => { glow.push(x) }, .Err(e) => { return .Err(move e) } } }
     let times = [10u64,20,30,86,88,90]
-    for t in 0u64..6 {
+    // Even air needs one frame alone and one that remembers it.
+    for t in 0u64..if thick < 0.0 { 6 } else { 2 } {
         let s = prism.shade_fog_step(mut q,times[t]) ?? return .Err(.{call:"fog step",code:-1})
         let lists:Vec<vulkan.Buffer> = []
         for i in 0..s.lists.len() {
@@ -111,7 +115,10 @@ priv fn fog(mut p:vulkan.Pen,mut r:Report) -> Result<bool,vulkan.Fault> needs { 
         at.push(glow[1-t%2].address)
         let a = match once(mut d,mut p,rakt.kernels.fog(),at.view_of(),s.numbers.view_of(),n) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
         let c = match once(mut d,mut p,rakt.kernels.fog_sum(),[glow[1-t%2].address,glow[2].address],s.numbers.view_of(),64*36) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
-        let row = FogRow {frame:times[t],boxes:n,lit:0,light_mean:0.0,thick_mean:0.0,sums_mean:0.0,clear_worst:0.0,far:0,wrong_seen:0.0,device_ns:a+c,cpu_ns:q.cpu_ns}
+        let bytes = s.numbers.len()*4
+        for b in lists { bytes += b.size }
+        for b in glow { bytes += b.size }
+        let row = FogRow {thick:thick,bad:0,calls:2,bytes:bytes,frame:times[t],boxes:n,lit:0,light_mean:0.0,thick_mean:0.0,sums_mean:0.0,clear_worst:0.0,far:0,wrong_seen:0.0,device_ns:a+c,cpu_ns:q.cpu_ns}
         let want = prism.shade_fog_glow(q)
         let (light,thick) = fog_off(glow[1-t%2],want.view_of(),mut row)
         row.light_mean = light
@@ -119,15 +126,15 @@ priv fn fog(mut p:vulkan.Pen,mut r:Report) -> Result<bool,vulkan.Fault> needs { 
         let sums = prism.shade_fog_sums(q)
         let off = 0.0
         let whole = 0.0
-        for i in 0..sums.len() { let e = std.f64.abs(vulkan.getf(glow[2],i)-sums[i]); if i%4 == 3 { row.clear_worst = std.f64.max(row.clear_worst,e) } else { off += e; whole += sums[i] } }
-        row.sums_mean = off/std.f64.max(whole,0.000001)
+        for i in 0..sums.len() { if !std.f64.is_finite(vulkan.getf(glow[2],i)) { row.bad += 1 }; let e = std.f64.abs(vulkan.getf(glow[2],i)-sums[i]); if i%4 == 3 { row.clear_worst = std.f64.max(row.clear_worst,e) } else { off += e; whole += sums[i] } }
+        row.sums_mean = off/std.f64.max(whole,0.000000001)
         // Light that keeps its direction a little less must be noticed.
         let wrong = s.numbers.clone()
         wrong[42] = wrong[42]*0.8
         let bad = match vulkan.buffer(mut d,mut p,n*16) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
         at[10] = bad.address
         if once(mut d,mut p,rakt.kernels.fog(),at.view_of(),wrong.view_of(),n) is .Err(e) { return .Err(move e) }
-        let spare = FogRow {frame:0,boxes:0,lit:0,light_mean:0.0,thick_mean:0.0,sums_mean:0.0,clear_worst:0.0,far:0,wrong_seen:0.0,device_ns:0,cpu_ns:0}
+        let spare = FogRow {thick:0.0,bad:0,calls:0,bytes:0,frame:0,boxes:0,lit:0,light_mean:0.0,thick_mean:0.0,sums_mean:0.0,clear_worst:0.0,far:0,wrong_seen:0.0,device_ns:0,cpu_ns:0}
         row.wrong_seen = fog_off(bad,want.view_of(),mut spare).0
         vulkan.drop_buffer(d,move bad)
         r.fog.push(row)
@@ -143,7 +150,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Pr
         let r = Report {ok:false,device:"",software:false,rows:[],fog:[],glow:[]}
         let p = vulkan.pen(262144) ?? return 2
         if play(mut p,mut r) is .Err(e) { std.sys.Stdio.write_out("{\"ok\":false,\"reason\":\"${e.call} ${e.code}\"}\n") ?? return 3; return 1 }
-        if fog(mut p,mut r) is .Err(e) { std.sys.Stdio.write_out("{\"ok\":false,\"reason\":\"${e.call} ${e.code}\"}\n") ?? return 3; return 1 }
+        for thick in [-1.0f64,0.0,0.0000001,0.000001,0.0001] { if fog(mut p,mut r,thick) is .Err(e) { std.sys.Stdio.write_out("{\"ok\":false,\"reason\":\"${e.call} ${e.code}\"}\n") ?? return 3; return 1 } }
         if glow_all(mut p,mut r) is .Err(e) { std.sys.Stdio.write_out("{\"ok\":false,\"reason\":\"${e.call} ${e.code}\"}\n") ?? return 3; return 1 }
         vulkan.drop_pen(move p)
         r.ok = true
