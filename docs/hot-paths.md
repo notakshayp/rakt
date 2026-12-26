@@ -72,3 +72,27 @@ One trial on a shared four-core Linux virtual machine compared this revision wit
 | 1 | One allocation in 240 frames | 1 | 1.000 |
 
 Clean runs reported between zero and five of the first seven systems as unclear, depending on how busy the host was. An unclear system is not checked for speed in that run. A system that the base revision does not have is listed as new.
+
+## Incomplete comparisons
+
+Use the following check with Blood 0.0.19 on Linux. It asks for an unused system index in the new build on the last Spheres pair, after eleven complete pairs.
+
+```sh
+blood run rakt.compare -- HEAD --plant missing
+```
+
+Expect exit 1 and the following message. The report under `out/compare/report.md` also marks the run incomplete. No partial Spheres median is published.
+
+```text
+Missing or invalid new result for Spheres in pair 12
+```
+
+The comparison accepts one named row with a positive `p10_ns` and a nonnegative integer allocation count. Both builds must send a successful empty array to finish. Only the base can send an empty array when a system is added. Missing or changed systems, invalid output and an unsuccessful process fail the run. The [shared check](benchmarks.md) also requires a positive fastest tenth no higher than the median.
+
+![A missing system and a missing final pair](evidence/comparison-coverage.png)
+
+A control based on `6c8b7b2` made the second system return exit 1. The earlier command returned success after showing only Spheres. The fixed runner rejected the same control at system 1. The numbers are zero-based system indices and one-based pair numbers.
+
+## Limits of the comparison
+
+The run checks the timing and allocation fields it uses. The shared suite checks the full workload, frame counts and expected list of systems. Older revisions without a comparable hot-path program still produce an explicit skip. An unclear ratio is inconclusive even when the sample is complete.

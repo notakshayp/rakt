@@ -38,33 +38,70 @@ priv fn stage_hot(rev:str,dir:str) -> Option<str> needs { std.sys.Process,std.sy
     .Some(move consumer)
 }
 
-priv fn hot_sample(dir:str,system:u64,plant:str) -> std.json.Value needs { std.sys.Process,std.sys.Stdio } {
-    let args:Vec<str> = ["$system"]
-    if !plant.is_empty() { args.push(plant.clone()) }
-    obj(parse(output(dir,"./hot",args) ?? ""),"rows").at(0) ?? .Null
+@derive(std.Json)
+priv struct HotMeasure { name:str, p10_ns:u64, allocations:u64 }
+
+@derive(std.Json)
+priv struct HotReply { ok:bool, rows:Vec<HotMeasure> }
+
+priv enum HotStart { Invalid, End, Pair, New }
+
+/// Only a successful, empty array marks the end of the list. A failed
+/// child, damaged JSON or missing fields must never look like that reply.
+priv fn hot_reply(raw:Option<str>) -> Option<HotReply> {
+    let reply = std.json.decode<HotReply>(raw ?? return .None) ?? return .None
+    if !reply.ok || reply.rows.len() > 1 { return .None }
+    for row in reply.rows { if row.name.trim().is_empty() || row.p10_ns == 0 { return .None } }
+    .Some(move reply)
 }
 
-/// A system that the older revision does not know has nothing to compare. Any
-/// other missing result is a failure.
-priv fn hot_unknown(dir:str,system:u64) -> bool needs { std.sys.Process,std.sys.Stdio } {
-    let data = parse(output(dir,"./hot",["$system"]) ?? "")
-    yes(data,"ok") && obj(data,"rows").len() == 0
+priv fn hot_sample(dir:str,system:u64,plant:str) -> Option<HotReply> needs { std.sys.Process,std.sys.Stdio } {
+    let args:Vec<str> = ["$system"]
+    if !plant.is_empty() { args.push(plant.clone()) }
+    hot_reply(output(dir,"./hot",args))
+}
+
+priv fn hot_start(first:Option<HotReply>,second:Option<HotReply>) -> HotStart {
+    let old = first ?? return .Invalid
+    let new = second ?? return .Invalid
+    if new.rows.is_empty() { return if old.rows.is_empty() { .End } else { .Invalid } }
+    if old.rows.is_empty() { return .New }
+    if old.rows[0].name != new.rows[0].name { .Invalid } else { .Pair }
+}
+
+priv fn hot_measure(sample:Option<HotReply>,name:str) -> Option<HotMeasure> {
+    let reply = sample ?? return .None
+    if reply.rows.len() != 1 || reply.rows[0].name != name { return .None }
+    .Some(reply.rows[0].clone())
+}
+
+priv fn hot_complete(base:u64,head:u64,ratios:u64) -> bool {
+    base == PAIRS && head == PAIRS && ratios == PAIRS
+}
+
+priv fn hot_failure(dir:str,md:str,message:str) -> u8 needs { std.sys.Stdio,std.sys.Fs } {
+    std.sys.Stdio.eprintln(message)
+    std.sys.Fs.write_atomic("out/compare/report.md","$md\n**Incomplete.** $message\n") ?? return 3
+    std.sys.Fs.remove_tree(dir) ?? return 3
+    1
 }
 
 pub fn versus(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } {
-    let plant = if args.len() == 3 && args[1] == "--plant" && (args[2] == "slow" || args[2] == "alloc") { args[2].clone() } else { "" }
+    let plant = if args.len() == 3 && args[1] == "--plant" && (args[2] == "slow" || args[2] == "alloc" || args[2] == "missing") { args[2].clone() } else { "" }
     if args.is_empty() || args[0].starts_with("-") || (args.len() != 1 && plant.is_empty()) {
-        std.sys.Stdio.eprintln("Use blood run rakt.compare -- REVISION (add --plant slow or --plant alloc to test the alarm)")
+        std.sys.Stdio.eprintln("Use blood run rakt.compare -- REVISION (add --plant slow, alloc or missing to test the alarm)")
         return 2
     }
     let old = output(".","git",["rev-parse","--verify","${args[0]}^{commit}"]) ?? return 2
     let new = output(".","git",["rev-parse","--verify","HEAD"]) ?? return 2
     std.sys.Fs.make_dir_all("out/compare") ?? return 3
     let dir = output(".","mktemp",["-d","out/compare/run-XXXXXX"]) ?? return 3
+    let md = "# Speed against the base revision\n\n`$old` to `$new`\n\n"
+    // Do not let a previous successful report stand for an interrupted run.
+    std.sys.Fs.write_atomic("out/compare/report.md","${md}**Incomplete.** No verdict yet.\n") ?? return 3
     let before = stage_hot(old,"$dir/old") ?? return 2
     let after = stage_hot(new,"$dir/new") ?? return 2
     if after.is_empty() { std.sys.Stdio.eprintln("This revision has no comparable benchmark"); return 2 }
-    let md = "# Speed against the base revision\n\n`$old` to `$new`\n\n"
     if before.is_empty() {
         md.push("**Skipped.** The base revision has no comparable benchmark.\n")
         std.sys.Fs.write_atomic("out/compare/report.md",md) ?? return 3
@@ -77,10 +114,18 @@ pub fn versus(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.St
     let s = 0u64
     while true {
         let first = hot_sample(after,s,"")
-        if !(first is .Null) && hot_unknown(before,s) {
-            md.push("| ${rakt.host.string(first,"name")} | new | | | ${num(first,"p10_ns")} | ${num(first,"allocations")} |\n")
-            std.sys.Stdio.eprintln("${rakt.host.string(first,"name")} is new")
-            if num(first,"allocations") > 0 { failed += 1 }
+        let start = hot_start(hot_sample(before,s,""),first)
+        if start is .Invalid {
+            return hot_failure(dir,md,"Missing, invalid or changed result at system $s")
+        }
+        if start is .End { break }
+        let head = first ?? return 1
+        let sample = head.rows[0]
+        let name = sample.name
+        if start is .New {
+            md.push("| $name | new | | | ${sample.p10_ns} | ${sample.allocations} |\n")
+            std.sys.Stdio.eprintln("$name is new")
+            if sample.allocations > 0 { failed += 1 }
             s += 1
             continue
         }
@@ -88,29 +133,35 @@ pub fn versus(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.St
         let x:Vec<u64> = []
         let y:Vec<u64> = []
         let ratios:Vec<f64> = []
-        let name = ""
         let was = 0u64
         let now = 0u64
         for i in 0..PAIRS {
-            let p = std.json.Value.Null
-            let q = std.json.Value.Null
+            let p = Option<HotReply>.None
+            let q = Option<HotReply>.None
             // Old, new, new, old cancels a steady drift in host speed.
             for k in 0u64..2 {
-                if (i+k)%2 == 0 { p = hot_sample(before,s,"") } else { q = hot_sample(after,s,plant) }
+                if (i+k)%2 == 0 { p = hot_sample(before,s,"") }
+                else {
+                    // Exercise the late exit with a genuine empty reply from an unused index.
+                    let index = if plant == "missing" && s == 0 && i+1 == PAIRS { std.u64.MAX-1 } else { s }
+                    q = hot_sample(after,index,plant)
+                }
             }
-            if q is .Null { break }
-            name = rakt.host.string(q,"name")
-            if num(p,"p10_ns") == 0 || num(q,"p10_ns") == 0 || rakt.host.string(p,"name") != name {
-                std.sys.Stdio.eprintln("Missing result for $name")
-                return 1
+            let base = hot_measure(p,name) ?? {
+                return hot_failure(dir,md,"Missing or invalid base result for $name in pair ${i+1}")
             }
-            ratios.push(num(q,"p10_ns").to_f64()/num(p,"p10_ns").to_f64())
-            x.push(num(p,"p10_ns"))
-            y.push(num(q,"p10_ns"))
-            was = std.num.max(was,num(p,"allocations"))
-            now = std.num.max(now,num(q,"allocations"))
+            let head_row = hot_measure(q,name) ?? {
+                return hot_failure(dir,md,"Missing or invalid new result for $name in pair ${i+1}")
+            }
+            ratios.push(head_row.p10_ns.to_f64()/base.p10_ns.to_f64())
+            x.push(base.p10_ns)
+            y.push(head_row.p10_ns)
+            was = std.num.max(was,base.allocations)
+            now = std.num.max(now,head_row.allocations)
         }
-        if ratios.is_empty() { break }
+        if !hot_complete(x.len(),y.len(),ratios.len()) {
+            return hot_failure(dir,md,"Incomplete samples for $name")
+        }
         s += 1
         let speed = judge(mut ratios)
         x.sort()
@@ -123,7 +174,7 @@ pub fn versus(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.St
         md.push("| $name | $word | $middle | ${x[PAIRS/2]} | ${y[PAIRS/2]} | $was → $now |\n")
         std.sys.Stdio.eprintln("$name $word $middle x (${std.f64.round(ratios[0]*1000.0)/1000.0} to ${std.f64.round(ratios[ratios.len()-1]*1000.0)/1000.0}) · allocations $was to $now")
     }
-    if s == 0 { std.sys.Stdio.eprintln("No results"); return 1 }
+    if s == 0 { return hot_failure(dir,md,"No results") }
     md.push("\n$PAIRS alternating pairs on one machine. Slower means at least 10% in the middle and 5% in nearly every pair. Unclear results do not fail and make no claim.\n")
     std.sys.Fs.write_atomic("out/compare/report.md",md) ?? return 3
     std.sys.Stdio.eprintln("$failed slower or allocating · $unclear unclear · out/compare/report.md")
@@ -140,4 +191,43 @@ test "the speed verdict needs a large and repeated slowdown" {
     assert judge(mut mixed) is .Unclear && judge(mut quick) is .Faster
     same.truncate(5)
     assert judge(mut same) is .Unclear
+}
+
+test "the speed comparison distinguishes a missing sample from an empty list" {
+    assert hot_reply(.None) is .None
+    let sample = "{\"name\":\"Spheres\",\"p10_ns\":73,\"allocations\":0,\"frames\":240}"
+    for raw in ["", "{", "null", "{}", "{\"ok\":true}", "{\"ok\":true,\"rows\":{}}",
+        "{\"ok\":false,\"rows\":[]}", "{\"ok\":false,\"rows\":[$sample]}",
+        "{\"ok\":true,\"rows\":[$sample,$sample]}"] {
+        assert hot_reply(.Some(raw.clone())) is .None
+    }
+    for row in ["null", "{}", "{\"name\":\"\",\"p10_ns\":73,\"allocations\":0}",
+        "{\"name\":\"Spheres\",\"p10_ns\":0,\"allocations\":0}",
+        "{\"name\":\"Spheres\",\"p10_ns\":1}",
+        "{\"name\":\"Spheres\",\"p10_ns\":1,\"allocations\":-1}"] {
+        assert hot_reply(.Some("{\"ok\":true,\"rows\":[$row]}")) is .None
+    }
+    let empty = hot_reply(.Some("{\"ok\":true,\"rows\":[]}"))
+    let measured = hot_reply(.Some("{\"ok\":true,\"rows\":[$sample]}"))
+    assert hot_start(empty,empty) is .End
+    assert hot_start(measured,empty) is .Invalid
+    assert hot_start(empty,measured) is .New
+    assert hot_start(.None,measured) is .Invalid
+    assert hot_start(measured,.None) is .Invalid
+    assert hot_start(.None,.None) is .Invalid
+    assert hot_start(measured,measured) is .Pair
+    let other = hot_reply(.Some("{\"ok\":true,\"rows\":[{\"name\":\"Fog\",\"p10_ns\":1,\"allocations\":0}]}"))
+    assert hot_start(measured,other) is .Invalid
+    assert hot_measure(empty,"Spheres") is .None && hot_measure(.None,"Spheres") is .None
+    assert hot_measure(other,"Spheres") is .None
+    let a = hot_measure(measured,"Spheres") ?? { assert false; return }
+    assert a.p10_ns == 73 && a.allocations == 0
+}
+
+test "the speed comparison never uses a partial median" {
+    for i in 0..PAIRS {
+        assert !hot_complete(i,i,i) && !hot_complete(PAIRS,i,PAIRS)
+        assert !hot_complete(i,PAIRS,PAIRS) && !hot_complete(PAIRS,PAIRS,i)
+    }
+    assert hot_complete(PAIRS,PAIRS,PAIRS)
 }
