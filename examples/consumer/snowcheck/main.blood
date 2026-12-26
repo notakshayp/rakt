@@ -1,0 +1,235 @@
+namespace snowcheck
+
+priv const COUNT:u64 = 100000
+priv const WARM:u64 = 12
+priv const SAMPLES:u64 = 120
+priv const BASE:u64 = 4294967296
+
+priv fn hash(k:u64) -> u64 {
+    let x = (k+1).wrapping_mul(0x9e3779b97f4a7c15)
+    x = (x^(x>>30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    x = (x^(x>>27)).wrapping_mul(0x94d049bb133111eb)
+    x^(x>>31)
+}
+
+priv fn unit(i:u64) -> f64 { (hash(i)%65536).to_f64()/65536.0 }
+
+/// Local metres in a patch in front of the camera, with some near-lens
+/// snow. Each 53rd flake belongs to its neighbour under a nonuniform
+/// scale and a half turn around X. It still has velocity of its own.
+priv fn snow(n:u64) -> rakt.entities.TableSnapshot {
+    let rows:Vec<rakt.entities.Row> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k = i*7
+        let near = i%6 == 0
+        let at = if near { rakt.spatial.v(26.0*unit(k)-16.0,25.0*unit(k+1)-4.0,0.75+14.0*unit(k+2)) }
+                 else { rakt.spatial.v(94.0*unit(k)-52.0,54.0*unit(k+1)-13.0,3.0+72.0*unit(k+2)) }
+        let v = rakt.spatial.v(0.25+unit(k+3),-0.625-unit(k+4),0.25*unit(k+5)-0.125)
+        let q = rakt.entities.Row {key:.{handle:.{id:BASE+i+1,epoch:7,serial:i+1},cell:i/1000,components:if i%8 == 0 { 3 } else { 1 }},
+                                   local:.{at:at},velocity:v}
+        if i%53 == 51 {
+            q.local.rotation = .{x:1.0,w:0.0}
+            q.local.scale = .{x:2.0,y:1.0,z:0.5}
+        }
+        if i%53 == 52 {
+            q.key.parent = BASE+i
+            q.local.at = rakt.spatial.v(unit(k)-0.5,unit(k+1)-0.5,unit(k+2)-0.5)
+            q.velocity = rakt.spatial.v(0.03125*unit(k+3),0.0625*unit(k+4),0.015625)
+        }
+        rows.push(q)
+    }
+    .{level:11,epoch:7,rows:move rows}
+}
+
+@derive(Copy,Eq)
+priv struct Flake { radius_um:u64, phase:u64, light:u64 }
+
+impl rakt.entities.Field for Flake {
+    fn valid_field(f:Flake) -> bool { f.radius_um >= 1000 && f.radius_um < 6400 && f.phase < 64 && f.light <= 255 }
+}
+
+priv struct Light {}
+impl rakt.entities.Rule<Flake> for Light {
+    fn apply_row(s:Light,h:rakt.entities.Handle,at:rakt.spatial.Point,old:Flake) -> Option<Flake> {
+        let phase = (old.phase+1)%64
+        let shine = if phase < 32 { phase } else { 63-phase }
+        let fill = if at.y > 6.0 { 200u64 } else { 146 }
+        .Some(.{radius_um:old.radius_um,phase:phase,light:fill+shine})
+    }
+}
+
+priv fn flakes(t:rakt.entities.Table) -> Option<rakt.entities.Column<Flake>> {
+    let a:Vec<Flake> = Vec.with_capacity(rakt.entities.row_count(t))
+    for i in 0..rakt.entities.row_count(t) {
+        a.push(.{radius_um:1000+hash(i*7+6)%5400,phase:i%64,light:0})
+    }
+    rakt.entities.column(t,7,a.view_of())
+}
+
+@derive(std.Json)
+priv struct Legacy { yard:rakt.entities.Level, station:rakt.entities.Level }
+
+priv fn original_levels() -> Option<u64> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("prism/switchyard.json") ?? return .None
+    let game = std.json.decode<Legacy>(raw) ?? return .None
+    let w = rakt.entities.World {}
+    let count = 0u64
+    for k in 0u64..2 {
+        let result = if k == 0 { rakt.entities.transition(mut w,game.yard) } else { rakt.entities.transition(mut w,game.station) }
+        if !result.is_empty() { return .None }
+        let .Ok(t) = rakt.entities.from_world(w) else { return .None }
+        for h in rakt.entities.query(w,0) {
+            let e = rakt.entities.read(w,h) ?? return .None
+            let pose = rakt.entities.world_frame(t,h) ?? return .None
+            if !equal(pose.at,rakt.spatial.v(e.pose.x,e.pose.y,e.pose.z)) { return .None }
+            count += 1
+        }
+    }
+    .Some(count)
+}
+
+priv fn equal(a:rakt.spatial.Point,b:rakt.spatial.Point) -> bool {
+    std.f64.to_bits(a.x) == std.f64.to_bits(b.x) && std.f64.to_bits(a.y) == std.f64.to_bits(b.y) &&
+        std.f64.to_bits(a.z) == std.f64.to_bits(b.z)
+}
+
+priv fn mark(mut b:std.bytes.Bytes,p:rakt.spatial.Point) {
+    b.push_u64_le(std.f64.to_bits(p.x))
+    b.push_u64_le(std.f64.to_bits(p.y))
+    b.push_u64_le(std.f64.to_bits(p.z))
+}
+
+@derive(std.Json)
+priv struct Report {
+    ok:bool = false
+    rows:u64 = COUNT
+    children:u64
+    warm:u64 = WARM
+    measured:u64 = SAMPLES
+    width:u64
+    timed:bool
+    checked:u64 = 0
+    control:u64 = 0
+    legacy:u64
+    allocations:u64 = 0
+    copies:u64 = 0
+    worker_allocations:u64 = 0
+    worker_copies:u64 = 0
+    table_bytes:u64 = 0
+    field_bytes:u64 = 0
+    peak_rss_bytes:u64 = 0
+    p50_ns:u64 = 0
+    p95_ns:u64 = 0
+    peak_ns:u64 = 0
+    field_p95_ns:u64 = 0
+    combined_p95_ns:u64 = 0
+    state:str = ""
+}
+
+/// This route has one known child transform. Recompute it from first
+/// principles and keep advancing the reference independently of the engine.
+priv fn inspect(t:rakt.entities.Table,c:rakt.entities.Column<Flake>,mut rows:[rakt.entities.Row],tick:u64,
+                mut trace:std.bytes.Bytes,mut hits:Vec<rakt.entities.Handle>,mut report:Report) -> bool {
+    if rakt.entities.row_tick(t) != tick || rakt.entities.field_revision(c) != tick ||
+       !rakt.entities.select_rows(t,.{since:.Some(tick-1)},mut hits) || hits.len() != COUNT { return false }
+    trace.clear()
+    for i in 0..COUNT {
+        let v = rows[i].velocity
+        rows[i].local.at.x += v.x/32.0
+        rows[i].local.at.y += v.y/32.0
+        rows[i].local.at.z += v.z/32.0
+        let local = rows[i].local.at
+        let expected = local
+        if i%53 == 52 {
+            let parent = rows[i-1].local.at
+            expected = rakt.spatial.v(parent.x+2.0*local.x,parent.y-local.y,parent.z-0.5*local.z)
+        }
+        let actual = rakt.entities.row_at(t,i) ?? return false
+        let place = rakt.entities.position_at(t,i) ?? return false
+        let field = rakt.entities.field_at(c,i) ?? return false
+        let phase = (i+tick)%64
+        let light = (if expected.y > 6.0 { 200u64 } else { 146 })+std.num.min(phase,63-phase)
+        if actual.key.handle != hits[i] || hits[i] != rows[i].key.handle || actual.changed != tick ||
+           !equal(actual.local.at,local) || !equal(actual.velocity,v) || !equal(place,expected) ||
+           field.changed != tick || field.value.phase != phase || field.value.light != light ||
+           field.value.radius_um != 1000+hash(i*7+6)%5400 { return false }
+        if tick == WARM+1 && i == COUNT/53*53-1 {
+            let wrong = expected
+            wrong.z += 0.125
+            if !equal(place,wrong) { report.control += 1 }
+        }
+        trace.push_u64_le(actual.key.handle.id)
+        mark(mut trace,actual.local.at)
+        mark(mut trace,place)
+        trace.push_u64_le(field.value.light)
+        report.checked += 1
+    }
+    true
+}
+
+priv fn route(timed:bool) -> Option<Report> needs { std.sys.Clock,std.sys.Fs,std.tasks.Tasks } {
+    let report = Report {timed:timed,children:COUNT/53,width:std.tasks.Tasks.width(),legacy:original_levels() ?? return .None}
+    let input = snow(COUNT)
+    let .Ok(t) = rakt.entities.table(input) else { return .None }
+    let c = flakes(t) ?? return .None
+    report.table_bytes = rakt.entities.table_bytes(t)
+    report.field_bytes = rakt.entities.field_bytes(c)
+    let jobs = [rakt.entities.motion_job(),rakt.entities.field_job(c)]
+    let .Ok(plan) = rakt.crew.plan(jobs,0) else { return .None }
+    if plan.stages.len() != 2 || plan.stages[0][0] != 0 || plan.stages[1][0] != 1 { return .None }
+    let motion:Vec<u64> = Vec.with_capacity(SAMPLES)
+    let fields:Vec<u64> = Vec.with_capacity(SAMPLES)
+    let both:Vec<u64> = Vec.with_capacity(SAMPLES)
+    let trace = std.bytes.Bytes.with_capacity(COUNT*64)
+    let digest = std.hash.Blake3.new()
+    let hits:Vec<rakt.entities.Handle> = Vec.with_capacity(COUNT)
+    for i in 0..WARM+SAMPLES {
+        let heap = std.perf.heap_allocs()
+        let copied = std.perf.buffer_copies()
+        let start = if timed { std.sys.Clock.now() } else { 0 }
+        let a = rakt.entities.advance_rows(mut t,.{},1.0/32.0) ?? return .None
+        let mid = if timed { std.sys.Clock.now() } else { 0 }
+        let b = rakt.entities.apply_field(t,mut c,.{},Light {}) ?? return .None
+        let end = if timed { std.sys.Clock.now() } else { 0 }
+        if a.visited != COUNT || b.visited != COUNT { return .None }
+        if i >= WARM {
+            report.allocations += std.perf.heap_allocs()-heap
+            report.copies += std.perf.buffer_copies()-copied
+            report.worker_allocations += a.worker_allocations+b.worker_allocations
+            report.worker_copies += a.worker_copies+b.worker_copies
+            motion.push(mid-start)
+            fields.push(end-mid)
+            both.push(end-start)
+        }
+        if !inspect(t,c,mut input.rows.view_of_mut(),i+1,mut trace,mut hits,mut report) { return .None }
+        digest.update(trace.view_of())
+    }
+    motion.sort()
+    fields.sort()
+    both.sort()
+    let p95 = (SAMPLES*95+99)/100-1
+    report.p50_ns = motion[SAMPLES/2-1]
+    report.p95_ns = motion[p95]
+    report.peak_ns = motion[SAMPLES-1]
+    report.field_p95_ns = fields[p95]
+    report.combined_p95_ns = both[p95]
+    report.state = std.enc.hex_32(digest.finish())
+    report.peak_rss_bytes = std.perf.peak_rss_bytes() ?? 0
+    report.ok = report.control == 1 && report.legacy == 7 && report.checked == COUNT*(WARM+SAMPLES) &&
+        report.table_bytes+report.field_bytes <= 64*1024*1024 &&
+        report.allocations == 0 && report.copies == 0 && report.worker_allocations == 0 && report.worker_copies == 0
+    .Some(move report)
+}
+
+priv fn entry() -> u8 needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks,std.sys.Stdio,std.sys.Env } {
+    let args = std.os.args()
+    if args.len() == 1 && (args[0] == "still" || args[0] == "film") { return if capture(args[0] == "film") is .Some(true) { 0 } else { 1 } }
+    if args.len() > 1 || args.len() == 1 && args[0] != "verify" { return 2 }
+    let report = route(args.is_empty()) ?? { std.sys.Stdio.eprintln("snow: reference mismatch or invalid setup"); return 1 }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 3
+    if report.ok { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemEnv,std.sys.SystemStdio,std.tasks.PoolTasks } { entry() }
+}

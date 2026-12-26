@@ -1,0 +1,136 @@
+namespace snowcheck
+
+/// At 24 fps, integrate a 1/120 s shutter segment projected from two
+/// consecutive positions. Near-lens snow is out of focus and covers a wider,
+/// dimmer disc. Distant flakes cover only part of a pixel.
+priv fn flurry(mut v:Valley,p:rakt.spatial.Point,prior:rakt.spatial.Point,s:Flake) -> bool {
+    if p.z <= 0.45 || prior.z <= 0.45 { return false }
+    let k = F*0.5/p.z
+    let x = 640.0+k*p.x
+    let y = HORIZON*0.5+k*(EYE-p.y)
+    if x < -30.0 || x > 1310.0 || y < -30.0 || y > 750.0 { return false }
+    let dx = ((640.0-x)+F*0.5*prior.x/prior.z)*0.20
+    let dy = ((HORIZON*0.5-y)+F*0.5*(EYE-prior.y)/prior.z)*0.20
+    let r = k*s.radius_um.to_f64()*0.000001
+    let focus = k*0.0037*std.f64.abs(1.0-p.z/23.0)
+    let radius = std.f64.sqrt(0.58+r*r+focus*focus)
+    let length = std.f64.sqrt(dx*dx+dy*dy)
+    let opacity = std.f64.min(0.94,(3.15*r*r+0.022)/(radius*radius+0.59*radius*length))
+    let a = std.f64.max(0.0,x-radius+std.f64.min(dx,0.0)-1.0).to_u64()
+    let b = std.f64.clamp(x+radius+std.f64.max(dx,0.0)+1.0,0.0,1280.0).to_u64()
+    let c = std.f64.max(0.0,y-radius+std.f64.min(dy,0.0)-1.0).to_u64()
+    let d = std.f64.clamp(y+radius+std.f64.max(dy,0.0)+1.0,0.0,720.0).to_u64()
+    let bright = std.f64.exp(-sq((x-459.0)/268.0))
+    let light = s.light.to_f64()
+    let ice = color(60.0+light*0.84+bright*67.0,90.0+light*0.78+bright*38.0,126.0+light*0.66)
+    let touched = false
+    for j in c..d { for i in a..b {
+        let m = j*WIDTH+i
+        if p.z >= std.f64.abs(v.pixels[m].z.to_f64()) { continue }
+        let u = i.to_f64()+0.5-x
+        let w = j.to_f64()+0.5-y
+        let along = sat((u*dx+w*dy)/(length*length+0.000001))
+        let dist = (sq(u-dx*along)+sq(w-dy*along))/(radius*radius)
+        if dist > 1.0 { continue }
+        let strength = opacity*smooth((1.0-dist)*1.56)
+        if strength < 0.004 { continue }
+        let before = v.pixels[m].rgb
+        v.pixels[m].rgb = blend(v.pixels[m].rgb,ice,strength)
+        if v.pixels[m].rgb != before { touched = true }
+    } }
+    touched
+}
+
+/// Advect soft chimney smoke up and to the right above the roof.
+priv fn chimney(mut v:Valley,time:f64) {
+    for j in 142u64..277 {
+        let h = (277.0-j.to_f64())/30.0
+        let radius = 0.19+0.31*h
+        let mid = 906.0+17.0*h+h*3.8*std.f64.sin(h*2.2-time*1.34)
+        for i in 865u64..1080 {
+            let dx = (i.to_f64()-mid)/30.0
+            let vapour = rough(dx*1.9,h*1.4-time*1.22,4)
+            let u = (dx+vapour*radius*1.06)/radius
+            let fade = (1.0-smooth(h/4.5))*smooth(h/0.27)
+            let alpha = fade*std.f64.exp(-sq(u)*1.35)*(0.34+0.66*vapour)
+            let at = j*WIDTH+i
+            v.pixels[at].rgb = blend(v.pixels[at].rgb,0xffe9db,alpha)
+        }
+    }
+}
+
+priv fn picture(back:Valley,t:rakt.entities.Table,c:rakt.entities.Column<Flake>,old:[rakt.spatial.Point],
+                label:str) -> Option<u64> needs { std.sys.Fs } {
+    let image = back.clone()
+    let time = rakt.entities.row_tick(t).to_f64()/24.0
+    stream(mut image,back,time)
+    chimney(mut image,time)
+    let visible = 0u64
+    for i in 0..rakt.entities.row_count(t) {
+        let p = rakt.entities.position_at(t,i) ?? return .None
+        let f = rakt.entities.field_at(c,i) ?? return .None
+        if flurry(mut image,p,old[i],f.value) { visible += 1 }
+    }
+    if !save(image,"snow-results/$label.png") { return .None }
+    .Some(visible)
+}
+
+/// Carrier wind changes slowly. Small variations in drag give the flakes
+/// different lateral excursions. Child velocities remain in parent space.
+priv fn wind(mut changes:Vec<rakt.entities.Rate>,frame:u64) {
+    changes.clear()
+    let t = frame.to_f64()/24.0
+    let gust = 0.26*std.f64.sin(t*0.88)
+    for i in 0..COUNT {
+        let k = i*7
+        let phase = 6.283185307179586*unit(k+6)+t*(0.89+unit(k+1))
+        let v = rakt.spatial.v(0.25+unit(k+3)+gust+0.31*std.f64.cos(phase),
+            -0.625-unit(k+4)+0.086*std.f64.sin(phase),0.25*unit(k+5)-0.125)
+        if i%53 == 52 { v = rakt.spatial.v(0.03125*unit(k+3),0.0625*unit(k+4),0.015625) }
+        changes.push(.{handle:.{id:BASE+i+1,epoch:7,serial:i+1},velocity:v})
+    }
+}
+
+priv fn snow_tick(mut t:rakt.entities.Table,mut c:rakt.entities.Column<Flake>,
+                  changes:[rakt.entities.Rate]) -> bool needs { std.tasks.Tasks } {
+    let n = rakt.entities.row_count(t)
+    let a = rakt.entities.steer_rows(mut t,changes,1.0/24.0) ?? return false
+    let b = rakt.entities.apply_field(t,mut c,.{},Light {}) ?? return false
+    a.visited == n && b.visited == n
+}
+
+/// The control runs the same scene at the old capacity. Both follow the
+/// same camera, clock, field rule and seeded positions for the first 1,024.
+priv fn capture(film:bool) -> Option<bool> needs { std.tasks.Tasks,std.sys.Fs,std.sys.Stdio } {
+    std.sys.Fs.make_dir_all("snow-results") ?? return .None
+    let back = landscape()
+    let .Ok(t) = rakt.entities.table(snow(COUNT)) else { return .None }
+    let c = flakes(t) ?? return .None
+    let .Ok(small) = rakt.entities.table(snow(1024)) else { return .None }
+    let control = flakes(small) ?? return .None
+    let old = Vec.filled<rakt.spatial.Point>(COUNT,.{x:0.0,y:0.0,z:0.0})
+    let changes:Vec<rakt.entities.Rate> = Vec.with_capacity(COUNT)
+    let last = if film { 288u64 } else { 144 }
+    for frame in 1u64..last+1 {
+        if film || frame == 144 {
+            for i in 0..COUNT { old[i] = rakt.entities.position_at(t,i) ?? return .None }
+        }
+        wind(mut changes,frame)
+        if !snow_tick(mut t,mut c,changes.view_of()) || !snow_tick(mut small,mut control,changes[0..1024]) { return .None }
+        for i in 0u64..1024 {
+            let a = rakt.entities.position_at(t,i) ?? return .None
+            let b = rakt.entities.position_at(small,i) ?? return .None
+            let f = rakt.entities.field_at(c,i) ?? return .None
+            let g = rakt.entities.field_at(control,i) ?? return .None
+            if !equal(a,b) || f.value != g.value || f.changed != g.changed { return .None }
+        }
+        if frame == 144 {
+            let before = picture(back,small,control,old.view_of(),"before") ?? return .None
+            let after = picture(back,t,c,old.view_of(),"after") ?? return .None
+            if before == 0 || before >= after { return .None }
+            std.sys.Stdio.write_out("tick $frame: flakes touching the image $before / $after\n") ?? return .None
+        }
+        if film { let _ = picture(back,t,c,old.view_of(),"snow-$frame") ?? return .None }
+    }
+    .Some(true)
+}
