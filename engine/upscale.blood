@@ -1,0 +1,188 @@
+namespace rakt.upscale
+
+/// Render fewer pixels and build a full picture from several frames. Each
+/// frame looks at slightly different places, and the past fills in the rest.
+@derive(Copy)
+pub struct Dot { pub r:f64, pub g:f64, pub b:f64, pub depth:f64, pub move_x:f64 = 0.0, pub move_y:f64 = 0.0, pub react:f64 = 0.0 }
+/// A small frame. `shift` is where in its pixel each dot was taken, from -0.5
+/// to 0.5. `move_x` and `move_y` tell how far the surface moved since the last
+/// frame, as a part of the picture. `depth` is in metres, 0 for the sky.
+/// `react` is 1 for things without true motion, such as sparks.
+pub struct Frame { pub wide:u64, pub tall:u64, pub shift_x:f64, pub shift_y:f64, pub dots:Vec<Dot> }
+
+/// The full picture and its past. All room is taken once, for the largest
+/// size, so a change of scale never needs more.
+pub struct Build { pub wide:u64, pub tall:u64, now:Vec<[f32;4]>, old:Vec<[f32;4]>, depth:Vec<f32>, old_depth:Vec<f32>, usual:Vec<[f32;4]>, old_usual:Vec<[f32;4]>, pub frame:u64 = 0, fresh:bool = true, pub kept:u64 = 0 }
+pub fn build(wide:u64,tall:u64) -> Option<Build> { if wide < 8 || tall < 8 || wide > 16384 || tall > 16384 { return .None }; let n = wide*tall; .Some(.{wide:wide,tall:tall,now:Vec.filled<[f32;4]>(n,[0.0;4]),old:Vec.filled<[f32;4]>(n,[0.0;4]),depth:Vec.filled<f32>(n,0.0),old_depth:Vec.filled<f32>(n,0.0),usual:Vec.filled<[f32;4]>(n,[0.0;4]),old_usual:Vec.filled<[f32;4]>(n,[0.0;4])}) }
+pub fn bytes(b:Build) -> u64 { b.now.cap()*32+b.depth.cap()*8+b.usual.cap()*32 }
+/// Forget the past, for example after a cut.
+pub fn cut(mut b:Build) { b.fresh = true }
+pub fn color(b:Build,i:u64) -> [f64;3] { let c = b.now[i]; [c[0].to_f64(),c[1].to_f64(),c[2].to_f64()] }
+
+/// Where to look in frame `i`. Smaller frames need more different places.
+pub fn shift(i:u64,wide:u64,full:u64) -> (f64,f64) { let k = full.to_f64()/std.num.max<u64>(wide,1).to_f64(); let n = std.num.clamp<u64>(std.f64.ceil(8.0*k*k).to_u64(),8,64); let j = i%n+1; (part(j,2)-0.5,part(j,3)-0.5) }
+priv fn part(i:u64,base:u64) -> f64 { let f:f64 = 1.0; let r:f64 = 0.0; let k = i; while k > 0 { f /= base.to_f64(); r += f*(k%base).to_f64(); k /= base }; r }
+
+/// Bright light counts less, so that one spark cannot rule a whole average.
+priv fn press(c:[f64;3]) -> [f64;3] { let k = 1.0/(1.0+std.f64.max(c[0],std.f64.max(c[1],c[2]))); [c[0]*k,c[1]*k,c[2]*k] }
+priv fn free(c:[f64;3]) -> [f64;3] { let k = 1.0/std.f64.max(1.0-std.f64.max(c[0],std.f64.max(c[1],c[2])),0.0001); [c[0]*k,c[1]*k,c[2]*k] }
+/// Lightness and two color axes.
+priv fn split(c:[f64;3]) -> [f64;3] { [c[0]*0.25+c[1]*0.5+c[2]*0.25,c[0]*0.5-c[2]*0.5,-c[0]*0.25+c[1]*0.5-c[2]*0.25] }
+priv fn join(c:[f64;3]) -> [f64;3] { [c[0]+c[1]-c[2],c[0]+c[2],c[0]-c[1]-c[2]] }
+
+/// Smooth but sharp reading between pixels, from a 4 by 4 neighbourhood.
+priv fn recall(b:Build,x:f64,y:f64) -> [f64;4] {
+    let i = std.f64.floor(x-0.5)
+    let j = std.f64.floor(y-0.5)
+    let a = x-0.5-i
+    let c = y-0.5-j
+    let wx = cubic(a)
+    let wy = cubic(c)
+    let sum = [0.0f64,0.0,0.0,0.0]
+    let low = [1.0e9f64,1.0e9,1.0e9]
+    let high = [-1.0e9f64,-1.0e9,-1.0e9]
+    for q in 0u64..4 { for p in 0u64..4 {
+        let u = std.num.clamp<f64>(i+p.to_f64()-1.0,0.0,(b.wide-1).to_f64()).to_u64()
+        let v = std.num.clamp<f64>(j+q.to_f64()-1.0,0.0,(b.tall-1).to_f64()).to_u64()
+        let k = b.old[v*b.wide+u]
+        let w = wx[p]*wy[q]
+        for t in 0u64..4 { sum[t] += k[t].to_f64()*w }
+        if (p == 1 || p == 2) && (q == 1 || q == 2) { for t in 0u64..3 { low[t] = std.f64.min(low[t],k[t].to_f64()); high[t] = std.f64.max(high[t],k[t].to_f64()) } }
+    } }
+    // Never brighter or darker than the four nearest.
+    for t in 0u64..3 { sum[t] = std.num.clamp<f64>(sum[t],low[t],high[t]) }
+    sum
+}
+priv fn cubic(t:f64) -> [f64;4] { [t*(-0.5+t*(1.0-0.5*t)),1.0+t*t*(-2.5+1.5*t),t*(0.5+t*(2.0-1.5*t)),t*t*(-0.5+0.5*t)] }
+
+/// Add one small frame. `most` is how many full samples a pixel remembers.
+pub fn add(mut b:Build,f:Frame,most:f64) -> bool {
+    if f.wide < 4 || f.tall < 4 || f.wide > b.wide || f.tall > b.tall || f.dots.len() != f.wide*f.tall || !(most >= 1.0) || std.f64.abs(f.shift_x) > 0.5 || std.f64.abs(f.shift_y) > 0.5 { return false }
+    std.mem.swap(mut b.now,mut b.old)
+    std.mem.swap(mut b.depth,mut b.old_depth)
+    std.mem.swap(mut b.usual,mut b.old_usual)
+    let kx = f.wide.to_f64()/b.wide.to_f64()
+    let ky = f.tall.to_f64()/b.tall.to_f64()
+    b.kept = 0
+    for y in 0..b.tall { for x in 0..b.wide {
+        let px = (x.to_f64()+0.5)*kx
+        let py = (y.to_f64()+0.5)*ky
+        let ci = std.num.clamp<f64>(std.f64.floor(px-f.shift_x),0.0,(f.wide-1).to_f64()).to_u64()
+        let cj = std.num.clamp<f64>(std.f64.floor(py-f.shift_y),0.0,(f.tall-1).to_f64()).to_u64()
+        let sum = [0.0f64,0.0,0.0]
+        let total = 0.0
+        let near = 0.0
+        let mean = [0.0f64,0.0,0.0]
+        let square = [0.0f64,0.0,0.0]
+        let count:f64 = 0.0
+        let lead = f.dots[cj*f.wide+ci]
+        let react = lead.react
+        for j in std.num.max<u64>(cj,1)-1..std.num.min<u64>(cj+2,f.tall) { for i in std.num.max<u64>(ci,1)-1..std.num.min<u64>(ci+2,f.wide) {
+            let d = f.dots[j*f.wide+i]
+            let c = split(press([d.r,d.g,d.b]))
+            // The distance to where the dot was really taken, in full pixels.
+            let dx = (i.to_f64()+0.5+f.shift_x-px)/kx
+            let dy = (j.to_f64()+0.5+f.shift_y-py)/ky
+            let w = std.f64.exp(-2.4*(dx*dx+dy*dy))
+            for t in 0u64..3 { sum[t] += c[t]*w; mean[t] += c[t]; square[t] += c[t]*c[t] }
+            total += w
+            near = std.f64.max(near,w)
+            count += 1.0
+            react = std.f64.max(react,d.react)
+            // The nearest surface leads, so edges move with it.
+            if d.depth > 0.0 && (lead.depth <= 0.0 || d.depth < lead.depth) { lead = d }
+        } }
+        let own = f.dots[cj*f.wide+ci]
+        // On one surface each dot knows its own motion best.
+        if own.depth > 0.0 && lead.depth > own.depth*0.92 { lead = own }
+        let i = y*b.wide+x
+        let fresh = if total > 0.0000001 { [sum[0]/total,sum[1]/total,sum[2]/total] } else { split(press([own.r,own.g,own.b])) }
+        let age = 0.0
+        let c = fresh
+        // Beside the edge of a mover this pixel borrows its motion. It must not
+        // keep the color once the mover is gone.
+        let ex = (lead.move_x-own.move_x)*b.wide.to_f64()
+        let ey = (lead.move_y-own.move_y)*b.tall.to_f64()
+        let edge = ex*ex+ey*ey > 0.64
+        // How bright this place usually is, and how much that changes.
+        let usual = [fresh[0],0.0]
+        let ox = (x.to_f64()+0.5)-lead.move_x*b.wide.to_f64()
+        let oy = (y.to_f64()+0.5)-lead.move_y*b.tall.to_f64()
+        if !b.fresh && ox >= 0.0 && oy >= 0.0 && ox < b.wide.to_f64() && oy < b.tall.to_f64() {
+            let k = recall(b,ox,oy)
+            age = k[3]
+            // Has this place just come into view? Then everything around it was
+            // nearer before, or something that moved by itself stood here. A
+            // still post in front of far ground is neither.
+            let at = std.num.min<u64>(oy.to_u64(),b.tall-1)*b.wide+std.num.min<u64>(ox.to_u64(),b.wide-1)
+            let u = b.old_usual[at]
+            let far_now = if own.depth > 0.0 { own.depth } else { 1.0e9 }
+            let covered = true
+            let i0 = std.f64.max(ox-1.0,0.0).to_u64()
+            let j0 = std.f64.max(oy-1.0,0.0).to_u64()
+            for q in j0..std.num.min<u64>(j0+3,b.tall) { for p in i0..std.num.min<u64>(i0+3,b.wide) { let z = b.old_depth[q*b.wide+p].to_f64(); if z <= 0.0 || z > far_now*0.92 { covered = false } } }
+            let z = b.old_depth[at].to_f64()
+            let mx = (u[2].to_f64()-own.move_x)*b.wide.to_f64()
+            let my = (u[3].to_f64()-own.move_y)*b.tall.to_f64()
+            if covered || z > 0.0 && z < far_now*0.92 && mx*mx+my*my > 0.64 { age = 0.0 }
+            if age > 0.01 {
+                let d = fresh[0]-u[0].to_f64()
+                usual = [u[0].to_f64()+d*0.12,u[1].to_f64()+(d*d*0.88-u[1].to_f64())*0.12]
+                // Sparks are no part of what is usual here.
+                if react > 0.0 || edge { usual = [if edge { fresh[0] } else { u[0].to_f64() },0.0] }
+                let sways = std.f64.sqrt(std.f64.max(u[1].to_f64(),0.0))*(if edge { 0.0 } else { 1.0-react })
+                let o = [k[0],k[1],k[2]]
+                // Keep the past within what the neighbours show now. A pixel
+                // that often changes gets more room. Otherwise a thin post would
+                // vanish whenever this frame looked beside it.
+                let far = 0.0
+                for t in 0u64..3 {
+                    let m = mean[t]/count
+                    let s = std.f64.sqrt(std.f64.max(square[t]/count-m*m,0.0))
+                    let room = s*(1.25-0.5*react)+0.004+sways*(if t == 0 { 1.5 } else { 0.75 })
+                    far = std.f64.max(far,std.f64.abs(o[t]-m)/room)
+                }
+                if far > 1.0 { for t in 0u64..3 { let m = mean[t]/count; o[t] = m+(o[t]-m)/far }; age = std.f64.min(age,most)/(1.0+(far-1.0)*0.8) }
+                age = std.f64.max(std.f64.min(age,most*(1.0-0.98*react)),0.0)
+                // A dot close to this pixel says much, a far one little.
+                let gain = near/(age+near+0.0001)
+                for t in 0u64..3 { c[t] = o[t]+(fresh[t]-o[t])*gain }
+                b.kept += 1
+            }
+        }
+        b.now[i] = [c[0].to_f32(),c[1].to_f32(),c[2].to_f32(),std.f64.min(age+near,if edge { 1.5 } else { most }).to_f32()]
+        b.depth[i] = own.depth.to_f32()
+        b.usual[i] = [usual[0].to_f32(),usual[1].to_f32(),own.move_x.to_f32(),own.move_y.to_f32()]
+    } }
+    b.fresh = false
+    b.frame += 1
+    true
+}
+/// The light of a finished pixel.
+pub fn shown(b:Build,i:u64) -> [f64;3] { let c = b.now[i]; let v = free(join([c[0].to_f64(),c[1].to_f64(),c[2].to_f64()])); [std.f64.max(v[0],0.0),std.f64.max(v[1],0.0),std.f64.max(v[2],0.0)] }
+
+/// Pick the scale from measured graphics time. It drops at once when frames
+/// come late, and rises slowly when there is room.
+pub struct Scale { pub now:f64, pub least:f64, pub target_ms:f64, mean:f64 = 0.0, calm:u64 = 0, wait:u64 = 0, pub changes:u64 = 0 }
+pub fn scale(target_ms:f64,least:f64) -> Option<Scale> { if !(target_ms > 0.0) || !(least >= 0.25 && least <= 1.0) { return .None }; .Some(.{now:1.0,least:least,target_ms:target_ms}) }
+/// Report the time of a finished frame that was drawn at `now`. `None` when it
+/// is unknown changes nothing. Returns the scale for the next frame.
+pub fn observe(mut s:Scale,gpu_ms:Option<f64>) -> f64 {
+    let ms = gpu_ms ?? return s.now
+    if !(ms > 0.0) || !std.f64.is_finite(ms) { return s.now }
+    s.mean = if s.mean == 0.0 { ms } else { s.mean+(ms-s.mean)*0.25 }
+    if s.wait > 0 { s.wait -= 1; return s.now }
+    // Time grows with the number of pixels, which is the square of the scale.
+    if ms > s.target_ms*0.97 || s.mean > s.target_ms*0.94 {
+        let to = std.num.clamp<f64>(step(s.now*std.f64.sqrt(s.target_ms*0.85/std.f64.max(ms,s.mean))),s.least,1.0)
+        s.calm = 0
+        if to < s.now { s.now = to; s.changes += 1; s.wait = 3; s.mean = 0.0 }
+        return s.now
+    }
+    s.calm = if s.mean < s.target_ms*0.78 { s.calm+1 } else { 0 }
+    if s.calm >= 20 && s.now < 1.0 { let to = std.num.clamp<f64>(step(std.f64.min(s.now*std.f64.sqrt(s.target_ms*0.85/s.mean),s.now+0.0834)),s.least,1.0); if to > s.now { s.now = to; s.changes += 1; s.wait = 3; s.mean = 0.0 }; s.calm = 0 }
+    s.now
+}
+/// Whole steps of a twenty-fourth, so that sizes repeat.
+priv fn step(x:f64) -> f64 { std.f64.floor(x*24.0+0.0001)/24.0 }
+pub fn size(full:u64,scale:f64) -> u64 { std.num.clamp<u64>(std.f64.round(full.to_f64()*scale).to_u64(),4,full) }
