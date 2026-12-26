@@ -120,6 +120,8 @@ Times are from three runs one after the other on an idle host, without the first
 | The same after a cut or a lost frame, where it must not matter | 0.00001% | not tried |
 | Calls and groups | 1, 900 | 1, 2 rows of 65,535 |
 | Memory | 6.6 to 7.1 MiB | 488 MiB |
+| Time in three quiet runs on a software device with four cores, of frames with a past | 3 to 5 ms | 340 to 347 ms |
+| Time of the CPU version on one core | 9 to 12 ms | 823 to 833 ms |
 
 The past alone takes 72 bytes for each full pixel, 293 MiB for the larger picture. That is much for a small machine. Half precision for colors and what is usual would nearly halve it.
 
@@ -131,8 +133,8 @@ The past alone takes 72 bytes for each full pixel, 293 MiB for the larger pictur
 | Pixels that differ by more than a tenth | 0 | 0 | 0 |
 | Difference when every shadow tile is taken from its neighbour | 2.6% | 3.7% | 1.2% to 1.4% |
 | Calls and memory, at most 1 and 48 MiB in the check | 1, 42.6 MiB | 1, 42.6 MiB | 1, 42.7 MiB |
-| Time in three quiet runs on a software device with four cores | 7 ms | 10 ms | 16 to 19 ms |
-| Time of the CPU version on one core | 21 to 23 ms | 39 to 46 ms | 58 to 71 ms |
+| Time in six quiet runs on a software device with four cores | 7 ms | 10 to 13 ms | 16 to 21 ms |
+| Time of the CPU version on one core | 21 to 24 ms | 39 to 52 ms | 58 to 71 ms |
 
 The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the four rings of the sun.
 
