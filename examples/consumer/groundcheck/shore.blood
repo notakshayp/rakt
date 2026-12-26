@@ -1,0 +1,92 @@
+namespace groundcheck
+
+/// Gull Point. The game owns a headland, offshore islands, wind-cut
+/// relief and the keeper's path. The engine owns every ground triangle.
+priv const GRID:rakt.spatial.RingPolicy = .{cells:192,levels:4,cell_m:0.8}
+priv const EYE:rakt.spatial.Point = .{x:0.0,y:24.0,z:0.0}
+priv const BEACON_X:f64 = 21.0
+priv const BEACON_Z:f64 = 92.0
+priv const TAU:f64 = 6.283185307179586
+
+priv fn xyz(x:f64,y:f64,z:f64) -> rakt.spatial.Point { rakt.spatial.v(x,y,z) }
+priv fn unit(a:f64) -> f64 { std.f64.clamp(a,0.0,1.0) }
+priv fn smooth(a:f64) -> f64 { let x = unit(a); x*x*(3.0-2.0*x) }
+priv fn rand(i:u64) -> f64 { (std.rand.splitmix_mix(i+213)%65536).to_f64()/65535.0 }
+priv fn square(a:f64) -> f64 { a*a }
+
+priv fn noise(x:f64,z:f64,n:u64) -> f64 {
+    let ix = std.f64.floor(x)
+    let iz = std.f64.floor(z)
+    let mask = (n-1).to_i64()
+    let i = (ix.to_i64()&mask).to_u64()
+    let j = (iz.to_i64()&mask).to_u64()*n
+    let next = (i+1)%n
+    let row = (j+n)%(n*n)
+    let a = smooth(x-ix)
+    let b = smooth(z-iz)
+    let lo = rand(i+j)*(1.0-a)+rand(next+j)*a
+    let hi = rand(i+row)*(1.0-a)+rand(next+row)*a
+    lo+(hi-lo)*b
+}
+
+priv fn detail(x:f64,z:f64) -> f64 {
+    let sum = 0.0
+    let amplitude = 11.5
+    for n in [16u64,32,64,128,256] {
+        let scale = n.to_f64()/409.6
+        sum += amplitude*(noise(x*scale,z*scale,n)-0.5)
+        amplitude *= 0.52
+    }
+    sum
+}
+
+priv fn head(z:f64) -> f64 { 2.0+22.0*std.f64.sin(0.026*z-0.7)+5.0*std.f64.sin(0.064*z-0.85) }
+priv fn path(z:f64) -> f64 { head(z)+5.0*std.f64.sin(0.147*z-0.6)+1.6 }
+priv fn island(x:f64,z:f64,cx:f64,cz:f64,sx:f64,sz:f64,h:f64) -> f64 {
+    h*(1.0-square((x-cx)/sx)-square((z-cz)/sz))
+}
+
+priv fn contour(x:f64,z:f64) -> f64 {
+    let width = 16.0+13.0*unit(1.0-z/65.0)+3.0*std.f64.cos(0.056*z)
+    let cliff = std.f64.min(width-std.f64.abs(x-head(z)),119.0-z)
+    let land = 10.6+1.8*std.f64.sin(z*0.083)-0.035*x+1.64*std.f64.min(0.0,cliff)
+    let high = std.f64.max(island(x,z,-108.0,238.0,94.0,78.0,36.0),
+        island(x,z,142.0,293.0,94.0,61.0,28.0))
+    let rock = std.f64.max(island(x,z,-36.0,118.0,14.0,19.0,8.2),island(x,z,60.0,132.0,16.0,14.0,7.7))
+    std.f64.max(-16.0,std.f64.max(land,std.f64.max(high,rock)))
+}
+
+priv fn elevation(tile:rakt.spatial.ReliefTile,x:f64,z:f64,lod:f64) -> f64 {
+    let base = contour(x,z)
+    let flat = smooth((square(x-BEACON_X)+square(z-BEACON_Z)-90.0)/350.0)
+    let scale = 0.82+2.05*smooth((z-127.0)/43.0)
+    base+flat*scale*rakt.spatial.relief_at(tile,x,z,lod)
+}
+
+priv fn anchor(tile:rakt.spatial.ReliefTile,x:f64,z:f64) -> Option<f64> {
+    rakt.spatial.ring_surface(GRID,EYE.x,EYE.z,x,z,
+        { a, b, l => elevation(tile,a,b,l) },{ a, b => contour(a,b) })
+}
+
+priv fn terrain(mut f:rakt.spatial.View,tile:rakt.spatial.ReliefTile) -> bool {
+    let points = Vec.with_capacity<rakt.spatial.Point>(rakt.spatial.ring_vertices(GRID))
+    for i in 0..rakt.spatial.ring_vertices(GRID) {
+        let p = rakt.spatial.ring_vertex(GRID,EYE.x,EYE.z,i)
+        let h = elevation(tile,p.x,p.z,p.lod)
+        points.push(xyz(p.x,h+(contour(p.x,p.z)-h)*p.finish,p.z))
+    }
+    let indices = rakt.spatial.ring_indices(GRID)
+    if indices.len()==0 { return false }
+    for i in 0..indices.len()/12 {
+        let a = points[std.bytes.load_u32_le(indices.view_of(),12*i).to_u64()]
+        let b = points[std.bytes.load_u32_le(indices.view_of(),12*i+4).to_u64()]
+        let c = points[std.bytes.load_u32_le(indices.view_of(),12*i+8).to_u64()]
+        if a.z<0.0 && b.z<0.0 && c.z<0.0 || a.y< -2.0 && b.y< -2.0 && c.y< -2.0 { continue }
+        let n = rakt.spatial.cross(rakt.spatial.minus(b,a),rakt.spatial.minus(c,a))
+        let k = 1.0/std.f64.sqrt(std.f64.max(1.0e-15,rakt.spatial.dot(n,n)))
+        let exposure = unit(k*(-0.67*n.x+0.62*n.y-0.41*n.z))
+        let ink = (exposure*255.0).to_u32() | ((unit(n.y*k)*255.0).to_u32()<<8)
+        rakt.spatial.triangle(mut f,a,b,c,ink,1)
+    }
+    true
+}

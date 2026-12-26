@@ -12,19 +12,24 @@ pub struct RingPolicy {
     pub levels:u64 = 3
 }
 
+// A double can still distinguish neighbouring whole cells at this scale.
+priv const MAX_LATTICE:f64 = 4503599627370496.0
+
 pub fn rings_valid(p:RingPolicy) -> bool {
-    std.f64.is_finite(p.cell_m) && p.cell_m > 0.0 && p.cells >= 16 && p.cells%8 == 0 && p.cells <= 4096 &&
-        p.levels > 0 && p.levels <= 12 &&
-        // Even the innermost grid must reach its coarse shape before
-        // the shared centre can snap. Leave a positive morph interval.
-        0.225*p.cells.to_f64() > 1.0+0.5*(1u64<<p.levels).to_f64() &&
-        std.f64.is_finite(p.cell_m*p.cells.to_f64()*(1u64<<p.levels).to_f64())
+    if !(p.cell_m>0.0) || p.cells<16 || p.cells>4096 || p.cells%8!=0 || p.levels==0 || p.levels>12 { return false }
+    let steps = (1u64<<p.levels).to_f64()
+    let span = p.cell_m*p.cells.to_f64()*steps
+    // Leave a positive morph interval and a representable area for
+    // triangle queries, including the half-step used by the shared snap.
+    span*span>0.0 && std.f64.is_finite(span*span) && 0.225*p.cells.to_f64()>1.0+0.5*steps
 }
 
+priv fn ring_step(p:RingPolicy,level:u64) -> f64 { p.cell_m*(1u64<<level).to_f64() }
+
+/// The extra level is the step used to snap the shared centre.
 pub fn ring_cell(p:RingPolicy,level:u64) -> f64 {
-    let c = p.cell_m
-    for _ in 0..level { c *= 2.0 }
-    c
+    if level>p.levels || !rings_valid(p) { return 0.0 }
+    ring_step(p,level)
 }
 
 /// Half the side of one ring in metres.
@@ -33,16 +38,35 @@ pub fn ring_half(p:RingPolicy,level:u64) -> f64 { ring_cell(p,level)*p.cells.to_
 /// All rings share one centre on the lattice one step coarser than the last
 /// ring. Moving it swaps lattice points without moving any of them.
 pub fn ring_center(p:RingPolicy,eye:f64) -> f64 {
-    let step = ring_cell(p,p.levels)
-    std.f64.floor(eye/step+0.5)*step
+    if !rings_valid(p) { return 0.0 }
+    let step = ring_step(p,p.levels)
+    let x = eye/step
+    if !(std.f64.abs(x)<=MAX_LATTICE) { return 0.0 }
+    std.f64.floor(x+0.5)*step
+}
+
+@derive(Copy)
+priv struct RingOrigin { x:f64, z:f64, step:f64 }
+
+priv fn origin_of_rings(p:RingPolicy,eye_x:f64,eye_z:f64) -> Option<RingOrigin> {
+    let step = ring_step(p,p.levels)
+    let x = eye_x/step
+    let z = eye_z/step
+    if !(std.f64.abs(x)<=MAX_LATTICE && std.f64.abs(z)<=MAX_LATTICE) { return .None }
+    .Some(.{x:std.f64.floor(x+0.5)*step,z:std.f64.floor(z+0.5)*step,step:step})
 }
 
 /// Zero keeps a ring's own shape and one matches the next coarser lattice.
 /// It depends on the true eye, not the snapped centre, so it never jumps.
 /// The change ends inside the edge even when the centre is half a step away.
 pub fn ring_morph(p:RingPolicy,level:u64,distance_m:f64) -> f64 {
-    let half = ring_half(p,level)
-    let end = half-0.5*ring_cell(p,p.levels)-ring_cell(p,level)
+    if level>=p.levels || !rings_valid(p) || !std.f64.is_finite(distance_m) { return 0.0 }
+    ring_blend(p,ring_step(p,level),ring_step(p,p.levels),distance_m)
+}
+
+priv fn ring_blend(p:RingPolicy,cell:f64,step:f64,distance_m:f64) -> f64 {
+    let half = cell*p.cells.to_f64()*0.5
+    let end = half-0.5*step-cell
     let start = half*0.55
     let t = std.f64.clamp((distance_m-start)/(end-start),0.0,1.0)
     t*t*(3.0-2.0*t)
@@ -58,28 +82,41 @@ pub struct RingVertex {
     pub finish:f64
 }
 
-pub fn ring_vertices(p:RingPolicy) -> u64 { p.levels*(p.cells+1)*(p.cells+1) }
+pub fn ring_vertices(p:RingPolicy) -> u64 {
+    if !rings_valid(p) { return 0 }
+    p.levels*(p.cells+1)*(p.cells+1)
+}
 
 /// The same arithmetic a vertex shader runs for an index from ring_indices.
 /// Odd vertices slide onto their even neighbours, which closes every seam.
+/// A bad grid, eye or ID produces the zero vertex.
 pub fn ring_vertex(p:RingPolicy,eye_x:f64,eye_z:f64,id:u64) -> RingVertex {
+    let empty = RingVertex {x:0.0,z:0.0,lod:0.0,finish:0.0}
+    if id>=ring_vertices(p) { return empty }
+    let origin = origin_of_rings(p,eye_x,eye_z) ?? return empty
     let row = p.cells+1
     let level = id/(row*row)
     let k = id%(row*row)
-    let cell = ring_cell(p,level)
+    ring_point(p,origin,eye_x,eye_z,level,ring_step(p,level),k%row,k/row)
+}
+
+priv fn ring_point(p:RingPolicy,origin:RingOrigin,eye_x:f64,eye_z:f64,level:u64,cell:f64,i:u64,j:u64) -> RingVertex {
     let half = (p.cells/2).to_f64()
-    let x = ring_center(p,eye_x)+((k%row).to_f64()-half)*cell
-    let z = ring_center(p,eye_z)+((k/row).to_f64()-half)*cell
-    let m = ring_morph(p,level,std.f64.max(std.f64.abs(x-eye_x),std.f64.abs(z-eye_z)))
+    let x = origin.x+(i.to_f64()-half)*cell
+    let z = origin.z+(j.to_f64()-half)*cell
+    let m = ring_blend(p,cell,origin.step,std.f64.max(std.f64.abs(x-eye_x),std.f64.abs(z-eye_z)))
     if level+1 == p.levels { return .{x:x,z:z,lod:level.to_f64(),finish:m} }
-    .{x:x-((k%row)%2).to_f64()*cell*m,z:z-((k/row)%2).to_f64()*cell*m,lod:level.to_f64()+m,finish:0.0}
+    .{x:x-(i%2).to_f64()*cell*m,z:z-(j%2).to_f64()*cell*m,lod:level.to_f64()+m,finish:0.0}
 }
 
 /// Little-endian UInt32 triangles for all rings. Outer rings leave a hole for
 /// the ring inside. The list never changes, whatever the camera does.
 pub fn ring_indices(p:RingPolicy) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
-    if !rings_valid(p) { return out }
+    if !rings_valid(p) { return std.bytes.Bytes.new() }
+    let full = p.cells*p.cells
+    let bytes = (full+(p.levels-1)*(full-full/4))*24
+    if bytes>128*1048576 { return std.bytes.Bytes.new() }
+    let out = std.bytes.Bytes.with_capacity(bytes)
     let row = p.cells+1
     let quarter = p.cells/4
     for level in 0..p.levels {
@@ -102,10 +139,23 @@ pub struct ReliefTile {
     pub levels:Vec<Vec<f64>>
 }
 
+priv fn relief_size(size:u64,cell_m:f64,count:u64) -> bool {
+    size>0 && size<=4096 && (size&(size-1))==0 && count>0 && count<=13 &&
+        cell_m>0.0 && std.f64.is_finite(cell_m*size.to_f64())
+}
+
+priv fn no_relief() -> ReliefTile { .{size:0,cell_m:0.0,levels:[]} }
+
 /// size must be a power of two. sample should repeat after size*cell_m metres.
+/// Invalid dimensions or non-finite heights produce an empty tile.
 pub fn relief_tile(size:u64,cell_m:f64,count:u64,sample:|f64,f64| -> f64 from { sample }) -> ReliefTile {
+    if !relief_size(size,cell_m,count) { return no_relief() }
     let first:Vec<f64> = Vec.with_capacity<f64>(size*size)
-    for j in 0..size { for i in 0..size { first.push(sample(i.to_f64()*cell_m,j.to_f64()*cell_m)) } }
+    for j in 0..size { for i in 0..size {
+        let h = sample(i.to_f64()*cell_m,j.to_f64()*cell_m)
+        if !std.f64.is_finite(h) { return no_relief() }
+        first.push(h)
+    } }
     let levels:Vec<Vec<f64>> = []
     levels.push(move first)
     let n = size
@@ -119,6 +169,7 @@ pub fn relief_tile(size:u64,cell_m:f64,count:u64,sample:|f64,f64| -> f64 from { 
                 let w = (if a == 1 { 0.5 } else { 0.25 })*(if b == 1 { 0.5 } else { 0.25 })
                 sum += w*levels[last][((2*j+n+b-1)%n)*n+(2*i+n+a-1)%n]
             } }
+            if !std.f64.is_finite(sum) { return no_relief() }
             next.push(sum)
         } }
         levels.push(move next)
@@ -127,35 +178,51 @@ pub fn relief_tile(size:u64,cell_m:f64,count:u64,sample:|f64,f64| -> f64 from { 
     .{size:size,cell_m:cell_m,levels:move levels}
 }
 
-priv fn relief_level(r:ReliefTile,level:u64,x:f64,z:f64) -> f64 {
-    let n = r.size
-    let cell = r.cell_m
-    for _ in 0..level { n = n/2; cell *= 2.0 }
-    let fx = std.f64.floor(x/cell)
-    let fz = std.f64.floor(z/cell)
-    let u = x/cell-fx
-    let w = z/cell-fz
-    let i = std.f64.rem_euclid(fx,n.to_f64()).to_u64()%n
-    let j = std.f64.rem_euclid(fz,n.to_f64()).to_u64()%n
-    let i1 = (i+1)%n
-    let j1 = (j+1)%n
-    let a = r.levels[level][j*n+i]
-    let b = r.levels[level][j*n+i1]
-    let c = r.levels[level][j1*n+i]
-    let d = r.levels[level][j1*n+i1]
-    (a+(b-a)*u)*(1.0-w)+(c+(d-c)*u)*w
+priv fn relief_level(r:ReliefTile,level:u64,x:f64,z:f64) -> Option<f64> {
+    let n = r.size>>level
+    let heights = r.levels[level].view_of()
+    if n==0 || heights.len()!=n*n { return .None }
+    let scale = (1u64<<level).to_f64()
+    let gx = x/scale
+    let gz = z/scale
+    let fx = std.f64.floor(gx)
+    let fz = std.f64.floor(gz)
+    let u = gx-fx
+    let w = gz-fz
+    // The side is a power of two. A signed mask wraps negative lattice
+    // coordinates and removes the need for two floating-point remainders.
+    let mask = (n-1).to_i64()
+    let i = (fx.to_i64()&mask).to_u64()
+    let j = (fz.to_i64()&mask).to_u64()
+    let i1 = (i+1)&(n-1)
+    let j1 = (j+1)&(n-1)
+    let a = heights[j*n+i]
+    let b = heights[j*n+i1]
+    let c = heights[j1*n+i]
+    let d = heights[j1*n+i1]
+    .Some((a+(b-a)*u)*(1.0-w)+(c+(d-c)*u)*w)
 }
 
 /// Bilinear in space and linear between levels. A fractional level is a
-/// continuous loss of detail, not a switch.
+/// continuous loss of detail. Invalid inputs or either incomplete level
+/// return zero displacement for the entire sample.
 pub fn relief_at(r:ReliefTile,x:f64,z:f64,lod:f64) -> f64 {
-    let top = (r.levels.len()-1).to_f64()
+    let count = r.levels.len()
+    if !relief_size(r.size,r.cell_m,count) || !std.f64.is_finite(lod) ||
+       (count>1 && r.size>>(count-1)<2) || r.levels[0].len()!=r.size*r.size { return 0.0 }
+    let gx = x/r.cell_m
+    let gz = z/r.cell_m
+    if !(std.f64.abs(gx)<=MAX_LATTICE && std.f64.abs(gz)<=MAX_LATTICE) { return 0.0 }
+    let top = (count-1).to_f64()
     let l = std.f64.clamp(lod,0.0,top)
     let low = l.to_u64()
     let f = l-low.to_f64()
-    let a = relief_level(r,low,x,z)
-    if f == 0.0 { return a }
-    a+(relief_level(r,low+1,x,z)-a)*f
+    let h = relief_level(r,low,gx,gz) ?? return 0.0
+    if f>0.0 {
+        let b = relief_level(r,low+1,gx,gz) ?? return 0.0
+        h += (b-h)*f
+    }
+    if std.f64.is_finite(h) { h } else { 0.0 }
 }
 
 /// Height of the drawn surface at a world point, for tests and collision.
@@ -163,15 +230,15 @@ pub fn relief_at(r:ReliefTile,x:f64,z:f64,lod:f64) -> f64 {
 /// are the caller's ground inside and past the last ring.
 pub fn ring_surface(p:RingPolicy,eye_x:f64,eye_z:f64,x:f64,z:f64,height:|f64,f64,f64| -> f64 from { height },
                     beyond:|f64,f64| -> f64 from { beyond }) -> Option<f64> {
-    if !rings_valid(p) { return .None }
-    let dx = x-ring_center(p,eye_x)
-    let dz = z-ring_center(p,eye_z)
+    if !rings_valid(p) || !std.f64.is_finite(x) || !std.f64.is_finite(z) { return .None }
+    let origin = origin_of_rings(p,eye_x,eye_z) ?? return .None
+    let dx = x-origin.x
+    let dz = z-origin.z
     let far = std.f64.max(std.f64.abs(dx),std.f64.abs(dz))
     let level:u64 = 0
-    while level < p.levels && far > ring_half(p,level) { level += 1 }
+    while level < p.levels && far > ring_step(p,level)*p.cells.to_f64()*0.5 { level += 1 }
     if level == p.levels { return .None }
-    let row = p.cells+1
-    let cell = ring_cell(p,level)
+    let cell = ring_step(p,level)
     let half = (p.cells/2).to_f64()
     let ci = std.f64.floor(dx/cell+half).to_i64()
     let cj = std.f64.floor(dz/cell+half).to_i64()
@@ -179,11 +246,13 @@ pub fn ring_surface(p:RingPolicy,eye_x:f64,eye_z:f64,x:f64,z:f64,height:|f64,f64
     // Morphing moves a vertex by at most one cell, so look one cell around.
     for r in 0i64..2 { for j in cj-r..cj+r+1 { for i in ci-r..ci+r+1 {
         if i < 0 || j < 0 || i >= n || j >= n { continue }
-        let a = level*row*row+j.to_u64()*row+i.to_u64()
+        let ix = i.to_u64()
+        let iz = j.to_u64()
+        let right = ring_point(p,origin,eye_x,eye_z,level,cell,ix+1,iz)
+        let vb = ring_point(p,origin,eye_x,eye_z,level,cell,ix,iz+1)
         for t in 0u64..2 {
-            let va = ring_vertex(p,eye_x,eye_z,if t == 0 { a } else { a+1 })
-            let vb = ring_vertex(p,eye_x,eye_z,a+row)
-            let vc = ring_vertex(p,eye_x,eye_z,if t == 0 { a+1 } else { a+row+1 })
+            let va = if t==0 { ring_point(p,origin,eye_x,eye_z,level,cell,ix,iz) } else { right }
+            let vc = if t==0 { right } else { ring_point(p,origin,eye_x,eye_z,level,cell,ix+1,iz+1) }
             let area = (vb.x-va.x)*(vc.z-va.z)-(vb.z-va.z)*(vc.x-va.x)
             if std.f64.abs(area) < 0.000000001 { continue }
             let u = ((x-va.x)*(vc.z-va.z)-(z-va.z)*(vc.x-va.x))/area
@@ -194,7 +263,7 @@ pub fn ring_surface(p:RingPolicy,eye_x:f64,eye_z:f64,x:f64,z:f64,height:|f64,f64
                 let h = height(q.x,q.z,q.lod)
                 sum += k*(h+(if q.finish > 0.0 { (beyond(q.x,q.z)-h)*q.finish } else { 0.0 }))
             }
-            return .Some(sum)
+            return if std.f64.is_finite(sum) { .Some(sum) } else { .None }
         }
     } } }
     .None
