@@ -54,7 +54,21 @@ Two pixels lie on a border where single precision picks the neighbour.
 | Difference in the sums along each ray, largest frame | 0.0002% |
 | Boxes that differ by more than 2% | 0 |
 | Difference in light when one number of the call is 20% wrong | 1% to 16% |
-| Time on a software device with four cores, and on one core of the CPU | 10 to 14 ms, 36 to 47 ms |
+| Time on a software device with four cores, and on one core of the CPU | 7 to 14 ms, 36 to 54 ms |
+| Calls and memory of a frame, and the limits of the check | 2 calls, 29.1 MiB. At most 2 and 32 MiB |
+
+About 16 MiB of it is the shadow picture of the lamps, and 8 MiB the two of the sun.
+
+In very thin fog `1-exp(-x)` loses its digits in single precision. `fog_sum` uses a short series there. Difference in the sums, of the mean:
+
+| Even air, thickness a metre | Plain formula | Series |
+| ---: | ---: | ---: |
+| 0 | 0 | 0 |
+| 0.0000001 | 663% to 667% | 0.0001% |
+| 0.000001 | 44% | 0.0001% |
+| 0.0001 | 0.5% | 0.0001% |
+
+All results are finite. What passes through the fog differs by at most 0.000003.
 
 `rakt.kernels.glow_rays`, `glow_mix` and `glow_store` do the work of [`rakt.bounce.update`](bounced-light.md#on-a-graphics-device). They follow rays through the tree of boxes that the CPU builds. The device keeps the light of all probes.
 
@@ -67,6 +81,8 @@ Two pixels lie on a border where single precision picks the neighbour.
 | Time on a software device with four cores | 23 to 27 ms | 73 to 76 ms |
 | Time of the CPU version on one core | 34 to 43 ms | 106 to 127 ms |
 
+Each frame asks for 24 calls at most. The device holds 4.1 MiB for the house and 8.1 MiB for the tunnel. The check allows 24 calls and 16 MiB.
+
 `rakt.kernels.mirror`, `smooth_colors` and `steady` do the work of [`rakt.nearby.reflect`, `smooth` and `settle`](contact-and-reflections.md). `rakt.nearby.mirror_numbers`, `probe_rows` and `steady_numbers` prepare what they read. The device blends its own frames.
 
 | Measured in eight frames of 57,600 pixels with a moving eye, about 15,000 of them reflect | Result |
@@ -76,6 +92,7 @@ Two pixels lie on a border where single precision picks the neighbour.
 | Rays that the screen answered, difference to the CPU | at most 1 of 12,000 |
 | Difference when the probe stands half a metre off | 11% to 12% |
 | Time on a software device with four cores, and on one core of the CPU | 8 to 12 ms, 10 to 19 ms |
+| Calls and memory of a frame, and the limits of the check | 3 calls, 5.6 MiB. At most 3 and 16 MiB |
 
 Single precision sends a few rays past an edge that the CPU still meets.
 

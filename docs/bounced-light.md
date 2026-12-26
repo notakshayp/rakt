@@ -25,7 +25,7 @@ A device can follow the rays and mix the light, while the game still decides whi
 
 1. Call `ask` in place of `update`. It chooses probes, finds places for new ones and returns a `Step`.
 2. For each group in `turns`, take `glow_numbers` and run `rakt.kernels.glow_rays` with 128 calls for each row, `glow_mix` with 208 and `glow_store` with 480. Let each finish before the next starts. `world_rows`, `rakt.lamps.lamp_rows` and `even_rows` prepare what they read.
-3. Give the result of `glow_mix` to `told`. The grid then holds the same light as the device, so `light` and `changed` work, and `update` can go on from there.
+3. Give the result of `glow_mix` to `told`. The grid then holds the same light as the device, so `light` and `changed` work, and `update` can go on from there. Several steps may be on their way, but the device must run them in the order of `ask`. An answer that is older than the light of a probe, or for a probe that has moved or started anew since, is left out.
 
 Keep the list of light on the device from step to step, and start it with `stored`. [The check](../examples/consumer/shadecheck/glow.blood) does all of this with Vulkan.
 
