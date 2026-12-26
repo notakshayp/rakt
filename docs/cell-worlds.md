@@ -267,6 +267,21 @@ pass reports nearest-rank p50, p95, p99 and the maximum in nanoseconds.
 Compare machines and revisions using the [shared suite](benchmarks.md).
 The MacBook Air goal remains unmeasured.
 
+### Release result
+
+The target is 1 ms at p95 on a MacBook Air. The following run used one owner thread on a Linux x86-64 AMD EPYC 9V45 virtual machine with a four-CPU quota and 16 GiB RAM. The exported SDK at `ec8cf3f` ran the same route alone.
+
+```sh
+blood build cellcheck.main --release -o cells
+./cells
+```
+
+| Host | p50 | p95 | p99 | Worst |
+| --- | ---: | ---: | ---: | ---: |
+| Linux CPU | 3,074 ns | 11,858 ns | 26,440 ns | 207,204 ns |
+
+There were 4,016 samples, 15,532,636 reference checks and zero allocations in a steady frame. All measurements above are for the cell manager with simulated completions. They exclude file reads on disk.
+
 ### Untimed reproduction
 
 This output came from the exported Linux consumer with Blood 0.0.19.
