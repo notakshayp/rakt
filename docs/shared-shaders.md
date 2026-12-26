@@ -55,7 +55,7 @@ Two pixels lie on a border where single precision picks the neighbour.
 | Boxes that differ by more than 2% | 0 |
 | Difference in light when one number of the call is 20% wrong | 1% to 16% |
 | Time on a software device with four cores, and on one core of the CPU | 7 to 14 ms, 36 to 54 ms |
-| Calls and memory of a frame, and the limits of the check | 2 calls, 29.1 MiB. At most 2 and 32 MiB |
+| Calls and memory of a frame, and the limits of the check | 2 calls, 30.8 MiB. At most 2 and 32 MiB |
 
 About 16 MiB of it is the shadow picture of the lamps, and 8 MiB the two of the sun.
 
@@ -91,10 +91,10 @@ Each frame asks for 24 calls at most. The device holds 4.1 MiB for the house and
 | Pixels where the ray met another thing, largest frame | 3 |
 | Rays that the screen answered, difference to the CPU | at most 1 of 12,000 |
 | Difference when the probe stands half a metre off | 11% to 12% |
-| Time on a software device with four cores, and on one core of the CPU | 8 to 12 ms, 10 to 19 ms |
-| Calls and memory of a frame, and the limits of the check | 3 calls, 5.6 MiB. At most 3 and 16 MiB |
+| Time on a software device with four cores, and on one core of the CPU | 8 to 12 ms, 19 to 23 ms |
+| Calls and memory of a frame, and the limits of the check | 3 calls, 6.5 MiB. At most 3 and 16 MiB |
 
-Single precision sends a few rays past an edge that the CPU still meets.
+Times are from three runs one after the other on an idle host, without the first frame. That one has no past to read, and takes 12 to 13 ms on the CPU. Single precision sends a few rays past an edge that the CPU still meets.
 
 `rakt.kernels.bend` does the work of [`rakt.faces.change`](talking-faces.md) for a crowd that shares one mesh. `rakt.faces.mesh_rows` sorts the shapes by vertex for it, and `rakt.kernels.at_once` says how many members fit into one call.
 
@@ -103,9 +103,9 @@ Single precision sends a few rays past an edge that the CPU still meets.
 | Largest distance to the CPU, in millimetres | 0.00003 | 0.00004 | 0.00004 |
 | Largest difference in movement since the frame before, in millimetres | 0.00004 | 0.00006 | 0.00006 |
 | Distance when the expressions are left out, in millimetres | 5.6 | 5.6 | 5.6 |
-| Calls and memory | 1, 2.7 MiB | 1, 33.2 MiB | 2, 253 MiB |
-| Time on a software device with four cores, after the first frame | 1 ms | 4 to 5 ms | 29 to 32 ms |
-| Time of the CPU version on one core | 0.3 ms | 10 ms | 74 to 76 ms |
+| Calls and memory | 1, 3.1 MiB | 1, 33.5 MiB | 2, 253.4 MiB |
+| Time on a software device with four cores, after the first frame | 0.8 to 1.0 ms | 4 to 10 ms | 30 to 50 ms |
+| Time of the CPU version on one core | 0.3 to 0.4 ms | 9 to 10 ms | 70 to 74 ms |
 
 256 full heads need far too much memory for a small machine. Use simpler meshes in the distance, as [#211](https://github.com/notakshayp/rakt/issues/211) asks.
 
@@ -118,6 +118,8 @@ Single precision sends a few rays past an edge that the CPU still meets.
 | Difference when the motion is left out | 2.0% to 2.6%, and none in the first frame after a cut |
 | Calls and memory of a frame, and the limits of the check | 1 call, 4.4 to 4.7 MiB. At most 1 and 8 MiB |
 | Time on a software device with four cores, and on one core of the CPU | 3 to 6 ms, 11 to 12 ms |
+
+Memory in these tables is every buffer that the example holds at once, also the ones for the results that are wrong on purpose.
 
 ## Limits
 
