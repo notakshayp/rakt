@@ -36,7 +36,7 @@ blood run shadewrite.main
 blood run shadecheck.main --release
 ```
 
-The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, reflections, fog, bounced light, talking heads, upscaling and lamps on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
+The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, reflections, fog, bounced light, talking heads, upscaling, lamps and decals on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
 
 | Measured in three views of 320 × 180 | Contact shadows | Smoothed |
 | --- | ---: | ---: |
@@ -138,6 +138,25 @@ The past alone takes 72 bytes for each full pixel, 293 MiB for the larger pictur
 
 The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the four rings of the sun.
 
+`rakt.kernels.lay_marks` does the work of [`rakt.decals.lay`](decals.md) for a list of surface points. `rakt.decals.rows` prepares the pool. Its pictures never change, so ask for them once.
+
+| 10,000 marks in the yard, every pixel at 640 × 360 | From afar | Close, two moments |
+| --- | ---: | ---: |
+| Points, and those with marks | 150,610, 112,063 | 226,560 each, 150,577 and 147,712 |
+| Mean difference in color, roughness and direction, at most | 0.0000002 | 0.0000003 |
+| Pixels that differ by more than 0.02, or show another number of marks | 0 | 0 |
+| Pixels with more than 16 marks, where the lowest are left out | 978 | 861 each |
+| Difference in color when every mark is a tenth too wide | 0.010 | 0.012 |
+| Calls and memory, at most 1 and 40 MiB in the check | 1, 21.4 MiB | 1, 29.2 MiB |
+| Time in three quiet runs on a software device with four cores | 45 to 62 ms | 44 to 65 ms |
+| Time of the CPU version on one core | 85 to 89 ms | 89 to 104 ms |
+
+Use metres. A CPU pool needs a finite cell greater than 0.001. For upload, the largest cell is the largest finite single-precision number (3.4028234663852886 × 10³⁸). Both `rows` and `rakt.shade.pack` use `rakt.shade.fits_float` and accept that endpoint. A larger finite cell can still be used on the CPU. The CPU may store a centre up to 32,000 cells from zero per axis. Before any conversion, `rows` refuses a live centre or half size outside the finite single-precision range, even when the pictures are already on the device. It checks the picture values when packing them too. Removing an unsupported decal makes the pool eligible again. Half sizes outside 0.000001 to 10⁹ metres within that range contribute to `left_out` and have zero strength.
+
+Keep receiver coordinates in the same finite range and near the local origin. A number that fits can still lose small offsets in single precision. Rebase large worlds before packing a pool and its points. The device guard for invalid points leaves the surface unchanged.
+
+Pack each point's owner and kinds with `rakt.decals.receiver`. An owner above 65,535 has no decals. Cut to 32 bits it could pass for one that has, so `receiver` turns it into a number that never matches. The example checks this on the device: 32 marked points, each also with four owners whose low bits match and at five places that are not finite or too far out. The 32 show their marks and the other 288 come back exactly as they went in. Packed as their low 32 bits, 64 of them got marks of another owner.
+
 ## Large pictures
 
 A device needs to accept no more than 65,535 groups in a row. With 64 calls each that is 4,194,240 pixels, fewer than a 13 inch MacBook Air shows (2560 × 1664), and half of 4K. All kernels here are `long`: `rakt.shade.spread` says how many groups to ask for across and down, and the body still sees one count in `id.x`. 4K takes two rows and 8K eight.
@@ -146,7 +165,7 @@ Memory in these tables is every buffer that the example holds at once, also the 
 
 ## Limits
 
-- Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling and lamps with their shadows are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
+- Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling, lamps with their shadows and decals are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
 - The Vulkan device was a software one. No time on graphics hardware is known.
 - The HLSL text compiles with `glslangValidator`. Microsoft's compiler has not seen it, and it has not run.
 - Lists only. Pictures, samplers, counters and shared memory within a group are missing.
