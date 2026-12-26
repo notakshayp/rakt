@@ -16,6 +16,12 @@ Valley allows 5,500,000 bytes of live render targets. RGB, ID and reciprocal dep
 
 The controller observes three frames of cooldown after a change and requires six consecutive frames of headroom before restoring. A cheap reduced frame cannot restore the expensive tier while that tier would still exceed the memory budget. The suite requires fewer over-budget allocations than the fixed case. `peak_target_bytes` includes the initial spike. `peak_rss` is the cumulative process high-water mark, including saved reference images. It cannot establish per-mode memory savings.
 
+## CPU pressure at the geometry floor
+
+When no cheaper geometry tier remains, sustained software CPU pressure can lower the raster by one authored tier. The next raster must have fewer pixels. When the controller drops a tier for that reason, it scales the current CPU sample by the pixel ratio as a conservative estimate of the next higher raster's cost. Restoration still requires enough CPU and memory headroom for the configured number of frames.
+
+In the [exported SDK](entities.md#play-and-inspect), run `blood run prism.software_pixel_route --release`. This test supplies costs to the real controller. The full raster has a 40 ms load during the first 24 frames. The 480 × 270 raster takes 20 ms in the same phase. The later light phase uses 8 ms at 480 × 270. The test expects three late frames, a downshift at tick 2, 21 heavy frames at the smaller raster and a return to 640 × 360 at tick 26. Geometry stays at its authored setting. Find the control under **Software pixel fallback** in the shared report. These input times are a workload model. The software rendering timings below come from actual Valley draws.
+
 ## Observed timing
 
 [Linux x86-64 at 4aee635](https://github.com/notakshayp/rakt/actions/runs/51533508230/job/159265216371) recorded these software costs. They vary with host load.

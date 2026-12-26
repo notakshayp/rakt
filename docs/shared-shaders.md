@@ -151,6 +151,25 @@ zeros only motion. Look at the fine grid on the sign.
 | --- | --- |
 | ![CPU reference](evidence/history-reference.png) | ![Packed history](evidence/history-packed.png) |
 
+### Release timings
+
+The first target is a MacBook Air. The following observations used an AMD EPYC 9V45 Linux host with 16 GiB of RAM and a four-CPU quota, Blood 0.0.19 and llvmpipe (LLVM 19.1.7), at `fc3fd15`. Build the exported SDK example and run the same executable three times, one at a time.
+
+```sh
+blood build shadecheck.main --release -o shadecheck-run
+for n in 1 2 3; do ./shadecheck-run; done
+```
+
+| Route | Samples | Software Vulkan p50 / p95 / worst | One CPU core p50 / p95 / worst |
+| --- | ---: | ---: | ---: |
+| Moving | 69 | 4.98 / 7.48 / 87.76 ms | 8.42 / 11.66 / 42.21 ms |
+| Still | 360 | 4.54 / 7.55 / 42.99 ms | 8.22 / 12.08 / 48.08 ms |
+| 2560 × 1664 | 6 | 360.34 / 578.25 / 578.25 ms | 535.36 / 1107.61 / 1107.61 ms |
+
+These nearest-rank percentiles include first frames. In each large pair, the second frame reads history. That frame took 391.05, 419.18 and 578.25 ms on software Vulkan. The CPU interval covers `add`. The device interval covers the calculation, excluding setup, readback and the deliberately incorrect control. These timings describe a software test, with no claim of a live frame rate or measured MacBook Air performance.
+
+### Lamps
+
 `rakt.kernels.shine` does the work of [`rakt.lamps.arriving`](lamps.md) for every pixel: the short list of lamps for its box, their shadows, and the sun with its rings. Fog uses the same source for lamps and shadows. The CPU still draws the shadow pictures.
 
 | 640 × 360 pixels in the night market, with a low sun | 1 lamp | 32 | 256 |
@@ -174,8 +193,10 @@ The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the f
 | Pixels with more than 16 marks, where the lowest are left out | 974 | 853 each |
 | Difference in color when every mark is a tenth too wide | 0.010 | 0.012 |
 | Calls and memory, at most 1 and 40 MiB in the check | 1, 21.4 MiB | 1, 29.2 MiB |
-| Time in three quiet runs on a software device with four cores | 45 to 62 ms | 44 to 65 ms |
-| Time of the CPU version on one core | 85 to 89 ms | 89 to 104 ms |
+| Software device, four cores | 62.01 to 247.22 ms | 56.13 to 74.12 ms |
+| CPU, one core | 88.56 to 99.77 ms | 106.01 to 186.42 ms |
+
+These are the full ranges of three isolated release runs after the coverage fix in `5b63667`, on Linux x86-64 with an AMD EPYC 9V45 and llvmpipe (LLVM 19.1.7). Build the exported example with `blood build shadecheck.main --release -o shadecheck-run` and run `./shadecheck-run` three times. The first distant device call took 247.22 ms. The next two took 62.01 and 68.93 ms. The first close CPU measurement was 186.42 ms. These timings include the slow samples. They measure software execution only.
 
 Use metres. A CPU pool needs a finite cell greater than 0.001. For upload, the largest cell is the largest finite single-precision number (3.4028234663852886 × 10³⁸). Both `rows` and `rakt.shade.pack` use `rakt.shade.fits_float` and accept that endpoint. A larger finite cell can still be used on the CPU. The CPU may store a centre up to 32,000 cells from zero per axis. Before any conversion, `rows` refuses a live centre or half size outside the finite single-precision range, even when the pictures are already on the device. It checks the picture values when packing them too. Removing an unsupported decal makes the pool eligible again. Half sizes outside 0.000001 to 10⁹ metres within that range contribute to `left_out` and have zero strength.
 
