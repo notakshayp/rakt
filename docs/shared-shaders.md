@@ -130,7 +130,7 @@ reference light. It is measured before conversion to a display picture.
 | Difference in sample age | 0.351 | 2.470 | 0.514 |
 | Difference in depth | 0 | 0 | 0 |
 | Dispatch count and group layout | 1, 900 × 1 | 1, 900 × 1 | 1, 65,535 × 2 |
-| All test buffers including the control | 4.0–4.5 MiB | 4.0 MiB | 292.62 MiB |
+| All test buffers including the control | 4.0–4.5 MiB | 4.0 MiB | 292.61 MiB |
 
 At 2560 × 1664 the two history buffers take **162.5 MiB instead of 292.5 MiB**.
 Each output pixel takes five 32-bit words per frame. Lightness lies in [0,1]
