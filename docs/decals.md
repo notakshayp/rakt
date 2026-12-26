@@ -15,7 +15,7 @@
 
 A point's place at rest comes from the undeformed mesh. Decals therefore follow anything that moves, turns or bends.
 
-- **Order:** higher layers lie on top. Within a layer, newer ones do. A point shows at most 16.
+- **Order:** higher layers lie on top. Within a layer, newer ones do. A point shows at most 16. Both the fast and exhaustive paths set `over` only when more than 16 marks actually cover this point. A nearby mark on a different surface does not count.
 - **Limits:** `slope` sets the steepest angle and so the largest stretch. `kinds` picks the surfaces that take a decal.
 - **Time:** `life` and `fade` make a decal disappear, and `sweep` removes it.
 - **Full pool:** the oldest decal of the lowest layer makes room. A new decal never pushes out a higher layer.
