@@ -133,6 +133,23 @@ The throughput and total loading targets held for all three runs. Run 3 missed t
 
 The six long updates occurred on ticks 11, 13, 14, 16, 17 and 18. The slowest was tick 14 at 1,466,277 ns. Even the last tick, which accepted only three pages, took 568,782 ns. This revision recorded one time per tick, so it cannot attribute those delays to a particular operation. Those observations motivated the separate spans and reusable lists above. The full-update threshold remains 500,000 ns.
 
+### Six runs with reusable lists and per-stage traces
+
+The same AMD EPYC 9V45 virtual host ran [65ad494](https://github.com/notakshayp/rakt/commit/65ad494239c759a4b720ab9b45aff057792d1496) six times consecutively with `BLOOD_THREADS=4` and an affinity of four logical CPUs. All runs used the release game and the warm overlay filesystem. Each read 125,958,962 bytes, verified 128 MiB, matched the source digest and showed 449,903 changed pixels. In-flight payload storage reached at most 16,381,617 bytes. Each run reserved 16,777,216 bytes of staging space at peak.
+
+| Run | Ticks | Setup ms | Total with setup ms | Verified MiB/s | Update p50 ms | Update p95 ms | Worst ms | Above 0.5 ms | Missed 60 Hz |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 18 | 2.274 | 285.750 | 451.54 | 0.0618 | 0.0949 | 0.0949 | 0 | 0 |
+| 2 | 17 | 2.990 | 269.787 | 479.77 | 0.0706 | 0.1596 | 0.1596 | 0 | 0 |
+| 3 | 17 | 3.182 | 269.967 | 479.79 | 0.0684 | 3.3010 | 3.3010 | 1 | 0 |
+| 4 | 31 | 2.366 | 502.927 | 255.71 | 2.7981 | 15.3317 | 19.2102 | 21 | 2 |
+| 5 | 18 | 2.841 | 286.290 | 451.58 | 0.0667 | 0.0796 | 0.0796 | 0 | 0 |
+| 6 | 22 | 3.183 | 353.336 | 365.55 | 0.2015 | 7.2490 | 10.1742 | 7 | 0 |
+
+Checking the output directory took 0.028–0.456 ms and cooking the files took 758.3–980.0 ms before loading. Setup then spent 0.395–1.000 ms reading the manifest and preview, 0.016–0.098 ms preparing the planner and 1.860–2.647 ms launching the workers and reserving sample storage. Each setup recorded 433 caller allocations totalling 1,541,481 bytes. All 123 game updates recorded zero additional caller allocations.
+
+Throughput, total time and payload bounds held in all six runs. Only runs 1, 2 and 5 met every target. Of 29 updates over 0.5 ms, 27 spent their longest span sampling the terrain and finishing the trace, one dispatching and one publishing. Run 4 missed its 60 Hz deadline on ticks 10 and 19. Tick 19 spent 18.446 ms of its 19.210 ms in the sampling span. These intervals include possible scheduling delays. The per-update target remains open.
+
 ## Limits
 
 The Linux x86-64 test writes to an overlay filesystem on a virtual disk immediately before reading. Treat this as a warm-cache workload. Physical storage throughput, native asynchronous storage APIs, MacBook Air results, Windows, live renderer deadlines and device uploads remain open. Worker tasks use the Blood pool and may share a core. The test records how many distinct worker threads returned data.
