@@ -40,6 +40,8 @@ Report the CPU cost per feature against a plain sample, the number of paths and 
 | Light, emission and background | Linear RGB 0–65,504 | Add glow once per hit. Use zero for an unlit emitter. |
 | Masks | Bottom to top, 0–1 | Each visible material gets its own response. A hidden one is validated and skipped for lighting. |
 
+The [stand-alone tests](../examples/consumer/finishcheck/swatch_test.blood) import a glTF metallic-roughness material with emission. They pass its mapped sample through a coated, brushed finish under a sun, a point source and a spotlight. The existing loader reads the base factors. The game supplies the finish.
+
 The model first gives part of the available energy to clear coat, then sheen and flakes. It divides what remains among metallic reflection, dielectric reflection, diffuse color and transmission. Each reflected term uses the smaller share at the two ends of the path to preserve reciprocity. Diffuse integrates a normalized cosine. Each GGX reflection integrates at most one because it corresponds to drawing a visible facet, rejecting underside rays and applying a masking factor between zero and one. Absorption, tint and coverage can only decrease a contribution. The layers form a weighted average. Emission is a separate source.
 
 ## Reproduce the comparison
@@ -84,6 +86,32 @@ The table reports mean absolute RGB errors from the untimed Linux x86-64 release
 | Salt spray | 0.000300 | 0.2189 | 0.7607 |
 
 The probe also compares 512 eye directions with the same incident light. After eight warm-ups, record 64 calls per feature. Read `costs` for median and 95th-percentile wall time in ns per batch. It includes preparation and the light and background calculation. It excludes map reads and tracing the background. Each feature must change the accumulated light relative to the base, comparing the slab with the sheet. Every case, including the old plain path and two overlays, returned zero heap allocations and zero managed buffer copies.
+
+## Watch the second hand
+
+| Existing surface shading | Layered finish |
+| --- | --- |
+| ![Brass chronometer with a plain blue dial and transparent cover](evidence/chronometer-plain.png) | ![Light reflected by the crystal, with a radial highlight on the brushed dial](evidence/chronometer-finish.png) |
+
+Both images use the same 90 mm lens, 36 mm sensor width, geometry, lamp settings, camera and clock at frame 144, six seconds into the shot. The left uses `rakt.surface.shade` with alpha coverage for the cover. The right switches on the finish route. Look for the reflection crossing the 1.12 mm crystal, stretched light on the dial and bezel, the hands seen through the glass and the sheen along the stitched leather.
+
+The stand-alone [watch](../examples/consumer/finishcheck/watch_case.blood) is original Blood geometry and procedural color. The camera moves around a 44.6 mm case. The hands advance continuously and a balance oscillates three times a second below the dial. The chart and coastline are fictional. No photographs, external models, fonts or downloaded textures are used.
+
+After building the example, run the following in the exported consumer.
+
+```sh
+./finish-check still
+./finish-check film
+ffmpeg -framerate 24 -i finish-results/watch-%d.png -an -c:v libx264 -crf 19 -preset medium -pix_fmt yuv420p -movflags +faststart chronometer.mp4
+```
+
+The first command writes `finish-results/plain.png` and `finish-results/finish.png` at four samples per pixel. The Linux x86-64 CPU run printed the following.
+
+```text
+frame 144  changed 426695 of 921600 pixels
+```
+
+The film writes 288 frames at two samples per pixel. To resume a range, use `./finish-check film 144 288` for frames 144 through 287. FFmpeg is optional for encoding the silent 12-second clip. Each frame is rendered offline at 1280 × 720. The studio approximates a window by a patch around the mirror direction and applies a depth blur near the edges. Use the swatches above for numerical comparisons.
 
 ## Limits
 
