@@ -1,0 +1,262 @@
+namespace rakt.ui
+
+/// One rectangle for the GPU. All kinds share one shader and one list, so a
+/// whole screen is one batch unless it shows pictures.
+@derive(Copy,Eq,std.Json)
+pub enum Fill { Solid, Glyph, Picture }
+@derive(Copy,std.Json)
+pub struct Quad { pub fill:Fill, pub x:f64, pub y:f64, pub w:f64, pub h:f64, pub u:f64 = 0.0, pub v:f64 = 0.0, pub ink:u32, pub alpha:f64 = 1.0, pub round:f64 = 0.0, pub image:u64 = 0,
+    /// The whole shape before clipping, so round corners stay in place.
+    pub ox:f64 = 0.0, pub oy:f64 = 0.0, pub ow:f64 = 0.0, pub oh:f64 = 0.0 }
+@derive(Copy,std.Json)
+pub struct Box { pub x:f64, pub y:f64, pub w:f64, pub h:f64 }
+pub struct Sheet { pub width:u64, pub height:u64, pub quads:Vec<Quad>, pub lost:u64 = 0 }
+pub fn sheet(width:u64,height:u64) -> Sheet { .{width:width,height:height,quads:[]} }
+
+@derive(Copy,std.Json)
+pub struct Skin { pub back:u32 = 0x10181f, pub panel:u32 = 0x1c2832, pub button:u32 = 0x2b3a47, pub ring:u32 = 0xffd45b, pub ink:u32 = 0xf2f5f3, pub faint:u32 = 0xb8c6c9, pub field:u32 = 0x0a1015, pub draft:u32 = 0x8fd3ff }
+
+/// Keep only what lies inside the clip box, so no GPU state changes.
+priv fn push(mut s:Sheet,q:Quad,clip:Box) {
+    let x0 = std.f64.max(q.x,clip.x)
+    let y0 = std.f64.max(q.y,clip.y)
+    let x1 = std.f64.min(q.x+q.w,clip.x+clip.w)
+    let y1 = std.f64.min(q.y+q.h,clip.y+clip.h)
+    if x1 <= x0 || y1 <= y0 { return }
+    let n = q
+    n.u += if q.fill == .Picture { (x0-q.x)/q.w } else { x0-q.x }
+    n.v += if q.fill == .Picture { (y0-q.y)/q.h } else { y0-q.y }
+    n.ox = q.x
+    n.oy = q.y
+    n.ow = q.w
+    n.oh = q.h
+    n.x = x0
+    n.y = y0
+    n.w = x1-x0
+    n.h = y1-y0
+    s.quads.push(n)
+}
+pub fn panel(mut s:Sheet,b:Box,ink:u32,alpha:f64,round:f64,clip:Box) { push(mut s,.{fill:.Solid,x:b.x,y:b.y,w:b.w,h:b.h,ink:ink,alpha:alpha,round:round},clip) }
+/// Show a picture by its number in the game's own list.
+pub fn image(mut s:Sheet,b:Box,id:u64,alpha:f64,round:f64,clip:Box) { push(mut s,.{fill:.Picture,x:b.x,y:b.y,w:b.w,h:b.h,ink:0xffffff,alpha:alpha,round:round,image:id},clip) }
+pub fn words(mut s:Sheet,f:rakt.fonts.Faces,mut c:rakt.fonts.Cache,b:rakt.fonts.Block,x:f64,y:f64,ink:u32,alpha:f64,clip:Box) {
+    for l in b.lines {
+        if y+l.baseline+b.size < clip.y || y+l.baseline-b.size*1.6 > clip.y+clip.h { continue }
+        let base = std.f64.round(y+l.baseline)
+        for m in l.marks {
+            let (p,at) = rakt.fonts.picture(mut c,f,m.font,m.g,b.size,x+m.x) ?? { s.lost += 1; continue }
+            if p.w == 0 { continue }
+            push(mut s,.{fill:.Glyph,x:at+p.left.to_f64(),y:base+std.f64.round(m.y-l.baseline)+p.top.to_f64(),w:p.w.to_f64(),h:p.h.to_f64(),u:p.x.to_f64(),v:p.y.to_f64(),ink:ink,alpha:alpha},clip)
+        }
+    }
+}
+/// How many times the GPU has to switch pictures, plus one.
+pub fn batches(s:Sheet) -> u64 { let n = if s.quads.is_empty() { 0u64 } else { 1 }; let now = 0u64; for q in s.quads { if q.fill == .Picture && q.image != now { if now != 0 { n += 1 }; now = q.image } }; n }
+
+/// A tree with its text set in real fonts.
+pub struct Screen { pub tree:Tree, pub blocks:Vec<rakt.fonts.Block>, pub size:f64, pub rtl:bool, pub pad:f64 }
+
+/// Like `layout`, but measured with the fonts themselves. Rows grow with
+/// their text, and right-to-left screens start from the right.
+pub fn compose_screen(items:[Item],f:rakt.fonts.Faces,width:u64,height:u64,p:Preferences,preferred:u64,rtl:bool) -> Option<Screen> {
+    if width < 200 || width > 8192 || height < 120 || height > 8192 || p.percent < 75 || p.percent > 400 || items.len() > 256 { return .None }
+    let w = std.num.min<u64>(width-32,720*std.num.max<u64>(p.percent,100)/100)
+    let size = 16.0*p.percent.to_f64()/100.0
+    let pad = std.f64.round(size*0.75)
+    let out = Screen {tree:.{width:width,height:height,font:size.to_u64(),columns:0,content:12},blocks:[],size:size,rtl:rtl,pad:pad}
+    for item in items {
+        if item.role == "caption" && !p.captions { continue }
+        if item.id == 0 || index(out.tree,item.id) is .Some(_) || (item.role != "heading" && item.role != "status" && item.role != "button" && item.role != "textbox" && item.role != "caption") { return .None }
+        let big = if item.role == "heading" { std.f64.round(size*1.5) } else { size }
+        let b = rakt.fonts.typeset(f,item.label,big,w.to_f64()-pad*2.0) ?? return .None
+        let lines:Vec<str> = []
+        let letters = rakt.fonts.letters(item.label)
+        for l in b.lines { lines.push(spell(letters.view_of()[l.first..l.last])) }
+        let h = std.num.max<u64>(44,std.f64.ceil(b.height+size).to_u64())
+        if interactive(item) { out.tree.order.push(item.id) }
+        let y = out.tree.content
+        out.tree.nodes.push(.{item:item.clone(),lines:move lines,x:(width-w)/2,y:y,w:w,h:h})
+        out.tree.content += h+std.f64.round(size*0.5).to_u64()
+        out.blocks.push(move b)
+    }
+    if !focus(mut out.tree,preferred) && !out.tree.order.is_empty() { let first = out.tree.order[0]; let _ = focus(mut out.tree,first) }
+    .Some(move out)
+}
+
+/// Where a node's text starts.
+priv fn origin(s:Screen,i:u64,scroll:f64) -> (f64,f64) {
+    let n = s.tree.nodes[i]
+    let b = s.blocks[i]
+    let room = n.w.to_f64()-s.pad*2.0
+    // Text of the other direction still starts at the screen's own side.
+    let x = n.x.to_f64()+s.pad+(if b.rtl == s.rtl { 0.0 } else if b.rtl { b.width-room } else { room-b.width })
+    (x,n.y.to_f64()-scroll+std.f64.round((n.h.to_f64()-b.height)*0.5))
+}
+
+/// A single edit belongs to the focused textbox. A form with only one
+/// textbox keeps its value visible after focus moves to the submit button.
+priv fn edit_target(t:Tree) -> u64 {
+    let only = 0u64
+    let count = 0u64
+    for n in t.nodes {
+        if n.item.role != "textbox" || !n.item.enabled { continue }
+        if n.item.id == t.focus { return n.item.id }
+        only = n.item.id
+        count += 1
+    }
+    if count == 1 { only } else { 0 }
+}
+
+/// Draw a whole screen. `glide` from 0 to 1 moves the focus ring and the
+/// scroll from where they were. Use `progress` for it.
+pub fn paint_screen(mut o:Sheet,s:Screen,f:rakt.fonts.Faces,mut c:rakt.fonts.Cache,k:Skin,edit:Option<Field>,from:(u64,f64),glide:f64) {
+    let all = Box {x:0.0,y:0.0,w:s.tree.width.to_f64(),h:s.tree.height.to_f64()}
+    panel(mut o,all,k.back,1.0,0.0,all)
+    let scroll = from.1+(s.tree.scroll.to_f64()-from.1)*glide
+    let ring:Option<Box> = .None
+    let old:Option<Box> = .None
+    for n in s.tree.nodes {
+        let b = Box {x:n.x.to_f64(),y:n.y.to_f64()-scroll,w:n.w.to_f64(),h:n.h.to_f64()}
+        if n.item.id == s.tree.focus { ring = .Some(b) }
+        if n.item.id == from.0 { old = .Some(b) }
+        let round = std.f64.round(s.size*0.4)
+        if n.item.role == "button" { panel(mut o,b,k.button,if n.item.enabled { 1.0 } else { 0.45 },round,all) }
+        else if n.item.role == "textbox" { panel(mut o,b,k.faint,1.0,round,all); panel(mut o,.{x:b.x+2.0,y:b.y+2.0,w:b.w-4.0,h:b.h-4.0},k.field,1.0,round-2.0,all) }
+        else if n.item.role == "caption" { panel(mut o,b,0x000000,0.78,round,all) }
+    }
+    if ring is .Some(to) {
+        let a = if old is .Some(q) { q } else { to }
+        let r = Box {x:a.x+(to.x-a.x)*glide,y:a.y+(to.y-a.y)*glide,w:a.w+(to.w-a.w)*glide,h:a.h+(to.h-a.h)*glide}
+        let t = std.f64.max(std.f64.round(s.size*0.2),2.0)
+        // Four bars leave the text below untouched.
+        for q in [Box {x:r.x-t,y:r.y-t,w:r.w+t*2.0,h:t},.{x:r.x-t,y:r.y+r.h,w:r.w+t*2.0,h:t},.{x:r.x-t,y:r.y,w:t,h:r.h},.{x:r.x+r.w,y:r.y,w:t,h:r.h}] { panel(mut o,q,k.ring,1.0,0.0,all) }
+    }
+    let target = edit_target(s.tree)
+    for i in 0..s.tree.nodes.len() {
+        let n = s.tree.nodes[i]
+        let (x,y) = origin(s,i,scroll)
+        let inside = Box {x:n.x.to_f64(),y:n.y.to_f64()-scroll,w:n.w.to_f64(),h:n.h.to_f64()}
+        let clip = overlap(inside,all)
+        let ink = if !n.item.enabled || n.item.role == "status" { k.faint } else { k.ink }
+        if n.item.id == target { if edit is .Some(e) { field_text(mut o,s,f,mut c,k,e,y,clip,n.item.id == s.tree.focus,i); continue } }
+        words(mut o,f,mut c,s.blocks[i],x,y,ink,1.0,clip)
+    }
+    let span = s.tree.content.to_f64()
+    if span > all.h {
+        let h = std.f64.max(24.0,all.h*all.h/span)
+        panel(mut o,.{x:if s.rtl { 4.0 } else { all.w-10.0 },y:(all.h-h)*scroll/(span-all.h),w:6.0,h:h},k.faint,0.8,3.0,all)
+    }
+}
+priv fn overlap(a:Box,b:Box) -> Box { let x = std.f64.max(a.x,b.x); let y = std.f64.max(a.y,b.y); .{x:x,y:y,w:std.f64.max(0.0,std.f64.min(a.x+a.w,b.x+b.w)-x),h:std.f64.max(0.0,std.f64.min(a.y+a.h,b.y+b.h)-y)} }
+
+/// Apply the same horizontal scroll to text, the caret and the candidate list.
+priv fn field_left(start:f64,room:f64,rtl:bool,cx:f64) -> f64 {
+    let base = if rtl { start+room-1.0e9 } else { start }
+    std.num.clamp<f64>(base+cx,start,start+room)-cx
+}
+
+priv fn field_text(mut o:Sheet,s:Screen,f:rakt.fonts.Faces,mut c:rakt.fonts.Cache,k:Skin,e:Field,y:f64,clip:Box,focused:bool,i:u64) {
+    let b = rakt.fonts.typeset(f,shown(e),s.size,1.0e9) ?? return
+    let room = s.tree.nodes[i].w.to_f64()-s.pad*2.0
+    let start = s.tree.nodes[i].x.to_f64()+s.pad
+    let (cx,top,bottom) = rakt.fonts.caret(b,e.caret) ?? return
+    let left = field_left(start,room,b.rtl,cx)
+    let inner = overlap(.{x:start-2.0,y:clip.y,w:room+4.0,h:clip.h},clip)
+    for l in b.lines { for m in l.marks {
+        let at = Box {x:left+m.start,y:y+top,w:m.adv,h:bottom-top}
+        if focused && m.cluster >= low(e) && m.cluster < high(e) { panel(mut o,at,k.button,1.0,0.0,inner) }
+        if focused && m.cluster >= e.draft_from && m.cluster < e.draft_to { panel(mut o,.{x:at.x,y:y+bottom-2.0,w:at.w,h:2.0},k.draft,1.0,0.0,inner) }
+    } }
+    words(mut o,f,mut c,b,left,y,k.ink,1.0,inner)
+    if focused { panel(mut o,.{x:std.f64.round(left+cx),y:y+top,w:std.f64.max(2.0,std.f64.round(s.size/12.0)),h:bottom-top},k.ring,1.0,0.0,inner) }
+}
+/// Where the input method should open its list, in screen pixels.
+pub fn composing_at(s:Screen,f:rakt.fonts.Faces,e:Field) -> Option<Box> {
+    for i in 0..s.tree.nodes.len() {
+        let item = s.tree.nodes[i].item
+        if item.id != s.tree.focus || item.role != "textbox" || !item.enabled { continue }
+        let b = rakt.fonts.typeset(f,shown(e),s.size,1.0e9) ?? return .None
+        let (cx,top,bottom) = rakt.fonts.caret(b,e.draft_from) ?? return .None
+        let (cursor,_,_) = rakt.fonts.caret(b,e.caret) ?? return .None
+        let start = s.tree.nodes[i].x.to_f64()+s.pad
+        let room = s.tree.nodes[i].w.to_f64()-s.pad*2.0
+        let (_,y) = origin(s,i,s.tree.scroll.to_f64())
+        let left = field_left(start,room,b.rtl,cursor)
+        return .Some(.{x:std.num.clamp<f64>(left+cx,start,start+room),y:y+top,w:1.0,h:bottom-top})
+    }
+    .None
+}
+
+/// WCAG contrast between two colors, from 1 to 21. Text needs 4.5.
+pub fn contrast(a:u32,b:u32) -> f64 { let x = shine(a); let y = shine(b); (std.f64.max(x,y)+0.05)/(std.f64.min(x,y)+0.05) }
+priv fn shine(c:u32) -> f64 { let sum = 0.0; for q in [(16u8,0.2126f64),(8,0.7152),(0,0.0722)] { let v = ((c>>q.0)&255).to_f64()/255.0; sum += q.1*(if v <= 0.04045 { v/12.92 } else { std.f64.pow((v+0.055)/1.055,2.4) }) }; sum }
+
+pub struct Picture { pub width:u64, pub height:u64, pub rgb:Vec<u32> }
+/// Avoid multiplying untrusted dimensions, even when checking the length.
+priv fn exact_grid(w:u64,h:u64,count:u64) -> bool {
+    w > 0 && h > 0 && count/w == h && count%w == 0
+}
+
+/// The CPU reference for the interface shader, over an existing picture.
+pub fn rasterize(s:Sheet,c:rakt.fonts.Cache,images:[Picture],mut out:Vec<u32>) -> bool {
+    if !exact_grid(s.width,s.height,out.len()) { return false }
+    // Check before painting so rejected inputs leave the previous frame intact.
+    for q in s.quads {
+        if q.fill == .Picture {
+            if q.image == 0 || q.image > images.len() { return false }
+            let m = images[q.image-1]
+            if !exact_grid(m.width,m.height,m.rgb.len()) { return false }
+        } else if q.fill == .Glyph && !exact_grid(c.side,c.side,c.cover.len()) { return false }
+    }
+    for q in s.quads {
+        let x0 = std.f64.max(std.f64.floor(q.x),0.0).to_u64()
+        let y0 = std.f64.max(std.f64.floor(q.y),0.0).to_u64()
+        let x1 = std.num.min<u64>(std.f64.ceil(q.x+q.w).to_u64(),s.width)
+        let y1 = std.num.min<u64>(std.f64.ceil(q.y+q.h).to_u64(),s.height)
+        for y in y0..y1 { for x in x0..x1 {
+            let px = x.to_f64()+0.5
+            let py = y.to_f64()+0.5
+            // How much of this pixel the rectangle covers.
+            let a = (std.f64.min((x+1).to_f64(),q.x+q.w)-std.f64.max(x.to_f64(),q.x))*(std.f64.min((y+1).to_f64(),q.y+q.h)-std.f64.max(y.to_f64(),q.y))*q.alpha
+            let ink = q.ink
+            if q.fill == .Glyph {
+                let u = (q.u+px-q.x).to_u64()
+                let v = (q.v+py-q.y).to_u64()
+                if u >= c.side || v >= c.side { continue }
+                a *= c.cover[v*c.side+u].to_f64()/255.0
+            } else if q.fill == .Picture {
+                let m = images[q.image-1]
+                let u = std.num.min<u64>(((q.u+(px-q.x)/q.ow)*m.width.to_f64()).to_u64(),m.width-1)
+                let v = std.num.min<u64>(((q.v+(py-q.y)/q.oh)*m.height.to_f64()).to_u64(),m.height-1)
+                ink = m.rgb[v*m.width+u]
+            }
+            if q.round > 0.0 {
+                let dx = std.f64.max(std.f64.max(q.ox+q.round-px,px-(q.ox+q.ow-q.round)),0.0)
+                let dy = std.f64.max(std.f64.max(q.oy+q.round-py,py-(q.oy+q.oh-q.round)),0.0)
+                a *= std.num.clamp<f64>(q.round+0.5-std.f64.sqrt(dx*dx+dy*dy),0.0,1.0)
+            }
+            if a <= 0.0 { continue }
+            let old = out[y*s.width+x]
+            let word = 0u32
+            for k in [16u8,8,0] { let u = ((old>>k)&255).to_f64(); let v = ((ink>>k)&255).to_f64(); word = word|(((u+(v-u)*std.f64.min(a,1.0)+0.5).to_u32())<<k) }
+            out[y*s.width+x] = word
+        } }
+    }
+    true
+}
+
+/// A screen standing in the world, with its top left corner, its directions
+/// and metres a pixel.
+@derive(Copy,std.Json)
+pub struct Sign { pub corner:rakt.spatial.Point, pub right:rakt.spatial.Point, pub down:rakt.spatial.Point, pub metres:f64 }
+/// Where a ray meets a sign, in its pixels, and how far away. Use it for
+/// drawing and for pointing at a button.
+pub fn meet(s:Sign,from:rakt.spatial.Point,way:rakt.spatial.Point) -> Option<(f64,f64,f64)> {
+    let n = rakt.spatial.cross(s.right,s.down)
+    let d = rakt.spatial.dot(way,n)
+    if std.f64.abs(d) < 0.000001 || !(s.metres > 0.0) { return .None }
+    let t = rakt.spatial.dot(rakt.spatial.minus(s.corner,from),n)/d
+    if !(t > 0.0) { return .None }
+    let p = rakt.spatial.minus(rakt.motion.plus(from,rakt.motion.scale(way,t)),s.corner)
+    .Some((rakt.spatial.dot(p,s.right)/s.metres,rakt.spatial.dot(p,s.down)/s.metres,t))
+}

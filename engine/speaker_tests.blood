@@ -1,0 +1,101 @@
+namespace rakt.speaker
+
+priv fn tone(i:u64,hz:f64,rate:f64) -> rakt.acoustics.Stereo { let v = 0.5*std.f64.sin(i.to_f64()*hz/rate*6.283185307179586); .{left:v,right:-v} }
+
+test "frames arrive once and in order, and a gap fades" {
+    let l = line(256) ?? { assert false; return }
+    let e = ear(100)
+    let out:[f32;128] = [0.0;128]
+    pull(l,mut e,mut out)
+    assert out[0] == 0.0 && gaps(l) == 0 && silent(l) == 64
+    let frames:Vec<rakt.acoustics.Stereo> = []
+    for _ in 0u64..300 { frames.push(.{left:0.5,right:0.25}) }
+    assert push(l,frames.view_of()) == 256 && room(l) == 0 && push(l,frames.view_of()) == 0
+    // Fade in, stay level, then fade out over 96 frames without a jump.
+    let last:f32 = 0.0
+    let top:f32 = 0.0
+    for k in 0u64..7 { pull(l,mut e,mut out); for i in 0u64..64 { assert std.f32.abs(out[i*2]-last) < 0.0053 && out[i*2+1] == out[i*2]*0.5; last = out[i*2]; top = std.f32.max(top,last) }; if k == 3 { assert last == 0.5 } }
+    assert top == 0.5 && last == 0.0 && gaps(l) == 1 && silent(l) == 64+3*64
+    // Nothing plays again until enough frames wait.
+    let _ = push(l,frames.view_of()[..80])
+    pull(l,mut e,mut out)
+    assert out[126] == 0.0 && waiting(l) == 80
+    let _ = push(l,frames.view_of()[..80])
+    pull(l,mut e,mut out)
+    assert out[126] > 0.2 && gaps(l) == 1
+    drop_waiting(l)
+    assert waiting(l) == 0 && line(100) is .None
+}
+
+test "an oversized prime starts and recovers on a full line" {
+    let l = line(64) ?? { assert false; return }
+    let e = ear(100)
+    let out:[f32;128] = [0.0;128]
+    let frames = Vec.filled<rakt.acoustics.Stereo>(64,.{left:0.5,right:-0.25})
+    for attempt in 0u64..2 {
+        assert push(l,frames.view_of()[..63]) == 63
+        pull(l,mut e,mut out)
+        assert waiting(l) == 63 && gaps(l) == attempt
+        assert push(l,frames.view_of()[63..64]) == 1
+        pull(l,mut e,mut out)
+        assert waiting(l) == 0 && room(l) == 64
+        assert out[126] > 0.3 && out[127] < -0.15
+        if attempt == 0 {
+            pull(l,mut e,mut out)
+            assert gaps(l) == 1
+        }
+    }
+    assert silent(l) == 192 && gaps(l) == 1
+}
+
+test "two threads share the line without losing or mixing a frame" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = line(1024) ?? { assert false; return }
+        let bad = std.sync.Atomic.new(0u64)
+        scope {
+            let a = fork { let sent = 0u64; while sent < 60000 { let f:Vec<rakt.acoustics.Stereo> = []; for i in 0u64..97 { let v = ((sent+i)%30000).to_f64()/32768.0; f.push(.{left:v,right:v}) }; sent += push(l,f.view_of()[..std.num.min<u64>(97,60000-sent)]) } }
+            let seen = 0u64
+            let e = Ear {gain:1.0,dry:false,prime:1}
+            let out:[f32;128] = [0.0;128]
+            while seen < 60000 {
+                if waiting(l) < std.num.min<u64>(64,60000-seen) { continue }
+                let n = std.num.min<u64>(64,waiting(l))
+                pull(l,mut e,mut out[..n*2])
+                for i in 0..n { let want = ((seen+i)%30000).to_f64()/32768.0; if out[i*2].to_f64() != want || out[i*2+1].to_f64() != want { let _ = bad.fetch_add(1,.Relaxed) } }
+                seen += n
+            }
+            std.tasks.Task.join_ok(move a)
+        }
+        assert bad.load(.Relaxed) == 0 && gaps(l) == 0
+    }
+}
+
+test "rates change without drift, noise or a new pitch" {
+    for to in [48000u64,44100,16000] {
+        let r = rate(24000,to) ?? { assert false; return }
+        let got:Vec<rakt.acoustics.Stereo> = []
+        let out:Vec<rakt.acoustics.Stereo> = []
+        for b in 0u64..24 { let f:Vec<rakt.acoustics.Stereo> = []; for i in 0u64..1000 { f.push(tone(b*1000+i,1000.0,24000.0)) }; convert(mut r,f.view_of(),mut out); for x in out { got.push(x) } }
+        assert got.len() == to
+        let worst = 0.0
+        for i in to/10..to/10*9 {
+            let t = i.to_f64()/to.to_f64()-lag(r).to_f64()/24000.0
+            worst = std.f64.max(worst,std.f64.abs(got[i].left-0.5*std.f64.sin(t*1000.0*6.283185307179586)))
+        }
+        assert worst < 0.0005
+    }
+    assert rate(24000,44099) is .None
+}
+
+test "the limiter keeps its ceiling and leaves quiet sound alone" {
+    let l = limiter(0.95,48) ?? { assert false; return }
+    let sum = 0.0
+    for i in 0u64..24000 {
+        let loud = i >= 8000 && i < 12000
+        let f = tone(i,220.0,24000.0)
+        let q = limit(mut l,.{left:f.left*(if loud { 5.0 } else { 1.0 }),right:f.right*(if loud { 5.0 } else { 1.0 })})
+        assert std.f64.abs(q.left) <= 0.9500001 && std.f64.abs(q.right) <= 0.9500001
+        if i > 100 && i < 7900 { sum = std.f64.max(sum,std.f64.abs(q.left-tone(i-48,220.0,24000.0).left)) }
+    }
+    assert sum == 0.0 && l.lowest < 0.45
+}

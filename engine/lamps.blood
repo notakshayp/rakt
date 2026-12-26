@@ -1,0 +1,247 @@
+namespace rakt.lamps
+
+/// Many lamps in one scene. The view is cut into small boxes, and each box
+/// lists the lamps that can reach it, so a pixel looks at a few of them.
+@derive(Copy,std.Json)
+pub struct Lamp {
+    pub id:u64
+    pub place:rakt.spatial.Point
+    /// Where a spot lamp points, with length one.
+    pub way:rakt.spatial.Point = .{x:0.0,y:-1.0,z:0.0}
+    /// Nothing is lit beyond this distance.
+    pub reach:f64
+    /// Cosines of the full and the last angle. Two minus ones shine all round.
+    pub full:f64 = -1.0
+    pub last:f64 = -1.0
+    pub power:rakt.spatial.Point
+    pub shadow:bool = false
+}
+@derive(Copy)
+pub struct Eye { pub eye:rakt.spatial.Point, pub forward:rakt.spatial.Point, pub side:rakt.spatial.Point, pub up:rakt.spatial.Point, pub wide:f64, pub tall:f64, pub near:f64, pub far:f64 }
+
+const ACROSS:u64 = 16
+const DOWN:u64 = 9
+const DEEP:u64 = 24
+pub const MOST:u64 = 64
+/// Lamp numbers for each box, back to back. `spilled` counts places that did
+/// not fit, which only a crowd of overlapping lamps can cause.
+pub struct Boxes { near:f64, scale:f64, pub first:Vec<u32>, pub list:Vec<u32>, pub spilled:u64, pub busiest:u64 }
+
+priv fn finite(p:rakt.spatial.Point) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z) }
+pub fn sound(l:Lamp) -> bool { let n = rakt.spatial.dot(l.way,l.way); l.id != 0 && finite(l.place) && finite(l.way) && finite(l.power) && l.power.x >= 0.0 && l.power.y >= 0.0 && l.power.z >= 0.0 && l.reach > 0.0 && l.reach < 10000.0 && l.full >= l.last && l.last >= -1.0 && l.full <= 1.0 && std.f64.abs(n-1.0) < 0.0001 }
+
+/// Light from a lamp at a place, and the direction towards the lamp. It falls
+/// with the square of the distance and reaches exactly zero at `reach`.
+pub fn incoming(l:Lamp,p:rakt.spatial.Point) -> (f64,rakt.spatial.Point) {
+    let d = rakt.spatial.minus(l.place,p)
+    let r2 = rakt.spatial.dot(d,d)
+    if r2 >= l.reach*l.reach { return (0.0,rakt.spatial.v(0.0,1.0,0.0)) }
+    let r = std.f64.max(std.f64.sqrt(r2),0.0001)
+    let to = rakt.motion.scale(d,1.0/r)
+    let q = r2/(l.reach*l.reach)
+    let edge = 1.0-q*q
+    let k = edge*edge/(r2+0.01)
+    if l.last > -1.0 {
+        let c = -rakt.spatial.dot(to,l.way)
+        if c <= l.last { return (0.0,to) }
+        if c < l.full { let t = (c-l.last)/(l.full-l.last); k *= t*t*(3.0-2.0*t) }
+    }
+    (k,to)
+}
+
+/// The smallest ball around what a lamp lights. A narrow spot needs much less
+/// room than its reach.
+priv fn ball(l:Lamp) -> (rakt.spatial.Point,f64) {
+    if l.last <= 0.0 { return (l.place,l.reach) }
+    if l.last < 0.7071067811865476 { let s = std.f64.sqrt(1.0-l.last*l.last); return (rakt.motion.plus(l.place,rakt.motion.scale(l.way,l.reach*l.last)),l.reach*s) }
+    let r = l.reach/(2.0*l.last)
+    (rakt.motion.plus(l.place,rakt.motion.scale(l.way,r)),r)
+}
+
+priv fn slice(b:Boxes,z:f64) -> u64 { if z <= b.near { 0 } else { std.num.min<u64>((std.f64.ln(z/b.near)*b.scale).to_u64(),DEEP-1) } }
+
+/// Sort lamps into the boxes of a view. Boxes grow with distance.
+pub fn sort(e:Eye,lamps:[Lamp]) -> Option<Boxes> {
+    if lamps.len() > 65535 || !(e.near > 0.0) || !(e.far > e.near) || !(e.wide > 0.0) || !(e.tall > 0.0) { return .None }
+    for l in lamps { if !sound(l) { return .None } }
+    let out = Boxes {near:e.near,scale:DEEP.to_f64()/std.f64.ln(e.far/e.near),first:Vec.filled<u32>(ACROSS*DOWN*DEEP+1,0),list:[],spilled:0,busiest:0}
+    let counts = Vec.filled<u32>(ACROSS*DOWN*DEEP,0)
+    let found = Vec.filled<u32>(ACROSS*DOWN*DEEP*MOST,0)
+    for i in 0..lamps.len() {
+        let (c,r) = ball(lamps[i])
+        let d = rakt.spatial.minus(c,e.eye)
+        let x = rakt.spatial.dot(d,e.side)
+        let y = rakt.spatial.dot(d,e.up)
+        let z = rakt.spatial.dot(d,e.forward)
+        if z+r < e.near || z-r > e.far { continue }
+        for k in slice(out,z-r)..slice(out,z+r)+1 {
+            let a = e.near*std.f64.exp(k.to_f64()/out.scale)
+            let b = e.near*std.f64.exp((k+1).to_f64()/out.scale)
+            if k == 0 { a = 0.0 }
+            for j in 0..DOWN {
+                // The box between two rows and two columns, from its corners.
+                let v0 = (j.to_f64()/DOWN.to_f64()*2.0-1.0)*e.tall
+                let v1 = ((j+1).to_f64()/DOWN.to_f64()*2.0-1.0)*e.tall
+                let dy = gap(y,std.f64.min(v0*a,v0*b),std.f64.max(v1*a,v1*b))
+                if dy > r { continue }
+                for h in 0..ACROSS {
+                    let u0 = (h.to_f64()/ACROSS.to_f64()*2.0-1.0)*e.wide
+                    let u1 = ((h+1).to_f64()/ACROSS.to_f64()*2.0-1.0)*e.wide
+                    let dx = gap(x,std.f64.min(u0*a,u0*b),std.f64.max(u1*a,u1*b))
+                    let dz = gap(z,a,b)
+                    if dx*dx+dy*dy+dz*dz > r*r { continue }
+                    let at = (k*DOWN+j)*ACROSS+h
+                    let n = counts[at].to_u64()
+                    if n == MOST { out.spilled += 1; continue }
+                    found[at*MOST+n] = i.to_u32()
+                    counts[at] += 1
+                }
+            }
+        }
+    }
+    for at in 0..counts.len() { for n in 0..counts[at].to_u64() { out.list.push(found[at*MOST+n]) }; out.first[at+1] = out.list.len().to_u32(); out.busiest = std.num.max<u64>(out.busiest,counts[at].to_u64()) }
+    .Some(move out)
+}
+priv fn gap(v:f64,a:f64,b:f64) -> f64 { if v < a { a-v } else if v > b { v-b } else { 0.0 } }
+
+/// The part of the list for a place in the view. U and V run from 0 to 1,
+/// from the left and from the bottom.
+pub fn near(b:Boxes,u:f64,v:f64,z:f64) -> (u64,u64) {
+    let h = std.num.min<u64>((std.num.clamp<f64>(u,0.0,1.0)*ACROSS.to_f64()).to_u64(),ACROSS-1)
+    let j = std.num.min<u64>((std.num.clamp<f64>(v,0.0,1.0)*DOWN.to_f64()).to_u64(),DOWN-1)
+    let at = (slice(b,z)*DOWN+j)*ACROSS+h
+    (b.first[at].to_u64(),b.first[at+1].to_u64())
+}
+
+// ---- Depth pictures
+
+pub struct Depth { pub side:u64, pub far:Vec<f32> }
+priv fn fresh(side:u64) -> Depth { .{side:side,far:Vec.filled<f32>(side*side,1.0e30)} }
+
+/// Draw a triangle whose corners are texels and depths. Depth is linear on
+/// the picture, or one over it when `inverse` is set.
+priv fn cover(mut far:Vec<f32>,stride:u64,ox:u64,oy:u64,side:u64,a:[f64;3],b:[f64;3],c:[f64;3],inverse:bool) {
+    let area = (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
+    if std.f64.abs(area) < 0.0000001 { return }
+    let n = side.to_f64()
+    let x0 = std.num.clamp<f64>(std.f64.floor(std.f64.min(a[0],std.f64.min(b[0],c[0]))-0.5),0.0,n).to_u64()
+    let x1 = std.num.clamp<f64>(std.f64.ceil(std.f64.max(a[0],std.f64.max(b[0],c[0]))+0.5),0.0,n).to_u64()
+    let y0 = std.num.clamp<f64>(std.f64.floor(std.f64.min(a[1],std.f64.min(b[1],c[1]))-0.5),0.0,n).to_u64()
+    let y1 = std.num.clamp<f64>(std.f64.ceil(std.f64.max(a[1],std.f64.max(b[1],c[1]))+0.5),0.0,n).to_u64()
+    for y in y0..y1 { for x in x0..x1 {
+        let px = x.to_f64()+0.5
+        let py = y.to_f64()+0.5
+        let u = ((b[0]-px)*(c[1]-py)-(b[1]-py)*(c[0]-px))/area
+        let v = ((c[0]-px)*(a[1]-py)-(c[1]-py)*(a[0]-px))/area
+        let w = 1.0-u-v
+        if u < 0.0 || v < 0.0 || w < 0.0 { continue }
+        let z = u*a[2]+v*b[2]+w*c[2]
+        if inverse { if z <= 0.0 { continue }; z = 1.0/z }
+        let at = (oy+y)*stride+ox+x
+        if z.to_f32() < far[at] { far[at] = z.to_f32() }
+    } }
+}
+
+/// How much of a place is lit, from nine soft comparisons.
+priv fn soft(far:Vec<f32>,stride:u64,ox:u64,oy:u64,side:u64,x:f64,y:f64,z:f64) -> f64 {
+    let sum = 0.0
+    let fx = x-0.5
+    let fy = y-0.5
+    let ix = std.f64.floor(fx)
+    let iy = std.f64.floor(fy)
+    let dx = fx-ix
+    let dy = fy-iy
+    // A three by three tent moves smoothly between texels.
+    for j in 0u64..4 { for i in 0u64..4 {
+        let wx = if i == 0 { 1.0-dx } else if i == 3 { dx } else { 1.0 }
+        let wy = if j == 0 { 1.0-dy } else if j == 3 { dy } else { 1.0 }
+        let tx = std.num.clamp<f64>(ix-1.0+i.to_f64(),0.0,(side-1).to_f64()).to_u64()
+        let ty = std.num.clamp<f64>(iy-1.0+j.to_f64(),0.0,(side-1).to_f64()).to_u64()
+        if far[(oy+ty)*stride+ox+tx].to_f64() >= z { sum += wx*wy }
+    } }
+    sum/9.0
+}
+
+// ---- The sun
+
+/// One of the sun's pictures. Each covers a ball around a part of the view and
+/// moves in whole texels, so still things have still shadows.
+@derive(Copy)
+pub struct Ring { pub centre:rakt.spatial.Point, pub radius:f64, pub from:f64, pub to:f64, pub texel:f64, pub x:rakt.spatial.Point, pub y:rakt.spatial.Point, pub z:rakt.spatial.Point }
+pub struct Sun { pub rings:Vec<Ring>, pub maps:Vec<Depth>, pub drawn:u64 = 0 }
+
+/// Plan the sun's pictures. `way` is where its light goes. `steady` moves
+/// them in whole texels. Leave it on except to see what happens without it.
+pub fn rings(e:Eye,way:rakt.spatial.Point,count:u64,side:u64,range:f64,steady:bool) -> Option<Vec<Ring>> {
+    let n = std.f64.sqrt(rakt.spatial.dot(way,way))
+    if count == 0 || count > 8 || side < 64 || side > 8192 || !(range > e.near) || !(n > 0.0) || !std.f64.is_finite(n) { return .None }
+    let z = rakt.motion.scale(way,1.0/n)
+    let seed = if std.f64.abs(z.y) < 0.99 { rakt.spatial.v(0.0,1.0,0.0) } else { rakt.spatial.v(1.0,0.0,0.0) }
+    let x = rakt.spatial.cross(seed,z)
+    x = rakt.motion.scale(x,1.0/std.f64.sqrt(rakt.spatial.dot(x,x)))
+    let y = rakt.spatial.cross(z,x)
+    let out:Vec<Ring> = []
+    let from = e.near
+    for i in 0..count {
+        let t = (i+1).to_f64()/count.to_f64()
+        // Between even steps and even ratios.
+        let to = 0.75*e.near*std.f64.pow(range/e.near,t)+0.25*(e.near+(range-e.near)*t)
+        // A ball keeps its size when the view turns.
+        let k = e.wide*e.wide+e.tall*e.tall
+        let mid = std.f64.min((from+to)*0.5*(1.0+k),to)
+        let radius = std.f64.max(std.f64.sqrt((to-mid)*(to-mid)+to*to*k),std.f64.sqrt((mid-from)*(mid-from)+from*from*k))
+        radius = std.f64.ceil(radius*16.0)/16.0
+        // Room for the soft edge.
+        let texel = 2.0*radius/(side-6).to_f64()
+        let c = rakt.motion.plus(e.eye,rakt.motion.scale(e.forward,mid))
+        let cx = rakt.spatial.dot(c,x)
+        let cy = rakt.spatial.dot(c,y)
+        if steady { cx = std.f64.floor(cx/texel)*texel; cy = std.f64.floor(cy/texel)*texel }
+        out.push(.{centre:rakt.motion.plus(rakt.motion.plus(rakt.motion.scale(x,cx),rakt.motion.scale(y,cy)),rakt.motion.scale(z,rakt.spatial.dot(c,z))),radius:radius,from:from,to:to,texel:texel,x:x,y:y,z:z})
+        from = to
+    }
+    .Some(move out)
+}
+priv fn ring_at(r:Ring,side:u64,p:rakt.spatial.Point) -> [f64;3] { let d = rakt.spatial.minus(p,r.centre); [rakt.spatial.dot(d,r.x)/r.texel+side.to_f64()*0.5,rakt.spatial.dot(d,r.y)/r.texel+side.to_f64()*0.5,rakt.spatial.dot(d,r.z)] }
+
+/// Draw every ring. Triangles come as three points each.
+pub fn cast(list:[Ring],side:u64,triangles:[rakt.spatial.Point]) -> Sun {
+    let out = Sun {rings:list.to_vec(),maps:[]}
+    for r in list {
+        let d = fresh(side)
+        for t in 0..triangles.len()/3 {
+            let a = ring_at(r,side,triangles[t*3])
+            let b = ring_at(r,side,triangles[t*3+1])
+            let c = ring_at(r,side,triangles[t*3+2])
+            let s = side.to_f64()
+            if std.f64.max(a[0],std.f64.max(b[0],c[0])) < 0.0 || std.f64.min(a[0],std.f64.min(b[0],c[0])) > s || std.f64.max(a[1],std.f64.max(b[1],c[1])) < 0.0 || std.f64.min(a[1],std.f64.min(b[1],c[1])) > s || std.f64.min(a[2],std.f64.min(b[2],c[2])) > r.radius { continue }
+            cover(mut d.far,side,0,0,side,a,b,c,false)
+            out.drawn += 1
+        }
+        out.maps.push(move d)
+    }
+    out
+}
+
+/// How much sun reaches a place, given its distance in the view and its
+/// normal. Two rings mix over the last tenth, so no line shows between them.
+pub fn sunlit(s:Sun,p:rakt.spatial.Point,n:rakt.spatial.Point,z:f64) -> f64 {
+    for i in 0..s.rings.len() {
+        if z > s.rings[i].to { continue }
+        let a = ring_light(s,i,p,n)
+        let edge = s.rings[i].to-(s.rings[i].to-s.rings[i].from)*0.1
+        if z <= edge { return a }
+        let t = (z-edge)/(s.rings[i].to-edge)
+        let b = if i+1 < s.rings.len() { ring_light(s,i+1,p,n) } else { 1.0 }
+        return a+(b-a)*t
+    }
+    1.0
+}
+priv fn ring_light(s:Sun,i:u64,p:rakt.spatial.Point,n:rakt.spatial.Point) -> f64 {
+    let r = s.rings[i]
+    // Look from a little off the surface, more when the sun grazes it.
+    let c = std.f64.abs(rakt.spatial.dot(n,r.z))
+    let q = rakt.motion.plus(p,rakt.motion.scale(n,r.texel*(0.6+1.8*std.f64.sqrt(std.f64.max(0.0,1.0-c*c)))))
+    let a = ring_at(r,s.maps[i].side,q)
+    soft(s.maps[i].far,s.maps[i].side,0,0,s.maps[i].side,a[0],a[1],a[2]-r.texel*0.5)
+}

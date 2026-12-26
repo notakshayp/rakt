@@ -1,0 +1,63 @@
+# Menus and text
+
+[Fonts](../engine/fonts.blood) · [Shaping](../engine/fonts_shape.blood) · [Lines and glyphs](../engine/fonts_text.blood) · [Drawing](../engine/interface_draw.blood) · [Typing](../engine/interface_field.blood) · [Example](../examples/consumer/prism/menu.blood) · [Check](../bench/menu.blood)
+
+The engine draws its own text and menus, so they look the same on every platform. Letters join, stack and change places as Latin, Arabic and Devanagari need.
+
+![A menu in English, German, Arabic and Hindi at 200 percent, and an Arabic sign and subtitle in a harbour](evidence/menus.png)
+
+These are CPU views.
+
+## Text
+
+1. `rakt.fonts.open` reads a TrueType font. Put several into `Faces`. Each letter uses the first font that has it.
+2. `typeset` turns text into lines no wider than a given width. The first strong letter decides the direction, and numbers and brackets fall into place inside right-to-left text.
+3. `caret` gives the cursor's place before any letter.
+4. `cache` makes a square picture for glyphs that never grows. Call `frame` once per frame. When the picture is full, it forgets what was used longest ago.
+
+Game fonts often hold only the letters a game needs. Keep the font's layout tables when you cut one down, or joining stops working. The example's subsets of Noto Sans come under the SIL Open Font License, and [the license](../examples/consumer/prism/type/LICENSE.md) goes with them.
+
+## Menus
+
+`compose_screen` takes the same items as `layout` from [inputs](inputs.md), so focus, accessibility data and hit tests stay the same. Rows grow with their text. `paint_screen` adds rectangles to a `Sheet`: panels, glyphs, pictures, the focus ring, the cursor and a scroll bar. Clipping is done in the list itself, so a screen without pictures is one GPU batch.
+
+| Need | Call |
+| --- | --- |
+| Move the focus ring and scroll smoothly | `progress`, which jumps at once with reduced motion |
+| Type and edit | `field`, `insert`, `erase`, `move_caret` |
+| Show an input method's draft | `compose`, then `insert` when it is accepted |
+| Place the input method's list | `composing_at` |
+| Put a screen in the world | `Sign`, with `meet` for drawing and for pointing |
+| Check colors | `contrast`. Text needs at least 4.5. |
+
+## Check it
+
+The **Menus in four languages** row in the [shared suite](benchmarks.md) completes a menu with 18 key presses, a name typed through an input method and a settings page. In an exported SDK:
+
+```sh
+blood run menucheck.main --release
+```
+
+| Measured | Result |
+| --- | ---: |
+| Menus completed | 8 of 8: four languages at 100% and 200% |
+| Letters missing, lost or outside their row | 0 |
+| Steps where the focus was out of view | 0 |
+| Lowest contrast | 10.2 |
+| GPU batches and most rectangles in a screen | 1 and 174 |
+| Building a screen, p95 at 200%, English / German | 0.17 / 0.18 ms |
+| The same in Arabic / Hindi | 0.40 / 1.57 ms |
+| Glyph picture | 1 MB for all eight menus, 990 glyphs |
+| Three font subsets | 148 KB |
+
+Every screen here is laid out again each frame. Keep a `Screen` while its text stays the same to save most of this time. Times are from one core of a shared Linux x86-64 virtual machine.
+
+During development, 18,037 texts in the three scripts matched HarfBuzz glyph for glyph and place for place, with the full Noto Sans fonts. 24,000 mixed orderings matched an independent implementation of Unicode's direction rules. The engine's own tests keep a few HarfBuzz results.
+
+## Limits
+
+- The Metal shader, its GPU time and the link to the system's own input method are not done.
+- Other scripts that need reordering, such as Bengali, Tamil or Thai, are not supported yet. Chinese and Japanese draw, but lines break only at spaces.
+- Fonts need TrueType outlines. Color emoji and fonts with PostScript outlines do not open.
+- Hints for small sizes are ignored. Text is smooth instead of snapped to pixels.
+- Invisible controls that force a direction are ignored.
