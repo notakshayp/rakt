@@ -48,7 +48,7 @@ Times are from one core of a shared Linux x86-64 virtual machine.
 
 ## Limits
 
-- The Metal renderer does not draw decals yet. GPU time and memory are not measured.
+- The Metal renderer does not draw decals yet. GPU time and memory are not measured. [`rakt.kernels.lay_marks`](shared-shaders.md) lays them on a graphics device, tried on a software one.
 - Losses with a coarse mesh are at the edges of marks, where its flat sides differ from the round body.
 - 28 of 3,919 points had more than 16 decals. Those at the bottom were left out.
 - The caller supplies the place at rest for bent meshes.

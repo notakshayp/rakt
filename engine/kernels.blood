@@ -1161,7 +1161,123 @@ void run(uint3 id) {
     lit[i] = float4(sum,1.0);
 }"}
 }
-pub fn all() -> Vec<rakt.shade.Kernel> { [openness(),smooth(),smooth_colors(),mirror(),steady(),fog(),fog_sum(),glow_rays(),glow_mix(),glow_store(),bend(),rebuild(),shine()] }
+
+/// `rakt.decals.lay` for a list of surface points. Lists: the six of
+/// `rakt.decals.Rows`, then for each point its place at rest with the size of a
+/// pixel there, the direction of the surface at rest, three whole numbers
+/// (owner, and the kinds with the high part first), ink with roughness, and
+/// its direction. The results are ink with roughness, and direction with the
+/// number of decals that show, plus 100 when some were left out.
+pub fn lay_marks() -> rakt.shade.Kernel {
+    .{name:"lay_marks",lists:[.{name:"marks",of:.Float},.{name:"bits",of:.Uint},.{name:"heads",of:.Uint},.{name:"links",of:.Uint},.{name:"arts",of:.Uint},.{name:"dots",of:.Float},.{name:"rest",of:.Float4},.{name:"flat_way",of:.Float4},.{name:"who",of:.Uint},.{name:"ink",of:.Float4},.{name:"outs",of:.Float4},
+        .{name:"inked",of:.Float4,written:true},.{name:"turned",of:.Float4,written:true}],numbers:[.{name:"count",of:.Uint},.{name:"cell",of:.Float}],group:[64,1,1],long:true,body:"
+float3 mark3(uint i) { return float3(marks[i],marks[i+1u],marks[i+2u]); }
+// One dot between four, weighted by cover. Outside of the picture is nothing.
+void look(uint art,uint copy,float u,float v,INOUT(float4) paint,INOUT(float3) bump) {
+    uint w = max(arts[art*16u]>>copy,1u);
+    uint h = max(arts[art*16u+1u]>>copy,1u);
+    uint from = arts[art*16u+3u+copy];
+    float x = u*float(w)-0.5;
+    float y = v*float(h)-0.5;
+    float i = floor(x);
+    float j = floor(y);
+    paint = float4(0.0,0.0,0.0,0.0);
+    bump = float3(0.0,0.0,0.0);
+    for (uint q = 0u; q < 4u; q++) {
+        float p = i+float(q&1u);
+        float r = j+float(q>>1);
+        if (p < 0.0 || r < 0.0 || p >= float(w) || r >= float(h)) continue;
+        float k = ((q&1u) == 0u ? 1.0-(x-i) : x-i)*((q&2u) == 0u ? 1.0-(y-j) : y-j);
+        uint d = (from+uint(r)*w+uint(p))*7u;
+        paint += float4(dots[d],dots[d+1u],dots[d+2u],dots[d+3u])*k;
+        bump += float3(dots[d+4u],dots[d+5u],dots[d+6u])*k;
+    }
+}
+bool touch(uint slot,uint i,INOUT(float4) paint,INOUT(float3) bump) {
+    uint m = slot*18u;
+    uint b = slot*5u;
+    if ((bits[b+2u]&who[i*3u+1u]) == 0u && (bits[b+3u]&who[i*3u+2u]) == 0u) return false;
+    float3 half_size = mark3(m+3u);
+    float3 v = rest[i].xyz-mark3(m);
+    float3 way = mark3(m+12u);
+    float x = dot(v,mark3(m+6u))/half_size.x;
+    float y = dot(v,mark3(m+9u))/half_size.y;
+    float z = abs(dot(v,way)/half_size.z);
+    if (!(abs(x) < 1.0 && abs(y) < 1.0 && z < 1.0)) return false;
+    float c = dot(flat_way[i].xyz,way);
+    float slope = marks[m+16u];
+    if (c <= slope) return false;
+    float k = marks[m+15u]*min((c-slope)/min(0.15,1.0-slope),1.0)*min((1.0-z)*4.0,1.0);
+    // The copy whose dots are as large as a pixel.
+    uint art = bits[b+4u];
+    float size = rest[i].w*float(arts[art*16u])/(2.0*half_size.x);
+    uint copy = 0u;
+    while (size > 1.5 && copy+1u < arts[art*16u+2u]) { size *= 0.5; copy++; }
+    look(art,copy,x*0.5+0.5,y*0.5+0.5,paint,bump);
+    if (paint.w*k <= 0.001) return false;
+    paint = paint*k;
+    bump = bump*k;
+    return true;
+}
+bool below(uint high,uint low,uint other_high,uint other_low) { return high < other_high || (high == other_high && low < other_low); }
+void run(uint3 id) {
+    uint i = id.x;
+    if (i >= count) return;
+    inked[i] = ink[i];
+    turned[i] = float4(outs[i].xyz,0.0);
+    uint owner = who[i*3u];
+    float3 at = floor(rest[i].xyz/cell);
+    if (owner > 65535u || !(at.x >= -32768.0 && at.y >= -32768.0 && at.z >= -32768.0 && at.x <= 32767.0 && at.y <= 32767.0 && at.z <= 32767.0)) return;
+    uint high = (owner<<16)|uint(int(at.x)+32768);
+    uint low = (uint(int(at.y)+32768)<<16)|uint(int(at.z)+32768);
+    uint link = heads[((low^((high<<3)|(low>>29)))*2654435761u)>>16];
+    if (link == 4294967295u) return;
+    uint order_high[16];
+    uint order_low[16];
+    uint slots[16];
+    float4 paints[16];
+    float3 bumps[16];
+    uint n = 0u;
+    bool over = false;
+    while (link != 4294967295u) {
+        uint l = link*4u;
+        link = links[l+3u];
+        if (links[l] != high || links[l+1u] != low) continue;
+        uint slot = links[l+2u];
+        uint oh = bits[slot*5u];
+        uint ol = bits[slot*5u+1u];
+        // Past the limit, what lies on top wins.
+        if (n == 16u && below(oh,ol,order_high[0],order_low[0])) { over = true; continue; }
+        float4 paint;
+        float3 bump;
+        if (!touch(slot,i,paint,bump)) continue;
+        uint q = n;
+        if (n == 16u) {
+            over = true;
+            for (uint m = 1u; m < 16u; m++) { order_high[m-1u] = order_high[m]; order_low[m-1u] = order_low[m]; slots[m-1u] = slots[m]; paints[m-1u] = paints[m]; bumps[m-1u] = bumps[m]; }
+            q = 15u;
+        } else n++;
+        while (q > 0u && below(oh,ol,order_high[q-1u],order_low[q-1u])) { order_high[q] = order_high[q-1u]; order_low[q] = order_low[q-1u]; slots[q] = slots[q-1u]; paints[q] = paints[q-1u]; bumps[q] = bumps[q-1u]; q--; }
+        order_high[q] = oh;
+        order_low[q] = ol;
+        slots[q] = slot;
+        paints[q] = paint;
+        bumps[q] = bump;
+    }
+    float4 c = ink[i];
+    float3 push = float3(0.0,0.0,0.0);
+    for (uint q = 0u; q < n; q++) {
+        float keep = 1.0-paints[q].w;
+        c = float4(c.xyz*keep+paints[q].xyz,c.w*keep+bumps[q].z);
+        push = push*keep+mark3(slots[q]*18u+6u)*bumps[q].x+mark3(slots[q]*18u+9u)*bumps[q].y;
+    }
+    inked[i] = c;
+    float3 v = outs[i].xyz;
+    if (push.x != 0.0 || push.y != 0.0 || push.z != 0.0) { v += push; v = v/sqrt(max(dot(v,v),0.000001)); }
+    turned[i] = float4(v,float(n)+(over ? 100.0 : 0.0));
+}"}
+}
+pub fn all() -> Vec<rakt.shade.Kernel> { [openness(),smooth(),smooth_colors(),mirror(),steady(),fog(),fog_sum(),glow_rays(),glow_mix(),glow_store(),bend(),rebuild(),shine(),lay_marks()] }
 
 test "every kernel can be written for every language" {
     for k in all() { for t in [rakt.shade.Tongue.Metal,rakt.shade.Tongue.Glsl,rakt.shade.Tongue.Hlsl] { assert rakt.shade.write(k,t) is .Ok(_) } }
