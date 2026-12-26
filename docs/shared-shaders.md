@@ -36,7 +36,7 @@ blood run shadewrite.main
 blood run shadecheck.main --release
 ```
 
-The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, reflections, fog, bounced light and talking heads on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
+The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, reflections, fog, bounced light, talking heads, upscaling and lamps on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
 
 | Measured in three views of 320 × 180 | Contact shadows | Smoothed |
 | --- | ---: | ---: |
@@ -109,11 +109,44 @@ Times are from three runs one after the other on an idle host, without the first
 
 256 full heads need far too much memory for a small machine. Use simpler meshes in the distance, as [#211](https://github.com/notakshayp/rakt/issues/211) asks.
 
+`rakt.kernels.rebuild` does the work of [`rakt.upscale.add`](upscaling.md). `rakt.upscale.rows` checks each frame first and prepares it. The device keeps the past of the full picture. A frame counts as soon as it is prepared. If it does not reach the device, or the device fails, call `rakt.upscale.lost` and drop all that were prepared after it. `cut` forgets the past on both sides.
+
+| Every pixel of every frame, the kept past included | 320 × 180, 23 frames | 2560 × 1664, 2 frames |
+| --- | ---: | ---: |
+| Difference in light, of the mean, largest | 0.0002% | 0.00005% |
+| Pixels that differ by more than 0.02 | 0 | 0 |
+| Largest difference in depth, in age (at most 24), and in what is usual | 0, 0.19, 0.02 | 0, 0.02, 0.11 |
+| Difference when the motion is left out | 1.6% to 2.6% | 1.1% |
+| The same after a cut or a lost frame, where it must not matter | 0.00001% | not tried |
+| Calls and groups | 1, 900 | 1, 2 rows of 65,535 |
+| Memory | 6.6 to 7.1 MiB | 488 MiB |
+| Time in three quiet runs on a software device with four cores, of frames with a past | 3 to 5 ms | 340 to 347 ms |
+| Time of the CPU version on one core | 9 to 12 ms | 823 to 833 ms |
+
+The past alone takes 72 bytes for each full pixel, 293 MiB for the larger picture. That is much for a small machine. Half precision for colors and what is usual would nearly halve it.
+
+`rakt.kernels.shine` does the work of [`rakt.lamps.arriving`](lamps.md) for every pixel: the short list of lamps for its box, their shadows, and the sun with its rings. Fog uses the same source for lamps and shadows. The CPU still draws the shadow pictures.
+
+| 640 × 360 pixels in the night market, with a low sun | 1 lamp | 32 | 256 |
+| --- | ---: | ---: | ---: |
+| Difference in light, of the mean | 0.00004% | 0.00003% | 0.00004% |
+| Pixels that differ by more than a tenth | 0 | 0 | 0 |
+| Difference when every shadow tile is taken from its neighbour | 2.6% | 3.7% | 1.2% to 1.4% |
+| Calls and memory, at most 1 and 48 MiB in the check | 1, 42.6 MiB | 1, 42.6 MiB | 1, 42.7 MiB |
+| Time in six quiet runs on a software device with four cores | 7 ms | 10 to 13 ms | 16 to 21 ms |
+| Time of the CPU version on one core | 21 to 24 ms | 39 to 52 ms | 58 to 71 ms |
+
+The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the four rings of the sun.
+
+## Large pictures
+
+A device needs to accept no more than 65,535 groups in a row. With 64 calls each that is 4,194,240 pixels, fewer than a 13 inch MacBook Air shows (2560 × 1664), and half of 4K. All kernels here are `long`: `rakt.shade.spread` says how many groups to ask for across and down, and the body still sees one count in `id.x`. 4K takes two rows and 8K eight.
+
 Memory in these tables is every buffer that the example holds at once, also the ones for the results that are wrong on purpose.
 
 ## Limits
 
-- Only contact shadows, their smoothing, reflections, fog, bounced light and bending characters are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
+- Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling and lamps with their shadows are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
 - The Vulkan device was a software one. No time on graphics hardware is known.
 - The HLSL text compiles with `glslangValidator`. Microsoft's compiler has not seen it, and it has not run.
 - Lists only. Pictures, samplers, counters and shared memory within a group are missing.
