@@ -148,8 +148,10 @@ The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the f
 | Pixels with more than 16 marks, where the lowest are left out | 974 | 853 each |
 | Difference in color when every mark is a tenth too wide | 0.010 | 0.012 |
 | Calls and memory, at most 1 and 40 MiB in the check | 1, 21.4 MiB | 1, 29.2 MiB |
-| Time in three quiet runs on a software device with four cores | 45 to 62 ms | 44 to 65 ms |
-| Time of the CPU version on one core | 85 to 89 ms | 89 to 104 ms |
+| Software device, four cores | 62.01 to 247.22 ms | 56.13 to 74.12 ms |
+| CPU, one core | 88.56 to 99.77 ms | 106.01 to 186.42 ms |
+
+These are the full ranges of three isolated release runs after the coverage fix in `5b63667`, on Linux x86-64 with an AMD EPYC 9V45 and llvmpipe (LLVM 19.1.7). Build the exported example with `blood build shadecheck.main --release -o shadecheck-run` and run `./shadecheck-run` three times. The first distant device call took 247.22 ms. The next two took 62.01 and 68.93 ms. The first close CPU measurement was 186.42 ms. These timings include the slow samples. They measure software execution only.
 
 Use metres. A CPU pool needs a finite cell greater than 0.001. For upload, the largest cell is the largest finite single-precision number (3.4028234663852886 × 10³⁸). Both `rows` and `rakt.shade.pack` use `rakt.shade.fits_float` and accept that endpoint. A larger finite cell can still be used on the CPU. The CPU may store a centre up to 32,000 cells from zero per axis. Before any conversion, `rows` refuses a live centre or half size outside the finite single-precision range, even when the pictures are already on the device. It checks the picture values when packing them too. Removing an unsupported decal makes the pool eligible again. Half sizes outside 0.000001 to 10⁹ metres within that range contribute to `left_out` and have zero strength.
 
