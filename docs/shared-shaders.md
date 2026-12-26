@@ -36,7 +36,7 @@ blood run shadewrite.main
 blood run shadecheck.main --release
 ```
 
-The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, fog and bounced light on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
+The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, reflections, fog, bounced light and talking heads on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
 
 | Measured in three views of 320 × 180 | Contact shadows | Smoothed |
 | --- | ---: | ---: |
@@ -55,7 +55,7 @@ Two pixels lie on a border where single precision picks the neighbour.
 | Boxes that differ by more than 2% | 0 |
 | Difference in light when one number of the call is 20% wrong | 1% to 16% |
 | Time on a software device with four cores, and on one core of the CPU | 7 to 14 ms, 36 to 54 ms |
-| Calls and memory of a frame, and the limits of the check | 2 calls, 29.1 MiB. At most 2 and 32 MiB |
+| Calls and memory of a frame, and the limits of the check | 2 calls, 30.8 MiB. At most 2 and 32 MiB |
 
 About 16 MiB of it is the shadow picture of the lamps, and 8 MiB the two of the sun.
 
@@ -83,9 +83,37 @@ All results are finite. What passes through the fog differs by at most 0.000003.
 
 Each frame asks for 24 calls at most. The device holds 4.1 MiB for the house and 8.1 MiB for the tunnel. The check allows 24 calls and 16 MiB.
 
+`rakt.kernels.mirror`, `smooth_colors` and `steady` do the work of [`rakt.nearby.reflect`, `smooth` and `settle`](contact-and-reflections.md). `rakt.nearby.mirror_numbers`, `probe_rows` and `steady_numbers` prepare what they read. The device blends its own frames.
+
+| Measured in eight frames of 57,600 pixels with a moving eye, about 15,000 of them reflect | Result |
+| --- | ---: |
+| Difference of the finished reflections, of the mean, largest frame | 0.05% |
+| Pixels where the ray met another thing, largest frame | 3 |
+| Rays that the screen answered, difference to the CPU | at most 1 of 12,000 |
+| Difference when the probe stands half a metre off | 11% to 12% |
+| Time on a software device with four cores, and on one core of the CPU | 8 to 12 ms, 19 to 23 ms |
+| Calls and memory of a frame, and the limits of the check | 3 calls, 6.5 MiB. At most 3 and 16 MiB |
+
+Times are from three runs one after the other on an idle host, without the first frame. That one has no past to read, and takes 12 to 13 ms on the CPU. Single precision sends a few rays past an edge that the CPU still meets.
+
+`rakt.kernels.bend` does the work of [`rakt.faces.change`](talking-faces.md) for a crowd that shares one mesh. `rakt.faces.mesh_rows` sorts the shapes by vertex for it, and `rakt.kernels.at_once` says how many members fit into one call.
+
+| Three frames of talking heads, 21,441 vertices each | 1 | 32 | 256 |
+| --- | ---: | ---: | ---: |
+| Largest distance to the CPU, in millimetres | 0.00003 | 0.00004 | 0.00004 |
+| Largest difference in movement since the frame before, in millimetres | 0.00004 | 0.00006 | 0.00006 |
+| Distance when the expressions are left out, in millimetres | 5.6 | 5.6 | 5.6 |
+| Calls and memory | 1, 3.1 MiB | 1, 33.5 MiB | 2, 253.4 MiB |
+| Time on a software device with four cores, after the first frame | 0.8 to 1.0 ms | 4 to 10 ms | 30 to 50 ms |
+| Time of the CPU version on one core | 0.3 to 0.4 ms | 9 to 10 ms | 70 to 74 ms |
+
+256 full heads need far too much memory for a small machine. Use simpler meshes in the distance, as [#211](https://github.com/notakshayp/rakt/issues/211) asks.
+
+Memory in these tables is every buffer that the example holds at once, also the ones for the results that are wrong on purpose.
+
 ## Limits
 
-- Only contact shadows, their smoothing, fog and bounced light are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
+- Only contact shadows, their smoothing, reflections, fog, bounced light and bending characters are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
 - The Vulkan device was a software one. No time on graphics hardware is known.
 - The HLSL text compiles with `glslangValidator`. Microsoft's compiler has not seen it, and it has not run.
 - Lists only. Pictures, samplers, counters and shared memory within a group are missing.
