@@ -36,7 +36,7 @@ blood run shadewrite.main
 blood run shadecheck.main --release
 ```
 
-The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, reflections, fog, bounced light, talking heads and upscaling on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
+The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, reflections, fog, bounced light, talking heads, upscaling and lamps on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
 
 | Measured in three views of 320 × 180 | Contact shadows | Smoothed |
 | --- | ---: | ---: |
@@ -119,9 +119,22 @@ Single precision sends a few rays past an edge that the CPU still meets.
 | Calls and memory of a frame, and the limits of the check | 1 call, 4.4 to 4.7 MiB. At most 1 and 8 MiB |
 | Time on a software device with four cores, and on one core of the CPU | 3 to 6 ms, 11 to 12 ms |
 
+`rakt.kernels.shine` does the work of [`rakt.lamps.arriving`](lamps.md) for every pixel: the short list of lamps for its box, their shadows, and the sun with its rings. Fog uses the same source for lamps and shadows. The CPU still draws the shadow pictures.
+
+| 640 × 360 pixels in the night market, with a low sun | 1 lamp | 32 | 256 |
+| --- | ---: | ---: | ---: |
+| Difference in light, of the mean | 0.00004% | 0.00003% | 0.00004% |
+| Pixels that differ by more than a tenth | 0 | 0 | 0 |
+| Difference when every shadow tile is taken from its neighbour | 2.6% | 3.7% | 1.2% to 1.4% |
+| Calls and memory, at most 1 and 48 MiB in the check | 1, 42.6 MiB | 1, 42.6 MiB | 1, 42.7 MiB |
+| Time on a software device with four cores | not known, the driver compiled | 11 ms | 19 ms |
+| Time of the CPU version on one core | 26 ms | 46 ms | 64 to 69 ms |
+
+The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the four rings of the sun.
+
 ## Limits
 
-- Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters and upscaling are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
+- Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling and lamps with their shadows are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
 - The Vulkan device was a software one. No time on graphics hardware is known.
 - The HLSL text compiles with `glslangValidator`. Microsoft's compiler has not seen it, and it has not run.
 - Lists only. Pictures, samplers, counters and shared memory within a group are missing.
