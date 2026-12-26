@@ -145,7 +145,7 @@ The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the f
 | Points, and those with marks | 150,610, 112,063 | 226,560 each, 150,577 and 147,712 |
 | Mean difference in color, roughness and direction, at most | 0.0000002 | 0.0000003 |
 | Pixels that differ by more than 0.02, or show another number of marks | 0 | 0 |
-| Pixels with more than 16 marks, where the lowest are left out | 978 | 861 each |
+| Pixels with more than 16 marks, where the lowest are left out | 974 | 853 each |
 | Difference in color when every mark is a tenth too wide | 0.010 | 0.012 |
 | Calls and memory, at most 1 and 40 MiB in the check | 1, 21.4 MiB | 1, 29.2 MiB |
 | Time in three quiet runs on a software device with four cores | 45 to 62 ms | 44 to 65 ms |
@@ -156,6 +156,8 @@ Use metres. A CPU pool needs a finite cell greater than 0.001. For upload, the l
 Keep receiver coordinates in the same finite range and near the local origin. A number that fits can still lose small offsets in single precision. Rebase large worlds before packing a pool and its points. The device guard for invalid points leaves the surface unchanged.
 
 Pack each point's owner and kinds with `rakt.decals.receiver`. An owner above 65,535 has no decals. Cut to 32 bits it could pass for one that has, so `receiver` turns it into a number that never matches. The example checks this on the device: 32 marked points, each also with four owners whose low bits match and at five places that are not finite or too far out. The 32 show their marks and the other 288 come back exactly as they went in. Packed as their low 32 bits, 64 of them got marks of another owner.
+
+The last check places 17 marks at one point. Both receivers take the newest 16. Only the second accepts the oldest mark. The CPU's exhaustive search, the cell search and the shader must all report 16 displayed on both receivers, with an omitted mark on the second alone. Testing the layer before testing coverage used to flag both. That also gave four false reports in the distant view above and eight in each close view.
 
 ## Large pictures
 
