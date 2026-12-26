@@ -8,7 +8,7 @@ The [fence game](../examples/consumer/prism/evidence_windows.blood) generates a 
 
 [`rakt.temporal.inspect_probe`](../engine/inspection.blood) records pose, jitter, motion, surface ID, axial depth and the sampled texture decision at a probe. The fence uses pixel 1334, column 54 and row 20 in a 64 × 48 image. Each texture record contains projected footprint, tier, asset, level count, first resident level and sampled level. Intervals are null in this synthetic offline run. A cut, skip or absent device counter must never be interpreted as zero time.
 
-Give `replay_window` the previous clean image, current control, current candidate, probe index and tolerances for camera drift, relative depth and linear light. The returned probes show the named point. The surface test covers every stable opaque pixel. The control defines which pixels survive reprojection. Valid motion and newly exposed surfaces should be clear. A stationary image is legal when its control is unchanged.
+Give `replay_window` the previous clean image, current control, current candidate, probe index and tolerances for camera drift, relative depth and linear light. The returned probes show the named point. When the current views have matching camera projections, near planes and sampling offsets, the surface test covers every stable opaque pixel. The control defines which pixels survive reprojection. Valid motion and newly exposed surfaces should be clear. A stationary image is legal when its control is unchanged.
 
 | JSON name | Change at tick 25 | Diagnostic |
 | --- | --- | --- |
@@ -19,4 +19,6 @@ Give `replay_window` the previous clean image, current control, current candidat
 | jitter | Shift the horizontal sampling position by 0.25 px | Pose drift above 0.1 px |
 | flash | Raise linear red at the probe to 16 | One light fault |
 
-A shifted sampling position suppresses the same-pixel lighting comparison. A held image can also fail lighting checks. Invalid views, a skip, a cut across the pair, unusable thresholds or insufficient stable samples return no evidence. `failed=false` requires a valid comparison. These files test diagnostics only. A device run must supply independent presentation and resource measurements.
+A valid window with unmatched current views preserves the route and probe evidence and reports `surfaces=null`. The combined record includes a `subpixel` control that renders the fence at tick 25 with an injected 0.0625 px offset. With the 0.1 px drift threshold it reports `window=true`, `jitter=false`, `failed=false` and `surfaces=false` for the presence of a surface comparison. A `failed=false` window has no fault in the checks that ran. Coverage, depth and light require surface evidence.
+
+A held image can also fail lighting checks. Invalid views, a skip, a cut across the pair, unusable thresholds or insufficient stable samples return no evidence. The offline CPU-rendered fence and injected offset test diagnostics. A device run must supply independent presentation and resource measurements.
