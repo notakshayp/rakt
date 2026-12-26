@@ -162,6 +162,313 @@ priv fn fog_names() -> Vec<rakt.shade.Number> {
     n
 }
 
+/// The names behind `rakt.bounce.glow_numbers`, in its order.
+priv fn glow_names() -> Vec<rakt.shade.Number> {
+    let n:Vec<rakt.shade.Number> = []
+    for q in ["nx","ny","nz"] { n.push(.{name:q.clone(),of:.Uint}) }
+    for q in ["base_x","base_y","base_z"] { n.push(.{name:q.clone(),of:.Int}) }
+    for q in ["spacing","reach"] { n.push(.{name:q.clone(),of:.Float}) }
+    for q in ["sun_way_","sun_","top_","level_"] { three(mut n,q) }
+    for q in ["lamp_count","part_count","first_row","row_count"] { n.push(.{name:q.clone(),of:.Uint}) }
+    n
+}
+/// The direction of ray `k` of a row.
+priv const LEAN:str = "float3 way_of(uint row,uint k) {
+    uint r = row*16u+6u;
+    float3 e = float3(even[k*3u],even[k*3u+1u],even[k*3u+2u]);
+    float x = e.x*rows[r]-e.y*rows[r+1u];
+    float y = e.y*rows[r]+e.x*rows[r+1u];
+    float u = x*rows[r+2u]+e.z*rows[r+3u];
+    return float3(u*rows[r+4u]-y*rows[r+5u],u*rows[r+5u]+y*rows[r+4u],e.z*rows[r+2u]-x*rows[r+3u]);
+}
+"
+/// `rakt.bounce.update`, the rays: what each of the 128 rays of a probe meets
+/// and how much light comes from there. Lists: the six of `WorldRows`,
+/// `lamp_rows`, the stands and the light of all probes, `even_rows`, the rows
+/// of the step and the result. One call for each ray.
+pub fn glow_rays() -> rakt.shade.Kernel {
+    .{name:"glow_rays",lists:[.{name:"boxes",of:.Float},.{name:"kids",of:.Uint},.{name:"tris",of:.Float},.{name:"kinds",of:.Uint},.{name:"parts",of:.Uint},.{name:"stuff",of:.Float},.{name:"lamps",of:.Float},
+        .{name:"stands",of:.Float4},.{name:"light",of:.Float},.{name:"even",of:.Float},.{name:"rows",of:.Float},.{name:"seen",of:.Float4,written:true}],numbers:glow_names(),group:[64,1,1],body:"$LEAN
+// 1.0e30 stands for never.
+float flip(float d) { if (abs(d) < 1.0e-15) return d < 0.0 ? -1.0e15 : 1.0e15; return 1.0/d; }
+float enters(uint n,float3 o,float3 d,float most) {
+    float3 s = (float3(boxes[n*6u],boxes[n*6u+1u],boxes[n*6u+2u])-o)*d;
+    float3 t = (float3(boxes[n*6u+3u],boxes[n*6u+4u],boxes[n*6u+5u])-o)*d;
+    float3 a = min(s,t);
+    float3 b = max(s,t);
+    float near = max(max(a.x,a.y),max(a.z,0.0));
+    float far = min(min(b.x,b.y),min(b.z,most));
+    return near <= far*1.000001 ? near : 1.0e30;
+}
+float3 tri3(uint i) { return float3(tris[i],tris[i+1u],tris[i+2u]); }
+// How far a triangle is. Below zero its back is seen, zero means a miss.
+float touch(uint i,float3 p,float3 way,float most) {
+    float3 u = tri3(i*9u+3u);
+    float3 v = tri3(i*9u+6u);
+    float3 h = cross(way,v);
+    float d = dot(u,h);
+    if (abs(d) < 1.0e-13) return 0.0;
+    float3 s = p-tri3(i*9u);
+    float a = dot(s,h)/d;
+    if (a < 0.0 || a > 1.0) return 0.0;
+    float3 q = cross(s,u);
+    float b = dot(way,q)/d;
+    if (b < 0.0 || a+b > 1.0) return 0.0;
+    float k = dot(v,q)/d;
+    if (k <= 0.0005 || k >= most) return 0.0;
+    return d < 0.0 ? -k : k;
+}
+// The nearest face, or any face at all. Returns its number plus one.
+uint hit(float3 p,float3 way,float most,bool any_face,INOUT(float) far,INOUT(bool) back) {
+    float3 d = float3(flip(way.x),flip(way.y),flip(way.z));
+    uint found = 0u;
+    far = most;
+    back = false;
+    uint stack[48];
+    float ways[48];
+    for (uint w = 0u; w < part_count; w++) {
+        uint n = 0u;
+        float e = enters(parts[w],p,d,far);
+        if (e < 1.0e30) { stack[0] = parts[w]; ways[0] = e; n = 1u; }
+        while (n > 0u) {
+            n--;
+            if (ways[n] > far*1.000001) continue;
+            uint at = stack[n];
+            uint first = kids[at*2u];
+            uint count = kids[at*2u+1u];
+            if (count > 0u) {
+                for (uint i = first; i < first+count; i++) {
+                    float k = touch(i,p,way,far);
+                    if (k == 0.0) continue;
+                    found = i+1u;
+                    far = abs(k);
+                    back = k < 0.0;
+                    if (any_face) return found;
+                }
+                continue;
+            }
+            float a = enters(first,p,d,far);
+            float b = enters(first+1u,p,d,far);
+            if (n > 45u) continue;
+            // The nearer one is looked at first.
+            uint one = a <= b ? 1u : 0u;
+            float late = max(a,b);
+            float soon = min(a,b);
+            if (late < 1.0e30) { stack[n] = first+one; ways[n] = late; n++; }
+            if (soon < 1.0e30) { stack[n] = first+1u-one; ways[n] = soon; n++; }
+        }
+    }
+    return found;
+}
+bool open_way(float3 p,float3 way,float most) { float far; bool back; return hit(p,way,most,true,far,back) == 0u; }
+float3 lamp3(uint i) { return float3(lamps[i],lamps[i+1u],lamps[i+2u]); }
+// Light straight from the sun and the lamps.
+float3 direct(float3 p,float3 n) {
+    float3 sum = float3(0.0,0.0,0.0);
+    float3 from = p+n*0.002;
+    float3 sun = float3(sun_x,sun_y,sun_z);
+    float3 sun_way = float3(sun_way_x,sun_way_y,sun_way_z);
+    float g = -dot(sun_way,n);
+    if (g > 0.0 && sun.x+sun.y+sun.z > 0.0 && open_way(from,-sun_way,10000.0)) sum = sun*(g/3.14159265);
+    for (uint i = 0u; i < lamp_count; i++) {
+        uint at = i*16u;
+        float3 d = lamp3(at)-p;
+        float reach2 = lamps[at+3u]*lamps[at+3u];
+        float r2 = dot(d,d);
+        if (r2 >= reach2) continue;
+        float3 to = d/max(sqrt(r2),0.0001);
+        float q = r2/reach2;
+        float edge = 1.0-q*q;
+        float k = edge*edge/(r2+0.01);
+        float last = lamps[at+11u];
+        if (last > -1.0) {
+            float c = -dot(to,lamp3(at+4u));
+            if (c <= last) continue;
+            if (c < lamps[at+7u]) { float t = (c-last)/(lamps[at+7u]-last); k *= t*t*(3.0-2.0*t); }
+        }
+        float c = dot(to,n);
+        if (k*c <= 0.00001) continue;
+        if (open_way(from,to,sqrt(r2))) sum += lamp3(at+8u)*(k*c/3.14159265);
+    }
+    return sum;
+}
+float side_of(float v) { return v < 0.0 ? -1.0 : 1.0; }
+// The four texels around a direction and how much each counts.
+void four(uint n,float3 d,INOUT(uint4) at,INOUT(float4) w) {
+    float s = abs(d.x)+abs(d.y)+abs(d.z);
+    float x = d.x/s;
+    float y = d.y/s;
+    if (d.z < 0.0) { float t = (1.0-abs(y))*side_of(x); y = (1.0-abs(x))*side_of(y); x = t; }
+    float u = (x*0.5+0.5)*float(n)-0.5;
+    float v = (y*0.5+0.5)*float(n)-0.5;
+    float a = u-floor(u);
+    float b = v-floor(v);
+    int most = int(n)-1;
+    for (uint q = 0u; q < 4u; q++) {
+        int i = int(floor(u))+int(q&1u);
+        int j = int(floor(v))+int(q>>1);
+        // Past an edge the square folds over.
+        if (i < 0 || i > most) { i = i < 0 ? 0 : most; j = most-j; }
+        if (j < 0 || j > most) { j = j < 0 ? 0 : most; i = most-i; }
+        at[q] = uint(j)*n+uint(i);
+        w[q] = ((q&1u) == 0u ? 1.0-a : a)*((q&2u) == 0u ? 1.0-b : b);
+    }
+}
+uint wrapped(int i,uint n) { int m = i%int(n); return uint(m < 0 ? m+int(n) : m); }
+// Bounced light of the frames before, as rakt.bounce.light.
+float3 bounced(float3 p,float3 n) {
+    float3 q = p+n*(spacing*0.22);
+    float3 none = float3(0.0,0.0,0.0);
+    float3 f = q/spacing;
+    int3 cell = int3(int(floor(f.x)),int(floor(f.y)),int(floor(f.z)));
+    int3 base = int3(base_x,base_y,base_z);
+    int3 size = int3(int(nx),int(ny),int(nz));
+    for (uint a = 0u; a < 3u; a++) {
+        if (cell[a] < base[a]-1 || cell[a] > base[a]+size[a]-1) return none;
+        cell[a] = clamp(cell[a],base[a],base[a]+size[a]-2);
+        f[a] = clamp(f[a]-float(cell[a]),0.0,1.0);
+    }
+    uint4 toward;
+    float4 share;
+    four(8u,n,toward,share);
+    float3 sum = none;
+    float3 spare = none;
+    float total = 0.0;
+    float little = 0.0;
+    for (uint c = 0u; c < 8u; c++) {
+        uint s = (wrapped(cell.z+int(c>>2),nz)*ny+wrapped(cell.y+int((c>>1)&1u),ny))*nx+wrapped(cell.x+int(c&1u),nx);
+        float4 probe = stands[s];
+        if (probe.w < 0.5) continue;
+        float w = 1.0;
+        for (uint a = 0u; a < 3u; a++) w *= max(((c>>a)&1u) == 0u ? 1.0-f[a] : f[a],0.03);
+        float3 to = q-probe.xyz;
+        float far = sqrt(dot(to,to));
+        bool doubt = false;
+        if (far > 0.0001) {
+            // A probe behind the surface cannot see it.
+            float3 v = probe.xyz-p;
+            float side = dot(v,n)/sqrt(max(dot(v,v),0.000001));
+            if (side <= 0.0) continue;
+            w *= min(side*4.0,1.0)*(0.25+0.75*side);
+            uint4 at;
+            float4 part;
+            four(12u,to/far,at,part);
+            float m0 = 0.0;
+            float m1 = 0.0;
+            for (uint e = 0u; e < 4u; e++) { uint k = s*480u+192u+at[e]*2u; m0 += light[k]*part[e]; m1 += light[k+1u]*part[e]; }
+            if (far > m0) {
+                float spread = clamp(m1-m0*m0,0.003*spacing*spacing,0.012*spacing*spacing);
+                float d = far-m0;
+                float see = spread/(spread+d*d);
+                doubt = see < (probe.w > 1.5 ? 0.6 : 0.2);
+                w *= see*see*see;
+            }
+        }
+        float3 l = none;
+        for (uint e = 0u; e < 4u; e++) { uint k = s*480u+toward[e]*3u; l += float3(light[k],light[k+1u],light[k+2u])*share[e]; }
+        if (doubt) { spare += l*w; little += w; continue; }
+        sum += l*w;
+        total += w;
+    }
+    if (total <= 0.0) return little > 0.0 ? spare/little : none;
+    return sum/total;
+}
+void run(uint3 id) {
+    if (id.x >= row_count*128u) return;
+    uint row = first_row+id.x/128u;
+    uint k = id.x%128u;
+    float3 p = float3(rows[row*16u+2u],rows[row*16u+3u],rows[row*16u+4u]);
+    float3 way = way_of(row,k);
+    float far;
+    bool back;
+    uint face = hit(p,way,1000.0,false,far,back);
+    float3 glow = float3(0.0,0.0,0.0);
+    float length_seen = reach;
+    if (face == 0u) {
+        float3 level = float3(level_x,level_y,level_z);
+        float q = sqrt(clamp(way.y,0.0,1.0));
+        glow = way.y < -0.02 ? level*0.25 : level*(1.0-q)+float3(top_x,top_y,top_z)*q;
+    } else if (back) {
+        length_seen = far*0.2;
+    } else {
+        length_seen = min(far,reach);
+        float3 n = cross(tri3((face-1u)*9u+3u),tri3((face-1u)*9u+6u));
+        n = n/sqrt(max(dot(n,n),1.0e-13));
+        float3 at = p+way*far;
+        uint m = kinds[face-1u]*6u;
+        glow = float3(stuff[m+3u],stuff[m+4u],stuff[m+5u])+float3(stuff[m],stuff[m+1u],stuff[m+2u])*(direct(at,n)+bounced(at,n));
+    }
+    seen[row*128u+k] = float4(glow,length_seen);
+}"}
+}
+/// `rakt.bounce.update`, the mixing: 208 calls for each row, one for each
+/// texel. Lists: the light of all probes, `even_rows`, the rows, the rays and
+/// the result with `rakt.bounce.returned()` numbers for each row.
+pub fn glow_mix() -> rakt.shade.Kernel {
+    .{name:"glow_mix",lists:[.{name:"light",of:.Float},.{name:"even",of:.Float},.{name:"rows",of:.Float},.{name:"seen",of:.Float4},.{name:"fresh",of:.Float,written:true}],numbers:glow_names(),group:[64,1,1],body:"$LEAN
+float side_of(float v) { return v < 0.0 ? -1.0 : 1.0; }
+float3 round_way(float x,float y) {
+    float z = 1.0-abs(x)-abs(y);
+    float3 v = float3(x,y,z);
+    if (z < 0.0) v = float3((1.0-abs(y))*side_of(x),(1.0-abs(x))*side_of(y),z);
+    return v/sqrt(dot(v,v));
+}
+void run(uint3 id) {
+    if (id.x >= row_count*208u) return;
+    uint row = first_row+id.x/208u;
+    uint i = id.x%208u;
+    uint slot = uint(rows[row*16u]);
+    float keep = rows[row*16u+1u];
+    if (i < 64u) {
+        float3 d = round_way((float(i%8u)+0.5)/4.0-1.0,(float(i/8u)+0.5)/4.0-1.0);
+        float3 sum = float3(0.0,0.0,0.0);
+        float total = 0.0;
+        for (uint k = 0u; k < 128u; k++) { float c = max(dot(way_of(row,k),d),0.0); sum += seen[row*128u+k].xyz*c; total += c; }
+        sum = sum/total;
+        for (uint c = 0u; c < 3u; c++) { float old = light[slot*480u+i*3u+c]; fresh[row*544u+i*3u+c] = sum[c]+(old-sum[c])*keep; }
+        fresh[row*544u+480u+i] = sum.x+sum.y+sum.z;
+        return;
+    }
+    i -= 64u;
+    float3 d = round_way((float(i%12u)+0.5)/6.0-1.0,(float(i/12u)+0.5)/6.0-1.0);
+    float a = 0.0;
+    float b = 0.0;
+    float total = 0.0;
+    for (uint k = 0u; k < 128u; k++) {
+        float c = dot(way_of(row,k),d);
+        if (c <= 0.8) continue;
+        float e = c*c;
+        e = e*e;
+        e = e*e;
+        e = e*e;
+        e = e*e;
+        float t = e*c;
+        float f = seen[row*128u+k].w;
+        a += f*t;
+        b += f*f*t;
+        total += t;
+    }
+    float old_a = light[slot*480u+192u+i*2u];
+    float old_b = light[slot*480u+193u+i*2u];
+    if (total > 0.0) { old_a = a/total+(old_a-a/total)*keep; old_b = b/total+(old_b-b/total)*keep; }
+    fresh[row*544u+192u+i*2u] = old_a;
+    fresh[row*544u+193u+i*2u] = old_b;
+}"}
+}
+/// `rakt.bounce.update`, the storing: 480 calls for each row. Lists: the rows,
+/// the result of `glow_mix`, the stands and the light of all probes.
+pub fn glow_store() -> rakt.shade.Kernel {
+    .{name:"glow_store",lists:[.{name:"rows",of:.Float},.{name:"fresh",of:.Float},.{name:"stands",of:.Float4,written:true},.{name:"light",of:.Float,written:true}],numbers:glow_names(),group:[64,1,1],body:"
+void run(uint3 id) {
+    if (id.x >= row_count*480u) return;
+    uint row = first_row+id.x/480u;
+    uint k = id.x%480u;
+    uint slot = uint(rows[row*16u]);
+    light[slot*480u+k] = fresh[row*544u+k];
+    if (k == 0u) stands[slot] = float4(rows[row*16u+2u],rows[row*16u+3u],rows[row*16u+4u],rows[row*16u+5u]);
+}"}
+}
+
 /// `rakt.haze.fill`, its first half: the light and thickness of every box.
 /// Lists: the walls, `puff_rows`, `lamp_rows`, `lamp_tiles`, the picture of the
 /// lamps, the two lists of `rakt.lamps.Boxes`, `sun_rows`, the sun's pictures
@@ -381,7 +688,7 @@ void run(uint3 id) {
     sums[(j*(deep+1u)+deep)*wide+i] = sum;
 }"}
 }
-pub fn all() -> Vec<rakt.shade.Kernel> { [openness(),smooth(),fog(),fog_sum()] }
+pub fn all() -> Vec<rakt.shade.Kernel> { [openness(),smooth(),fog(),fog_sum(),glow_rays(),glow_mix(),glow_store()] }
 
 test "every kernel can be written for every language" {
     for k in all() { for t in [rakt.shade.Tongue.Metal,rakt.shade.Tongue.Glsl,rakt.shade.Tongue.Hlsl] { assert rakt.shade.write(k,t) is .Ok(_) } }
