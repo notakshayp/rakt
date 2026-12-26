@@ -37,6 +37,7 @@ test "a chart of one clip moves as the player does" {
             assert transition(g,mut p,.{clip:id},0)
             let a = actor(c)
             let n = news()
+            assert playhead(c,a) is .None
             p.pose.facing = yaw(0.6)
             a.pose.facing = yaw(0.6)
             let ticks = g.clips[id-1].ticks
@@ -46,7 +47,10 @@ test "a chart of one clip moves as the player does" {
                 assert distance(a.pose.root,p.pose.root) == 0.0 && same_bits(a.pose.facing.y,p.pose.facing.y) && same_bits(a.pose.facing.w,p.pose.facing.w)
                 assert n.heard.len() == s.markers.len()
                 for i in 0..s.markers.len() { assert n.heard[i].code == s.markers[i] }
-                if n.evaluated && s.evaluated { for j in 0u64..2 { assert same_bits(a.pose.local[j].x,p.pose.local[j].x) && same_bits(a.pose.local[j].w,p.pose.local[j].w) } }
+                assert n.evaluated == s.evaluated
+                let cursor = playhead(c,a) ?? { assert false; return }
+                assert cursor.clip == id && cursor.frame == s.frame.to_f64() && cursor.done == (t+1 == ticks)
+                for j in 0u64..2 { assert same_bits(a.pose.local[j].x,p.pose.local[j].x) && same_bits(a.pose.local[j].w,p.pose.local[j].w) }
             }
             // It stays at its end.
             let at = a.pose.root
@@ -199,4 +203,197 @@ test "broken plans are refused with a reason" {
     assert !step(other,mut a,.{},mut n) && view(other,a) is .None
     a.pose.root.x = f64.NAN
     assert !step(c,mut a,.{},mut n)
+}
+
+test "chart checks the original rig before trusting track indices" {
+    let only = chart_text(r#"{"name":"a","kind":"clips","spots":[{"clip":6}]}"#,"a")
+    let g = chart_graph()
+    g.rig.truncate(1)
+    assert chart(move g,only) is .Err
+    let swapped = chart_graph()
+    swapped.rig[1].role = 5
+    assert chart(move swapped,only) is .Err
+    let a = actor(planned(WALKER))
+    let other = chart_graph()
+    other.rig[0].offset.x = 0.1
+    let .Ok(c) = chart(move other,WALKER) else { assert false; return }
+    let n = news()
+    assert !step(c,mut a,.{},mut n) && view(c,a) is .None && a.tick == 0
+}
+
+test "chart refuses broken held rotations and extreme translation before advancing" {
+    let c = planned(WALKER)
+    let a = actor(c)
+    let n = news()
+    assert step(c,mut a,.{cadence:4},mut n)
+    a.pose.local[1].x = f64.NAN
+    assert !step(c,mut a,.{cadence:4},mut n) && a.tick == 1
+    a.pose.local[1] = .{}
+    a.pose.root.x = 1.0e308
+    assert !step(c,mut a,.{cadence:4},mut n) && a.tick == 1
+    let g = chart_graph()
+    g.clips[0].root[0].p.x = 1.0e308
+    g.clips[0].root[1].p.x = -1.0e308
+    assert chart(move g,WALKER) is .Err
+}
+
+test "chart forces each last pose once even between distant samples" {
+    let c = planned(chart_text(r#"{"name":"run","kind":"clips","loops":false,"spots":[{"clip":2}]}"#,"run"))
+    let a = actor(c)
+    let n = news()
+    for t in 1u64..12 {
+        assert step(c,mut a,.{cadence:16},mut n)
+        assert n.evaluated == (t == 1 || t == 2 || t == 7 || t == 10)
+    }
+    assert same_bits(a.pose.local[0].x,angle_at(c.graph.clips[1].tracks[0],10).x)
+}
+
+test "chart pose only fades keep the new clip's full movement and exact contact clock" {
+    let c = planned(chart_text(r#"{"name":"walk","kind":"clips","loops":false,"spots":[{"clip":1}]},
+        {"name":"jump","kind":"clips","loops":false,"spots":[{"clip":3}]},
+        {"name":"route","kind":"states","states":[{"name":"walk","node":"walk"},{"name":"jump","node":"jump"}],
+            "rules":[{"from":"walk","to":"jump","done":true,"fade":3,"pose_only":true}]}"#,"route"))
+    let p = player(c.graph)
+    let a = actor(c)
+    let n = news()
+    assert transition(c.graph,mut p,.{clip:1},0)
+    for t in 1u64..33 {
+        if t == 21 { assert transition(c.graph,mut p,.{clip:3},3) }
+        let s = advance(c.graph,mut p,4) ?? { assert false; return }
+        assert step(c,mut a,.{cadence:4},mut n)
+        assert n.evaluated == s.evaluated && n.heard.len() == s.markers.len()
+        for i in 0..n.heard.len() { assert n.heard[i].code == s.markers[i] }
+        assert std.json.encode(a.pose) == std.json.encode(p.pose)
+    }
+}
+
+test "chart refuses a marker burst before touching an undersized output" {
+    let g = chart_graph()
+    g.clips[0].markers = Vec.filled<Marker>(23,.{at:1,code:18})
+    let .Ok(c) = chart(move g,chart_text(r#"{"name":"a","kind":"clips","spots":[{"clip":1}]}"#,"a")) else { assert false; return }
+    let a = actor(c)
+    let n = news()
+    assert !step(c,mut a,.{},mut n) && a.tick == 0 && n.heard.is_empty()
+    let ready = news_for(c)
+    let before = std.perf.heap_allocs()
+    let ok = step(c,mut a,.{},mut ready)
+    let after = std.perf.heap_allocs()
+    assert ok && a.tick == 1 && ready.heard.len() == 23 && after == before
+    assert news_bytes(ready) >= 23*std.mem.size_of<Heard>()
+}
+
+test "chart checks unused nodes and every named step" {
+    let walk = r#"{"name":"a","kind":"clips","spots":[{"clip":1}]}"#
+    assert chart(chart_graph(),chart_text("$walk,{\"name\":\"bad\",\"kind\":\"unknown\"}","a")) is .Err
+    for steps in ["11,11","11,99","11,0"] {
+        assert chart(chart_graph(),chart_text("{\"name\":\"a\",\"kind\":\"clips\",\"spots\":[{\"clip\":1}],\"steps\":[$steps]}","a")) is .Err
+    }
+}
+
+test "chart can refresh a hand layer on every tick of a held walk" {
+    let c = planned(chart_text(r#"{"name":"walk","kind":"clips","spots":[{"clip":1}]},
+        {"name":"point","kind":"clips","spots":[{"clip":4}]},
+        {"name":"full","kind":"layer","base":"walk","over":"point","live":true,"mask":[{"role":2,"weight":0.65}]}"#,"full"))
+    let a = actor(c)
+    let n = news_for(c)
+    let p = player(c.graph)
+    assert transition(c.graph,mut p,.{clip:1},0)
+    for t in 1u64..7 {
+        // The point clip has a marker at three, so its base must be sampled too.
+        let _ = advance(c.graph,mut p,if t == 3 { 1 } else { 4 }) ?? { assert false; return }
+        let want = p.pose.clone()
+        let layers = t != 2
+        if layers { assert layer(c.graph,mut want,4,t,0.65) }
+        assert step(c,mut a,.{cadence:4,layers:layers},mut n)
+        assert std.json.encode(a.pose) == std.json.encode(want)
+    }
+}
+
+test "chart replay compares clocks, retained poses, dial bits and events between frames" {
+    let c = planned(WALKER)
+    let a = actor(c)
+    let b = actor(c)
+    let left = news_for(c)
+    let right = news_for(c)
+    assert step(c,mut a,.{},mut left) && step(c,mut b,.{},mut right)
+    assert same_actor(a,b,true) && same_news(left,right,true)
+    b.clocks[0] += 1.0
+    assert !same_actor(a,b,false)
+    b.clocks[0] = a.clocks[0]
+    b.held[0].x = 0.1
+    assert same_actor(a,b,false) && !same_actor(a,b,true)
+    b.held[0] = a.held[0]
+    assert same_actor(a,b,true)
+    b.dials[0] = -0.0
+    assert !same_actor(a,b,false)
+    right.heard.push(.{code:64,node:1})
+    assert !same_news(left,right,false)
+}
+
+test "chart blend boundaries count exact frames and final markers" {
+    let g = chart_graph()
+    g.clips[1].markers.push(.{at:10,code:24})
+    let plan = chart_text(r#"{"name":"line","kind":"clips","loops":false,"x":"d","spots":[{"clip":1},{"clip":2,"x":1}]}"#,"line")
+    let .Ok(c) = chart(move g,plan) else { assert false; return }
+    let a = actor(c)
+    let n = news_for(c)
+    assert set(mut a,0,1.0)
+    for t in 1u64..11 {
+        assert step(c,mut a,.{},mut n)
+        let p = playhead(c,a) ?? { assert false; return }
+        assert p.clip == 2 && std.f64.abs(p.frame-t.to_f64()) < 0.000000001
+        if t == 10 { assert p.done && n.heard.len() == 1 && n.heard[0].code == 24 }
+    }
+    assert step(c,mut a,.{},mut n) && n.heard.is_empty()
+}
+
+test "chart refuses a changed public rig even at the same joint count" {
+    let c = planned(WALKER)
+    let a = actor(c)
+    let n = news_for(c)
+    c.rig[1].offset.y = f64.NAN
+    assert !step(c,mut a,.{},mut n) && view(c,a) is .None && a.tick == 0
+    c.rig[1] = c.graph.rig[1]
+    assert step(c,mut a,.{},mut n)
+    c.rig[1].role += 4294967296
+    assert !step(c,mut a,.{},mut n) && playhead(c,a) is .None && a.tick == 1
+}
+
+test "chart self transition follows the child that was playing before a nested reset" {
+    let c = planned(chart_text(r#"{"name":"walk","kind":"clips","steps":[11,12],"spots":[{"clip":1}]},
+        {"name":"run","kind":"clips","steps":[11,12],"spots":[{"clip":2}]},
+        {"name":"gait","kind":"states","states":[{"name":"walk","node":"walk"},{"name":"run","node":"run"}],
+            "rules":[{"from":"walk","to":"run","after":3}]},
+        {"name":"outer","kind":"states","states":[{"name":"move","node":"gait"}],
+            "rules":[{"from":"move","to":"move","after":6,"step":true}]}"#,"outer"))
+    let a = actor(c)
+    let n = news_for(c)
+    for _ in 0u64..6 { assert step(c,mut a,.{},mut n) }
+    let from = playhead(c,a) ?? { assert false; return }
+    assert from.clip == 2 && from.frame == 3.0
+    // Right foot just planted on run frame two. Walk's right foot plants at
+    // fifteen, one run frame is two walk frames, and this step then adds one.
+    assert step(c,mut a,.{},mut n)
+    let next = playhead(c,a) ?? { assert false; return }
+    assert next.clip == 1 && next.frame == 18.0
+}
+
+test "chart traces distinguish two uses of a shared state and their joint weights" {
+    let c = planned(chart_text(r#"{"name":"walk","kind":"clips","spots":[{"clip":1}]},
+        {"name":"jump","kind":"clips","spots":[{"clip":3}]},
+        {"name":"gait","kind":"states","states":[{"name":"walk","node":"walk"},{"name":"jump","node":"jump"}],
+            "rules":[{"from":"walk","to":"jump"}]},
+        {"name":"arms","kind":"layer","base":"gait","over":"gait","mask":[{"role":2,"weight":0.5}],"weight_by":"d"}"#,"arms"))
+    let a = actor(c)
+    let n = news_for(c)
+    assert set(mut a,0,0.6) && step(c,mut a,.{},mut n)
+    let v = view(c,a) ?? { assert false; return }
+    assert v.loads.len() == 2 && v.states.len() == 2 && v.mask.len() == 1
+    assert v.loads[0].node == v.loads[1].node && v.loads[0].place != v.loads[1].place
+    assert v.states[0].node == v.states[1].node && v.states[0].place != v.states[1].place
+    assert v.mask[0].role == 2 && v.mask[0].weight == 0.3 && !v.mask[0].adds
+    assert n.heard.len() == 2 && n.changes.len() == 2
+    for i in 0u64..2 {
+        assert v.loads[i].place == n.heard[i].place && v.states[i].place == n.changes[i].place
+    }
 }

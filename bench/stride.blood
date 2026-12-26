@@ -1,5 +1,19 @@
 namespace rakt.checks
 
+priv fn verified_stride(p:std.json.Value,bytes:u64) -> bool {
+    yes(p,"ok") && num(p,"checked") == 180000 && num(p,"comparisons") == 540000 &&
+        yes(p,"bad_dial_caught") && bytes > 0 && bytes <= 8192 && num(p,"character_bytes") == bytes
+}
+
+priv fn stride_time(q:std.json.Value,cores:u64) -> bool {
+    let p50 = num(q,"tick_p50_ns")
+    let p95 = num(q,"tick_p95_ns")
+    let budget:u64 = if cores == 1 { 1000000 } else { 400000 }
+    let within = obj(q,"within_budget").as_bool() ?? return false
+    num(q,"cores") == cores && num(q,"workers") > 0 && num(q,"workers") <= cores &&
+        p50 > 0 && p95 >= p50 && num(q,"budget_ns") == budget && within == (p95 <= budget)
+}
+
 /// A character driven by a data file, and two hundred of them. The controls take
 /// away the step marks and the fades, and both must show.
 priv fn stride_valid(d:std.json.Value) -> bool {
@@ -9,28 +23,73 @@ priv fn stride_valid(d:std.json.Value) -> bool {
     if !yes(d,"ok") || !yes(d,"repeat") || num(d,"ticks") != 900 || num(d,"changes") != want.len() || states.len() != want.len() || num(d,"steps") < 40 || rakt.host.number(d,"same_foot_twice") != 0 ||
        !(amount(d,"way_m") > 20.0) || !(amount(d,"height_m") > 0.5) || !(amount(d,"largest_turn") > 0.0 && amount(d,"largest_turn") < 0.6) || !(amount(d,"largest_turn_without_fades") > 1.2) ||
        !(amount(d,"stride_least") > 0.75) || !(amount(d,"stride_least_without_marks") > 0.0 && amount(d,"stride_least_without_marks") < 0.65) ||
-       num(d,"character_bytes") == 0 || num(d,"character_bytes") > 8192 || num(d,"pictures") != 3 || rakt.host.string(d,"state").len() != 64 || crowds.len() != 4 { return false }
+       !verified_stride(obj(d,"replay"),num(d,"character_bytes")) || num(d,"pictures") != 3 || rakt.host.string(d,"state").len() != 64 || crowds.len() != 4 { return false }
     for i in 0..want.len() { if (states.at(i) ?? .Null) is .Str(s) { if s != want[i] { return false } } else { return false } }
     let same = rakt.host.string(crowds.at(0) ?? .Null,"state")
     for i in 0u64..4 {
         let q = crowds.at(i) ?? return false
-        if num(q,"characters") != 200 || rakt.host.number(q,"detail") != i/2 || num(q,"cores") != (if i%2 == 0 { 1 } else { 4 }) || num(q,"tick_p50_ns") == 0 || rakt.host.number(q,"allocations") != 0 || num(q,"tick_p95_ns") < num(q,"tick_p50_ns") || rakt.host.string(q,"state") != same { return false }
+        if num(q,"characters") != 200 || rakt.host.number(q,"detail") != i/2 || !stride_time(q,if i%2 == 0 { 1 } else { 4 }) ||
+           rakt.host.number(q,"allocations") != 0 || rakt.host.string(q,"state") != same { return false }
     }
     same.len() == 64
 }
 
+priv fn stride_trace(text:str,ticks:u64,changes:u64,marks:u64) -> bool {
+    let t = 0u64
+    let turns = 0u64
+    let heard = 0u64
+    for line in text.lines() {
+        let row = parse(line)
+        let v = std.json.decode<rakt.motion.View>(obj(row,"view").encode()) ?? return false
+        if obj(row,"tick").as_u64() != .Some(t) || v.loads.is_empty() ||
+           v.states.is_empty() || v.mask.is_empty() { return false }
+        for q in v.loads { if !(q.weight > 0.0 && q.weight <= 1.0 && q.frame >= 0.0) { return false } }
+        for q in v.states { if !(q.blend >= 0.0 && q.blend <= 1.0) { return false } }
+        for q in v.mask { if !(q.weight >= 0.0 && q.weight <= 1.0) { return false } }
+        turns += obj(row,"changes").len()
+        heard += obj(row,"heard").len()
+        t += 1
+    }
+    t == ticks && turns == changes && heard == marks
+}
+
 priv fn stride_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
     let data = parse(output(consumer,"blood",["run","stridecheck.main","--release"]) ?? "")
-    let valid = stride_valid(data)
+    let trace = std.sys.Fs.read_text("$consumer/prism-results/stride/trace.jsonl") ?? ""
+    let valid = stride_valid(data) && std.enc.hex_32(std.hash.blake3(trace)) == rakt.host.string(data,"state") &&
+        stride_trace(trace,num(data,"ticks"),num(data,"changes"),num(data,"marks"))
+    std.sys.Fs.write_atomic("${r.dir}/stride-trace.jsonl",trace) ?? { valid = false }
     for name in ["route","steps","crowd"] {
         let image = std.sys.Fs.read("$consumer/prism-results/stride/$name.png") ?? { valid = false; continue }
         std.sys.Fs.write_atomic("${r.dir}/stride-$name.png",image) ?? { valid = false; continue }
     }
     let one = obj(data,"crowds").at(0) ?? .Null
+    let four = obj(data,"crowds").at(1) ?? .Null
     let far = obj(data,"crowds").at(2) ?? .Null
-    metric(mut r,"Animation graph",valid,"${num(data,"changes")} state changes from data · ${num(data,"steps")} steps, none twice · ${amount(data,"stride_least")} m stride, ${amount(data,"stride_least_without_marks")} m without marks · ${num(data,"character_bytes")} bytes each · 200 characters p50 ${num(one,"tick_p50_ns")} ns, p95 ${num(one,"tick_p95_ns")} ns, far ones ${num(far,"tick_p50_ns")} ns",data)
+    let distant = obj(data,"crowds").at(3) ?? .Null
+    metric(mut r,"Animation graph",valid,"${num(data,"changes")} changes · ${num(data,"steps")} steps · ${amount(data,"stride_least")} m stride, ${amount(data,"stride_least_without_marks")} m without marks · ${num(data,"character_bytes")} bytes each · ${num(obj(data,"replay"),"checked")} actor ticks compared · p95 ns for 200 characters on 1/4 lanes, near ${num(one,"tick_p95_ns")}/${num(four,"tick_p95_ns")}, far ${num(far,"tick_p95_ns")}/${num(distant,"tick_p95_ns")}",data)
+}
+
+test "animation graph reports distinguish a missed budget from a missing or false claim" {
+    let hit = parse(r#"{"cores":4,"workers":4,"tick_p50_ns":260000,"tick_p95_ns":400000,"budget_ns":400000,"within_budget":true}"#)
+    let miss = parse(r#"{"cores":4,"workers":4,"tick_p50_ns":260000,"tick_p95_ns":400001,"budget_ns":400000,"within_budget":false}"#)
+    let wrong = parse(r#"{"cores":4,"workers":4,"tick_p50_ns":260000,"tick_p95_ns":400001,"budget_ns":400000,"within_budget":true}"#)
+    assert stride_time(hit,4) && stride_time(miss,4) && !stride_time(wrong,4) && !stride_time(.Null,4)
+    let p = parse(r#"{"ok":true,"checked":180000,"comparisons":540000,"bad_dial_caught":true,"character_bytes":4800}"#)
+    assert verified_stride(p,4800) && !verified_stride(p,4799)
+    assert !verified_stride(parse(r#"{"ok":true,"checked":180000,"comparisons":540000,"bad_dial_caught":false,"character_bytes":4800}"#),4800)
 }
 
 test "animation graph claims need every figure" {
     assert !stride_valid(.Null) && !stride_valid(parse("{\"ok\":true,\"repeat\":true,\"ticks\":900,\"changes\":7}"))
+}
+
+test "animation graph viewer needs each tick and its loads and joint weights" {
+    let row = r#"{"tick":0,"view":{"states":[{"node":1,"state":0,"from":0,"blend":1,"ticks":1,"frozen":false,"place":1}],"loads":[{"node":2,"clip":1,"frame":2,"weight":1,"place":2}],"mask":[{"node":0,"role":8,"weight":0.65,"adds":false,"place":0}]},"changes":[{}],"heard":[]}"#
+    assert stride_trace(row,1,1,0)
+    assert !stride_trace(row,2,1,0) && !stride_trace("$row\n$row",2,2,0)
+    assert !stride_trace(row,1,0,0) && !stride_trace(row,1,1,1)
+    assert !stride_trace(r#"{"tick":0,"view":{"states":[{}],"loads":[{}]},"changes":[],"heard":[]}"#,1,0,0)
+    assert !stride_trace(r#"{"tick":0,"view":{"states":[{}],"loads":[{}],"mask":[{}]},"changes":[],"heard":[]}"#,1,0,0)
+    assert !stride_trace(row.replace("0.65","1.2"),1,1,0)
 }

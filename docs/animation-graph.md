@@ -1,73 +1,88 @@
 # Animation graphs
 
-[Module](../engine/motion_chart.blood) · [Tests](../engine/motion_chart_tests.blood) · [Example data](../examples/consumer/prism/stride.json) · [Example game](../examples/consumer/prism/stride.blood)
+[Module](../engine/motion_chart.blood) · [Tests](../engine/motion_chart_tests.blood) · [Route data](../examples/consumer/prism/stride.json) · [Game](../examples/consumer/prism/stride.blood) · [Courier film](motion.md)
 
-A chart decides what a character plays: clips that blend by numbers, layers for parts of the body, and states with rules, inside one another. It is data. The game sets dials such as speed, and reads markers, state changes and the way of the root.
+A chart tells a character which clips to play, how to mix them and when to switch. The game sets numbers such as speed and reads movement, markers and state changes. The route, transitions and layers are versioned data.
 
-![Ten moments of a route from standing to a sidestep, a walk with and without step marks, and 200 characters](evidence/animation-graph.png)
+![Ten stages of the route, the effect of losing step marks and a crowd of 200](evidence/animation-graph.png)
 
-Above: one route from standing over walking, running, a jump and landing to aiming and sidesteps. Middle: halfway between walking and running, three ticks apart. The red row keeps its clips in step by foot marks. The grey row does not, so the legs of both clips cancel out. Below: 200 characters at different places of the route.
+The top row follows the route from standing to a sidestep. The middle rows show the same blend between a walk and a run every three ticks. The red figures keep both clips in step by foot marks. The grey figures lose the stride when the opposing legs cancel. The bottom row shows 200 characters at different places in the route.
 
 ## Run it
 
-Export the SDK as for the [courier](motion.md#reproduce), then run `blood run stridecheck.main --release` in `examples/consumer`. It prints every state change with its tick and writes three pictures to `prism-results/stride`.
+Follow the [SDK export](motion.md#reproduce) through `cd "$root"`. In the separate consumer package run the following with Blood 0.0.19.
 
-## Use it
+```sh
+blood build stridecheck.main -o stride-demo --release
+./stride-demo --proof
+./stride-demo --trace
+./stride-demo
+```
+
+The first command after the build checks replay without timing anything. The next writes three pictures and a 900-line recording in `prism-results/stride/`. The last adds timing for four crowd configurations. Run one timed scene at a time. The [shared suite](benchmarks.md) runs the release example and exports the recording as `stride-trace.jsonl`.
+
+The [older Prism courier](motion.md) uses its own [chart](../examples/consumer/prism/courier-plan.json). Its independent control replays the original player for comparison. The delayed sprint control changes one transition in the data and the first difference appears at tick 13.
+
+## Use a chart
 
 ```blood
 let .Ok(clips) = rakt.motion.compile(library,rig,1.0) else { return }
-let c = match rakt.motion.chart(move clips,plan) { .Ok(c) => move c, .Err(why) => { return } }
+let .Ok(c) = rakt.motion.chart(move clips,plan) else { return }
 let speed = rakt.motion.dial(c,"speed") ?? return
 let a = rakt.motion.actor(c)
-let news = rakt.motion.news()
-// Each game tick:
-let _ = rakt.motion.set(mut a,speed,1.5)
-let ok = rakt.motion.step(c,mut a,.{},mut news)
+let news = rakt.motion.news_for(c)
+// Repeat these two calls for each tick.
+if !rakt.motion.set(mut a,speed,1.5) { return }
+if !rakt.motion.step(c,mut a,.{},mut news) { return }
 ```
 
-`a.pose` works with everything in [skeletal animation](motion.md). All characters share one chart. `chart` refuses a wrong plan with one word: size, plan, version, dial, node, rule, first, depth, clips, spot, clip, steps, base, over, mask, state or kind.
+Characters share one chart. Each needs its own actor and event buffer. `news_for` reserves room for the maximum number of markers and changes before play. `news()` reserves 16 of each and works for small charts. A short buffer, mismatched actor, invalid pose or invalid cadence causes `step` to return false before advancing. Use `actor_bytes` and `news_bytes` to count the storage, including unused capacity. The resulting `a.pose` works with [skinning and contacts](motion.md).
 
-| Kind | What it does |
+A plan has `version: 1`, named `dials`, named `nodes` and a `first` node. The loader checks the rig, tracks, node references, dial names, state rules, clip markers, joint masks and expanded size. It rejects cycles, unused nodes and invalid numbers. The error identifies the failing part, for example `source`, `mask`, `steps` or `events`.
+
+| Kind | Behavior |
 | --- | --- |
-| `clips` | Up to 16 clips at places on a line or a plane, blended by the dials `x` and `y`. At its own place a clip plays alone. Beyond the outermost ones the nearest plays. |
-| `layer` | Plays `over` on top of `base` for the joints in `mask`. With `adds` it adds the difference between `over` and the first frame of the clip `zero`, or the rig at rest. |
-| `states` | One state at a time, the first one first. The first rule in the list that holds fires, at most one in a tick. |
+| `clips` | Up to 16 locations on a line or a plane. Dials `x` and `y` choose the mix. At a location its clip plays alone. On a line the two adjacent clips blend linearly. |
+| `layer` | Play `over` on top of `base` for each joint in `mask`. Multiply joint weights by `weight_by`. With `adds`, apply the difference from the first frame of clip `zero` or from the rig at rest. |
+| `states` | Start in the first state. Each active machine takes at most one transition per tick, using the first matching rule in declaration order. Its children can be machines themselves. |
 
-- **In step.** Clips with `steps` are stretched so that their marks fall together. All must have the same marks in the same order. A clip that loops may begin on either foot. Without `steps` they go by their length. A rule with `step` begins the next state in the same step.
-- **Rules** test dials (`above`, `below`, `least`, `most`, `equal`, `other`), wait for the end of a clip with `done`, or for ticks with `after`. A `once` dial goes back to zero when a rule that tests it fires. While a state fades out it goes on, but takes no decisions and is not heard.
-- **Cut short.** When a fade is interrupted, the next one begins from the pose that was shown last. `wait` lets a rule wait instead.
-- **Reuse.** A node may be used in many places. Each has its own clocks and states.
-- **Far away.** `Detail` holds the pose for up to 16 ticks and leaves out layers. States, markers and the root are the same for every detail, to the bit.
-- **Trace.** `news.changes` tells node, states and rule of every change. `view` lists each clip with its frame and weight and where every machine stands.
+- All clips in a blend with `steps` need the same marker codes in the same order. A loop may start on either foot. A rule with `step` enters the next state at the same part of its stride.
+- Rules can test dials with `above`, `below`, `least`, `most`, `equal` or `other`. Use `done` to wait until a clip ends or `after` to require time in the state. A `once` dial resets to zero when a rule testing it fires.
+- A fading source continues to move without sending markers or taking decisions. An interrupted fade starts from the last displayed pose. `wait` defers the rule until the fade ends. A `pose_only` fade holds the source rotations and gives the incoming clip full movement immediately.
+- `Detail.cadence` sets the interval between base pose evaluations from 1 to 16 ticks. Entry, state changes, markers and the end of a non-looping clip force an update. Set `layers` to false for distant characters. A `live` outermost layer can keep updating on a held base pose when layers are enabled.
+- `playhead` returns the leading base clip, frame and completion flag after stepping. It allocates no trace. The first declared clip wins a tie.
+
+## Inspect a tick
+
+`news.changes` contains the source state, destination, rule and interruption flag. `news.heard` contains the ordered marker codes. The same node can occur in several places with independent clocks. The `place` field distinguishes those instances.
+
+For a viewer, call `view(c,a)` outside the timed loop. Its `states` include the fade fraction and frozen source flag. Its `loads` give the playing clips, frames and positive weights. Its `mask` reports the weight applied to each selected joint at each layer. These are current target weights even when a distant actor displays an older pose. `node_name` and `state_name` resolve the plan indices.
+
+Each line of `trace.jsonl` records one tick starting from zero, input, pose, jump height, view, changes and heard markers. The solo example repeats the route and compares every byte. The suite checks the digest, tick sequence, weights, decisions and marker count.
 
 ## Measured
 
-Linux x86-64, one route of 900 ticks at 60 Hz, 15 joints, 10 clips, 12 nodes. The budget for 200 characters is 1 ms a tick on one core and 0.4 ms on four.
+Linux x86-64, 900 ticks at 60 Hz, 15 joints, 10 clips, 12 nodes. The release replay compares 200 characters over all 900 ticks.
 
-| | Result |
+| Check | Result |
 | --- | ---: |
 | State changes at the expected tick | 7 of 7 |
-| Steps, and those where the same foot came twice | 46, 0 |
-| Largest turn of a leg joint in one tick, and the same without fades | 0.50, 1.53 rad |
-| Smallest stride from walk to run, and the same without step marks | 0.81, 0.56 m |
-| Memory of one character | 4,744 bytes |
-| Requests for memory in 900 ticks of 200 characters, on one core and on four | 0 |
+| Steps, consecutive strikes of the same foot | 46, 0 |
+| Largest turn of a leg joint in one tick, with and without fades | 0.50, 1.53 rad |
+| Smallest stride from walk to run, with and without step marks | 0.81, 0.56 m |
+| Reserved per character, including events and game fields | 5,304 bytes |
+| Matched character ticks | 180,000 |
+| Exact comparisons across lane counts and detail settings | 540,000 |
 
-| 200 characters, one tick, four quiet runs | Half of the ticks take at most | 95% take at most |
-| --- | ---: | ---: |
-| One core | 0.18 ms | 0.20 to 0.21 ms |
-| Four cores | 0.09 to 0.10 ms | 0.12 to 0.14 ms |
-| Far away: a pose every fourth tick, no layers, one core | 0.06 ms | 0.14 to 0.15 ms |
-| Far away, four cores | 0.05 to 0.06 ms | 0.09 to 0.10 ms |
+The [replay](../examples/consumer/prism/stride_replay.blood) runs separately from timing. It compares every retained pose buffer and gameplay field between one and four lanes at each detail setting. Across detail settings it compares gameplay, including clocks, weights, state changes and markers. A temporary dial edit at tick 450 must be detected even though the displayed pose is unchanged.
 
-A chart of one clip gives the same root, markers and pose as `rakt.motion.advance`, to the bit.
+The targets for 200 characters are p95 at or below 1.0 ms on one lane and 0.4 ms on four. The report gives the nearest-rank p50 and p95 in nanoseconds, budget status, allocation count and maximum number of distinct worker threads observed in a tick. A requested lane count does not guarantee that many physical cores. Timing is an observation. The suite requires truthful budget status and zero allocations in each measured loop.
 
 ## Limits
 
-- Not measured on a Mac. Times are for the chart alone, without skinning and drawing.
-- Four cores halve the time for 200 near characters and hardly help far ones: sharing out so little work costs as much as it saves.
-- Far characters all pose in the same tick here. A game can spread them out by starting them at different ticks.
-- A blend of clips hears the markers of the one with the most weight. Marks in `steps` are never lost. Others can be missed when the lead changes between them.
-- Height belongs to the game. The example owns the jump and only asks the chart when to take off.
-- A character cannot be stored and loaded yet. Clips move joints by turning them, not by scale or place.
-- At most 256 nodes, 1,024 places, 64 dials, 64 states and 256 rules for each machine, and 16 levels.
+- MacBook Air timings remain open. Crowd timings cover the chart and game update. Skinning, rendering, viewer traces and replay comparisons run separately.
+- The distant case updates the base every fourth tick and disables layers. Characters share the same cadence here. A game can stagger their starting ticks.
+- A blend emits the markers of the clip with the most weight. Other markers outside the synchronized set can be missed when the lead changes.
+- Height belongs to the game. The example uses a marker for takeoff and advances the jump itself.
+- Saving and restoring a running actor is outside this interface. Clips turn local joints without scaling or translating them.
+- A plan is limited to 1 MiB, 256 nodes, 1,024 expanded places, 64 dials and 16 levels below the root. Each machine allows 64 states and 256 rules. The event reservation must fit 65,536 markers.
