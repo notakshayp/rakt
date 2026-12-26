@@ -1,0 +1,161 @@
+namespace rakt.surface_graph
+
+/// Square linear RGB8 maps, contiguous in layer order. Construction owns
+/// its storage. No image dimensions are supplied again on the hot path.
+pub struct Atlas { side:u64, maps:u64, rgb:Vec<u32> }
+
+pub fn atlas(side:u64,maps:u64,pixels:[u32]) -> Option<Atlas> {
+    if side==0 || side>512 || maps>8 || pixels.len()!=side*side*maps { return .None }
+    for p in pixels { if p>0xffffff { return .None } }
+    .Some(.{side:side,maps:maps,rgb:pixels.to_vec()})
+}
+
+pub fn texels(a:Atlas) -> [u32] { a.rgb.view_of() }
+
+priv fn values(m:Material,q:Instance,a:Atlas,count:u64) -> Option<Vec<f64>> {
+    if count==0 || count>1048576 || a.maps!=m.graph.maps || !same(m.identity,q.identity) { return .None }
+    let v:Vec<f64> = [count.to_f64(),a.side.to_f64()]
+    for i in 0..m.graph.params.len() { v.push(q.values[i]) }
+    .Some(move v)
+}
+
+@derive(Copy)
+pub struct Finish {
+    pub sample:rakt.surface.Sample
+    pub offset_m:f64
+    pub coat:f64
+}
+
+priv fn scalar(x:f64) -> rakt.spatial.Point { rakt.spatial.v(x,x,x) }
+priv fn limit(x:f64) -> f64 { std.f64.clamp(x,-4096.0,4096.0).to_f32().to_f64() }
+priv fn unit(x:f64) -> f64 { std.f64.clamp(x,0.0,1.0) }
+
+priv fn rgb(c:u32) -> rakt.spatial.Point {
+    rakt.spatial.v((c>>16).to_f64()/255.0,((c>>8)&255).to_f64()/255.0,(c&255).to_f64()/255.0)
+}
+
+priv fn mix(a:rakt.spatial.Point,b:rakt.spatial.Point,t:f64) -> rakt.spatial.Point {
+    rakt.spatial.v(a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,a.z+(b.z-a.z)*t)
+}
+
+priv fn fetch(a:Atlas,layer:u64,u:f64,v:f64) -> rakt.spatial.Point {
+    let x = (u-std.f64.floor(u))*a.side.to_f64()-0.5
+    let y = (v-std.f64.floor(v))*a.side.to_f64()-0.5
+    let i = std.f64.floor(x)
+    let j = std.f64.floor(y)
+    let left = (i+a.side.to_f64()).to_u64()%a.side
+    let right = (left+1)%a.side
+    let base = (layer-1)*a.side*a.side
+    let row = (j+a.side.to_f64()).to_u64()%a.side
+    let lo = base+row*a.side
+    let hi = base+((row+1)%a.side)*a.side
+    mix(mix(rgb(a.rgb[lo+left]),rgb(a.rgb[lo+right]),x-i),mix(rgb(a.rgb[hi+left]),rgb(a.rgb[hi+right]),x-i),y-j)
+}
+
+priv fn run_node(n:Node,a:rakt.spatial.Point,b:rakt.spatial.Point,c:rakt.spatial.Point,
+        maps:Atlas,q:Instance,u:f64,v:f64,t:f64) -> rakt.spatial.Point {
+    match n.op {
+        .Scalar => n.value
+        .Color => n.value
+        .UV => rakt.spatial.v(u,v,0.0)
+        .Time => scalar(t)
+        .Parameter => scalar(q.values[n.slot-1])
+        .Sample => fetch(maps,n.slot,a.x,a.y)
+        .Sine => scalar(std.f64.sin(a.x))
+        .Add => rakt.spatial.v(a.x+b.x,a.y+b.y,a.z+b.z)
+        .Multiply => rakt.spatial.v(a.x*b.x,a.y*b.y,a.z*b.z)
+        .Scale => rakt.spatial.v(a.x*b.x,a.y*b.x,a.z*b.x)
+        .Mix => mix(a,b,unit(c.x))
+        .Clamp => rakt.spatial.v(unit(a.x),unit(a.y),unit(a.z))
+        .Invert => rakt.spatial.v(1.0-a.x,1.0-a.y,1.0-a.z)
+        .Channel => scalar(if n.slot==1 { a.x } else if n.slot==2 { a.y } else { a.z })
+        .Slide => rakt.spatial.v(a.x+b.x,a.y+c.x,0.0)
+        _ => scalar(0.0)
+    }
+}
+
+priv fn normal(a:rakt.spatial.Point) -> rakt.spatial.Point {
+    let x = unit(a.x)*2.0-1.0
+    let y = unit(a.y)*2.0-1.0
+    let z = unit(a.z)*2.0-1.0
+    let d = x*x+y*y+z*z
+    if d<1.0e-8 { return rakt.spatial.v(0.0,0.0,1.0) }
+    let k = 1.0/std.f64.sqrt(d)
+    rakt.spatial.v(x*k,y*k,z*k)
+}
+
+/// Evaluate at a vertex or a surface point. Each register is rounded to
+/// single precision and bounded before it can be used as a coordinate.
+pub fn sample(m:Material,q:Instance,maps:Atlas,u:f64,v:f64,time:f64) -> Option<Finish> {
+    if !same(m.identity,q.identity) || maps.maps!=m.graph.maps ||
+        !(std.f64.abs(u)<=4096.0 && std.f64.abs(v)<=4096.0 && std.f64.abs(time)<=4096.0) { return .None }
+    let r = [rakt.spatial.Point {x:0.0,y:0.0,z:0.0};97]
+    for n in m.programs[m.at].steps {
+        let x = run_node(n,r[n.a],r[n.b],r[n.c],maps,q,u,v,time)
+        r[n.id] = rakt.spatial.v(limit(x.x),limit(x.y),limit(x.z))
+    }
+    let out = m.programs[m.at].outputs
+    let base = r[out[0]]
+    .Some(.{sample:.{albedo:rakt.spatial.v(unit(base.x),unit(base.y),unit(base.z)),normal:normal(r[out[1]]),
+        roughness:std.f64.clamp(r[out[2]].x,0.05,1.0),metalness:unit(r[out[3]].x),occlusion:1.0,alpha:unit(r[out[5]].x)},
+        offset_m:std.f64.clamp(r[out[4]].x,-0.25,0.25),coat:unit(r[out[6]].x)})
+}
+
+/// Offset along a mesh normal in metres. A caller may also feed a sample
+/// from the GPU, so validate the public offset and direction here.
+pub fn vertex(p:rakt.spatial.Point,n:rakt.spatial.Point,offset_m:f64) -> Option<rakt.spatial.Point> {
+    let d = rakt.spatial.dot(n,n)
+    if !(d>=1.0e-12 && d<=1.0e12 && std.f64.abs(offset_m)<=0.25 && std.f64.abs(p.x)<=1.0e9 &&
+        std.f64.abs(p.y)<=1.0e9 && std.f64.abs(p.z)<=1.0e9) { return .None }
+    let k = offset_m/std.f64.sqrt(d)
+    .Some(rakt.spatial.v(p.x+k*n.x,p.y+k*n.y,p.z+k*n.z))
+}
+
+@derive(Copy)
+pub struct Vertex {
+    pub position:rakt.spatial.Point
+    pub normal:rakt.spatial.Point
+    pub u:f64
+    pub v:f64
+}
+
+/// A graph can move any indexed mesh, not just the demo primitives.
+/// Validate all indices before publishing even the first vertex.
+pub fn displace(m:Material,q:Instance,maps:Atlas,points:[Vertex],indices:[u64],time:f64) -> Option<Vec<Vertex>> {
+    if points.len()<3 || points.len()>65536 || indices.is_empty() || indices.len()%3!=0 || indices.len()>393216 ||
+        !same(m.identity,q.identity) || maps.maps!=m.graph.maps || !(std.f64.abs(time)<=4096.0) { return .None }
+    for i in indices { if i>=points.len() { return .None } }
+    let list = Vec.with_capacity<Vertex>(points.len())
+    for p in points {
+        let f = sample(m,q,maps,p.u,p.v,time) ?? return .None
+        let moved = vertex(p.position,p.normal,f.offset_m) ?? return .None
+        list.push(.{position:moved,normal:p.normal,u:p.u,v:p.v})
+    }
+    .Some(move list)
+}
+
+/// One checked upload. Coordinates are float4s (u, v, seconds, zero).
+/// Bind the atlas from texels() and three output buffers of output_bytes
+/// each. No caller-supplied size or work count reaches the evaluator.
+pub struct Dispatch {
+    pub coordinates:Vec<f32>
+    pub numbers:std.bytes.Bytes
+    pub output_bytes:u64
+    pub groups_x:u64
+}
+
+pub fn dispatch(m:Material,q:Instance,a:Atlas,points:[rakt.spatial.Point]) -> Option<Dispatch> {
+    let v = values(m,q,a,points.len()) ?? return .None
+    let raw = rakt.shade.pack(m.programs[m.at].kernel,v.view_of()) ?? return .None
+    let data = Vec.with_capacity<f32>(points.len()*4)
+    for p in points {
+        if !(std.f64.abs(p.x)<=4096.0 && std.f64.abs(p.y)<=4096.0 && std.f64.abs(p.z)<=4096.0) {
+            return .None
+        }
+        data.push(p.x.to_f32())
+        data.push(p.y.to_f32())
+        data.push(p.z.to_f32())
+        data.push(0.0)
+    }
+    .Some(.{coordinates:move data,numbers:move raw,output_bytes:points.len()*16,groups_x:(points.len()+63)/64})
+}

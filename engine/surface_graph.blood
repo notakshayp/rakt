@@ -1,0 +1,237 @@
+namespace rakt.surface_graph
+
+@derive(Copy,std.Json)
+pub struct Charge {
+    pub id:u64
+    pub op:Op
+    pub kind:Type
+    pub active:bool
+    pub reads:u64 = 0
+    pub taps:u64 = 0
+    pub ops:u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct Stats {
+    pub material:u64
+    pub versions:u64
+    pub mask:u64
+    pub builds:u64
+    pub cached:u64
+    pub hits:u64
+    pub instructions:u64
+    pub reads:u64
+    pub taps:u64
+    pub ops:u64
+    pub warning:bool
+}
+
+priv struct Program {
+    mask:u64
+    steps:Vec<Node>
+    charges:Vec<Charge>
+    outputs:[u64;7]
+    ops:u64
+    reads:u64
+    kernel:rakt.shade.Kernel
+}
+
+/// The entire active cache belongs to one structural revision. A failed
+/// reload never changes its programs, selected mask or live parameters.
+pub struct Material {
+    graph:Graph
+    identity:[u8;32]
+    programs:Vec<Program>
+    at:u64 = 0
+    builds:u64 = 0
+    hits:u64 = 0
+}
+
+@derive(Copy)
+pub struct Instance { identity:[u8;32], values:[f64;16] }
+
+pub fn instance(m:Material) -> Instance {
+    let q = Instance {identity:m.identity,values:[0.0f64;16]}
+    for i in 0..m.graph.params.len() { q.values[i] = m.graph.params[i].initial.to_f32().to_f64() }
+    q
+}
+
+pub fn parameters(m:Material) -> [Parameter] { m.graph.params.view_of() }
+
+priv fn same(a:[u8;32],b:[u8;32]) -> bool {
+    for i in 0u64..32 { if a[i]!=b[i] { return false } }
+    true
+}
+
+/// Slots are one-based. This path does not own a compiler or a writable
+/// cache. Validate before narrowing or changing even one value.
+pub fn set_value(m:Material,mut q:Instance,slot:u64,x:f64) -> bool {
+    if !same(m.identity,q.identity) || slot==0 || slot>m.graph.params.len() { return false }
+    let p = m.graph.params[slot-1]
+    if !(x>=p.low && x<=p.high) { return false }
+    q.values[slot-1] = x.to_f32().to_f64()
+    true
+}
+
+priv fn signature(g:Graph) -> [u8;32] {
+    let h = std.hash.Blake3.new()
+    h.update("${g.material}/${g.switches}/${g.maps}/")
+    // Defaults are instance data. Bounds and typed edges are structural.
+    for p in g.params { h.update("${std.f64.to_bits(p.low)}/${std.f64.to_bits(p.high)}/") }
+    h.update(std.json.encode(g.functions))
+    h.update(std.json.encode(g.nodes))
+    for k in g.outputs { h.update("/$k") }
+    h.finish()
+}
+
+priv fn branch(n:Node,mask:u64) -> u64 {
+    if (mask & (1u64<<(n.slot-1).to_u8()))==0 { n.a } else { n.b }
+}
+
+priv fn mark(nodes:[Node],roots:[u64],mask:u64) -> [bool;65] {
+    let live = [false;65]
+    for id in roots { live[id] = true }
+    for i in 0..nodes.len() {
+        let n = nodes[nodes.len()-1-i]
+        if !live[n.id] { continue }
+        if n.op==.Switch { live[branch(n,mask)] = true }
+        else { live[n.a] = true; live[n.b] = true; live[n.c] = true }
+    }
+    live
+}
+
+/// Count scalar lane work in a portable arithmetic model. Texture cost
+/// includes wrapping and interpolation, with the four taps also visible.
+priv fn estimate(n:Node) -> u64 {
+    let lanes = if n.kind==.Color { 3u64 } else if n.kind==.UV { 2u64 } else { 1u64 }
+    match n.op {
+        .Sample => 32
+        .Sine => 8
+        .Mix => lanes*3+2
+        .Slide => 2
+        .Add => lanes
+        .Multiply => lanes
+        .Scale => lanes
+        .Invert => lanes
+        .Clamp => lanes*2
+        _ => 0
+    }
+}
+
+/// Substitute register IDs only. A function body has its own namespace,
+/// no calls of its own and at most eight nodes.
+priv fn append(mut steps:Vec<Node>,n:Node,slots:[u64;65],mut cost:Charge) -> u64 {
+    let item = n
+    item.id = steps.len()+1
+    item.a = slots[n.a]
+    item.b = slots[n.b]
+    item.c = slots[n.c]
+    steps.push(item)
+    cost.ops += estimate(item)
+    if n.op==.Sample { cost.reads += 1; cost.taps += 4 }
+    item.id
+}
+
+priv fn inline_call(mut steps:Vec<Node>,f:Function,arg:u64,mut cost:Charge) -> u64 {
+    let slots = [0u64;65]
+    let live = mark(f.nodes.view_of(),[f.output],0)
+    for n in f.nodes {
+        if !live[n.id] { continue }
+        if n.op==.Argument { slots[n.id] = arg }
+        else { slots[n.id] = append(mut steps,n,slots,mut cost) }
+    }
+    slots[f.output]
+}
+
+priv fn compile(g:Graph,mask:u64) -> Result<Program,str> {
+    if mask>=(1u64<<g.switches.to_u8()) { return .Err("mask") }
+    let live = mark(g.nodes.view_of(),g.outputs,mask)
+    let slots = [0u64;65]
+    let steps = Vec.with_capacity<Node>(96)
+    let charges = Vec.with_capacity<Charge>(g.nodes.len())
+    let reads = 0u64
+    let ops = 0u64
+    for n in g.nodes {
+        let cost = Charge {id:n.id,kind:n.kind,op:n.op,active:live[n.id]}
+        if cost.active {
+            if n.op==.Switch { slots[n.id] = slots[branch(n,mask)] }
+            else if n.op==.Call { slots[n.id] = inline_call(mut steps,g.functions[n.slot-1],slots[n.a],mut cost) }
+            else { slots[n.id] = append(mut steps,n,slots,mut cost) }
+        }
+        ops += cost.ops
+        reads += cost.reads
+        charges.push(cost)
+    }
+    if steps.len()>96 { return .Err("expanded") }
+    let outputs = [0u64;7]
+    for i in 0u64..7 { outputs[i] = slots[g.outputs[i]] }
+    let k = emit(steps.view_of(),outputs,g.params.len())?
+    .Ok(.{mask:mask,steps:move steps,charges:move charges,outputs:outputs,reads:reads,ops:ops,kernel:move k})
+}
+
+priv fn create(move g:Graph,mask:u64) -> Result<Material,str> {
+    let id = signature(g)
+    let program = compile(g,mask)?
+    let m = Material {graph:move g,identity:id,programs:[],builds:1}
+    m.programs.push(move program)
+    .Ok(move m)
+}
+
+pub fn open(text:str,mask:u64) -> Result<Material,str> {
+    let g = parse(text)?
+    create(move g,mask)
+}
+
+/// True means the shared program was built. False means a cache hit.
+pub fn select(mut m:Material,mask:u64) -> Result<bool,str> {
+    if mask>=(1u64<<m.graph.switches.to_u8()) { return .Err("mask") }
+    for i in 0..m.programs.len() {
+        if m.programs[i].mask==mask {
+            m.at = i
+            m.hits += 1
+            return .Ok(false)
+        }
+    }
+    if m.programs.len()>=16 { return .Err("versions") }
+    let program = compile(m.graph,mask)?
+    m.at = m.programs.len()
+    m.programs.push(move program)
+    m.builds += 1
+    .Ok(true)
+}
+
+/// A game holding an atlas and live controls can require their bindings
+/// to remain compatible even when the replacement is valid in isolation.
+pub fn reload(mut m:Material,text:str,mask:u64,keep_bindings:bool=false) -> Result<bool,str> {
+    let g = parse(text)?
+    if g.material!=m.graph.material { return .Err("identity") }
+    if keep_bindings {
+        if g.maps!=m.graph.maps || g.params.len()!=m.graph.params.len() { return .Err("bindings") }
+        for i in 0..g.params.len() {
+            let a = g.params[i]
+            let b = m.graph.params[i]
+            if a.low!=b.low || a.high!=b.high { return .Err("bindings") }
+        }
+    }
+    if same(signature(g),m.identity) {
+        let built = select(mut m,mask)?
+        m.graph = move g
+        return .Ok(built)
+    }
+    let next = create(move g,mask)?
+    next.builds += m.builds
+    next.hits = m.hits
+    m = move next
+    .Ok(true)
+}
+
+pub fn stats(m:Material) -> Stats {
+    let p = m.programs[m.at]
+    .{material:m.graph.material,versions:1u64<<m.graph.switches.to_u8(),mask:p.mask,
+        builds:m.builds,cached:m.programs.len(),hits:m.hits,instructions:p.steps.len(),
+        ops:p.ops,reads:p.reads,taps:p.reads*4,warning:p.reads>2 || p.ops>96}
+}
+
+pub fn costs(m:Material) -> [Charge] { m.programs[m.at].charges.view_of() }
+
+pub fn kernel(m:Material) -> rakt.shade.Kernel { m.programs[m.at].kernel.clone() }
