@@ -1,0 +1,102 @@
+namespace rakt.host
+
+priv const CRASH_SLOT:u64 = 1
+priv const CRASH_CHUNK:u64 = 4096
+pub const CRASH_WINDOW_BYTES:u64 = 65536
+
+pub struct CrashReplay {
+    pub generation:u64
+    pub recovery:Option<str>
+    pub checkpoint_tick:u64
+    pub verified_inputs:u64
+    pub state:rakt.courtyard.GateCheckpoint
+}
+
+/// The save envelope stores the same GateWindow JSON that replay accepts.
+/// Only the typed game capture is encoded. The selected folder stays local.
+priv fn crash_state(t:rakt.courtyard.GateWindow) -> Result<rakt.saves.State,str> {
+    if rakt.courtyard.verify_gate_window(t) is .Err(e) { return .Err(e.clone()) }
+    let raw = std.bytes.of_str(std.json.encode(t))
+    if raw.len() > CRASH_WINDOW_BYTES { return .Err("window_size") }
+    let fields:Vec<rakt.saves.Field> = []
+    let at = 0u64
+    while at < raw.len() {
+        let end = std.num.min(raw.len(),at+CRASH_CHUNK)
+        let part = raw.view_of()[at..end].to_str() ?? return .Err("window_text")
+        let index = fields.len()
+        fields.push(.{name:"window-$index",value:part.clone()})
+        at = end
+    }
+    .Ok(.{schema:1,content:"gate-crash-window",tick:t.expected.tick,seed:0,cell:0,
+        target:.None,references:[],changes:[],fields:move fields})
+}
+
+priv fn crash_capture(s:rakt.saves.State) -> Result<rakt.courtyard.GateWindow,str> {
+    if s.schema != 1 || s.content != "gate-crash-window" || s.seed != 0 || s.cell != 0 ||
+        s.target is .Some(_) || !s.references.is_empty() || !s.changes.is_empty() {
+        return .Err("incompatible_crash_store")
+    }
+    if s.fields.is_empty() || s.fields.len() > CRASH_WINDOW_BYTES/CRASH_CHUNK { return .Err("invalid_crash_store") }
+    let raw = ""
+    for i in 0..s.fields.len() {
+        let f = s.fields[i]
+        if f.name != "window-$i" || f.value.is_empty() || f.value.len() > CRASH_CHUNK ||
+            (i+1 < s.fields.len() && f.value.len() != CRASH_CHUNK) {
+            return .Err("invalid_crash_store")
+        }
+        raw.push(f.value)
+    }
+    let t = std.json.decode<rakt.courtyard.GateWindow>(raw) ?? return .Err("invalid_crash_store")
+    if t.expected.tick != s.tick { return .Err("invalid_crash_store") }
+    .Ok(move t)
+}
+
+/// Stage one local capture in a dedicated folder. The caller owns one writer
+/// at a time and uses rakt.saves.publish to commit it.
+pub fn stage_gate_crash(folder:str,t:rakt.courtyard.GateWindow) -> Result<rakt.saves.Write,str> needs { std.sys.Fs } {
+    let generation = 0u64
+    match rakt.saves.load(folder,CRASH_SLOT) {
+        .Ok(file) => {
+            let .Ok(window) = crash_capture(file.state) else { return .Err("incompatible_crash_store") }
+            if rakt.courtyard.verify_gate_window(window) is .Err(_) { return .Err("invalid_crash_store") }
+            generation = file.generation
+        }
+        .Err("empty") => {}
+        .Err(e) => { return .Err(e.clone()) }
+    }
+    let s = crash_state(t)
+    if s is .Err(e) { return .Err(e.clone()) }
+    let .Ok(state) = s else { return .Err("invalid_window") }
+    rakt.saves.stage(folder,CRASH_SLOT,generation,state)
+}
+
+/// Load the last published generation and run the standard Gate replay.
+pub fn recover_gate_crash(folder:str) -> Result<CrashReplay,str> needs { std.sys.Fs } {
+    let loaded = rakt.saves.load(folder,CRASH_SLOT)
+    if loaded is .Err(e) { return .Err(e.clone()) }
+    let .Ok(file) = loaded else { return .Err("read") }
+    let capture = crash_capture(file.state)
+    if capture is .Err(e) { return .Err(e.clone()) }
+    let .Ok(t) = capture else { return .Err("invalid_crash_store") }
+    let checked = rakt.courtyard.verify_gate_window(t)
+    if checked is .Err(e) { return .Err(e.clone()) }
+    let .Ok(state) = checked else { return .Err("invalid_window") }
+    .Ok(.{generation:file.generation,recovery:file.recovery.clone(),checkpoint_tick:t.checkpoint.tick,
+        verified_inputs:t.inputs.len(),state:state})
+}
+
+test "crash store preserves the maximum Gate window in bounded save fields" {
+    let t = rakt.courtyard.GateWindow {version:1,checkpoint:.{tick:0,x:32,opened_at:0},
+        expected:.{tick:600,x:32,opened_at:0},inputs:Vec.filled<rakt.core.Input>(600,.{})}
+    let .Ok(s) = crash_state(t) else { assert false; return }
+    assert s.fields.len() > 1 && rakt.saves.issue(s).is_empty()
+    let .Ok(decoded) = crash_capture(s) else { assert false; return }
+    assert std.json.encode(decoded) == std.json.encode(t)
+    s.fields[0].name = "window-1"
+    assert crash_capture(s) is .Err("invalid_crash_store")
+    s.fields[0].name = "window-0"
+    s.tick += 1
+    assert crash_capture(s) is .Err("invalid_crash_store")
+    s.content = "other-game"
+    assert crash_capture(s) is .Err("incompatible_crash_store")
+}
