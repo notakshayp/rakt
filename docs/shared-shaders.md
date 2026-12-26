@@ -111,19 +111,18 @@ Times are from three runs one after the other on an idle host, without the first
 
 `rakt.kernels.rebuild` does the work of [`rakt.upscale.add`](upscaling.md). `rakt.upscale.rows` checks each frame first and prepares it. The device keeps the past of the full picture. A frame counts as soon as it is prepared. If it does not reach the device, or the device fails, call `rakt.upscale.lost` and drop all that were prepared after it. `cut` forgets the past on both sides.
 
-| Every pixel of every frame, the kept past included | 320 × 180, 23 frames | 2560 × 1664, 2 frames |
-| --- | ---: | ---: |
-| Difference in light, of the mean, largest | 0.0002% | 0.00005% |
-| Pixels that differ by more than 0.02 | 0 | 0 |
-| Largest difference in depth, in age (at most 24), and in what is usual | 0, 0.19, 0.02 | 0, 0.02, 0.11 |
-| Difference when the motion is left out | 1.6% to 2.6% | 1.1% |
-| The same after a cut or a lost frame, where it must not matter | 0.00001% | not tried |
-| Calls and groups | 1, 900 | 1, 2 rows of 65,535 |
-| Memory | 6.6 to 7.1 MiB | 488 MiB |
-| Time in three quiet runs on a software device with four cores, of frames with a past | 3 to 5 ms | 340 to 347 ms |
-| Time of the CPU version on one core | 9 to 12 ms | 823 to 833 ms |
+| Every pixel of every frame, the kept past included | 320 × 180, 23 frames that move | 320 × 180, 120 calm frames | 2560 × 1664, 2 frames |
+| --- | ---: | ---: | ---: |
+| Difference in light, of the mean, largest | 0.06% | 0.07% | 0.04% |
+| Largest difference at one pixel, and pixels that differ by more than 0.02 | 0.006, 0 | 0.006, 0 | 0.06, 1 |
+| Difference when the motion is left out | 1.6% to 2.6% | not tried | 1.2% |
+| The same after a cut or a lost frame, where it must not matter | 0.04% | not tried | not tried |
+| Calls and groups | 1, 900 | 1, 900 | 1, 2 rows of 65,535 |
+| Memory | 4.0 to 4.5 MiB | 4.0 MiB | 293 MiB |
 
-The past alone takes 72 bytes for each full pixel, 293 MiB for the larger picture. That is much for a small machine. Half precision for colors and what is usual would nearly halve it.
+The past takes 40 bytes for each full pixel, 163 MiB for a MacBook Air screen. It took 72 bytes and 293 MiB in single precision. Color, age, what is usual and motion are kept in half precision, depth in single.
+
+A pixel that hardly changes moves in steps too small for a half. Rounded to the nearest one they were lost, and the difference in a calm view rose from 0.03% to 0.09% over 140 frames and went on rising. `pack_loose` rounds up or down with an even number for each frame, and it stays at 0.07%.
 
 `rakt.kernels.shine` does the work of [`rakt.lamps.arriving`](lamps.md) for every pixel: the short list of lamps for its box, their shadows, and the sun with its rings. Fog uses the same source for lamps and shadows. The CPU still draws the shadow pictures.
 
@@ -150,6 +149,10 @@ The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the f
 | Calls and memory, at most 1 and 40 MiB in the check | 1, 21.4 MiB | 1, 29.2 MiB |
 | Time in three quiet runs on a software device with four cores | 45 to 62 ms | 44 to 65 ms |
 | Time of the CPU version on one core | 85 to 89 ms | 89 to 104 ms |
+
+## Half precision
+
+`pack_two` stores two numbers in one `uint`, rounded to the nearest half, and `open_two` gets them back. The rounding is written out, because the packing that devices bring may cut off instead. Use `pack_loose` for what is blended into itself over many frames.
 
 ## Large pictures
 
