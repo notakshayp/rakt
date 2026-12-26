@@ -1,0 +1,77 @@
+# Move 100,000 entities
+
+[Table and motion](../engine/entity_columns.blood) · [Typed components](../engine/entity_fields.blood) · [Snow demo](../examples/consumer/snowcheck/main.blood) · [Shared check](../bench/columns.blood)
+
+[![Snow above the stream at sunrise](evidence/entity-snow.png)](evidence/entity-snow.mp4)
+
+[Watch 12 seconds of snowfall](evidence/entity-snow.mp4) · [1,024-entity control](evidence/entity-control.png) · [100,000 entities](evidence/entity-snow.png)
+
+The game changes the wind every tick. Each flake has a handle, local position, velocity, cell, component mask and a typed record for size, phase and light. Every 53rd flake moves relative to another flake. Its parent turns it half a rotation around X and scales the three axes by 2, 1 and 0.5.
+
+## Budget
+
+The first target for [#274](https://github.com/notakshayp/rakt/issues/274) is a MacBook Air class machine. Budget 4 ms at the 95th percentile to advance 100,000 active entities on four workers. Warm up for 12 ticks, then measure 120 ticks. Count the whole motion call, including dispatch, bounds checks, parent propagation and publication. Report the typed light update and the two systems combined as well. Require zero new heap allocations and zero managed buffer copies in both steady updates.
+
+Allow 64 MiB total buffer capacity for the table and the light column, including both publication buffers, the spare rates and every lookup list. Measure the peak memory of the process separately, including the reference state and trace. Linux measurements do not certify Mac performance.
+
+## Run it
+
+With Blood 0.0.19 in a committed checkout, run `blood run rakt.bench` and find **Entity columns** in the [shared report](benchmarks.md). To run the independent package by itself, export a fresh SDK and build once.
+
+```sh
+stage=$(mktemp -d)
+git archive HEAD examples/consumer | tar -xf - -C "$stage"
+root="$stage/examples/consumer"
+git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/kit"
+cd "$root"
+blood build snowcheck.main --release -o snow-check
+for n in 1 2 4 8; do BLOOD_THREADS=$n ./snow-check; done
+BLOOD_THREADS=4 ./snow-check still
+```
+
+Each worker count starts a fresh process. The task pool can provide fewer workers than requested. `./snow-check verify` runs the same checks without a clock. Its `timed` field is false and all timing fields are zero.
+
+### Check the result
+
+The timed route keeps velocities constant and takes a 1/32 second step. This makes it possible to check the positions independently with just addition and division. A separate calculation applies the known parent scale and rotation. A second system updates the light field using the new world height.
+
+- On all 132 ticks, check every local position, world position and velocity to the bit. Check the complete ordered list of changed handles, the motion stamp, and every light sample and stamp. The route checks 13,200,000 rows, including 1,886 children per tick.
+- At the first measured tick, deliberately offset the last child's expected world Z by 0.125 m. The same comparison must detect that one difference. It leaves the real trace untouched.
+- Hash the handle ID, local and world positions and light of every row at every tick. All worker counts must match. Separately load both original [Switchyard levels](../examples/consumer/prism/switchyard.json) and match all seven handles and world positions, including the follow camera.
+- Measure wall time with the clock around each update. Report nearest-rank percentiles in nanoseconds. Input construction, the independent calculation, hashing, file I/O and drawing are outside these intervals. Read Blood's per-thread heap and managed-copy counters on the caller and inside each worker. The caller may run part of the work, so keep both observations separate.
+
+### Capture the film
+
+```sh
+BLOOD_THREADS=4 ./snow-check film
+ffmpeg -framerate 24 -start_number 1 -i snow-results/snow-%d.png -frames:v 288 \
+  -map_metadata -1 -c:v libx264 -preset slow -threads 2 -crf 22 -pix_fmt yuv420p \
+  -movflags +faststart -an entity-snow.mp4
+```
+
+This CPU scene renders offline. The camera sits at (0, 3.8, 0) metres and looks toward +Z, with a 1,010 px lens at 1280 × 720, a shifted horizon at row 393, a 23 m focus distance and a 1/120 second exposure. The mountains, trees, cabin, river and lighting are original procedural Blood work. The scene reuses a fixed depth image of the land, updates water and chimney smoke and projects the engine's moving snow through the same camera on every frame. No imported assets or audio are used.
+
+`still` and `film` both produce `snow-results/before.png` and `after.png` at tick 144, six seconds in. The control uses the same table with the old level capacity of 1,024. It is a new capacity comparison. The two runs check the first 1,024 positions, light values and light stamps on every tick. One and four workers produced identical PNG bytes in the Linux run.
+
+```text
+tick 144: flakes touching the image 129 / 13157
+```
+
+These counts include only flakes that changed a pixel after view clipping, depth testing and rounding. All 100,000 rows advance even when they are out of view.
+
+## Use it in a game
+
+1. Load a [small existing level](entities.md) and call `rakt.entities.from_world`, or supply `TableSnapshot` to `table` directly. Version 1 accepts up to 262,144 rows with unique positive 64-bit IDs. Preserve the level, epoch and serial when resuming the same entities. Issue a new serial on reuse and a new epoch on a new level. Handles are scoped to one game world.
+2. Each `Row` supplies a `Member`, `Pose3` and local velocity in metres per second. Use a unit quaternion for orientation and positive scale on each axis. `world_frame` returns the three transformed axes and origin. This preserves the shear of a rotated child below an unevenly scaled parent. A rig follows its target. Missing references and cycles fail the load.
+3. Call `row_handle` for an ID or `row_at` for a checked row in ascending ID order. `position_at` reads just the world position. Keep row numbers only for this table. Use `select_rows` with required and excluded masks, a direct parent, a cell key or a strictly newer tick. Parent 0 selects roots. Pass a reusable result vector with room for the whole table. Read `row_event` to materialize a current move event on demand.
+4. Give `advance_rows` a filter and a step in (0, 1] seconds. Children inherit motion even outside the filter. To steer, use `steer_rows` with velocity changes in strictly increasing handle ID order. Every row advances and unmentioned velocities persist. A stale handle, bad step, non-finite input or out-of-range child rejects the entire motion tick. A successful call publishes the new buffers by swapping their roles.
+5. Define one copyable record per extra component. Implement `Field.valid_field` for input and result checks, and `Rule.apply_row` for the game rule. Return `None` to cancel the column update. Use `column` with one value for each ascending ID and a distinct resource number of at least 2. A rule reads the handle, world position, previous component and immutable inputs. A failed rule leaves the whole column and its revision unchanged.
+6. Use `motion_job` and `field_job` with [the crew planner](frame-crew.md). Resource 0 is the layout and 1 is current motion. A field job reads both and writes its own column. Declare additional dependencies if a rule reads other data. The example checks that motion precedes light, then runs each system across disjoint blocks of 2,048 rows. The engine resolves parent links in precomputed order after the workers finish.
+7. Use `select_field` with `since` from `field_revision` for component changes. This clock is independent of `row_tick`. For a save or peer copy, take `table_snapshot` and `field_snapshot` at the same boundary. Rebuild a detached table and use `restore_field` on each field. It checks level, epoch, count, every handle, every stamp and the component validator. Publish the restored game after all its parts pass.
+
+## Limits
+
+- The hot path updates translation, velocity and typed fields. Structural changes, orientation, scale and [cell](../engine/cells.blood) assignments require a new table. There is no automatic cell crossing or streaming here. The old JSON loader keeps its existing limits.
+- Position and velocity components and transformed axes are bounded by 1 billion in magnitude. Axes must retain at least 10⁻¹² metres of length. The game owns its field validation, resource numbers and save schema. Rules must be deterministic and free of side effects. An update is atomic per system.
+- Snapshots are complete data copies. Use the game's size and schema checks when decoding them. They do not change save slot limits or implement packet transport, deltas or prediction.
+- No MacBook Air or physical graphics card was used. The timed route measures simulation. The film adds per-tick wind commands, smoke, ripples, depth testing and PNG writing. It gives no evidence of live frame rate.
