@@ -20,7 +20,7 @@ A thing is left out only when it is certain to be hidden, so nothing pops in lat
 
 ## Move things
 
-`add`, `change` and `remove` alter single things. A thing keeps its number until you remove it. Call `refresh` once after the changes of a frame. Forgetting it costs time, never pixels.
+`add`, `change` and `remove` alter single things. A thing keeps its number until you remove it. Writing to `things` directly alters nothing that is drawn. `stand_in` places a corner of a thing, and answers with `None` for a number that no thing has now. Call `refresh` once after the changes of a frame. Forgetting it costs time, never pixels.
 
 - `turn` spins a thing around the vertical axis. `lean` first turns it in any direction.
 - `blend` above 0 mixes two meshes while a thing passes from one to the other. Draw a pixel only when `shows` says so for the `show` of the item.
@@ -41,27 +41,27 @@ blood run boroughcheck.main --release
 
 | Savings | Draws | Triangles | Choose | Draw |
 | --- | ---: | ---: | ---: | ---: |
-| All | 85 | 23,936 | 2.5 ms | 3.2 ms |
-| Without leaving out what is outside | 113 | 1,152,056 | 6.5 ms | 66.1 ms |
-| Without leaving out what is hidden | 72 | 660,151 | 10.0 ms | 60.0 ms |
-| Without simpler meshes | 62 | 237,410 | 2.7 ms | 18.9 ms |
-| Without leaving out what faces away | 114 | 39,068 | 2.2 ms | 4.8 ms |
-| Without drawing equal things together | 6,252 | 23,936 | 2.8 ms | 3.4 ms |
-| None | 660,000 | 14,448,920 | 30.4 ms | 1,108 ms |
+| All | 85 | 23,936 | 3.2 ms | 3.9 ms |
+| Without leaving out what is outside | 113 | 1,152,056 | 7.7 ms | 81.7 ms |
+| Without leaving out what is hidden | 72 | 660,151 | 9.1 ms | 75.9 ms |
+| Without simpler meshes | 62 | 237,410 | 3.6 ms | 23.3 ms |
+| Without leaving out what faces away | 114 | 39,068 | 3.0 ms | 6.3 ms |
+| Without drawing equal things together | 6,252 | 23,936 | 3.7 ms | 4.0 ms |
+| None | 660,000 | 14,448,920 | 33.6 ms | 1,339 ms |
 
 | All savings against none | Things | Triangles | Choose and draw |
 | --- | ---: | ---: | ---: |
-| Street | 1,000 | 3,323 of 143,872 | 2.1 ms instead of 13.6 ms |
-| Hill | 1,000 | 9,542 of 143,872 | 2.4 ms instead of 15.7 ms |
-| Street | 100,000 | 23,936 of 14,448,920 | 5.6 ms instead of 1,138 ms |
-| Hill | 100,000 | 711,556 of 14,448,920 | 73.1 ms instead of 1,163 ms |
+| Street | 1,000 | 3,323 of 143,872 | 2.1 ms instead of 16.2 ms |
+| Hill | 1,000 | 9,542 of 143,872 | 2.8 ms instead of 18.6 ms |
+| Street | 100,000 | 23,936 of 14,448,920 | 7.1 ms instead of 1,373 ms |
+| Hill | 100,000 | 711,556 of 14,448,920 | 97 ms instead of 1,408 ms |
 
 | Measured | Result |
 | --- | ---: |
 | Pixels that differ from drawing every thing with the same meshes | 0 in 28 pictures |
 | Things that show although their reason says outside or hidden, 60 frames | 0 |
 | Pixels that show another thing because of simpler meshes, most | 4.8% |
-| Memory for 1,000 and 100,000 things | 0.3 and 22.4 MB |
+| Memory for 1,000 and 100,000 things | 0.4 and 26.4 MB |
 
 The **Moving draw list** row moves 5,000 of the 100,000 things in every frame. 100 more leave and arrive.
 
@@ -72,12 +72,12 @@ BLOOD_THREADS=4 ./traffic-check
 
 | Choosing while things move | 1 worker | 2 workers | 4 workers |
 | --- | ---: | ---: | ---: |
-| Street, p50 and p95 | 1.8 and 2.4 ms | 1.4 and 1.9 ms | 1.2 and 1.7 ms |
-| Hill, p50 and p95 | 7.2 and 12.2 ms | 4.7 and 7.7 ms | 3.0 and 5.6 ms |
+| Street, p50 and p95 | 2.3 and 3.4 ms | 1.7 and 4.0 ms | 1.4 and 1.9 ms |
+| Hill, p50 and p95 | 8.7 and 14.7 ms | 5.3 and 9.4 ms | 3.5 and 6.2 ms |
 
 | Measured | Result |
 | --- | ---: |
-| Moving 5,000 things and swapping up to 100, p95 on one core | 3.0 ms |
+| Moving 5,000 things and swapping up to 100, p95 on one core | 3.7 ms |
 | Wrong pixels in 8 pictures compared with drawing everything | 0 |
 | Frames from the hill in which the hidden test rested | 33 of 40 |
 | Most pixels that change in one small step towards a tree, switching at once | 56 |
