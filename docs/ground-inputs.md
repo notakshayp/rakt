@@ -235,3 +235,22 @@ report. The **Ground inputs** row uses the latest engine and
 `groundcheck.main --benchmark`. It checks results and heap use and records
 batch times. The parent comparison is a separate same-host run. Other
 engine modules remain under review in #213.
+
+## Paired CPU results
+
+The [twelve pairs](evidence/ground-comparison.json) compare Blood 0.0.19
+release builds on an AMD EPYC 9V45 running Linux x86-64. All 786,432
+queries per revision per pair retained their exact accumulated sums and
+used zero heap allocations.
+
+| Valid loop | Third ratio | Median ratio | Tenth ratio | Under 1% overhead |
+| --- | ---: | ---: | ---: | --- |
+| `ring_vertex` | 1.0553 | 1.0602 | 1.0770 | No |
+| `relief_at` | 0.6177 | 0.6997 | 0.8280 | Yes |
+| `ring_surface` | 0.7960 | 0.8168 | 0.8380 | Yes |
+
+**Vertex placement missed the target.** Its median batch took 6.02%
+longer and all twelve pairs were slower. Height lookup took 30.03%
+less time and contact queries took 18.32% less time at the median.
+Keep the vertex cost open for further work. The MacBook Air and
+physical graphics device remain unmeasured.
