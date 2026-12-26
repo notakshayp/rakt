@@ -4,6 +4,8 @@
 
 Start with a MacBook Air. The existing plain route calls `rakt.surface.shade` directly. It must add **zero** branches, texture samples, allocations and extra shading calls. Keep that entry point, its input layout and its callers unchanged. A game opts into the new calculation when it authors a finish. Changing the picture quality must never change contact, simulation, saves or gameplay.
 
+For a game that stores both types of draw as finishes, select the plain route once when a draw is built or edited. Require one unlayered sample and no active extension. Reject invalid data even in an unused field. After selection, require the original shader, the same bytes in every RGB component and zero new allocations or buffer copies. Count selection time separately and show both shading times on the same inputs, alternating the order over 64 pairs of 512 samples after eight warm-ups. Report p50 and p95 and flag any median slowdown above 5% for investigation on an idle machine. The five percent diagnostic allows for measurement noise. It does not relax the zero extra shader work requirement. A distinct control must show that the physically based finish still gives a different result.
+
 | Visual quality | Maximum overlays above a base | Maximum texture samples across the stack |
 | --- | ---: | ---: |
 | Economy | 1 | 4 |
@@ -42,6 +44,29 @@ Report the CPU cost per feature against a plain sample, the number of paths and 
 
 The [stand-alone tests](../examples/consumer/finishcheck/swatch_test.blood) import a glTF metallic-roughness material with emission. They pass its mapped sample through a coated, brushed finish under a sun, a point source and a spotlight. The existing loader reads the base factors. The game supplies the finish.
 
+### Keep a plain draw on the existing shader
+
+A game may store both plain and layered draws using `rakt.finish.Material`. To preserve an older image, explicitly select the existing shader while building the draw. Keep the returned `rakt.surface.Sample` until one of its properties changes. An edited texture sample also needs a fresh selection. Games already using `surface.shade` directly need no conversion.
+
+```blood
+priv fn paint_views(material:rakt.finish.Material,lights:[rakt.surface.Light],
+                    mut colors:[rakt.spatial.Point]) -> bool {
+    if colors.len() != lights.len() { return false }
+    let p = rakt.finish.plan(.Air,[0]) ?? return false
+    let sample = rakt.finish.plain_sample(p,material) ?? return false
+    for i in 0..lights.len() {
+        colors[i] = rakt.surface.shade(sample,lights[i]) ?? return false
+    }
+    true
+}
+```
+
+Here each light describes a separate view and illumination. The ordinary shader already includes emission, coverage and ambient light, so avoid adding those terms repeatedly when combining lamps.
+
+The selector requires one draw, no overlays, a refractive index of 1.5 and zero coat, sheen, anisotropy, flakes, transmission and thickness. Alpha, emission, occlusion, albedo, roughness and metalness stay in the original sample. All unused values must still be valid. The shared normal length range is 0.00001 to 1,000,000. The old shader performs its usual normalization. Selection preserves the exact components, including signed zero.
+
+A failed selection means the draw cannot use this route. A game can submit the full material to `prepare` or the entire stack to `stack`, handling any errors there. Never drop an unsupported feature or hidden layer silently. An author asking for the physical base still gets its separate energy split and visibility function even when all feature weights are zero. The plain route is an explicit image compatibility choice.
+
 The model first gives part of the available energy to clear coat, then sheen and flakes. It divides what remains among metallic reflection, dielectric reflection, diffuse color and transmission. Each reflected term uses the smaller share at the two ends of the path to preserve reciprocity. Diffuse integrates a normalized cosine. Each GGX reflection integrates at most one because it corresponds to drawing a visible facet, rejecting underside rays and applying a masking factor between zero and one. Absorption, tint and coverage can only decrease a contribution. The layers form a weighted average. Emission is a separate source.
 
 ## Reproduce the comparison
@@ -51,10 +76,12 @@ From the root run `blood run rakt.bench` on a committed revision. In an [exporte
 ```sh
 blood build finishcheck.main --release -o finish-check
 ./finish-check verify
+./finish-check plain-verify
+./finish-check plain
 ./finish-check
 ```
 
-The first invocation verifies the picture and allocations without recording timings. The second includes timing. Each run saves `finish-results/swatches.png`. Left of center are the 20 direct integrations. The same order on the right shows the independently traced paths.
+The `verify` command checks the complete picture and allocations without recording timings. Running the tool without arguments includes timings. Both save `finish-results/swatches.png`. Left of center are the 20 direct integrations. The same order on the right shows the independently traced paths. The shorter `plain-verify` and `plain` commands check the plain draws alone with clocks off and on respectively. Run all timings separately on an idle host.
 
 ![Twenty samples in two groups, from clay and chalk to paint with salt spray](evidence/finish-swatches.png)
 
@@ -109,6 +136,18 @@ MacBook Air measurements are pending. These are the isolated single-threaded res
 - Keep plain draws on the existing path. Its code and callers are unchanged, with zero extra branches, samples or allocations. Opting into the new base finish took about 55% longer at the median. The two-overlay stack took 5.5 times the plain median. The upper percentiles vary enough that subtracting them would give unreliable individual feature costs.
 - All 20 samples stayed below the 0.02 error budget. The worst mean error was 0.00160429. Every studio-off control exceeded 0.137. The largest white response was 0.987716. The timed run repeated the untimed digest.
 - The tests accepted the exact Economy, Air and Studio limits and rejected an extra layer or read at each level. The most expensive example uses the Air allowance of two overlays. Sampling actual texture files is outside these timings.
+
+### Compare the selected and direct plain routes
+
+The [separate consumer](../examples/consumer/finishcheck/plain.blood) varies normals, metalness, roughness, occlusion, coverage and emission over 512 draws. It shades the original samples and the selected samples with the same rotating light sequence. One loop calls `surface.shade` for both batches. It runs the direct batch first on even iterations and the selected batch first on odd iterations. Each pair also measures selecting all 512 draws before shading either batch.
+
+The `plain` object in the full report contains all 64 steady pairs after eight warm-ups. The shared benchmark checks their order and recomputes the 32nd and 61st sorted durations as p50 and p95. It flags a selected median above 105% of the direct median. Both timing columns exclude selection. If a game rebuilds every draw each frame, it also pays the full selection cost. The heap and copy counters cover both phases including warm-ups. Fixture construction, bit comparisons and digest storage happen outside the timed spans.
+
+All 98,304 measured RGB components must match at the bit level. The consumer also flips one bit in the last blue value. A separate control applies the physical base to an uncoated opaque draw under direct light from each of 512 views. It must differ visibly from the plain model on at least one view, with a sum of absolute RGB differences above 0.001. This control is independent of the 20 studio-off comparisons and of the paired watch images.
+
+With clocks off, the Linux release build matched every channel. Both BLAKE3 digests were `30c7fc5be4c699814d59fbc52f1a7c6ab8a59ef31c6dbd0f6603f93882d5c1a0`. The bit flip was detected and the physical control changed all 512 views. Selection and shading recorded zero heap allocations, heap bytes and managed buffer copies. The 20 swatch errors, 13,722,800 paths, ten feature totals and watch stills repeated the earlier results exactly.
+
+The shared check also reads and decodes the exported comparison image with a 1 MiB file limit. Every tile in both groups of 20 must contain the 812 covered pixels in the expected positions on the opaque studio background.
 
 ## Watch the second hand
 

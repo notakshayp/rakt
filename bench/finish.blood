@@ -1,5 +1,59 @@
 namespace rakt.checks
 
+test "material finish swatch proof needs both groups of twenty full circles" {
+    assert !finish_pixels(360,144,[]) && !finish_pixels(u64.MAX,u64.MAX,[])
+    let rgba = Vec.filled<u8>(360*144*4,255)
+    assert !finish_pixels(360,144,rgba.view_of())
+    for y in 0u64..144 { for x in 0u64..360 {
+        let i = 4*(y*360+x)
+        let a = (x%36).to_f64()-17.5
+        let b = (y%36).to_f64()-17.5
+        if a*a+b*b >= 256.0 {
+            rgba[i] = 235
+            rgba[i+1] = 233
+            rgba[i+2] = 229
+        }
+    } }
+    assert finish_pixels(360,144,rgba.view_of())
+    assert !finish_pixels(144,360,rgba.view_of())
+    rgba[4*(126*360+342)+3] = 0
+    assert !finish_pixels(360,144,rgba.view_of())
+    rgba[4*(126*360+342)+3] = 255
+    rgba[4*(126*360+342)] = 235
+    rgba[4*(126*360+342)+1] = 233
+    rgba[4*(126*360+342)+2] = 229
+    assert !finish_pixels(360,144,rgba.view_of())
+    // A missing highlight replaced by a misplaced edge pixel keeps the
+    // count at 812 in the final tile. The sphere still has a visible hole.
+    rgba[4*(108*360+324)] = 255
+    assert !finish_pixels(360,144,rgba.view_of())
+}
+
+test "material finish compares alternating plain timings and rejects hidden selection costs" {
+    let pairs = ""
+    for i in 0u64..64 {
+        let order = if i%2 == 0 { "true" } else { "false" }
+        if i > 0 { pairs.push(",") }
+        pairs.push("{\"direct_first\":$order,\"selection_ns\":120,\"direct_ns\":1000,\"selected_ns\":1050}")
+    }
+    let state = "e79721d7e921255719147dfd1c405c674407eb3f2b8a086e2f0d4e5ccf2d655a"
+    let row = "{\"pairs\":[$pairs],\"channels\":98304,\"direct\":\"$state\",\"selected\":\"$state\",\"flipped\":true,
+        \"physical_changed\":512,\"allocations\":0,\"heap_bytes\":0,\"copies\":0,\"slower\":false,
+        \"selection_p50_ns\":120,\"selection_p95_ns\":120,\"direct_p50_ns\":1000,\"direct_p95_ns\":1000,
+        \"selected_p50_ns\":1050,\"selected_p95_ns\":1050}"
+    assert finish_plain(parse(row))
+    for change in [("98304","98303"),("selection_ns","missing"),("selection_p95_ns","missing"),
+        ("selected_p95_ns\":1050","selected_p95_ns\":1049"),("direct_first\":true","direct_first\":false"),
+        ("flipped\":true","flipped\":false"),("512","0"),("heap_bytes\":0","heap_bytes\":1"),
+        ("allocations\":0","allocations\":1"),("copies\":0","copies\":1"),
+        ("selected\":\"e797","selected\":\"b797"),("1000","18446744073709551615")] {
+        assert !finish_plain(parse(row.replace(change.0,change.1)))
+    }
+    let slow = row.replace("1050","1051")
+    assert !finish_plain(parse(slow))
+    assert finish_plain(parse(slow.replace("slower\":false","slower\":true")))
+}
+
 test "material finish benchmark rejects misplaced or incomplete swatches and missing costs" {
     let one = parse(r#"{"id":5,"name":"Violet silk","pixels":812,"paths":415744,"error":0.012,"control":0.16,"energy":0.96}"#)
     assert finish_row(one,5) && !finish_row(one,4)
@@ -42,13 +96,38 @@ priv fn finish_cost(c:std.json.Value,i:u64) -> bool {
         (i < 2 && delta == 0.0 || i >= 2 && delta >= 0.001)
 }
 
+/// Validate every row and recompute the nearest-rank cost for all three
+/// spans. An honest speed miss is data. A contradictory flag is an error.
+priv fn finish_plain(v:std.json.Value) -> bool {
+    let digest = rakt.host.string(v,"direct")
+    let pairs = obj(v,"pairs")
+    if pairs.len() != 64 || num(v,"channels") != 98304 || !yes(v,"flipped") ||
+       digest.len() != 64 || !std.enc.is_lower_hex(digest) || digest != rakt.host.string(v,"selected") ||
+       num(v,"physical_changed") == 0 || num(v,"physical_changed") > 512 { return false }
+    for key in ["allocations","heap_bytes","copies"] { if rakt.host.number(v,key) != 0 { return false } }
+    for name in ["selection","direct","selected"] {
+        let values:Vec<u64> = Vec.with_capacity(64)
+        for i in 0u64..64 {
+            let p = pairs.at(i) ?? return false
+            if obj(p,"direct_first").as_bool() != .Some(i%2 == 0) { return false }
+            let n = num(p,"${name}_ns")
+            if n == 0 || n > 240000000000 { return false }
+            values.push(n)
+        }
+        values.sort()
+        if num(v,"${name}_p50_ns") != values[31] || num(v,"${name}_p95_ns") != values[60] { return false }
+    }
+    let slower = num(v,"selected_p50_ns")*100 > num(v,"direct_p50_ns")*105
+    obj(v,"slower").as_bool() == .Some(slower)
+}
+
 priv fn finish_valid(d:std.json.Value) -> bool {
     let rows = obj(d,"rows")
     let costs = obj(d,"costs")
     if !yes(d,"ok") || !yes(d,"repeat") || !yes(d,"timed") || rows.len() != 20 || costs.len() != 10 ||
         num(d,"directions") != 2048 || num(d,"per_branch") != 256 || num(d,"paths") != 13722800 ||
         num(d,"batch") != 512 || num(d,"warm") != 8 || num(d,"runs") != 64 ||
-        rakt.host.string(d,"state").len() != 64 { return false }
+        rakt.host.string(d,"state").len() != 64 || !finish_plain(obj(d,"plain")) { return false }
     let worst = 0.0
     let energy = 0.0
     let control = 1.0
@@ -71,14 +150,40 @@ priv fn finish_valid(d:std.json.Value) -> bool {
     worst == amount(d,"worst") && energy == amount(d,"energy") && control == amount(d,"control")
 }
 
+/// Each 36 px tile has a 32 px orthographic sphere on a pale backdrop.
+/// Check both halves after decoding, including the last reference sample.
+priv fn finish_pixels(wide:u64,tall:u64,rgba:[u8]) -> bool {
+    if wide != 360 || tall != 144 || rgba.len() != 360*144*4 { return false }
+    let counts = [0u64;40]
+    for y in 0u64..144 { for x in 0u64..360 {
+        let i = 4*(y*360+x)
+        if rgba[i+3] != 255 { return false }
+        let backdrop = rgba[i] == 235 && rgba[i+1] == 233 && rgba[i+2] == 229
+        let dx = (x%36).to_i64()*2-35
+        let dy = (y%36).to_i64()*2-35
+        if backdrop != (dx*dx+dy*dy >= 1024) { return false }
+        if backdrop { continue }
+        counts[(y/36)*10+x/36] += 1
+    } }
+    for n in counts { if n != 812 { return false } }
+    true
+}
+
+priv fn finish_export(consumer:str,dir:str) -> bool needs { std.sys.Fs } {
+    let image = std.sys.Fs.read_regular_bounded_nofollow("$consumer/finish-results/swatches.png",1048576) ?? return false
+    let pixels = rakt.assets.png_pixels(image.view_of(),360) ?? return false
+    if !finish_pixels(pixels.width,pixels.height,pixels.rgba.view_of()) { return false }
+    std.sys.Fs.write_atomic("$dir/finish-swatches.png",image) ?? return false
+    true
+}
+
 priv fn finish_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
     let data = parse(output(consumer,"blood",["run","finishcheck.main","--release"]) ?? "")
-    let valid = finish_valid(data)
-    if std.sys.Fs.read("$consumer/finish-results/swatches.png") is .Some(image) {
-        std.sys.Fs.write_atomic("${r.dir}/finish-swatches.png",image) ?? { valid = false }
-    } else { valid = false }
+    let valid = finish_valid(data) && finish_export(consumer,r.dir)
     let plain = obj(data,"costs").at(0) ?? .Null
     let layers = obj(data,"costs").at(9) ?? .Null
+    let pair = obj(data,"plain")
+    let warning = if yes(pair,"slower") { " · check slower plain median" } else { "" }
     metric(mut r,"Layered materials",valid,
-        "20 swatches · ${num(data,"paths")} paths · worst linear RGB error ${amount(data,"worst")} · weakest unlit control ${amount(data,"control")} · highest white response ${amount(data,"energy")} · 512 hits p95 plain ${num(plain,"p95_ns")} ns, two overlays ${num(layers,"p95_ns")} ns",data)
+        "20 swatches · ${num(data,"paths")} paths · worst linear RGB error ${amount(data,"worst")} · weakest unlit control ${amount(data,"control")} · highest white response ${amount(data,"energy")} · 512 hits p95 plain ${num(plain,"p95_ns")} ns, two overlays ${num(layers,"p95_ns")} ns · 98,304 identical channels · 512 draws p50 selection ${num(pair,"selection_p50_ns")} ns, direct ${num(pair,"direct_p50_ns")} ns, selected ${num(pair,"selected_p50_ns")} ns$warning",data)
 }
