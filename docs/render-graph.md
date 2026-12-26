@@ -39,15 +39,16 @@ Fill `Capabilities` from a target probe. All features default to false. `backend
 | Indirect arguments | Indirect indexed draw | vkCmdDrawIndexedIndirect | ExecuteIndirect | Expand validated arguments into direct draws |
 | Sampled array | texture2d_array | Array image view | Texture2DArray SRV | One ordinary texture and binding per slice |
 
-`Prefer` selects a named alternate route when a feature is missing. `Require` fails before play. A snapshot needs single-sample loaded color. It adds its own live allocation and a full read plus write to the traffic estimate. Use only with shaders whose input is the prior pass's color. The compiler describes these routes, while a backend must supply compatible shader variants and bindings. The current [executable raster subset](../engine/graph_raster.blood) rejects feature-bearing draws and sampled textures. Vulkan and D3D12 are compilation profiles only.
+`Prefer` selects a named alternate route when a feature is missing. `Require` fails before play. A snapshot needs single-sample loaded color. It adds its own live allocation and a full read plus write to the traffic estimate. Use only with shaders whose input is the prior pass's color. The compiler describes these routes, while a backend must supply compatible shader variants and bindings. The current [executable raster subset](../engine/graph_raster.blood) rejects feature-bearing draws and sampled textures. D3D12 remains a compilation profile. [Software Vulkan](graph-capture.md) executes the indexed draw stack.
 
 See Apple's [tile-rendering guidance](https://developer.apple.com/videos/play/wwdc2020/10632/), the Khronos [subpass comparison](https://docs.vulkan.org/samples/latest/samples/performance/subpasses/README.html) and Microsoft's [render pass](https://learn.microsoft.com/en-us/windows/desktop/direct3d12/direct3d-12-render-passes) and [indirect drawing](https://learn.microsoft.com/en-us/windows/win32/direct3d12/indirect-drawing) references.
 
 ## Execute a draw stack
 
-The two executors accept an exported linear BGRA8 color target and a Depth32 target, in that order. Each draw uses one indexed mesh. Both attachments clear together, then load for subsequent draws. Color is stored at the end and depth discarded. Supply layers in declaration order. No native texture, buffer or encoder handle enters game code.
+The three executors accept an exported linear BGRA8 color target and a Depth32 target, in that order. Each draw uses one indexed mesh. Both attachments clear together, then load for subsequent draws. Color is stored at the end and depth discarded. Supply layers in declaration order. No native texture, buffer or encoder handle enters game code.
 
 - `capture_cpu` accepts an array of `rakt.graph.Layer` meshes, a camera and an optimization flag. It accepts integer multiples of 320 × 180 through 1920 × 1080. Split draws copy the color and reciprocal depth buffers at group boundaries. Fused draws reuse them in place. The software rasterizer keeps double precision depth.
+- [`vulkan.capture_graph`](../examples/consumer/vulkan/graph.blood) takes that same graph, layer list, camera and optimization flag. The host opens one pipeline and reuses it for different sizes. The [shared check](graph-capture.md) compares four pictures per view, with exact RGB at every pixel.
 - [`rakt.mac.capture_graph`](../platform/graph.blood) uses the public indexed renderer, resident chunk handles, the same camera and graph. It blocks on completion and refuses pending frames, stale chunks and incompatible pipelines. For an Apple7-family GPU, the probe enables tile eligibility. The public `graph_trial` helper opens the device, uploads each layer once, runs both schedules and releases the renderer. The optimized depth descriptor requests memoryless storage with render-target usage only. Its storage mode is checked after allocation. A device without that capability uses private backing. The Metal proof requires the memoryless route.
 - `compare(a,b,tolerance)` verifies pass IDs and order, dimensions and every RGB channel in normalized linear units. Alpha is unused. Dusk permits one 8-bit code per channel and checks three representative pixels as a control.
 
@@ -69,7 +70,7 @@ blood run dusk.inspect
 blood run dusk.route
 ```
 
-The inspector plans native and fallback profiles without running a GPU. The CPU route writes `graph-cpu/split.png` and `graph-cpu/fused.png` plus a JSON line with both schedules, start and end timestamps for every pass and a difference report.
+The inspector plans native and fallback profiles without running a GPU. The CPU route writes `graph-cpu/split.png` and `graph-cpu/fused.png` plus a JSON line with both schedules, start and end timestamps for every pass and a difference report. It also writes the [generated vertex and fragment sources](../engine/graph_shaders.blood) in all three languages. The Metal bundle below uses that output.
 
 ## Device check
 
