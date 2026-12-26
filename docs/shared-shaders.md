@@ -36,7 +36,7 @@ blood run shadewrite.main
 blood run shadecheck.main --release
 ```
 
-The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, reflections, fog, bounced light and talking heads on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
+The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, reflections, fog, bounced light, talking heads and upscaling on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
 
 | Measured in three views of 320 × 180 | Contact shadows | Smoothed |
 | --- | ---: | ---: |
@@ -109,9 +109,19 @@ Single precision sends a few rays past an edge that the CPU still meets.
 
 256 full heads need far too much memory for a small machine. Use simpler meshes in the distance, as [#211](https://github.com/notakshayp/rakt/issues/211) asks.
 
+`rakt.kernels.rebuild` does the work of [`rakt.upscale.add`](upscaling.md). `rakt.upscale.rows` checks each frame first and prepares it. The device keeps the past of the full picture.
+
+| Measured in 24 frames that move, 57,600 pixels from 14,400 and later from 25,560 | Result |
+| --- | ---: |
+| Difference in light, of the mean, largest | 0.0002% |
+| Pixels that differ by more than 0.02 | 0 |
+| Difference when the motion is left out | 2.0% to 2.6%, and none in the first frame after a cut |
+| Calls and memory of a frame, and the limits of the check | 1 call, 4.4 to 4.7 MiB. At most 1 and 8 MiB |
+| Time on a software device with four cores, and on one core of the CPU | 3 to 6 ms, 11 to 12 ms |
+
 ## Limits
 
-- Only contact shadows, their smoothing, reflections, fog, bounced light and bending characters are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
+- Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters and upscaling are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
 - The Vulkan device was a software one. No time on graphics hardware is known.
 - The HLSL text compiles with `glslangValidator`. Microsoft's compiler has not seen it, and it has not run.
 - Lists only. Pictures, samplers, counters and shared memory within a group are missing.

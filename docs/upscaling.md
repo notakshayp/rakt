@@ -57,7 +57,7 @@ Times are from one core of a shared Linux x86-64 virtual machine.
 
 ## Limits
 
-- The Metal renderer does not use this yet, and no real graphics time drives the scale.
+- The Metal renderer does not use this yet, and no real graphics time drives the scale. [`rakt.kernels.rebuild`](shared-shaders.md) does the same work on a graphics device, tried on a software one.
 - Pictures are softer in motion than at rest, because every frame reads the past between pixels.
 - Edges of fast things show single pixels for a few frames.
 - Thin things need about 20 frames to build up after a cut.

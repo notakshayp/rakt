@@ -984,7 +984,131 @@ void run(uint3 id) {
     outs[to] = float4(size > 0.000001 ? o/size : float3(0.0,0.0,0.0),0.0);
 }"}
 }
-pub fn all() -> Vec<rakt.shade.Kernel> { [openness(),smooth(),smooth_colors(),mirror(),steady(),fog(),fog_sum(),glow_rays(),glow_mix(),glow_store(),bend()] }
+
+/// `rakt.upscale.add`, one call for each full pixel. Lists: the three of
+/// `rakt.upscale.Rows`, then colors, usual and depth of the frame before, then
+/// the same three of this frame. `rakt.upscale.light_of` turns a color back
+/// into light.
+pub fn rebuild() -> rakt.shade.Kernel {
+    .{name:"rebuild",lists:[.{name:"colors",of:.Float4},.{name:"moves",of:.Float4},.{name:"falls",of:.Float},.{name:"was_now",of:.Float4},.{name:"was_usual",of:.Float4},.{name:"was_depth",of:.Float},
+        .{name:"now",of:.Float4,written:true},.{name:"usual",of:.Float4,written:true},.{name:"depth",of:.Float,written:true}],
+        numbers:[.{name:"wide",of:.Uint},.{name:"tall",of:.Uint},.{name:"small_wide",of:.Uint},.{name:"small_tall",of:.Uint},.{name:"most",of:.Float},.{name:"has_past",of:.Uint}],group:[64,1,1],body:"
+// Bright light counts less, then lightness and two color axes.
+float3 tint(float3 c) {
+    c = c/(1.0+max(c.x,max(c.y,c.z)));
+    return float3(c.x*0.25+c.y*0.5+c.z*0.25,c.x*0.5-c.z*0.5,c.y*0.5-c.x*0.25-c.z*0.25);
+}
+float4 cubic(float t) { return float4(t*(-0.5+t*(1.0-0.5*t)),1.0+t*t*(-2.5+1.5*t),t*(0.5+t*(2.0-1.5*t)),t*t*(-0.5+0.5*t)); }
+float pick(float4 v,uint i) { return i == 0u ? v.x : (i == 1u ? v.y : (i == 2u ? v.z : v.w)); }
+// Smooth but sharp reading between pixels, never beyond the four nearest.
+float4 recall(float x,float y) {
+    float i = floor(x-0.5);
+    float j = floor(y-0.5);
+    float4 wx = cubic(x-0.5-i);
+    float4 wy = cubic(y-0.5-j);
+    float4 sum = float4(0.0,0.0,0.0,0.0);
+    float3 low = float3(1.0e9,1.0e9,1.0e9);
+    float3 high = -low;
+    for (uint q = 0u; q < 4u; q++) {
+        uint row = uint(clamp(j+float(q)-1.0,0.0,float(tall-1u)))*wide;
+        for (uint p = 0u; p < 4u; p++) {
+            float4 k = was_now[row+uint(clamp(i+float(p)-1.0,0.0,float(wide-1u)))];
+            sum += k*(pick(wx,p)*pick(wy,q));
+            if ((p == 1u || p == 2u) && (q == 1u || q == 2u)) { low = min(low,k.xyz); high = max(high,k.xyz); }
+        }
+    }
+    return float4(clamp(sum.xyz,low,high),sum.w);
+}
+void run(uint3 id) {
+    uint n = id.x;
+    if (n >= wide*tall) return;
+    uint x = n%wide;
+    uint y = n/wide;
+    uint col = x*7u;
+    uint line_at = (wide+y)*7u;
+    uint ci = uint(falls[col+1u]);
+    uint cj = uint(falls[line_at+1u]);
+    uint i_from = uint(falls[col+2u]);
+    uint j_from = uint(falls[line_at+2u]);
+    float3 sum = float3(0.0,0.0,0.0);
+    float3 mean = sum;
+    float3 square = sum;
+    float total = 0.0;
+    float near = 0.0;
+    float count = 0.0;
+    uint own_at = cj*small_wide+ci;
+    float own_depth = colors[own_at].w;
+    float4 own_move = moves[own_at];
+    float lead_depth = own_depth;
+    float4 lead_move = own_move;
+    float react = own_move.z;
+    for (uint j = j_from; j < uint(falls[line_at+3u]); j++) for (uint i = i_from; i < uint(falls[col+3u]); i++) {
+        uint at = j*small_wide+i;
+        float4 d = colors[at];
+        float4 m = moves[at];
+        float3 c = tint(d.xyz);
+        float w = falls[col+4u+i-i_from]*falls[line_at+4u+j-j_from];
+        sum += c*w;
+        mean += c;
+        square += c*c;
+        total += w;
+        near = max(near,w);
+        count += 1.0;
+        react = max(react,m.z);
+        // The nearest surface leads, so edges move with it.
+        if (d.w > 0.0 && (lead_depth <= 0.0 || d.w < lead_depth)) { lead_depth = d.w; lead_move = m; }
+    }
+    // On one surface each dot knows its own motion best.
+    if (own_depth > 0.0 && lead_depth > own_depth*0.92) lead_move = own_move;
+    float3 fresh = total > 0.0000001 ? sum/total : tint(colors[own_at].xyz);
+    float age = 0.0;
+    float3 c = fresh;
+    float2 full = float2(float(wide),float(tall));
+    float2 e = (lead_move.xy-own_move.xy)*full;
+    bool edge = dot(e,e) > 0.64;
+    float2 common_now = float2(fresh.x,0.0);
+    float2 o = float2(float(x)+0.5,float(y)+0.5)-lead_move.xy*full;
+    if (has_past == 1u && o.x >= 0.0 && o.y >= 0.0 && o.x < full.x && o.y < full.y) {
+        float4 k = recall(o.x,o.y);
+        age = k.w;
+        // Has this place just come into view?
+        uint at = min(uint(o.y),tall-1u)*wide+min(uint(o.x),wide-1u);
+        float4 u = was_usual[at];
+        float far_now = own_depth > 0.0 ? own_depth : 1.0e9;
+        bool covered = true;
+        uint i0 = uint(max(o.x-1.0,0.0));
+        uint j0 = uint(max(o.y-1.0,0.0));
+        for (uint q = j0; q < min(j0+3u,tall); q++) for (uint p = i0; p < min(i0+3u,wide); p++) {
+            float z = was_depth[q*wide+p];
+            if (z <= 0.0 || z > far_now*0.92) covered = false;
+        }
+        float z = was_depth[at];
+        float2 g = (u.zw-own_move.xy)*full;
+        if (covered || (z > 0.0 && z < far_now*0.92 && dot(g,g) > 0.64)) age = 0.0;
+        if (age > 0.01) {
+            float d = fresh.x-u.x;
+            common_now = float2(u.x+d*0.12,u.y+(d*d*0.88-u.y)*0.12);
+            // Sparks are no part of what is usual here.
+            if (react > 0.0 || edge) common_now = float2(edge ? fresh.x : u.x,0.0);
+            float sways = sqrt(max(u.y,0.0))*(edge ? 0.0 : 1.0-react);
+            // Keep the past within what the neighbours show now.
+            float3 m = mean/count;
+            float3 s = sqrt(max(square/count-m*m,float3(0.0,0.0,0.0)));
+            float3 off = abs(k.xyz-m)/(s*(1.25-0.5*react)+float3(0.004,0.004,0.004)+float3(1.5,0.75,0.75)*sways);
+            float far = max(off.x,max(off.y,off.z));
+            float3 past = k.xyz;
+            if (far > 1.0) { past = m+(past-m)/far; age = min(age,most)/(1.0+(far-1.0)*0.8); }
+            age = max(min(age,most*(1.0-0.98*react)),0.0);
+            // A dot close to this pixel says much, a far one little.
+            c = past+(fresh-past)*(near/(age+near+0.0001));
+        }
+    }
+    now[n] = float4(c,min(age+near,edge ? 1.5 : most));
+    usual[n] = float4(common_now,own_move.xy);
+    depth[n] = own_depth;
+}"}
+}
+pub fn all() -> Vec<rakt.shade.Kernel> { [openness(),smooth(),smooth_colors(),mirror(),steady(),fog(),fog_sum(),glow_rays(),glow_mix(),glow_store(),bend(),rebuild()] }
 
 test "every kernel can be written for every language" {
     for k in all() { for t in [rakt.shade.Tongue.Metal,rakt.shade.Tongue.Glsl,rakt.shade.Tongue.Hlsl] { assert rakt.shade.write(k,t) is .Ok(_) } }
