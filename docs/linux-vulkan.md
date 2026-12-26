@@ -24,7 +24,7 @@ The device needs Vulkan 1.3 with dynamic rendering, the newer barriers and buffe
 4. For a window, call `window` once, `events` every frame and `reveal` after `show`. A window that changes its size gets new pictures by itself.
 5. For calculations, `compile` a shader, make a `compute` pipeline and call `run`.
 
-Every call that can fail returns the name of the Vulkan call and its code. When `lost` is set, drop everything and open the device again.
+Every call that can fail returns the name of the Vulkan call and its code. When `lost` is set, drop everything and open the device again. `shut` and the `drop` calls use up what they get, so the compiler refuses to use it afterwards.
 
 Raw memory stays inside the package. A game never sees an address that it could misuse, and each write to a buffer checks the end.
 
@@ -34,11 +34,14 @@ The `alsa` package plays what [`rakt.speaker`](live-sound.md) prepares.
 
 1. `open` a device. The name `default` stands for what the desktop uses.
 2. Ask `wait` or `space` when it wants more, and `pull` that many frames from the line.
-3. `send` them. After a break it goes on by itself and counts it in `breaks`. When `lost` is set, open the device again.
+3. `send` them. After a break it goes on by itself and counts it in `breaks`. When `lost` is set, `shut` it and open the device again.
+4. `shut` it on every way out. The compiler refuses a device that is copied, closed twice, used after closing or forgotten.
+
+The package asks the system through the service `Sound`. A test can put its own in place of `System`, as [the check](../examples/consumer/alsacheck/loss.blood) does to break a device on purpose.
 
 ## Check it
 
-The **Vulkan on Linux** row in the [shared suite](benchmarks.md) runs the example with the validation layer. It is skipped where the tools above are missing. In an exported SDK:
+The **Vulkan on Linux** rows in the [shared suite](benchmarks.md) keep a software device and a graphics card apart. They run the example with the validation layer. It is skipped where the tools above are missing. In an exported SDK:
 
 ```sh
 xvfb-run -a -s "-screen 0 1280x800x24" blood run vulkancheck.main --release
