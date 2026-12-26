@@ -36,7 +36,7 @@ blood run shadewrite.main
 blood run shadecheck.main --release
 ```
 
-The first writes every text to `prism-results/shade`. The second runs contact shadows and their smoothing on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
+The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing and fog on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
 
 | Measured in three views of 320 × 180 | Contact shadows | Smoothed |
 | --- | ---: | ---: |
@@ -46,9 +46,19 @@ The first writes every text to `prism-results/shade`. The second runs contact sh
 
 Two pixels lie on a border where single precision picks the neighbour.
 
+`rakt.kernels.fog` and `fog_sum` do the work of [`rakt.haze.fill`](fog-and-clouds.md). `rakt.haze.fog_numbers`, `rakt.haze.puff_rows`, `rakt.lamps.lamp_rows`, `lamp_tiles` and `sun_rows` prepare what they read. The device keeps the boxes of the frame before.
+
+| Measured in six frames of 110,592 boxes, with a moving lamp and an opening door | Result |
+| --- | ---: |
+| Difference in light, of the mean, largest frame | 0.0002% |
+| Difference in the sums along each ray, largest frame | 0.0002% |
+| Boxes that differ by more than 2% | 0 |
+| Difference in light when one number of the call is 20% wrong | 1% to 16% |
+| Time on a software device with four cores, and on one core of the CPU | 10 to 14 ms, 36 to 47 ms |
+
 ## Limits
 
-- Only contact shadows and their smoothing are written this way so far. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
+- Only contact shadows, their smoothing and fog are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
 - The Vulkan device was a software one. No time on graphics hardware is known.
 - The HLSL text compiles with `glslangValidator`. Microsoft's compiler has not seen it, and it has not run.
 - Lists only. Pictures, samplers, counters and shared memory within a group are missing.
