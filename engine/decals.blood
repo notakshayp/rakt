@@ -1,0 +1,315 @@
+namespace rakt.decals
+
+/// Pictures laid onto surfaces that already exist: marks, tracks, dirt, signs.
+/// A decal belongs to an owner and is stored in the owner's own space at rest.
+/// Moving, turning and bending the owner therefore never moves the decal.
+@derive(Copy,std.Json)
+pub struct Decal {
+    /// 0 is the still world.
+    pub owner:u64 = 0
+    pub art:u64
+    pub place:rakt.spatial.Point
+    /// Which way the surface faces, and which way the picture's right side goes.
+    pub out:rakt.spatial.Point
+    pub right:rakt.spatial.Point
+    /// Half of the width, the height and the depth in metres.
+    pub half:rakt.spatial.Point
+    /// Higher layers lie on top. In one layer the newer one does.
+    pub layer:u64 = 0
+    pub strength:f64 = 1.0
+    /// Smallest cosine between surface and `out`. Pictures never stretch more
+    /// than one over this.
+    pub slope:f64 = 0.5
+    /// Seconds until it is gone, and how many of the last ones it fades.
+    pub born:f64 = 0.0
+    pub life:f64 = 0.0
+    pub fade:f64 = 1.0
+    /// It shows only on surfaces that share a bit.
+    pub kinds:u64 = 1
+}
+pub fn sound(d:Decal) -> bool {
+    let r = rakt.spatial.dot(d.right,d.right)
+    let o = rakt.spatial.dot(d.out,d.out)
+    std.f64.abs(r-1.0) < 0.001 && std.f64.abs(o-1.0) < 0.001 && std.f64.abs(rakt.spatial.dot(d.right,d.out)) < 0.001 && d.half.x > 0.0 && d.half.y > 0.0 && d.half.z > 0.0 && std.f64.is_finite(d.place.x+d.place.y+d.place.z+d.half.x+d.half.y+d.half.z+d.born) &&
+        d.strength >= 0.0 && d.strength <= 1.0 && d.slope >= 0.1 && d.slope < 1.0 && d.life >= 0.0 && d.fade > 0.0 && d.layer < 256
+}
+
+/// One picture: color with cover, a bump direction and roughness. Smaller
+/// copies are made on load.
+@derive(Copy)
+pub struct Dot { pub r:f64 = 0.0, pub g:f64 = 0.0, pub b:f64 = 0.0, pub cover:f64 = 0.0, pub x:f64 = 0.0, pub y:f64 = 0.0, pub rough:f64 = 1.0 }
+pub struct Art { pub wide:u64, pub tall:u64, dots:Vec<Dot>, starts:Vec<u64>, made:[u64;2] }
+pub fn art(wide:u64,tall:u64,dots:[Dot]) -> Option<Art> {
+    if wide == 0 || tall == 0 || wide > 4096 || tall > 4096 || dots.len() != wide*tall { return .None }
+    let out = Art {wide:wide,tall:tall,dots:Vec.with_capacity(dots.len()*4/3+16),starts:[0],made:[wide,tall]}
+    // Everything is weighted by cover, so that empty dots never darken edges.
+    for d in dots { let c = std.num.clamp<f64>(d.cover,0.0,1.0); out.dots.push(.{r:d.r*c,g:d.g*c,b:d.b*c,cover:c,x:d.x*c,y:d.y*c,rough:d.rough*c}) }
+    let w = wide
+    let h = tall
+    while w > 1 || h > 1 {
+        let from = out.starts[out.starts.len()-1]
+        let nw = std.num.max<u64>(w/2,1)
+        let nh = std.num.max<u64>(h/2,1)
+        out.starts.push(out.dots.len())
+        for j in 0..nh { for i in 0..nw {
+            let s = Dot {rough:0.0}
+            for q in 0u64..4 { let a = out.dots[from+std.num.min<u64>(j*2+(q>>1),h-1)*w+std.num.min<u64>(i*2+(q&1),w-1)]; s.r += a.r*0.25; s.g += a.g*0.25; s.b += a.b*0.25; s.cover += a.cover*0.25; s.x += a.x*0.25; s.y += a.y*0.25; s.rough += a.rough*0.25 }
+            out.dots.push(s)
+        } }
+        w = nw
+        h = nh
+    }
+    .Some(move out)
+}
+pub fn art_bytes(a:Art) -> u64 { a.dots.len()*56 }
+priv fn at(a:Art,level:u64,u:f64,v:f64) -> Dot {
+    let w = std.num.max<u64>(a.wide>>level.to_u8(),1)
+    let h = std.num.max<u64>(a.tall>>level.to_u8(),1)
+    let x = u*w.to_f64()-0.5
+    let y = v*h.to_f64()-0.5
+    let i = std.f64.floor(x)
+    let j = std.f64.floor(y)
+    let s = Dot {rough:0.0}
+    for q in 0u64..4 {
+        let p = i+(q&1).to_f64()
+        let r = j+(q>>1).to_f64()
+        // Outside the picture there is nothing.
+        if p < 0.0 || r < 0.0 || p >= w.to_f64() || r >= h.to_f64() { continue }
+        let k = (if q&1 == 0 { 1.0-(x-i) } else { x-i })*(if q&2 == 0 { 1.0-(y-j) } else { y-j })
+        let d = a.dots[a.starts[level]+r.to_u64()*w+p.to_u64()]
+        s.r += d.r*k; s.g += d.g*k; s.b += d.b*k; s.cover += d.cover*k; s.x += d.x*k; s.y += d.y*k; s.rough += d.rough*k
+    }
+    s
+}
+
+const NONE:u32 = 4294967295
+const HEADS:u64 = 65536
+@derive(Copy)
+priv struct Link { key:u64, slot:u32, next:u32 }
+@derive(Copy)
+priv struct Place { d:Decal, up:rakt.spatial.Point, order:u64, used:bool }
+/// A pool of fixed size. When it is full, the oldest decal of the lowest
+/// layer makes room.
+pub struct Pool { places:Vec<Place>, open:Vec<u32>, heads:Vec<u32>, links:Vec<Link>, spare:Vec<u32>, art:Vec<Art>, cell:f64, next:u64 = 1, pub count:u64 = 0, pub dropped:u64 = 0, pub refused:u64 = 0 }
+/// Pictures are fixed for the life of the pool. `cell` should be about the
+/// size of a common decal.
+pub fn pool(most:u64,cell:f64,move pictures:Vec<Art>) -> Option<Pool> {
+    if most == 0 || most > 1000000 || !(cell > 0.001) || pictures.is_empty() { return .None }
+    for a in pictures { if a.wide != a.made[0] || a.tall != a.made[1] { return .None } }
+    let blank = Place {d:.{art:0,place:.{x:0.0,y:0.0,z:0.0},out:.{x:0.0,y:1.0,z:0.0},right:.{x:1.0,y:0.0,z:0.0},half:.{x:1.0,y:1.0,z:1.0}},up:.{x:0.0,y:0.0,z:1.0},order:0,used:false}
+    let p = Pool {places:Vec.filled<Place>(most,blank),open:Vec.with_capacity(most),heads:Vec.filled<u32>(HEADS,NONE),links:[],spare:[],art:move pictures,cell:cell}
+    for i in 0..most { p.open.push((most-1-i).to_u32()) }
+    .Some(move p)
+}
+pub fn bytes(p:Pool) -> u64 { let n = p.places.len()*200+p.open.len()*4+p.heads.len()*4+p.links.len()*16+p.spare.len()*4; for a in p.art { n += art_bytes(a) }; n }
+
+priv fn key(owner:u64,i:i64,j:i64,k:i64) -> u64 { let h = (owner&65535)<<48|((i+32768)&65535).to_u64()<<32|((j+32768)&65535).to_u64()<<16|((k+32768)&65535).to_u64(); h }
+priv fn head(k:u64) -> u64 { let h = (k^(k>>29))&4294967295; ((h*2654435761)>>16)&(HEADS-1) }
+/// The cells that a decal's box touches.
+priv fn reach(p:Pool,q:Place) -> [i64;6] {
+    let d = q.d
+    let x = std.f64.abs(d.right.x)*d.half.x+std.f64.abs(q.up.x)*d.half.y+std.f64.abs(d.out.x)*d.half.z
+    let y = std.f64.abs(d.right.y)*d.half.x+std.f64.abs(q.up.y)*d.half.y+std.f64.abs(d.out.y)*d.half.z
+    let z = std.f64.abs(d.right.z)*d.half.x+std.f64.abs(q.up.z)*d.half.y+std.f64.abs(d.out.z)*d.half.z
+    let f = p.cell
+    [std.f64.floor((d.place.x-x)/f).to_i64(),std.f64.floor((d.place.x+x)/f).to_i64(),std.f64.floor((d.place.y-y)/f).to_i64(),std.f64.floor((d.place.y+y)/f).to_i64(),std.f64.floor((d.place.z-z)/f).to_i64(),std.f64.floor((d.place.z+z)/f).to_i64()]
+}
+
+/// A stored decal and its turn in the painting order.
+@derive(Copy,std.Json)
+pub struct Kept { pub turn:u64, pub decal:Decal }
+/// Bring a stored decal back under the ones that were painted after it.
+pub fn back(mut p:Pool,k:Kept) -> Option<u64> { if k.turn == 0 || k.turn > 281474976710000 { p.refused += 1; return .None }; add(mut p,k.decal,k.turn) }
+/// Add one. `None` when it is not sound or covers more than 4,096 cells.
+pub fn place(mut p:Pool,d:Decal) -> Option<u64> { add(mut p,d,p.next) }
+priv fn add(mut p:Pool,d:Decal,turn:u64) -> Option<u64> {
+    if !sound(d) || d.art >= p.art.len() || d.owner > 65535 { p.refused += 1; return .None }
+    let n = Place {d:d,up:rakt.spatial.cross(d.out,d.right),order:0,used:true}
+    for c in [d.place.x,d.place.y,d.place.z] { if std.f64.abs(c)/p.cell > 32000.0 { p.refused += 1; return .None } }
+    let r = reach(p,n)
+    if (r[1]-r[0]+1)*(r[3]-r[2]+1)*(r[5]-r[4]+1) > 4096 { p.refused += 1; return .None }
+    if p.open.is_empty() {
+        let worst = 0u64
+        let least = u64.MAX
+        for i in 0..p.places.len() { if p.places[i].order < least { least = p.places[i].order; worst = i } }
+        if least>>48 > d.layer { p.refused += 1; return .None }
+        clear(mut p,worst)
+        p.dropped += 1
+    }
+    let slot = p.open.pop() ?? return .None
+    n.order = d.layer<<48|turn
+    p.next = std.num.max<u64>(p.next,turn+1)
+    p.places[slot.to_u64()] = n
+    p.count += 1
+    for i in r[0]..r[1]+1 { for j in r[2]..r[3]+1 { for k in r[4]..r[5]+1 {
+        let c = key(d.owner,i,j,k)
+        let h = head(c)
+        let l = Link {key:c,slot:slot,next:p.heads[h]}
+        let s = p.spare.pop() ?? NONE
+        if s != NONE { p.links[s.to_u64()] = l; p.heads[h] = s } else { p.heads[h] = p.links.len().to_u32(); p.links.push(l) }
+    } } }
+    .Some(n.order)
+}
+priv fn clear(mut p:Pool,slot:u64) {
+    let q = p.places[slot]
+    if !q.used { return }
+    let r = reach(p,q)
+    for i in r[0]..r[1]+1 { for j in r[2]..r[3]+1 { for k in r[4]..r[5]+1 {
+        let h = head(key(q.d.owner,i,j,k))
+        let want = key(q.d.owner,i,j,k)
+        let before = NONE
+        let now = p.heads[h]
+        while now != NONE {
+            let l = p.links[now.to_u64()]
+            if l.key == want && l.slot.to_u64() == slot {
+                if before == NONE { p.heads[h] = l.next } else { p.links[before.to_u64()].next = l.next }
+                p.spare.push(now)
+                break
+            }
+            before = now
+            now = l.next
+        }
+    } } }
+    p.places[slot].used = false
+    p.places[slot].order = 0
+    p.open.push(slot.to_u32())
+    p.count -= 1
+}
+/// Drop what has lived long enough. Returns how many went.
+pub fn sweep(mut p:Pool,now:f64) -> u64 { let n = 0u64; for i in 0..p.places.len() { let q = p.places[i]; if q.used && q.d.life > 0.0 && now >= q.d.born+q.d.life { clear(mut p,i); n += 1 } }; n }
+/// Everything on an owner goes with it.
+pub fn forget(mut p:Pool,owner:u64) -> u64 { let n = 0u64; for i in 0..p.places.len() { if p.places[i].used && p.places[i].d.owner == owner { clear(mut p,i); n += 1 } }; n }
+/// Take the decals out whose middle lies in a box, oldest first, to store them
+/// while that part of the world is away. `back` returns each one.
+pub fn take(mut p:Pool,owner:u64,low:rakt.spatial.Point,high:rakt.spatial.Point) -> Vec<Kept> {
+    let list:Vec<(u64,u64)> = []
+    for i in 0..p.places.len() { let q = p.places[i]; let c = q.d.place; if q.used && q.d.owner == owner && c.x >= low.x && c.y >= low.y && c.z >= low.z && c.x < high.x && c.y < high.y && c.z < high.z { list.push((q.order,i)) } }
+    list.sort()
+    let out:Vec<Kept> = []
+    for q in list { out.push(.{turn:q.0&281474976710655,decal:p.places[q.1].d}); clear(mut p,q.1) }
+    out
+}
+
+/// A surface before and after its decals. The direction is in the owner's
+/// space at rest, as the place is.
+@derive(Copy)
+pub struct Skin { pub ink:rakt.spatial.Point, pub out:rakt.spatial.Point, pub rough:f64 }
+@derive(Copy)
+priv struct Hit { order:u64, slot:u32, dot:Dot }
+pub const DEEP:u64 = 16
+/// `wide` is the size of a pixel on the surface in metres. `looked` counts the
+/// decals that were tested, `laid` those that show.
+@derive(Copy)
+pub struct Laid { pub skin:Skin, pub looked:u64 = 0, pub laid:u64 = 0, pub over:bool = false }
+
+priv fn touch(p:Pool,q:Place,at_rest:rakt.spatial.Point,flat:rakt.spatial.Point,kinds:u64,wide:f64,now:f64) -> Option<Dot> {
+    let d = q.d
+    if d.kinds&kinds == 0 { return .None }
+    let v = rakt.spatial.minus(at_rest,d.place)
+    let x = rakt.spatial.dot(v,d.right)/d.half.x
+    let y = rakt.spatial.dot(v,q.up)/d.half.y
+    let z = std.f64.abs(rakt.spatial.dot(v,d.out)/d.half.z)
+    if std.f64.abs(x) >= 1.0 || std.f64.abs(y) >= 1.0 || z >= 1.0 { return .None }
+    let c = rakt.spatial.dot(flat,d.out)
+    if c <= d.slope { return .None }
+    let k = d.strength*std.f64.min((c-d.slope)/(std.f64.min(0.15,1.0-d.slope)),1.0)*std.f64.min((1.0-z)*4.0,1.0)
+    if d.life > 0.0 { let left = d.born+d.life-now; if left <= 0.0 { return .None }; k *= std.f64.min(left/d.fade,1.0) }
+    // The copy whose dots are as large as a pixel.
+    let level = 0u64
+    let size = wide*p.art[d.art].wide.to_f64()/(2.0*d.half.x)
+    let last = p.art[d.art].starts.len()-1
+    while size > 1.5 && level < last { size *= 0.5; level += 1 }
+    let s = at(p.art[d.art],level,x*0.5+0.5,y*0.5+0.5)
+    if s.cover*k <= 0.001 { return .None }
+    // Keep the parts weighted, and turn the bump into the owner's space.
+    .Some(.{r:s.r*k,g:s.g*k,b:s.b*k,cover:s.cover*k,x:s.x*k,y:s.y*k,rough:s.rough*k})
+}
+/// Lay all decals onto one surface point. `flat` is the direction of the
+/// surface itself, `kinds` the bits of the receiver.
+pub fn lay(p:Pool,owner:u64,at_rest:rakt.spatial.Point,flat:rakt.spatial.Point,kinds:u64,s:Skin,wide:f64,now:f64) -> Laid {
+    let out = Laid {skin:s}
+    let k = key(owner,std.f64.floor(at_rest.x/p.cell).to_i64(),std.f64.floor(at_rest.y/p.cell).to_i64(),std.f64.floor(at_rest.z/p.cell).to_i64())
+    let link = p.heads[head(k)]
+    if link == NONE { return out }
+    let hits = [Hit {order:0,slot:0,dot:.{}};16]
+    let n = 0u64
+    while link != NONE {
+        let l = p.links[link.to_u64()]
+        link = l.next
+        if l.key != k { continue }
+        out.looked += 1
+        let q = p.places[l.slot.to_u64()]
+        // Past the limit, what lies on top wins.
+        if n == DEEP && q.order < hits[0].order { out.over = true; continue }
+        let d = touch(p,q,at_rest,flat,kinds,wide,now) ?? continue
+        let i = n
+        if n == DEEP { out.over = true; for m in 1..DEEP { hits[m-1] = hits[m] }; i = DEEP-1 } else { n += 1 }
+        while i > 0 && hits[i-1].order > q.order { hits[i] = hits[i-1]; i -= 1 }
+        hits[i] = .{order:q.order,slot:l.slot,dot:d}
+    }
+    blend(p,hits,n,mut out)
+    out
+}
+priv fn blend(p:Pool,hits:[Hit;16],n:u64,mut out:Laid) {
+    let push = rakt.spatial.v(0.0,0.0,0.0)
+    for i in 0..n {
+        let d = hits[i].dot
+        let q = p.places[hits[i].slot.to_u64()]
+        let keep = 1.0-d.cover
+        out.skin.ink = rakt.spatial.v(out.skin.ink.x*keep+d.r,out.skin.ink.y*keep+d.g,out.skin.ink.z*keep+d.b)
+        out.skin.rough = out.skin.rough*keep+d.rough
+        push = rakt.motion.plus(rakt.motion.scale(push,keep),rakt.motion.plus(rakt.motion.scale(q.d.right,d.x),rakt.motion.scale(q.up,d.y)))
+        out.laid += 1
+    }
+    if push.x == 0.0 && push.y == 0.0 && push.z == 0.0 { return }
+    let v = rakt.motion.plus(out.skin.out,push)
+    out.skin.out = rakt.motion.scale(v,1.0/std.f64.sqrt(std.f64.max(rakt.spatial.dot(v,v),0.000001)))
+}
+/// The slow way for comparison: ask every decal in the pool.
+pub fn lay_slow(p:Pool,owner:u64,at_rest:rakt.spatial.Point,flat:rakt.spatial.Point,kinds:u64,s:Skin,wide:f64,now:f64) -> Laid {
+    let out = Laid {skin:s}
+    let hits = [Hit {order:0,slot:0,dot:.{}};16]
+    let n = 0u64
+    for m in 0..p.places.len() {
+        let q = p.places[m]
+        if !q.used || q.d.owner != owner { continue }
+        out.looked += 1
+        let d = touch(p,q,at_rest,flat,kinds,wide,now) ?? continue
+        if n == DEEP && q.order < hits[0].order { out.over = true; continue }
+        let i = n
+        if n == DEEP { out.over = true; for m2 in 1..DEEP { hits[m2-1] = hits[m2] }; i = DEEP-1 } else { n += 1 }
+        while i > 0 && hits[i-1].order > q.order { hits[i] = hits[i-1]; i -= 1 }
+        hits[i] = .{order:q.order,slot:m.to_u32(),dot:d}
+    }
+    blend(p,hits,n,mut out)
+    out
+}
+
+/// Which decals a drawing pass needs: those large enough to see, in painting
+/// order. Each layer is one draw when the pictures share a sheet.
+@derive(Copy,std.Json)
+pub struct Group { pub layer:u64, pub from:u64, pub count:u64 }
+pub struct Drawing { pub slots:Vec<u32>, pub groups:Vec<Group> }
+/// `stands` lists owners and where they stand now. The world needs no entry,
+/// and decals of an owner that is not listed are left out.
+pub fn drawing(p:Pool,eye:rakt.spatial.Point,focal_px:f64,stands:[(u64,rakt.spatial.Point)]) -> Drawing {
+    let list:Vec<(u64,u32)> = []
+    for i in 0..p.places.len() {
+        let q = p.places[i]
+        if !q.used { continue }
+        let c = q.d.place
+        if q.d.owner != 0 { let found = false; for w in stands { if w.0 == q.d.owner { c = w.1; found = true } }; if !found { continue } }
+        let v = rakt.spatial.minus(c,eye)
+        if std.f64.max(q.d.half.x,q.d.half.y)*2.0*focal_px < std.f64.sqrt(rakt.spatial.dot(v,v)) { continue }
+        list.push((q.order,i.to_u32()))
+    }
+    list.sort()
+    let out = Drawing {slots:[],groups:[]}
+    for q in list {
+        let layer = q.0>>48
+        let n = out.groups.len()
+        if n == 0 || out.groups[n-1].layer != layer { out.groups.push(.{layer:layer,from:out.slots.len(),count:1}) } else { out.groups[n-1].count += 1 }
+        out.slots.push(q.1)
+    }
+    out
+}
