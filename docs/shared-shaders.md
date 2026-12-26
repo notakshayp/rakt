@@ -36,7 +36,7 @@ blood run shadewrite.main
 blood run shadecheck.main --release
 ```
 
-The first writes every text to `prism-results/shade`. The second runs contact shadows and their smoothing on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
+The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, fog and bounced light on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
 
 | Measured in three views of 320 × 180 | Contact shadows | Smoothed |
 | --- | ---: | ---: |
@@ -46,9 +46,46 @@ The first writes every text to `prism-results/shade`. The second runs contact sh
 
 Two pixels lie on a border where single precision picks the neighbour.
 
+`rakt.kernels.fog` and `fog_sum` do the work of [`rakt.haze.fill`](fog-and-clouds.md). `rakt.haze.fog_numbers`, `rakt.haze.puff_rows`, `rakt.lamps.lamp_rows`, `lamp_tiles` and `sun_rows` prepare what they read. The device keeps the boxes of the frame before.
+
+| Measured in six frames of 110,592 boxes, with a moving lamp and an opening door | Result |
+| --- | ---: |
+| Difference in light, of the mean, largest frame | 0.0002% |
+| Difference in the sums along each ray, largest frame | 0.0002% |
+| Boxes that differ by more than 2% | 0 |
+| Difference in light when one number of the call is 20% wrong | 1% to 16% |
+| Time on a software device with four cores, and on one core of the CPU | 7 to 14 ms, 36 to 54 ms |
+| Calls and memory of a frame, and the limits of the check | 2 calls, 29.1 MiB. At most 2 and 32 MiB |
+
+About 16 MiB of it is the shadow picture of the lamps, and 8 MiB the two of the sun.
+
+In very thin fog `1-exp(-x)` loses its digits in single precision. `fog_sum` uses a short series there. Difference in the sums, of the mean:
+
+| Even air, thickness a metre | Plain formula | Series |
+| ---: | ---: | ---: |
+| 0 | 0 | 0 |
+| 0.0000001 | 663% to 667% | 0.0001% |
+| 0.000001 | 44% | 0.0001% |
+| 0.0001 | 0.5% | 0.0001% |
+
+All results are finite. What passes through the fog differs by at most 0.000003.
+
+`rakt.kernels.glow_rays`, `glow_mix` and `glow_store` do the work of [`rakt.bounce.update`](bounced-light.md#on-a-graphics-device). They follow rays through the tree of boxes that the CPU builds. The device keeps the light of all probes.
+
+| Measured after 10, 20, 30 and 40 frames | House, a door opens | Tunnel, a car with lamps |
+| --- | ---: | ---: |
+| Probes and rays in a frame | up to 256, 32,768 | up to 1,024, 131,072 |
+| Difference in light on surfaces, of the mean, largest | 0.00002% | 0.00004% |
+| Largest difference at one place, of the mean | 0.003% | 0.003% |
+| Difference in light when sky and sun are 10% wrong | 2% to 5% | not tried |
+| Time on a software device with four cores | 23 to 27 ms | 73 to 76 ms |
+| Time of the CPU version on one core | 34 to 43 ms | 106 to 127 ms |
+
+Each frame asks for 24 calls at most. The device holds 4.1 MiB for the house and 8.1 MiB for the tunnel. The check allows 24 calls and 16 MiB.
+
 ## Limits
 
-- Only contact shadows and their smoothing are written this way so far. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
+- Only contact shadows, their smoothing, fog and bounced light are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
 - The Vulkan device was a software one. No time on graphics hardware is known.
 - The HLSL text compiles with `glslangValidator`. Microsoft's compiler has not seen it, and it has not run.
 - Lists only. Pictures, samplers, counters and shared memory within a group are missing.

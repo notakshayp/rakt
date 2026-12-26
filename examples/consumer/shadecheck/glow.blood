@@ -1,0 +1,99 @@
+namespace shadecheck
+
+/// Bounced light after some frames. Differences are parts of the mean light.
+/// `calls` and `bytes` are what one frame asks of the device.
+/// `wrong_seen` is the difference when the rays are bent on purpose.
+@derive(std.Json)
+priv struct GlowRow { calls:u64, bytes:u64, scene:u64, frame:u64, rows:u64, groups:u64, places:u64, mean:f64, light:f64, worst:f64, stored:f64, wrong_seen:f64, device_ns:u64, cpu_ns:u64 }
+priv struct Ready { module:u64, pipeline:u64 }
+priv fn ready(mut d:vulkan.Device,mut p:vulkan.Pen,k:rakt.shade.Kernel) -> Result<Ready,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs } {
+    let .Ok(s) = rakt.shade.write(k,.Glsl) else { return .Err(.{call:"write",code:-1}) }
+    let words = vulkan.compile(s,"comp","prism-results/shade/run-${k.name}") ?? return .Err(.{call:"glslang",code:-1})
+    let m = match vulkan.shader(d,mut p,words.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    match vulkan.compute(d,mut p,m) { .Ok(q) => .Ok(.{module:m,pipeline:q}), .Err(e) => .Err(move e) }
+}
+priv fn whole(mut d:vulkan.Device,mut p:vulkan.Pen,v:[u32]) -> Result<vulkan.Buffer,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap } {
+    let b = match vulkan.buffer(mut d,mut p,std.num.max<u64>(v.len()*4,4)) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    for i in 0..v.len() { let _ = vulkan.put32(b,i,v[i]) }
+    .Ok(move b)
+}
+/// Bounced light in both scenes. The device keeps the light of its own grid
+/// from frame to frame. `bent` makes the device believe in another sky.
+priv fn glow(mut p:vulkan.Pen,mut out:Vec<GlowRow>,scene:u64,frames:u64,bent:bool) -> Result<bool,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let kernels = [rakt.kernels.glow_rays(),rakt.kernels.glow_mix(),rakt.kernels.glow_store()]
+    let made:Vec<Ready> = []
+    for k in kernels { match ready(mut d,mut p,k) { .Ok(x) => { made.push(move x) }, .Err(e) => { return .Err(move e) } } }
+    let q = prism.shade_glow(scene) ?? return .Err(.{call:"glow scene",code:-1})
+    let light = match vulkan.buffer(mut d,mut p,rakt.bounce.stored(q.b).len()*4) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    for i in 0..rakt.bounce.stored(q.b).len() { let _ = vulkan.putf(light,i,0.0) }
+    let even = match room(mut d,mut p,rakt.bounce.even_rows().view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    for t in 0..frames {
+        let s = prism.shade_glow_step(mut q) ?? return .Err(.{call:"glow step",code:-1})
+        let n = s.step.rows.len()/16
+        let lists:Vec<vulkan.Buffer> = []
+        for i in 0u64..11 {
+            let made_one = match i {
+                0 => room(mut d,mut p,s.world.boxes.view_of()), 1 => whole(mut d,mut p,s.world.kids.view_of()), 2 => room(mut d,mut p,s.world.tris.view_of()), 3 => whole(mut d,mut p,s.world.kinds.view_of()),
+                4 => whole(mut d,mut p,s.world.parts.view_of()), 5 => room(mut d,mut p,s.world.stuff.view_of()), 6 => room(mut d,mut p,s.lamps.view_of()), 7 => vulkan.buffer(mut d,mut p,s.step.stands.len()*4),
+                8 => room(mut d,mut p,s.step.rows.view_of()), 9 => vulkan.buffer(mut d,mut p,std.num.max<u64>(n,1)*128*16), _ => vulkan.buffer(mut d,mut p,std.num.max<u64>(n,1)*rakt.bounce.returned()*4)
+            }
+            match made_one { .Ok(x) => { lists.push(move x) }, .Err(e) => { return .Err(move e) } }
+        }
+        for i in 0..s.step.stands.len() { let _ = vulkan.putf(lists[7],i,s.step.stands[i].to_f64()) }
+        let numbers:Vec<vulkan.Buffer> = []
+        for c in s.calls {
+            let v = c.clone()
+            // Light from above and from the lamps grows by a tenth.
+            if bent { for i in 11u64..20 { v[i] = v[i]*1.1 } }
+            let raw = rakt.shade.pack(kernels[0],v.view_of()) ?? return .Err(.{call:"numbers",code:-1})
+            let b = match vulkan.buffer(mut d,mut p,raw.len()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+            for i in 0..raw.len()/4 { let _ = vulkan.put32(b,i,std.bytes.load_u32_le(raw.view_of(),i*4)) }
+            numbers.push(move b)
+        }
+        let a:Vec<u64> = []
+        for b in lists { a.push(b.address) }
+        let calls = [[a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],light.address,even.address,a[8],a[9]].to_vec(),[light.address,even.address,a[8],a[9],a[10]].to_vec(),[a[8],a[10],a[7],light.address].to_vec()]
+        let each = [128u64,208,480]
+        if vulkan.begin(d,mut p) is .Err(e) { return .Err(move e) }
+        for i in 0..numbers.len() { for k in 0u64..3 {
+            let w = vulkan.words()
+            for v in calls[k] { vulkan.add_address(mut w,v) }
+            vulkan.add_address(mut w,numbers[i].address)
+            if !vulkan.run(d,mut p,made[k].pipeline,w,(s.counts[i]*each[k]+63)/64) { return .Err(.{call:"dispatch",code:-1}) }
+            vulkan.settle(d,mut p)
+        } }
+        let ns = match vulkan.finish(mut d,mut p) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+        let back:Vec<f32> = Vec.with_capacity(n*rakt.bounce.returned())
+        for i in 0..n*rakt.bounce.returned() { back.push(vulkan.getf(lists[10],i).to_f32()) }
+        let groups = s.counts.len()
+        let prism.ShadeGlowStep {step,world,lamps,calls,counts} = move s
+        let _ = rakt.bounce.told(mut q.b,move step,back.view_of()) ?? return .Err(.{call:"told",code:-1})
+        if t%10 == 9 {
+            let o = prism.shade_glow_off(q)
+            let bytes = light.size+even.size
+            for b in lists { bytes += b.size }
+            for b in numbers { bytes += b.size }
+            out.push(.{calls:groups*3,bytes:bytes,scene:scene,frame:t+1,rows:n,groups:groups,places:o.places,mean:o.mean,light:o.light,worst:o.worst,stored:o.stored,wrong_seen:0.0,device_ns:ns,cpu_ns:q.cpu_ns})
+        }
+        for x in move lists { vulkan.drop_buffer(d,move x) }
+        for x in move numbers { vulkan.drop_buffer(d,move x) }
+    }
+    vulkan.drop_buffer(d,move light)
+    vulkan.drop_buffer(d,move even)
+    for m in made { vulkan.drop_pipeline(d,m.pipeline); vulkan.drop_shader(d,m.module) }
+    vulkan.shut(move d)
+    .Ok(true)
+}
+priv fn glow_all(mut p:vulkan.Pen,mut r:Report) -> Result<bool,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    for scene in 0u64..2 {
+        let rows:Vec<GlowRow> = []
+        if glow(mut p,mut rows,scene,40,false) is .Err(e) { return .Err(move e) }
+        for x in move rows { r.glow.push(move x) }
+    }
+    // The same house once more under a sky that is wrong by a tenth.
+    let wrong:Vec<GlowRow> = []
+    if glow(mut p,mut wrong,0,40,true) is .Err(e) { return .Err(move e) }
+    for i in 0..std.num.min<u64>(wrong.len(),r.glow.len()) { r.glow[i].wrong_seen = wrong[i].light }
+    .Ok(true)
+}
