@@ -43,9 +43,19 @@ vertex SurfaceVertex drawWorld(uint index [[vertex_id]], device const uint4 *mes
 
 struct SceneMap { float4 albedo, rough, transform, settings; };
 
+static float foldAxis(float uv,uint mode) {
+    return mode == 0u ? saturate(uv) : mode == 1u ? fract(uv) :
+                        1.f-abs(fract(uv*0.5f)*2.f-1.f);
+}
+
+// Matches rakt.spatial.atlas_wrap_code in the Blood upload path.
+static float2 foldChart(float2 uv,uint code) {
+    const uint v = code < 4u ? code : (code >> 2)-1u;
+    return float2(foldAxis(uv.x,code & 3u),foldAxis(uv.y,v));
+}
+
 static float2 islandUV(float2 uv,float4 rect,float mode) {
-    const float2 local = mode < 0.5f ? saturate(uv) : mode < 1.5f ? fract(uv) :
-                         1.f-abs(fract(uv*0.5f)*2.f-1.f);
+    const float2 local = foldChart(uv,uint(mode));
     return rect.xy+local*rect.zw;
 }
 
@@ -79,8 +89,7 @@ fragment float4 recordSurface(SurfaceVertex v [[stage_in]], texture2d<float> mas
         // Take derivatives before folding UVs to avoid selecting a coarser
         // mip right at a wrap seam. Each level has its own padded islands.
         const uint mode = v.island.w >> 8;
-        const float2 local = mode == 0u ? saturate(v.uv) :
-                             mode == 1u ? fract(v.uv) : 1.f-abs(fract(v.uv*0.5f)*2.f-1.f);
+        const float2 local = foldChart(v.uv,mode);
         const float scale = float(v.island.z)/float(atlas.get_width());
         const float2 uv = float2(v.island.xy)/float(atlas.get_width())+local*scale;
         texel = atlas.sample(coverage,uv,gradient2d(dx*scale,dy*scale));
