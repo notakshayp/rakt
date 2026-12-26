@@ -27,11 +27,11 @@ let part = rakt.gltf.surface(scene,node,0,pose,bones.view_of()) ?? return .None
 
 ## Sample an imported material
 
-For [#164](https://github.com/notakshayp/rakt/issues/164), pass the scene and the primitive's one-based material ID to [`rakt.surface.from_gltf`](../engine/surface_gltf.blood). It cooks the referenced PNGs into resident mip chains. Identical image, address mode and role share storage within a material. `mapped_bytes` counts the RGBA8 bytes including gutters at every level. It excludes encoded files and metadata.
+For [#164](https://github.com/notakshayp/rakt/issues/164), pass the scene and the primitive's one-based material ID to [`rakt.surface.from_gltf`](../engine/surface_gltf.blood). It cooks the referenced PNGs into resident mip chains. Identical image, U and V address modes and role share storage within a material. `mapped_bytes` counts the RGBA8 bytes including gutters at every level. It excludes encoded files and metadata.
 
 Call `mapped_sample` with the cooked surface, interpolated UVs in set order and a mip index. Each map uses its own transform, one bilinear lookup and a level clamped to its last mip. Pass the resulting sample to `rakt.surface.shade` with one tangent-space light. Base color and emission use sRGB, while tangent normals and occlusion, roughness and metalness use linear channels. Missing slots use glTF defaults. Missing referenced bytes or UVs reject the operation.
 
-This CPU path covers opaque lit materials and RGB8 or RGBA8 PNGs with power-of-two dimensions up to 1,024 pixels per side. Rectangular charts keep their aspect ratio and stop the mip chain when the short edge reaches one texel. Both axes must use the same wrap mode. Nearest magnification is unsupported. Use an explicit mip index regardless of the minification filter. The one-image asset bank, disk streaming and Metal drawing are unchanged.
+This CPU path covers opaque lit materials and RGB8 or RGBA8 PNGs with power-of-two dimensions up to 1,024 pixels per side. Rectangular charts keep their aspect ratio and stop the mip chain when the short edge reaches one texel. Each axis independently supports clamp, repeat and mirrored repeat. Nearest magnification is unsupported. Use an explicit mip index regardless of the minification filter. The Metal scene tables also carry both address modes for albedo, roughness and cutout charts. Imported normal, metallic, occlusion and emissive maps still need live scene integration.
 
 Run `blood run yard.mapped_banner` in the [exported consumer](visibility.md), or `blood run rakt.bench` at the root. [Yard](../examples/consumer/yard/mapped.blood) imports its skinned banner with five map uses sharing three 8 × 8 images. Check the normal across a mirrored tile at mip 3, missing resources, the neutral material and emission in darkness. Expect 16,320 bytes and `[600000,400000,300000,107930]` in parts per million for occlusion, roughness, metalness and red emission.
 
@@ -39,6 +39,12 @@ Run `blood run yard.rectangular_banner` in the same export to replace only the p
 
 ```json
 {"ok":true,"orm":[8,4],"bytes":12224,"ppm":[[500000,200000,150000],[600000,300000,300000],[800000,400000,600000]]}
+```
+
+Run `blood run yard.mixed_wrap_banner` for a normal map with mirrored U and clamped V. It samples mip 3 inside the chart and once past each edge. Only the U sample flips the tangent X sign. This command measures the CPU sample. The shared suite separately checks compilation of the SDK scene shader on macOS.
+
+```json
+{"ok":true,"wrap":["mirror","clamp"],"normal_xy_ppm":[[339809,233770],[-339809,233770],[339809,233770]]}
 ```
 
 ## What it reads
