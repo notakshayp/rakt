@@ -36,7 +36,7 @@ blood run shadewrite.main
 blood run shadecheck.main --release
 ```
 
-The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, fog and bounced light on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
+The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, reflections, fog and bounced light on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
 
 | Measured in three views of 320 × 180 | Contact shadows | Smoothed |
 | --- | ---: | ---: |
@@ -67,9 +67,21 @@ Two pixels lie on a border where single precision picks the neighbour.
 | Time on a software device with four cores | 23 to 27 ms | 73 to 76 ms |
 | Time of the CPU version on one core | 34 to 43 ms | 106 to 127 ms |
 
+`rakt.kernels.mirror`, `smooth_colors` and `steady` do the work of [`rakt.nearby.reflect`, `smooth` and `settle`](contact-and-reflections.md). `rakt.nearby.mirror_numbers`, `probe_rows` and `steady_numbers` prepare what they read. The device blends its own frames.
+
+| Measured in eight frames of 57,600 pixels with a moving eye, about 15,000 of them reflect | Result |
+| --- | ---: |
+| Difference of the finished reflections, of the mean, largest frame | 0.05% |
+| Pixels where the ray met another thing, largest frame | 3 |
+| Rays that the screen answered, difference to the CPU | at most 1 of 12,000 |
+| Difference when the probe stands half a metre off | 11% to 12% |
+| Time on a software device with four cores, and on one core of the CPU | 8 to 12 ms, 10 to 19 ms |
+
+Single precision sends a few rays past an edge that the CPU still meets.
+
 ## Limits
 
-- Only contact shadows, their smoothing, fog and bounced light are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
+- Only contact shadows, their smoothing, reflections, fog and bounced light are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
 - The Vulkan device was a software one. No time on graphics hardware is known.
 - The HLSL text compiles with `glslangValidator`. Microsoft's compiler has not seen it, and it has not run.
 - Lists only. Pictures, samplers, counters and shared memory within a group are missing.
