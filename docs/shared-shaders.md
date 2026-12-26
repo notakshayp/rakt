@@ -111,18 +111,45 @@ Times are from three runs one after the other on an idle host, without the first
 
 `rakt.kernels.rebuild` does the work of [`rakt.upscale.add`](upscaling.md). `rakt.upscale.rows` checks each frame first and prepares it. The device keeps the past of the full picture. A frame counts as soon as it is prepared. If it does not reach the device, or the device fails, call `rakt.upscale.lost` and drop all that were prepared after it. `cut` forgets the past on both sides.
 
-| Every pixel of every frame, the kept past included | 320 × 180, 23 frames that move | 320 × 180, 120 calm frames | 2560 × 1664, 2 frames |
+### A smaller history
+
+Run `blood run shadecheck.main --release -- --pictures` in the exported consumer.
+On Linux x86-64 with Blood 0.0.19 and llvmpipe (LLVM 19.1.7), the 145 frames
+that reached the software device covered 16,756,480 output pixels. Each frame
+has its own comparison against the CPU and the original 0.05% light limit.
+The error sums absolute channel differences and divides by the sum of the
+reference light. It is measured before conversion to a display picture.
+
+| Largest error over each route | 320 × 180 moving, 23 frames | 320 × 180 still, 120 frames | 2560 × 1664, 2 frames |
 | --- | ---: | ---: | ---: |
-| Difference in light, of the mean, largest | 0.06% | 0.07% | 0.04% |
-| Largest difference at one pixel, and pixels that differ by more than 0.02 | 0.006, 0 | 0.006, 0 | 0.06, 1 |
-| Difference when the motion is left out | 1.6% to 2.6% | not tried | 1.2% |
-| The same after a cut or a lost frame, where it must not matter | 0.04% | not tried | not tried |
-| Calls and groups | 1, 900 | 1, 900 | 1, 2 rows of 65,535 |
-| Memory | 4.0 to 4.5 MiB | 4.0 MiB | 293 MiB |
+| Difference in light | 0.00979% | 0.01127% | 0.00586% |
+| Largest single channel difference | 0.03088 | 0.00216 | 0.05884 |
+| Pixels with difference above 0.02 in any one frame | 2 | 0 | 1 |
+| Difference with motion omitted while history is valid | 1.59–2.59% | omitted control unused | 1.13% |
+| Difference with motion omitted after cut or loss | 0.00532% | — | — |
+| Difference in sample age | 0.351 | 2.470 | 0.514 |
+| Difference in depth | 0 | 0 | 0 |
+| Dispatch count and group layout | 1, 900 × 1 | 1, 900 × 1 | 1, 65,535 × 2 |
+| All test buffers including the control | 4.0–4.5 MiB | 4.0 MiB | 292.61 MiB |
 
-The past takes 40 bytes for each full pixel, 163 MiB for a MacBook Air screen. It took 72 bytes and 293 MiB in single precision. Color, age, what is usual and motion are kept in half precision, depth in single.
+At 2560 × 1664 the two history buffers take **162.5 MiB instead of 292.5 MiB**.
+Each output pixel takes five 32-bit words per frame. Lightness lies in [0,1]
+and gets 17 bits. Sample age is nonnegative and needs only the 15 magnitude
+bits of a half. The two signed color axes, usual brightness and its variance,
+and both motion components use halves. Depth stays in single precision.
+The device varies rounding by frame and pixel to preserve small changes over
+time. Very dark gradients can lose details below one lightness step (1/131071).
+Sample age can differ by nearly 2.5 in the still sequence. It affects blending,
+so the check also bounds it at 3 there and 1 in moving views.
 
-A pixel that hardly changes moves in steps too small for a half. Rounded to the nearest one they were lost, and the difference in a calm view rose from 0.03% to 0.09% over 140 frames and went on rising. `pack_loose` rounds up or down with an even number for each frame, and it stays at 0.07%.
+The following are 1280 × 720 centre crops of frame 1 of the large route.
+The camera and time are identical. The command writes all three under
+`prism-results/shade/`. The [deliberately wrong version](evidence/history-no-motion.png)
+zeros only motion. Look at the fine grid on the sign.
+
+| CPU reference | Packed history, software Vulkan |
+| --- | --- |
+| ![CPU reference](evidence/history-reference.png) | ![Packed history](evidence/history-packed.png) |
 
 `rakt.kernels.shine` does the work of [`rakt.lamps.arriving`](lamps.md) for every pixel: the short list of lamps for its box, their shadows, and the sun with its rings. Fog uses the same source for lamps and shadows. The CPU still draws the shadow pictures.
 
@@ -144,13 +171,19 @@ The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the f
 | Points, and those with marks | 150,610, 112,063 | 226,560 each, 150,577 and 147,712 |
 | Mean difference in color, roughness and direction, at most | 0.0000002 | 0.0000003 |
 | Pixels that differ by more than 0.02, or show another number of marks | 0 | 0 |
-| Pixels with more than 16 marks, where the lowest are left out | 978 | 861 each |
+| Pixels with more than 16 marks, where the lowest are left out | 974 | 853 each |
 | Difference in color when every mark is a tenth too wide | 0.010 | 0.012 |
 | Calls and memory, at most 1 and 40 MiB in the check | 1, 21.4 MiB | 1, 29.2 MiB |
 | Time in three quiet runs on a software device with four cores | 45 to 62 ms | 44 to 65 ms |
 | Time of the CPU version on one core | 85 to 89 ms | 89 to 104 ms |
 
+Use metres. A CPU pool needs a finite cell greater than 0.001. For upload, the largest cell is the largest finite single-precision number (3.4028234663852886 × 10³⁸). Both `rows` and `rakt.shade.pack` use `rakt.shade.fits_float` and accept that endpoint. A larger finite cell can still be used on the CPU. The CPU may store a centre up to 32,000 cells from zero per axis. Before any conversion, `rows` refuses a live centre or half size outside the finite single-precision range, even when the pictures are already on the device. It checks the picture values when packing them too. Removing an unsupported decal makes the pool eligible again. Half sizes outside 0.000001 to 10⁹ metres within that range contribute to `left_out` and have zero strength.
+
+Keep receiver coordinates in the same finite range and near the local origin. A number that fits can still lose small offsets in single precision. Rebase large worlds before packing a pool and its points. The device guard for invalid points leaves the surface unchanged.
+
 Pack each point's owner and kinds with `rakt.decals.receiver`. An owner above 65,535 has no decals. Cut to 32 bits it could pass for one that has, so `receiver` turns it into a number that never matches. The example checks this on the device: 32 marked points, each also with four owners whose low bits match and at five places that are not finite or too far out. The 32 show their marks and the other 288 come back exactly as they went in. Packed as their low 32 bits, 64 of them got marks of another owner.
+
+The last check places 17 marks at one point. Both receivers take the newest 16. Only the second accepts the oldest mark. The CPU's exhaustive search, the cell search and the shader must all report 16 displayed on both receivers, with an omitted mark on the second alone. Testing the layer before testing coverage used to flag both. That also gave four false reports in the distant view above and eight in each close view.
 
 ## Half precision
 
