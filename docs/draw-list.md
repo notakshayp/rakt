@@ -87,6 +87,30 @@ The slow frames from the hill are those that run the test to see whether it pays
 
 Times in the first two tables are single measurements from one core of a shared Linux x86-64 virtual machine, with the CPU renderer. That renderer gains nothing from fewer draws, unlike graphics hardware.
 
+## Device frustum candidates
+
+Use `rakt.drawlist.frustum_rows` to pack the resident bounds and camera planes for the shared `draw_frustum` calculation. The mask uses stable world slots and clears removed entries. Near a plane, it can keep an extra candidate to protect visible geometry against single-precision rounding. A view or input outside the supported range can still use `begin` on the CPU.
+
+After exporting the standalone SDK with Blood 0.0.19 and installing the [Vulkan dependencies](linux-vulkan.md#what-you-need), run from the export root.
+
+```sh
+blood run shadecheck.main --release -- frustum
+```
+
+The [shared suite](benchmarks.md) compares every returned slot against the original CPU draw-list decisions in the street and hill at tick 5, at 320 × 180. With the plane checks disabled, the same Vulkan dispatch must retain every live slot. Measured on Linux x86-64 with llvmpipe (LLVM 19.1.7) and Vulkan validation enabled:
+
+| Slots | View | Planes disabled | CPU candidates | Vulkan candidates | Device buffer bytes |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1,000 | Street | 999 | 569 | 569 | 36,168 |
+| 1,000 | Hill | 999 | 970 | 970 | 36,168 |
+| 100,000 | Street | 99,999 | 68,133 | 68,133 | 3,600,168 |
+| 100,000 | Hill | 99,999 | 70,757 | 70,757 | 3,600,168 |
+| 5 | Near and far planes | 5 | 2 | 3 | 380 |
+
+Each frustum view takes one dispatch, with 1,563 groups in the 100,000-slot case. The no-plane control takes one separate dispatch with the same buffers. No CPU candidate was dropped. The extra in the last row is a box 0.001 m past the 32,768 m far plane, where float32 cannot reliably distinguish the two distances. The reported `device_ns` measures each dispatch and excludes packing, upload and readback. Device buffer costs include input, output and parameters.
+
+Occlusion, LOD, batching and indirect draws stay in the existing paths. The Metal compiler check covers generated shader source when available. Running it in the live Metal renderer and measuring it on Apple Silicon are open.
+
 ## Limits
 
 - The Metal renderer does not use this yet. Selection on the GPU, indirect draws and GPU time are open.
