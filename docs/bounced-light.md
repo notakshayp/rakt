@@ -19,6 +19,16 @@ Call `changed` when something moves. Only probes nearby, or those that can see t
 
 `follow` moves the grid with the player. Probes that stay in it keep their light. Surfaces up to one step outside use the nearest probes, and those further out get no bounced light.
 
+### On a graphics device
+
+A device can follow the rays and mix the light, while the game still decides which probes to look after:
+
+1. Call `ask` in place of `update`. It chooses probes, finds places for new ones and returns a `Step`.
+2. For each group in `turns`, take `glow_numbers` and run `rakt.kernels.glow_rays` with 128 calls for each row, `glow_mix` with 208 and `glow_store` with 480. Let each finish before the next starts. `world_rows`, `rakt.lamps.lamp_rows` and `even_rows` prepare what they read.
+3. Give the result of `glow_mix` to `told`. The grid then holds the same light as the device, so `light` and `changed` work, and `update` can go on from there. Several steps may be on their way, but the device must run them in the order of `ask`. An answer that is older than the light of a probe, or for a probe that has moved or started anew since, is left out.
+
+Keep the list of light on the device from step to step, and start it with `stored`. [The check](../examples/consumer/shadecheck/glow.blood) does all of this with Vulkan.
+
 `rakt.rays` finds what a ray meets among many triangles, and also works on its own.
 
 ## Check it
@@ -51,7 +61,8 @@ Times are from one core of a shared Linux x86-64 virtual machine.
 
 ## Limits
 
-- The Metal renderer does not use this yet. GPU time and memory are not measured. The CPU version is too slow for play.
+- The Metal renderer does not use this yet. The calculations ran on a software device only, so GPU time and memory are not measured. The CPU version is too slow for play.
+- `world_rows` writes the whole world again. Keep its lists while nothing moves. New probes find their places on the CPU.
 - Probes stand 0.8 m apart here. Detail smaller than that is lost, such as soft contact shadows.
 - Differences grow when light is weak or moves fast, as at dusk and in the tunnel.
 - Thin walls still let a little light through. Use walls of at least an eighth of the probe distance.
