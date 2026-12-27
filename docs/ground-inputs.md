@@ -273,7 +273,10 @@ precedes the film export. The intervening film change only added the
 moving camera and recording path. The [second engine revision](https://github.com/notakshayp/rakt/commit/8b2591de55f9b6b4d1651186eafdc20e64875dba)
 changed vertex addresses and blending. The [third engine revision](https://github.com/notakshayp/rakt/commit/cc7dc0aa9ca3a34c334c18e367a4f78456f2bb0f)
 uses the checked coordinate bounds in the blend. The fourth candidate
-uses the independent address calculations above. All comparisons use
+uses the independent address calculations above. The fifth shares the
+checked grid half-width and passes the snapped camera coordinates by
+value. The sixth changes only how the engine samples height levels.
+All comparisons use
 the same pre-film game and the same original SDK for the baseline.
 To reproduce them, run from the repository root. Select the engine by
 setting `candidate` below. The old SDK receives only valid queries through
@@ -304,7 +307,9 @@ done
 
 For the first measurement use `candidate="$client"`. For the second use
 `candidate=8b2591de55f9b6b4d1651186eafdc20e64875dba`. The third used
-`candidate=cc7dc0aa9ca3a34c334c18e367a4f78456f2bb0f`. Keep the same Blood
+`candidate=cc7dc0aa9ca3a34c334c18e367a4f78456f2bb0f`. The fourth used
+`candidate=f439cf1c84a6753ad53c35729ccc07a6a79836ed` and the fifth used
+`candidate=7629f449ad448b174f48016a7284c12a3c61cfdd`. Keep the same Blood
 version, machine, core and release mode for both builds.
 
 The first comparison requires matching checksums and zero heap use.
@@ -375,3 +380,75 @@ and eleven of twelve pairs took longer. The old batch median in pair
 eleven rose to 1,103,193 ns. That pair remains in the results. Height
 lookup took 39.42% less time and surface contact took 52.27% less at the
 median. The workload checksums and both full images were unchanged.
+
+### Independent addressing and scalar camera coordinates
+
+The [fourth twelve pairs](evidence/ground-independent.json) used the
+[independent address calculations](https://github.com/notakshayp/rakt/commit/f439cf1c84a6753ad53c35729ccc07a6a79836ed).
+The [fifth twelve pairs](evidence/ground-scalar.json) kept that addressing
+and [passed the snapped camera coordinates individually](https://github.com/notakshayp/rakt/commit/7629f449ad448b174f48016a7284c12a3c61cfdd).
+The fifth version also reuses the exact integer half-width in the vertex
+offsets and the blend interval. The grid is aligned to eight cells.
+
+| Version | Valid loop | Third ratio | Median ratio | Tenth ratio | Under 1% overhead |
+| --- | --- | ---: | ---: | ---: | --- |
+| Fourth | `ring_vertex` | 0.9503 | 1.0320 | 1.0451 | No |
+| Fourth | `relief_at` | 0.6516 | 0.7510 | 0.8941 | Yes |
+| Fourth | `ring_surface` | 0.4641 | 0.4753 | 0.5183 | Yes |
+| Fifth | `ring_vertex` | 0.9744 | 0.9807 | 1.0023 | Yes |
+| Fifth | `relief_at` | 0.5356 | 0.8004 | 1.0217 | No |
+| Fifth | `ring_surface` | 0.4510 | 0.4605 | 0.5027 | Yes |
+
+The fourth vertex median was 3.20% slower. Pair 2 recorded a 992,214 ns
+vertex batch on the baseline and a 2,033,222 ns contact batch on the
+candidate. Pair 12 recorded candidate batches of 615,112 ns for vertices
+and 1,864,066 ns for height lookup. The raw tables keep all twelve pairs.
+
+The fifth version met the vertex target. Height lookup was 19.96%
+faster at the median but missed the tenth-ratio requirement. The three
+highest ratios came from consecutive pairs.
+
+| Pair | Baseline lookup ns | Fifth lookup ns | Ratio |
+| ---: | ---: | ---: | ---: |
+| 6 | 191,410 | 195,556 | 1.0217 |
+| 7 | 172,942 | 195,846 | 1.1324 |
+| 8 | 200,124 | 207,735 | 1.0380 |
+
+Pair 9 recorded baseline medians of 979,313 ns for lookup and 2,803,956 ns
+for contact. Those delays lowered both ratios. The lookup code was
+unchanged between the fourth and fifth versions. The recorded medians
+alone cannot identify the source of the variation.
+
+### Independent mip scaling
+
+The sixth version keeps the fifth vertex code. Height lookup still
+divides each world coordinate by the tile spacing and checks the result
+against 2⁵² before converting any integer address. It checks tile
+dimensions and level counts at full width. The clamped level fits in
+0–12. A binary64 number with exponent bits `1023 − level` and zero
+fraction is exactly 2 raised to the negative level. Multiplying by that
+factor rounds the same exact quotient as dividing by the positive power
+of two. The two adjacent levels use the original grid coordinates
+independently. Each selected slice must have the expected square length
+before its checked side is passed as a 32-bit value.
+
+The alternate implementation that halved a previously scaled coordinate
+gave 1.0 in a case with an expected height of 0.5. In that test the input
+is five negative units of the smallest positive double. Dividing by
+eight rounds to one negative unit. Dividing first by four and then by two
+rounds to negative zero, which wraps on the other side of the seam. The
+test also exercises the other axis and a nonfinite source value.
+
+The regular tests compare all output bits against independent divisions
+and floating remainders for 1,491 queries over sides 1–64. They include
+both signed lattice limits, non-power-of-two spacing, negative
+coordinates, fractional levels and huge finite detail requests. Public
+sides with plausible low bits and invalid high bits have to fail.
+
+A separate native release check allocated one tile at a time. It covered
+all thirteen power-of-two sides up to 4,096 and all 79 usable combinations
+of side and stored level count. It appended each new level with four
+distinct corner heights where possible, then compared the exact result
+bits at five coordinate pairs for each of four spacings, including
+2⁻⁹⁷⁰ and 2⁹⁷⁰. All 1,580 comparisons passed. The normal tests keep the
+smaller data set to avoid reserving the largest tile on every run.
