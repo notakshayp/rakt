@@ -34,6 +34,41 @@ pub fn may_draw(v:View,b:[f64;6]) -> bool {
     true
 }
 
+/// A conservative screen rectangle for a foreground box. Pack its
+/// normalized low and high corners into one integer. Zero requests the
+/// whole frame, including if the box crosses the near plane.
+pub fn active_rect(v:View,b:[f64;6]) -> u64 {
+    if !v.deep || b[0] > b[3] || b[1] > b[4] || b[2] > b[5] { return 0 }
+    let lo = [1.0f64,1.0]
+    let hi = [0.0f64,0.0]
+    for k in 0u64..8 {
+        let x = if k&1 == 0 { b[0] } else { b[3] }
+        let y = if k&2 == 0 { b[1] } else { b[4] }
+        let z = if k&4 == 0 { b[2] } else { b[5] }
+        let d = v.z[0]*x+v.z[1]*y+v.z[2]*z+v.z[3]
+        if !(d > v.reach) { return 0 }
+        for j in 0u64..2 {
+            let a = if j == 0 { v.x } else { v.y }
+            let q = 0.5+0.5*(a[0]*x+a[1]*y+a[2]*z+a[3])/d
+            lo[j] = std.f64.min(lo[j],q)
+            hi[j] = std.f64.max(hi[j],q)
+        }
+    }
+    let word = 0u64
+    for j in 0u64..2 {
+        let a = std.num.clamp<f64>(lo[j]*255.0-2.0,0.0,255.0).to_u64()
+        let b = std.num.clamp<f64>(hi[j]*255.0+3.0,0.0,255.0).to_u64()
+        word = word | (a << (j*8).to_u8()) | (b << (j*8+16).to_u8())
+    }
+    word
+}
+test "moving pictures cover both edges of an active box and reject near clipping" {
+    let v = View {x:[1.0f64,0.0,0.0,0.0],y:[0.0f64,1.0,0.0,0.0],z:[0.0f64,0.0,1.0,0.0],deep:true,reach:0.02}
+    let b = active_rect(v,[-0.25f64,-0.5,1.0,0.25,0.5,2.0])
+    assert b&255 < 95 && (b>>8)&255 < 63 && (b>>16)&255 > 160 && b>>24 > 191
+    assert active_rect(v,[-0.25f64,-0.5,0.01,0.25,0.5,2.0]) == 0
+}
+
 test "moving pictures keep boxes across the view edge and reject those outside" {
     let v = View {x:[1.0f64,0.0,0.0,0.0],y:[0.0f64,1.0,0.0,0.0],z:[0.0f64,0.0,1.0,0.0],deep:true,reach:0.1}
     assert may_draw(v,[0.95f64,-0.1,0.05,1.2,0.1,1.0])
@@ -125,6 +160,7 @@ priv fn looking(name:str,body:str) -> rakt.shade.Kernel {
     for q in ["slide_x","slide_y","clear"] { n.push(.{name:q.clone(),of:.Float}) }
     for q in ["eye_wide","eye_tall"] { n.push(.{name:q.clone(),of:.Uint}) }
     n.push(.{name:"bright",of:.Float})
+    n.push(.{name:"active_box",of:.Uint})
     .{name:name.clone(),lists:move lists,numbers:move n,group:[64,1,1],long:true,body:"${LIGHT}$body"}
 }
 priv const LOOK:str = "// Where a place lies on the picture of a light, and how far ahead of it. The
@@ -326,6 +362,28 @@ float3 plainly(float3 p,float3 d,Skin s,uint skip,uint seed,uint t) {
 struct Place { float3 o; float3 d; Met m; bool holed; float kind; };
 // Choose a native sample inside each lighting cell. Reconstruct its ray at
 // precisely the same subpixel position as the rasterizer.
+uint in_tile(uint i) {
+    // Keep neighbouring lanes on the same glass or metal surface. A long
+    // horizontal strip would send a whole SIMD group after an isolated ray.
+    if (begin == 0u && amount == wide*tall && wide%8u == 0u && tall%4u == 0u) {
+        uint tile = i/32u;
+        uint across = wide/8u;
+        i = (tile/across*4u+(i/8u)%4u)*wide+tile%across*8u+i%8u;
+    }
+    return i;
+}
+// Only a fixed eye can reuse a still tile. The moving object, its
+// previous silhouette, and its shadow always get the full sample grid.
+bool reuse_tile(uint i) {
+    if (active_box == 0u) return false;
+    uint x = i%wide;
+    uint y = i/wide;
+    if (((x/8u+y/4u+frame)&1u) == 0u) return false;
+    uint a = x*255u/wide;
+    uint b = y*255u/tall;
+    return a < (active_box&255u) || b < ((active_box>>8)&255u) ||
+           a > ((active_box>>16)&255u) || b > (active_box>>24);
+}
 uint sample_at(uint i) {
     uint x = min(uint((float(i%wide)+0.5+slide_x)*(float(eye_wide)/float(wide))),eye_wide-1u);
     uint y = min(uint((float(i/wide)+0.5+slide_y)*(float(eye_tall)/float(tall))),eye_tall-1u);
@@ -381,7 +439,8 @@ void keep(uint i,float3 c,Place r,uint front) {
 "
 priv const LOOK_RUN:str = "void run(uint3 id) {
     if (id.x >= amount) return;
-    uint i = begin+id.x;
+    uint i = in_tile(begin+id.x);
+    if (reuse_tile(i)) { now_lit[i] = float4(0.0,0.0,0.0,0.0); return; }
     uint pixel = sample_at(i);
     uint seen = met[pixel];
     uint front = met[pixel+eye_wide*eye_tall];
@@ -491,13 +550,7 @@ float3 through_glass(float3 o,float3 d,Met m,Met back_one,bool any_back,uint see
 priv const DEEP_RUN:str = "void run(uint3 id) {
     if (id.x >= amount) return;
     uint i = begin+id.x;
-    // Keep neighbouring lanes on the same glass or metal surface. A long
-    // horizontal strip would send a whole SIMD group after an isolated ray.
-    if (begin == 0u && amount == wide*tall && wide%8u == 0u && tall%4u == 0u) {
-        uint tile = i/32u;
-        uint across = wide/8u;
-        i = (tile/across*4u+(i/8u)%4u)*wide+tile%across*8u+i%8u;
-    }
+    i = in_tile(i);
     if (now_lit[i].w >= 0.0) return;
     uint seed = i;
     uint pixel = sample_at(i);
@@ -615,6 +668,7 @@ void run(uint3 id) {
         uint px = uint(clamp(floor(ux+0.5),0.0,float(from_wide)-1.0));
         uint py = uint(clamp(floor(uy+0.5),0.0,float(from_tall)-1.0));
         float4 q = now_lit[py*from_wide+px];
+        if (q.w == 0.0) { next_past[i] = past[i]; return; }
         if (tag_of(q) == thing) {
             float dx = min(floor((float(px)+0.5+slide_x)*sx),float(wide)-1.0)-float(x);
             float dy = min(floor((float(py)+0.5+slide_y)*sy),float(tall)-1.0)-float(y);
@@ -643,6 +697,7 @@ void run(uint3 id) {
         uint ax = min(uint((float(px)+0.5+slide_x)*sx),wide-1u);
         uint ay = min(uint((float(py)+0.5+slide_y)*sy),tall-1u);
         float4 q = now_lit[uint(py)*from_wide+uint(px)];
+        if (q.w == 0.0) continue;
         float3 t = q.xyz;
         float dx = float(ax)-float(x);
         float dy = float(ay)-float(y);
@@ -655,6 +710,7 @@ void run(uint3 id) {
         same += match_id;
         if (w > best) { best = w; near = float_of(bits_of(q.w)&4294967040u); mine = t; close = exp(-1.2*(dx*dx+dy*dy)); }
     }
+    if (best == 0.0) { next_past[i] = past[i]; return; }
     c = mix(c/max(all_of,1.0e-12),mine,close);
     if (jump != 0u) { next_past[i] = float4(c,max(close,0.01)); return; }
     if (still != 0u && owner_then(i) == thing) {
