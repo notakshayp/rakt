@@ -60,21 +60,29 @@ A plan has `version: 1`, named `dials`, named `nodes` and a `first` node. The lo
 
 For a viewer, call `view(c,a)` outside the timed loop. Its `states` include the fade fraction and frozen source flag. Its `loads` give the playing clips, frames and positive weights. Its `mask` reports the weight applied to each selected joint at each layer. These are current target weights even when a distant actor displays an older pose. `node_name` and `state_name` resolve the plan indices.
 
-Each line of `trace.jsonl` records one tick starting from zero, input, pose, jump height, view, changes and heard markers. The solo example repeats the route and compares every byte. The suite checks the digest, tick sequence, weights, decisions and marker count.
+Each line of `trace.jsonl` records one tick starting from zero, input, pose, jump height, view, changes and heard markers. The solo example repeats the route and compares every byte. The suite checks the digest, tick sequence and weights. It decodes each rule decision and matches it to the incoming state at that place. It checks all 48 marker ticks, codes and locations, including takeoff at 382 and touchdown at 423.
 
 ## Measured
 
-Linux x86-64, 900 ticks at 60 Hz, 15 joints, 10 clips, 12 nodes. The release replay compares 200 characters over all 900 ticks.
+Linux x86-64, 900 ticks at 60 Hz, 15 joints, 10 clips, 11 nodes. The release replay compares 200 characters over all 900 ticks.
 
 | Check | Result |
 | --- | ---: |
 | State changes at the expected tick | 7 of 7 |
 | Steps, consecutive strikes of the same foot | 46, 0 |
 | Largest turn of a leg joint in one tick, with and without fades | 0.50, 1.53 rad |
-| Smallest stride from walk to run, with and without step marks | 0.81, 0.56 m |
+| Minimum peak foot separation, with and without step marks | 0.813, 0.562 m |
 | Reserved per character, including events and game fields | 5,304 bytes |
 | Matched character ticks | 180,000 |
 | Exact comparisons across lane counts and detail settings | 540,000 |
+
+The foot separation check measures how far the legs open during the transition
+from walking to running. At each tick from 200 through 369 it takes the absolute
+difference between the two ankle positions along the forward axis. It records
+the largest separation in each of five 34-tick windows and reports the smallest
+of those five peaks as `foot_span_m`. The same route without step marks gives
+`foot_span_without_marks_m`. This measures leg motion within a frame. Measuring
+stride length would require the distance between successive strikes of one foot.
 
 The [replay](../examples/consumer/prism/stride_replay.blood) runs separately from timing. It compares every retained pose buffer and gameplay field between one and four lanes at each detail setting. Across detail settings it compares gameplay, including clocks, weights, state changes and markers. A temporary dial edit at tick 450 must be detected even though the displayed pose is unchanged.
 
@@ -109,3 +117,5 @@ The largest measured grip, slide, foot or penetration error across these runs wa
 - Height belongs to the game. The example uses a marker for takeoff and advances the jump itself.
 - Saving and restoring a running actor is outside this interface. Clips turn local joints without scaling or translating them.
 - A plan is limited to 1 MiB, 256 nodes, 1,024 expanded places, 64 dials and 16 levels below the root. Each machine allows 64 states and 256 rules. The event reservation must fit 65,536 markers.
+- Each authored node stores step boundaries once per distinct clip, even at multiple dial positions. Repeated places keep separate clocks and blend weights. The chart allows 262,144 boundary values in total, or 2 MiB of double-precision payload. A larger schedule fails with `bounds`.
+- Root keys must fit single precision. The chart reserves room for a whole tick of movement, including turns and loop crossings. Its margin is 64 times the largest sum of absolute coordinate changes from a clip's starting position. A margin beyond the single-precision range returns `motion` at load time. Rebase an actor whose position leaves less than that margin before calling `step`.

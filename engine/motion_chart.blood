@@ -88,6 +88,7 @@ pub struct Chart {
     priv room:u64 = 0
     priv events:u64 = 0
     priv changes:u64 = 0
+    priv root_limit:f64 = ROOT_LIMIT
     priv stamp:u64
 }
 
@@ -96,18 +97,35 @@ priv fn dial_at(p:Plan,name:str) -> Option<u64> { for i in 0..p.dials.len() { if
 /// An empty name is no dial.
 priv fn dial_or(p:Plan,name:str) -> Option<u64> { if name == "" { .Some(NO) } else { dial_at(p,name) } }
 
-priv fn chart_point(p:rakt.spatial.Point) -> bool {
-    std.f64.abs(p.x) <= 3.4028234663852886e38 && std.f64.abs(p.y) <= 3.4028234663852886e38 && std.f64.abs(p.z) <= 3.4028234663852886e38
+priv const ROOT_LIMIT:f64 = 3.4028234663852886e38
+priv const MAX_STEP_BOUNDS:u64 = 262144
+priv fn within_root(p:rakt.spatial.Point,limit:f64) -> bool {
+    std.f64.abs(p.x) <= limit && std.f64.abs(p.y) <= limit && std.f64.abs(p.z) <= limit
+}
+/// Reserve enough space to finish a tick without moving the root beyond
+/// single precision. At most eight frames cross at most nine intervals.
+/// Within one interval a clip moves up to two radii, twice if it wraps.
+/// Blends are convex. Round 9*4 up to 64 for rotation and rounding error.
+priv fn root_limit(g:Graph) -> f64 {
+    let radius = 0.0
+    for c in g.clips {
+        let start = c.root[0].p
+        for q in c.root {
+            let d = delta(q.p,start)
+            radius = std.f64.max(radius,std.f64.abs(d.x)+std.f64.abs(d.y)+std.f64.abs(d.z))
+        }
+    }
+    ROOT_LIMIT-64.0*radius
 }
 /// A game can edit the public rig between compile and chart. Re-check all
 /// track indices before indexing even the optional additive reference pose.
 priv fn chart_source(g:Graph) -> bool {
     if !valid_rig(g.rig.view_of()) || g.clips.is_empty() || g.clips.len() > 128 || g.indices.len() != g.clips.len() { return false }
-    for j in g.rig { if !chart_point(j.offset) { return false } }
+    for j in g.rig { if !within_root(j.offset,ROOT_LIMIT) { return false } }
     for i in 0..g.clips.len() {
         let c = g.clips[i]
         if !clip_valid(c) || c.tracks.len() != g.indices[i].len() || (lookup(g,c.id) ?? NO) != i { return false }
-        for q in c.root { if !chart_point(q.p) || std.f64.abs(q.yaw) > 3.4028234663852886e38 { return false } }
+        for q in c.root { if !within_root(q.p,ROOT_LIMIT) || std.f64.abs(q.yaw) > ROOT_LIMIT { return false } }
         for k in 0..c.tracks.len() {
             let j = g.indices[i][k]
             if j >= g.rig.len() || g.rig[j].role != c.tracks[k].role { return false }
@@ -119,6 +137,8 @@ priv fn chart_source(g:Graph) -> bool {
 pub fn chart(move g:Graph,raw:str) -> Result<Chart,str> {
     if raw.len() > 1048576 { return .Err("size") }
     if !chart_source(g) { return .Err("source") }
+    let limit = root_limit(g)
+    if !(limit >= 0.0) { return .Err("motion") }
     let p = std.json.decode<Plan>(raw) ?? return .Err("plan")
     if p.version != 1 { return .Err("version") }
     if p.dials.len() > 64 || p.nodes.is_empty() || p.nodes.len() > 256 { return .Err("size") }
@@ -127,7 +147,7 @@ pub fn chart(move g:Graph,raw:str) -> Result<Chart,str> {
     let stamp = std.hash.xxh64(std.bytes.of_str(raw).view_of(),g.rig.len())
     stamp = std.hash.xxh64(std.bytes.of_str(std.json.encode(g.rig)).view_of(),stamp)
     for q in g.clips { stamp = std.hash.xxh64(std.bytes.of_str(std.json.encode(q)).view_of(),stamp) }
-    let c = Chart {rig:g.rig.clone(),graph:move g,plan:move p,parts:[],leaves:[],bounds:[],kids:[],turns:[],checks:[],held:[],zeros:[],stamp:stamp}
+    let c = Chart {rig:g.rig.clone(),graph:move g,plan:move p,parts:[],leaves:[],bounds:[],kids:[],turns:[],checks:[],held:[],zeros:[],stamp:stamp,root_limit:limit}
     for i in 0..c.plan.nodes.len() {
         if c.plan.nodes[i].name == "" || (named(c.plan.nodes.view_of(),c.plan.nodes[i].name) ?? NO) != i { return .Err("node") }
         c.turns.push(turns_of(mut c,i) ?? return .Err("rule"))
@@ -168,6 +188,19 @@ priv fn unfold(mut c:Chart,i:u64,deep:u64) -> Result<u64,str> {
     if deep > 16 { return .Err("depth") }
     if c.parts.len() >= 1024 { return .Err("size") }
     let at = c.parts.len()
+    // Each occurrence has a clock and independent weights. The authored
+    // marker schedule is immutable, so keep it once per clip node.
+    if c.plan.nodes[i].kind == "clips" {
+        for k in 0..at {
+            let source = c.parts[k]
+            if source.node != i { continue }
+            let copy = source
+            copy.from = c.leaves.len()
+            for j in source.from..source.from+source.count { let leaf = c.leaves[j]; c.leaves.push(leaf) }
+            c.parts.push(copy)
+            return .Ok(if source.count > 1 { 2 } else { 1 })
+        }
+    }
     let n = c.plan.nodes[i].clone()
     if n.live && (deep != 0 || n.kind != "layer") { return .Err("live") }
     if n.kind == "clips" {
@@ -182,8 +215,18 @@ priv fn unfold(mut c:Chart,i:u64,deep:u64) -> Result<u64,str> {
             if !(std.f64.abs(q.x) <= 1.0e9 && std.f64.abs(q.y) <= 1.0e9) { return .Err("spot") }
             for m in 0..k { let o = n.spots[m]; if std.f64.abs(o.x-q.x)+std.f64.abs(o.y-q.y) < 0.000001 { return .Err("spot") } }
             let clip = lookup(c.graph,q.clip) ?? return .Err("clip")
+            let bounds = NO
+            for j in s.from..c.leaves.len() {
+                let earlier = c.leaves[j]
+                if earlier.clip == clip { bounds = earlier.bounds; break }
+            }
+            if bounds != NO {
+                c.leaves.push(.{clip:clip,x:q.x,y:q.y,bounds:bounds})
+                continue
+            }
             let codes:Vec<u64> = []
             let b = bounds_of(c.graph.clips[clip],n.steps.view_of(),n.loops,order.view_of(),mut codes) ?? return .Err("steps")
+            if b.len() > MAX_STEP_BOUNDS-c.bounds.len() { return .Err("bounds") }
             if k == 0 { order = codes.clone(); s.laps = b.len()-1 } else if b.len()-1 != s.laps { return .Err("steps") }
             c.leaves.push(.{clip:clip,x:q.x,y:q.y,bounds:c.bounds.len()})
             for v in b { c.bounds.push(v) }
@@ -232,6 +275,31 @@ priv fn unfold(mut c:Chart,i:u64,deep:u64) -> Result<u64,str> {
     }
     .Ok(most+1)
 }
+/// First matching cyclic rotation. A repeated prefix can be as long as the
+/// route, so search the doubled marker sequence with a prefix table.
+priv fn rotation_at(at:[(u64,u64)],order:[u64],first:u64) -> Option<u64> {
+    if order.is_empty() {
+        for i in 0..at.len() { if at[i].1 == first { return .Some(i) } }
+        return .None
+    }
+    if order.len() != at.len() || order[0] != first { return .None }
+    let prefix = Vec.filled<u64>(order.len(),0)
+    let n = 0u64
+    for i in 1..order.len() {
+        while n > 0 && order[i] != order[n] { n = prefix[n-1] }
+        if order[i] == order[n] { n += 1 }
+        prefix[i] = n
+    }
+    n = 0
+    for i in 0..at.len()*2-1 {
+        let code = at[i%at.len()].1
+        while n > 0 && code != order[n] { n = prefix[n-1] }
+        if code == order[n] { n += 1 }
+        if n == order.len() { return .Some(i+1-n) }
+    }
+    .None
+}
+
 /// Frames where the steps of a clip begin, and where the last one ends. A clip
 /// that loops begins with the first code of `steps`, or in the order that the
 /// first clip has, and so may end past its last frame.
@@ -254,16 +322,10 @@ priv fn bounds_of(c:Clip,steps:[u64],loops:bool,order:[u64],mut codes:Vec<u64>) 
         for i in 0..order.len() { if order.len() != n || order[i] != codes[i] { return .None } }
         return .Some(move out)
     }
-    if !order.is_empty() && order.len() != n { return .None }
-    for r in 0..n {
-        let same = at[r].1 == steps[0]
-        for i in 0..order.len() { if at[(r+i)%n].1 != order[i] { same = false } }
-        if !same { continue }
-        for i in 0..n { codes.push(at[(r+i)%n].1); out.push((at[(r+i)%n].0+(if r+i >= n { c.ticks } else { 0 })).to_f64()) }
-        out.push((at[r].0+c.ticks).to_f64())
-        return .Some(move out)
-    }
-    .None
+    let r = rotation_at(at.view_of(),order,steps[0]) ?? return .None
+    for i in 0..n { codes.push(at[(r+i)%n].1); out.push((at[(r+i)%n].0+(if r+i >= n { c.ticks } else { 0 })).to_f64()) }
+    out.push((at[r].0+c.ticks).to_f64())
+    .Some(move out)
 }
 
 /// What a machine does now. A frozen fade keeps its source pose.
@@ -371,7 +433,7 @@ pub fn step(c:Chart,mut a:Actor,d:Detail,mut n:News) -> bool {
     n.changes.truncate(0)
     n.evaluated = false
     if !fits_chart(c,a) || d.cadence == 0 || d.cadence > 16 || a.tick == u64.MAX ||
-       !chart_point(a.pose.root) || !valid_rotation(a.pose.facing) ||
+       !within_root(a.pose.root,c.root_limit) || !valid_rotation(a.pose.facing) ||
        n.heard.cap() < c.events || n.changes.cap() < c.changes { return false }
     for q in a.pose.local { if !valid_rotation(q) { return false } }
     let f = drive(c,mut a,0,true,mut n)
