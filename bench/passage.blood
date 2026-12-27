@@ -1,12 +1,16 @@
 namespace rakt.checks
 
 test "railway phases partition the full update and preserve the original wait limit" {
-    let row = r#"{"plan_ns":130,"dispatch_ns":200,"accept_ns":800,"publish_ns":79800,"sample_ns":420070,"allocations":2,"heap_bytes":72,"asks":8,"received":8}"#
+    let row = r#"{"plan_ns":130,"dispatch_ns":200,"accept_ns":800,"publish_ns":79800,"sample_ns":420070,"probe_ns":420000,"trace_ns":70,"allocations":2,"heap_bytes":72,"copies":0,"asks":8,"received":8}"#
     assert passage_phases(parse(row),501000,8)
     assert !passage_phases(parse(row),500000,8)
     assert !passage_phases(parse(row.replace("79800","79801")),501000,8)
     assert !passage_phases(parse(row.replace("130","18446744073709551615")),501000,8)
     assert !passage_phases(parse(row.replace("heap_bytes","no_data")),501000,8)
+    assert !passage_phases(parse(row.replace("420000","419999")),501000,8)
+    assert !passage_phases(parse(row.replace("trace_ns","missing")),501000,8)
+    assert !passage_phases(parse(row.replace("copies","missing")),501000,8)
+    assert !passage_phases(parse(row.replace("420000","18446744073709551615")),501000,8)
     assert !passage_phases(parse(row.replace("asks\":8","asks\":17")),501000,8)
     assert !passage_phases(parse(row),501000,7)
 }
@@ -21,8 +25,8 @@ test "railway setup includes reading the manifest, planning and launching worker
 }
 
 test "railway traces reconcile submitted work and heap counts with and without clocks" {
-    let phase = r#"{"plan_ns":123,"dispatch_ns":101,"accept_ns":0,"publish_ns":0,"sample_ns":0,"allocations":2,"heap_bytes":72,"asks":8,"received":8}"#
-    let c = r#"{"timed":true,"update_allocations":32,"update_heap_bytes":1152}"#
+    let phase = r#"{"plan_ns":123,"dispatch_ns":101,"accept_ns":0,"publish_ns":0,"sample_ns":0,"probe_ns":0,"trace_ns":0,"allocations":2,"heap_bytes":72,"copies":1,"asks":8,"received":8}"#
+    let c = r#"{"timed":true,"update_allocations":32,"update_heap_bytes":1152,"update_copies":16,"worst_probe_ns":0,"worst_trace_ns":0}"#
     let rows = ""
     for i in 1u64..17 {
         let fine = i*8
@@ -31,6 +35,18 @@ test "railway traces reconcile submitted work and heap counts with and without c
     assert passage_work(rows,parse(c),[])
     assert !passage_work(rows,parse(c.replace("32","31")),[])
     assert !passage_work(rows,parse(c.replace("1152","1153")),[])
+    assert !passage_work(rows,parse(c.replace("update_copies","missing")),[])
+    assert !passage_work(rows,parse(c.replace("worst_probe_ns","missing")),[])
+    assert !passage_work(rows,parse(c.replace("worst_trace_ns\":0","worst_trace_ns\":1")),[])
+    let spans = rows.replace("sample_ns\":0","sample_ns\":10").replace("probe_ns\":0","probe_ns\":7")
+    let p = spans.replace("trace_ns\":0","trace_ns\":3").replace("cost_ns\":224","cost_ns\":234")
+    let split = c.replace("probe_ns\":0","probe_ns\":7").replace("trace_ns\":0","trace_ns\":3")
+    assert passage_work(p,parse(split),[])
+    assert !passage_work(p,parse(c),[])
+    assert !passage_work(p.replace("probe_ns\":7","probe_ns\":8"),parse(split),[])
+    assert !passage_work(rows,parse(c.replace("16","15")),[])
+    assert !passage_work(rows.replace("copies\":1","copies\":2"),parse(c),[])
+    assert !passage_work(rows.replace("probe_ns\":0","probe_ns\":1"),parse(c),[])
     assert !passage_work(rows,parse(c.replace("1152","18446744073709551615")),[])
     assert !passage_work(rows.replace("asks\":8","asks\":7"),parse(c),[])
     assert !passage_work(rows.replace("received\":8","received\":7"),parse(c),[])
@@ -126,6 +142,8 @@ priv fn passage_setup(c:std.json.Value) -> bool {
 }
 priv fn passage_phases(v:std.json.Value,cost:u64,received:u64) -> bool {
     passage_time(v,cost,["plan_ns","dispatch_ns","accept_ns","publish_ns","sample_ns"]) &&
+        passage_time(v,rakt.host.number(v,"sample_ns"),["probe_ns","trace_ns"]) &&
+        rakt.host.number(v,"copies") != u64.MAX &&
         rakt.host.number(v,"allocations") != u64.MAX && rakt.host.number(v,"heap_bytes") != u64.MAX &&
         rakt.host.number(v,"asks") <= 16 && rakt.host.number(v,"received") == received && received <= 8
 }
@@ -156,7 +174,10 @@ priv fn passage_work(text:str,c:std.json.Value,low:[u8]) -> bool {
     let timed = obj(c,"timed").as_bool() ?? return false
     let n = rakt.host.number(c,"update_allocations")
     let b = rakt.host.number(c,"update_heap_bytes")
-    if n == u64.MAX || b == u64.MAX { return false }
+    let copies = rakt.host.number(c,"update_copies")
+    if n == u64.MAX || b == u64.MAX || copies == u64.MAX { return false }
+    let probes = 0u64
+    let trace = 0u64
     let asked = 0u64
     let fine = 0u64
     for line in text.lines() {
@@ -167,16 +188,21 @@ priv fn passage_work(text:str,c:std.json.Value,low:[u8]) -> bool {
         if detail < fine || detail > 128 || (cost > 0) != timed || !passage_phases(v,cost,detail-fine) { return false }
         let count = rakt.host.number(v,"allocations")
         let bytes = rakt.host.number(v,"heap_bytes")
-        if count > n || bytes > b { return false }
+        let moved = rakt.host.number(v,"copies")
+        if count > n || bytes > b || moved > copies { return false }
         n -= count
         b -= bytes
+        copies -= moved
+        probes = std.num.max(probes,num(v,"probe_ns"))
+        trace = std.num.max(trace,num(v,"trace_ns"))
         asked += num(v,"asks")
         if asked > 128 || detail > asked || asked-fine > 16 { return false }
         if !passage_reserved(asked-detail,rakt.host.number(row,"bytes")) { return false }
         if detail == 0 && !passage_preview(low,num(row,"tick"),num(row,"sum")) { return false }
         fine = detail
     }
-    asked == 128 && fine == 128 && n == 0 && b == 0
+    asked == 128 && fine == 128 && n == 0 && b == 0 && copies == 0 &&
+        probes == rakt.host.number(c,"worst_probe_ns") && trace == rakt.host.number(c,"worst_trace_ns")
 }
 
 /// Machine speed is an observation. Reject any inconsistent target claim.
@@ -301,5 +327,5 @@ priv fn passage_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.S
     let valid = passage_valid(d) && passage_samples(consumer,r.dir,a) && passage_pictures(consumer,r.dir,num(g,"changed"))
     let target = if yes(c,"within") { "met" } else { "missed" }
     metric(mut r,"Railway loading",valid,
-        "128 MiB verified · ${num(a,"packed")} B from 4 files · ${amount(c,"mib_s")} MiB/s · setup ${num(c,"setup_ns")} ns · loading ${num(c,"elapsed_ns")} ns · game p50/p95/worst ${num(c,"p50_ns")}/${num(c,"p95_ns")}/${num(c,"worst_ns")} ns · ${num(c,"over_wait")} over 0.5 ms · ${num(c,"missed")} missed deadlines · ${num(c,"update_allocations")} game update allocations · ${num(q,"peak_bytes")} B in flight · targets $target · ${num(g,"changed")} pixels changed",d)
+        "128 MiB verified · ${num(a,"packed")} B from 4 files · ${amount(c,"mib_s")} MiB/s · setup ${num(c,"setup_ns")} ns · loading ${num(c,"elapsed_ns")} ns · game p50/p95/worst ${num(c,"p50_ns")}/${num(c,"p95_ns")}/${num(c,"worst_ns")} ns · ${num(c,"over_wait")} over 0.5 ms · ${num(c,"missed")} missed deadlines · terrain / trace peaks ${num(c,"worst_probe_ns")}/${num(c,"worst_trace_ns")} ns · ${num(c,"update_allocations")} update allocations · ${num(c,"update_copies")} buffer copies · ${num(q,"peak_bytes")} B in flight · targets $target · ${num(g,"changed")} pixels changed",d)
 }
