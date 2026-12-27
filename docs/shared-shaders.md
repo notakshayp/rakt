@@ -119,16 +119,19 @@ that reached the software device covered 16,756,480 output pixels. Each frame
 has its own comparison against the CPU and the original 0.05% light limit.
 The error sums absolute channel differences and divides by the sum of the
 reference light. It is measured before conversion to a display picture.
+The maxima below are rounded up to the last displayed digit.
 
 | Largest error over each route | 320 × 180 moving, 23 frames | 320 × 180 still, 120 frames | 2560 × 1664, 2 frames |
 | --- | ---: | ---: | ---: |
-| Difference in light | 0.00979% | 0.01127% | 0.00586% |
-| Largest single channel difference | 0.03088 | 0.00216 | 0.05884 |
-| Pixels with difference above 0.02 in any one frame | 2 | 0 | 1 |
+| Difference in light | 0.00951% | 0.01128% | 0.00586% |
+| Largest single channel difference | 0.00370 | 0.00216 | 0.05884 |
+| Pixels with difference above 0.02 in any one frame | 0 | 0 | 1 |
 | Difference with motion omitted while history is valid | 1.59–2.59% | omitted control unused | 1.13% |
 | Difference with motion omitted after cut or loss | 0.00532% | — | — |
 | Difference in sample age | 0.351 | 2.470 | 0.514 |
 | Difference in depth | 0 | 0 | 0 |
+| Packed motion pairs different from the CPU half conversion | 0 | 0 | 0 |
+| Changed motion pairs across all controls | 633,600 | — | 4,259,840 |
 | Dispatch count and group layout | 1, 900 × 1 | 1, 900 × 1 | 1, 65,535 × 2 |
 | All test buffers including the control | 4.0–4.5 MiB | 4.0 MiB | 292.61 MiB |
 
@@ -142,6 +145,32 @@ time. Very dark gradients can lose details below one lightness step (1/131071).
 Sample age can differ by nearly 2.5 in the still sequence. It affects blending,
 so the check also bounds it at 3 there and 1 in moving views.
 
+The memory counter uses the sizes requested from `vkAllocateMemory`, including
+alignment. The check holds two history buffers, one control buffer, the
+color list, two motion lists, sample positions and one block of seven
+32-bit parameters. The first dispatch frees its 28-byte parameter block
+before the control runs. The large view used 306,826,780 bytes in total.
+This excludes host-side scene data and driver overhead.
+
+For the edge case alone, run `blood run shadecheck.main --release -- history`.
+Two newly revealed columns sit between older ones. A half-pixel movement
+interpolates the weights 24, 1, 1 and 24 to −1.875. Adding a new sample
+gave −0.875 on the CPU. Storing just the magnitude made that +0.875 on the
+device. Both now discard the negative contribution before adding the sample.
+The new weight is 1 on the moving edge and 2 on the adjacent still column.
+The check also uses the two adjacent single-precision values just below and
+at 2⁻²⁵. Only the second rounds to the smallest positive half.
+
+```json
+{"pixels":64,"age":1.0,"bad_age":0,"bad_motion":0,"moving":16,"parameters":28}
+```
+
+`rows` accepts a history weight limit of 1 to 1024, absolute motion up to
+60,000, and RGB channels and depth up to 10³⁰. It refuses a changed output
+shape or a wrong number of input dots. A refused frame preserves both the
+history and the rounding phase. Both CPU entry points also refuse a frame
+counter that cannot be incremented.
+
 The following are 1280 × 720 centre crops of frame 1 of the large route.
 The camera and time are identical. The command writes all three under
 `prism-results/shade/`. The [deliberately wrong version](evidence/history-no-motion.png)
@@ -153,7 +182,7 @@ zeros only motion. Look at the fine grid on the sign.
 
 ### Release timings
 
-The first target is a MacBook Air. The following observations used an AMD EPYC 9V45 Linux host with 16 GiB of RAM and a four-CPU quota, Blood 0.0.19 and llvmpipe (LLVM 19.1.7), at `fc3fd15`. Build the exported SDK example and run the same executable three times, one at a time.
+The first target is a MacBook Air. Three isolated release runs at `03ae28f` used an AMD EPYC 9V45 Linux host with 16 GiB RAM, a four-CPU quota, Blood 0.0.19 and llvmpipe (LLVM 19.1.7). All 435 route frames and all three 8 × 8 edge checks matched the validation run on every field except timings. Build the exported SDK example and run the same executable three times, one at a time.
 
 ```sh
 blood build shadecheck.main --release -o shadecheck-run
@@ -162,11 +191,11 @@ for n in 1 2 3; do ./shadecheck-run; done
 
 | Route | Samples | Software Vulkan p50 / p95 / worst | One CPU core p50 / p95 / worst |
 | --- | ---: | ---: | ---: |
-| Moving | 69 | 4.98 / 7.48 / 87.76 ms | 8.42 / 11.66 / 42.21 ms |
-| Still | 360 | 4.54 / 7.55 / 42.99 ms | 8.22 / 12.08 / 48.08 ms |
-| 2560 × 1664 | 6 | 360.34 / 578.25 / 578.25 ms | 535.36 / 1107.61 / 1107.61 ms |
+| Moving | 69 | 6.25 / 11.17 / 100.88 ms | 9.11 / 15.44 / 18.18 ms |
+| Still | 360 | 4.59 / 8.95 / 24.04 ms | 8.25 / 10.84 / 24.92 ms |
+| 2560 × 1664 | 6 | 326.74 / 499.68 / 499.68 ms | 684.51 / 1680.57 / 1680.57 ms |
 
-These nearest-rank percentiles include first frames. In each large pair, the second frame reads history. That frame took 391.05, 419.18 and 578.25 ms on software Vulkan. The CPU interval covers `add`. The device interval covers the calculation, excluding setup, readback and the deliberately incorrect control. These timings describe a software test, with no claim of a live frame rate or measured MacBook Air performance.
+These nearest-rank percentiles include first frames. In each large pair, the second frame reads history. That frame took 342.47, 499.68 and 368.92 ms on software Vulkan. The CPU interval covers `add`. The device interval covers the calculation, excluding setup, readback and both controls. These timings describe a software test, with no claim of a live frame rate or measured MacBook Air performance.
 
 ### Lamps
 
@@ -208,7 +237,7 @@ The last check places 17 marks at one point. Both receivers take the newest 16. 
 
 ## Half precision
 
-`pack_two` stores two numbers in one `uint`, rounded to the nearest half, and `open_two` gets them back. The rounding is written out, because the packing that devices bring may cut off instead. Use `pack_loose` for what is blended into itself over many frames.
+`pack_two` stores two numbers in one `uint`, rounded to the nearest half with ties away from zero. `open_two` gets them back. For small values the shader compares the fractional part directly. Adding a half before rounding used to turn the single just below 2⁻²⁵ into a tie. Use `pack_loose` to vary the threshold over many blended frames.
 
 ## Large pictures
 
