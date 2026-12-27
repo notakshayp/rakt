@@ -142,16 +142,51 @@ All other scenery here is drawn by the game from its own data.
    to omit it. `ambient` gates both by layer. The game names and interprets
    the bits. This example uses 1 for the story, 2 for winter and 4 for
    night. A record, ambient pair or directed link requires every set bit.
-4. Pass the returned page descriptors and sorted `Link` records to
-   `directory`. Links are unique, non-recursive and ordered by source,
+4. Finish building the pack, then call
+   `directory(grid, pages.view_of(), links.view_of(), pack.view_of())`.
+   Keep the same world key, grid dimensions, cell width and layer mask for
+   every `append` and for `directory`. Changing any of them requires
+   rebuilding the pages. The writer checks each page against the final
+   pack before emitting a directory. A stale page, short pack, extra
+   byte or mismatched coverage mask rejects the entire operation.
+   Links are unique, non-recursive and ordered by source,
    then destination. Four directed links can leave a cell. Add an explicit
    reverse link for two-way travel. Changing cell contents, order or links
    changes the identity used for the edit file.
-5. `open` checks the directory, totals and allocation against `Limits`
-   before building the index. Call `audit` at import or before trusting a
-   new pack. It decodes every page, recomputes every overhang and checks
-   the exact pack length. Starting from a previously audited pack permits
-   a directory-only open. Each reply is still checked as it arrives.
+5. Publish the matching directory and pack together. `open` checks
+   the directory, totals and allocation against `Limits` before building
+   the index. Call `audit` on a newly imported pair before its first
+   frame. It decodes every page, recomputes every overhang and checks the
+   exact pack length. A directory-only open is safe for a pair already
+   audited and kept unchanged. Individual replies can check only the
+   pages that the directory requested.
+
+### Why the grid matters
+
+Consider a tree centred 900 mm from the west edge, with a 200 mm radius.
+In a 2,000 mm cell its footprint stays inside. In a 1,000 mm cell it
+reaches 100 mm into the next cell. The placement bytes and checksum are
+identical. The old writer accepted a page built on the wider grid under
+the narrower grid's header. That let the eastern cell appear ready
+without the tree. The checked writer refuses this pairing. When both
+pages use 1,000 mm cells, the eastern cell waits for the western page
+and shows the tree even when the western cell itself is inactive.
+
+The focused tests also change only the last page's grid, a placement
+value or an overhang. Another test delivers a cancelled request after
+the same cell has a new resident page. Neither a late reply nor a
+duplicate reply can undo edits or release the new slot.
+
+Run the focused checks from the root. The release run on Linux x86-64
+used Blood 0.0.19 with cached test verdicts disabled.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --release -k 'placed world'
+```
+
+```text
+ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0
+```
 
 ## One frame
 
@@ -279,15 +314,23 @@ descriptors and an external descriptor plus a full 8,192-byte reply buffer
 per reader. It reserves an extra 4,096 bytes across the nine vectors for
 runtime allocation headers. The observed size combines 2,880,968 bytes
 reported by Blood's heap counter on open, the world object and the full
-external queue allowance. This is a data budget. Process RSS, call stacks,
+external queue allowance. On Linux x86-64 the world object and eight
+read descriptors together took 928 bytes in addition to 65,536 bytes
+of reply storage. The benchmark uses the local sizes of `World` and
+`Read` and requires the exact total. A one-byte error in either direction
+fails the check. This is a data budget. Process RSS, call stacks,
 the game assets themselves and OS file caches are outside it.
 
 The **test reader** separately holds the 32,000,000-byte pack and the
 622,152-byte source directory. The reference, two fixed reply lists and
 4,016 timing slots use 100,024 additional bytes. The two reference runs
 open the worlds in sequence. Import, full-pack audit, journal parsing,
-serialization and offline rendering are separate phases. The picture
-pass uses a 1280 × 720 RGB-word canvas, depth and ID buffers totalling
+serialization and offline rendering are separate phases. During authoring,
+the 6,400 page descriptors carry five additional 64-bit grid fields each,
+256,000 bytes in all. The writer checks the pack with one 256-entry scratch
+page. The runtime still stores one grid and the file keeps its 96-byte
+directory rows. The picture pass uses a 1280 × 720 RGB-word canvas,
+depth and ID buffers totalling
 14,745,600 bytes, a 393,216-byte shadow mask and a 405,504-byte terrain
 light grid, plus font, geometry, scanline and PNG encoding scratch.
 Those views are absent from the measured loop.
