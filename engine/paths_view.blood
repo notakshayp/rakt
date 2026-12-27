@@ -89,7 +89,7 @@ priv fn looking(name:str,body:str) -> rakt.shade.Kernel {
     n.push(.{name:"views",of:.Uint})
     for q in ["slide_x","slide_y","clear"] { n.push(.{name:q.clone(),of:.Float}) }
     for q in ["eye_wide","eye_tall"] { n.push(.{name:q.clone(),of:.Uint}) }
-    for q in ["jitter_x","jitter_y"] { n.push(.{name:q.clone(),of:.Float}) }
+    n.push(.{name:"bright",of:.Float})
     .{name:name.clone(),lists:move lists,numbers:move n,group:[64,1,1],long:true,body:"${LIGHT}$body"}
 }
 priv const LOOK:str = "// Where a place lies on the picture of a light, and how far ahead of it. The
@@ -292,17 +292,20 @@ struct Place { float3 o; float3 d; Met m; bool holed; float kind; };
 // Choose a native sample inside each lighting cell. Reconstruct its ray at
 // precisely the same subpixel position as the rasterizer.
 uint sample_at(uint i) {
-    uint x = min(uint((float(i%wide)+0.5+slide_x)*float(eye_wide)/float(wide)),eye_wide-1u);
-    uint y = min(uint((float(i/wide)+0.5+slide_y)*float(eye_tall)/float(tall)),eye_tall-1u);
+    uint x = min(uint((float(i%wide)+0.5+slide_x)*(float(eye_wide)/float(wide))),eye_wide-1u);
+    uint y = min(uint((float(i/wide)+0.5+slide_y)*(float(eye_tall)/float(tall))),eye_tall-1u);
     return x+y*eye_wide;
+}
+float3 direction_at(uint i) {
+    float x = (float(i%eye_wide)+0.5)/float(eye_wide)*2.0-1.0;
+    float y = 1.0-(float(i/eye_wide)+0.5)/float(eye_tall)*2.0;
+    return normalize(float3(ahead_x,ahead_y,ahead_z)+float3(side_x,side_y,side_z)*x+float3(upward_x,upward_y,upward_z)*y);
 }
 // The place that was drawn at a pixel.
 Place place_of(uint i,uint seen) {
     Place r;
-    float x = (float(i%eye_wide)+0.5+jitter_x)/float(eye_wide)*2.0-1.0;
-    float y = 1.0-(float(i/eye_wide)+0.5+jitter_y)/float(eye_tall)*2.0;
     r.o = float3(eye_x,eye_y,eye_z);
-    r.d = normalize(float3(ahead_x,ahead_y,ahead_z)+float3(side_x,side_y,side_z)*x+float3(upward_x,upward_y,upward_z)*y);
+    r.d = direction_at(i);
     r.m.tri = (seen&16777215u)-1u;
     r.m.thing = seen>>24;
     // Where the ray meets the plane of the face that was drawn.
@@ -327,9 +330,18 @@ Place place_of(uint i,uint seen) {
 // How smooth a surface has to be to mirror what is really there. Metal lives
 // from what it mirrors, and there is little of it.
 float limit_of(Skin s) { return s.metal > 0.5 ? 0.5 : clear; }
-void keep(uint i,float3 c,Place r) {
+// Compress light once per sample. Pack the front instance into the low
+// eight bits of the positive depth. This leaves fifteen fraction bits
+// (under 31 micrometres of error at one metre) for reprojection. A negative
+// depth still requests a ray. The resolve needs no second visibility read.
+void lit(uint i,float3 c,float depth,uint front) {
+    c *= bright;
+    uint tag = (bits_of(max(depth,0.0001))&4294967040u)|(front>>24);
+    now_lit[i] = float4(c/(1.0+max(c.x,max(c.y,c.z))),float_of(tag));
+}
+void keep(uint i,float3 c,Place r,uint front) {
     if (!(c.x >= 0.0 && c.x < 1.0e6 && c.y >= 0.0 && c.y < 1.0e6 && c.z >= 0.0 && c.z < 1.0e6)) c = max(float3(0.0,0.0,0.0),bounced(r.o+r.d*r.m.far,-r.d));
-    now_lit[i] = float4(c,max(r.m.far,0.0));
+    lit(i,c,r.m.far,front);
 }
 "
 priv const LOOK_RUN:str = "void run(uint3 id) {
@@ -337,15 +349,15 @@ priv const LOOK_RUN:str = "void run(uint3 id) {
     uint i = begin+id.x;
     uint pixel = sample_at(i);
     uint seen = met[pixel];
-    if (seen == 0u) { now_lit[i] = float4(0.0,0.0,0.0,-1.0); return; }
-    Place r = place_of(pixel,seen);
     uint front = met[pixel+eye_wide*eye_tall];
-    uint glass = front == seen ? 0u : front;
-    if (r.holed || glass != 0u) { now_lit[i] = float4(0.0,0.0,0.0,-1.0); return; }
-    if (r.kind > 2.5) { now_lit[i] = float4(skin_at(r.m).glow,r.m.far); return; }
+    if (front != seen) { now_lit[i] = float4(0.0,0.0,0.0,-1.0); return; }
+    if (seen == 0u) { lit(i,sky(direction_at(pixel)),1000.0,front); return; }
+    Place r = place_of(pixel,seen);
+    if (r.holed) { now_lit[i] = float4(0.0,0.0,0.0,-1.0); return; }
+    if (r.kind > 2.5) { lit(i,skin_at(r.m).glow,r.m.far,front); return; }
     Skin s = skin_at(r.m);
     if (s.rough < limit_of(s)) { now_lit[i] = float4(0.0,0.0,0.0,-1.0); return; }
-    keep(i,plainly(r.o+r.d*r.m.far,r.d,s,quick != 0u ? 2u : 1u,i,frame),r);
+    keep(i,plainly(r.o+r.d*r.m.far,r.d,s,quick != 0u ? 2u : 1u,i,frame),r,front);
 }
 "
 priv const GLASS:str = "// The nearest face of one thing only.
@@ -449,27 +461,26 @@ priv const DEEP_RUN:str = "void run(uint3 id) {
     uint seen = met[pixel];
     uint front = met[pixel+eye_wide*eye_tall];
     uint glass = front == seen ? 0u : front;
-    if (seen == 0u && glass == 0u) {
-        Place e = place_of(pixel,1u);
-        now_lit[i] = float4(sky(e.d),1000.0);
+    if (seen == 0u) {
+        Place g = place_of(pixel,glass);
+        keep(i,through_glass(g.o,g.d,g.m,g.m,false,seed,frame),g,front);
         return;
     }
-    Place r = place_of(pixel,seen == 0u ? 1u : seen);
-    bool any_solid = seen != 0u;
-    if (any_solid && r.holed) {
+    Place r = place_of(pixel,seen);
+    if (r.holed) {
         // A hole in a leaf: what is behind it was not drawn.
         float3 none = float3(1.0,1.0,1.0);
         r.m = find(r.o,r.d,1.0e20,false,none);
-        if (r.m.tri == 4294967295u) { now_lit[i] = float4(sky(r.d),1000.0); return; }
+        if (r.m.tri == 4294967295u) { lit(i,sky(r.d),1000.0,front); return; }
         if (glass == 0u) {
             Skin h = skin_at(r.m);
-            keep(i,h.kind > 0.5 && h.kind < 2.5 ? through_glass(r.o,r.d,r.m,r.m,false,seed,frame) : solid(r.o,r.d,r.m,seed,frame),r);
+            keep(i,h.kind > 0.5 && h.kind < 2.5 ? through_glass(r.o,r.d,r.m,r.m,false,seed,frame) : solid(r.o,r.d,r.m,seed,frame),r,front);
             return;
         }
     }
     if (glass != 0u) {
         Place g = place_of(pixel,glass);
-        if (!any_solid || g.m.far < r.m.far) { keep(i,through_glass(g.o,g.d,g.m,r.m,any_solid,seed,frame),g); return; }
+        if (g.m.far < r.m.far) { keep(i,through_glass(g.o,g.d,g.m,r.m,true,seed,frame),g,front); return; }
     }
     Skin s = skin_at(r.m);
     float3 p = r.o+r.d*r.m.far;
@@ -508,7 +519,7 @@ priv const DEEP_RUN:str = "void run(uint3 id) {
         }
     }
     if (remaining > 0.0) c += back*mirrored(p,l,s.rough,seed,frame)*remaining;
-    keep(i,c,r);
+    keep(i,c,r,front);
 }
 "
 /// Join a picture with those before it. Each was drawn a part of a pixel beside
@@ -516,9 +527,8 @@ priv const DEEP_RUN:str = "void run(uint3 id) {
 /// of `wide` by `tall` grows out of smaller ones of `from_wide` by `from_tall`.
 /// Lists: shaded samples, current and previous native visibility, translation
 /// back to the previous pose per instance (w is validity), and the two
-/// histories. Light is kept made
-/// ready for `bright` and pressed together, and the last number of an entry is
-/// how many pictures it holds. `still` is 1 when nothing moved for the first
+/// histories. The incoming light has already been compressed using `bright`.
+/// The last number of each history entry is how many pictures it holds. `still` is 1 when nothing moved for the first
 /// time and 2 from then on, so that all pictures count alike.
 pub fn joined() -> rakt.shade.Kernel {
     let n:Vec<rakt.shade.Number> = []
@@ -526,7 +536,7 @@ pub fn joined() -> rakt.shade.Kernel {
     view_names(mut n,"")
     view_names(mut n,"_was")
     n.push(.{name:"fixed_eye",of:.Uint})
-    for q in ["bright","slide_x","slide_y","jitter_x","jitter_y"] { n.push(.{name:q.clone(),of:.Float}) }
+    for q in ["slide_x","slide_y"] { n.push(.{name:q.clone(),of:.Float}) }
     .{name:"joined",lists:[.{name:"now_lit",of:.Float4},.{name:"visible_now",of:.Uint},.{name:"visible_then",of:.Uint},.{name:"motion",of:.Float4},.{name:"past",of:.Float4},.{name:"next_past",of:.Float4,written:true}],numbers:move n,group:[128,1,1],long:true,body:"// The second layer is depth-tested against the first. A glass pawn top
 // must move with the pawn even when the board behind it is still.
 uint owner_now(uint i) {
@@ -535,7 +545,7 @@ uint owner_now(uint i) {
 uint owner_then(uint i) {
     return visible_then[i+wide*tall]>>24;
 }
-float3 pressed(float3 c) { c = c*bright; return c/(1.0+max(c.x,max(c.y,c.z))); }
+uint tag_of(float4 q) { return bits_of(q.w)&255u; }
 float weight(float x) { x = abs(x); return x < 1.0 ? (1.5*x-2.5)*x*x+1.0 : (x < 2.0 ? ((-0.5*x+2.5)*x-4.0)*x+2.0 : 0.0); }
 void run(uint3 id) {
     if (id.x >= wide*tall) return;
@@ -547,8 +557,8 @@ void run(uint3 id) {
     uint thing = owner_now(i);
     float sx = float(wide)/float(from_wide);
     float sy = float(tall)/float(from_tall);
-    float ux = (float(x)+0.5-jitter_x)/sx-0.5-slide_x;
-    float uy = (float(y)+0.5-jitter_y)/sy-0.5-slide_y;
+    float ux = (float(x)+0.5)/sx-0.5-slide_x;
+    float uy = (float(y)+0.5)/sy-0.5-slide_y;
     // Most of the screen stays still during a move. Accumulate a sample
     // directly when the camera and its surface are both stationary. Edges
     // and newly revealed pixels still use the full reconstruction below.
@@ -556,13 +566,12 @@ void run(uint3 id) {
     if (jump == 0u && fixed_eye != 0u && shift.w > 0.5 && dot(shift.xyz,shift.xyz) == 0.0 && owner_then(i) == thing) {
         uint px = uint(clamp(floor(ux+0.5),0.0,float(from_wide)-1.0));
         uint py = uint(clamp(floor(uy+0.5),0.0,float(from_tall)-1.0));
-        uint ax = min(uint((float(px)+0.5+slide_x)*sx),wide-1u);
-        uint ay = min(uint((float(py)+0.5+slide_y)*sy),tall-1u);
-        if (owner_now(ay*wide+ax) == thing) {
-            float dx = float(ax)-float(x)+jitter_x;
-            float dy = float(ay)-float(y)+jitter_y;
+        float4 q = now_lit[py*from_wide+px];
+        if (tag_of(q) == thing) {
+            float dx = min(floor((float(px)+0.5+slide_x)*sx),float(wide)-1.0)-float(x);
+            float dy = min(floor((float(py)+0.5+slide_y)*sy),float(tall)-1.0)-float(y);
             float count = max(exp(-1.2*(dx*dx+dy*dy)),0.02);
-            float3 t = pressed(now_lit[py*from_wide+px].xyz);
+            float3 t = q.xyz;
             float4 o = past[i];
             float age = still == 2u ? o.w : min(o.w,still == 1u ? 1.0 : 2.0);
             next_past[i] = float4(mix(o.xyz,t,count/(age+count)),age+count);
@@ -586,17 +595,17 @@ void run(uint3 id) {
         uint ax = min(uint((float(px)+0.5+slide_x)*sx),wide-1u);
         uint ay = min(uint((float(py)+0.5+slide_y)*sy),tall-1u);
         float4 q = now_lit[uint(py)*from_wide+uint(px)];
-        float3 t = pressed(q.xyz);
-        float dx = float(ax)-float(x)+jitter_x;
-        float dy = float(ay)-float(y)+jitter_y;
-        float match_id = owner_now(ay*wide+ax) == thing ? 1.0 : 0.00001;
+        float3 t = q.xyz;
+        float dx = float(ax)-float(x);
+        float dy = float(ay)-float(y);
+        float match_id = tag_of(q) == thing ? 1.0 : 0.00001;
         float w = exp(-2.3*(dx*dx/(sx*sx)+dy*dy/(sy*sy)))*match_id;
         c += t*w;
         all_of += w;
         mean += t*match_id;
         square += t*t*match_id;
         same += match_id;
-        if (w > best) { best = w; near = q.w; mine = t; close = exp(-1.2*(dx*dx+dy*dy)); }
+        if (w > best) { best = w; near = float_of(bits_of(q.w)&4294967040u); mine = t; close = exp(-1.2*(dx*dx+dy*dy)); }
     }
     c = mix(c/max(all_of,1.0e-12),mine,close);
     if (jump != 0u) { next_past[i] = float4(c,max(close,0.01)); return; }
