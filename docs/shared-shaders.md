@@ -111,19 +111,116 @@ Times are from three runs one after the other on an idle host, without the first
 
 `rakt.kernels.rebuild` does the work of [`rakt.upscale.add`](upscaling.md). `rakt.upscale.rows` checks each frame first and prepares it. The device keeps the past of the full picture. A frame counts as soon as it is prepared. If it does not reach the device, or the device fails, call `rakt.upscale.lost` and drop all that were prepared after it. `cut` forgets the past on both sides.
 
-| Every pixel of every frame, the kept past included | 320 × 180, 23 frames | 2560 × 1664, 2 frames |
-| --- | ---: | ---: |
-| Difference in light, of the mean, largest | 0.0002% | 0.00005% |
-| Pixels that differ by more than 0.02 | 0 | 0 |
-| Largest difference in depth, in age (at most 24), and in what is usual | 0, 0.19, 0.02 | 0, 0.02, 0.11 |
-| Difference when the motion is left out | 1.6% to 2.6% | 1.1% |
-| The same after a cut or a lost frame, where it must not matter | 0.00001% | not tried |
-| Calls and groups | 1, 900 | 1, 2 rows of 65,535 |
-| Memory | 6.6 to 7.1 MiB | 488 MiB |
-| Time in three quiet runs on a software device with four cores, of frames with a past | 3 to 5 ms | 340 to 347 ms |
-| Time of the CPU version on one core | 9 to 12 ms | 823 to 833 ms |
+### A smaller history
 
-The past alone takes 72 bytes for each full pixel, 293 MiB for the larger picture. That is much for a small machine. Half precision for colors and what is usual would nearly halve it.
+Run `blood run shadecheck.main --release -- --pictures` in the exported consumer.
+On Linux x86-64 with Blood 0.0.19 and llvmpipe (LLVM 19.1.7), the 145 frames
+that reached the software device covered 16,756,480 output pixels. Each frame
+has its own comparison against the CPU and the original 0.05% light limit.
+The error sums absolute channel differences and divides by the sum of the
+reference light. It is measured before conversion to a display picture.
+The maxima below are rounded up to the last displayed digit.
+
+| Largest error over each route | 320 × 180 moving, 23 frames | 320 × 180 still, 120 frames | 2560 × 1664, 2 frames |
+| --- | ---: | ---: | ---: |
+| Difference in light | 0.00951% | 0.01128% | 0.00586% |
+| Largest single channel difference | 0.00370 | 0.00216 | 0.05884 |
+| Pixels with difference above 0.02 in any one frame | 0 | 0 | 1 |
+| Difference with motion omitted while history is valid | 1.59–2.59% | omitted control unused | 1.13% |
+| Difference with motion omitted after cut or loss | 0.00532% | — | — |
+| Difference in sample age | 0.351 | 2.470 | 0.514 |
+| Difference in depth | 0 | 0 | 0 |
+| Packed motion pairs different from the CPU half conversion | 0 | 0 | 0 |
+| Changed motion pairs across all controls | 633,600 | — | 4,259,840 |
+| Dispatch count and group layout | 1, 900 × 1 | 1, 900 × 1 | 1, 65,535 × 2 |
+| All test buffers including the control | 4.0–4.5 MiB | 4.0 MiB | 292.61 MiB |
+
+At 2560 × 1664 the two history buffers take **162.5 MiB instead of 292.5 MiB**.
+Each output pixel takes five 32-bit words per frame. Lightness lies in [0,1]
+and gets 17 bits. Sample age is nonnegative and needs only the 15 magnitude
+bits of a half. The two signed color axes, usual brightness and its variance,
+and both motion components use halves. Depth stays in single precision.
+The device varies rounding by frame and pixel to preserve small changes over
+time. Very dark gradients can lose details below one lightness step (1/131071).
+Sample age can differ by nearly 2.5 in the still sequence. It affects blending,
+so the check also bounds it at 3 there and 1 in moving views.
+
+The memory counter uses the sizes requested from `vkAllocateMemory`, including
+alignment. The check holds two history buffers, one control buffer, the
+color list, two motion lists, sample positions and one block of seven
+32-bit parameters. The first dispatch frees its 28-byte parameter block
+before the control runs. The large view used 306,826,780 bytes in total.
+This excludes host-side scene data and driver overhead.
+
+For the edge case alone, run `blood run shadecheck.main --release -- history`.
+Two newly revealed columns sit between older ones. A half-pixel movement
+interpolates the weights 24, 1, 1 and 24 to −1.875. Adding a new sample
+gave −0.875 on the CPU. Storing just the magnitude made that +0.875 on the
+device. Both now discard the negative contribution before adding the sample.
+The new weight is 1 on the moving edge and 2 on the adjacent still column.
+The check also uses the two adjacent single-precision values just below and
+at 2⁻²⁵. Only the second rounds to the smallest positive half.
+
+```json
+{"pixels":64,"age":1.0,"bad_age":0,"bad_motion":0,"moving":16,"parameters":28}
+```
+
+#### Port an existing `rebuild` dispatch
+
+Regenerate the shader and its bindings together. The lists below are in
+dispatch order, starting at zero. The first three inputs are unchanged.
+
+| Layout | Read | Write |
+| --- | --- | --- |
+| Former | `colors`, `moves`, `falls`, `was_now`, `was_usual`, `was_depth` | `now`, `usual`, `depth` |
+| Current | `colors`, `moves`, `falls`, `was` | `past` |
+
+Replace the six old history lists with two separate unsigned 32-bit buffers,
+each `wide × tall × 5` words. Discard the old history. Start a fresh build
+or call `rakt.upscale.lost` so the next dispatch has `has_past = 0`. Bind
+the previous buffer to `was` and the output to `past`. Swap them after each
+successful dispatch. Use `rakt.upscale.unpacked` to read a five-word pixel.
+
+Pass `Rows.numbers` in order. The former six parameters are `wide`, `tall`,
+`small_wide`, `small_tall`, `most` and `has_past`. Append `frame`, an unsigned
+32-bit rounding phase that wraps after 1023. Use the value from `rows`.
+The parameter block grows from 24 to 28 bytes. Submit accepted frames once,
+in order. After a lost dispatch call `lost` and drop later queued frames.
+
+`rows` now requires `most` in [1, 1024], each motion component in
+[−60,000, 60,000] and each RGB channel and depth in [0, 10³⁰]. All values
+must be finite. Keep the output dimensions from `build` and provide exactly
+`small_wide × small_tall` dots. A refused frame preserves history and the
+rounding phase. Both CPU entry points also refuse a frame counter that
+cannot be incremented.
+
+The following are 1280 × 720 centre crops of frame 1 of the large route.
+The camera and time are identical. The command writes all three under
+`prism-results/shade/`. The [deliberately wrong version](evidence/history-no-motion.png)
+zeros only motion. Look at the fine grid on the sign.
+
+| CPU reference | Packed history, software Vulkan |
+| --- | --- |
+| ![CPU reference](evidence/history-reference.png) | ![Packed history](evidence/history-packed.png) |
+
+### Release timings
+
+The first target is a MacBook Air. Three isolated release runs at `03ae28f` used an AMD EPYC 9V45 Linux host with 16 GiB RAM, a four-CPU quota, Blood 0.0.19 and llvmpipe (LLVM 19.1.7). All 435 route frames and all three 8 × 8 edge checks matched the validation run on every field except timings. Build the exported SDK example and run the same executable three times, one at a time.
+
+```sh
+blood build shadecheck.main --release -o shadecheck-run
+for n in 1 2 3; do ./shadecheck-run; done
+```
+
+| Route | Samples | Software Vulkan p50 / p95 / worst | One CPU core p50 / p95 / worst |
+| --- | ---: | ---: | ---: |
+| Moving | 69 | 6.25 / 11.17 / 100.88 ms | 9.11 / 15.44 / 18.18 ms |
+| Still | 360 | 4.59 / 8.95 / 24.04 ms | 8.25 / 10.84 / 24.92 ms |
+| 2560 × 1664 | 6 | 326.74 / 499.68 / 499.68 ms | 684.51 / 1680.57 / 1680.57 ms |
+
+These nearest-rank percentiles include first frames. In each large pair, the second frame reads history. That frame took 342.47, 499.68 and 368.92 ms on software Vulkan. The CPU interval covers `add`. The device interval covers the calculation, excluding setup, readback and both controls. These timings describe a software test, with no claim of a live frame rate or measured MacBook Air performance.
+
+### Lamps
 
 `rakt.kernels.shine` does the work of [`rakt.lamps.arriving`](lamps.md) for every pixel: the short list of lamps for its box, their shadows, and the sun with its rings. Fog uses the same source for lamps and shadows. The CPU still draws the shadow pictures.
 
@@ -160,6 +257,10 @@ Keep receiver coordinates in the same finite range and near the local origin. A 
 Pack each point's owner and kinds with `rakt.decals.receiver`. An owner above 65,535 has no decals. Cut to 32 bits it could pass for one that has, so `receiver` turns it into a number that never matches. The example checks this on the device: 32 marked points, each also with four owners whose low bits match and at five places that are not finite or too far out. The 32 show their marks and the other 288 come back exactly as they went in. Packed as their low 32 bits, 64 of them got marks of another owner.
 
 The last check places 17 marks at one point. Both receivers take the newest 16. Only the second accepts the oldest mark. The CPU's exhaustive search, the cell search and the shader must all report 16 displayed on both receivers, with an omitted mark on the second alone. Testing the layer before testing coverage used to flag both. That also gave four false reports in the distant view above and eight in each close view.
+
+## Half precision
+
+`pack_two` stores two numbers in one `uint`, rounded to the nearest half with ties away from zero. `open_two` gets them back. For small values the shader compares the fractional part directly. Adding a half before rounding used to turn the single just below 2⁻²⁵ into a tie. Use `pack_loose` to vary the threshold over many blended frames.
 
 ## Large pictures
 
