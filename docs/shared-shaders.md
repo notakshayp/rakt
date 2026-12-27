@@ -165,11 +165,34 @@ at 2⁻²⁵. Only the second rounds to the smallest positive half.
 {"pixels":64,"age":1.0,"bad_age":0,"bad_motion":0,"moving":16,"parameters":28}
 ```
 
-`rows` accepts a history weight limit of 1 to 1024, absolute motion up to
-60,000, and RGB channels and depth up to 10³⁰. It refuses a changed output
-shape or a wrong number of input dots. A refused frame preserves both the
-history and the rounding phase. Both CPU entry points also refuse a frame
-counter that cannot be incremented.
+#### Port an existing `rebuild` dispatch
+
+Regenerate the shader and its bindings together. The lists below are in
+dispatch order, starting at zero. The first three inputs are unchanged.
+
+| Layout | Read | Write |
+| --- | --- | --- |
+| Former | `colors`, `moves`, `falls`, `was_now`, `was_usual`, `was_depth` | `now`, `usual`, `depth` |
+| Current | `colors`, `moves`, `falls`, `was` | `past` |
+
+Replace the six old history lists with two separate unsigned 32-bit buffers,
+each `wide × tall × 5` words. Discard the old history. Start a fresh build
+or call `rakt.upscale.lost` so the next dispatch has `has_past = 0`. Bind
+the previous buffer to `was` and the output to `past`. Swap them after each
+successful dispatch. Use `rakt.upscale.unpacked` to read a five-word pixel.
+
+Pass `Rows.numbers` in order. The former six parameters are `wide`, `tall`,
+`small_wide`, `small_tall`, `most` and `has_past`. Append `frame`, an unsigned
+32-bit rounding phase that wraps after 1023. Use the value from `rows`.
+The parameter block grows from 24 to 28 bytes. Submit accepted frames once,
+in order. After a lost dispatch call `lost` and drop later queued frames.
+
+`rows` now requires `most` in [1, 1024], each motion component in
+[−60,000, 60,000] and each RGB channel and depth in [0, 10³⁰]. All values
+must be finite. Keep the output dimensions from `build` and provide exactly
+`small_wide × small_tall` dots. A refused frame preserves history and the
+rounding phase. Both CPU entry points also refuse a frame counter that
+cannot be incremented.
 
 The following are 1280 × 720 centre crops of frame 1 of the large route.
 The camera and time are identical. The command writes all three under
