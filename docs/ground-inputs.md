@@ -452,3 +452,40 @@ distinct corner heights where possible, then compared the exact result
 bits at five coordinate pairs for each of four spacings, including
 2⁻⁹⁷⁰ and 2⁹⁷⁰. All 1,580 comparisons passed. The normal tests keep the
 smaller data set to avoid reserving the largest tile on every run.
+
+The [sixth set of twelve pairs](evidence/ground-scales.json) used
+[the independent mip scales](https://github.com/notakshayp/rakt/commit/0260fe6541b62f0311646a399e79a14aaf5ecc69).
+All three checksums matched. All three loops met the original limits
+on the median and tenth sorted ratios.
+
+| Valid loop | Third ratio | Median ratio | Tenth ratio | Under 1% overhead |
+| --- | ---: | ---: | ---: | --- |
+| `ring_vertex` | 0.9682 | 0.9784 | 1.0039 | Yes |
+| `relief_at` | 0.4588 | 0.5319 | 0.6149 | Yes |
+| `ring_surface` | 0.4645 | 0.4796 | 0.4914 | Yes |
+
+This table keeps all 36 new/old ratios in their original pair order.
+
+| Pair | Vertex | Height | Contact |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.9808 | 0.6149 | 0.4914 |
+| 2 | 0.9823 | 0.5040 | 0.4904 |
+| 3 | 1.9658 | 0.2224 | 0.1837 |
+| 4 | 0.9513 | 0.5391 | 0.4390 |
+| 5 | 0.9760 | 0.5892 | 0.4645 |
+| 6 | 1.0138 | 0.9605 | 0.4727 |
+| 7 | 0.9578 | 0.5055 | 0.4813 |
+| 8 | 0.9755 | 0.3151 | 0.4771 |
+| 9 | 0.9700 | 0.5585 | 0.4864 |
+| 10 | 0.9938 | 0.6554 | 0.4779 |
+| 11 | 1.0039 | 0.4588 | 0.4988 |
+| 12 | 0.9682 | 0.5247 | 0.4990 |
+
+Vertex placement took 2.16% less time at the median. Two pairs exceeded
+1% overhead. Pair 3 took 608,677 ns against 309,626 ns. Pair 6 took
+92,820 ns against 91,558 ns. Pair 11 was slower by 0.39%. In pair 3 the
+baseline medians also rose to 683,090 ns for height and 2,130,100 ns for
+contact. Those two ratios favoured the new code. The corresponding
+reductions at the median over all twelve were 46.81% and 52.04%. This
+meets the specified aggregate test on this host. Individual calls and
+target devices can vary.
