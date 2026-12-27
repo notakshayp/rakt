@@ -72,3 +72,35 @@ One trial on a shared four-core Linux virtual machine compared this revision wit
 | 1 | One allocation in 240 frames | 1 | 1.000 |
 
 Clean runs reported between zero and five of the first seven systems as unclear, depending on how busy the host was. An unclear system is not checked for speed in that run. A system that the base revision does not have is listed as new.
+
+## Incomplete comparisons
+
+Use the following check with Blood 0.0.19 on Linux. It asks for an unused system index in the new build on the last Spheres pair, after eleven complete pairs.
+
+```sh
+blood run rakt.compare -- HEAD --plant missing
+```
+
+Expect exit 1 and the following message. The report under `out/compare/report.md` also marks the run incomplete. No partial Spheres median is published.
+
+```text
+Missing or invalid new result for Spheres in pair 12
+```
+
+Each sample must have one named row, 240 measured frames, a positive integer `p10_ns` and a nonnegative integer allocation count. The runner rejects a failed process, a malformed reply, a missing system or a changed name before computing a median. Both builds must send a successful empty array to finish. The [shared check](benchmarks.md) also verifies that the fastest tenth is no higher than the median.
+
+New systems may follow the last base system. For example, if the base stops after Spheres and the new revision also has Crates and Animation, the report marks both additions as new. If the base skips Crates and then reports Animation, the earlier empty reply hid a missing sample. The run fails at index 2. Returning the same system at two indices also fails.
+
+Exercise the list, row and pair checks without timing any game code.
+
+```sh
+blood test -k 'the speed comparison' -k 'the speed verdict' -k 'shared speed check' -k 'hot path claims'
+```
+
+![A missing system and a missing final pair](evidence/comparison-coverage.png)
+
+A control based on `6c8b7b2` made the second system return exit 1. The earlier command returned success after showing only Spheres. The fixed runner rejected the same control at system 1. The numbers are zero-based system indices and one-based pair numbers.
+
+## Limits of the comparison
+
+The comparison checks the frame count and the timing and allocation fields it uses. The shared suite checks the full workload and expected list of systems. Older revisions without a comparable hot-path program still produce an explicit skip. An unclear ratio is inconclusive even when the sample is complete.
