@@ -301,18 +301,21 @@ The MacBook Air goal remains unmeasured.
 
 ### Release result
 
-The target is 1 ms at p95 on a MacBook Air. The following run used one owner thread on a Linux x86-64 AMD EPYC 9V45 virtual machine with a four-CPU quota and 16 GiB RAM. The exported SDK at `ec8cf3f` ran the same route alone before the decimal boundary correction.
+The target is 1 ms at p95 on a MacBook Air. Both isolated runs used one owner thread on a Linux x86-64 AMD EPYC 9V45 virtual machine with a four-CPU quota and 16 GiB RAM. The second run used the corrected selector and one pinned CPU.
 
 ```sh
 blood build cellcheck.main --release -o cells
 ./cells
 ```
 
-| Host | p50 | p95 | p99 | Worst |
+| Linux release | p50 | p95 | p99 | Worst |
 | --- | ---: | ---: | ---: | ---: |
-| Linux CPU | 3,074 ns | 11,858 ns | 26,440 ns | 207,204 ns |
+| [ec8cf3f](https://github.com/notakshayp/rakt/commit/ec8cf3f182b649ca241c4b8545299fd8ca894dd3) before the boundary fix | 3,074 ns | 11,858 ns | 26,440 ns | 207,204 ns |
+| [83d4043](https://github.com/notakshayp/rakt/commit/83d40434d285e61e3f230c2489c0327f38cb8865) with the fix | 3,024 ns | 11,407 ns | 23,275 ns | 2,053,243 ns |
 
-There were 4,016 samples, 15,532,636 reference checks and zero allocations in a steady frame. All measurements above are for the cell manager with simulated completions. They exclude file reads on disk.
+Both runs used 4,016 samples, 15,532,636 reference checks and zero allocations in a steady frame. All measurements above are for the cell manager with simulated completions. They exclude file reads on disk. Every field except the four timing values agreed with the untimed report below.
+
+The second p95 was 0.0114 ms. Its longest sample took 2.053 ms, almost ten times the earlier maximum. These reports retain summary ranks only. They cannot identify the frame or separate processing time from scheduling delays. A useful next measurement would retain the slowest tick, completion count and the time spent accepting replies and selecting pages separately.
 
 ### Untimed reproduction
 
