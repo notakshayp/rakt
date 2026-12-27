@@ -199,28 +199,57 @@ nonfinite callbacks. Other tests cover signed repeats, huge levels,
 failed construction, singleton tiles, the exact 2⁵² boundary, selected
 versus unused mips and repaired values.
 
+The grid test also checks every combination of 511 aligned widths and
+twelve levels. The morph interval must have positive length. In units
+of the finest cell this means `0.55 × cells / 2 < cells / 2 − steps / 2 − 1`.
+Multiplying through by forty gives `9 × cells > 40 + 20 × steps`, which
+the engine evaluates exactly after checking widths and levels. The
+camera test checks 300 pairs of coordinates on three grids, including
+both sides of a half step, signed ties and the last exact lattice point.
+
+After the policy, ID and eye checks, a vertex index on either axis is
+at most 4,096 and a level is less than twelve. These values fit in a
+signed 32-bit integer and convert exactly to a double. Both eye distances
+are finite and nonnegative, so a direct comparison picks the larger
+one. The last level keeps its entire blend for the finish. It contributes
+zero slide to the vertex and the level of detail.
+
 ## Compare two revisions
 
-The [measurement revision](https://github.com/notakshayp/rakt/commit/e87c290778f427852a2c731b01ef5894e566ad15)
-precedes the film export. The follow-up adds the moving camera and
-recording path only. The engine and timed loops are unchanged. To match
-the measured program layout, use the measurement revision for the SDK
-export and both builds below.
-
-Use the same shell at the repository root and the temporary path above.
-The old SDK only receives precomputed valid queries through `--work`
-or `--measure`. Do not send it the broken inputs.
+The [first measured revision](https://github.com/notakshayp/rakt/commit/e87c290778f427852a2c731b01ef5894e566ad15)
+precedes the film export. The intervening film change only added the
+moving camera and recording path. The [second engine revision](https://github.com/notakshayp/rakt/commit/8b2591de55f9b6b4d1651186eafdc20e64875dba)
+changed vertex addresses and blending. Both measurements use the same
+pre-film game and the same original SDK for the baseline. To reproduce
+either comparison, run from the repository root. Select the engine by
+setting `candidate` below. The old SDK receives only valid queries through
+`--work` or `--measure`. Do not send it the broken inputs.
 
 ```sh
 base=6c8b7b262226f14d2026d1954a8729a05bb52efe
-mkdir "$root/before"
-cp -R examples/consumer/. "$root/before/"
-git archive "$base" LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/before/kit"
-(cd "$root/before" && blood build groundcheck.main --release -o ../ground-before)
+client=e87c290778f427852a2c731b01ef5894e566ad15
+candidate=8b2591de55f9b6b4d1651186eafdc20e64875dba
+root="$(mktemp -d)"
+for side in before after
+do
+    engine="$base"
+    if test "$side" = after
+    then
+        engine="$candidate"
+    fi
+    mkdir "$root/$side"
+    git archive "$client":examples/consumer ground groundcheck kit | tar -xf - -C "$root/$side"
+    printf '%s\n' 'Workspace {toolchain:"0.0.19",members:["kit","ground","groundcheck"]}' > "$root/$side/workspace.blood"
+    git archive "$engine" LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/$side/kit"
+    (cd "$root/$side" && blood build groundcheck.main --release -o "../ground-$side")
+done
 (cd "$root/after" && blood build groundcheck.compare --release -o ../ground-pairs)
 (cd "$root" && ./ground-pairs)
 (cd "$root" && ./ground-pairs --measure)
 ```
+
+For the first measurement use `candidate="$client"`. In each case keep
+the same Blood version, machine, core and release mode for both builds.
 
 The first comparison requires matching checksums and zero heap use.
 The second records timings on the same machine after a warm-up batch.
@@ -252,5 +281,24 @@ used zero heap allocations.
 **Vertex placement missed the target.** Its median batch took 6.02%
 longer and all twelve pairs were slower. Height lookup took 30.03%
 less time and contact queries took 18.32% less time at the median.
-Keep the vertex cost open for further work. The MacBook Air and
-physical graphics device remain unmeasured.
+
+The [second twelve pairs](evidence/ground-addresses.json) use 32-bit
+addresses after the full-width bounds check. The last ring sends its
+blend to the outer edge and the others use it for odd-row and odd-column
+slides. An independent test compares both edges and the centre on small,
+default and maximum-width grids. IDs at the first invalid address, 2³²
+and the largest unsigned integer must all fail before conversion.
+
+| Valid loop | Third ratio | Median ratio | Tenth ratio | Under 1% overhead |
+| --- | ---: | ---: | ---: | --- |
+| `ring_vertex` | 1.0467 | 1.0647 | 1.0729 | No |
+| `relief_at` | 0.4706 | 0.5268 | 0.6173 | Yes |
+| `ring_surface` | 0.6408 | 0.6845 | 0.7021 | Yes |
+
+The second run still missed the vertex target by measuring 6.47% more
+time at the median. One old vertex batch median rose to 526,614 ns in
+pair nine. The raw data retains that pair. Eleven of twelve pairs
+favoured the original vertex routine. Height lookup and contact queries
+used 47.32% and 31.55% less time at the median. All three checksums and
+both images repeated exactly. MacBook Air and physical device results
+remain open.
