@@ -246,6 +246,51 @@ was 90,247 ns and its longest trace span was 390 ns. The paired runs do
 not establish a speed gain. They predate the extra publication counters,
 so they cannot separate page movement from refill or residency checks.
 
+### Publication checks in six alternating pairs
+
+Six pairs compared the [direct sampler](https://github.com/notakshayp/rakt/commit/78984e0b8a16ea150bc1a74a0026a3d0d9c96540)
+with [two extra clock reads inside publication](https://github.com/notakshayp/rakt/commit/25e2c4f4e966908bc057b11526e4c958876d4e4e).
+The game ran in release mode on the same AMD EPYC 9V45 Linux virtual
+host with four logical CPUs, four worker tasks and warm files.
+The [raw reports and ticks](evidence/railway-publication.jsonl) are in
+execution order, one run per line. The original ran first in odd pairs.
+Each version used the same 500,000 ns limit on the complete game update.
+
+| Pair | Publication spans | Ticks | Total with setup ms | MiB/s | Update p50 ms | p95 ms | Worst ms | Over 0.5 ms | Missed 60 Hz |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Original | 24 | 387.268 | 333.81 | 0.0551 | 0.1270 | 9.0718 | 1 | 0 |
+| 1 | Split | 18 | 288.262 | 451.59 | 0.0638 | 0.0852 | 0.0852 | 0 | 0 |
+| 2 | Original | 33 | 548.067 | 239.87 | 0.5305 | 23.5059 | 32.9255 | 17 | 5 |
+| 2 | Split | 18 | 286.606 | 451.53 | 0.0673 | 0.1762 | 0.1762 | 0 | 0 |
+| 3 | Original | 18 | 286.139 | 451.57 | 0.0673 | 0.2507 | 0.2507 | 0 | 0 |
+| 3 | Split | 18 | 286.630 | 451.54 | 0.0731 | 0.1802 | 0.1802 | 0 | 0 |
+| 4 | Original | 18 | 286.325 | 451.60 | 0.0661 | 0.2721 | 0.2721 | 0 | 0 |
+| 4 | Split | 18 | 286.391 | 451.32 | 0.0737 | 0.1515 | 0.1515 | 0 | 0 |
+| 5 | Original | 18 | 287.167 | 451.58 | 0.0693 | 0.3522 | 0.3522 | 0 | 0 |
+| 5 | Split | 18 | 285.824 | 451.54 | 0.0738 | 0.1375 | 0.1375 | 0 | 0 |
+| 6 | Original | 20 | 319.871 | 403.94 | 0.0724 | 0.4049 | 1.9073 | 1 | 0 |
+| 6 | Split | 18 | 287.286 | 451.56 | 0.0676 | 0.0973 | 0.0973 | 0 | 0 |
+
+All twelve runs read 125,958,962 bytes, verified 128 MiB and matched
+the original atlas and capture pair. Each recorded 449,903 changed
+pixels. In-flight payload peaked at 16,383,494 bytes, with at most
+16,777,216 bytes reserved for staging. The 239 updates made zero caller
+allocations and zero managed buffer copies.
+
+The original exceeded 0.5 ms in 19 of 131 updates. Terrain probes took
+the longest in 17, planning in one and publication in one. In pair 2
+the original missed five 60 Hz deadlines. Its slowest update took
+32,925,533 ns including 30,141,594 ns for terrain probes. The original's
+9,037,099 ns publication interval in pair 1 has no internal timestamps.
+
+All 108 instrumented updates met the wait and deadline limits. The
+largest measured intervals were 10,746 ns for moving pages, 137,836 ns
+for refilling the queue and 1,622 ns for checking residency and the byte
+budget. These are separate maxima. No long publication event occurred
+in the instrumented runs, so the cause of the earlier wait remains
+unknown. The extra readings do not establish a speed improvement or a
+reliable deadline guarantee.
+
 ## Limits
 
 The Linux x86-64 test writes to an overlay filesystem on a virtual disk immediately before reading. Treat this as a warm-cache workload. Physical storage throughput, native asynchronous storage APIs, MacBook Air results, Windows, live renderer deadlines and device uploads remain open. Worker tasks use the Blood pool and may share a core. The test records how many distinct worker threads returned data.
