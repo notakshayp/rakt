@@ -150,6 +150,39 @@ Checking the output directory took 0.028–0.456 ms and cooking the files took 7
 
 Throughput, total time and payload bounds held in all six runs. Only runs 1, 2 and 5 met every target. Of 29 updates over 0.5 ms, 27 spent their longest span sampling the terrain and finishing the trace, one dispatching and one publishing. Run 4 missed its 60 Hz deadline on ticks 10 and 19. Tick 19 spent 18.446 ms of its 19.210 ms in the sampling span. These intervals include possible scheduling delays. The per-update target remains open.
 
+### Does refilling the queue interrupt the game?
+
+A separate Linux x86-64 diagnostic used the [same workload](https://github.com/notakshayp/rakt/commit/65ad494239c759a4b720ab9b45aff057792d1496), four logical CPUs and the same warm filesystem. It varied the worker tasks and pool width together, and ran the second queue refill before or after the 128 terrain probes. The first dispatch stayed in place. Every run kept the complete 0.5 ms update and 60 Hz deadline checks.
+
+To separate time executing on the caller from time off the CPU, the diagnostic read Linux `CLOCK_THREAD_CPUTIME_ID` and `getrusage(RUSAGE_THREAD)` immediately outside each update. The refill duration was part of publication. Those platform-specific reads were confined to the experiment. The CPU interval brackets the wall interval and can be slightly longer. Eight extra 64-bit fields per reserved snapshot added 131,072 bytes at setup.
+
+| Round | Workers | Refill | Ticks | Setup ms | Total ms | MiB/s | Update p50 ms | p95 ms | Worst ms | Over 0.5 ms |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4 | Before | 19 | 3.457 | 303.602 | 426.46 | 0.0637 | 0.1720 | 0.1720 | 0 |
+| 1 | 4 | After | 18 | 2.511 | 285.960 | 451.58 | 0.0735 | 5.4358 | 5.4358 | 4 |
+| 1 | 3 | Before | 18 | 2.862 | 286.308 | 451.58 | 0.0561 | 0.2166 | 0.2166 | 0 |
+| 1 | 3 | After | 18 | 2.968 | 286.444 | 451.54 | 0.0619 | 3.3761 | 3.3761 | 1 |
+| 2 | 4 | After | 17 | 3.151 | 269.942 | 479.78 | 0.0570 | 0.1628 | 0.1628 | 0 |
+| 2 | 3 | After | 19 | 2.776 | 302.893 | 426.50 | 0.0650 | 2.5581 | 2.5581 | 3 |
+| 2 | 4 | Before | 17 | 2.846 | 269.623 | 479.80 | 0.0589 | 0.1440 | 0.1440 | 0 |
+| 2 | 3 | Before | 18 | 3.773 | 293.264 | 442.16 | 0.0669 | 4.9220 | 4.9220 | 2 |
+| 3 | 3 | After | 17 | 2.578 | 269.358 | 479.80 | 0.0702 | 0.1572 | 0.1572 | 0 |
+| 3 | 3 | Before | 21 | 2.423 | 335.943 | 383.78 | 0.0540 | 0.2624 | 1.4983 | 1 |
+| 3 | 4 | After | 17 | 2.617 | 269.430 | 479.74 | 0.0578 | 0.0714 | 0.0714 | 0 |
+| 3 | 4 | Before | 20 | 2.963 | 319.773 | 404.03 | 0.1402 | 2.8557 | 3.1324 | 5 |
+| 4 | 3 | Before | 17 | 2.335 | 269.176 | 479.69 | 0.0786 | 0.1262 | 0.1262 | 0 |
+| 4 | 4 | Before | 18 | 3.701 | 287.148 | 451.58 | 0.0714 | 0.9854 | 0.9854 | 2 |
+| 4 | 3 | After | 18 | 2.374 | 285.841 | 451.55 | 0.0573 | 0.0920 | 0.0920 | 0 |
+| 4 | 4 | After | 19 | 2.612 | 302.754 | 426.46 | 0.0787 | 4.6942 | 4.6942 | 3 |
+
+Every run read 125,958,962 bytes, verified 128 MiB, repeated the exact atlas digest and changed 449,903 pixels in the visual control. Peak in-flight bytes were at most 16,370,983. Peak staging was 16 MiB. Before loading, the output directory check took 0.017–0.303 ms and file creation took 888.5–1,164.8 ms. Setup spent 0.361–0.687 ms on the manifest and preview, 0.018–0.231 ms on the planner and 1.827–3.251 ms on launch and sample storage. Its 433 caller allocations totalled 1,672,521 bytes with three tasks or 1,672,553 with four.
+
+No update allocated on the caller or missed the 60 Hz deadline. Each configuration exceeded the 0.5 ms limit in two runs of four. Of 291 updates, 21 exceeded the limit. Four tasks produced 7 misses in 74 updates with the earlier refill and 7 in 71 with the later one. Three tasks produced 3 in 74 and 4 in 72 respectively. Neither change reliably met the target.
+
+Twenty slow updates used over 0.5 ms of caller CPU time. The largest span in all twenty was the combined terrain and trace step. The slowest update took 5.436 ms with 5.329 ms of caller CPU time. One exception to that pattern occurred on tick 3 of round 1 with four tasks and the later refill. Publication took 2.900 ms of the 2.929 ms update. The thread used only 0.055 ms of CPU and recorded one involuntary context switch.
+
+The diagnostic counted an involuntary switch in eight slow updates and one other update. It saw no voluntary switches or page faults during the updates. A switch alone cannot explain the remaining time. The next check separates terrain access from trace and counter work, keeping the same moving probe on every page and the original full-update limit.
+
 ## Limits
 
 The Linux x86-64 test writes to an overlay filesystem on a virtual disk immediately before reading. Treat this as a warm-cache workload. Physical storage throughput, native asynchronous storage APIs, MacBook Air results, Windows, live renderer deadlines and device uploads remain open. Worker tasks use the Blood pool and may share a core. The test records how many distinct worker threads returned data.
