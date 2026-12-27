@@ -1,0 +1,162 @@
+namespace last_move_windows
+
+/// A slice crosses the C boundary as its address and size, in that order.
+/// The Windows CRT accepts both as the first arguments of memcpy_s.
+pub extern service CRT {
+    fn copy(mut to:[u8],source:u64,count:u64) -> i32 = "memcpy_s"
+}
+pub layer WindowsHeap: vulkan.Heap needs { CRT, vulkan.Memory } {
+    fn take(size:u64) -> u64 { vulkan.Memory.take(size) }
+    fn give(at:u64) { vulkan.Memory.give(at) }
+    fn write(at:u64,data:[u8]) { vulkan.Memory.write(at,data) }
+    fn read(at:u64,mut out:[u8]) { let n = out.len(); let _ = CRT.copy(mut out,at,n) }
+}
+
+pub extern service Sdl {
+    fn ready() = "SDL_SetMainReady"
+    fn hint(key:std.ffi.CStr,value:std.ffi.CStr) -> i32 = "SDL_SetHint"
+    fn init(flags:u32) -> i32 = "SDL_Init"
+    fn more(flags:u32) -> i32 = "SDL_InitSubSystem"
+    fn quit() = "SDL_Quit"
+    fn base() -> u64 = "SDL_GetBasePath"
+    fn free(at:u64) = "SDL_free"
+    fn window(title:std.ffi.CStr,x:i32,y:i32,w:i32,h:i32,flags:u32) -> u64 = "SDL_CreateWindow"
+    fn close(w:u64) = "SDL_DestroyWindow"
+    fn flags(w:u64) -> u32 = "SDL_GetWindowFlags"
+    fn size(w:u64,x:i32,y:i32) = "SDL_SetWindowSize"
+    fn full(w:u64,flags:u32) -> i32 = "SDL_SetWindowFullscreen"
+    fn title(w:u64,text:u64) = "SDL_SetWindowTitle"
+    fn message(flags:u32,title:std.ffi.CStr,text:u64,w:u64) -> i32 = "SDL_ShowSimpleMessageBox"
+    fn surface(w:u64,instance:u64,out:u64) -> i32 = "SDL_Vulkan_CreateSurface"
+    fn pixels(w:u64,x:u64,y:u64) = "SDL_Vulkan_GetDrawableSize"
+    fn poll(event:u64) -> i32 = "SDL_PollEvent"
+    fn push(event:u64) -> i32 = "SDL_PushEvent"
+    fn audio(name:u64,capture:i32,want:u64,have:u64,changes:i32) -> u32 = "SDL_OpenAudioDevice"
+    fn pause(audio:u32,paused:i32) = "SDL_PauseAudioDevice"
+    fn pending(audio:u32) -> u32 = "SDL_GetQueuedAudioSize"
+    fn queue(audio:u32,data:u64,bytes:u32) -> i32 = "SDL_QueueAudio"
+    fn stop(audio:u32) = "SDL_CloseAudioDevice"
+}
+priv fn set_words(w:u64,s:str,error:bool) needs { Sdl, vulkan.Heap } {
+    let text = std.bytes.of_str(s)
+    text.push(0)
+    let p = vulkan.Heap.take(text.len())
+    if p == 0 { return }
+    vulkan.Heap.write(p,text.view_of())
+    if error { let _ = Sdl.message(16,c"Last Move",p,w) } else { Sdl.title(w,p) }
+    vulkan.Heap.give(p)
+}
+/// SDL returns the executable's directory as a NUL-terminated UTF-8 string.
+priv fn home() -> Option<str> needs { Sdl, vulkan.Heap } {
+    let p = Sdl.base()
+    if p == 0 { return .None }
+    let text = std.bytes.Bytes.new()
+    let b = [0u8;1]
+    for i in 0u64..131072 {
+        vulkan.Heap.read(p+i,mut b)
+        if b[0] == 0 { break }
+        text.push_byte(b[0])
+    }
+    Sdl.free(p)
+    text.to_str()
+}
+priv fn signed(x:u32) -> i32 { if x < 2147483648 { x.to_i32() } else { (x.to_i64()-4294967296).to_i32() } }
+priv fn number(b:[u8],at:u64) -> i32 { signed(std.bytes.load_u32_le(b,at)) }
+/// SDL2 event layout on Win64. SDL_Keysym.sym, motion and button x all
+/// start 20 bytes into their events. A wheel can report reversed motion.
+priv fn translated(b:[u8]) -> Option<vulkan.Event> {
+    let kind = std.bytes.load_u32_le(b,0)
+    if kind == 256 || kind == 512 && b[12] == 14 { return .Some(.Close) }
+    if kind == 512 && (b[12] == 12 || b[12] == 13) { return .Some(.Focus {on:b[12] == 12}) }
+    if kind == 768 || kind == 769 {
+        let key = std.bytes.load_u32_le(b,20)
+        return .Some(.Key {code:if key == 27 { 65307 } else { key },down:kind == 768,again:b[13] != 0})
+    }
+    if kind == 1024 { return .Some(.Move {x:number(b,20),y:number(b,24)}) }
+    if kind == 1025 || kind == 1026 { return .Some(.Button {which:b[16].to_u32(),down:kind == 1025,x:number(b,20),y:number(b,24)}) }
+    if kind == 1027 { let y = number(b,20); return .Some(.Wheel {steps:if b[24] == 1 { -y } else { y }}) }
+    .None
+}
+/// Request interleaved 48 kHz stereo floats in a 32-byte SDL_AudioSpec.
+/// Leaving the callback null enables queued audio.
+priv fn open_audio() -> u32 needs { Sdl, vulkan.Heap } {
+    if Sdl.more(16) != 0 { return 0 }
+    let p = vulkan.Heap.take(32)
+    if p == 0 { return 0 }
+    let spec = [0u8;32]
+    spec[0] = 128; spec[1] = 187
+    spec[4] = 32; spec[5] = 129; spec[6] = 2
+    spec[9] = 4
+    vulkan.Heap.write(p,spec)
+    let audio = Sdl.audio(0,0,p,0,0)
+    vulkan.Heap.give(p)
+    if audio != 0 { Sdl.pause(audio,0) }
+    audio
+}
+pub layer Windowing: last_move.Desktop needs { Sdl, vulkan.Heap } {
+    fn surface(window:u64,instance:u64) -> u64 {
+        let p = vulkan.Heap.take(8)
+        if p == 0 { return 0 }
+        let bytes = [0u8;8]
+        if Sdl.surface(window,instance,p) != 0 { vulkan.Heap.read(p,mut bytes) }
+        vulkan.Heap.give(p)
+        std.bytes.load_u64_le(bytes,0)
+    }
+    fn pixels(window:u64) -> (u64,u64) {
+        if Sdl.flags(window)&64 != 0 { return (0u64,0u64) }
+        let p = vulkan.Heap.take(8)
+        if p == 0 { return (0u64,0u64) }
+        let bytes = [0u8;8]
+        Sdl.pixels(window,p,p+4)
+        vulkan.Heap.read(p,mut bytes)
+        vulkan.Heap.give(p)
+        (std.bytes.load_u32_le(bytes,0).to_u64(),std.bytes.load_u32_le(bytes,4).to_u64())
+    }
+    fn events(window:u64) -> Vec<vulkan.Event> {
+        let out:Vec<vulkan.Event> = []
+        let p = vulkan.Heap.take(64)
+        if p == 0 { return [.Close] }
+        let bytes = [0u8;56]
+        for _ in 0u64..1000 {
+            if Sdl.poll(p) == 0 { break }
+            vulkan.Heap.read(p,mut bytes)
+            if translated(bytes) is .Some(e) {
+                match e { .Key {code:k,down:d,again:r} => {
+                    // F11 toggles a borderless window at desktop resolution.
+                    if k == 1073741892 && d && !r { let _ = Sdl.full(window,if Sdl.flags(window)&1 != 0 { 0 } else { 4097 }); continue }
+                }
+                _ => {} }
+                out.push(e)
+            }
+        }
+        vulkan.Heap.give(p)
+        move out
+    }
+    fn title(window:u64,words:str) { set_words(window,words,false) }
+    fn click(window:u64,x:u32,y:u32) -> bool {
+        let p = vulkan.Heap.take(64)
+        if p == 0 { return false }
+        let ok = true
+        for k in [1025u32,1026] {
+            let b = std.bytes.Bytes.new()
+            for v in [k,0,0,0,if k == 1025 { 65793u32 } else { 65537 },x,y] { b.push_u32_le(v) }
+            for _ in 0u64..7 { b.push_u32_le(0) }
+            vulkan.Heap.write(p,b.view_of())
+            if Sdl.push(p) != 1 { ok = false }
+        }
+        vulkan.Heap.give(p)
+        ok
+    }
+    fn resize(window:u64,wide:u32,tall:u32) { Sdl.size(window,wide.to_i32(),tall.to_i32()) }
+    fn wants(audio:u32) -> bool { Sdl.pending(audio) < 23040 }
+    fn queue(audio:u32,frames:[f32]) -> bool {
+        let b = std.bytes.Bytes.with_capacity(frames.len()*4)
+        for x in frames { b.push_u32_le(std.f32.to_bits(x)) }
+        let p = vulkan.Heap.take(b.len())
+        if p == 0 { return false }
+        vulkan.Heap.write(p,b.view_of())
+        let ok = Sdl.queue(audio,p,b.len().to_u32()) == 0
+        vulkan.Heap.give(p)
+        ok
+    }
+}
