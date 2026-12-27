@@ -25,11 +25,13 @@ root="$stage/examples/consumer"
 git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/kit"
 cd "$root"
 blood build snowcheck.main --release -o snow-check
+./snow-check reference
+BLOOD_THREADS=1 ./snow-check verify
 for n in 1 2 4 8; do BLOOD_THREADS=$n ./snow-check; done
 BLOOD_THREADS=4 ./snow-check still
 ```
 
-Each requested pool size starts a fresh process. The task pool can be smaller than requested. `./snow-check verify` runs the same checks without a clock. Its `timed` field is false and all timing fields are zero.
+Each requested pool size starts a fresh process. The task pool can be smaller than requested. `./snow-check verify` checks the engine trace against an independent calculation without reading the clock. Its `timed` field is false and all timing fields are zero.
 
 ### Check the result
 
@@ -37,8 +39,17 @@ The timed route keeps velocities constant and takes a 1/32 second step. This mak
 
 - On all 132 ticks, check every local position, world position and velocity to the bit. Check the complete ordered list of changed handles, the motion stamp, and every light sample and stamp. The route checks 13,200,000 rows, including 1,886 children per tick.
 - At the first measured tick, deliberately offset the last child's expected world Z by 0.125 m. The same comparison must detect that one difference. It leaves the real trace untouched.
-- Hash the handle ID, local and world positions and light of every row at every tick. The traces must agree across all pool sizes. Separately load both original [Switchyard levels](../examples/consumer/prism/switchyard.json) and match all seven handles and world positions, including the follow camera.
+- Hash the handle ID, local and world positions and light of every row at every tick. The shared suite runs `./snow-check reference` once before the timed runs. It requires that calculation and each pool's trace to match the expected digest below.
+- Separately load both original [Switchyard levels](../examples/consumer/prism/switchyard.json) and match all seven handles and world positions, including the follow camera.
 - Measure wall time with the clock around each update. Report nearest-rank percentiles in nanoseconds. Input construction, the independent calculation, hashing, file I/O and drawing are outside these intervals. Read Blood's per-thread heap and managed-copy counters on the caller and inside each worker. The caller may run part of the work, so keep both observations separate.
+
+The reference starts from the same seeded rows. It computes each local position directly as `initial + velocity × tick / 32`, reconstructs the parent transform and calculates light from the tick and height. These binary fractions stay exact for all 132 ticks. The reference uses its own byte writer and never runs the table or light systems. Each row contributes 64 little-endian bytes in ID order. The BLAKE3 digest covers all 844,800,000 bytes.
+
+```text
+e82626544196ca777b07a55c63be157bd631bd187c99764d9b305d4336c538ca
+```
+
+For a negative control, add one to the light written to the engine trace at tick 14, row index 2048, after the value checks. This changes the digest to `a141de1e…5a8` while all 13.2 million row comparisons still pass. The standalone verifier reports `ok: false` and exits 1. The [benchmark test](../bench/columns.blood) also rejects this digest, a non-hex string of the correct length and a one-digit error.
 
 ### Release result
 
@@ -78,11 +89,17 @@ These counts include only flakes that changed a pixel after view clipping, depth
 
 1. Load a [small existing level](entities.md) and call `rakt.entities.from_world`, or supply `TableSnapshot` to `table` directly. Version 1 accepts up to 262,144 rows with unique positive 64-bit IDs. Preserve the level, epoch and serial when resuming the same entities. Issue a new serial on reuse and a new epoch on a new level. Handles are scoped to one game world.
 2. Each `Row` supplies a `Member`, `Pose3` and local velocity in metres per second. Use a unit quaternion for orientation and positive scale on each axis. `world_frame` returns the three transformed axes and origin. This preserves the shear of a rotated child below an unevenly scaled parent. A rig follows its target. Missing references and cycles fail the load.
-3. Call `row_handle` for an ID or `row_at` for a checked row in ascending ID order. `position_at` reads just the world position. Keep row numbers only for this table. Use `select_rows` with required and excluded masks, a direct parent, a cell key or a strictly newer tick. Parent 0 selects roots. Pass a reusable result vector with room for the whole table. Read `row_event` to materialize a current move event on demand.
+3. Call `row_handle` for an ID or `row_at` for a checked row in ascending ID order. `position_at` reads just the world position. Keep row numbers only for this table. Use `select_rows` with required and excluded masks, a direct parent, a cell key or a strictly newer tick. Parent 0 selects roots. Pass a reusable result vector with room for the whole table.
 4. Give `advance_rows` a filter and a step in (0, 1] seconds. Children inherit motion even outside the filter. To steer, use `steer_rows` with velocity changes in strictly increasing handle ID order. Every row advances and unmentioned velocities persist. A stale handle, bad step, non-finite input or out-of-range child rejects the entire motion tick. A successful call publishes the new buffers by swapping their roles.
 5. Define one copyable record per extra component. Implement `Field.valid_field` for input and result checks, and `Rule.apply_row` for the game rule. Return `None` to cancel the column update. Use `column` with one value for each ascending ID and a distinct resource number of at least 2. A rule reads the handle, world position, previous component and immutable inputs. A failed rule leaves the whole column and its revision unchanged.
 6. Use `motion_job` and `field_job` with [the crew planner](frame-crew.md). Resource 0 is the layout and 1 is current motion. A field job reads both and writes its own column. Declare additional dependencies if a rule reads other data. The example checks that motion precedes light, then runs each system across disjoint blocks of 2,048 rows. The engine resolves parent links in precomputed order after the workers finish.
 7. Use `select_field` with `since` from `field_revision` for component changes. This clock is independent of `row_tick`. For a save or peer copy, take `table_snapshot` and `field_snapshot` at the same boundary. Rebuild a detached table and use `restore_field` on each field. It checks level, epoch, count, every handle, every stamp and the component validator. Publish the restored game after all its parts pass.
+
+### Read motion changes
+
+`Row.changed` records the latest tick that changed the local position, world position or local velocity. On that tick, `row_event` returns a `place` event for the handle. Look up `row_at` to read the current velocity.
+
+For example, steering a moving parent to zero velocity leaves its position fixed and produces one `place` event. Its stationary children have no change. A rejected step preserves the tick and event. Repeating the stop on the next valid tick advances the clock and clears the event. A `since` query from before the first stop still finds the parent. Save each tick's events in the game if you need a history.
 
 ## Limits
 
