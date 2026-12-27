@@ -1,0 +1,174 @@
+namespace rakt.host
+
+priv const CRASH_SLOT:u64 = 1
+priv const CRASH_CHUNK:u64 = 4096
+pub const CRASH_WINDOW_BYTES:u64 = 65536
+
+pub struct CrashReplay {
+    pub generation:u64
+    pub recovery:Option<str>
+    pub checkpoint_tick:u64
+    pub verified_inputs:u64
+    pub state:rakt.courtyard.GateCheckpoint
+}
+
+/// The save envelope stores the same GateWindow JSON that replay accepts.
+/// Only the typed game capture is encoded. The selected folder stays local.
+priv fn crash_state(t:rakt.courtyard.GateWindow) -> Result<rakt.saves.State,str> {
+    if rakt.courtyard.verify_gate_window(t) is .Err(e) { return .Err(e.clone()) }
+    let raw = std.bytes.of_str(std.json.encode(t))
+    if raw.len() > CRASH_WINDOW_BYTES { return .Err("window_size") }
+    let fields:Vec<rakt.saves.Field> = []
+    let at = 0u64
+    while at < raw.len() {
+        let end = std.num.min(raw.len(),at+CRASH_CHUNK)
+        let part = raw.view_of()[at..end].to_str() ?? return .Err("window_text")
+        let index = fields.len()
+        fields.push(.{name:"window-$index",value:part.clone()})
+        at = end
+    }
+    .Ok(.{schema:1,content:"gate-crash-window",tick:t.expected.tick,seed:0,cell:0,
+        target:.None,references:[],changes:[],fields:move fields})
+}
+
+priv fn crash_capture(s:rakt.saves.State) -> Result<rakt.courtyard.GateWindow,str> {
+    if s.schema != 1 || s.content != "gate-crash-window" || s.seed != 0 || s.cell != 0 ||
+        s.target is .Some(_) || !s.references.is_empty() || !s.changes.is_empty() {
+        return .Err("incompatible_crash_store")
+    }
+    if s.fields.is_empty() || s.fields.len() > CRASH_WINDOW_BYTES/CRASH_CHUNK { return .Err("invalid_crash_store") }
+    let raw = ""
+    for i in 0..s.fields.len() {
+        let f = s.fields[i]
+        if f.name != "window-$i" || f.value.is_empty() || f.value.len() > CRASH_CHUNK ||
+            (i+1 < s.fields.len() && f.value.len() != CRASH_CHUNK) {
+            return .Err("invalid_crash_store")
+        }
+        raw.push(f.value)
+    }
+    let t = std.json.decode<rakt.courtyard.GateWindow>(raw) ?? return .Err("invalid_crash_store")
+    if t.expected.tick != s.tick { return .Err("invalid_crash_store") }
+    .Ok(move t)
+}
+
+/// Stage one local capture in a dedicated folder. The caller owns one writer
+/// at a time and uses rakt.saves.publish to commit it.
+pub fn stage_gate_crash(folder:str,t:rakt.courtyard.GateWindow) -> Result<rakt.saves.Write,str> needs { std.sys.Fs } {
+    let generation = 0u64
+    match rakt.saves.load(folder,CRASH_SLOT) {
+        .Ok(file) => {
+            let .Ok(window) = crash_capture(file.state) else { return .Err("incompatible_crash_store") }
+            if rakt.courtyard.verify_gate_window(window) is .Err(_) { return .Err("invalid_crash_store") }
+            generation = file.generation
+        }
+        .Err("empty") => {}
+        .Err(e) => { return .Err(e.clone()) }
+    }
+    let s = crash_state(t)
+    if s is .Err(e) { return .Err(e.clone()) }
+    let .Ok(state) = s else { return .Err("invalid_window") }
+    rakt.saves.stage(folder,CRASH_SLOT,generation,state)
+}
+
+/// Publish a verified local capture without exposing the save ticket.
+pub fn publish_gate_crash(folder:str,t:rakt.courtyard.GateWindow) -> Result<rakt.saves.Receipt,str> needs { std.sys.Fs } {
+    let staged = stage_gate_crash(folder,t)
+    if staged is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(ticket) = staged else { return .Err("stage") }
+    rakt.saves.publish(mut ticket)
+}
+
+/// The scenario's normal tape already contains the last completed Gate state.
+/// Take its final two seconds without copying device data or the goal text.
+priv fn gate_timeout_window(tape:Tape) -> Option<rakt.courtyard.GateWindow> {
+    let count = tape.frames.len()
+    if tape.scene != "gate" || count == 0 || count > 3600 { return .None }
+    let first = count-std.num.min<u64>(count,120)
+    let initial = fresh("gate",tape.seed)
+    let checkpoint:rakt.courtyard.GateCheckpoint = if first == 0 {
+        .{tick:0,x:initial.yard.player.x,opened_at:initial.yard.opened_at}
+    } else {
+        let previous = tape.frames[first-1]
+        .{tick:first,x:previous.x,opened_at:previous.opened_at}
+    }
+    let inputs = Vec.with_capacity<rakt.core.Input>(count-first)
+    for i in first..count { inputs.push(tape.frames[i].keys) }
+    let last = tape.frames[count-1]
+    .Some(.{version:1,checkpoint:checkpoint,inputs:move inputs,
+        expected:.{tick:count,x:last.x,opened_at:last.opened_at}})
+}
+
+/// Keep the original scenario diagnostic and add the local capture result.
+/// Successful scenarios, malformed fixtures and other outcomes never write.
+pub fn record_gate_timeout(folder:str,tape:Tape,report:str) -> str needs { std.sys.Fs } {
+    let result = std.json.Value.parse(report) ?? return report.clone()
+    if (result.get("ok") ?? .Null).as_bool() != .Some(false) ||
+        (result.get("error") ?? .Null).as_str() != .Some("goal_timeout") {
+        return report.clone()
+    }
+    let .Object {keys,values} = result else { return report.clone() }
+    let row = std.json.ObjectBuilder {keys:keys.clone(),values:values.clone()}
+    let capture = std.json.object()
+    let saved:Result<rakt.saves.Receipt,str> = if gate_timeout_window(tape) is .Some(window) {
+        publish_gate_crash(folder,window)
+    } else { .Err("invalid_gate_tape") }
+    match saved {
+        .Ok(receipt) => {
+            capture.push("ok",.Bool {value:true})
+            capture.push("generation",std.json.Value.from_u64(receipt.generation))
+        }
+        .Err(reason) => {
+            capture.push("ok",.Bool {value:false})
+            capture.push("error",.Str {value:reason.clone()})
+        }
+    }
+    row.push("crash_capture",capture.finish())
+    row.finish().encode()
+}
+
+/// Load the last published generation and run the standard Gate replay.
+pub fn recover_gate_crash(folder:str) -> Result<CrashReplay,str> needs { std.sys.Fs } {
+    let loaded = rakt.saves.load(folder,CRASH_SLOT)
+    if loaded is .Err(e) { return .Err(e.clone()) }
+    let .Ok(file) = loaded else { return .Err("read") }
+    let capture = crash_capture(file.state)
+    if capture is .Err(e) { return .Err(e.clone()) }
+    let .Ok(t) = capture else { return .Err("invalid_crash_store") }
+    let checked = rakt.courtyard.verify_gate_window(t)
+    if checked is .Err(e) { return .Err(e.clone()) }
+    let .Ok(state) = checked else { return .Err("invalid_window") }
+    .Ok(.{generation:file.generation,recovery:file.recovery.clone(),checkpoint_tick:t.checkpoint.tick,
+        verified_inputs:t.inputs.len(),state:state})
+}
+
+test "crash store preserves the maximum Gate window in bounded save fields" {
+    let t = rakt.courtyard.GateWindow {version:1,checkpoint:.{tick:0,x:32,opened_at:0},
+        expected:.{tick:600,x:32,opened_at:0},inputs:Vec.filled<rakt.core.Input>(600,.{})}
+    let .Ok(s) = crash_state(t) else { assert false; return }
+    assert s.fields.len() > 1 && rakt.saves.issue(s).is_empty()
+    let .Ok(decoded) = crash_capture(s) else { assert false; return }
+    assert std.json.encode(decoded) == std.json.encode(t)
+    s.fields[0].name = "window-1"
+    assert crash_capture(s) is .Err("invalid_crash_store")
+    s.fields[0].name = "window-0"
+    s.tick += 1
+    assert crash_capture(s) is .Err("invalid_crash_store")
+    s.content = "other-game"
+    assert crash_capture(s) is .Err("incompatible_crash_store")
+}
+
+test "Gate timeout window replays at most 120 inputs from the completed scenario" {
+    for count in [29u64,140] {
+        let spec = Scenario {scene:"gate",seed:7,goal:"open",steps:[.{ticks:count,input:.{}}]}
+        let tape = record(.{})
+        let report = play(spec,mut tape)
+        assert report.contains("\"error\":\"goal_timeout\"")
+        let .Some(window) = gate_timeout_window(tape) else { assert false; return }
+        let size = std.num.min<u64>(count,120)
+        assert window.checkpoint.tick == count-size && window.inputs.len() == size
+        let .Ok(end) = rakt.courtyard.verify_gate_window(window) else { assert false; return }
+        assert end.tick == count && end.x == 32 && end.opened_at == 0
+        tape.scene = "broken"
+        assert gate_timeout_window(tape) is .None
+    }
+}
