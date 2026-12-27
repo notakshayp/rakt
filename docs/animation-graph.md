@@ -86,6 +86,18 @@ stride length would require the distance between successive strikes of one foot.
 
 The [replay](../examples/consumer/prism/stride_replay.blood) runs separately from timing. It compares every retained pose buffer and gameplay field between one and four lanes at each detail setting. Across detail settings it compares gameplay, including clocks, weights, state changes and markers. A temporary dial edit at tick 450 must be detected even though the displayed pose is unchanged.
 
+The Linux release export at `b5789f8` reproduced the original 900 rows byte for byte.
+The trace's BLAKE3 digest was `8f84060fe8c9438aad0169094a54ffffa5bfd8c77bccc19154c8be5d75d8e666`.
+The trace check caught all four edits tested separately. Two changed the takeoff
+code and the rule for leaving the landing. The others replaced a decision or the
+touchdown record with an empty object.
+
+The [loader tests](../engine/motion_chart_tests.blood) compare the first matching
+rotation of a loop against an exhaustive search on 5,460 pairs of marker sequences.
+Using one two-clip node as both base and overlay reduces twelve stored boundaries to
+six, while each occurrence keeps its own clock. The size tests accept 262,144
+boundaries and reject 262,208.
+
 The targets for 200 characters are p95 at or below 1.0 ms on one lane and 0.4 ms on four. The report gives the nearest-rank p50 and p95 in nanoseconds, budget status, allocation count and maximum number of distinct worker threads observed in a tick. A requested lane count does not guarantee that many physical cores. Timing is an observation. The suite requires truthful budget status and zero allocations in each measured loop.
 
 ### Isolated CPU timings

@@ -50,11 +50,21 @@ The third command renders the [pier](../examples/consumer/prism/courier_pier.blo
 {"poses":72,"width":1280,"height":720,"before_after_pixels":0,"delay_pixels":139128,"frames":0}
 ```
 
-To reproduce the film, use a release build and encode all 288 CPU frames in order. The times in the crowd report exclude the gallery and movie.
+To reproduce the film, use a release build and encode all 288 CPU frames in order.
+There are 268 distinct PNGs across the four cameras. In each view ticks 54
+and 60 share a pose and the hand stays on the grip from 68 through 72. The
+four comparisons below use zero-based frame numbers and check one still per
+camera before compression. The times in the crowd report exclude the gallery
+and movie.
 
 ```sh
 blood build prism.courier -o courier --release
 ./courier prism/courier.json prism/courier-plan.json --film
+shots=prism-results/courier
+cmp "$shots/frame-44.png" "$shots/after.png"
+cmp "$shots/frame-84.png" "$shots/sprint.png"
+cmp "$shots/frame-168.png" "$shots/run.png"
+cmp "$shots/frame-283.png" "$shots/reach.png"
 ffmpeg -framerate 24 -i prism-results/courier/frame-%d.png \
   -vf 'scale=in_range=full:out_range=tv:out_color_matrix=bt709' \
   -c:v libx264 -preset slow -threads 2 -crf 22 -pix_fmt yuv420p \
