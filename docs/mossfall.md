@@ -67,6 +67,19 @@ Run `blood run prism.mossfall --release` from a fresh SDK export with Blood 0.0.
 
 The **Mossfall route** benchmark checks the two lamp uploads and packed geometry total. Both exports produced the same gameplay digest, cue at tick 825, and 49 byte-identical CPU images. All six pose records matched after excluding only `audit.geometry.uploaded_bytes`. The reduction is 1,595,440 packed bytes per route. Device transfer and frame pacing still require the Metal run below.
 
+## Measure CPU mesh staging
+
+Use `blood run prism.mossfall --release` in the SDK export above. The CPU replay and Metal uploader clear and refill one staging mesh. The Metal upload copies the packed vertices and indices before the next fill. The CPU gallery still prepares its own meshes.
+
+| Native Linux x86-64, 3,238 preparations after tick zero | [4568b0b](https://github.com/notakshayp/rakt/commit/4568b0b01923dda116238eb53ff0306991c10201) fresh buffers | Reused staging |
+| --- | ---: | ---: |
+| Heap allocations while preparing meshes | 49,202 | 0 |
+| Cumulative heap bytes allocated during preparation | 254,202,512 B | 0 B |
+
+For the baseline, export the linked revision and copy in the updated `prism/hollow_route.blood`. Inside `hollow_replay`, remove the shared `let staging = hollow_mesh()` and replace the `prepare_hollow` call with the baseline's fresh construction, `let staging = hollow_asset(i,t,s.near,s.active)`. The report still prints, and its new zero-allocation check fails. The counters cover only mesh fills after the initial scene upload. They exclude initial allocation, inspection, driver memory and draw or display timing.
+
+Both runs submitted 80,295,056 packed bytes. The `mesh_digest` over every submitted vertex and index buffer was `3e3b2c82efff5dea4cb49693d78b632b25f2b1c71bad20ebede7ef52b77d752a`. All 49 CPU PNGs and six pose records matched byte for byte, with the gameplay digest unchanged and the cue still at tick 825. The **Mossfall route** row checks the warm allocation counts and verifies the packed digest across both replays.
+
 ## Run the Apple silicon build
 
 The shared device check is `blood run rakt.bench -- --metal`. For manual control, continue in the exported directory on a Mac with a graphical session.
