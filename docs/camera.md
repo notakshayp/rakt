@@ -77,3 +77,41 @@ The fixture moves a shoulder alongside a wall for 18,000 fixed ticks, the equiva
 | Identical replay poses | 18,000 |
 
 The **Shoulder camera** row in the [shared suite](benchmarks.md) reports the same checks. Route time includes preparing the test world, comparing collision against the wall and saving the pose trace. Live frame time and rig blending require separate checks.
+
+## Blend between gameplay cameras
+
+Sample [`rakt.camera.blend`](../engine/camera_blend.blood) from the simulation clock. Pass the fixed starting and destination cameras, the elapsed ticks and the duration. The first and final samples return the original cameras. Use `.Smooth` to ease in and out, or `.Linear` for evenly spaced samples. Yaw takes the shortest arc across the wrap. At an exact endpoint the stored yaw can return to a different turn while the heading stays continuous. Use wrapped angular differences to measure the turn between samples. Eye position, pitch, focal length and near distance interpolate. Use the last sampled pose as the start if the destination changes during a transition.
+
+```blood
+let camera = rakt.camera.blend(from,to,elapsed,duration,.Smooth) ?? return .None
+let desired = rakt.physics.V {x:camera.eye.x,y:camera.eye.y,z:camera.eye.z}
+let arm = rakt.camera.boom(world,pivot,desired,settings,previous_m) ?? return .None
+camera.eye = rakt.spatial.v(arm.eye.x,arm.eye.y,arm.eye.z)
+```
+
+For a shoulder view use the current pivot and physics snapshot. Carry the resolved arm distance to the next tick. The blend samples the desired view, and the boom can still pull the view in immediately when a wall newly obstructs it. Use a deliberate cut for a teleport. A blend refuses a zero duration, non-finite camera input or a nonpositive focal distance or near plane. It does not choose a camera, track a target or plan a path around level geometry.
+
+### Check five camera poses
+
+After [exporting the SDK](physics.md#run-the-independent-lab), run:
+
+```sh
+blood run prism.camera_blend --release -- --captures
+```
+
+Both controls use the same five authored poses and change the target pose at the same ticks. The smooth route interpolates each transition over 60 fixed ticks. The paired PNGs show the separate consumer's software raster at tick 15 of the first transition, before the blend reaches its destination.
+
+| Direct switch | Smooth blend |
+| --- | --- |
+| ![Direct switch already at the right-hand viewpoint](evidence/camera-cut-15.png) | ![A quarter of the way in time from the left-hand viewpoint](evidence/camera-blend-15.png) |
+
+The command writes these images to `prism-results/camera-blends/`. In the native Linux run:
+
+| Measurement | Direct switch | Smooth blend |
+| --- | ---: | ---: |
+| Largest clear-space eye step | 1,728 mm | 44 mm |
+| Largest yaw step | 504 mrad | 13 mrad |
+| Largest zoom step | 35 px | 0.875 px |
+| Exact keys in clear space | 5 | 5 |
+
+A separate 241-tick pass puts a wall behind the player. One pivot overlap and one sweep resolve each camera sample. The wall blocks all 241 desired views, the resolved lens clips zero times and its largest move is 30 mm. Replaying the wall pass matches all 241 poses bit for bit. The **Gameplay camera blend** row in the [shared suite](benchmarks.md) checks the same route. The images and timings are from the CPU fixture. Live player switching, rails, shake and editor controls are separate work.
