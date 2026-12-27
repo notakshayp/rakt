@@ -96,6 +96,20 @@ Blood 0.0.19 on Linux x86-64, [528a465](https://github.com/notakshayp/rakt/commi
 
 The [control](../examples/consumer/graphcheck/control.blood) draws a triangle with a 72-pixel base and a 36-pixel height over an overlapping rear triangle. Its sloping edge avoids pixel centers. Changing blue on its first vertex from 220 to 221 affected all 1,296 expected pixels by exactly 1/255. Adding 4,294,967,296 to one pass ID was rejected before allocation. The initial regression test also caught a near plane of 10⁴⁸ passing the CPU's checks even though the shader camera cannot hold it.
 
+The [benchmark](../bench/graph_capture.blood) checks the two PNG files for
+byte equality, decodes the image, and verifies its size and opaque pixels.
+It reads from the bottom row upwards to recover the frame's pixel order.
+For a zero-based index `i`, each packed RGB value contributes
+`(1 + i % 257) * rgb` to the recorded sum. At frame 144 the 1280 × 720
+sum was 1,203,235,756,475,280. Substituting the frame 216 record failed.
+This sum associates the saved picture with the report. The four comparisons
+in the table read corresponding RGB values directly.
+
+The benchmark also checks whether the upload can hold all reported indices
+and at least one vertex per draw. The [preflight tests](../engine/graph_raster_tests.blood)
+try NaN and both infinities in each of the seven camera fields and check
+that a pass ID of `u64.MAX` survives scheduling and comparison.
+
 | Frame 144 | 320 × 180 | 1280 × 720 |
 | --- | ---: | ---: |
 | Indexed triangles | 182,978 | 1,396,526 |
