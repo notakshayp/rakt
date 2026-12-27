@@ -87,7 +87,15 @@ Expect exit 1 and the following message. The report under `out/compare/report.md
 Missing or invalid new result for Spheres in pair 12
 ```
 
-The comparison accepts one named row with a positive `p10_ns` and a nonnegative integer allocation count. Both builds must send a successful empty array to finish. Only the base can send an empty array when a system is added. Missing or changed systems, invalid output and an unsuccessful process fail the run. The [shared check](benchmarks.md) also requires a positive fastest tenth no higher than the median.
+Each sample must have one named row, 240 measured frames, a positive integer `p10_ns` and a nonnegative integer allocation count. The runner rejects a failed process, a malformed reply, a missing system or a changed name before computing a median. Both builds must send a successful empty array to finish. The [shared check](benchmarks.md) also verifies that the fastest tenth is no higher than the median.
+
+New systems may follow the last base system. For example, if the base stops after Spheres and the new revision also has Crates and Animation, the report marks both additions as new. If the base skips Crates and then reports Animation, the earlier empty reply hid a missing sample. The run fails at index 2. Returning the same system at two indices also fails.
+
+Exercise the list, row and pair checks without timing any game code.
+
+```sh
+blood test -k 'the speed comparison' -k 'the speed verdict' -k 'shared speed check' -k 'hot path claims'
+```
 
 ![A missing system and a missing final pair](evidence/comparison-coverage.png)
 
@@ -95,4 +103,4 @@ A control based on `6c8b7b2` made the second system return exit 1. The earlier c
 
 ## Limits of the comparison
 
-The run checks the timing and allocation fields it uses. The shared suite checks the full workload, frame counts and expected list of systems. Older revisions without a comparable hot-path program still produce an explicit skip. An unclear ratio is inconclusive even when the sample is complete.
+The comparison checks the frame count and the timing and allocation fields it uses. The shared suite checks the full workload and expected list of systems. Older revisions without a comparable hot-path program still produce an explicit skip. An unclear ratio is inconclusive even when the sample is complete.
