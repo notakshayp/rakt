@@ -2,8 +2,10 @@
 [Setup]
 AppId={{174FC925-ECB4-4522-89ED-9D7AC09DDFFB}
 AppName=Last Move
-AppVersion=0.0.1
-AppVerName=Last Move (review build)
+AppVersion=0.1.0
+AppVerName=Last Move 0.1.0 (review build)
+VersionInfoVersion=0.1.0.0
+VersionInfoDescription=Last Move installer
 AppPublisherURL=https://github.com/notakshayp/rakt
 DefaultDirName={localappdata}\Programs\Last Move
 DisableProgramGroupPage=yes
