@@ -20,6 +20,14 @@ Run `blood run rakt.bench` from the repository root or `blood run prism.variants
 3. A successful warmup selects the fallback. Use `select_program` before each draw. A missing key or stale build returns slot zero and selects the fallback immediately. Log the requested key with the result. The selection path takes no shader source and never calls the compiler.
 4. Inspect `program_stats` for the installed build, active slot, entries, requests and misses. A replacement resets counters. An exact hit preserves them. A failed build leaves the old cache active. Only publish the new build to the game once warmup succeeds. Shut down the renderer to release all states.
 
+### Feed fallback requests into the next cook
+
+After a route, read `rakt.mac.program_misses` before changing the renderer. It keeps up to 64 distinct requested build, material and pass combinations in first-encounter order and counts repeat requests. Loading fallbacks are reported through `program_audit` as deferred. Successful selections perform the normal slot lookup. The log uses fixed storage and records only numeric IDs. `program_misses_dropped` counts fallback requests for keys that could not be retained after capacity was reached.
+
+Filter rows to the nonzero build you are cooking, then append their keys to the authored `Manifest.used` list and supply the corresponding catalog entries. The usual slot and source budgets still apply. Call `clear_program_misses` at a route boundary to collect fresh feedback. Lifetime counters in `program_audit` are independent of that reset.
+
+Run `blood run prism.variant_feedback` in the [standalone export](metal-consumer.md#check-assets-before-opening-metal). The cold selection control requests material 3 pass 2, material 8 pass 1, and material 3 pass 2 again at build 21. All three requests use slot zero. On the earlier build, `program_audit` reported three misses and only the last key, material 3 pass 2. The new rows report two attempts for material 3 pass 2 and one for material 8 pass 1. Both enter the next plan in that order, and the three selections allocate no heap memory. The fixture runs the production selection and planning paths without opening a device or measuring frame times.
+
 ## Device check
 
 Run `blood run rakt.bench -- --metal` on an Apple Silicon desktop. The [probe](../examples/consumer/prism/variants.blood) opens the fallback, times the first program build and then repeats the same request. Two laps compare the [inspection shader](../examples/consumer/prism/material.metal) against the shaded fallback. Each selected image must repeat, and all four fallback captures must exactly match the original. Invalid source replacement must preserve the active program. Changing the build must invalidate the previous key.
