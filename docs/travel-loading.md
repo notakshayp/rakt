@@ -291,6 +291,37 @@ in the instrumented runs, so the cause of the earlier wait remains
 unknown. The extra readings do not establish a speed improvement or a
 reliable deadline guarantee.
 
+### Four further pairs with the same binaries
+
+The [next eight reports and all 141 ticks](evidence/railway-rematch.jsonl)
+use the same builds, workload, warm filesystem and alternating order.
+This repeat keeps the earlier six pairs separate.
+
+| Pair | Publication spans | Ticks | Total with setup ms | MiB/s | Update p50 ms | p95 ms | Worst ms | Over 0.5 ms | Missed 60 Hz |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Original | 17 | 269.861 | 479.74 | 0.0687 | 0.1247 | 0.1247 | 0 | 0 |
+| 1 | Split | 18 | 286.717 | 451.55 | 0.0635 | 0.1387 | 0.1387 | 0 | 0 |
+| 2 | Split | 17 | 269.286 | 479.74 | 0.0744 | 0.1296 | 0.1296 | 0 | 0 |
+| 2 | Original | 18 | 287.284 | 450.42 | 0.0737 | 0.3004 | 0.3004 | 0 | 0 |
+| 3 | Original | 18 | 286.323 | 451.56 | 0.0703 | 0.2317 | 0.2317 | 0 | 0 |
+| 3 | Split | 17 | 269.575 | 479.79 | 0.0599 | 0.1612 | 0.1612 | 0 | 0 |
+| 4 | Split | 18 | 287.423 | 451.59 | 0.0602 | 0.0838 | 0.0838 | 0 | 0 |
+| 4 | Original | 18 | 285.800 | 451.60 | 0.0598 | 0.0927 | 0.0927 | 0 | 0 |
+
+The 71 original updates peaked at 300,430 ns. The 70 instrumented
+updates peaked at 161,219 ns. Every update met both time limits, with
+zero caller allocations and zero managed buffer copies. Page transfers,
+queue refill and residency checks took at most 30,837, 130,051 and
+24,528 ns respectively. These maxima can occur in different updates.
+The peak in-flight payload was 16,386,371 bytes. Every run again read
+125,958,962 bytes, verified the 128 MiB atlas, matched both captures
+and reported 449,903 changed pixels.
+
+Across both sets the original missed the wait limit 19 times in 202
+updates and missed five 60 Hz deadlines. All 178 instrumented updates
+met both limits. The repeat also ran clean with the original binary.
+The cause of the earlier delays is still unresolved.
+
 ## Limits
 
 The Linux x86-64 test writes to an overlay filesystem on a virtual disk immediately before reading. Treat this as a warm-cache workload. Physical storage throughput, native asynchronous storage APIs, MacBook Air results, Windows, live renderer deadlines and device uploads remain open. Worker tasks use the Blood pool and may share a core. The test records how many distinct worker threads returned data.
