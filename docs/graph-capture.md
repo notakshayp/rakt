@@ -4,7 +4,7 @@
 
 ![A flight over a sandstone valley at first light, captured on software Vulkan](evidence/aerostat-vulkan.png)
 
-[CPU, split](evidence/aerostat-cpu.png) · [Vulkan, fused](evidence/aerostat-vulkan.png) · [Game](../examples/consumer/aerostat/main.blood) · [Host](../examples/consumer/graphcheck/main.blood)
+[12-second film](evidence/aerostat.mp4) · [CPU, split](evidence/aerostat-cpu.png) · [Vulkan, fused](evidence/aerostat-vulkan.png) · [Game](../examples/consumer/aerostat/main.blood) · [Host](../examples/consumer/graphcheck/main.blood)
 
 Six seconds into the flight, the orange balloon crosses the left cliff. The near basket should stay in front when the last pass paints the cliff. The picture also keeps the cloud silhouettes, balloon stitches and reflections in the river. Both 1280 × 720 files show frame 144. Their bytes are identical.
 
@@ -72,6 +72,16 @@ ffmpeg -framerate 24 -start_number 0 -i prism-results/graph/frame-%d.png \
   -pix_fmt yuv420p -movflags +faststart aerostat.mp4
 ```
 
+The 12-second recording plays 288 distinct 1280 × 720 frames at 24 fps.
+The checked flight drew 403,422,822 triangles per rendering path. Each of
+four comparisons covered 265,420,800 pixels. All 1,061,683,200 comparisons
+agreed before video compression. The five saved Vulkan checkpoints also match
+their corresponding PNG frames byte for byte. The MP4 is a viewing copy.
+
+```text
+frame 287  checked 265420800 pixels per pair  wrong 0
+```
+
 ## Measurements
 
 Blood 0.0.19 on Linux x86-64, [528a465](https://github.com/notakshayp/rakt/commit/528a46596a41acfd353edfa8168d36632b05212e), llvmpipe with LLVM 19.1.7 and the Khronos validation layer. A fresh export after [separating the CPU launcher](https://github.com/notakshayp/rakt/commit/021946654a5fc31e02a95c0b82c025ab59cc1b6a) reproduced both files and every report field except timings. At each of frames 0, 72, 144, 216 and 287 the host examined 57,600 and 921,600 pixels. Each of the first four rows covers all ten pictures.
@@ -100,14 +110,25 @@ The largest upload over the ten pictures was 37,196,848 bytes at frame 0. Both t
 
 The separate three-triangle control uses 188 geometry bytes and the same 691,200 bytes for the two small targets and readback. Each of its three captures is released in turn.
 
-One instrumented run on the AMD EPYC 9V45 Linux x86-64 virtual machine with 16 GiB RAM and a four-core quota ran at low priority on one CPU while other jobs were active. Frame 144 at 1280 × 720 gave the following elapsed times.
+The isolated release run used Blood 0.0.19 on an AMD EPYC 9V45 Linux x86-64 virtual machine with 16 GiB RAM and a four-core quota. It used the checker from [0219466](https://github.com/notakshayp/rakt/commit/021946654a5fc31e02a95c0b82c025ab59cc1b6a) on llvmpipe with validation enabled. Its ten views reproduced every field of the original report except elapsed times.
 
-| Timer | Split | Fused |
+| Five captures per size, median and range | Split, ms | Fused, ms |
 | --- | ---: | ---: |
-| CPU capture including preflight | 185.350 ms | 165.919 ms |
-| llvmpipe queue through readback copy | 612.339 ms | 734.312 ms |
+| CPU 320 × 180 | 12.736 (12.716–16.091) | 14.025 (12.286–15.853) |
+| Software Vulkan 320 × 180 | 27.296 (23.956–37.197) | 26.402 (23.698–35.509) |
+| CPU 1280 × 720 | 139.026 (115.222–332.586) | 114.463 (102.773–169.716) |
+| Software Vulkan 1280 × 720 | 186.099 (169.704–468.032) | 168.436 (155.093–198.328) |
 
-The device timer excludes host preflight, upload and the CPU read of the mapped bytes. Both exclude game mesh construction and PNG writing. These observations describe the loaded correctness run. The fused device sample took longer despite fewer logical stores. No isolated speed comparison is implied.
+The first 720p split capture accounts for both high values in that column. It stays in the sample. The checker always draws split before fused. Each frame has different geometry, so these five pairs cannot isolate a general speedup.
+
+| Frame 144 at 1280 × 720 | Split | Fused |
+| --- | ---: | ---: |
+| CPU, isolated | 161.233 ms | 114.463 ms |
+| Software Vulkan, isolated | 178.152 ms | 168.436 ms |
+| CPU, earlier loaded run | 185.350 ms | 165.919 ms |
+| Software Vulkan, earlier loaded run | 612.339 ms | 734.312 ms |
+
+The earlier correctness run shared one CPU at low priority with other jobs. CPU time includes preflight. Device time includes the queue and readback copy and excludes host preflight, upload and the CPU read of the mapped bytes. Both exclude game mesh construction and PNG writing. These are offline captures.
 
 Selected fields from the standalone check follow.
 
