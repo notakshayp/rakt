@@ -8,7 +8,9 @@ Rakt is an open-source 3D game engine written in [Blood](https://github.com/anom
 
 **[Watch the showreel](https://rakt-engine.notakshayp554218.chatgpt.site/)** · [Demos](https://rakt-engine.notakshayp554218.chatgpt.site/#demos) · [Capabilities](https://rakt-engine.notakshayp554218.chatgpt.site/#engine) · [Engine status](https://rakt-engine.notakshayp554218.chatgpt.site/progress/) · [MIT](LICENSE)
 
-[![Last Light, a rescue buoy and a lighthouse at sunset](docs/evidence/signal-0.png)](https://rakt-engine.notakshayp554218.chatgpt.site/)
+[![Last Light, a rescue buoy and a lighthouse at sunset](docs/evidence/signal-0.png)](https://github.com/notakshayp/rakt/raw/main/docs/evidence/last-light.mp4)
+
+**Last Light** · [Sunset with sound](https://github.com/notakshayp/rakt/raw/main/docs/evidence/last-light.mp4) · [Night with sound](https://github.com/notakshayp/rakt/raw/main/docs/evidence/last-light-night.mp4)
 
 **Pre-alpha.** Last Light runs on Metal on Apple Silicon. Linux x86-64 supports headless replay and [Vulkan checks](docs/linux-vulkan.md). The [report](https://rakt-engine.notakshayp554218.chatgpt.site/progress/) labels hardware captures, offline renders and work still in testing.
 
