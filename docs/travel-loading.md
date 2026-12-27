@@ -98,6 +98,18 @@ Each trace row contains a `phase` object. These five consecutive wall-clock span
 | `publish_ns` | Move payloads into the atlas, refill the queue and check the budgets. |
 | `sample_ns` | Probe all 128 terrain tiles, append the tick and finish the heap sample. |
 
+When publication is slow, read three intervals inside `publish_ns`.
+`atlas_ns` covers collecting the uploads, checking and moving their payloads
+and recording their first visible tick. `refill_ns` covers the second queue
+dispatch. `audit_ns` covers reconciling residency and checking the in-flight
+byte limit. Two extra clock reads separate the intervals. Both stay inside
+publication and the complete update still has a 500,000 ns limit.
+
+The benchmark verifies that these intervals add up to `publish_ns` on every
+tick and independently checks the peaks `worst_atlas_ns`, `worst_refill_ns`
+and `worst_audit_ns`. The three peaks need not occur together. To diagnose
+an individual wait, read its trace row instead of adding the peaks.
+
 The sampling span includes two shorter intervals. The first,
 `probe_ns`, ends when the game has read one moving texel from every
 page. The second, `trace_ns`, covers checking the detail count, appending
@@ -110,7 +122,15 @@ The two maxima can occur on different ticks.
 
 In each row `asks` counts newly requested pages and `received` counts accepted replies. The suite reconciles these with the detailed tile count, checks the sixteen request lanes and eight active job slots and verifies that the per-tick `allocations` and `heap_bytes` add up to the reported totals. Each active page reserves exactly 1 MiB of output plus a compressed input shorter than 1 MiB. After refilling the queue, a nonempty backlog with zero reserved bytes is invalid. For ticks drawing only the preview, the suite independently samples the on-disk `coarse.bin` in travel order. The game checks all ticks, including those with mixed detail. An untimed proof still records requests, receipts and heap traffic. It sets every duration to zero.
 
-The planner reserves one sorting slot per asset on open. The game calls `update_into` and `uploads_into` with lists reserved for sixteen entries each. Accepted payloads move into the atlas before the list is cleared for the next tick. The game also reserves 2,048 snapshots and 2,048 update durations at setup. The earlier check used 433 Blood allocations totalling 1,541,481 bytes on the caller. Recording two extra spans and a buffer copy count takes another 24 bytes per snapshot, or 49,152 bytes at setup. The revised proof and gallery each recorded 433 caller allocations totalling 1,590,633 bytes at setup and zero allocations or buffer copies in the updates. These counters exclude worker heaps, the runtime and the later JSON encoding, reference checks and image generation.
+The planner reserves one sorting slot per asset on open. The game calls `update_into` and `uploads_into` with lists reserved for sixteen entries each. Accepted payloads move into the atlas before the list is cleared for the next tick. The game also reserves 2,048 snapshots and 2,048 update durations at setup. The earlier check used 433 Blood allocations totalling 1,541,481 bytes on the caller. Recording the two sampling spans and a buffer copy count added 24 bytes per snapshot, or 49,152 bytes at setup. That proof and gallery each recorded 433 caller allocations totalling 1,590,633 bytes at setup and zero allocations or buffer copies in the updates.
+
+The three publication intervals use another 24 bytes per snapshot. An
+untimed release proof recorded 433 setup allocations totalling 1,639,785
+bytes. It verified 93,184 terrain probes over 728 ticks, reproduced the
+same atlas and recorded zero caller allocations or managed buffer copies
+during updates. Tick counts vary with worker scheduling. These counters
+exclude worker heaps, the runtime and the later JSON encoding, reference
+checks and image generation.
 
 To inspect slow ticks in a timed run, save the game output and select those rows with the optional `jq` tool.
 
@@ -194,6 +214,37 @@ Twenty slow updates used over 0.5 ms of caller CPU time. The largest span in all
 The diagnostic counted an involuntary switch in eight slow updates and one other update. It saw no voluntary switches or page faults during the updates. A switch alone cannot explain the remaining time. The separate `probe_ns` and `trace_ns` counters above address that ambiguity.
 
 The revised sampler borrows the terrain and preview pages directly from their atlases. It still checks each page length and reads one moving texel per tile on every tick. The [previous sampler with the same counters](https://github.com/notakshayp/rakt/commit/0b703286f2b389fa084e317b863afe0056f4cbd7) and the revised version both recorded zero managed buffer copies in untimed tests. This count alone does not show a speed improvement.
+
+### Six alternating pairs with direct page access
+
+On the same Linux virtual host with four logical CPUs, four workers and
+warm files, six pairs alternated which sampler ran first. Each update
+still sampled all 128 pages. The [direct page version](https://github.com/notakshayp/rakt/commit/78984e0b8a16ea150bc1a74a0026a3d0d9c96540)
+and the previous sampler each met the full update budget in five runs.
+Each run had 17 or 18 ticks, so nearest-rank p95 equals the worst update.
+
+| Pair | Previous ticks | Direct ticks | Previous worst ms | Direct worst ms | Previous over 0.5 ms | Direct over 0.5 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 17 | 17 | 0.0819 | 0.1569 | 0 | 0 |
+| 2 | 18 | 17 | 0.1337 | 4.3252 | 0 | 3 |
+| 3 | 17 | 18 | 4.1767 | 0.2161 | 1 | 0 |
+| 4 | 17 | 18 | 0.1249 | 0.3207 | 0 | 0 |
+| 5 | 17 | 18 | 0.1394 | 0.2654 | 0 | 0 |
+| 6 | 17 | 17 | 0.0977 | 0.1258 | 0 | 0 |
+
+All twelve runs verified the same 128 MiB atlas from 125,958,962 bytes,
+changed 449,903 pixels in the control and met every 60 Hz deadline. They
+took 269.198–287.810 ms including setup at 451.45–479.80 verified MiB/s
+during loading. In-flight bytes peaked at 16,370,983. Each update recorded
+zero caller allocations and zero managed buffer copies.
+
+One of 103 previous updates exceeded the limit. It spent 4,146,472 ns
+publishing. Three of 105 direct updates exceeded the limit, all in pair 2.
+Tick 2 spent 932,164 ns planning. Ticks 10 and 11 spent 2,017,884 and
+4,296,422 ns publishing. The direct sampler's longest terrain probe span
+was 90,247 ns and its longest trace span was 390 ns. The paired runs do
+not establish a speed gain. They predate the extra publication counters,
+so they cannot separate page movement from refill or residency checks.
 
 ## Limits
 
