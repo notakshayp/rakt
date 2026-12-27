@@ -150,6 +150,23 @@ assert rakt.spatial.relief_at(tile,-5.75,10.5,0.75)==0.0
   Zero is a valid height too, so keep a separate loading state if the game
   needs to distinguish missing data from flat ground.
 
+## Limits
+
+These checks cover the eleven CPU entry points for terrain rings and
+height tiles. Games still need to check the returned index list. A valid
+grid can require more than the 128 MiB index cap. Tile construction
+accepts power-of-two sides through 4,096 and 1–13 requested levels. A
+sample checks only the base length and the levels it reads. A broken
+unused level will be detected when a game requests it.
+
+The 2⁵² bound applies in lattice steps, independently on each axis.
+At very large distances double precision can still coalesce nearby
+world positions. A degenerate triangle cannot provide a reliable
+contact, so `ring_surface` skips it and can return `.None`. The engine
+checks callback results, but a fault inside game code remains the
+game's responsibility. The examples use CPU rendering on Linux. No
+MacBook Air or physical graphics device was measured.
+
 ## Reproduce
 
 At the repository root, run the focused regressions with Blood 0.0.19.
@@ -159,6 +176,11 @@ The shared suite runs 64 separate CPU buffer rounds with seed 213.
 ```sh
 blood test -k 'ground inputs'
 blood test -k 'CPU buffers'
+blood test -k 'relief repeats'
+blood test -k 'rings tile the ground'
+blood test -k 'a moving camera'
+blood test -k 'minimum accepted grid'
+blood test -k 'bad ring policies'
 ```
 
 Build a fresh SDK and run the separate game. The toolchain can place a
@@ -172,6 +194,7 @@ tar -cf - LICENSE engine platform/cocoa.blood platform/device.blood platform/win
 (cd "$root/after" && blood build groundcheck.main --release -o ../ground-after)
 (cd "$root/after" && ../ground-after --untimed)
 (cd "$root/after" && blood run ground.main --release)
+(cd "$root/after" && blood test -k 'ring ground holds')
 ```
 
 `--untimed` checks the whole route without a clock. `--stills` writes
@@ -214,21 +237,52 @@ are finite and nonnegative, so a direct comparison picks the larger
 one. The last level keeps its entire blend for the finish. It contributes
 zero slide to the vertex and the level of detail.
 
+### Finding a vertex without a chain of divisions
+
+A grid with 320 cells across has 321 rows of 321 vertices per level.
+For an ID on this grid, dividing by 321 gives the row across all levels.
+Dividing the same ID by 103,041 gives the level directly. Subtracting
+321 rows per completed level leaves the local row. The remainder of the
+first division gives the column. Both divisions can start from the
+original ID.
+
+The fourth candidate first checks the policy and the full 64-bit ID
+against the exact count. The largest row has 4,097 vertices and its
+square is 16,785,409. Even twelve such levels fit in a 32-bit address.
+An independent test walks all 309,123 Alpine vertices by row and column.
+It calculates both positions, detail level and outer blend from the
+camera and cell spacing, and checks every output bit. It also checks
+the smallest and largest aligned widths. Bad IDs, widths and level
+counts with valid low bits have to fail before conversion.
+The native run passed in one walk. The VM exhausted its per-case limit,
+so the same 309,123 checks now run in three cases of 103,041 addresses.
+All three passed on both backends.
+
+The squared span must be positive and finite. The bits of nonnegative
+double values increase in numeric order, so testing the open interval
+between zero and positive infinity also admits tiny positive squares.
+The test compares the result with the original floating-point
+conditions at four fractions for each of the 2,048 exponent patterns.
+It covers underflow to zero, the smallest positive square and overflow
+to infinity.
+
 ## Compare two revisions
 
 The [first measured revision](https://github.com/notakshayp/rakt/commit/e87c290778f427852a2c731b01ef5894e566ad15)
 precedes the film export. The intervening film change only added the
 moving camera and recording path. The [second engine revision](https://github.com/notakshayp/rakt/commit/8b2591de55f9b6b4d1651186eafdc20e64875dba)
-changed vertex addresses and blending. Both measurements use the same
-pre-film game and the same original SDK for the baseline. To reproduce
-either comparison, run from the repository root. Select the engine by
+changed vertex addresses and blending. The [third engine revision](https://github.com/notakshayp/rakt/commit/cc7dc0aa9ca3a34c334c18e367a4f78456f2bb0f)
+uses the checked coordinate bounds in the blend. The fourth candidate
+uses the independent address calculations above. All comparisons use
+the same pre-film game and the same original SDK for the baseline.
+To reproduce them, run from the repository root. Select the engine by
 setting `candidate` below. The old SDK receives only valid queries through
 `--work` or `--measure`. Do not send it the broken inputs.
 
 ```sh
 base=6c8b7b262226f14d2026d1954a8729a05bb52efe
 client=e87c290778f427852a2c731b01ef5894e566ad15
-candidate=8b2591de55f9b6b4d1651186eafdc20e64875dba
+candidate=$(git rev-parse HEAD)
 root="$(mktemp -d)"
 for side in before after
 do
@@ -248,8 +302,10 @@ done
 (cd "$root" && ./ground-pairs --measure)
 ```
 
-For the first measurement use `candidate="$client"`. In each case keep
-the same Blood version, machine, core and release mode for both builds.
+For the first measurement use `candidate="$client"`. For the second use
+`candidate=8b2591de55f9b6b4d1651186eafdc20e64875dba`. The third used
+`candidate=cc7dc0aa9ca3a34c334c18e367a4f78456f2bb0f`. Keep the same Blood
+version, machine, core and release mode for both builds.
 
 The first comparison requires matching checksums and zero heap use.
 The second records timings on the same machine after a warm-up batch.
@@ -302,3 +358,20 @@ favoured the original vertex routine. Height lookup and contact queries
 used 47.32% and 31.55% less time at the median. All three checksums and
 both images repeated exactly. MacBook Air and physical device results
 remain open.
+
+The [third twelve pairs](evidence/ground-finite.json) use the checked
+finite camera range and exact integer interval test at
+[cc7dc0a](https://github.com/notakshayp/rakt/commit/cc7dc0aa9ca3a34c334c18e367a4f78456f2bb0f).
+The client, baseline, alternating order and acceptance rule are unchanged.
+
+| Valid loop | Third ratio | Median ratio | Tenth ratio | Under 1% overhead |
+| --- | ---: | ---: | ---: | --- |
+| `ring_vertex` | 1.0161 | 1.0291 | 1.0355 | No |
+| `relief_at` | 0.5454 | 0.6058 | 0.6868 | Yes |
+| `ring_surface` | 0.4514 | 0.4773 | 0.4984 | Yes |
+
+Vertex placement still missed the budget. Its median was 2.91% slower
+and eleven of twelve pairs took longer. The old batch median in pair
+eleven rose to 1,103,193 ns. That pair remains in the results. Height
+lookup took 39.42% less time and surface contact took 52.27% less at the
+median. The workload checksums and both full images were unchanged.
