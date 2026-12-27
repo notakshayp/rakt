@@ -69,6 +69,21 @@ They exclude native presentation, OS event delivery and hardware latency.
 The `synthetic` flag is always true for this benchmark. The notification
 count describes queued feedback requests.
 
+### Cancel a pending Select key change
+
+In the SDK export, run `blood run beacon.audit --release`. The
+`rebind` cases focus **Select key**, hold keyboard Return, then use
+gamepad Back or Next to move to Start. After Return releases, pressing
+Return again must start the session.
+
+On native Linux x86-64 the baseline at [`ab7bf0f`](https://github.com/notakshayp/rakt/commit/ab7bf0f8017503b1b13298c065253f3728c57d00)
+with the updated audit exited 1. Both cases reported
+`{"pending":true,"key":49,"started":false}`, so the change to Space
+survived leaving the setting. With the fix both cases report
+`{"pending":false,"key":36,"started":true}` and the audit exits 0.
+A deliberate rebind commits when the last Confirm source releases.
+The audit uses synthetic events and can run headless.
+
 ## Try native controls on Apple silicon
 
 After the same export, build the [Mac entry](../examples/consumer/beacon/native.blood)
