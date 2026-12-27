@@ -2,6 +2,7 @@ namespace metal
 
 /// What the shared Mac calls of the kit do not have.
 pub extern service More {
+    fn instances(e:u64,sel:u64,kind:u64,first:u64,count:u64,copies:u64,base:u64) = "objc_msgSend"
     fn dispatch(e:u64,sel:u64,mut groups:rakt.mac.MetalTriple,mut local:rakt.mac.MetalTriple) = "objc_msgSend"
     /// Both pass the length of the slice as the number of bytes.
     fn write(at:u64,data:[u8]) = "memcpy"
@@ -94,13 +95,14 @@ pub fn wait(move b:Batch) -> Option<u64> needs { rakt.mac.Cocoa } {
 
 /// Triangles for an eye or a light. `draw` leaves in a list how deep they lie,
 /// or which they are.
-pub struct Painter { plain:u64, numbered:u64, overlay:u64, order:u64 }
+pub struct Painter { plain:u64, numbered:u64, overlay:u64, order:u64, instanced:bool }
 /// A picture to draw into, with its depth. Without numbers only depth is kept.
 pub struct Canvas { numbers:u64, front:u64, deep:u64, pub wide:u64, pub tall:u64 }
 priv fn function(library:u64,name:str) -> u64 needs { rakt.mac.Cocoa } { let t = rakt.mac.native_text(name); let f = rakt.mac.Cocoa.one(library,sel(c"newFunctionWithName:"),t); rakt.mac.drop_object(t); f }
 /// `corner` and `face` are functions of the text. Colors are 32-bit numbers and
-/// depth is a float.
-pub fn painter(d:Device,text:str,corner:str,face:str,layers:bool = false) -> Result<Painter,str> needs { rakt.mac.Cocoa, More } {
+/// depth is a float. With instancing, vertex buffer 3 holds a list of
+/// instance numbers indexed by the vertex function's `instance_id`.
+pub fn painter(d:Device,text:str,corner:str,face:str,layers:bool = false,instanced:bool = false) -> Result<Painter,str> needs { rakt.mac.Cocoa, More } {
     let code = rakt.mac.native_text(text)
     let library = rakt.mac.Cocoa.three(d.handle,sel(c"newLibraryWithSource:options:error:"),code,0,0)
     rakt.mac.drop_object(code)
@@ -137,7 +139,7 @@ pub fn painter(d:Device,text:str,corner:str,face:str,layers:bool = false) -> Res
     let order = rakt.mac.Cocoa.one(d.handle,sel(c"newDepthStencilStateWithDescriptor:"),q)
     rakt.mac.drop_object(q)
     if made[0] == 0 || made[1] == 0 || (layers && made[2] == 0) || order == 0 { return .Err("drawing has no pipeline") }
-    .Ok(.{plain:made[0],numbered:made[1],overlay:made[2],order:order})
+    .Ok(.{plain:made[0],numbered:made[1],overlay:made[2],order:order,instanced:instanced})
 }
 pub fn drop_painter(move p:Painter) needs { rakt.mac.Cocoa } { rakt.mac.drop_object(p.plain); rakt.mac.drop_object(p.numbered); if p.overlay != 0 { rakt.mac.drop_object(p.overlay) }; rakt.mac.drop_object(p.order) }
 priv fn image(d:Device,format:u64,wide:u64,tall:u64) -> u64 needs { rakt.mac.Cocoa } {
@@ -174,6 +176,7 @@ pub fn draw(mut b:Batch,p:Painter,c:Canvas,lists:[u64;2],view:[u8],parts:[(u64,u
 pub fn draw_layers(mut b:Batch,p:Painter,c:Canvas,lists:[u64;2],view:[u8],parts:[(u64,u64,u64)],to:Buffer,at:u64,overlay:[(u64,u64,u64)]) -> bool needs { rakt.mac.Cocoa, More } {
     seal(mut b)
     let layers = if c.front == 0 { 1u64 } else { 2 }
+    if p.instanced && (parts.len() > 1024 || overlay.len() > 1024) { return false }
     if (c.front != 0 && p.overlay == 0) || (c.front == 0 && !overlay.is_empty()) { return false }
     if (at+c.wide*c.tall*layers)*4 > to.size || view.is_empty() || view.len() > 4096 { return false }
     let q = rakt.mac.Cocoa.send(rakt.mac.Cocoa.cls(c"MTLRenderPassDescriptor"),sel(c"renderPassDescriptor"))
@@ -199,10 +202,30 @@ pub fn draw_layers(mut b:Batch,p:Painter,c:Canvas,lists:[u64;2],view:[u8],parts:
     for j in 0..layers {
         if j > 0 { let _ = rakt.mac.Cocoa.one(e,sel(c"setRenderPipelineState:"),p.overlay) }
         let faces = if j == 0 { parts } else { overlay }
-        for f in faces {
-            let n = [(f.2&255).to_u8(),((f.2>>8)&255).to_u8(),0,0]
-            let _ = rakt.mac.Cocoa.upload(e,sel(c"setVertexBytes:length:atIndex:"),n,3)
-            let _ = rakt.mac.Cocoa.three(e,sel(c"drawPrimitives:vertexStart:vertexCount:"),3,f.0,f.1)
+        if faces.is_empty() { continue }
+        let put = sel(c"setVertexBytes:length:atIndex:")
+        if p.instanced {
+            // Upload the mapping once and issue one draw per consecutive
+            // mesh run. Keep the original order for equal-depth fragments.
+            let ids = std.bytes.Bytes.with_capacity(faces.len()*4)
+            for f in faces { ids.push_u32_le(f.2.to_u32()) }
+            let _ = rakt.mac.Cocoa.upload(e,put,ids.view_of(),3)
+            let draw = sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:")
+            let i = 0u64
+            while i < faces.len() {
+                let f = faces[i]
+                let end = i+1
+                while end < faces.len() && faces[end].0 == f.0 && faces[end].1 == f.1 { end += 1 }
+                More.instances(e,draw,3,f.0,f.1,end-i,i)
+                i = end
+            }
+        } else {
+            let draw = sel(c"drawPrimitives:vertexStart:vertexCount:")
+            for f in faces {
+                let n = [(f.2&255).to_u8(),((f.2>>8)&255).to_u8(),0,0]
+                let _ = rakt.mac.Cocoa.upload(e,put,n,3)
+                let _ = rakt.mac.Cocoa.three(e,draw,3,f.0,f.1)
+            }
         }
     }
     let _ = rakt.mac.Cocoa.send(e,sel(c"endEncoding"))
