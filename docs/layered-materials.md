@@ -118,22 +118,24 @@ The probe also compares 512 eye directions with the same incident light. After e
 
 ## CPU cost and budget check
 
-MacBook Air measurements are pending. These are the isolated single-threaded results for [8dbc05f](https://github.com/notakshayp/rakt/commit/8dbc05f2262fbe74fc8f7ee3cffdcee003b5e4a7) on Linux x86-64, AMD EPYC 9V45 virtual machine, 16 GiB RAM and a four-core quota. Run `./finish-check` without arguments in the release build above.
+MacBook Air measurements are pending. These isolated single-threaded runs used a Linux x86-64 AMD EPYC 9V45 virtual machine with 16 GiB RAM and a four-core quota. Run `./finish-check` without arguments in the release build above.
 
-| 512 samples | CPU p50 ns | CPU p95 ns |
-| --- | ---: | ---: |
-| Existing plain shade | 27,152 | 69,646 |
-| Base finish | 42,043 | 79,210 |
-| Clear coat | 43,376 | 56,326 |
-| Sheen | 42,374 | 44,237 |
-| Brushed highlight | 50,006 | 62,324 |
-| Thin sheet | 42,184 | 53,010 |
-| Solid slab | 55,424 | 69,385 |
-| Flakes | 43,516 | 63,967 |
-| Glow | 41,963 | 66,241 |
-| Two overlays | 149,347 | 238,282 |
+The earlier isolated release [8dbc05f](https://github.com/notakshayp/rakt/commit/8dbc05f2262fbe74fc8f7ee3cffdcee003b5e4a7) and the current [7fe7e48](https://github.com/notakshayp/rakt/commit/7fe7e48dd675d771556e9203b9cbf86e94392389) repeated the same 20 error measurements, ten feature totals and scene-linear digest. All ten cases recorded zero allocations and managed buffer copies.
 
-- Keep plain draws on the existing path. Its code and callers are unchanged, with zero extra branches, samples or allocations. Opting into the new base finish took about 55% longer at the median. The two-overlay stack took 5.5 times the plain median. The upper percentiles vary enough that subtracting them would give unreliable individual feature costs.
+| 512 samples | Earlier p50 ns | Earlier p95 ns | Current p50 ns | Current p95 ns |
+| --- | ---: | ---: | ---: | ---: |
+| Existing plain shade | 27,152 | 69,646 | 30,717 | 66,050 |
+| Base finish | 42,043 | 79,210 | 42,425 | 53,791 |
+| Clear coat | 43,376 | 56,326 | 44,087 | 58,869 |
+| Sheen | 42,374 | 44,237 | 43,095 | 75,624 |
+| Brushed highlight | 50,006 | 62,324 | 50,267 | 72,249 |
+| Thin sheet | 42,184 | 53,010 | 42,875 | 61,684 |
+| Solid slab | 55,424 | 69,385 | 56,126 | 86,431 |
+| Flakes | 43,516 | 63,967 | 44,358 | 65,799 |
+| Glow | 41,963 | 66,241 | 42,674 | 84,277 |
+| Two overlays | 149,347 | 238,282 | 150,858 | 232,082 |
+
+- The physical base took 38% longer than the existing plain shade at the current median. Two overlays took 4.91 times as long. The earlier ratios were 55% more and 5.5 times as long. These are whole-case observations. Compare the two routes for plain draws on identical inputs below.
 - All 20 samples stayed below the 0.02 error budget. The worst mean error was 0.00160429. Every studio-off control exceeded 0.137. The largest white response was 0.987716. The timed run repeated the untimed digest.
 - The tests accepted the exact Economy, Air and Studio limits and rejected an extra layer or read at each level. The most expensive example uses the Air allowance of two overlays. Sampling actual texture files is outside these timings.
 
@@ -148,6 +150,21 @@ All 98,304 measured RGB components must match at the bit level. The consumer als
 With clocks off, the Linux release build matched every channel. Both BLAKE3 digests were `30c7fc5be4c699814d59fbc52f1a7c6ab8a59ef31c6dbd0f6603f93882d5c1a0`. The bit flip was detected and the physical control changed all 512 views. Selection and shading recorded zero heap allocations, heap bytes and managed buffer copies. The 20 swatch errors, 13,722,800 paths, ten feature totals and watch stills repeated the earlier results exactly.
 
 The shared check also reads and decodes the exported comparison image with a 1 MiB file limit. Every tile in both groups of 20 must contain the 812 covered pixels in the expected positions on the opaque studio background.
+
+Five isolated `./finish-check plain` runs and the plain section of a sixth full run used a single pinned CPU. Each entry gives p50, p95 and maximum wall time in nanoseconds per 512 draws. Selection happens once when preparing the draws. Reuse the selected samples to avoid repeating this work.
+
+| Run | Selection | Direct shader | Selected shader |
+| --- | ---: | ---: | ---: |
+| 1 | 5,448 / 5,688 / 6,840 | 27,091 / 52,610 / 125,991 | 27,091 / 29,235 / 118,770 |
+| 2 | 5,328 / 5,378 / 8,343 | 27,111 / 48,503 / 83,918 | 27,091 / 29,505 / 48,183 |
+| 3 | 5,398 / 5,919 / 100,563 | 27,271 / 52,550 / 106,702 | 27,262 / 51,818 / 79,380 |
+| 4 | 5,348 / 6,540 / 27,121 | 27,101 / 29,244 / 42,064 | 27,101 / 28,904 / 53,511 |
+| 5 | 5,438 / 5,519 / 8,263 | 27,682 / 54,763 / 83,226 | 27,652 / 29,876 / 49,625 |
+| Full | 5,338 / 8,263 / 58,519 | 27,191 / 28,793 / 42,785 | 27,182 / 27,272 / 116,927 |
+
+All 384 measured pairs alternated order as expected. In each process, the selected median was within 30 ns of the direct median, a difference of at most 0.11%. All six cleared the 5% slowdown check. The slowest individual batches took 100,563 ns to select, 125,991 ns to shade directly and 118,770 ns to shade after selection. The variation in individual durations does not establish a speedup.
+
+Each process matched 98,304 channels exactly, detected the one-bit error and distinguished the physical control on all 512 views. Selection and shading both had zero heap allocations, heap bytes and managed buffer copies.
 
 ## Watch the second hand
 
