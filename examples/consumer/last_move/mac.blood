@@ -1,7 +1,27 @@
 namespace last_move
 
 /// The same game on a Mac, with Metal. The frames come from `plan`.
-priv struct Bench { d:metal.Device, lists:Vec<metal.Buffer>, pipelines:Vec<u64>, kernels:Vec<rakt.shade.Kernel> }
+priv struct Bench { d:metal.Device, lists:Vec<metal.Buffer>, pipelines:Vec<u64>, kernels:Vec<rakt.shade.Kernel>, painter:metal.Painter, eyes:Vec<metal.Canvas>, light:metal.Canvas, sun:metal.Canvas }
+priv const MAC_DRAW:str = "#include <metal_stdlib>
+using namespace metal;
+struct Eye { float4 x, y, z, deep; };
+struct Seen { float4 place [[position]]; uint face [[flat]]; };
+static float3 of(const device float* a, uint i) { return float3(a[i],a[i+1],a[i+2]); }
+vertex Seen corner(uint n [[vertex_id]], const device float* tris [[buffer(0)]], const device float* things [[buffer(1)]], constant Eye& u [[buffer(2)]], constant uint& thing [[buffer(3)]]) {
+    uint t = n/3, k = n%3, q = thing*24;
+    float3 p = of(tris,t*9);
+    if (k > 0) p += of(tris,t*9+k*3);
+    p /= length(of(things,q));
+    p = float3(dot(of(things,q+12),p),dot(of(things,q+15),p),dot(of(things,q+18),p))+of(things,q+21);
+    float z = dot(u.z.xyz,p)+u.z.w;
+    Seen o;
+    // Rows grow along y in the picture, which is down here.
+    o.place = float4(dot(u.x.xyz,p)+u.x.w,-(dot(u.y.xyz,p)+u.y.w),u.deep.x*z+u.deep.y,u.deep.z*z+u.deep.w);
+    o.face = t+1+(thing<<24);
+    return o;
+}
+fragment uint face(Seen s [[stage_in]]) { return s.face; }
+"
 priv fn bytes_of(v:[f64]) -> Vec<u8> { let b:Vec<u8> = Vec.with_capacity(v.len()*4); for x in v { let q = std.f32.to_bits(x.to_f32()); for s in [0u8,8,16,24] { b.push(((q>>s)&255).to_u8()) } }; b }
 priv fn bytes_from(v:[u32]) -> Vec<u8> { let b:Vec<u8> = Vec.with_capacity(v.len()*4); for q in v { for s in [0u8,8,16,24] { b.push(((q>>s)&255).to_u8()) } }; b }
 priv fn mac_bench(r:rakt.paths.Rows) -> Result<Bench,str> needs { rakt.mac.Cocoa, metal.More } {
@@ -14,38 +34,53 @@ priv fn mac_bench(r:rakt.paths.Rows) -> Result<Bench,str> needs { rakt.mac.Cocoa
     let ok = metal.put(lists[0],0,bytes_of(r.boxes.view_of()).view_of()) && metal.put(lists[1],0,bytes_from(r.kids.view_of()).view_of()) && metal.put(lists[2],0,bytes_of(r.tris.view_of()).view_of()) && metal.put(lists[3],0,bytes_from(r.faces.view_of()).view_of()) &&
         metal.put(lists[4],0,bytes_of(r.looks.view_of()).view_of()) && metal.put(lists[5],0,bytes_of(r.stuff.view_of()).view_of()) && metal.put(lists[6],0,bytes_from(r.texels.view_of()).view_of())
     if !ok { return .Err("the scene does not fit") }
-    .Ok(.{d:move d,lists:move lists,pipelines:move pipelines,kernels:move ks})
+    let p = match metal.painter(d,MAC_DRAW,"corner","face") { .Ok(x) => move x, .Err(e) => { return .Err(move e) } }
+    let eyes:Vec<metal.Canvas> = []
+    for z in SIZES { eyes.push(metal.canvas(d,z.0,z.1,true) ?? return .Err("a picture")) }
+    let light = metal.canvas(d,768,768,false) ?? return .Err("a light")
+    let sun = metal.canvas(d,2048,2048,false) ?? return .Err("the sun")
+    .Ok(.{d:move d,lists:move lists,pipelines:move pipelines,kernels:move ks,painter:move p,eyes:move eyes,light:move light,sun:move sun})
 }
-/// Everything of one frame. Light is timed by itself, the rest follows in a
-/// batch of its own.
+/// Everything of one frame, in one batch for the device.
 priv fn mac_frame(mut s:Bench,mut w:metal.Window,mut q:Session,list:[Order]) -> Result<bool,str> needs { rakt.mac.Cocoa, metal.More } {
-    for o in list { match o { .Floats {to:t,v:v} => { if !metal.put(s.lists[t],0,bytes_of(v.view_of()).view_of()) { return .Err("list") } }, .Words {to:t,v:v} => { if !metal.put(s.lists[t],0,bytes_from(v.view_of()).view_of()) { return .Err("list") } }, _ => {} } }
+    for o in list { match o {
+        .Floats {to:t,at:n,v:v} => { if !metal.put(s.lists[t],n*4,bytes_of(v.view_of()).view_of()) { return .Err("list") } }
+        .Words {to:t,v:v} => { if !metal.put(s.lists[t],0,bytes_from(v.view_of()).view_of()) { return .Err("list") } }
+        _ => {}
+    } }
     let shown = false
-    let traced = 0u64
-    for part in 0u64..2 {
-        let b = metal.batch(s.d) ?? return .Err("batch")
-        let any = false
-        for o in list { match o {
-            .Run {kernel:k,lists:l,numbers:v,count:c} => {
-                if (k == TRACE) != (part == 0) { continue }
-                let raw = rakt.shade.pack(s.kernels[k],v.view_of()) ?? return .Err("numbers")
-                let ids:Vec<u64> = []
-                for i in l { ids.push(metal.id(s.lists[i])) }
-                let (across,down) = rakt.shade.spread(s.kernels[k],c) ?? return .Err("spread")
-                if !metal.run(mut b,s.pipelines[k],ids.view_of(),raw.view_of(),across,down,s.kernels[k].group[0]) { return .Err("run") }
-                if k == TRACE { traced += c }
-                any = true
-            }
-            .Show {from:f,wide:a,tall:t} => { if part == 1 { shown = metal.show(mut b,mut w,s.lists[f],a,t) } }
-            _ => {}
-        } }
-        metal.go(mut b)
-        let ns = metal.wait(move b) ?? return .Err("the graphics device stopped")
-        if part == 0 && any { learn(mut q,traced,ns) }
-    }
+    let looked = 0u64
+    let other = false
+    let b = metal.batch(s.d) ?? return .Err("batch")
+    for o in list { match o {
+        .Draw {view:v,parts:p,to:t,at:n,wide:a,tall:_,eye:eye} => {
+            let k = 0u64
+            for z in 0u64..5 { if SIZES[z].0 == a { k = z } }
+            let corners:Vec<(u64,u64,u64)> = []
+            for f in p { corners.push((f.0*3,f.1*3,f.2)) }
+            let lists = [metal.id(s.lists[2]),metal.id(s.lists[7])]
+            let raw = bytes_of(v.view_of())
+            let ok = if eye { metal.draw(mut b,s.painter,s.eyes[k],lists,raw.view_of(),corners.view_of(),s.lists[t],n) } else if a == 2048 { metal.draw(mut b,s.painter,s.sun,lists,raw.view_of(),corners.view_of(),s.lists[t],n) } else { metal.draw(mut b,s.painter,s.light,lists,raw.view_of(),corners.view_of(),s.lists[t],n) }
+            if !ok { return .Err("draw") }
+        }
+        .Run {kernel:k,lists:l,numbers:v,count:c} => {
+            let raw = rakt.shade.pack(s.kernels[k],v.view_of()) ?? return .Err("numbers")
+            let ids:Vec<u64> = []
+            for i in l { ids.push(metal.id(s.lists[i])) }
+            let (across,down) = rakt.shade.spread(s.kernels[k],c) ?? return .Err("spread")
+            if !metal.run(mut b,s.pipelines[k],ids.view_of(),raw.view_of(),across,down,s.kernels[k].group[0]) { return .Err("run") }
+            if k == LOOK { looked = c }
+            if k == TRACE { other = true }
+        }
+        .Show {from:f,wide:a,tall:t} => { shown = metal.show(mut b,mut w,s.lists[f],a,t) }
+        _ => {}
+    } }
+    metal.go(mut b)
+    let ns = metal.wait(move b) ?? return .Err("the graphics device stopped")
+    if looked > 0 && !other && q.frame > 3 { learn(mut q,looked,ns) }
     .Ok(shown)
 }
-priv fn mac_strike(move s:Bench) needs { rakt.mac.Cocoa } { let Bench {d:d,lists:lists,pipelines:pipelines,..} = move s; for p in pipelines { rakt.mac.drop_object(p) }; for b in move lists { metal.drop_buffer(move b) }; metal.shut(move d) }
+priv fn mac_strike(move s:Bench) needs { rakt.mac.Cocoa } { let Bench {d:d,lists:lists,pipelines:pipelines,painter:painter,eyes:eyes,light:light,sun:sun,..} = move s; metal.drop_painter(move painter); for c in move eyes { metal.drop_canvas(move c) }; metal.drop_canvas(move light); metal.drop_canvas(move sun); for p in pipelines { rakt.mac.drop_object(p) }; for b in move lists { metal.drop_buffer(move b) }; metal.shut(move d) }
 /// A piece of piano for the room, played over and over.
 priv fn mood() -> Tape {
     let o = score([],[0.0,0.0,0.0,0.0,0.0,0.0,0.0,900.0],46.0)
@@ -80,8 +115,9 @@ priv fn mac_live(home:str,seconds:u64) -> Result<str,str> needs { rakt.mac.Cocoa
     let r = rakt.paths.rows()
     let m = match study(mut r,home) { .Ok(x) => move x, .Err(e) => { return .Err(move e) } }
     let _ = metal.events(mut w)
-    let places = rakt.paths.places(r)
-    let q = session(move m,move places,60000)
+    thin_out(mut r,mut m)
+    let q = session(move m,rakt.paths.places(r),6000,system_faces())
+    q.menu.open = seconds == 0
     q.blue = 1.0
     // The pointer of the system is faster than one that is drawn.
     q.pointer = 0.0
@@ -96,6 +132,7 @@ priv fn mac_live(home:str,seconds:u64) -> Result<str,str> needs { rakt.mac.Cocoa
     let turning = false
     let last = (0.5f64,0.5f64)
     let shown = 0u64
+    let slept = 0u64
     let trouble = ""
     let nth = 0u64
     let sent = 0u64
@@ -116,19 +153,22 @@ priv fn mac_live(home:str,seconds:u64) -> Result<str,str> needs { rakt.mac.Cocoa
             .Pinch {by:n} => { input.zoom -= n*1.2 }
             .Key {code:c,down:down} => {
                 if !down { continue }
-                if c == 53 { if q.game.held < 64 { input.back = true } else { leave = true } }
+                if c == 53 { if q.game.held < 64 { input.back = true } else { q.menu.open = !q.menu.open; q.menu.begun = true } }
                 if c == 1 { input.seat = true }
                 if c == 45 { input.again = true }
                 if c == 3 { focus_on(mut q.game,input.x,input.y) }
-                if c == 46 { playing = !playing; if music is .Some(x) { if playing { metal.play(x,0.45) } else { metal.hush(x) } } }
+                if c == 35 { q.photo = !q.photo }
+                if c == 46 { q.menu.music = !q.menu.music }
                 for (k,t) in [(19u32,2u8),(20,3),(21,4),(23,5)] { if c == k { input.turns = t } }
             }
         } }
+        if use_menu(mut q,mut input) is .Leave { leave = true }
+        if playing != q.menu.music { playing = q.menu.music; if music is .Some(x) { if playing { metal.play(x,0.45) } else { metal.hush(x) } } }
         if leave { rakt.mac.Cocoa.drain(pool); break }
         let due = (std.sys.Clock.now()-begun)/16666667
         if due > ticks+8 { ticks = due-8 }
         match plan(mut q,input,due-ticks) {
-            .Some(orders) => { match mac_frame(mut s,mut w,mut q,orders.view_of()) { .Ok(x) => { if x { shown += 1 } else { std.sys.Clock.sleep(std.time.millis(12)) } }, .Err(e) => { trouble = move e } } }
+            .Some(orders) => { if orders.is_empty() { slept += 1; std.sys.Clock.sleep(std.time.millis(8)) } else { match mac_frame(mut s,mut w,mut q,orders.view_of()) { .Ok(x) => { if x { shown += 1 } else { std.sys.Clock.sleep(std.time.millis(12)) } }, .Err(e) => { trouble = move e } } } }
             .None => { trouble = "plan" }
         }
         ticks = due
@@ -139,24 +179,24 @@ priv fn mac_live(home:str,seconds:u64) -> Result<str,str> needs { rakt.mac.Cocoa
     }
     if music is .Some(x) { metal.hush(x) }
     for x in move sounds { metal.drop_sound(move x) }
-    let end = "$shown pictures, ${std.f64.round(q.cost*10.0)/10.0} ns of light a pixel, ${std.text.join(q.game.log," ")}, music ${music is .Some(_)}"
+    let end = "$shown pictures, $slept rests, ${SIZES[q.size].0} by ${SIZES[q.size].1}, ${std.f64.round(q.cost*10.0)/10.0} ns a pixel, ${std.text.join(q.game.log," ")}, music ${music is .Some(_)}"
     mac_strike(move s)
     metal.drop_window(move w)
     if trouble != "" { .Err(move trouble) } else { .Ok(move end) }
 }
 @derive(std.Json)
-priv struct MacCheck { ok:bool, device:str, frames:u64, small_wide:u64, small_tall:u64, light_ns:f64, frame_ms_middle:f64, frame_ms_slow:f64, ways:u64, moves:str, dark:u64, reason:str }
+priv struct MacCheck { ok:bool, device:str, frames:u64, small_wide:u64, small_tall:u64, light_ns:f64, frame_ms_middle:f64, frame_ms_slow:f64, start_ms:f64, ways:u64, moves:str, dark:u64, reason:str }
 /// The same without a window: a hand plays two moves, frames are timed, and what
 /// the screen would show is written to a folder.
 priv fn mac_check(home:str,out:str,most:u64) -> MacCheck needs { rakt.mac.Cocoa, metal.More, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let c = MacCheck {ok:false,device:"",frames:0,small_wide:0,small_tall:0,light_ns:0.0,frame_ms_middle:0.0,frame_ms_slow:0.0,ways:0,moves:"",dark:0,reason:""}
+    let c = MacCheck {ok:false,device:"",frames:0,small_wide:0,small_tall:0,light_ns:0.0,frame_ms_middle:0.0,frame_ms_slow:0.0,start_ms:0.0,ways:0,moves:"",dark:0,reason:""}
     let d = metal.open() ?? { c.reason = "no Metal device"; return c }
     c.device = d.name.clone()
     metal.shut(move d)
     let r = rakt.paths.rows()
     let m = match study(mut r,home) { .Ok(x) => move x, .Err(e) => { c.reason = move e; return c } }
-    let places = rakt.paths.places(r)
-    let q = session(move m,move places,LEVEL)
+    thin_out(mut r,mut m)
+    let q = session(move m,rakt.paths.places(r),LEVEL,system_faces())
     let s = match mac_bench(r) { .Ok(x) => move x, .Err(e) => { c.reason = move e; return c } }
     let _ = std.sys.Fs.make_dir_all(out) ?? { c.reason = "folder"; return c }
     let told = game_of(PLAYED) ?? { c.reason = "game"; return c }
@@ -165,6 +205,8 @@ priv fn mac_check(home:str,out:str,most:u64) -> MacCheck needs { rakt.mac.Cocoa,
     let costs:Vec<u64> = []
     let begun = std.sys.Clock.now()
     let saved = 0u64
+    let first_ms = 0.0f64
+    let at = (SCREEN,SIZES[2].0,SIZES[2].1)
     let turned = 0u64
     let first = true
     while c.reason == "" && std.sys.Clock.now()-begun < most*1000000000 {
@@ -177,13 +219,17 @@ priv fn mac_check(home:str,out:str,most:u64) -> MacCheck needs { rakt.mac.Cocoa,
         let i = if turned > 0 && c.frames < turned+48 { let k = if c.frames < turned+24 { 1.0 } else { -1.0 }; Input {x:h.x,y:h.y,turn:0.012*k,zoom:-0.006*k} } else { guide(mut h,q.game,shot) }
         match plan(mut q,i,2) {
             .Some(orders) => {
-                if mac_frame(mut s,mut w,mut q,orders.view_of()) is .Err(e) { c.reason = move e }
-                costs.push(std.sys.Clock.now()-start)
+                if !orders.is_empty() { if mac_frame(mut s,mut w,mut q,orders.view_of()) is .Err(e) { c.reason = move e } }
+                for o in orders { match o { .Show {from:f,wide:a,tall:b} => { at = (f,a,b) }, _ => {} } }
+                if !orders.is_empty() { let ns = std.sys.Clock.now()-start; if c.frames == 0 { first_ms = ns.to_f64()/1000000.0 } else { costs.push(ns) } }
                 c.frames += 1
-                let rest = q.game.log.len() >= 4 && q.fade >= 1.0 && q.done >= 64
-                if c.frames == 60 || c.frames == turned+22 || (first && q.good > 0 && q.fade >= 1.0) || rest {
-                    if q.good > 0 { first = false }
-                    for o in orders { match o { .Show {from:f,wide:a,tall:b} => { let (png,dark) = seen(s.lists[f],a,b); c.dark = dark; saved += 1; let _ = keep_file("$out/mac-$saved.png",png) }, _ => {} } }
+                let rest = q.game.log.len() >= 4 && q.resting
+                if c.frames == 60 || c.frames == turned+22 || (first && q.done == ENOUGH) || rest {
+                    if q.done == ENOUGH { first = false }
+                    let (png,dark) = seen(s.lists[at.0],at.1,at.2)
+                    c.dark = dark
+                    saved += 1
+                    let _ = keep_file("$out/mac-$saved.png",png)
                 }
                 if rest { rakt.mac.Cocoa.drain(pool); break }
             }
@@ -193,13 +239,14 @@ priv fn mac_check(home:str,out:str,most:u64) -> MacCheck needs { rakt.mac.Cocoa,
     }
     costs.sort()
     if !costs.is_empty() { c.frame_ms_middle = costs[costs.len()/2].to_f64()/1000000.0; c.frame_ms_slow = costs[costs.len()*95/100].to_f64()/1000000.0 }
-    c.small_wide = SMALL[q.size].0
-    c.small_tall = SMALL[q.size].1
+    c.small_wide = SIZES[q.size].0
+    c.small_tall = SIZES[q.size].1
     c.light_ns = q.cost
     c.ways = q.done
+    c.start_ms = first_ms
     c.moves = std.text.join(q.game.log," ")
     mac_strike(move s)
-    c.ok = c.reason == "" && c.moves == "e4 Nc6 Nf3 Nf6" && c.dark < 500000 && q.good > 0
+    c.ok = c.reason == "" && c.moves == "e4 Nc6 Nf3 Nf6" && c.dark < 500000 && q.done == ENOUGH
     c
 }
 /// What a list of colors shows, and how many of its pixels are black.
