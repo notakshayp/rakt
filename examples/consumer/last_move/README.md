@@ -59,7 +59,7 @@ app="/Applications/Last Move.app/Contents/MacOS/last-move"
 For another display size append `- WIDTH HEIGHT` to the first command, for example `- 2880 1864`. The dash selects the bundled models. Report the Mac model, chip, display size and the actual output and lighting dimensions.
 
 - `frame_ms_middle` and `frame_ms_slow` are the median and 95th percentile of timed frames after startup. `turn_ms_slow`, `move_ms_slow` and `think_ms_slow` cover each activity. A frame taking at least 16.6 ms counts as a miss. `worst_ms` includes the longest timed frame.
-- The windowless check measures planning through Metal completion. PNG writing and the separate per-step replays in `parts` happen outside those samples. `gpu_ms_middle` and `gpu_ms_slow` come from Metal’s batch timestamps. The window trial includes event handling and presentation submission. Neither measures the time a pixel reaches the panel.
+- The windowless check measures planning through Metal completion. PNG writing and the separate per-step replays in `parts` happen outside those samples. `gpu_ms_middle` and `gpu_ms_slow` come from Metal’s batch timestamps. The window trial measures event handling through presentation submission and batch completion. `interval_ms_slow` measures the 95th percentile between consecutive completed window frames, including pacing and excluding idle stretches. Neither measures the time a pixel reaches the panel.
 - `wide` and `tall` give the output dimensions. `small_wide` and `small_tall` give the last lighting grid. Review a turning frame as well as the final position. A successful game check verifies the moves and final frame. It does not guarantee a frame rate.
 
 On Windows the installed executable accepts `try 600 PATH_TO_PNG`. This opens and resizes the game window, sends two clicks, and saves the resulting frame and a text report. On Linux these commands produce matched seated and close views, including a turning frame and the menu.
@@ -69,7 +69,7 @@ On Windows the installed executable accepts `try 600 PATH_TO_PNG`. This opens an
 ./play stills models 1 14 12 70 34 45 strict 2560 1664
 ```
 
-Each run writes to `last-move`. Save the first set before running the second. Omit the final dimensions for the original capture size.
+Each run writes to `last-move`. Save the first set before running the second. Omit the final dimensions for the original capture size. For a sharpness check, append `hold` after the dimensions. This keeps the exact angle of `still-5.png` through the end of the run, saving the settled `still-99.png` in place of the menu. Compare those two images at 100% zoom.
 
 ## Build it yourself
 
