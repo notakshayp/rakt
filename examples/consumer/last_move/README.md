@@ -19,13 +19,16 @@ You need a Mac with an Apple chip and macOS 15 or later.
 | Back to your seat | S |
 | New game | N |
 | Music on or off | M |
-| Put a piece back, or leave | Esc |
+| Photo mode | P |
+| Put a piece back, or open the menu | Esc |
 
 A pawn that reaches the end becomes a queen. Press 2, 3 or 4 before that move for a knight, a bishop or a castle.
 
 ## What you see
 
-Every picture is calculated by following light through the room, with real reflections, glass and soft shadows. While something moves, the game shows a smaller picture and calms its grain. When all is still it builds up a large one, which gets better for as long as you look.
+The room is drawn as games do it. The graphics chip draws the triangles, with simpler shapes for what is far away. The window, the sun and the candle each have pictures of what they can see, which give soft shadows. Light that has bounced is worked out once at the start and kept fresh as the sun sinks. Glass and metal follow real rays. The sharp picture grows out of several smaller ones, and its size follows from what the device can do in time. When nothing moves the graphics chip rests.
+
+**Photo mode** in the menu follows real light through the whole room instead. It needs a minute or more without moving.
 
 ## Play on Linux
 
@@ -37,6 +40,6 @@ Unpack `Last-Move-linux-x86_64.tar.gz` and start `play.sh`. It needs Vulkan 1.3,
 
 ## Limits
 
-- The opponent plays like a careful beginner.
+- The opponent has three strengths, chosen in the menu. None of them is a master.
 - There is no way yet to save a game, take back a move or play black.
 - Not tried on Windows.
