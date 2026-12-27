@@ -27,7 +27,7 @@ The first lap's collision sequence must include hits and misses, agree across tr
 
 ## Evidence
 
-The [suite](../bench/survey_device.blood) writes a revision-specific `manifest.json`, the six summary records in `report.json` and the `survey` directory. Each `pass-N.json` contains three parallel arrays. Index them by attempt with frame starting at one and tick at zero.
+The [suite](../bench/survey_device.blood) writes a revision-specific `manifest.json`, the six summary records in `report.json` and the `survey` directory. Each `pass-N.json` contains the trial clock origin `begin_us` and three parallel arrays. Index them by attempt with frame starting at one and tick at zero. After copying the evidence, the suite recalculates each summary and display series from the saved attempts. A missing file or deadline count, or a disagreement with the recorded frames, disqualifies the profile.
 
 - **observations** includes acquisition, submission, completion wait, input, focus, presentation and GPU duration. Submission is host time inside the draw call. It may include acquisition and completion. Never add overlapping counters.
 - **display** includes actual intervals, sample-to-display delay, gaps and cuts. The first frame of each trial begins a new segment. A missing timestamp breaks both adjacent intervals. Input delay starts at the simulated input sample and excludes human and physical display response.

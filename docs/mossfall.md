@@ -51,6 +51,22 @@ The export writes `prism-results/mossfall/pose-<tick>.json` with the camera, inp
 | `owners` | One-based game asset ID |
 | `detail` | Selected tier plus one |
 
+## Check interaction reach
+
+In the exported SDK, run `blood run prism.mossfall_reach --release` to exercise the interaction at the courier. The first press uses the shared gameplay and CPU collision path with a solid collider in front of the courier. The second press removes that collider at the same camera pose. The first press must leave reach, lamp and cue false. With a clear path all three become true. The **Mossfall interaction** benchmark runs the same check. The cue is a gameplay event.
+
+## Check packed geometry uploads
+
+Run `blood run prism.mossfall --release` from a fresh SDK export with Blood 0.0.19. The CPU replay and Metal game use the same upload rule. They submit the lamp at first draw and when its light state changes, and continue to update the meadow, waterfall and courier at each submitted frame. Sparse captures compare the light state against the last submission.
+
+| Native Linux x86-64, 1,080 ticks | [2e2381b](https://github.com/notakshayp/rakt/commit/2e2381b72c94570edd9951fa602c6fca4838a473) | State-based uploads |
+| --- | ---: | ---: |
+| Lamp uploads | 1,080 | 2 |
+| Packed geometry committed by the CPU replay | 81,890,496 B | 80,295,056 B |
+| Peak logical resident geometry | 376,760 B | 376,760 B |
+
+The **Mossfall route** benchmark checks the two lamp uploads and packed geometry total. Both exports produced the same gameplay digest, cue at tick 825, and 49 byte-identical CPU images. All six pose records matched after excluding only `audit.geometry.uploaded_bytes`. The reduction is 1,595,440 packed bytes per route. Device transfer and frame pacing still require the Metal run below.
+
 ## Run the Apple silicon build
 
 The shared device check is `blood run rakt.bench -- --metal`. For manual control, continue in the exported directory on a Mac with a graphical session.

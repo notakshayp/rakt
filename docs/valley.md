@@ -18,9 +18,21 @@ The controller observes three frames of cooldown after a change and requires six
 
 ## CPU pressure at the geometry floor
 
-When no cheaper geometry tier remains, sustained software CPU pressure can lower the raster by one authored tier. The next raster must have fewer pixels. When the controller drops a tier for that reason, it scales the current CPU sample by the pixel ratio as a conservative estimate of the next higher raster's cost. Restoration still requires enough CPU and memory headroom for the configured number of frames.
+When no cheaper geometry tier remains, sustained software CPU pressure can lower the shading level by one authored tier if a smaller raster is still available below it. A shadow or effects step at the same raster stays in the sequence. After a drop to a smaller raster, the controller scales the current CPU sample by the pixel ratio as a conservative estimate of the next higher raster's cost. Restoration still requires enough CPU and memory headroom for the configured number of frames.
 
 In the [exported SDK](entities.md#play-and-inspect), run `blood run prism.software_pixel_route --release`. This test supplies costs to the real controller. The full raster has a 40 ms load during the first 24 frames. The 480 × 270 raster takes 20 ms in the same phase. The later light phase uses 8 ms at 480 × 270. The test expects three late frames, a downshift at tick 2, 21 heavy frames at the smaller raster and a return to 640 × 360 at tick 26. Geometry stays at its authored setting. Find the control under **Software pixel fallback** in the shared report. These input times are a workload model. The software rendering timings below come from actual Valley draws.
+
+Use `blood run prism.software_pixel_ladder --release` in the same export to test three shading tiers. The first two use 640 × 360 with different shadow and effects budgets. The third uses 480 × 270. Compare the same fixture using the engine from [ab7bf0f](https://github.com/notakshayp/rakt/commit/ab7bf0f8017503b1b13298c065253f3728c57d00). Copy only `prism/quality.blood` into that baseline export before running the command.
+
+| Native Linux run of the 32-frame load model | Baseline | With the ordered ladder |
+| --- | ---: | ---: |
+| Late frames | 24 | 8 |
+| Heavy frames at 480 × 270 | 0 | 16 |
+| Frames reported at the limit | 24 | 0 |
+| Automatic shading levels selected | None | 1, 2, 1, 0 |
+| Decision ticks | None | 2, 7, 26, 31 |
+
+The baseline exits 1 because it stays at the first level. The fixed run exits 0. A second control offers only the two equal-resolution tiers and keeps reporting the floor during the 24 heavy frames on both revisions. The **Software shading ladder** row checks these decisions. Both controls use supplied frame costs.
 
 ## Observed timing
 
