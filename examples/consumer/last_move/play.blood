@@ -95,16 +95,31 @@ void main() { seen = face; }
 priv const DRAW_NONE:str = "void main() {}
 "
 priv fn fault(e:vulkan.Fault) -> str { "${e.call} ${e.code}" }
+/// Compile once when packaging. A native install only reads the resulting
+/// SPIR-V, so it can run in a read-only directory without a development kit.
+priv fn shaders(folder:str) -> Result<(),str> needs { std.sys.Process, std.sys.Fs } {
+    let _ = std.sys.Fs.make_dir_all(folder) ?? return .Err("shader folder")
+    for k in kernels() {
+        let text = match rakt.shade.write(k,.Glsl) { .Ok(s) => move s, .Err(e) => { return .Err(move e) } }
+        let _ = vulkan.compile(text,"comp","$folder/${k.name}") ?? return .Err("glslang ${k.name}")
+    }
+    for (kind,body,name) in [("vert",DRAW_CORNER,"corner"),("frag",DRAW_FACE,"face"),("frag",DRAW_NONE,"none")] {
+        let _ = vulkan.compile("${DRAW_HEAD}$body",kind,"$folder/$name") ?? return .Err("glslang $name")
+    }
+    .Ok(())
+}
 priv fn stage(r:rakt.paths.Rows,check:bool,output:(u64,u64)) -> Result<Stage,str> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs } {
+    if shaders("last-move") is .Err(e) { return .Err(move e) }
+    stage_from(r,check,output,"last-move",vulkan.window_needs())
+}
+priv fn stage_from(r:rakt.paths.Rows,check:bool,output:(u64,u64),folder:str,extensions:[str]) -> Result<Stage,str> needs { vulkan.Vk, vulkan.Heap, std.sys.Fs } {
     let p = vulkan.pen(1048576) ?? return .Err("memory")
-    let d = match vulkan.open(mut p,"",check,vulkan.window_needs()) { .Ok(x) => x, .Err(e) => { return .Err(fault(e)) } }
-    let _ = std.sys.Fs.make_dir_all("last-move") ?? return .Err("folder")
+    let d = match vulkan.open(mut p,"",check,extensions) { .Ok(x) => x, .Err(e) => { return .Err(fault(e)) } }
     let ks = kernels()
     let modules:Vec<u64> = []
     let pipelines:Vec<u64> = []
     for k in ks {
-        let text = match rakt.shade.write(k,.Glsl) { .Ok(s) => move s, .Err(e) => { return .Err(move e) } }
-        let code = vulkan.compile(text,"comp","last-move/${k.name}") ?? return .Err("glslang")
+        let code = std.sys.Fs.read("$folder/${k.name}.spv") ?? return .Err("missing shader ${k.name}")
         let m = match vulkan.shader(d,mut p,code.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(fault(e)) } }
         modules.push(m)
         pipelines.push(match vulkan.compute(d,mut p,m) { .Ok(x) => x, .Err(e) => { return .Err(fault(e)) } })
@@ -123,8 +138,8 @@ priv fn stage(r:rakt.paths.Rows,check:bool,output:(u64,u64)) -> Result<Stage,str
     let light = match vulkan.image(mut d,mut p,768,768,126) { .Ok(x) => x, .Err(e) => { return .Err(fault(e)) } }
     let sun = match vulkan.image(mut d,mut p,2048,2048,126) { .Ok(x) => x, .Err(e) => { return .Err(fault(e)) } }
     let shaders:Vec<u64> = []
-    for (kind,body,name) in [("vert",DRAW_CORNER,"corner"),("frag",DRAW_FACE,"face"),("frag",DRAW_NONE,"none")] {
-        let code = vulkan.compile("${DRAW_HEAD}$body",kind,"last-move/$name") ?? return .Err("glslang $name")
+    for name in ["corner","face","none"] {
+        let code = std.sys.Fs.read("$folder/$name.spv") ?? return .Err("missing shader $name")
         shaders.push(match vulkan.shader(d,mut p,code.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(fault(e)) } })
     }
     let draws = [0u64,0]
@@ -215,6 +230,46 @@ priv fn strike(move s:Stage) needs { vulkan.Vk, vulkan.Heap } {
     vulkan.shut(move d)
     vulkan.drop_pen(move p)
 }
+/// A desktop reports keys, buttons and the pointer in window pixels.
+priv fn use_events(events:[vulkan.Event],w:vulkan.Window,mut q:Session,mut input:Input,mut turning:bool,mut last:(f64,f64)) -> bool {
+    let open = true
+    for e in events {
+        match e {
+            .Close => { open = false }
+            .Move {x:x,y:y} => {
+                let u = x.to_f64()/std.num.max<u64>(w.wide,1).to_f64()
+                let v = y.to_f64()/std.num.max<u64>(w.tall,1).to_f64()
+                if turning { input.turn += (last.0-u)*3.0; input.tilt += (v-last.1)*2.0 }
+                last = (u,v)
+                input.x = u
+                input.y = v
+            }
+            .Button {which:b,down:d,x:x,y:y} => {
+                if d {
+                    input.x = x.to_f64()/std.num.max<u64>(w.wide,1).to_f64()
+                    input.y = y.to_f64()/std.num.max<u64>(w.tall,1).to_f64()
+                    last = (input.x,input.y)
+                }
+                if b == 1 && d { input.press = true }
+                if b == 3 { turning = d }
+            }
+            .Focus {on:on} => { if !on { turning = false } }
+            .Wheel {steps:n} => { input.zoom -= n.to_f64()*0.08 }
+            .Key {code:c,down:d,again:repeat} => {
+                if !d || repeat { continue }
+                if c == 65307 { if q.game.held < 64 { input.back = true } else { q.menu.open = !q.menu.open; q.menu.begun = true } }
+                else if c == 115 { input.seat = true }
+                else if c == 110 { input.again = true }
+                else if c >= 50 && c <= 53 { input.turns = (c-48).to_u8() }
+                else if c == 102 { focus_on(mut q.game,q.output,input.x,input.y) }
+                else if c == 112 { q.photo = !q.photo }
+                else if c == 109 { q.menu.music = !q.menu.music }
+            }
+            _ => {}
+        }
+    }
+    open
+}
 /// `seconds` makes a check of it: a click on e2 and one on e4 go to the window
 /// as the mouse would send them. It ends when the answer has come and the large
 /// picture is there, or when the time is up. 0 lets it run.
@@ -271,25 +326,8 @@ priv fn live_with_opponent(assets:str,seconds:u64,check:bool,o:Opponent) -> Resu
                 wait_until = ticks+60
             }
         }
-        for e in vulkan.events(mut s.p,mut w) {
-            match e {
-                .Close => { open = false }
-                .Move {x:x,y:y} => {
-                    let u = x.to_f64()/std.num.max<u64>(w.wide,1).to_f64()
-                    let v = y.to_f64()/std.num.max<u64>(w.tall,1).to_f64()
-                    if turning { input.turn += (last.0-u)*3.0; input.tilt += (v-last.1)*2.0 }
-                    last = (u,v)
-                    input.x = u
-                    input.y = v
-                }
-                .Button {which:b,down:d,x:_,y:_} => { if b == 1 && d { input.press = true }; if b == 3 { turning = d } }
-                .Wheel {steps:n} => { input.zoom -= n.to_f64()*0.08 }
-                .Key {code:c,down:d,again:_} => {
-                    if d { if c == 65307 { if q.game.held < 64 { input.back = true } else { q.menu.open = !q.menu.open; q.menu.begun = true } } else if c == 115 { input.seat = true } else if c == 110 { input.again = true } else if c >= 50 && c <= 53 { input.turns = (c-48).to_u8() } else if c == 102 { focus_on(mut q.game,q.output,input.x,input.y) } else if c == 112 { q.photo = !q.photo } }
-                }
-                _ => {}
-            }
-        }
+        let events = vulkan.events(mut s.p,mut w)
+        if !use_events(events.view_of(),w,mut q,mut input,mut turning,mut last) { break }
         if fit_window(mut s,mut q,(w.wide,w.tall)) is .Err(e) { trouble = move e; break }
         poll_opponent(o,mut searching,mut q.game)
         let due = (std.sys.Clock.now()-begun)/16666667
