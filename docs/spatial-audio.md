@@ -135,6 +135,31 @@ room, and it measures replacement order and mixed output. Playback on a
 device and the broader mixing features in [#303](https://github.com/notakshayp/rakt/issues/303)
 remain separate.
 
+## Check simultaneous cue arrivals
+
+Use the same standalone command and copy just the current
+`prism/voice_priority.blood` fixture into an SDK exported from
+[58fb096](https://github.com/notakshayp/rakt/commit/58fb0965c072493595e88a11abfd9e63942d6dbd)
+for the baseline. Read `batches` from the fixture JSON.
+
+Two cues occupy the mixer when cues 3 and 4 arrive at sample 2. Cue 4 has
+the higher priority. Both versions produce a left PCM16 value of 7,240
+at sample 2. In the baseline, placing cue 3 first incorrectly emitted
+both a start and a steal for a cue that contributed zero samples.
+
+| Queue order for sample 2 | Baseline receipts | Current receipts |
+| --- | --- | --- |
+| Lower-priority cue 3 first | Stolen 1, start 3, stolen 3, start 4 | Stolen 1, start 4, rejected 3 |
+| Higher-priority cue 4 first | Stolen 1, start 4, rejected 3 | Stolen 1, start 4, rejected 3 |
+
+When arrivals compete for slots, the mixer processes higher-priority
+arrivals first and preserves queue order for ties. When slots already
+fit all arrivals, start receipts stay in queue order regardless of
+priority. The fixture checks both equal-priority insertion orders and
+the ample-slot case. The five controls also run in the **Spatial mixer**
+benchmark. The command returned 1 on the baseline and 0 after the fix
+on Linux x86-64.
+
 ## Use the public API
 
 1. Build [geometry](../engine/acoustic_paths.blood) from a
@@ -147,7 +172,9 @@ remain separate.
    Pending and active streams share twice the playback slot count. At
    capacity, strictly higher priority steals the lowest active voice.
    Among equal-priority victims the newest start is replaced first.
-   When their starts match, the later queued voice is replaced first.
+   When their starts match, the later queued voice is replaced first. When
+   same-sample arrivals compete for slots, priority determines receipt
+   order and queue order breaks ties.
 3. Ask `writable` for the contiguous logical range to supply. Pass complete
    mono PCM16 frames to `feed`, or give `feed_file` a seekable descriptor
    and validated PCM offset. A late producer skips elapsed source frames.
