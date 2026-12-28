@@ -62,7 +62,7 @@ Each replay confirms position 110 and the gate opening at tick 3,530. The proces
 
 Opt in with `scenario run gate --crash-store DIR` to save the final inputs when the Gate scenario finishes without meeting its goal. The command keeps exit status 1 and the ordinary `goal_timeout` diagnostic. Its `crash_capture` field gives the committed generation or the storage error. Successful scenarios, invalid fixtures and runs without the flag do not write a crash capture.
 
-The report derives the checkpoint and at most 120 inputs from the ordinary scenario tape. Only the typed Gate state and logical inputs go into the local store. Reopen the report via `crash-window recover` in a fresh process. This example handles a normal failed goal. The next example exercises a native runtime trap.
+The supervisor derives the checkpoint and at most 120 inputs from the logical controls acknowledged after completed Gate steps. Only the typed Gate state and logical inputs go into the local store. Reopen the report via `crash-window recover` in a fresh process. This example handles a normal failed goal. The next example exercises a native runtime trap.
 
 ```sh
 mkdir -p out
@@ -77,10 +77,16 @@ blood build rakt.headless -o rakt
     ../../rakt crash-window recover saved
     ../../rakt scenario run gate --crash-store fixtures/gate.json
     printf 'scenario with write refusal exit=%s\n' "$?"
+    printf '%s\n' 'blocked tape directory' > out
+    ../../rakt scenario run gate --record --crash-store recorded
+    printf 'scenario with tape write refusal exit=%s\n' "$?"
+    ../../rakt crash-window recover recorded
 )
 ```
 
 The idle fixture misses the open-gate goal at tick 140. The baseline returned exit 1 and created no store. With capture enabled it still returns exit 1, commits generation 1 and replays 120 inputs from checkpoint 20 to tick 140 at position 32. Supplying the fixture file as the destination refuses the write while preserving the goal diagnostic and exit 1.
+
+The last commands obstruct the optional `--record` tape with a regular file called `out`. The scenario exits 3 and reports `record_error: "write_failed"` alongside `goal_timeout`. Recovery independently replays the same 120 inputs through tick 140 from `recorded`. A successful Gate run with the same tape obstruction reports `record_write_failed` and creates no crash capture.
 
 ## Capture a Gate runtime trap
 

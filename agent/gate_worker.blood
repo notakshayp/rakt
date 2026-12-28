@@ -36,7 +36,7 @@ priv fn gate_worker_error(error:str) -> GateWorkerResult {
 
 /// Own the bounded window outside the process that can trap. A receipt is
 /// emitted only after the ordinary Gate step and tape append have completed.
-pub fn finish_gate_worker(folder:str,out:std.sys.BytesOutput) -> GateWorkerResult needs { std.sys.Fs } {
+pub fn finish_gate_worker(folder:str,out:std.sys.BytesOutput,record_requested:bool) -> GateWorkerResult needs { std.sys.Fs } {
     if out.truncated || out.timed_out || out.spawn is .Some(_) || out.stdout.len() > GATE_WORKER_BYTES {
         return gate_worker_error("gate_worker_io")
     }
@@ -63,17 +63,27 @@ pub fn finish_gate_worker(folder:str,out:std.sys.BytesOutput) -> GateWorkerResul
     }
 
     let .Code {code} = out.status else { return gate_worker_error("gate_worker_protocol") }
-    if code > 1 { return gate_worker_error("gate_worker_protocol") }
+    // Only the opted-in tape write can fail after the worker has a final report.
+    let record_failed = record_requested && code == 3
+    if code > 1 && !record_failed { return gate_worker_error("gate_worker_protocol") }
     let report = raw[at+1..].trim()
     let row = std.json.Value.parse(report) ?? return gate_worker_error("gate_worker_protocol")
-    if (row.get("ok") ?? .Null).as_bool() != .Some(code == 0) { return gate_worker_error("gate_worker_protocol") }
+    let ok = (row.get("ok") ?? .Null).as_bool() ?? return gate_worker_error("gate_worker_protocol")
+    if !record_failed && ok != (code == 0) { return gate_worker_error("gate_worker_protocol") }
+    if record_failed && ok { return gate_worker_error("record_write_failed") }
+    let diagnostic = if record_failed {
+        let .Object {keys,values} = row else { return gate_worker_error("gate_worker_protocol") }
+        let result = std.json.ObjectBuilder {keys:keys.clone(),values:values.clone()}
+        result.push("record_error",.Str {value:"write_failed"})
+        result.finish().encode()
+    } else { report.clone() }
     if (row.get("error") ?? .Null).as_str() == .Some("goal_timeout") {
         if ticks == 0 || (row.get("tick") ?? .Null).as_u64() != .Some(ticks) {
             return gate_worker_error("gate_worker_protocol")
         }
-        return .{code:code,report:record_gate_capture(folder,rakt.courtyard.freeze_gate(recorder),report)}
+        return .{code:code,report:record_gate_capture(folder,rakt.courtyard.freeze_gate(recorder),diagnostic)}
     }
-    .{code:code,report:report.clone()}
+    .{code:code,report:move diagnostic}
 }
 
 /// The fixed worker opens the same Gate scenario as the ordinary CLI.
@@ -84,7 +94,7 @@ pub fn supervise_gate(folder:str,record:bool) -> GateWorkerResult needs { std.sy
     let cmd = std.sys.Command {program:program,args:move args,cwd:".",stdout:.Capture,
         stderr:.Inherit,timeout_ns:10000000000}
     let output = std.sys.run_bytes(cmd,GATE_WORKER_BYTES) ?? return gate_worker_error("gate_worker_io")
-    finish_gate_worker(folder,output)
+    finish_gate_worker(folder,output,record)
 }
 
 test "Gate worker round trips every logical control mask" {
@@ -102,12 +112,18 @@ test "Gate worker round trips every logical control mask" {
 test "Gate worker refuses corrupt or incomplete receipts before publication" {
     provide { std.sys.Fs.Empty } {
         let bad = finish_gate_worker("unused",.{status:.Code(101),
-            stdout:std.bytes.of_str("${GATE_WORKER_HEADER}0?")})
+            stdout:std.bytes.of_str("${GATE_WORKER_HEADER}0?")},false)
         assert bad.code == 3 && bad.report.contains("gate_worker_protocol")
         let incomplete = finish_gate_worker("unused",.{status:.Code(0),
-            stdout:std.bytes.of_str("${GATE_WORKER_HEADER}0")})
+            stdout:std.bytes.of_str("${GATE_WORKER_HEADER}0")},false)
         assert incomplete.code == 3 && incomplete.report.contains("gate_worker_io")
-        let empty = finish_gate_worker("unused",.{status:.Code(101),stdout:std.bytes.of_str(GATE_WORKER_HEADER)})
+        let empty = finish_gate_worker("unused",.{status:.Code(101),stdout:std.bytes.of_str(GATE_WORKER_HEADER)},false)
         assert empty.code == 101 && !empty.report.contains("crash_capture")
+        let unexpected = finish_gate_worker("unused",.{status:.Code(3),
+            stdout:std.bytes.of_str("${GATE_WORKER_HEADER}0\n{\"ok\":true}")},false)
+        assert unexpected.code == 3 && unexpected.report.contains("gate_worker_protocol")
+        let broken_record = finish_gate_worker("unused",.{status:.Code(3),
+            stdout:std.bytes.of_str("${GATE_WORKER_HEADER}0\n{\"ok\":")},true)
+        assert broken_record.code == 3 && broken_record.report.contains("gate_worker_protocol")
     }
 }
