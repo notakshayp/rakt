@@ -1,0 +1,530 @@
+namespace rakt.partition
+
+@derive(Copy,std.Json)
+pub struct Limits {
+    pub pages:u64 = 96
+    pub reads:u64 = 8
+    pub edits:u64 = 4096
+    pub bytes:u64 = 4194304
+}
+
+/// Coordinates in metres, velocity in metres per second. Each player
+/// supplies a stable nonzero identity and a horizontal look direction.
+@derive(Copy)
+pub struct Player {
+    pub id:u64
+    pub x:f64
+    pub z:f64
+    pub vx:f64 = 0.0
+    pub vz:f64 = 0.0
+    pub look_x:f64 = 1.0
+    pub look_z:f64 = 0.0
+    pub lead_s:f64 = 1.0
+    pub radius:u64 = 1
+}
+
+@derive(Copy,Eq,std.Json)
+pub enum Why { Here, Predicted, Facing, Linked, Nearby, Across }
+
+@derive(Copy,Eq,std.Json)
+pub struct Choice {
+    pub cell:u64
+    pub why:Why
+    pub player:u64
+    /// The initial cell for a link or a dependency.
+    pub via:u64
+    pub ready:bool = false
+}
+
+@derive(Copy,Eq,std.Json)
+pub struct Read {
+    pub cell:u64
+    pub slot:u64
+    pub ticket:u64
+    pub offset:u64
+    pub bytes:u64
+    pub check:u64
+    pub world:u64
+}
+
+@derive(Copy,std.Json)
+pub struct Stats {
+    pub cells:u64
+    pub placements:u64
+    pub pack_bytes:u64
+    pub reserved_bytes:u64
+    pub tick:u64 = 0
+    pub resident:u64 = 0
+    pub peak_resident:u64 = 0
+    pub outstanding:u64 = 0
+    pub flight_bytes:u64 = 0
+    pub peak_flight:u64 = 0
+    pub peak_reads:u64 = 0
+    pub peak_choices:u64 = 0
+    pub peak_owners:u64 = 0
+    pub read_bytes:u64 = 0
+    pub requested:u64 = 0
+    pub accepted:u64 = 0
+    pub cancelled:u64 = 0
+    pub late:u64 = 0
+    pub retired:u64 = 0
+    pub corrupt:u64 = 0
+    pub denied:u64 = 0
+    pub edits:u64 = 0
+}
+
+@derive(Copy,Eq)
+pub struct Change { pub cell:u64, pub item:u64, pub value:i64, pub removed:bool = false }
+
+@derive(Copy)
+priv struct Delta { change:Change, next:u64 }
+
+@derive(Copy)
+priv struct Index {
+    page:Descriptor
+    first:u64 = 0
+    // One-based indices. Zero means absent.
+    slot:u64 = 0
+    edit:u64 = 0
+    shown:u64 = 0
+    // Zero is healthy, one gets an immediate retry. Later failures
+    // retain the failed ticket so they can retry oldest first.
+    failure:u64 = 0
+    links:u8 = 0
+    wanted:bool = false
+    // One-based order among unfulfilled centre pages, including crossings.
+    waiting:u8 = 0
+    centre:bool = false
+}
+
+@derive(Copy,Eq)
+priv enum Stage { Free, Reading, Dropping, Resident }
+
+@derive(Copy)
+priv struct Slot { stage:Stage = .Free, job:Read = .{cell:0,slot:0,ticket:0,offset:0,bytes:0,check:0,world:0} }
+
+@derive(Copy)
+priv struct Record { item:Thing = .{asset:0,x_mm:0,z_mm:0}, removed:bool = false }
+
+@derive(Copy)
+priv struct Candidate { choice:Choice, rank:u64 }
+
+priv const MAX_CHOICES:u64 = 112
+
+/// All mutable storage is private. Only the small active lists are
+/// revisited each frame. Neither the owner nor its reader API has file effects.
+pub struct World {
+    grid:Grid
+    limits:Limits
+    signature:u64
+    index:Vec<Index>
+    links:Vec<Link>
+    slots:Vec<Slot>
+    contents:Vec<Record>
+    candidates:Vec<Candidate>
+    selected:Vec<Choice>
+    owners:Vec<Choice>
+    reads:Vec<Read>
+    changes:Vec<Delta>
+    layers:u64 = 0
+    totals:Stats
+}
+
+priv fn reservation(cells:u64,links:u64,l:Limits) -> u64 {
+    // The fixed set of nine vectors has allocation headers in addition
+    // to its typed elements. Reserve 4 KiB across all nine, independently
+    // of occupancy, and one copy of each Read for the external queue.
+    4096+std.mem.size_of<World>()+cells*std.mem.size_of<Index>()+links*std.mem.size_of<Link>()+
+    l.pages*(std.mem.size_of<Slot>()+CAPACITY*std.mem.size_of<Record>()+std.mem.size_of<Choice>())+
+    MAX_CHOICES*(std.mem.size_of<Candidate>()+std.mem.size_of<Choice>())+
+    l.reads*(2*std.mem.size_of<Read>()+CAPACITY*STRIDE)+l.edits*std.mem.size_of<Delta>()
+}
+
+pub fn open(raw:[u8],l:Limits) -> Option<World> {
+    if raw.len() < 72 || word(raw,0) != WORLD || l.pages == 0 || l.pages > 96 ||
+       l.reads == 0 || l.reads > 8 || l.edits > 4096 { return .None }
+    let g = Grid {key:word(raw,8),columns:word(raw,16),rows:word(raw,24),edge_mm:word(raw,32),layers:word(raw,40)}
+    if !good_grid(g) { return .None }
+    let n = g.columns*g.rows
+    let count = word(raw,48)
+    if count > n*4 || raw.len() != 72+n*DIRECTORY_ROW+count*24 { return .None }
+    let signature = word(raw,raw.len()-8)
+    let memory = reservation(n,count,l)
+    if memory > l.bytes || signature != std.hash.xxh64(raw[0..raw.len()-8],WORLD) { return .None }
+    let index = Vec.with_capacity<Index>(n)
+    let bytes = 0u64
+    for i in 0..n {
+        let page = read_page(raw,64+i*DIRECTORY_ROW) ?? return .None
+        if !good_page(g,page,i,bytes) { return .None }
+        bytes += page.count*STRIDE
+        index.push(.{page:page})
+    }
+    if word(raw,56) != bytes { return .None }
+    let links = Vec.with_capacity<Link>(count)
+    for i in 0..count {
+        let k = 64+n*DIRECTORY_ROW+i*24
+        links.push(.{from:word(raw,k),to:word(raw,k+8),layers:word(raw,k+16)})
+    }
+    if !good_links(g,links.view_of()) { return .None }
+    for i in 0..count {
+        let from = links[i].from
+        if index[from].links == 0 { index[from].first = i }
+        index[from].links += 1
+    }
+    .Some(.{grid:g,limits:l,signature:signature,index:move index,links:move links,
+        slots:Vec.filled<Slot>(l.pages,.{}),contents:Vec.filled<Record>(l.pages*CAPACITY,.{}),
+        candidates:Vec.with_capacity<Candidate>(MAX_CHOICES),selected:Vec.with_capacity<Choice>(MAX_CHOICES),
+        owners:Vec.with_capacity<Choice>(l.pages),reads:Vec.with_capacity<Read>(l.reads),changes:Vec.with_capacity<Delta>(l.edits),
+        totals:.{cells:n,placements:bytes/STRIDE,pack_bytes:bytes,reserved_bytes:memory}})
+}
+
+pub fn stats(w:World) -> Stats { w.totals }
+pub fn grid(w:World) -> Grid { w.grid }
+pub fn selected(w:World) -> [Choice] { w.selected.view_of() }
+pub fn owners(w:World) -> [Choice] { w.owners.view_of() }
+pub fn reads(w:World) -> [Read] { w.reads.view_of() }
+
+/// Convert each exact integer edge to metres once for comparison. Scaling
+/// a metre coordinate back to millimetres can round either way at a seam.
+/// For at most 65,536 cells the estimate is off by at most one index.
+priv fn interval(m:f64,edge:u64,count:u64) -> Option<u64> {
+    if !(m >= 0.0 && m < (edge*count).to_f64()/1000.0) { return .None }
+    let i = (m*1000.0/edge.to_f64()).to_u64()
+    if i > 0 && m < (i*edge).to_f64()/1000.0 { return .Some(i-1) }
+    if m >= ((i+1)*edge).to_f64()/1000.0 { return .Some(i+1) }
+    .Some(i)
+}
+
+/// The origin belongs to cell zero. A point on an interior boundary
+/// belongs to its higher neighbour. Both outer edges are excluded.
+pub fn cell(w:World,x:f64,z:f64) -> Option<u64> {
+    let a = interval(x,w.grid.edge_mm,w.grid.columns) ?? return .None
+    let b = interval(z,w.grid.edge_mm,w.grid.rows) ?? return .None
+    .Some(b*w.grid.columns+a)
+}
+
+/// The bootstrap ground remains available even if every reader is late.
+pub fn ground(w:World,x:f64,z:f64) -> Option<i64> {
+    let i = cell(w,x,z) ?? return .None
+    .Some(w.index[i].page.parts.floor_mm)
+}
+
+pub fn active(w:World,i:u64) -> bool { i < w.index.len() && (w.index[i].shown & CENTRE) != 0 }
+
+pub fn resources(w:World,i:u64) -> Option<Parts> {
+    if !active(w,i) { return .None }
+    let p = w.index[i].page.parts
+    if !subset(p.ambient,w.layers) { p.lamp = 0; p.sound = 0 }
+    .Some(p)
+}
+
+pub fn count(w:World,i:u64) -> u64 { if i < w.index.len() { w.index[i].page.count } else { 0 } }
+
+/// Iterate owners once. An owner serving only a neighbour exposes only
+/// things reaching the ready side of the boundary. A disabled layer or
+/// removed placement retains its stable ordinal.
+pub fn thing(w:World,i:u64,item:u64) -> Option<Thing> {
+    if i >= w.index.len() || item >= w.index[i].page.count || w.index[i].shown == 0 || w.index[i].slot == 0 { return .None }
+    let k = w.index[i].slot-1
+    let record = w.contents[k*CAPACITY+item]
+    if record.removed || !subset(record.item.layers,w.layers) ||
+       (w.index[i].shown & footprint(w.grid,record.item)) == 0 { return .None }
+    .Some(record.item)
+}
+
+priv fn viewer_ok(w:World,p:Player) -> bool {
+    let norm = p.look_x*p.look_x+p.look_z*p.look_z
+    p.id > 0 && p.radius <= 1 && cell(w,p.x,p.z) is .Some(_) && norm >= 1.0e-12 && norm <= 1.0e8 &&
+        std.f64.abs(p.vx) <= 10000.0 && std.f64.abs(p.vz) <= 10000.0 && p.lead_s >= 0.0 && p.lead_s <= 10.0
+}
+
+/// Stable order independent of the order in which players were supplied.
+priv fn before(a:Candidate,b:Candidate) -> bool {
+    if a.rank != b.rank { return a.rank > b.rank }
+    if a.choice.cell != b.choice.cell { return a.choice.cell < b.choice.cell }
+    a.choice.player < b.choice.player
+}
+
+priv fn offer(mut w:World,id:u64,source:u64,player:u64,reason:Why,rank:u64) {
+    let q = Candidate {choice:.{cell:id,why:reason,player:player,via:source},rank:rank}
+    let k = w.candidates.len()
+    for i in 0..w.candidates.len() {
+        if w.candidates[i].choice.cell == id {
+            if !before(q,w.candidates[i]) { return }
+            k = i
+            break
+        }
+    }
+    if k == w.candidates.len() { w.candidates.push(q) }
+    while k > 0 && before(q,w.candidates[k-1]) { w.candidates[k] = w.candidates[k-1]; k -= 1 }
+    w.candidates[k] = q
+}
+
+/// d is a row-major offset in a 3 by 3 square, centre at four.
+priv fn neighbour(g:Grid,id:u64,d:u64) -> Option<u64> {
+    let x = id%g.columns+d%3
+    let z = id/g.columns+d/3
+    if x == 0 || z == 0 || x > g.columns || z > g.rows { return .None }
+    .Some((z-1)*g.columns+x-1)
+}
+
+priv fn follow(mut w:World,p:Player) {
+    let home = cell(w,p.x,p.z) ?? return
+    offer(mut w,home,home,p.id,.Here,5)
+    if cell(w,p.x+p.vx*p.lead_s,p.z+p.vz*p.lead_s) is .Some(next) && next != home {
+        offer(mut w,next,home,p.id,.Predicted,4)
+    }
+    if p.radius == 1 {
+        for d in 0u64..9 {
+            if d == 4 { continue }
+            let id = neighbour(w.grid,home,d) ?? continue
+            let facing = ((d%3).to_f64()-1.0)*p.look_x+((d/3).to_f64()-1.0)*p.look_z > 0.0
+            if facing { offer(mut w,id,home,p.id,.Facing,3) }
+            else { offer(mut w,id,home,p.id,.Nearby,1) }
+        }
+    }
+    let j = w.index[home].first
+    for k in j..j+w.index[home].links.to_u64() {
+        let link = w.links[k]
+        if subset(link.layers,w.layers) { offer(mut w,link.to,home,p.id,.Linked,2) }
+    }
+}
+
+priv fn dependency(w:World,id:u64,d:u64) -> Option<u64> {
+    let other = neighbour(w.grid,id,d) ?? return .None
+    if d == 4 || (w.index[other].page.cover & (1u64<<(8-d).to_u8())) != 0 { .Some(other) } else { .None }
+}
+
+priv fn resident(w:World,id:u64) -> bool {
+    if w.index[id].page.count == 0 { return true }
+    let index = w.index[id].slot
+    index > 0 && w.slots[index-1].stage == .Resident
+}
+
+/// Admit a target together with every page that owns something crossing
+/// into it. Publish the entire group together or keep it off until ready.
+priv fn choose(mut w:World,c:Choice) {
+    let ids = [0u64;9]
+    let count = 0u64
+    let extra = 0u64
+    let q = c
+    q.ready = true
+    for k in 0u64..9 {
+        let d = (k+4)%9
+        let id = dependency(w,c.cell,d) ?? continue
+        ids[count] = id
+        count += 1
+        if !w.index[id].wanted { extra += 1 }
+        if !resident(w,id) { q.ready = false }
+    }
+    if w.owners.len()+extra > w.limits.pages { w.totals.denied += 1; return }
+    w.selected.push(q)
+    for k in 0..count {
+        let id = ids[k]
+        if !w.index[id].wanted {
+            w.index[id].wanted = true
+            w.index[id].centre = c.why == .Here
+            let owner = Choice {cell:id,why:if id == c.cell { c.why } else { Why.Across },player:c.player,
+                via:if id == c.cell { c.via } else { c.cell },ready:resident(w,id)}
+            w.owners.push(owner)
+        }
+        if q.ready {
+            let dx = c.cell%w.grid.columns+1-id%w.grid.columns
+            let dz = c.cell/w.grid.columns+1-id/w.grid.columns
+            w.index[id].shown |= 1u64<<(dz*3+dx).to_u8()
+        }
+    }
+}
+
+priv fn retire(mut w:World) {
+    for i in 0..w.slots.len() {
+        let s = w.slots[i]
+        if s.stage != .Reading && s.stage != .Resident { continue }
+        if w.index[s.job.cell].wanted { continue }
+        w.index[s.job.cell].slot = 0
+        if s.stage == .Reading {
+            w.slots[i].stage = .Dropping
+            w.totals.cancelled += 1
+        } else {
+            w.slots[i].stage = .Free
+            w.totals.resident -= 1
+            w.totals.retired += 1
+        }
+    }
+}
+
+/// Preserve the order in which centres and their dependencies began waiting.
+/// A failed read keeps its place for one retry. A second failure joins the
+/// separate retry list. Neither case changes the public selection order.
+priv fn enqueue_centre(mut w:World,id:u64,mut queued:u64) {
+    let page = w.index[id]
+    if !page.wanted || !page.centre || page.waiting != 0 || page.failure > 1 || resident(w,id) { return }
+    queued += 1
+    w.index[id].waiting = queued.to_u8()
+}
+
+priv fn issue(mut w:World,previous:[u64]) {
+    let queued = 0u64
+    for id in previous { enqueue_centre(mut w,id,mut queued) }
+    let needed = 0u64
+    for owner in w.owners {
+        if !w.index[owner.cell].centre { break }
+        enqueue_centre(mut w,owner.cell,mut queued)
+        if w.index[owner.cell].waiting != 0 && w.index[owner.cell].slot == 0 { needed += 1 }
+    }
+    // Keep the normal read order when the entire set fits this frame.
+    let capacity = std.num.min(w.limits.reads,w.limits.pages-w.totals.resident)
+    let prior = if needed+w.totals.outstanding > capacity { 0u64 } else { previous.len() }
+    let k = 0u64
+    let at = 0u64
+    let deferred = false
+    while w.totals.outstanding < w.limits.reads {
+        let id = w.index.len()
+        while prior < previous.len() {
+            let cell = previous[prior]
+            prior += 1
+            if w.index[cell].waiting == 0 || w.index[cell].slot != 0 { continue }
+            id = cell
+            break
+        }
+        while id == w.index.len() && at < w.owners.len() {
+            let cell = w.owners[at].cell
+            at += 1
+            if w.index[cell].slot != 0 || w.index[cell].page.count == 0 { continue }
+            if w.index[cell].failure > 1 { deferred = true; continue }
+            id = cell
+            break
+        }
+        // One permanently bad page must not monopolise a scarce reader.
+        // Scan only the admitted pages, and only on repeated failures.
+        if id == w.index.len() && deferred {
+            let oldest = std.u64.MAX
+            for o in w.owners {
+                let failed = w.index[o.cell].failure
+                if w.index[o.cell].slot == 0 && failed > 1 && failed < oldest {
+                    oldest = failed
+                    id = o.cell
+                }
+            }
+        }
+        if id == w.index.len() { break }
+        while k < w.slots.len() && w.slots[k].stage != .Free { k += 1 }
+        if k == w.slots.len() { break }
+        let p = w.index[id].page
+        let job = Read {cell:id,slot:k,ticket:w.totals.tick*8+w.reads.len(),offset:p.offset,bytes:p.count*STRIDE,check:p.check,world:w.signature}
+        w.slots[k] = .{stage:.Reading,job:job}
+        w.index[id].slot = k+1
+        w.reads.push(job)
+        w.totals.requested += 1
+        w.totals.outstanding += 1
+        w.totals.read_bytes += job.bytes
+        w.totals.flight_bytes += job.bytes
+    }
+    w.totals.peak_flight = std.num.max(w.totals.peak_flight,w.totals.flight_bytes)
+    w.totals.peak_reads = std.num.max(w.totals.peak_reads,w.totals.outstanding)
+}
+
+/// First return completed pages with answer, then advance, then hand
+/// reads to workers. Never wait for a completion. Every centre must fit
+/// even if all eight neighbouring cells own objects reaching it.
+pub fn advance(mut w:World,tick:u64,players:[Player],layers:u64) -> bool {
+    if tick <= w.totals.tick || tick > 1000000000000 || !subset(layers,w.grid.layers) || players.len() > 8 ||
+       w.limits.pages < std.num.min(players.len()*9,w.index.len()) { return false }
+    for i in 0..players.len() {
+        if !viewer_ok(w,players[i]) { return false }
+        for j in 0..i { if players[i].id == players[j].id { return false } }
+    }
+    w.layers = layers
+    w.totals.tick = tick
+    // Eight centres can each need at most their own page and eight neighbours.
+    let previous = [0u64;72]
+    let count = 0u64
+    for old in w.owners {
+        let rank = w.index[old.cell].waiting
+        if rank != 0 {
+            previous[rank.to_u64()-1] = old.cell
+            count += 1
+            w.index[old.cell].waiting = 0
+        }
+        w.index[old.cell].wanted = false
+        w.index[old.cell].shown = 0
+    }
+    w.owners.truncate(0)
+    w.selected.truncate(0)
+    w.candidates.truncate(0)
+    w.reads.truncate(0)
+    for p in players { follow(mut w,p) }
+    for i in 0..w.candidates.len() {
+        let c = w.candidates[i].choice
+        choose(mut w,c)
+    }
+    w.totals.peak_choices = std.num.max(w.totals.peak_choices,w.candidates.len())
+    w.totals.peak_owners = std.num.max(w.totals.peak_owners,w.owners.len())
+    retire(mut w)
+    issue(mut w,previous[0..count])
+    true
+}
+
+pub fn revoked(w:World,r:Read) -> bool {
+    r.slot >= w.slots.len() || w.slots[r.slot].stage != .Reading || w.slots[r.slot].job != r
+}
+
+priv fn unpack(mut contents:Vec<Record>,g:Grid,p:Descriptor,k:u64,data:[u8]) -> bool {
+    if data.len() != p.count*STRIDE || std.hash.xxh64(data,p.cell) != p.check { return false }
+    let cover = 0u64
+    for j in 0..p.count {
+        let t = read_item(data,j*STRIDE)
+        if !good_item(g,t) { return false }
+        cover |= footprint(g,t)
+        contents[k*CAPACITY+j] = .{item:t}
+    }
+    cover == p.cover
+}
+
+/// Verify a directory and pack together after import. Call once before
+/// using a new pair. Individual replies can only check requested pages.
+pub fn audit(w:World,data:[u8]) -> bool {
+    if data.len() != w.totals.pack_bytes { return false }
+    let scratch = Vec.filled<Record>(CAPACITY,.{})
+    for item in w.index {
+        let p = item.page
+        if !unpack(mut scratch,w.grid,p,0,data[p.offset..p.offset+p.count*STRIDE]) { return false }
+    }
+    true
+}
+
+/// Answer exactly once, even after cancellation. Empty bytes mean failure.
+/// A rejected page never becomes resident. A stale ticket cannot evict a
+/// newer page, free a reservation or write into a reused slot.
+pub fn answer(mut w:World,r:Read,data:[u8]) -> bool {
+    if r.slot >= w.slots.len() || w.slots[r.slot].job != r { return false }
+    let stage = w.slots[r.slot].stage
+    if stage != .Reading && stage != .Dropping { return false }
+    w.totals.outstanding -= 1
+    w.totals.flight_bytes -= r.bytes
+    if stage == .Dropping {
+        w.slots[r.slot].stage = .Free
+        w.totals.late += 1
+        return false
+    }
+    let p = w.index[r.cell].page
+    if !unpack(mut w.contents,w.grid,p,r.slot,data) {
+        w.slots[r.slot].stage = .Free
+        w.index[r.cell].slot = 0
+        w.index[r.cell].failure = if w.index[r.cell].failure == 0 { 1 } else { r.ticket }
+        w.totals.corrupt += 1
+        return false
+    }
+    w.index[r.cell].failure = 0
+    let head = w.index[r.cell].edit
+    while head != 0 {
+        let delta = w.changes[head-1]
+        apply(mut w,r.slot,delta.change)
+        head = delta.next
+    }
+    w.slots[r.slot].stage = .Resident
+    w.totals.resident += 1
+    w.totals.peak_resident = std.num.max(w.totals.peak_resident,w.totals.resident)
+    w.totals.accepted += 1
+    true
+}
