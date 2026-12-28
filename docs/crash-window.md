@@ -141,4 +141,24 @@ Both processes print a bounds-check diagnostic to stderr and exit 101. The worke
 {"ok":true,"generation":1,"recovery":null,"checkpoint_tick":20,"verified_inputs":120,"state":{"tick":140,"x":72,"opened_at":30}}
 ```
 
-This covers the headless Gate scenario and Blood's native exit 101. Live games, other exit causes, general event logs and physical disk failures remain open. A trap can occur before the first completed step. That case has no replay to save.
+### Capture a Gate worker abort
+
+Run the same fixture with `--abort` to raise SIGABRT after tick 140. The supervisor reports the signal and returns exit 134. It saves the validated input prefix even if the abort interrupts the final diagnostic. The fixture disables core files for this run.
+
+```sh
+dir=$(mktemp -d out/gate-abort.XXXXXX)
+status=0
+./out/gate-trap-probe "$dir/store" --abort || status=$?
+printf 'supervisor exit=%s\n' "$status"
+./rakt crash-window recover "$dir/store"
+```
+
+With the same fixture built against main `58fb096`, the child died from SIGABRT after sending 140 receipts. The supervisor returned exit 3 with `gate_worker_io`, and recovery returned `empty`. The current implementation produces the following output on Linux x86-64 with Blood 0.0.19.
+
+```text
+{"ok":false,"error":"worker_abort","worker_signal":6,"tick":140,"crash_capture":{"ok":true,"generation":1}}
+supervisor exit=134
+{"ok":true,"generation":1,"recovery":null,"checkpoint_tick":20,"verified_inputs":120,"state":{"tick":140,"x":72,"opened_at":30}}
+```
+
+The `--terminate` control sends SIGTERM after the same route. It returns exit 3 with `gate_worker_io` and leaves the store empty. The shared Gate trap capture check runs the bounds trap, abort and termination cases. Live games, other exit causes, general event logs and physical disk failures still need verification. A trap or abort before the first completed step has no replay to save.
