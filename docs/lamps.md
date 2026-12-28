@@ -28,6 +28,42 @@ Each ring keeps its size when the view turns and moves in whole texels. Shadows 
 
 A lamp that waits for its first tile stays dark, so light never shines through walls. `Work` reports what was kept, drawn, waiting and refused.
 
+## Point shadow faces
+
+Give `refresh` the current triangles and a `Moved` sphere enclosing **both** the previous and current positions of every changed caster. Include the old position for removal and the new one for insertion. A stationary point lamp keeps the faces that no sphere can touch. The test allows for the near plane and the 4% overlap between faces. A caster crossing a seam may need two faces or more. Moving the lamp can invalidate all six.
+
+The [wheel example](../examples/consumer/prism/shadow_faces.blood) moves a caster under a fixed lamp. Both frames below have the same camera, wheel position and one-tile redraw budget. Previously the update could spend that tile on a different face. The wheel moved right while its shadow stayed left.
+
+| Previous atlas, `ab75144` | Face selection |
+| --- | --- |
+| ![Wheel on the right with its shadow still on the left](evidence/wheel-before.png) | ![Shadow beneath the moved wheel on the right](evidence/wheel-after.png) |
+| 1 drawn, 0 kept, 5 waiting | 1 drawn, 5 kept, 0 waiting |
+| 15,123 pixels differ from a fresh draw | All 230,400 pixels and all 4,194,304 depth values match |
+
+Reproduce the **Point shadow faces** row from the repository root with Blood 0.0.19. The export uses the committed revision.
+
+```sh
+set -e
+stage=$(mktemp -d)
+git archive HEAD examples/consumer | tar -xf - -C "$stage"
+consumer="$stage/examples/consumer"
+git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$consumer/kit"
+(cd "$consumer" && blood run prism.shadow_faces --release)
+cmp "$consumer/prism-results/shadows/one.png" "$consumer/prism-results/shadows/full.png"
+```
+
+For the control run, change only the atlas in that temporary SDK. The check exits with code 1 and still writes both captures. Restore the current atlas afterwards.
+
+```sh
+git show ab75144:engine/lamps_atlas.blood > "$consumer/kit/engine/lamps_atlas.blood"
+status=0
+(cd "$consumer" && blood run prism.shadow_faces --release) || status=$?
+git show HEAD:engine/lamps_atlas.blood > "$consumer/kit/engine/lamps_atlas.blood"
+test "$status" -eq 1
+```
+
+These are CPU reference results on Linux x86-64. The test measures work and exact agreement in one scene. It gives no GPU timings. If several faces need drawing and exceed the budget, an existing shadow can stay stale until its turn. This change leaves the sun rings and the fixed atlas size unchanged.
+
 ## Check it
 
 The **Many lamps and shadows** row in the [shared suite](benchmarks.md) walks through the market for 180 frames. In an exported SDK:
