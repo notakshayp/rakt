@@ -39,6 +39,7 @@ pub struct Plan {
     /// that had to be taken back.
     patience:u64 = 0
     since_up:u64 = 0
+    /// Number of decisions, saturating at the largest unsigned count.
     pub changes:u64 = 0
 }
 
@@ -102,12 +103,29 @@ priv fn cheaper(p:Plan,gpu:bool) -> Option<u64> {
     for i in 0..p.features.len() {
         if p.at[i] == 0 { continue }
         let a = p.features[i].steps[p.at[i]]
-        let b = p.features[i].steps[p.at[i]-1]
+        // Find the nearest saving, charging the full loss of worth across
+        // tied steps. observe still moves only a single step per decision.
+        let j = p.at[i]-1
+        let b = p.features[i].steps[j]
+        while j > 0 && (if gpu { a.gpu_us == b.gpu_us } else { a.cpu_us == b.cpu_us }) {
+            j -= 1
+            b = p.features[i].steps[j]
+        }
         let saved = if gpu { a.gpu_us-b.gpu_us } else { a.cpu_us-b.cpu_us }
+        if saved == 0 { continue }
         let value = saved.to_f64()/(a.worth-b.worth)
         if value > most { most = value; best = .Some(i) }
     }
     best
+}
+
+// Compare measured / budget exactly even at the largest unsigned time.
+// A class allows at most 1,000,000 us, so the remainders multiply safely.
+priv fn gpu_later(p:Plan,cpu:u64,gpu:u64) -> bool {
+    let a = p.class.cpu_us
+    let b = p.class.gpu_us
+    if gpu/b != cpu/a { return gpu/b > cpu/a }
+    (gpu%b)*a > (cpu%a)*b
 }
 
 /// Report what pictures took in the last frame. Pass `None` for the graphics
@@ -128,8 +146,16 @@ pub fn observe(mut p:Plan,cpu_us:u64,gpu_us:Option<u64>) -> Change {
     p.since_up += 1
     if p.hold > 0 { p.hold -= 1; return .{} }
     if p.cpu_hot >= LATE || p.gpu_hot >= LATE {
-        let gpu = p.gpu_hot >= LATE && (p.cpu_hot < LATE || (gpu_us ?? 0)*p.class.cpu_us > cpu_us*p.class.gpu_us)
-        let i = cheaper(p,gpu) ?? return .{why:if gpu { .GpuLate } else { .CpuLate },at_floor:true}
+        let both = p.cpu_hot >= LATE && p.gpu_hot >= LATE
+        let gpu = p.gpu_hot >= LATE && (!both || gpu_later(p,cpu_us,gpu_us ?? 0))
+        let choice = cheaper(p,gpu)
+        // The bigger overrun may already be at its minimum. A smaller
+        // overrun is actionable only after its own three late frames.
+        if choice is .None && both {
+            choice = cheaper(p,!gpu)
+            if choice is .Some(_) { gpu = !gpu }
+        }
+        let i = choice ?? return .{why:if gpu { .GpuLate } else { .CpuLate },at_floor:true}
         p.at[i] -= 1
         // A step up that did not hold makes the next one wait longer.
         if p.since_up < p.class.hz*10 { p.patience = std.num.min<u64>(p.patience*2,p.class.hz*120) }
@@ -145,5 +171,11 @@ pub fn observe(mut p:Plan,cpu_us:u64,gpu_us:Option<u64>) -> Change {
     }
     .{}
 }
-priv fn settle(mut p:Plan) { p.changes += 1; p.hold = WAIT; p.cpu_hot = 0; p.gpu_hot = 0; p.calm = 0 }
+priv fn settle(mut p:Plan) {
+    if p.changes != std.u64.MAX { p.changes += 1 }
+    p.hold = WAIT
+    p.cpu_hot = 0
+    p.gpu_hot = 0
+    p.calm = 0
+}
 priv fn follow(old:f64,took:u64,reference:u64) -> f64 { if reference == 0 { return old }; let k = std.num.clamp<f64>(took.to_f64()/reference.to_f64(),0.05,20.0); old+(k-old)*(if k > old { 0.25 } else { 0.03 }) }
