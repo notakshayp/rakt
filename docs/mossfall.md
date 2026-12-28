@@ -84,14 +84,18 @@ Both runs submitted 80,295,056 packed bytes. The `mesh_digest` over every submit
 
 In [#3](https://github.com/notakshayp/rakt/issues/3), the Metal scene renderer keeps storage for the shadow, reflection and camera draw lists on its owner thread. Encoding consumes each list before the next submission can refill it. The owning `scene_plan` API remains available for isolated queries.
 
-Run `blood run prism.mossfall --release` in the exported SDK above with Blood 0.0.19. The two real route replays plan from the same geometry at the same ticks. One uses the new reusable API and the other starts with fresh draw lists at every tick. Each pass checks the ordered handles and index counts against the CPU audit.
+Run `blood run prism.mossfall --release` in the exported SDK above with Blood 0.0.19. The two route replays plan from the same geometry at the same ticks. One reuses the lists and the other starts with fresh lists at every tick. Each pass checks the ordered handles and index counts against the CPU audit.
 
-| Planner memory on native Linux x86-64, 1,079 calls after tick zero | Fresh lists | Reused lists |
+The three chunk passes now prepare their clipping planes in fixed storage. A view needs the near plane, four side planes, an optional far plane and, for a reflection, the water plane. Callers of `projection_frustum` and `reflection_frustum` can still append their own planes to the returned list.
+
+| Planner memory on native Linux x86-64, 1,079 calls after tick zero | [4af08e2](https://github.com/notakshayp/rakt/commit/4af08e2419c2c913ddd938e1953c944c56adfb85) | Fixed plane storage |
 | --- | ---: | ---: |
-| Heap allocations | 15,336 | 6,474 |
-| Cumulative allocation bytes | 3,857,568 | 1,916,304 |
+| Reused lists, heap allocations | 6,474 | 0 |
+| Reused lists, cumulative allocation bytes | 1,916,304 | 0 |
+| Fresh lists, heap allocations | 15,336 | 8,862 |
+| Fresh lists, cumulative allocation bytes | 3,857,568 | 1,941,264 |
 
-The reusable run still allocates temporary frustum planes. These counters cover just the CPU scene planner. They exclude mesh packing, graphics driver storage and display timing. All 49 CPU images and six pose records match the unmodified [9481c2d](https://github.com/notakshayp/rakt/commit/9481c2d1fe4989b4fc2befd4cfcf7a3964919527) route byte for byte. The geometry digest, gameplay digest and cue at tick 825 also match. The **Mossfall route** row fails if planner allocations or allocated bytes stop falling on the same route.
+Export both revisions and run the same command to reproduce the counts, then compare their `prism-results/mossfall` directories with `diff -r`. All 49 CPU PNGs and six pose records matched byte for byte. The geometry digest, gameplay digest and cue at tick 825 also matched. The **Mossfall route** row requires zero warmed heap allocations and zero cumulative allocation bytes for the reused planner. The counters cover CPU draw planning, outside mesh packing, driver storage and display timing.
 
 ## Run the Apple silicon build
 
