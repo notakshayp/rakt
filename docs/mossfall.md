@@ -70,7 +70,7 @@ In separate SDK exports of [00b58a4](https://github.com/notakshayp/rakt/commit/0
 Run `blood run prism.mossfall_materials --release` in the current SDK export with Blood 0.0.19. It samples the cooked atlas data at texel centers and checks the three affected meshes against their legacy position and index bytes. The foliage count is from a 16 × 16 grid of local sample positions at level zero and the corresponding texel centers in the two smaller mips. Roughness uses byte units.
 
 ```json
-{"water_roughness_legacy":27,"water_roughness_typed":27,"gravel_roughness_legacy":null,"gravel_roughness_typed":[52,166],"foliage_legacy_opaque":128,"foliage_island_opaque":[82,21,5],"equal_positions_and_indices":true}
+{"ok":true,"water_roughness_legacy":27,"water_roughness_typed":27,"gravel_roughness_legacy":null,"gravel_roughness_typed":[52,166],"foliage_legacy_opaque":128,"foliage_island_opaque":[82,21,5],"equal_positions_and_indices":true}
 ```
 
 The 1,080-tick Linux x86-64 native runs matched every depth, owner, normal, shadow and detail map across the six poses. The six JSON poses differ only in the terrain's required and accepted UV channel. Both runs produced the same gameplay digest, cue at tick 825, per-pass triangle totals and packed geometry byte totals. Run `blood run prism.mossfall_reach --release` in either export to reproduce the same blocked and clear interaction. The **Mossfall materials** benchmark checks the atlas sample results and the bound selector masks. With `--metal`, **Mossfall on Metal** also checks the published material revision before measuring the route.
