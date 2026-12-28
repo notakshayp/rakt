@@ -51,15 +51,45 @@ The export writes `prism-results/mossfall/pose-<tick>.json` with the camera, inp
 | `owners` | One-based game asset ID |
 | `detail` | Selected tier plus one |
 
+## Check the wet trail materials
+
+For [#3](https://github.com/notakshayp/rakt/issues/3), Mossfall now binds the stream, the gravel beneath the shelter and the hanging foliage from one scene color atlas. The water retains its Y = 0 reflector and the original color pattern. The gravel uses a separate linear roughness map, and the foliage samples its own alpha-cutout island. The original geometry and collision volumes stay in place.
+
+In separate SDK exports of [00b58a4](https://github.com/notakshayp/rakt/commit/00b58a4a53e1d70615e7a35ff1c578c2e64ad1eb) and this revision, run `blood run prism.mossfall --release` and collect `prism-results/mossfall/pose-420-material.png`. The following 320 × 180 CPU material ID maps use the same camera at tick 420. RGB encodes material IDs. These maps show assignment and geometric coverage. Atlas shading, alpha-test coverage on the route, reflections and frame pacing still need Metal captures.
+
+| Legacy UVs and flat gravel | Local UVs with typed gravel and stream |
+| --- | --- |
+| ![Legacy material slots alongside the trail](evidence/mossfall-material-420-legacy.png) | ![Typed material slots at the same camera pose](evidence/mossfall-material-420-typed.png) |
+
+| Asset and tick | Legacy ID | Current ID | Matching geometry pixels |
+| --- | ---: | ---: | ---: |
+| Gravel, 420 | `0x000001` | `0x980001` | 6,440 |
+| Stream, 420 | `0x0000a0` | `0x980000` | 5,118 |
+| Foliage, 0 | `0x0000c0` | `0x0000d0` | 174 |
+
+Run `blood run prism.mossfall_materials --release` in the current SDK export with Blood 0.0.19. It samples the cooked atlas data at texel centers and checks the three affected meshes against their legacy position and index bytes. The foliage count is from a 16 × 16 grid of local sample positions at level zero and the corresponding texel centers in the two smaller mips. Roughness uses byte units.
+
+```json
+{"water_roughness_legacy":27,"water_roughness_typed":27,"gravel_roughness_legacy":null,"gravel_roughness_typed":[52,166],"foliage_legacy_opaque":128,"foliage_island_opaque":[82,21,5],"equal_positions_and_indices":true}
+```
+
+The 1,080-tick Linux x86-64 native runs matched every depth, owner, normal, shadow and detail map across the six poses. The six JSON poses differ only in the terrain's required and accepted UV channel. Both runs produced the same gameplay digest, cue at tick 825, per-pass triangle totals and packed geometry byte totals. Run `blood run prism.mossfall_reach --release` in either export to reproduce the same blocked and clear interaction. The **Mossfall materials** benchmark checks the atlas sample results and the bound selector masks. With `--metal`, **Mossfall on Metal** also checks the published material revision before measuring the route.
+
+The three static meshes add 10,176 indexed selector word reads at initial upload. In the same native replay, total vertex tag reads fall from 3,390,260 to 3,386,495 and upload index reads stay at 1,540,692. Both replays submit 60,406,928 packed bytes, including 2,158 vertex-only updates. These are CPU admission counts.
+
 ## Check interaction reach
 
 In the exported SDK, run `blood run prism.mossfall_reach --release` to exercise the interaction at the courier. The first press uses the shared gameplay and CPU collision path with a solid collider in front of the courier. The second press removes that collider at the same camera pose. The first press must leave reach, lamp and cue false. With a clear path all three become true. The **Mossfall interaction** benchmark runs the same check. The cue is a gameplay event.
 
-## Check packed geometry uploads
+## Historical geometry comparisons
+
+The comparisons below use the linked revisions before the wet trail materials. Their matching image and pose results apply to those pairs.
+
+### Check packed geometry uploads
 
 Run `blood run prism.mossfall --release` from a fresh SDK export with Blood 0.0.19. The CPU replay and Metal game use the same upload rule. They submit the lamp at first draw and when its light state changes, and continue to update the meadow, waterfall and courier at each submitted frame. Sparse captures compare the light state against the last submission.
 
-| Native Linux x86-64, 1,080 ticks | [2e2381b](https://github.com/notakshayp/rakt/commit/2e2381b72c94570edd9951fa602c6fca4838a473) | State-based uploads |
+| Native Linux x86-64, 1,080 ticks | [2e2381b](https://github.com/notakshayp/rakt/commit/2e2381b72c94570edd9951fa602c6fca4838a473) | State-based uploads at [e901742](https://github.com/notakshayp/rakt/commit/e901742ac1a807a65096d24c6181ba0c435b22ed) |
 | --- | ---: | ---: |
 | Lamp uploads | 1,080 | 2 |
 | Packed geometry committed by the CPU replay | 81,890,496 B | 80,295,056 B |
@@ -67,11 +97,11 @@ Run `blood run prism.mossfall --release` from a fresh SDK export with Blood 0.0.
 
 The **Mossfall route** benchmark checks the two lamp uploads and packed geometry total. Both exports produced the same gameplay digest, cue at tick 825, and 49 byte-identical CPU images. All six pose records matched after excluding only `audit.geometry.uploaded_bytes`. The reduction is 1,595,440 packed bytes per route. Device transfer and frame pacing still require the Metal run below.
 
-## Measure CPU mesh staging
+### Measure CPU mesh staging
 
 Use `blood run prism.mossfall --release` in the SDK export above. The CPU replay and Metal uploader clear and refill one staging mesh. The Metal upload copies the packed vertices and indices before the next fill. The CPU gallery still prepares its own meshes.
 
-| Native Linux x86-64, 3,238 preparations after tick zero | [4568b0b](https://github.com/notakshayp/rakt/commit/4568b0b01923dda116238eb53ff0306991c10201) fresh buffers | Reused staging |
+| Native Linux x86-64, 3,238 preparations after tick zero | [4568b0b](https://github.com/notakshayp/rakt/commit/4568b0b01923dda116238eb53ff0306991c10201) fresh buffers | Reused staging at [47fa90b](https://github.com/notakshayp/rakt/commit/47fa90b7af4a5d479b7177e4d54bd3ab9a706ed5) |
 | --- | ---: | ---: |
 | Heap allocations while preparing meshes | 49,202 | 0 |
 | Cumulative heap bytes allocated during preparation | 254,202,512 B | 0 B |
@@ -80,7 +110,7 @@ For the baseline, export the linked revision and copy in the updated `prism/holl
 
 Both runs submitted 80,295,056 packed bytes. The `mesh_digest` over every submitted vertex and index buffer was `3e3b2c82efff5dea4cb49693d78b632b25f2b1c71bad20ebede7ef52b77d752a`. All 49 CPU PNGs and six pose records matched byte for byte, with the gameplay digest unchanged and the cue still at tick 825. The **Mossfall route** row checks the warm allocation counts and verifies the packed digest across both replays.
 
-## Measure draw list reuse
+### Measure draw list reuse
 
 In [#3](https://github.com/notakshayp/rakt/issues/3), the Metal scene renderer keeps storage for the shadow, reflection and camera draw lists on its owner thread. Encoding consumes each list before the next submission can refill it. The owning `scene_plan` API remains available for isolated queries.
 
@@ -88,7 +118,7 @@ Run `blood run prism.mossfall --release` in the exported SDK above with Blood 0.
 
 The three chunk passes now prepare their clipping planes in fixed storage. A view needs the near plane, four side planes, an optional far plane and, for a reflection, the water plane. Callers of `projection_frustum` and `reflection_frustum` can still append their own planes to the returned list.
 
-| Planner memory on native Linux x86-64, 1,079 calls after tick zero | [4af08e2](https://github.com/notakshayp/rakt/commit/4af08e2419c2c913ddd938e1953c944c56adfb85) | Fixed plane storage |
+| Planner memory on native Linux x86-64, 1,079 calls after tick zero | [4af08e2](https://github.com/notakshayp/rakt/commit/4af08e2419c2c913ddd938e1953c944c56adfb85) | Fixed plane storage at [8e125b1](https://github.com/notakshayp/rakt/commit/8e125b1a4d711a4427cbac96bb28e26388a77dca) |
 | --- | ---: | ---: |
 | Reused lists, heap allocations | 6,474 | 0 |
 | Reused lists, cumulative allocation bytes | 1,916,304 | 0 |
@@ -97,24 +127,24 @@ The three chunk passes now prepare their clipping planes in fixed storage. A vie
 
 Export both revisions and run the same command to reproduce the counts, then compare their `prism-results/mossfall` directories with `diff -r`. All 49 CPU PNGs and six pose records matched byte for byte. The geometry digest, gameplay digest and cue at tick 825 also matched. The **Mossfall route** row requires zero warmed heap allocations and zero cumulative allocation bytes for the reused planner. The counters cover CPU draw planning, outside mesh packing, driver storage and display timing.
 
-## Measure material slot validation
+### Measure material slot validation
 
 The scene uploader checks cutout and typed material selectors in one pass when the mesh uses those selectors. It keeps each result independent so the same upload errors take precedence as before. The public single-selector queries remain available.
 
 Run `blood run prism.mossfall --release` in the standalone export. The same 1,080-tick scene runs once with the combined check and once with two separate queries. The report counts indexed corners for each complete selector scan. The mixed-selector unit test checks both tags, conflicting corners, and indices outside the vertex buffer.
 
-| Native Linux x86-64, 1,080 ticks | Separate cutout and material checks | Combined check |
+| Native Linux x86-64, 1,080 ticks | Separate cutout and material checks | Combined check at [9f3a467](https://github.com/notakshayp/rakt/commit/9f3a467cfa44e44a55b61f1e2e4d76a20602f7c6) |
 | --- | ---: | ---: |
 | Material selector corner reads | 13,025,448 | 6,512,724 |
 | Packed geometry submitted by the CPU replay | 80,295,056 B | 80,295,056 B |
 
 The two checks produced the same slot masks and geometry digest. Compared with [cd55b17](https://github.com/notakshayp/rakt/commit/cd55b17284bc4cfbb1da3febd788b0d9d265003a), the 49 CPU images, six pose records, gameplay digest and cue at tick 825 all matched. The read count excludes mesh bounds and index validation. It does not measure Metal uploads, rendering, or presentation timing.
 
-## Measure index reads before upload
+### Measure index reads before upload
 
 Scene uploads now validate index bounds during the selector scan. On the same native 1,080-tick route, the separate layout and selector calls read 13,025,448 indices. The combined call reads 6,512,724. Run `blood run prism.mossfall --release` and compare `separate_layout_index_reads` with `upload_index_reads`. This count follows complete Blood index traversals. Packed position bounds are still computed from the vertex buffer, and the foreground Apple test below measures rendering and presentation.
 
-Run `blood test -k 'scene chunk layout' --engine native --release` to reproduce the error-order control. When the first triangle mixes selector classes, an invalid index in a later triangle or a non-finite packed position still rejects the mesh layout. Compare the exported `prism-results/mossfall` directories against [5a92cb2](https://github.com/notakshayp/rakt/commit/5a92cb2ad6523cf1bd3d2029471794a0613e41f5) for the 49 matched CPU images and six poses.
+Run `blood test -k 'scene chunk layout' --engine native --release` to reproduce the error-order control. When the first triangle mixes selector classes, an invalid index in a later triangle or a non-finite packed position still rejects the mesh layout. Compare the exported `prism-results/mossfall` directories at [5a92cb2](https://github.com/notakshayp/rakt/commit/5a92cb2ad6523cf1bd3d2029471794a0613e41f5) and [53f3533](https://github.com/notakshayp/rakt/commit/53f35339cdd41d915b068ee6ec1d3c4f806701ab) for the 49 matched CPU images and six poses.
 
 ### Validate meshes with no atlas selectors
 
@@ -130,11 +160,11 @@ Export the SDK at [53f3533](https://github.com/notakshayp/rakt/commit/53f35339cd
 
 The standalone route verified both selector classes on the cue-time near courier mesh, with the expected atlas masks and full corner validation after the first tagged vertex. The main route kept all 1,080 gameplay ticks, cue 825, all 80,295,056 packed bytes and all 55 CPU files. The **Mossfall route** row checks the logical CPU reads. These counts exclude memory transactions, GPU timings and frame delivery.
 
-## Retain the meadow and waterfall indices
+### Retain the meadow and waterfall indices
 
 On the first draw the game uploads both buffers for every chunk. On later draws the meadow and waterfall replace their vertices and keep the same immutable index buffers. The courier continues uploading both buffers because its LOD and blinking change topology. Call `rakt.mac.replace_scene_vertices` after an ordinary scene upload when the index data will stay resident. The vertex count must match, every position must be finite, and neither buffer layout can select a typed material or a cutout island. Use `upload_chunk` for topology or selector changes. The renderer publishes the new buffer and bounds together, preserving the handle and draw order.
 
-In standalone exports of [8a8539c](https://github.com/notakshayp/rakt/commit/8a8539cc824f953c60ddccb7ae80f0430ea100ec) and this revision, run `blood run prism.mossfall --release`. The current report includes the full-upload replay in `full_upload_bytes` and verifies the original index bytes throughout both animated meshes.
+In standalone exports of [8a8539c](https://github.com/notakshayp/rakt/commit/8a8539cc824f953c60ddccb7ae80f0430ea100ec) and [5425089](https://github.com/notakshayp/rakt/commit/5425089ef567b0d6a1e9b1387c24eba4c6ebd8e4), run `blood run prism.mossfall --release`. The later report includes the full-upload replay in `full_upload_bytes` and verifies the original index bytes throughout both animated meshes.
 
 | Native Linux x86-64, 1,080 ticks | Previous | Vertex-only replacement |
 | --- | ---: | ---: |
@@ -150,7 +180,7 @@ Compare the 49 PNGs with `cmp`. For the six `pose-<tick>.json` records, remove o
 
 After the first upload, the wind meadow and waterfall now generate only their animated vertices. The full replay still builds fresh indices and compares its packed geometry digest with the vertex-only replay, which uses the first upload's indices. The courier, initial upload and lamp change still build complete meshes.
 
-Export the SDK at [2d52c34](https://github.com/notakshayp/rakt/commit/2d52c343f5e973276d6d9a79eb09d50898566f7d) and this revision using the commands above. Run `blood run prism.mossfall --release` in each export. At 2d52c34, each mesh preparation wrote its indices, so calculate `4 * upload_index_reads + retained_index_bytes` from its report. The updated report counts writes directly in `generated_index_bytes` and confirms the original count in the full-build control `full_generated_index_bytes`. Compare the two `prism-results/mossfall` directories with `diff -r`.
+Export the SDK at [2d52c34](https://github.com/notakshayp/rakt/commit/2d52c343f5e973276d6d9a79eb09d50898566f7d) and [caf6407](https://github.com/notakshayp/rakt/commit/caf6407a1ea338ae86847a0972311085cc4f3a2e) using the commands above. Run `blood run prism.mossfall --release` in each export. At 2d52c34, each mesh preparation wrote its indices, so calculate `4 * upload_index_reads + retained_index_bytes` from its report. The updated report counts writes directly in `generated_index_bytes` and confirms the original count in the full-build control `full_generated_index_bytes`. Compare the two `prism-results/mossfall` directories with `diff -r`.
 
 | Native Linux x86-64, 1,080 ticks | Regenerate indices | Generate vertices only on reuse |
 | --- | ---: | ---: |
@@ -192,4 +222,4 @@ To switch modes change the marker, sign again and reopen. Check `prism-results/m
 ffmpeg -framerate 30 -start_number 0 -i prism-results/mossfall/frame-%d.png -itsoffset 27.5 -i ember.wav -map_metadata -1 -c:v libx264 -pix_fmt yuv420p -c:a aac -t 36 Mossfall.mp4
 ```
 
-The automated hardware pass requires a fresh gameplay digest match, six paired images, the cue at tick 825 and 1,080 GPU timings. Device execution, the film, actual display pacing and the M5 budget remain unverified here. This fixture uses procedural moving geometry and a finite point light at the lamp. Skinned facial animation, glass and the final surface and weather treatment still need integration for [#3](https://github.com/notakshayp/rakt/issues/3).
+The automated hardware pass requires a fresh gameplay digest match, six paired images, the cue at tick 825 and 1,080 GPU timings. Device execution with the new materials, the film, actual display pacing and the M5 budget remain unverified here. This fixture uses procedural moving geometry and a finite point light at the lamp. Skinned facial animation, glass and the final surface and weather treatment still need integration for [#3](https://github.com/notakshayp/rakt/issues/3).
