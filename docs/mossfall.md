@@ -110,6 +110,12 @@ Run `blood run prism.mossfall --release` in the standalone export. The same 1,08
 
 The two checks produced the same slot masks and geometry digest. Compared with [cd55b17](https://github.com/notakshayp/rakt/commit/cd55b17284bc4cfbb1da3febd788b0d9d265003a), the 49 CPU images, six pose records, gameplay digest and cue at tick 825 all matched. The read count excludes mesh bounds and index validation. It does not measure Metal uploads, rendering, or presentation timing.
 
+## Measure index reads before upload
+
+Scene uploads now validate index bounds during the selector scan. On the same native 1,080-tick route, the separate layout and selector calls read 13,025,448 indices. The combined call reads 6,512,724. Run `blood run prism.mossfall --release` and compare `separate_layout_index_reads` with `upload_index_reads`. This count follows complete Blood index traversals. Packed position bounds are still computed from the vertex buffer, and the foreground Apple test below measures rendering and presentation.
+
+Run `blood test -k 'scene chunk layout' --engine native --release` to reproduce the error-order control. When the first triangle mixes selector classes, an invalid index in a later triangle or a non-finite packed position still rejects the mesh layout. Compare the exported `prism-results/mossfall` directories against [5a92cb2](https://github.com/notakshayp/rakt/commit/5a92cb2ad6523cf1bd3d2029471794a0613e41f5) for the 49 matched CPU images and six poses.
+
 ## Run the Apple silicon build
 
 The shared device check is `blood run rakt.bench -- --metal`. For manual control, continue in the exported directory on a Mac with a graphical session.
