@@ -97,6 +97,19 @@ The three chunk passes now prepare their clipping planes in fixed storage. A vie
 
 Export both revisions and run the same command to reproduce the counts, then compare their `prism-results/mossfall` directories with `diff -r`. All 49 CPU PNGs and six pose records matched byte for byte. The geometry digest, gameplay digest and cue at tick 825 also matched. The **Mossfall route** row requires zero warmed heap allocations and zero cumulative allocation bytes for the reused planner. The counters cover CPU draw planning, outside mesh packing, driver storage and display timing.
 
+## Measure material slot validation
+
+The scene uploader reads each indexed corner once to check the cutout and typed material selectors. It keeps each result independent so the same upload errors take precedence as before. The public single-selector queries remain available.
+
+Run `blood run prism.mossfall --release` in the standalone export. The same 1,080-tick scene runs once with the combined check and once with two separate queries. The report counts indexed corners for each complete selector scan. The mixed-selector unit test checks both tags, conflicting corners, and indices outside the vertex buffer.
+
+| Native Linux x86-64, 1,080 ticks | Separate cutout and material checks | Combined check |
+| --- | ---: | ---: |
+| Material selector corner reads | 13,025,448 | 6,512,724 |
+| Packed geometry submitted by the CPU replay | 80,295,056 B | 80,295,056 B |
+
+The two checks produced the same slot masks and geometry digest. Compared with [cd55b17](https://github.com/notakshayp/rakt/commit/cd55b17284bc4cfbb1da3febd788b0d9d265003a), the 49 CPU images, six pose records, gameplay digest and cue at tick 825 all matched. The read count excludes mesh bounds and index validation. It does not measure Metal uploads, rendering, or presentation timing.
+
 ## Run the Apple silicon build
 
 The shared device check is `blood run rakt.bench -- --metal`. For manual control, continue in the exported directory on a Mac with a graphical session.
