@@ -1,0 +1,148 @@
+namespace cellcheck
+
+@derive(Copy)
+priv struct Due {
+    job:rakt.partition.Read
+    tick:u64
+    cancelled:bool = false
+    damaged:bool = false
+}
+
+@derive(std.Json)
+priv struct Run {
+    frames:u64
+    stats:rakt.partition.Stats
+    walked:u64
+    flown:u64
+    checks:u64
+    visible:u64
+    crossings:u64
+    links:u64
+    layers:u64
+    returned:bool
+    withheld:u64
+    control_bytes:u64
+    owner_heap_bytes:u64 = 0
+    owner_with_reader:u64 = 0
+    frame_allocations:u64 = 0
+    frame_bytes:u64 = 0
+    state:str
+    p50_ns:u64 = 0
+    p95_ns:u64 = 0
+    p99_ns:u64 = 0
+    worst_ns:u64 = 0
+}
+
+/// Keep eight reads unanswered for eight frames, then deliver with
+/// deterministic jitter. A broken first reply must be retried.
+priv fn schedule(w:rakt.partition.World,o:Oracle,mut wait:Vec<Due>,t:u64) -> bool {
+    let bytes = 0u64
+    for i in 0..wait.len() {
+        let job = wait[i].job
+        if !wanted(o,job.cell) { wait[i].cancelled = true }
+        if rakt.partition.revoked(w,job)!=wait[i].cancelled { return false }
+        bytes += job.bytes
+    }
+    let n = 0u64
+    let issued = rakt.partition.reads(w)
+    for owner in rakt.partition.owners(w) {
+        if owner.ready || wait.len()>=8 { continue }
+        let pending = false
+        for d in wait { if d.job.cell==owner.cell && !d.cancelled { pending = true } }
+        if pending { continue }
+        if n>=issued.len() || issued[n].cell!=owner.cell { return false }
+        let job = issued[n]
+        let delay = if t==0 { 8u64 } else if job.ticket%11==0 { 5u64 } else { 1u64 }
+        wait.push(.{job:job,tick:t+delay,damaged:t==0 && job.cell==HOME})
+        bytes += job.bytes
+        n += 1
+    }
+    let s = rakt.partition.stats(w)
+    n==issued.len() && bytes==s.flight_bytes && bytes<=65536 && s.outstanding==wait.len() &&
+        s.resident+s.outstanding<=96 && s.outstanding<=8 && s.denied==0
+}
+
+priv fn step(mut w:rakt.partition.World,pack:[u8],due:[Due],players:[rakt.partition.Player],t:u64) -> bool {
+    for d in due {
+        let r = d.job
+        if r.offset>pack.len() || r.bytes>pack.len()-r.offset { return false }
+        let length = if d.damaged { r.bytes-1 } else { r.bytes }
+        let accepted = rakt.partition.answer(mut w,r,pack[r.offset..r.offset+length])
+        if accepted!=( !d.cancelled && !d.damaged ) { return false }
+    }
+    rakt.partition.advance(mut w,t+1,players,season(t))
+}
+
+/// No file capability in the entire traversal. Timing excludes input,
+/// scheduling, the exhaustive reference, saving, pictures and startup.
+priv fn cross(mut w:rakt.partition.World,pack:[u8],reverse:bool,timed:bool) -> Option<Run> needs { std.sys.Clock } {
+    let start_bytes = std.perf.heap_bytes()
+    let o = oracle()
+    o.hash.update(pack)
+    let wait = Vec.with_capacity<Due>(8)
+    let due = Vec.with_capacity<Due>(8)
+    let costs = Vec.with_capacity<u64>(FRAMES)
+    let measured = std.perf.heap_bytes()-start_bytes+std.mem.size_of<Oracle>()+
+        2*std.mem.size_of<Vec<Due>>()+std.mem.size_of<Vec<u64>>()
+    let withheld = 0u64
+    let allocated = 0u64
+    let bytes = 0u64
+    for t in 0..FRAMES {
+        due.truncate(0)
+        let keep = 0u64
+        for i in 0..wait.len() {
+            let d = wait[i]
+            if d.tick<=t {
+                if !d.cancelled && !d.damaged { o.loaded[d.job.cell] = true }
+                due.push(d)
+            } else {
+                wait[keep] = d
+                keep += 1
+            }
+        }
+        wait.truncate(keep)
+        let agents = [walker(t),pilot(t)]
+        if reverse {
+            agents = [pilot(t),walker(t)]
+            for i in 0..due.len()/2 {
+                let j = due.len()-1-i
+                let a = due[i]
+                due[i] = due[j]
+                due[j] = a
+            }
+        }
+        let allocations = std.perf.heap_allocs()
+        let size = std.perf.heap_bytes()
+        let start = if timed { std.sys.Clock.now() } else { 0u64 }
+        if !step(mut w,pack,due.view_of(),agents,t) { return .None }
+        let elapsed = if timed { std.sys.Clock.now()-start } else { 0u64 }
+        allocated += std.perf.heap_allocs()-allocations
+        bytes += std.perf.heap_bytes()-size
+        if timed { costs.push(elapsed) }
+        if t==20 {
+            if !rakt.partition.change(mut w,.{cell:HOME,item:0,value:777}) ||
+               !rakt.partition.change(mut w,.{cell:HOME,item:1,value:0,removed:true}) { return .None }
+        }
+        if !check(w,mut o,t) || !schedule(w,o,mut wait,t) { return .None }
+        if t<8 && rakt.partition.stats(w).resident==0 && wait.len()==8 { withheld += 1 }
+    }
+    if !rakt.partition.advance(mut w,FRAMES+1,[],0) { return .None }
+    for d in wait { if rakt.partition.answer(mut w,d.job,[]) { return .None } }
+    let s = rakt.partition.stats(w)
+    if s.resident!=0 || s.outstanding!=0 || s.flight_bytes!=0 || s.cancelled==0 || s.cancelled!=s.late ||
+       s.requested!=s.accepted+s.late+s.corrupt || s.accepted!=s.retired || s.corrupt!=1 ||
+       s.placements!=1000000 || s.pack_bytes!=32000000 || s.edits!=2 || s.reserved_bytes>4194304 ||
+       !o.returned || o.modes!=255 || o.links==0 || o.crossings==0 || withheld!=8 ||
+       traversed(o.walked.view_of())!=80 || traversed(o.flown.view_of())!=80 { return .None }
+    let result = Run {frames:FRAMES,stats:s,walked:80,flown:80,checks:o.checks,visible:o.visible,crossings:o.crossings,links:o.links,
+        layers:o.modes,returned:o.returned,withheld:withheld,control_bytes:std.num.max(control_bytes(),measured),
+        frame_allocations:allocated,frame_bytes:bytes,state:std.enc.hex_32(o.hash.finish())}
+    if timed {
+        costs.sort()
+        result.p50_ns = costs[(FRAMES*50-1)/100]
+        result.p95_ns = costs[(FRAMES*95-1)/100]
+        result.p99_ns = costs[(FRAMES*99-1)/100]
+        result.worst_ns = costs[FRAMES-1]
+    }
+    .Some(move result)
+}

@@ -18,6 +18,8 @@ In the plans, green things were drawn, orange ones are hidden, and dark ones lie
 
 A thing is left out only when it is certain to be hidden, so nothing pops in late. After a camera cut, start with a new `past`.
 
+A piece’s direction (`way`) and minimum cosine (`cut`) describe a cone around its triangle normals. When you build a `world`, it checks these hints against the vertices once. If the cone misses a normal or the hint is invalid, that piece skips the facing test. Other pieces can still be culled.
+
 ## Move things
 
 `add`, `change` and `remove` alter single things. A thing keeps its number until you remove it. Writing to `things` directly alters nothing that is drawn. `stand_in` places a corner of a thing, and answers with `None` for a number that no thing has now. Call `refresh` once after the changes of a frame. Forgetting it costs time, never pixels.
@@ -30,6 +32,12 @@ A thing is left out only when it is certain to be hidden, so nothing pops in lat
 `reasons` holds one entry for each thing: `Outside`, `Hidden`, `Seen` or `New`. `Steps` turns each saving on or off.
 
 ## Check it
+
+Run `blood test -k rakt.drawlist` in the repository. In an [exported SDK](motion.md#reproduce), `blood test -k 'a reversed facing hint'` compares the selected triangles with a draw that skips culling. Reversing one hint used to hide all 2,628 pixels of a front-facing triangle. The fixed image matches the reference in color, object ID and depth (within 1e-9) at all 320 × 180 pixels.
+
+| Before | Fixed |
+| --- | --- |
+| ![Empty frame after a reversed hint hid the triangle](evidence/facing-before.png) | ![Triangle visible with the same reversed hint](evidence/facing-fixed.png) |
 
 The **One draw list** row in the [shared suite](benchmarks.md) runs the example. In an exported SDK:
 

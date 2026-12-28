@@ -24,4 +24,141 @@ The demo runs 3,601 ticks and keeps the final 120 inputs. The gate opens during 
 
 The [shared suite](benchmarks.md) runs both commands in separate processes. It checks that an invalid destination reports `write_failed`, the saved window still replays, and a truncated JSON file is rejected. Regular `.rkt` replays still use their existing format.
 
-This slice covers a stock gate replay generated on request. Capturing after a live process trap, recording general game events, and exercising a full disk or a crash during the write are further work.
+This demo generates a stock Gate replay on request. The checks below cover interrupted publication, a goal timeout and a native Gate worker trap.
+
+## Preserve a checkpoint across an interrupted write
+
+Use a dedicated, trusted folder for one writer at a time. `checkpoint` validates an existing capture, stages it and publishes it through the [save store](saves.md). The store reuses a fixed pair of generations with CRC32 over the serialized payload. `recover` replays the most recent committed generation through the Gate simulation, with fallback on a damaged envelope or checksum. It reports the generation and any recovery reason. Connected Gate captures use format 1. The regular `replay` command still reads standard `.rkt` tapes.
+
+The shared **Gate crash recovery** row uses the following commands in separate processes. The writer probe stages an extra input, writes a separate fixture for the second publication and exits before publishing. A second probe damages the pending envelope and confirms publication is refused.
+
+```sh
+mkdir -p out
+dir=$(mktemp -d out/gate-crash.XXXXXX)
+blood build rakt.headless -o rakt
+blood build rakt.checks.stage_gate_crash_probe -o out/gate-crash-stage
+./rakt crash-window demo "$dir/first.json"
+./rakt crash-window checkpoint "$dir/first.json" "$dir/store"
+./out/gate-crash-stage "$dir/store" "$dir/next.json"
+./rakt crash-window recover "$dir/store"
+./out/gate-crash-stage "$dir/store" "$dir/next.json" --refuse-publish
+./rakt crash-window recover "$dir/store"
+./rakt crash-window checkpoint "$dir/next.json" "$dir/store"
+./rakt crash-window recover "$dir/store"
+printf '%s' '{"crc32":' > "$dir/store/slot-1-0.json"
+./rakt crash-window recover "$dir/store"
+```
+
+| Recovery step | Generation | Ending tick | Reason |
+| --- | ---: | ---: | --- |
+| Writer exits after staging | 1 | 3,601 | `interrupted` |
+| Publication refuses the damaged pending file | 1 | 3,601 | `interrupted` |
+| Replacement is published | 2 | 3,602 | — |
+| Test truncates generation 2 | 1 | 3,601 | `envelope` |
+
+Each replay confirms position 110 and the gate opening at tick 3,530. The process interruption is at the boundary between staging and publication. Truncation is injected into the disposable test store. Power loss and a physical full disk still need verification.
+
+## Capture a Gate goal timeout
+
+Opt in with `scenario run gate --crash-store DIR` to save the final inputs when the Gate scenario finishes without meeting its goal. The command keeps exit status 1 and the ordinary `goal_timeout` diagnostic. Its `crash_capture` field gives the committed generation or the storage error. Successful scenarios, invalid fixtures and runs without the flag do not write a crash capture.
+
+The supervisor derives the checkpoint and at most 120 inputs from the logical controls acknowledged after completed Gate steps. Only the typed Gate state and logical inputs go into the local store. Reopen the report via `crash-window recover` in a fresh process. This example handles a normal failed goal. The next example exercises a native runtime trap.
+
+```sh
+mkdir -p out
+dir=$(mktemp -d out/gate-timeout.XXXXXX)
+mkdir "$dir/fixtures"
+printf '%s\n' '{"scene":"gate","seed":7,"goal":"open","steps":[{"ticks":140,"input":{}}]}' > "$dir/fixtures/gate.json"
+blood build rakt.headless -o rakt
+(
+    cd "$dir"
+    ../../rakt scenario run gate --crash-store saved
+    printf 'scenario exit=%s\n' "$?"
+    ../../rakt crash-window recover saved
+    ../../rakt scenario run gate --crash-store fixtures/gate.json
+    printf 'scenario with write refusal exit=%s\n' "$?"
+    printf '%s\n' 'blocked tape directory' > out
+    ../../rakt scenario run gate --record --crash-store recorded
+    printf 'scenario with tape write refusal exit=%s\n' "$?"
+    ../../rakt crash-window recover recorded
+)
+```
+
+The idle fixture misses the open-gate goal at tick 140. The baseline returned exit 1 and created no store. With capture enabled it still returns exit 1, commits generation 1 and replays 120 inputs from checkpoint 20 to tick 140 at position 32. Supplying the fixture file as the destination refuses the write while preserving the goal diagnostic and exit 1.
+
+The last commands obstruct the optional `--record` tape with a regular file called `out`. The scenario exits 3 and reports `record_error: "write_failed"` alongside `goal_timeout`. Recovery independently replays the same 120 inputs through tick 140 from `recorded`. A successful Gate run with the same tape obstruction reports `record_write_failed` and creates no crash capture.
+
+### Replay the disconnected plate
+
+The stock `broken` scenario walks to the plate with its trigger disconnected.
+It ends at position 108 after 40 ticks with the gate still closed.
+
+```sh
+mkdir -p out
+dir=$(mktemp -d out/broken-gate.XXXXXX)
+blood build rakt.headless -o rakt
+./rakt scenario run broken --crash-store "$dir/store"
+printf 'scenario exit=%s\n' "$?"
+./rakt crash-window recover "$dir/store"
+```
+
+The previous engine rejected the flag with exit 2 and created no store.
+[Baseline db061ed](https://github.com/notakshayp/rakt/commit/db061ede7cab350ebd7bbb0d7931c9883440c56f)
+
+The scenario now exits 1 with the original `goal_timeout` and a committed
+generation. A fresh Linux x86-64 recovery process reports the checkpoint,
+40 verified inputs and the closed gate.
+
+```text
+{"ok":true,"generation":1,"recovery":null,"checkpoint_tick":0,"verified_inputs":40,"state":{"tick":40,"x":108,"opened_at":0}}
+```
+
+The shared Gate timeout check repeats this route. Its window uses format 2
+to select the disconnected plate. Format 1 still uses the connected plate.
+
+## Capture a Gate runtime trap
+
+The same `scenario run gate --crash-store DIR` command runs an opt-in Gate scenario in a separate process. Each completed step sends one byte containing the five logical input flags. The parent can reconstruct a bounded 120-input window even when the worker traps. The normal worker exit and goal-timeout diagnostic are preserved. If the worker exits with the Blood runtime trap code 101, the parent saves only the completed prefix and itself exits 101. The compiler's original diagnostic goes to stderr. Its text is never stored.
+
+The **Gate trap capture** check runs a separate native Blood fixture. It walks right for 40 ticks, back for 20 and idles through tick 140, then triggers a real bounds trap before processing the next input. To repeat that check:
+
+```sh
+mkdir -p out
+dir=$(mktemp -d out/gate-trap.XXXXXX)
+blood build rakt.headless -o rakt
+blood build rakt.checks.gate_trap_probe -o out/gate-trap-probe
+./out/gate-trap-probe --worker > "$dir/receipts"
+printf 'worker exit=%s\n' "$?"
+test ! -e "$dir/store"
+./out/gate-trap-probe "$dir/store"
+printf 'supervised exit=%s\n' "$?"
+./rakt crash-window recover "$dir/store"
+```
+
+Both processes print a bounds-check diagnostic to stderr and exit 101. The worker alone writes no capture. The parent publishes generation 1. Passing an existing regular file as the destination preserves exit 101 and reports the publication error. A fresh recovery process reports:
+
+```text
+{"ok":true,"generation":1,"recovery":null,"checkpoint_tick":20,"verified_inputs":120,"state":{"tick":140,"x":72,"opened_at":30}}
+```
+
+### Capture a Gate worker abort
+
+Run the same fixture with `--abort` to raise SIGABRT after tick 140. The supervisor reports the signal and returns exit 134. It saves the validated input prefix even if the abort interrupts the final diagnostic. The fixture disables core files for this run.
+
+```sh
+dir=$(mktemp -d out/gate-abort.XXXXXX)
+status=0
+./out/gate-trap-probe "$dir/store" --abort || status=$?
+printf 'supervisor exit=%s\n' "$status"
+./rakt crash-window recover "$dir/store"
+```
+
+With the same fixture built against main `58fb096`, the child died from SIGABRT after sending 140 receipts. The supervisor returned exit 3 with `gate_worker_io`, and recovery returned `empty`. The current implementation produces the following output on Linux x86-64 with Blood 0.0.19.
+
+```text
+{"ok":false,"error":"worker_abort","worker_signal":6,"tick":140,"crash_capture":{"ok":true,"generation":1}}
+supervisor exit=134
+{"ok":true,"generation":1,"recovery":null,"checkpoint_tick":20,"verified_inputs":120,"state":{"tick":140,"x":72,"opened_at":30}}
+```
+
+The `--terminate` control sends SIGTERM after the same route. It returns exit 3 with `gate_worker_io` and leaves the store empty. The shared Gate trap capture check runs the bounds trap, abort and termination cases. Live games, other exit causes, general event logs and physical disk failures still need verification. A trap or abort before the first completed step has no replay to save.
