@@ -1,0 +1,316 @@
+namespace rakt.entities
+
+/// Component types own their invariants, including the finite range of any
+/// floating-point fields. Check them on initial load, restore and every edit.
+pub trait Field {
+    fn valid_field(value:Self) -> bool
+}
+
+/// One proposal per matching entity. None refuses the entire publication.
+/// A rule and its captures are shared read-only between workers. To keep
+/// results deterministic, use only the supplied row and immutable inputs.
+pub trait Rule<T> {
+    fn apply_row(rule:Self,h:Handle,at:rakt.spatial.Point,old:T) -> Option<T> from {}
+}
+
+@derive(Copy,std.Json)
+pub struct Sample<T> { pub value:T, pub changed:u64 = 0 }
+
+@derive(std.Json)
+pub struct FieldSnapshot<T> {
+    pub format:u64 = 2
+    pub table_tick:u64
+    pub level:u64
+    pub epoch:u64
+    pub resource:u64
+    pub revision:u64 = 0
+    pub handles:Vec<Handle>
+    pub samples:Vec<Sample<T>>
+}
+
+/// Independent components are stored in independent typed lists. Keep the
+/// matching handle list to reject a same-size replacement or a respawn.
+pub struct Column<T> {
+    level:u64
+    epoch:u64
+    resource:u64
+    revision:u64
+    handles:Vec<Handle>
+    live:Vec<Sample<T>>
+    draft:Vec<Sample<T>>
+}
+
+priv fn bound(t:Table,level:u64,epoch:u64,handles:[Handle]) -> bool {
+    if t.level != level || t.epoch != epoch || handles.len() != row_count(t) { return false }
+    for i in 0..handles.len() {
+        if handles[i] != t.keys[i].handle { return false }
+    }
+    true
+}
+
+pub fn restore_field<T:Field + std.Copy + std.Storable>(t:Table,s:FieldSnapshot<T>) -> Option<Column<T>> {
+    if s.format != 2 || s.table_tick != t.tick || s.resource < 2 || s.samples.len() != row_count(t) ||
+       !bound(t,s.level,s.epoch,s.handles.view_of()) { return .None }
+    for a in s.samples {
+        if !a.value.valid_field() || a.changed > s.revision { return .None }
+    }
+    .Some(.{level:s.level,epoch:s.epoch,resource:s.resource,revision:s.revision,handles:s.handles.clone(),
+        live:s.samples.clone(),draft:s.samples.clone()})
+}
+
+/// Record the table clock at the save boundary. Component revisions run
+/// independently, so an idle field can have a much older change stamp.
+pub fn field_snapshot<T:std.Copy + std.Storable>(t:Table,c:Column<T>) -> Option<FieldSnapshot<T>> {
+    if !bound(t,c.level,c.epoch,c.handles.view_of()) { return .None }
+    .Some(.{table_tick:t.tick,level:c.level,epoch:c.epoch,resource:c.resource,revision:c.revision,
+        handles:c.handles.clone(),samples:c.live.clone()})
+}
+
+/// Supply one value per entity in ascending stable ID order. Resource IDs
+/// 0 and 1 belong to the table. Use a distinct number for each other column.
+pub fn column<T:Field + std.Copy + std.Storable>(t:Table,resource:u64,values:[T]) -> Option<Column<T>> {
+    let n = row_count(t)
+    if resource < 2 || values.len() != n { return .None }
+    let c = Column<T> {level:t.level,epoch:t.epoch,resource:resource,revision:0,
+        handles:Vec.with_capacity(n),live:Vec.with_capacity(n),draft:[]}
+    for i in 0..n {
+        if !values[i].valid_field() { return .None }
+        c.handles.push(t.keys[i].handle)
+        c.live.push(.{value:values[i]})
+    }
+    c.draft = c.live.clone()
+    .Some(move c)
+}
+
+pub fn field_revision<T>(c:Column<T>) -> u64 { c.revision }
+pub fn field_job<T>(c:Column<T>) -> rakt.crew.Job { .{reads:[0,1],writes:[c.resource]} }
+
+pub fn field_bytes<T>(c:Column<T>) -> u64 {
+    c.handles.cap()*std.mem.size_of<Handle>()+(c.live.cap()+c.draft.cap())*std.mem.size_of<Sample<T>>()
+}
+
+pub fn read_field<T:std.Copy>(c:Column<T>,h:Handle) -> Option<T> {
+    let lo = 0u64
+    let hi = c.handles.len()
+    while lo < hi {
+        let mid = (lo+hi)/2
+        let here = c.handles[mid]
+        if h == here { return .Some(c.live[mid].value) }
+        if here.id < h.id { lo = mid+1 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn field_at<T:std.Copy>(c:Column<T>,i:u64) -> Option<Sample<T>> {
+    if i >= c.live.len() { return .None }
+    .Some(c.live[i])
+}
+
+pub fn select_field<T>(t:Table,c:Column<T>,f:Filter,mut out:Vec<Handle>) -> bool {
+    if !valid_filter(f,c.revision) || !bound(t,c.level,c.epoch,c.handles.view_of()) { return false }
+    let (first,end) = subset(t,f)
+    out.clear()
+    for i in first..end {
+        let j = target(t,f,i)
+        if selected(t.keys[j],c.live[j].changed,f) { out.push(c.handles[j]) }
+    }
+    true
+}
+
+priv fn stage_field<T:Field + std.Copy + std.Storable + std.Eq + std.Portable + std.Shareable,R:Rule<T> + std.Shareable>(
+        t:Table,handles:[Handle],old:[Sample<T>],mut draft:[Sample<T>],f:Filter,next:u64,rule:R) -> Option<Work> needs { std.tasks.Tasks } {
+    let valid = std.sync.Atomic.new(true)
+    let total = std.sync.Atomic.new(0u64)
+    let heaps = std.sync.Atomic.new(0u64)
+    let copies = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut draft,BLOCK) { block, part =>
+        let heap = std.perf.heap_allocs()
+        let copied = std.perf.buffer_copies()
+        let count = 0u64
+        for j in 0..part.len() {
+            let i = block*BLOCK+j
+            // Validate each binding on the same worker that reads the row.
+            // This also checks excluded rows, without a serial layout scan.
+            if handles[i] != t.keys[i].handle { valid.store(false,.Relaxed); break }
+            let before = old[i]
+            if !selected(t.keys[i],before.changed,f) { part[j] = before; continue }
+            let .Some(value) = rule.apply_row(t.keys[i].handle,t.live[i].world,before.value) else {
+                valid.store(false,.Relaxed)
+                break
+            }
+            if !value.valid_field() { valid.store(false,.Relaxed); break }
+            part[j] = .{value:value,changed:if value != before.value { next } else { before.changed }}
+            count += 1
+        }
+        let _ = total.fetch_add(count,.Relaxed)
+        let _ = heaps.fetch_add(std.perf.heap_allocs()-heap,.Relaxed)
+        let _ = copies.fetch_add(std.perf.buffer_copies()-copied,.Relaxed)
+    }
+    if !valid.load(.Relaxed) { return .None }
+    .Some(.{visited:total.load(.Relaxed),worker_allocations:heaps.load(.Relaxed),worker_copies:copies.load(.Relaxed)})
+}
+
+pub fn apply_field<T:Field + std.Copy + std.Storable + std.Eq + std.Portable + std.Shareable,R:Rule<T> + std.Shareable>(
+        t:Table,mut c:Column<T>,f:Filter,rule:R) -> Option<Work> needs { std.tasks.Tasks } {
+    if !valid_filter(f,c.revision) || c.revision == std.u64.MAX ||
+       t.level != c.level || t.epoch != c.epoch || c.handles.len() != row_count(t) { return .None }
+    let done = stage_field(t,c.handles.view_of(),c.live.view_of(),mut c.draft.view_of_mut(),f,c.revision+1,rule) ?? return .None
+    std.mem.swap(mut c.live,mut c.draft)
+    c.revision += 1
+    .Some(done)
+}
+
+@derive(Copy,Eq,std.Json)
+priv struct Charge { units:i64, active:bool }
+impl Field for Charge {
+    fn valid_field(v:Charge) -> bool { v.units >= 0 && v.units <= 10 }
+}
+priv struct Drain { broken:bool = false }
+impl Rule<Charge> for Drain {
+    fn apply_row(r:Drain,h:Handle,at:rakt.spatial.Point,old:Charge) -> Option<Charge> {
+        if r.broken && h.id == 30 { return .None }
+        if !old.active || at.x < 0.0 { return .Some(old) }
+        .Some(.{units:old.units-1,active:old.active})
+    }
+}
+
+test "entity columns run typed rules with independent stamps and reject a late broken update" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let .Ok(t) = table(parcel()) else { assert false; return }
+        let input:Vec<Charge> = [.{units:7,active:true},.{units:3,active:false},.{units:1,active:true}]
+        assert column(t,7,input[0..2]) is .None
+        assert column(t,0,input.view_of()) is .None
+        let .Some(c) = column(t,7,input.view_of()) else { assert false; return }
+        input[1].units = -1
+        assert column(t,8,input.view_of()) is .None
+        let plan = [motion_job(),field_job(c)]
+        let .Ok(schedule) = rakt.crew.plan(plan,0) else { assert false; return }
+        assert schedule.stages.len() == 2
+        let .Some(h) = row_handle(t,10) else { assert false; return }
+        assert read_field(c,h) == .Some(.{units:7,active:true})
+        assert apply_field(t,mut c,.{},Drain {broken:true}) is .None
+        assert field_revision(c) == 0 && read_field(c,h) == .Some(.{units:7,active:true})
+        assert apply_field(t,mut c,.{},Drain {}) is .Some(_)
+        let hits:Vec<Handle> = []
+        assert select_field(t,c,.{since:.Some(0)},mut hits) && hits.len() == 2
+        assert hits[0].id == 10 && hits[1].id == 30
+        assert apply_field(t,mut c,.{},Drain {}) is .None
+        assert field_revision(c) == 1 && read_field(c,h) == .Some(.{units:6,active:true})
+        assert apply_field(t,mut c,.{cell:.Some(4)},Drain {}) is .Some(_)
+        assert select_field(t,c,.{since:.Some(1)},mut hits) && hits.len() == 1 && hits[0].id == 10
+        assert read_field(c,h) == .Some(.{units:5,active:true})
+        let other = parcel()
+        other.rows[0].key.handle.serial += 1
+        let .Ok(later) = table(other) else { assert false; return }
+        assert apply_field(later,mut c,.{cell:.Some(4)},Drain {}) is .None
+        assert !select_field(later,c,.{},mut hits)
+        assert field_revision(c) == 2
+    }
+}
+
+test "entity columns require matching handles, counts and versions for typed copies" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let .Ok(t) = table(parcel()) else { assert false; return }
+        let input = Vec.filled<Charge>(3,.{units:5,active:true})
+        let .Some(c) = column(t,2,input.view_of()) else { assert false; return }
+        assert apply_field(t,mut c,.{},Drain {}) is .Some(_)
+        let .Some(saved) = field_snapshot(t,c) else { assert false; return }
+        let packet = std.json.encode(saved)
+        let other = parcel()
+        other.level += 1
+        let .Ok(foreign) = table(other) else { assert false; return }
+        assert field_snapshot(foreign,c) is .None
+        assert restore_field(foreign,saved) is .None
+        assert apply_field(foreign,mut c,.{},Drain {}) is .None
+        let s = std.json.decode<FieldSnapshot<Charge>>(packet) ?? { assert false; return }
+        let .Some(copy) = restore_field(t,s) else { assert false; return }
+        let .Some(again) = field_snapshot(t,copy) else { assert false; return }
+        assert field_revision(copy) == 1 && std.json.encode(again) == packet
+        s.format = 1
+        assert restore_field(t,s) is .None
+        s.format = 2
+        s.samples[2].changed += 1
+        assert restore_field(t,s) is .None
+        s.samples[2].changed -= 1
+        s.handles[1].serial += 1
+        assert restore_field(t,s) is .None
+        s.handles[1].serial -= 1
+        s.samples[1].value.units = -1
+        assert restore_field(t,s) is .None
+        s.samples[1].value.units = 4
+        s.samples.truncate(2)
+        assert restore_field(t,s) is .None
+        assert field_at(copy,std.u64.MAX) is .None
+    }
+}
+
+test "entity columns leave no worker result behind when the last block fails" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let n = 4*BLOCK+1
+        let p = TableSnapshot {level:1,epoch:9,rows:Vec.with_capacity(n)}
+        let input = Vec.filled<Charge>(n,.{units:4,active:true})
+        for i in 0..n {
+            p.rows.push(.{key:.{handle:.{id:i+1,epoch:9,serial:i+1},components:if i == n-1 { 2 } else { 1 }},
+                local:.{at:rakt.spatial.v(1.0,0.0,0.0)},velocity:rakt.spatial.v(2.0,0.0,0.0)})
+        }
+        p.rows[n-1].local.at.x = 1.0e9
+        input[n-1].units = 0
+        let .Ok(t) = table(p) else { assert false; return }
+        let .Some(c) = column(t,9,input.view_of()) else { assert false; return }
+        assert advance_rows(mut t,.{},1.0) is .None && row_tick(t) == 0
+        assert apply_field(t,mut c,.{},Drain {}) is .None && field_revision(c) == 0
+        for i in 0..n {
+            let .Some(q) = row_at(t,i) else { assert false; return }
+            let .Some(v) = field_at(c,i) else { assert false; return }
+            assert q.changed == 0 && q.local.at.x == p.rows[i].local.at.x
+            assert v.changed == 0 && v.value == input[i]
+        }
+        let .Some(a) = advance_rows(mut t,.{required:1},1.0) else { assert false; return }
+        let .Some(b) = apply_field(t,mut c,.{required:1},Drain {}) else { assert false; return }
+        assert a.visited == n-1 && b.visited == n-1
+        for i in 0..n {
+            let .Some(q) = row_at(t,i) else { assert false; return }
+            let .Some(v) = field_at(c,i) else { assert false; return }
+            if i == n-1 { assert q.local.at.x == 1.0e9 && q.changed == 0 && v.value.units == 0 && v.changed == 0 }
+            else { assert q.local.at.x == 3.0 && q.changed == 1 && v.value.units == 3 && v.changed == 1 }
+        }
+    }
+}
+
+test "entity columns count both published buffers and the handle list in memory reports" {
+    let .Ok(t) = table(parcel()) else { assert false; return }
+    let input = Vec.filled<Charge>(3,.{units:2,active:true})
+    let .Some(c) = column(t,5,input.view_of()) else { assert false; return }
+    assert field_bytes(c) >= 3*(std.mem.size_of<Handle>()+2*std.mem.size_of<Sample<Charge>>())
+    assert table_bytes(t) >= 3*(std.mem.size_of<Member>()+2*std.mem.size_of<Site>()+
+        std.mem.size_of<Shape>()+std.mem.size_of<Basis>()+2*std.mem.size_of<rakt.spatial.Point>()+
+        2*std.mem.size_of<(u64,u64)>())+2*std.mem.size_of<(u64,u64)>()
+}
+
+test "entity columns reject a typed copy saved at a different motion tick" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let .Ok(t) = table(parcel()) else { assert false; return }
+        let input = Vec.filled<Charge>(3,.{units:5,active:true})
+        let .Some(c) = column(t,2,input.view_of()) else { assert false; return }
+        let .Some(old) = field_snapshot(t,c) else { assert false; return }
+        let .Ok(peer) = table(table_snapshot(t)) else { assert false; return }
+        assert restore_field(t,old) is .Some(_)
+        assert advance_rows(mut t,.{},0.25) is .Some(_)
+        assert restore_field(t,old) is .None
+        let .Some(current) = field_snapshot(t,c) else { assert false; return }
+        assert current.revision == old.revision && current.table_tick == old.table_tick+1
+        assert restore_field(peer,current) is .None
+        let packet = std.json.encode(current)
+        let saved = std.json.decode<FieldSnapshot<Charge>>(packet) ?? { assert false; return }
+        assert restore_field(t,saved) is .Some(_)
+        assert restore_field(peer,old) is .Some(_)
+        let future = table_snapshot(t)
+        future.tick += 4294967296
+        let .Ok(high) = table(future) else { assert false; return }
+        assert restore_field(high,current) is .None
+        let .Some(far) = field_snapshot(high,c) else { assert false; return }
+        let decoded = std.json.decode<FieldSnapshot<Charge>>(std.json.encode(far)) ?? { assert false; return }
+        assert restore_field(high,decoded) is .Some(_)
+        assert restore_field(t,decoded) is .None
+    }
+}
