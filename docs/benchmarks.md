@@ -245,6 +245,8 @@ The query rejects missing frame IDs, non-increasing presentation times, backward
 
 The same fixture reports `input_clock` for a three-frame recording. The control has equal input timestamps, increasing presentation times and `clean_complete: true`. Changing only the second input from 10,000 to 9,500 µs must report `rejected` in both `reversed` and `reversed_warmup`. The warmed trial drops the first frame from its statistics while still checking the input clock across that boundary. On the previous revision both malformed trials reported `complete`.
 
+The early-presentation control changes only the first display timestamp, from 15,000 to 9,999 µs, while leaving its input at 10,000 µs. Both timestamp streams still satisfy the ordering rules across frames. The full trial already rejected this receipt. The warmed trial previously reported `complete` after discarding it. Both `early_presentation` and `early_presentation_warmup` now report `rejected` in the portable fixture. This does not measure a device clock.
+
 ## Check stable surfaces
 
 Run `blood run prism.surface_route` in the [standalone export](visibility.md) or `blood run rakt.bench` at the repository root. The [Prism fixture](../examples/consumer/prism/surface_route.blood) checks 55 adjacent pairs of the 64 × 48 fence sequence for [#67](https://github.com/notakshayp/rakt/issues/67). The clean run compares 141,281 eligible pixels with zero defects. For a minimal replay use frames 24 and 25, fast motion at rate 1 and 16-phase jitter. On frame 25 the fixture changes the surface ID, doubles depth and raises green at x = 54, 55 and 56 respectively on row 20. Expect 2,424 eligible pixels, one defect of each kind and first index 1,334. Coordinates and frame IDs start at zero.
