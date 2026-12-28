@@ -53,18 +53,18 @@ For a negative control, add one to the light written to the engine trace at tick
 
 ### Release result
 
-The target machine is a MacBook Air. These measurements are from an isolated Linux x86-64 run on AMD EPYC 9V45, with 16 GiB of memory, five visible logical CPUs and a quota of four. Blood 0.0.19 built the exported consumer at `d046fad`. Run each pool size separately using the commands above.
+The target machine is a MacBook Air. These measurements are from an isolated Linux x86-64 run on AMD EPYC 9V45, with 16 GiB of memory, five visible logical CPUs and a quota of four. Blood 0.0.19 built the exported consumer at `42f0e7a`. Run each pool size separately using the commands above.
 
 The second number is the pool width reported by the runtime. The test does not count how many distinct threads executed each update.
 
 | Requested / reported pool width | Motion p50 | Motion p95 | Slowest motion | Field p95 | Combined p95 | Process peak |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 / 1 | 815,466 ns | 1,100,769 ns | 5,844,431 ns | 1,198,456 ns | 2,285,115 ns | 80.91 MiB |
-| 2 / 2 | 652,839 ns | 763,488 ns | 6,384,570 ns | 1,008,630 ns | 1,893,771 ns | 80.91 MiB |
-| 4 / 4 | 464,624 ns | 887,125 ns | 2,945,025 ns | 934,006 ns | 2,411,556 ns | 80.85 MiB |
-| 8 / 5 | 430,803 ns | 838,372 ns | 9,890,765 ns | 1,127,730 ns | 1,740,148 ns | 80.91 MiB |
+| 1 / 1 | 654,959 ns | 897,802 ns | 2,317,284 ns | 1,008,214 ns | 1,800,511 ns | 80.84 MiB |
+| 2 / 2 | 479,087 ns | 835,377 ns | 2,172,795 ns | 952,514 ns | 1,863,656 ns | 80.87 MiB |
+| 4 / 4 | 336,290 ns | 527,731 ns | 2,334,771 ns | 596,474 ns | 1,070,624 ns | 80.84 MiB |
+| 8 / 5 | 326,556 ns | 592,369 ns | 12,640,075 ns | 1,207,431 ns | 1,740,130 ns | 80.86 MiB |
 
-All four traces agreed. The 120 steady updates after 12 warm-ups reported zero allocations and zero managed copies on the caller and workers. The target pool width of four gave a combined p95 of 2.412 ms. At a width of five, one motion update took 9.891 ms.
+All four widths produced the same digest across 13.2 million checked rows each. Each run recorded zero allocations and zero managed copies on the caller and workers over 120 measured ticks after 12 warm-ups. The four-worker combined p95 was 1.071 ms. At the widest pool one motion update took 12.640 ms. The earlier run at `d046fad` measured 2.412 ms for the four-worker combined p95. The runs were made separately on a virtual machine, so the difference does not establish a speedup.
 
 ### Capture the film
 
