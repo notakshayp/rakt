@@ -115,3 +115,31 @@ The command writes these images to `prism-results/camera-blends/`. In the native
 | Exact keys in clear space | 5 | 5 |
 
 A separate 241-tick pass puts a wall behind the player. One pivot overlap and one sweep resolve each camera sample. The wall blocks all 241 desired views, the resolved lens clips zero times and its largest move is 30 mm. Replaying the wall pass matches all 241 poses bit for bit. The **Gameplay camera blend** row in the [shared suite](benchmarks.md) checks the same route. The images and timings are from the CPU fixture. Live player switching, rails, shake and editor controls are separate work.
+
+## Select a gameplay camera by priority
+
+Offer the eligible rigs on the simulation clock. Each rig has a nonzero stable ID, a signed priority and a desired pose. The director selects the highest priority and uses the lowest ID on a tie. Offer order can change each tick. The first winner is immediate. When it changes, including during an existing transition, the next blend starts from the outgoing pose at that same tick. The same winning ID can supply an updated desired pose without restarting the blend.
+
+```blood
+let director = rakt.camera.director(24,.Smooth) ?? return .None
+// In the fixed-tick update, carry the director to the next tick.
+let selected = rakt.camera.direct(mut director,eligible,tick) ?? return .None
+```
+
+A director accepts 1–32 poses per tick and rejects repeated IDs, invalid poses and a backwards clock. A rejected offer preserves the prior state. The scan does no physics work. For collision, pass the selected pose to the [swept shoulder boom](#keep-the-camera-clear-of-walls). Live game integration and editor preview remain open.
+
+### Check an interrupted selection
+
+Run the command below after [exporting the SDK](physics.md#run-the-independent-lab).
+
+```sh
+blood run prism.camera_priority --release -- --captures
+```
+
+Prism offers five rigs over 96 fixed ticks. From ticks 12 through 27 it reverses the order of two equal-priority rigs each tick. At tick 28 it changes the winner during the previous 24-tick blend. The direct-cut control takes the first rig on a tie. The director switches only on the four intended changes and continues from the outgoing sampled pose. These paired software captures show the same scene at the interruption tick.
+
+| Direct priority cut | Managed handoff |
+| --- | --- |
+| ![Direct cut at the new camera](evidence/camera-priority-cut-28.png) | ![Managed handoff at the outgoing pose](evidence/camera-priority-director-28.png) |
+
+The native Linux run measured a largest eye step of 1,728 mm with direct cuts and 99 mm with the director. The 15 tie flips fell to zero. All 96 selected IDs and poses matched bit for bit on replay. The command writes both PNGs to `prism-results/camera-priority/`. The **Gameplay camera priority** row runs the same CPU fixture without capture.
