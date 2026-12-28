@@ -56,7 +56,7 @@ pub fn valid_triangle_indices(indices:std.bytes.Bytes,vertex_count:u64) -> bool 
 pub fn chunk_layout(data:Indexed) -> Option<ChunkLayout> {
     let n = data.vertices.len()
     if !vertex_stream(n) || !valid_triangle_indices(data.indices,n/16) { return .None }
-    let (layout,_) = packed_chunk_layout(data,false) ?? return .None
+    let (layout,_) = packed_chunk_layout(data.vertices,data.indices.len(),false) ?? return .None
     .Some(layout)
 }
 
@@ -68,7 +68,7 @@ pub fn scene_chunk_layout(data:Indexed) -> Option<(ChunkLayout,SceneMeshSlots)> 
     if !vertex_stream(n) || !triangle_stream(data.indices.len()) { return .None }
     let vertices = n/16
     let probe_tags = vertices < corners
-    let (layout,first_tag) = packed_chunk_layout(data,probe_tags) ?? return .None
+    let (layout,first_tag) = packed_chunk_layout(data.vertices,data.indices.len(),probe_tags) ?? return .None
     if probe_tags && first_tag is .None {
         if !valid_triangle_indices(data.indices,vertices) { return .None }
         return .Some((layout,.{cutouts:.Some(0),materials:.Some(0),vertex_tag_reads:vertices}))
@@ -79,9 +79,9 @@ pub fn scene_chunk_layout(data:Indexed) -> Option<(ChunkLayout,SceneMeshSlots)> 
     .Some((layout,slots))
 }
 
-priv fn packed_chunk_layout(data:Indexed,probe_tags:bool) -> Option<(ChunkLayout,Option<u64>)> {
-    let n = data.vertices.len()
-    let raw = data.vertices.view_of()
+priv fn packed_chunk_layout(vertices:std.bytes.Bytes,index_bytes:u64,probe_tags:bool) -> Option<(ChunkLayout,Option<u64>)> {
+    let n = vertices.len()
+    let raw = vertices.view_of()
     let low = v(0.0,0.0,0.0)
     let high = low
     let first_tag:Option<u64> = .None
@@ -100,13 +100,38 @@ priv fn packed_chunk_layout(data:Indexed,probe_tags:bool) -> Option<(ChunkLayout
         low = v(std.num.min<f64>(low.x,p.x),std.num.min<f64>(low.y,p.y),std.num.min<f64>(low.z,p.z))
         high = v(std.num.max<f64>(high.x,p.x),std.num.max<f64>(high.y,p.y),std.num.max<f64>(high.z,p.z))
     }
-    let layout = ChunkLayout {bounds:.{id:0,low:low,high:high},bytes:n+data.indices.len(),count:data.indices.len()/4}
+    let layout = ChunkLayout {bounds:.{id:0,low:low,high:high},bytes:n+index_bytes,count:index_bytes/4}
     .Some((layout,first_tag))
+}
+
+/// Plan a new vertex buffer against the existing immutable index buffer.
+/// A different vertex count or a tagged selector needs a complete upload.
+pub fn scene_vertex_layout(store:ChunkStore,key:ChunkHandle,vertices:std.bytes.Bytes) -> Result<ChunkLayout,str> {
+    if !chunk_exists(store,key) { return .Err("stale_chunk") }
+    let old = store.entries[key.slot]
+    let index_bytes = old.count*4
+    if vertices.len() != old.bytes-index_bytes { return .Err("vertex_layout_changed") }
+    let (layout,tag) = packed_chunk_layout(vertices,index_bytes,true) ?? return .Err("invalid_indexed_mesh")
+    if tag is .Some(_) { return .Err("tagged_chunk") }
+    .Ok(layout)
 }
 
 /// Commit only after both device buffers are ready. A replacement retains its
 /// handle and draw position. Peak counts logical resident geometry only.
 pub fn commit_chunk(mut store:ChunkStore,layout:ChunkLayout,replace:Option<ChunkHandle>) -> Result<ChunkHandle,str> {
+    commit_chunk_bytes(mut store,layout,replace,layout.bytes)
+}
+
+/// Publish a checked vertex replacement and charge only its uploaded bytes.
+pub fn commit_scene_vertices(mut store:ChunkStore,layout:ChunkLayout,key:ChunkHandle) -> Result<ChunkHandle,str> {
+    if !chunk_exists(store,key) { return .Err("stale_chunk") }
+    let old = store.entries[key.slot]
+    if layout.bytes != old.bytes || layout.count != old.count { return .Err("vertex_layout_changed") }
+    commit_chunk_bytes(mut store,layout,.Some(key),layout.bytes-layout.count*4)
+}
+
+priv fn commit_chunk_bytes(mut store:ChunkStore,layout:ChunkLayout,replace:Option<ChunkHandle>,uploaded:u64)
+                        -> Result<ChunkHandle,str> {
     let next = layout
     let slot = store.entries.len()
     let prior = 0u64
@@ -120,7 +145,7 @@ pub fn commit_chunk(mut store:ChunkStore,layout:ChunkLayout,replace:Option<Chunk
         if !store.free.is_empty() { slot = store.free[store.free.len()-1] }
         next.bounds.id = store.next
     }
-    if next.bytes == 0 || next.bytes > 0xffffffffffffffff-store.totals.uploaded_bytes {
+    if next.bytes == 0 || uploaded > 0xffffffffffffffff-store.totals.uploaded_bytes {
         return .Err("chunk_size")
     }
     if replace is .None {
@@ -129,7 +154,7 @@ pub fn commit_chunk(mut store:ChunkStore,layout:ChunkLayout,replace:Option<Chunk
         if slot < store.entries.len() { store.free.truncate(store.free.len()-1) }
     }
     if slot == store.entries.len() { store.entries.push(next) } else { store.entries[slot] = next }
-    store.totals.uploaded_bytes += next.bytes
+    store.totals.uploaded_bytes += uploaded
     store.totals.resident_bytes = store.totals.resident_bytes-prior+next.bytes
     store.totals.peak_bytes = std.num.max<u64>(store.totals.peak_bytes,store.totals.resident_bytes)
     .Ok(.{slot:slot,serial:next.bounds.id})
@@ -205,6 +230,39 @@ priv fn chunk_triangle(z:f64) -> Indexed {
     append_world(mut s,v(-0.5,2.0,z),2)
     append_world(mut s,v(0.5,1.0,z),3)
     indexed(s)
+}
+
+test "scene vertex updates preserve indices and reject unsafe replacements" {
+    let store = ChunkStore {}
+    let .Some((first,_)) = scene_chunk_layout(chunk_triangle(5.0)) else { assert false; return }
+    let .Ok(key) = commit_chunk(mut store,first,.None) else { assert false; return }
+    let next = chunk_triangle(7.0)
+    assert scene_vertex_layout(store,key,std.bytes.Bytes.new()) is .Err("vertex_layout_changed")
+    let bad = chunk_triangle(std.f32.from_bits(0x7fc00000).to_f64())
+    assert scene_vertex_layout(store,key,bad.vertices) is .Err("invalid_indexed_mesh")
+    for tag in [0xd0u8,0x98] {
+        next.vertices.set(15,tag)
+        assert scene_vertex_layout(store,key,next.vertices) is .Err("tagged_chunk")
+    }
+    next.vertices.set(15,0)
+    let .Some(before) = chunk_bounds(store,key) else { assert false; return }
+    assert chunk_stats(store).uploaded_bytes == 60 && before.low.z == 5.0
+    let .Ok(layout) = scene_vertex_layout(store,key,next.vertices) else { assert false; return }
+    let .Ok(same) = commit_scene_vertices(mut store,layout,key) else { assert false; return }
+    let stats = chunk_stats(store)
+    assert same == key && stats.resident_bytes == 60 && stats.peak_bytes == 60 && stats.uploaded_bytes == 108
+    let view = ChunkView {lens:projection(.{eye:v(0.0,0.0,0.0)},320,180)}
+    let .Ok(draws) = chunk_pass(store,view) else { assert false; return }
+    assert draws.draws.len() == 1 && draws.draws[0].indices == 3 && draws.draws[0].handle == key
+    let .Some(bounds) = chunk_bounds(store,key) else { assert false; return }
+    assert bounds.low.z == 7.0 && bounds.high.z == 7.0
+    store.totals.uploaded_bytes = std.u64.MAX-47
+    assert commit_scene_vertices(mut store,first,key) is .Err("chunk_size")
+    let .Some(after) = chunk_bounds(store,key) else { assert false; return }
+    assert after.low.z == 7.0 && chunk_stats(store).uploaded_bytes == std.u64.MAX-47
+    assert retire_chunk(mut store,key)
+    assert scene_vertex_layout(store,key,next.vertices) is .Err("stale_chunk")
+    assert commit_scene_vertices(mut store,layout,key) is .Err("stale_chunk")
 }
 
 test "chunk update changes one allocation and retired handles stay dead on slot reuse" {

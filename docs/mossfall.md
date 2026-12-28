@@ -120,7 +120,7 @@ Run `blood test -k 'scene chunk layout' --engine native --release` to reproduce 
 
 If a mesh has fewer packed vertices than indexed corners, scene admission checks one high byte per vertex for the two reserved atlas tags during the position bounds pass. An entirely untagged stream still goes through the full index and position checks. Finding either tag stops the byte probes and uses the existing triangle selector check, even if the tag is on an unused vertex. The check skips the probes when the mesh has as many vertices as corners or more.
 
-Export the SDK at [53f3533](https://github.com/notakshayp/rakt/commit/53f35339cdd41d915b068ee6ec1d3c4f806701ab) and the current revision. In each export, run `blood run prism.mossfall --release` with Blood 0.0.19. Compare `vertex_tag_reads`, `slot_corner_reads` and `upload_index_reads`, and compare the two `prism-results/mossfall` directories with `diff -r`.
+Export the SDK at [53f3533](https://github.com/notakshayp/rakt/commit/53f35339cdd41d915b068ee6ec1d3c4f806701ab) and [d9e955b](https://github.com/notakshayp/rakt/commit/d9e955b09368886ebd16b8ac998b6e432749140d). In each export, run `blood run prism.mossfall --release` with Blood 0.0.19. Compare `vertex_tag_reads`, `slot_corner_reads` and `upload_index_reads`, and compare the two `prism-results/mossfall` directories with `diff -r`.
 
 | Native route check | Previous | Current |
 | --- | ---: | ---: |
@@ -129,6 +129,22 @@ Export the SDK at [53f3533](https://github.com/notakshayp/rakt/commit/53f35339cd
 | Index reads for upload validation | 6,512,724 | 6,512,724 |
 
 The standalone route verified both selector classes on the cue-time near courier mesh, with the expected atlas masks and full corner validation after the first tagged vertex. The main route kept all 1,080 gameplay ticks, cue 825, all 80,295,056 packed bytes and all 55 CPU files. The **Mossfall route** row checks the logical CPU reads. These counts exclude memory transactions, GPU timings and frame delivery.
+
+## Retain the meadow and waterfall indices
+
+On the first draw the game uploads both buffers for every chunk. On later draws the meadow and waterfall replace their vertices and keep the same immutable index buffers. The courier continues uploading both buffers because its LOD and blinking change topology. Call `rakt.mac.replace_scene_vertices` after an ordinary scene upload when the index data will stay resident. The vertex count must match, every position must be finite, and neither buffer layout can select a typed material or a cutout island. Use `upload_chunk` for topology or selector changes. The renderer publishes the new buffer and bounds together, preserving the handle and draw order.
+
+In standalone exports of [8a8539c](https://github.com/notakshayp/rakt/commit/8a8539cc824f953c60ddccb7ae80f0430ea100ec) and this revision, run `blood run prism.mossfall --release`. The current report includes the full-upload replay in `full_upload_bytes` and verifies the original index bytes throughout both animated meshes.
+
+| Native Linux x86-64, 1,080 ticks | Previous | Vertex-only replacement |
+| --- | ---: | ---: |
+| Vertex-only updates | 0 | 2,158 |
+| Packed index bytes retained instead of submitted again | 0 | 19,888,128 B |
+| Total packed geometry submitted | 80,295,056 B | 60,406,928 B |
+| Index reads during upload admission | 6,512,724 | 1,540,692 |
+| Peak logical resident geometry | 376,760 B | 376,760 B |
+
+Compare the 49 PNGs with `cmp`. For the six `pose-<tick>.json` records, remove only `.audit.geometry.uploaded_bytes` from each revision with `jq -S 'del(.audit.geometry.uploaded_bytes)'` before comparing. All six records then match, along with the submitted geometry digest, gameplay digest, ordered draws and cue at tick 825. The benchmark counts Blood-side submission bytes and validation reads. GPU transfer, driver allocations and frame pacing need foreground Metal measurements. The focused `scene vertex updates` test exercises changed sizes, non-finite positions, tagged vertices, stale handles and failed commit accounting.
 
 ## Run the Apple silicon build
 
