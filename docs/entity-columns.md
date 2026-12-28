@@ -27,11 +27,14 @@ cd "$root"
 blood build snowcheck.main --release -o snow-check
 ./snow-check reference
 BLOOD_THREADS=1 ./snow-check verify
-for n in 1 2 4 8; do BLOOD_THREADS=$n ./snow-check; done
+for n in 1 2 4 8; do
+  BLOOD_THREADS=$n ./snow-check width
+  BLOOD_THREADS=$n ./snow-check
+done
 BLOOD_THREADS=4 ./snow-check still
 ```
 
-Each requested pool size starts a fresh process. The task pool can be smaller than requested. `./snow-check verify` checks the engine trace against an independent calculation without reading the clock. Its `timed` field is false and all timing fields are zero.
+Each requested pool size starts a fresh process. The shared check starts a second process with the same worker setting and compares its runtime width with the timing result. It also checks the minimum payload for 100,000 rows, 1,886 edges and two buffers of light samples before applying the combined 64 MiB limit. The task pool can be smaller than requested. `./snow-check verify` checks the engine trace against an independent calculation without reading the clock. Its `timed` field is false and all timing fields are zero.
 
 ### Check the result
 
@@ -86,6 +89,8 @@ tick 144: flakes touching the image 129 / 13157
 These counts include only flakes that changed a pixel after view clipping, depth testing and rounding. All 100,000 rows advance even when they are out of view.
 
 ## Use it in a game
+
+Importing a world copies the current tick and poses. Past events stay with the original world. The new table starts with cleared change stamps.
 
 1. Load a [small existing level](entities.md) and call `rakt.entities.from_world`, or supply `TableSnapshot` to `table` directly. Version 1 accepts up to 262,144 rows with unique positive 64-bit IDs. Preserve the level, epoch and serial when resuming the same entities. Issue a new serial on reuse and a new epoch on a new level. Handles are scoped to one game world.
 2. Each `Row` supplies a `Member`, `Pose3` and local velocity in metres per second. Use a unit quaternion for orientation and positive scale on each axis. `world_frame` returns the three transformed axes and origin. This preserves the shear of a rotated child below an unevenly scaled parent. A rig follows its target. Missing references and cycles fail the load.
