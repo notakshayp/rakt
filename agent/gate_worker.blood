@@ -5,6 +5,7 @@ priv const BROKEN_WORKER_HEADER:str = "rakt-gate-2-broken\n"
 priv const GATE_CONTROLS:str = "0123456789abcdefghijklmnopqrstuv"
 priv const GATE_RECEIPT_LIMIT:u64 = 3600
 priv const GATE_WORKER_BYTES:u64 = 65536
+priv const GATE_ABORT_SIGNAL:u8 = 6
 
 pub struct GateWorkerResult {
     pub code:u8
@@ -53,34 +54,38 @@ priv fn finish_gate_worker_for(folder:str,out:std.sys.BytesOutput,record_request
     if out.truncated || out.timed_out || out.spawn is .Some(_) || out.stdout.len() > GATE_WORKER_BYTES {
         return gate_worker_error("gate_worker_io")
     }
-    let raw = std.text.from_utf8(out.stdout) ?? return gate_worker_error("gate_worker_protocol")
-    let header = gate_header(wiring)
-    if !raw.starts_with(header) { return gate_worker_error("gate_worker_protocol") }
+    let raw = out.stdout.view_of()
+    let header = std.bytes.of_str(gate_header(wiring))
+    if raw.len() < header.len() || raw[0..header.len()] != header.view_of() { return gate_worker_error("gate_worker_protocol") }
 
     let recorder = rakt.courtyard.gate_recorder_for(120,wiring) ?? return gate_worker_error("gate_worker_protocol")
     let first = header.len()
     let at = first
-    while at < raw.len() && raw.byte(at) != 10 {
+    while at < raw.len() && raw[at] != 10 {
         if at-first == GATE_RECEIPT_LIMIT { return gate_worker_error("gate_worker_protocol") }
-        let input = receipt_input(raw.byte(at)) ?? return gate_worker_error("gate_worker_protocol")
+        let input = receipt_input(raw[at]) ?? return gate_worker_error("gate_worker_protocol")
         if !rakt.courtyard.record_gate(mut recorder,input) { return gate_worker_error("gate_worker_protocol") }
         at += 1
     }
     let ticks = at-first
-    if at == raw.len() {
-        if out.status == .Code(101) {
-            let report = "{\"ok\":false,\"error\":\"runtime_trap\",\"worker_exit\":101,\"tick\":$ticks}"
-            if ticks == 0 { return .{code:101,report:move report} }
-            return .{code:101,report:record_gate_capture(folder,rakt.courtyard.freeze_gate(recorder),report)}
-        }
-        return gate_worker_error("gate_worker_io")
+    let aborted = out.status == .Signal(GATE_ABORT_SIGNAL)
+    if aborted || (at == raw.len() && out.status == .Code(101)) {
+        // The receipt prefix is complete even if an abort interrupts the report.
+        let code = if aborted { 128u8+GATE_ABORT_SIGNAL } else { 101u8 }
+        let report = if aborted {
+            "{\"ok\":false,\"error\":\"worker_abort\",\"worker_signal\":$GATE_ABORT_SIGNAL,\"tick\":$ticks}"
+        } else { "{\"ok\":false,\"error\":\"runtime_trap\",\"worker_exit\":101,\"tick\":$ticks}" }
+        if ticks == 0 { return .{code:code,report:move report} }
+        return .{code:code,report:record_gate_capture(folder,rakt.courtyard.freeze_gate(recorder),report)}
     }
+    if at == raw.len() { return gate_worker_error("gate_worker_io") }
 
     let .Code {code} = out.status else { return gate_worker_error("gate_worker_protocol") }
     // Only the opted-in tape write can fail after the worker has a final report.
     let record_failed = record_requested && code == 3
     if code > 1 && !record_failed { return gate_worker_error("gate_worker_protocol") }
-    let report = raw[at+1..].trim()
+    let trailing = std.text.from_utf8_slice(raw[at+1..]) ?? return gate_worker_error("gate_worker_protocol")
+    let report = trailing.trim()
     let row = std.json.Value.parse(report) ?? return gate_worker_error("gate_worker_protocol")
     let ok = (row.get("ok") ?? .Null).as_bool() ?? return gate_worker_error("gate_worker_protocol")
     if !record_failed && ok != (code == 0) { return gate_worker_error("gate_worker_protocol") }
@@ -151,5 +156,22 @@ test "Gate worker refuses corrupt or incomplete receipts before publication" {
         let wrong_header = finish_gate_worker("unused",.{status:.Code(101),
             stdout:std.bytes.of_str("${BROKEN_WORKER_HEADER}0")},false)
         assert wrong_header.code == 3 && wrong_header.report.contains("gate_worker_protocol")
+    }
+}
+
+test "Gate abort requires a valid completed receipt prefix" {
+    provide { std.sys.Fs.Empty } {
+        let missing = finish_gate_worker("unused",.{status:.Signal(6),stdout:[]},false)
+        assert missing.code == 3 && !missing.report.contains("crash_capture")
+        let empty = finish_gate_worker("unused",.{status:.Signal(6),stdout:std.bytes.of_str(GATE_WORKER_HEADER)},false)
+        assert empty.code == 134 && empty.report.contains("worker_abort") && !empty.report.contains("crash_capture")
+        let bad = finish_gate_worker("unused",.{status:.Signal(6),stdout:std.bytes.of_str("${GATE_WORKER_HEADER}0?")},false)
+        assert bad.code == 3 && !bad.report.contains("crash_capture")
+        let cancelled = finish_gate_worker("unused",.{status:.Signal(15),stdout:std.bytes.of_str("${GATE_WORKER_HEADER}0")},false)
+        assert cancelled.code == 3 && !cancelled.report.contains("crash_capture")
+        let partial = std.bytes.of_str("${GATE_WORKER_HEADER}0\n")
+        partial.push(255)
+        let result = finish_gate_worker("unused",.{status:.Signal(6),stdout:move partial},false)
+        assert result.code == 134 && result.report.contains("worker_abort") && result.report.contains("crash_capture")
     }
 }
