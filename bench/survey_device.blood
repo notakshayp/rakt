@@ -1,5 +1,7 @@
 namespace rakt.checks
 
+priv const SURVEY_PNG_LIMIT:u64 = 4194304
+
 priv fn power_source(consumer:str) -> str needs { std.sys.Process,std.sys.Stdio } {
     let raw = output(consumer,"/usr/bin/pmset",["-g","batt"]) ?? ""
     if raw.starts_with("Now drawing from 'AC Power'") { return "ac" }
@@ -143,6 +145,18 @@ priv fn device_attempts_path(dir:str,runs:std.json.Value) -> bool needs { std.sy
     true
 }
 
+priv fn device_archive_matches(dir:str,profile:std.json.Value) -> bool needs { std.sys.Fs } {
+    let poses = obj(profile,"pose_pngs")
+    if poses.len() != 12 { return false }
+    for i in 0u64..12 {
+        let hash = (poses.at(i) ?? .Null).as_str() ?? return false
+        if hash.len() != 64 { return false }
+        let image = std.sys.Fs.read_regular_bounded_nofollow("$dir/pose-$i.png",SURVEY_PNG_LIMIT) ?? return false
+        if std.enc.hex_32(std.hash.blake3(image.view_of())) != hash { return false }
+    }
+    device_attempts_path(dir,obj(profile,"runs"))
+}
+
 priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Fs } {
     let title = "M5 sustained presentation"
     if !r.sustained {
@@ -190,11 +204,11 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
     }
     let copy = output(".","cp",["-R","$consumer/prism-results/survey",r.dir.clone()]) is .Some(_)
     let ok = released && copy && device_rows(result) &&
-        device_attempts_path("${r.dir}/survey",obj(result,"runs")) &&
+        device_archive_matches("${r.dir}/survey",result) &&
         manifest.power_start != "unknown" && manifest.power_start == manifest.power_end
     let data = "{\"manifest\":$meta,\"profile\":${result.encode()}}"
     if !ok {
-        report(mut r,title,"fail","Incomplete profile, inconsistent frame or collision records, changed power source or parity mismatch",data)
+        report(mut r,title,"fail","Incomplete profile, inconsistent frame or collision records, changed power source or parity evidence mismatch",data)
         return
     }
     let final_row = obj(obj(result,"runs").at(5) ?? .Null,"result")
@@ -314,4 +328,55 @@ test "sustained profile refuses attempt ticks shifted by a lap" {
 test "sustained profile refuses a skipped tick at the lap boundary" {
     let .Some((landmarks,count,gameplay)) = saved_gameplay_fixture() else { assert false; return }
     assert saved_tick_fixture(landmarks,count,gameplay,0,1) == .Some(false)
+}
+
+test "sustained profile requires every archived parity PNG to match the accepted capture" {
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.SystemStdio } {
+        std.sys.Fs.make_dir_all("out") ?? { assert false; return }
+        let dir = output(".","mktemp",["-d","out/survey-poses.XXXXXX"]) ?? { assert false; return }
+        defer { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+        let .Some((landmarks,count,gameplay)) = saved_gameplay_fixture() else { assert false; return }
+        let rows:Vec<str> = []
+        for pass in 0u64..6 {
+            let frames:u64 = if pass == 5 { 18001 } else { 600 }
+            let attempts = Vec.with_capacity<rakt.trials.Observation>(frames)
+            let collision = Vec.with_capacity<str>(frames)
+            for i in 0..frames {
+                let time = 1000+i*16667
+                attempts.push(.{stamp:.{frame:i+1,tick:i,input_us:.Some(time-500),presented_us:.Some(time),cut:i == 0},
+                    focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
+                collision.push(landmarks[i%600].clone())
+            }
+            let trial = rakt.trials.analyze(attempts.view_of(),100,.Some(1024)) ?? { assert false; return }
+            let queued = pass == 2 || pass == 3 || pass == 5
+            rows.push("{\"order\":$pass,\"queued\":$queued,\"hits\":$count,\"gameplay\":\"$gameplay\",\"result\":${std.json.encode(trial.summary)}}")
+            let flags = std.text.join(collision,",")
+            let raw = "{\"observations\":${std.json.encode(attempts)},\"display\":${std.json.encode(trial.timeline)},\"landmarks\":[$flags],\"begin_us\":100}"
+            std.sys.Fs.write_atomic("$dir/pass-$pass.json",raw) ?? { assert false; return }
+        }
+        let names = ["cells-autumn","cells-winter","contact-and-reflections","courier-delayed","decals","digging",
+            "entity-snow","fog-and-clouds","history-reference","lamps","lookout","signal-night-0"]
+        let hashes:Vec<str> = []
+        for i in 0..names.len() {
+            let image = std.sys.Fs.read_regular_bounded_nofollow("docs/evidence/${names[i]}.png",SURVEY_PNG_LIMIT) ?? { assert false; return }
+            hashes.push(std.enc.hex_32(std.hash.blake3(image.view_of())))
+            std.sys.Fs.write_atomic("$dir/pose-$i.png",image.view_of()) ?? { assert false; return }
+        }
+        let profile = parse("{\"ok\":true,\"parity\":true,\"complete\":true,\"target_30\":true,\"stretch_60\":false,\"runs\":[${std.text.join(rows,",")}],\"pose_pngs\":${std.json.encode(hashes)}}")
+        assert device_rows(profile)
+        let good = device_archive_matches(dir,profile)
+        let last = "$dir/pose-11.png"
+        let captured = std.sys.Fs.read_regular_bounded_nofollow(last,SURVEY_PNG_LIMIT) ?? { assert false; return }
+        std.sys.Fs.remove(last) ?? { assert false; return }
+        let missing = device_archive_matches(dir,profile)
+        let _ = output(".","ln",["-s","../../docs/evidence/signal-night-0.png",last.clone()]) ?? { assert false; return }
+        let linked = device_archive_matches(dir,profile)
+        std.sys.Fs.remove(last) ?? { assert false; return }
+        std.sys.Fs.write_atomic(last,captured.view_of()[0..captured.len()-1]) ?? { assert false; return }
+        let truncated = device_archive_matches(dir,profile)
+        let other = std.sys.Fs.read_regular_bounded_nofollow("$dir/pose-0.png",SURVEY_PNG_LIMIT) ?? { assert false; return }
+        std.sys.Fs.write_atomic(last,other.view_of()) ?? { assert false; return }
+        let substituted = device_archive_matches(dir,profile)
+        assert "$good,$missing,$linked,$truncated,$substituted" == "true,false,false,false,false"
+    }
 }

@@ -99,7 +99,7 @@ Export both revisions and run the same command to reproduce the counts, then com
 
 ## Measure material slot validation
 
-The scene uploader reads each indexed corner once to check the cutout and typed material selectors. It keeps each result independent so the same upload errors take precedence as before. The public single-selector queries remain available.
+The scene uploader checks cutout and typed material selectors in one pass when the mesh uses those selectors. It keeps each result independent so the same upload errors take precedence as before. The public single-selector queries remain available.
 
 Run `blood run prism.mossfall --release` in the standalone export. The same 1,080-tick scene runs once with the combined check and once with two separate queries. The report counts indexed corners for each complete selector scan. The mixed-selector unit test checks both tags, conflicting corners, and indices outside the vertex buffer.
 
@@ -115,6 +115,20 @@ The two checks produced the same slot masks and geometry digest. Compared with [
 Scene uploads now validate index bounds during the selector scan. On the same native 1,080-tick route, the separate layout and selector calls read 13,025,448 indices. The combined call reads 6,512,724. Run `blood run prism.mossfall --release` and compare `separate_layout_index_reads` with `upload_index_reads`. This count follows complete Blood index traversals. Packed position bounds are still computed from the vertex buffer, and the foreground Apple test below measures rendering and presentation.
 
 Run `blood test -k 'scene chunk layout' --engine native --release` to reproduce the error-order control. When the first triangle mixes selector classes, an invalid index in a later triangle or a non-finite packed position still rejects the mesh layout. Compare the exported `prism-results/mossfall` directories against [5a92cb2](https://github.com/notakshayp/rakt/commit/5a92cb2ad6523cf1bd3d2029471794a0613e41f5) for the 49 matched CPU images and six poses.
+
+### Validate meshes with no atlas selectors
+
+If a mesh has fewer packed vertices than indexed corners, scene admission checks one high byte per vertex for the two reserved atlas tags during the position bounds pass. An entirely untagged stream still goes through the full index and position checks. Finding either tag stops the byte probes and uses the existing triangle selector check, even if the tag is on an unused vertex. The check skips the probes when the mesh has as many vertices as corners or more.
+
+Export the SDK at [53f3533](https://github.com/notakshayp/rakt/commit/53f35339cdd41d915b068ee6ec1d3c4f806701ab) and the current revision. In each export, run `blood run prism.mossfall --release` with Blood 0.0.19. Compare `vertex_tag_reads`, `slot_corner_reads` and `upload_index_reads`, and compare the two `prism-results/mossfall` directories with `diff -r`.
+
+| Native route check | Previous | Current |
+| --- | ---: | ---: |
+| Packed vertex tag byte reads | 0 | 3,390,260 |
+| Indexed selector word reads | 6,512,724 | 0 |
+| Index reads for upload validation | 6,512,724 | 6,512,724 |
+
+The standalone route verified both selector classes on the cue-time near courier mesh, with the expected atlas masks and full corner validation after the first tagged vertex. The main route kept all 1,080 gameplay ticks, cue 825, all 80,295,056 packed bytes and all 55 CPU files. The **Mossfall route** row checks the logical CPU reads. These counts exclude memory transactions, GPU timings and frame delivery.
 
 ## Run the Apple silicon build
 

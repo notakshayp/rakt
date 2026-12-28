@@ -13,7 +13,7 @@ let change = rakt.afford.observe(mut plan,cpu_us,gpu_us)
 let probes = rakt.afford.amount(plan,"light probes") ?? 48.0
 ```
 
-The plan learns how much slower or faster than the reference this machine is. Three late frames in a row lower the step that saves most for what it takes away. One late frame changes nothing. A step up needs four seconds without a late frame and must fit into 85% of the budget. When a step up has to be taken back within ten seconds, the next one waits twice as long. An unknown graphics time never raises anything.
+The plan learns how much slower or faster than the reference this machine is. Three late frames in a row lower the step that saves most for what it takes away. One late frame changes nothing. Each change holds for the next 20 observations. A step up needs four seconds of known headroom and must fit into 85% of the budget. When a step up has to be taken back within ten seconds, the next one waits twice as long. An unknown graphics time never raises anything.
 
 [`rakt.quality`](../engine/quality.blood) stays the simple choice for a game with one ladder for the graphics side and one for the processor. Use one of the two, not both.
 
@@ -36,10 +36,95 @@ Top: fanless Air and larger Mac. Bottom: desktop and phone. Red keeps the first 
 | Desktop, 60 Hz | 0 | 0 of 18,000 | 8.4 ms | 12.1 ms | 13.6 | 19.2 | 10 |
 | Phone, 30 Hz | 8,836 | 1 of 9,000 | 59.0 ms | 21.9 ms | 16.4 | 6.6 | 13 |
 
-The best possible worth is 19.2. No change was taken back within ten seconds on any machine. The game state was the same on all four. A decision takes under 0.1 µs.
+The best possible worth is 19.2. No change was taken back within ten seconds on any machine. The game state was the same on all four. The [original check](https://github.com/notakshayp/rakt/commit/bb7b7a52421f6c493b39c0e99f6875f61c1d4e22) reported under 0.1 µs per decision. The shared suite checks each game state directly, including all four digests, and rejects missing counters.
+
+## Read a machine's costs
+
+The **Machine budgets** row in [the shared report](benchmarks.md) lists all nine choices in each machine's `ledger` after the last decision. Each entry gives the selected amount, processor and graphics time in microseconds on the reference machine, and bytes. `total` comes from `rakt.afford.cost`. The check subtracts every entry independently and requires an exact zero remainder in all three columns. It also compares each named amount with the values supplied to the game.
+
+| Model | CPU allowance | Graphics allowance | Memory allowance |
+| --- | ---: | ---: | ---: |
+| Fanless Air | 9,000 µs | 26,000 µs | 600,000,000 B |
+| Larger Mac | 6,000 µs | 14,000 µs | 1,500,000,000 B |
+| Desktop | 6,500 µs | 14,500 µs | 3,000,000,000 B |
+| Phone | 7,000 µs | 22,000 µs | 300,000,000 B |
+
+Keep processor and graphics totals separate. Their work overlaps. When deciding whether to move up, subtract the cost of the current setting and add the cost of the proposed one. For example, moving from four to eight contact steps adds 800 µs of reference graphics time with no extra processor time or bytes. The controller scales both time totals by the pace it learned from observations before applying its 85% rule. A faster machine can therefore carry a larger reference total. Bytes always have to fit. `peak_bytes` covers the entire ride, while `total.bytes` covers the final selection.
+
+| Final choices, Linux x86-64 replay | Reference CPU | Reference graphics | Final bytes | Peak bytes | Last minute p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fanless Air | 2,960 µs | 14,750 µs | 218,000,000 | 286,000,000 | 23.85 ms |
+| Larger Mac | 4,650 µs | 27,100 µs | 318,000,000 | 320,000,000 | 13.51 ms |
+| Desktop | 7,100 µs | 31,400 µs | 440,000,000 | 440,000,000 | 12.16 ms |
+| Phone | 2,140 µs | 6,850 µs | 156,000,000 | 248,000,000 | 21.49 ms |
+
+All 36 entries matched. All earlier fields in the four machine rows agreed with 508b6f1, as did the chart PNG byte for byte. Every class produced the same game digest, `a22836fe3e7dd698afa56adbd265daae7e6845504f1d6f59036dd2c53198e292`.
+
+## Equal cost steps
+
+Contact shadows in the [game profile](../examples/consumer/prism/thrift.blood) take 50 µs of modelled CPU time at either four or eight search steps. Turning the effect off removes that cost. Looking only at the next lower step used to report a floor while this saving was still available.
+
+For each feature, `observe` now looks down to the nearest saving on the late side and charges the full loss of worth to reach it. That is 50 µs for 1.2 worth in this example. The controller moves just one step. If pressure clears at four, it can stop there. If both CPU and graphics have been late for three observations, the larger relative overrun comes first. When that side has no saving left, the controller can still reduce the other one. It reports the side that caused the actual change. Comparing whole multiples of each budget before the remainders keeps even the largest unsigned readings safe.
+
+In the [exported consumer](entities.md#play-and-inspect), use Blood 0.0.19 and run
+
+```sh
+blood run thriftcheck.main --release -- --pressure
+blood run thriftcheck.main --release -- --still
+blood run thriftcheck.main --release -- --frame 96
+```
+
+The [replay](../examples/consumer/thriftcheck/pressure.blood) warms up for 300 ticks and then checks all 360 ticks of a 30 Hz model. The grove costs 6,000 µs of CPU time before contacts. Ticks 30 through 89 add 2,975 µs each. The CPU budget is 9,000 µs. With contacts on, the load reaches 9,025 µs. Turning them off takes that to 8,975 µs. The control changes only the cost of the off step to 50 µs, so there is no possible CPU saving.
+
+| Linux x86-64, supplied costs | [508b6f1](https://github.com/notakshayp/rakt/commit/508b6f114190bd19ac18ce08d1b1574b0c307955) | Updated | Flat control |
+| --- | ---: | ---: | ---: |
+| Ticks over the CPU budget | 60 | 24 | 60 |
+| Ticks reporting a floor | 58 | 0 | 58 |
+| Ticks with contacts off during load | 0 | 36 | 0 |
+| Sum of selected steps across 360 ticks | 2,880 | 1,356 | 2,880 |
+| Collision hits | 241 | 241 | 241 |
+
+The decisions at the end of ticks 32, 53, 173 and 293 select four, zero, four and eight steps for the next tick. The first calm tick is 54, while the extra load is still present. The two 120-tick recovery periods prevent a rapid return to full cost. Both runs produced the same BLAKE3 digest of every [Valley](valley.md) ray result, including misses.
+
+The old engine exits 1 on `--pressure`. To reproduce that result, copy the current `thriftcheck` package into a separate export of 508b6f1. Run `--frame 96` in each export to see which value each engine actually selects. The output goes in `prism-results/thrift`.
+
+The old replay had 261 incorrect selections. The updated replay returned the following line and exited 0.
+
+```json
+{"ok":true,"model":true,"ticks":360,"wrong":0,"contacts":{"changes":[32,53,173,293],"next_steps":[4,0,4,8],"over":24,"at_floor":0,"saved":36,"hits":241,"samples":1356,"gameplay":"adb972a8ed507dd4a1cc885e386668293722fa2c90fa804995547c9f7b41d4e1"},"flat":{"changes":[],"next_steps":[],"over":60,"at_floor":58,"saved":0,"hits":241,"samples":2880,"gameplay":"adb972a8ed507dd4a1cc885e386668293722fa2c90fa804995547c9f7b41d4e1"}}
+```
+
+### A walk through the grove
+
+| Eight steps at tick 120 | Zero steps at tick 120 |
+| --- | --- |
+| ![Sunlit grass and a mountain trail marker with contact shadows](evidence/budget-before.png) | ![The same shot with contact shadows off during recovery](evidence/budget-after.png) |
+
+The [12-second walk](evidence/budget-grove.mp4) is an offline CPU render at 1280 × 720 and 24 frames per second. A separate camera moves through the Valley grove while the original ray query continues at 30 Hz. The [scene](../examples/consumer/thriftcheck/grove.blood) generates the trees, trail, flowers and marker in Blood from fixed integer indices. It uses no random input or external assets.
+
+Frame 96 is four seconds in. The camera is at (−0.375, 1.1475, 0.62) metres, with yaw 0.12 and pitch −0.081 radians and an 840-pixel focal length at output size. Look at the grass beside the marker and under the fir branches. The still check compares the object and depth at every pixel and requires the sky to match.
+
+The two independent `--frame 96` captures matched the corresponding `--still` PNGs byte for byte. Across 921,600 pixels, 801,947 changed in at least one channel and 442,190 changed by eight or more values in a channel. The mean absolute difference in encoded RGB was 0.02704 on a scale of zero to one. All object IDs, depth values and sky pixels agreed.
+
+During playback the search drops from eight to four steps at frame 27 (1.13 s), switches off at frame 44 (1.83 s), then returns at frame 140 (5.83 s) and reaches eight steps at frame 236 (9.83 s). The lighter grass in the middle is the temporary loss of contact shading.
+
+All 288 H.264 frames decoded and were distinct. The source for frame 96 matched the second PNG byte for byte. Compression softens fine foliage. The decoded frame scored 0.921461 on FFmpeg’s structural similarity comparison with that PNG converted to BT.709 YUV 4:2:0. Use the PNG pair for exact comparisons.
+
+To recreate the film in the export, use the following commands. The frame range ends before 288. Each output frame samples tick `floor(frame × 30 / 24)`.
+
+```sh
+blood build thriftcheck.main --release -o valley
+./valley --film 0 288
+ffmpeg -framerate 24 -i prism-results/thrift/grove-%d.png -frames:v 288 -an \
+  -vf 'scale=out_color_matrix=bt709,format=yuv420p' -color_primaries bt709 \
+  -colorspace bt709 -color_trc bt709 -c:v libx264 -threads 1 -preset medium \
+  -crf 20 -maxrate 5700k -bufsize 8600k -movflags +faststart -map_metadata -1 budget-grove.mp4
+```
 
 ## Limits
 
 - **These are modelled machines.** The reference costs, speeds and heat are assumptions, not measurements of an M5 or any other chip. [#76](https://github.com/notakshayp/rakt/issues/76) measures a real one. Then replace the reference costs.
 - The plan controls amounts. Your game still has to apply them, and a change of the render scale needs a renderer that accepts it.
 - Costs of features are added up. Features that share work cost less than that.
+- The contact replay isolates a CPU budget. A tick over this budget can still meet the full frame deadline. Neither the replay nor the film measures live frame rate, thermals or GPU performance.
+- The film runs the actual [horizon search](../engine/nearby.blood) at 320 × 180 with three directions, approximate surface normals and a 0.69 m radius. At zero steps it skips the search and its temporary buffers. The other effects are fixed for the comparison.
