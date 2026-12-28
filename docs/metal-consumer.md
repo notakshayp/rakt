@@ -169,6 +169,18 @@ cat quay-results/scene.json
 
 The preflight injects a missing roughness island for asset 601, missing albedo for 602 and invalid roughness transform for 603. Panel counts are in shadow, mirror and camera order. The mirror-only pair has `[0,1,0]` and the shadow-only pair has `[1,0,0]`. Without `live.txt` the app runs the offscreen checks only. Mac CI builds and signs this package and runs the offscreen comparison when a Metal device is available.
 
+#### Inspect typed slots
+
+Run `blood run quay.material_ids --release` from the consumer export with Blood 0.0.19. The command rasterizes Quay's front panel, rear panel and water using the CPU inspection path. All occupied pixels in each view should report the intended typed slot. The material map stores `0x980000 + slot` for typed materials, independent of vertex UV and repeat count. Legacy faces keep the high byte of the packed word. Use the owner map to identify background pixels.
+
+| Native Linux CPU inspection | Covered pixels | Before | With typed slot IDs |
+| --- | ---: | ---: | ---: |
+| Front panel | 5,184 | `0x98` | `0x980001` |
+| Rear panel | 51,840 | `0x98` | `0x980002` |
+| Water | 21,946 | `0x98` | `0x980000` |
+
+For the before control, keep the Quay fixture and use the engine from [ab75144](https://github.com/notakshayp/rakt/commit/ab75144996bdb5b430288f245bd0ffd04244ba21) in the kit. That run exits 1 because it collapses all three IDs to 152. The updated command exits 0. The shared suite reports **Quay material IDs**. This check identifies packed selectors on the CPU for [#3](https://github.com/notakshayp/rakt/issues/3). The Metal checks below cover texture sampling, alpha coverage and lighting.
+
 ### M5 scene checks
 
 An Apple M5 running macOS 27.2.1 and Blood 0.0.19 ran the signed Quay and Prism apps built from the standalone export before the branch rebase. The [scene implementation](https://github.com/notakshayp/rakt/commit/4a47c586aea408882038492b6c845096adeb64cd) and Quay source were unchanged by the rebase. The later four-view sheet check uses the separate indexed path.

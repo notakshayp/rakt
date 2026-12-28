@@ -46,7 +46,7 @@ The export writes `prism-results/mossfall/pose-<tick>.json` with the camera, inp
 | `color` | Shadowed geometry with diagnostic material colours |
 | `depth` | Linear eye depth from white at zero to black at 68 m |
 | `normals` | Camera-facing world face normal mapped from −1…1 to RGB |
-| `material` | High byte of the first vertex's packed material word |
+| `material` | High byte of the packed material word for legacy faces, or `0x980000 + slot` for a typed material |
 | `shadow` | White for lit surfaces, dark grey for a blocker in the light probe |
 | `owners` | One-based game asset ID |
 | `detail` | Selected tier plus one |
