@@ -44,7 +44,7 @@ The game draws solid surfaces and glass at the window’s pixel dimensions. Pick
 
 The window, sun and candle give soft shadows. The game prepares indirect light at startup, refreshes it in stages after a change, and traces rays through glass and for reflective surfaces. Once the lighting settles, the device stops drawing until something changes. The opponent searches on a separate worker.
 
-**Photo mode** follows paths through the whole room while the view is still. This separate, slow render fits inside 1280 × 720 and preserves the window’s proportions. It needs a minute or more without moving.
+**Photo mode** uses the same interactive preview as normal play while you move the camera or a piece. Once the view is still it loads the full meshes and follows paths through the whole room. This separate, slow render fits inside 1280 × 720 and preserves the window’s proportions. It needs a minute or more without moving.
 
 ## Check a build
 
@@ -69,7 +69,7 @@ On Windows the installed executable accepts `try 600 PATH_TO_PNG`. This opens an
 ./play stills models 1 14 12 70 34 45 strict 2560 1664
 ```
 
-Each run writes to `last-move`. Save the first set before running the second. Omit the final dimensions for the original capture size. For a sharpness check, append `hold` after the dimensions. This keeps the exact angle of `still-5.png` through the end of the run, saving the settled `still-99.png` in place of the menu. Compare those two images at 100% zoom.
+Each run writes to `last-move`. Save the first set before running the second. Omit the final dimensions for the original capture size. For a sharpness check, append `hold` after the dimensions. This keeps the exact angle of `still-5.png` through the end of the run, saving the settled `still-99.png` in place of the menu. Compare those two images at 100% zoom. Use `photo` in place of `hold` to repeat the turn with photo mode enabled. The fifth moving frame must use the interactive meshes and the full output dimensions.
 
 ## Build it yourself
 
