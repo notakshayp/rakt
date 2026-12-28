@@ -42,6 +42,8 @@ Characters share one chart. Each needs its own actor and event buffer. `news_for
 
 A plan has `version: 1`, named `dials`, named `nodes` and a `first` node. The loader checks the rig, tracks, node references, dial names, state rules, clip markers, joint masks and expanded size. It rejects cycles, unused nodes and invalid numbers. The error identifies the failing part, for example `source`, `mask`, `steps` or `events`.
 
+Compile again after changing the rig hierarchy. The loader checks each parent role against the compiled rig and returns `source` if one changed.
+
 | Kind | Behavior |
 | --- | --- |
 | `clips` | Up to 16 locations on a line or a plane. Dials `x` and `y` choose the mix. At a location its clip plays alone. On a line the two adjacent clips blend linearly. |
@@ -72,7 +74,7 @@ Linux x86-64, 900 ticks at 60 Hz, 15 joints, 10 clips, 11 nodes. The release rep
 | Steps, consecutive strikes of the same foot | 46, 0 |
 | Largest turn of a leg joint in one tick, with and without fades | 0.50, 1.53 rad |
 | Minimum peak foot separation, with and without step marks | 0.813, 0.562 m |
-| Reserved per character, including events and game fields | 5,304 bytes |
+| Reserved per character, including events and game fields | 5,328 bytes |
 | Matched character ticks | 180,000 |
 | Exact comparisons across lane counts and detail settings | 540,000 |
 
@@ -86,8 +88,12 @@ stride length would require the distance between successive strikes of one foot.
 
 The [replay](../examples/consumer/prism/stride_replay.blood) runs separately from timing. It compares every retained pose buffer and gameplay field between one and four lanes at each detail setting. Across detail settings it compares gameplay, including clocks, weights, state changes and markers. A temporary dial edit at tick 450 must be detected even though the displayed pose is unchanged.
 
-The Linux release export at `b5789f8` reproduced the original 900 rows byte for byte.
-The trace's BLAKE3 digest was `8f84060fe8c9438aad0169094a54ffffa5bfd8c77bccc19154c8be5d75d8e666`.
+Each clip clock carries rounding error into the next tick. Only clip nodes need these clocks, so the example uses 24 extra bytes per character. The native tests compare a blend against the integer frame number on all 100,000 ticks and check a marker on frame 257 after 256 one-frame steps. Run `blood test --engine native -k "rakt.motion"` in the engine package.
+
+With compensated clocks, the Linux release export reproduced all 900 rows byte for byte on replay.
+The trace's BLAKE3 digest was `bacd9b29906bed96718f1eead698ded6208da30a1b1985fa248a20f4c79408af`.
+Compared with the original route, the walk now reports frame 36 at the end of the loop on ticks 95, 131 and 167. It previously rounded past the end to frame 0. All markers, decisions, weights and three pictures were unchanged.
+
 The trace check caught all four edits tested separately. Two changed the takeoff
 code and the rule for leaving the landing. The others replaced a decision or the
 touchdown record with an empty object.

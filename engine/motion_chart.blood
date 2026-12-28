@@ -85,6 +85,7 @@ pub struct Chart {
     priv held:Vec<Held>
     priv zeros:Vec<Q>
     priv slots:u64 = 0
+    priv clocks:u64 = 0
     priv room:u64 = 0
     priv events:u64 = 0
     priv changes:u64 = 0
@@ -121,7 +122,12 @@ priv fn root_limit(g:Graph) -> f64 {
 /// track indices before indexing even the optional additive reference pose.
 priv fn chart_source(g:Graph) -> bool {
     if !valid_rig(g.rig.view_of()) || g.clips.is_empty() || g.clips.len() > 128 || g.indices.len() != g.clips.len() { return false }
-    for j in g.rig { if !within_root(j.offset,ROOT_LIMIT) { return false } }
+    if g.parents.len() != g.rig.len() { return false }
+    for i in 0..g.rig.len() {
+        let j = g.rig[i]
+        let parent = if j.parent == 0 { 0u64 } else { g.rig[j.parent-1].role }
+        if parent != g.parents[i] || !within_root(j.offset,ROOT_LIMIT) { return false }
+    }
     for i in 0..g.clips.len() {
         let c = g.clips[i]
         if !clip_valid(c) || c.tracks.len() != g.indices[i].len() || (lookup(g,c.id) ?? NO) != i { return false }
@@ -155,7 +161,11 @@ pub fn chart(move g:Graph,raw:str) -> Result<Chart,str> {
     let first = named(c.plan.nodes.view_of(),c.plan.first) ?? return .Err("first")
     match unfold(mut c,first,0) { .Ok(n) => { c.room = n }, .Err(e) => { return .Err(e) } }
     let used = Vec.filled<bool>(c.plan.nodes.len(),false)
-    for p in c.parts { used[p.node] = true }
+    for i in 0..c.parts.len() {
+        let p = c.parts[i]
+        used[p.node] = true
+        if p.kind is .Clips { c.parts[i].slot = c.clocks; c.clocks += 1 }
+    }
     for u in used { if !u { return .Err("unused") } }
     let bound = news_bound(c,0)
     if bound.0 > 65536 { return .Err("events") }
@@ -331,12 +341,17 @@ priv fn bounds_of(c:Clip,steps:[u64],loops:bool,order:[u64],mut codes:Vec<u64>) 
 /// What a machine does now. A frozen fade keeps its source pose.
 @derive(Copy)
 priv struct Run { now:u64 = 0, from:u64 = NO, since:u64 = 0, fade:u64 = 0, elapsed:u64 = 0, shift:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}, yaw:f64 = 0.0, held:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}, held_yaw:f64 = 0.0, frozen:bool = false, pose_only:bool = false }
+/// The part of an increment lost to rounding is added on the next tick.
+/// A clock counts frames for a single clip and step intervals for a blend.
+@derive(Copy)
+priv struct ClipClock { at:f64 = 0.0, carry:f64 = 0.0 }
+
 /// One character. Use `news_for` at setup to reserve the trace for this plan.
 pub struct Actor {
     pub pose:Pose
     pub tick:u64 = 0
     priv dials:Vec<f64>
-    priv clocks:Vec<f64>
+    priv clocks:Vec<ClipClock>
     priv weights:Vec<f64>
     priv runs:Vec<Run>
     priv shown:Vec<Q>
@@ -346,7 +361,7 @@ pub struct Actor {
 }
 pub fn actor(c:Chart) -> Actor {
     let j = c.graph.rig.len()
-    let a = Actor {pose:rest(c.graph.rig.view_of()),dials:[],clocks:Vec.filled<f64>(c.parts.len(),0.0),weights:Vec.filled<f64>(c.leaves.len(),0.0),runs:Vec.filled<Run>(c.slots,.{}),shown:Vec.filled<Q>(c.slots*j,.{}),held:Vec.filled<Q>(c.slots*j,.{}),work:Vec.filled<Q>(c.room*j,.{}),stamp:c.stamp}
+    let a = Actor {pose:rest(c.graph.rig.view_of()),dials:[],clocks:Vec.filled<ClipClock>(c.clocks,.{}),weights:Vec.filled<f64>(c.leaves.len(),0.0),runs:Vec.filled<Run>(c.slots,.{}),shown:Vec.filled<Q>(c.slots*j,.{}),held:Vec.filled<Q>(c.slots*j,.{}),work:Vec.filled<Q>(c.room*j,.{}),stamp:c.stamp}
     for d in c.plan.dials { a.dials.push(d.start) }
     begin(c,mut a,0)
     a
@@ -354,7 +369,7 @@ pub fn actor(c:Chart) -> Actor {
 /// Reserved bytes, including the actor, list headers and unused list space.
 pub fn actor_bytes(a:Actor) -> u64 {
     std.mem.size_of<Actor>()+(a.pose.local.cap()+a.shown.cap()+a.held.cap()+a.work.cap())*std.mem.size_of<Q>()+
-        (a.dials.cap()+a.clocks.cap()+a.weights.cap())*std.mem.size_of<f64>()+a.runs.cap()*std.mem.size_of<Run>()
+        (a.dials.cap()+a.weights.cap())*std.mem.size_of<f64>()+a.clocks.cap()*std.mem.size_of<ClipClock>()+a.runs.cap()*std.mem.size_of<Run>()
 }
 pub fn dial(c:Chart,name:str) -> Option<u64> { dial_at(c.plan,name) }
 /// Set a dial. False for an unknown one and for what is no number.
@@ -422,7 +437,7 @@ priv fn fits_chart(c:Chart,a:Actor) -> bool {
         if x.role != y.role || x.parent != y.parent || !chart_position(x.offset,y.offset) { return false }
     }
     a.stamp == c.stamp && a.dials.len() == c.plan.dials.len() &&
-        a.clocks.len() == c.parts.len() && a.weights.len() == c.leaves.len() &&
+        a.clocks.len() == c.clocks && a.weights.len() == c.leaves.len() &&
         a.runs.len() == c.slots && a.pose.local.len() == j && a.work.len() == c.room*j &&
         a.held.len() == c.slots*j && a.shown.len() == c.slots*j
 }
@@ -461,7 +476,7 @@ pub fn step(c:Chart,mut a:Actor,d:Detail,mut n:News) -> bool {
 priv fn begin(c:Chart,mut a:Actor,i:u64) {
     let s = c.parts[i]
     match s.kind {
-        .Clips => { a.clocks[i] = s.start }
+        .Clips => { a.clocks[s.slot] = .{at:s.start} }
         .Layer => { begin(c,mut a,s.base); begin(c,mut a,s.over) }
         .States => { a.runs[s.slot] = .{}; for k in 0..s.count { begin(c,mut a,c.kids[s.from+k]) } }
     }
@@ -469,7 +484,7 @@ priv fn begin(c:Chart,mut a:Actor,i:u64) {
 priv fn over(c:Chart,a:Actor,i:u64) -> bool {
     let s = c.parts[i]
     match s.kind {
-        .Clips => !s.loops && a.clocks[i] >= (if s.count == 1 { c.graph.clips[c.leaves[s.from].clip].ticks.to_f64() } else { s.laps.to_f64() })
+        .Clips => !s.loops && a.clocks[s.slot].at >= (if s.count == 1 { c.graph.clips[c.leaves[s.from].clip].ticks.to_f64() } else { s.laps.to_f64() })
         .Layer => over(c,a,s.base)
         .States => over(c,a,c.kids[s.from+a.runs[s.slot].now])
     }
@@ -489,7 +504,7 @@ pub fn playhead(c:Chart,a:Actor) -> Option<Playhead> {
     let i = lead(c,a,0)
     let s = c.parts[i]
     let k = prominent(a,s)
-    .Some(.{clip:c.graph.clips[c.leaves[k].clip].id,frame:leaf_frame(c,a,s,i,k),done:over(c,a,i)})
+    .Some(.{clip:c.graph.clips[c.leaves[k].clip].id,frame:leaf_frame(c,a,s,k),done:over(c,a,i)})
 }
 priv fn prominent(a:Actor,s:Part) -> u64 {
     let first = s.from
@@ -503,23 +518,29 @@ priv fn phase_at(c:Chart,s:Part,frame:f64) -> f64 {
     for k in 0..s.laps { if f < c.bounds[b+k+1] { return k.to_f64()+(f-c.bounds[b+k])/(c.bounds[b+k+1]-c.bounds[b+k]) } }
     if s.loops { 0.0 } else { s.laps.to_f64() }
 }
-priv fn frame_at(c:Chart,l:Leaf,laps:u64,phase:f64) -> f64 {
-    let k = std.num.min<u64>(phase.to_u64(),laps-1)
+/// Subtract the whole steps before restoring the small part of the clock.
+/// Otherwise a long final step can lose a frame after many short steps.
+priv fn step_frame(from:f64,size:f64,k:u64,p:ClipClock) -> f64 {
+    from+size*(p.at-k.to_f64()+p.carry)
+}
+priv fn frame_at(c:Chart,l:Leaf,laps:u64,phase:ClipClock) -> f64 {
+    let k = std.num.min<u64>(phase.at.to_u64(),laps-1)
     let from = c.bounds[l.bounds+k]
-    from+(c.bounds[l.bounds+k+1]-from)*(phase-k.to_f64())
+    step_frame(from,c.bounds[l.bounds+k+1]-from,k,phase)
 }
 /// Go on in the same step. Parts with other numbers of steps go by their share.
-priv fn follow(c:Chart,mut a:Actor,old:u64,clock:f64,next:u64) {
+priv fn follow(c:Chart,mut a:Actor,old:u64,clock:ClipClock,next:u64) {
     let s = c.parts[old]
     let t = c.parts[next]
     if !s.loops || !t.loops { return }
-    if old == next { a.clocks[next] = clock; return }
-    let p = if s.count == 1 { phase_at(c,s,clock) } else { clock }
-    if s.laps != t.laps { p = p/s.laps.to_f64()*t.laps.to_f64() }
-    if p >= t.laps.to_f64() { p = 0.0 }
+    if old == next { a.clocks[t.slot] = clock; return }
+    let p = if s.count == 1 { ClipClock {at:phase_at(c,s,clock.at)} } else { clock }
+    if s.laps != t.laps { p = .{at:p.at/s.laps.to_f64()*t.laps.to_f64()} }
+    if p.at >= t.laps.to_f64() { p = .{} }
+    if t.count > 1 { a.clocks[t.slot] = p; return }
     let ticks = c.graph.clips[c.leaves[t.from].clip].ticks.to_f64()
-    let f = if t.count == 1 { frame_at(c,c.leaves[t.from],t.laps,p) } else { p }
-    a.clocks[next] = if t.count == 1 && f >= ticks { f-ticks } else { f }
+    let f = frame_at(c,c.leaves[t.from],t.laps,p)
+    a.clocks[t.slot] = .{at:if f >= ticks { f-ticks } else { f }}
 }
 
 priv fn drive(c:Chart,mut a:Actor,i:u64,live:bool,mut n:News) -> Flow {
@@ -570,7 +591,7 @@ priv fn decide(c:Chart,mut a:Actor,i:u64,mut n:News) {
         if cut || t.pose_only { let j = c.rig.len(); for m in s.slot*j..(s.slot+1)*j { a.held[m] = a.shown[m] } }
         n.changes.push(.{node:s.node,from:r.now,to:t.to,rule:k,cut:cut,place:i})
         let old = lead(c,a,c.kids[s.from+r.now])
-        let clock = a.clocks[old]
+        let clock = a.clocks[c.parts[old].slot]
         begin(c,mut a,c.kids[s.from+t.to])
         // Re-entering a nested machine can select a different child. Its old
         // clock was reset by begin, even if the outer state did not change.
@@ -602,36 +623,46 @@ priv fn spread(c:Chart,mut a:Actor,s:Part) {
     }
     if sum > 0.0 { for i in s.from..s.from+s.count { a.weights[i] = a.weights[i]/sum } } else { a.weights[s.from] = 1.0 }
 }
+/// Advance up to one boundary and return any time left for the next one.
+/// Compensated addition keeps sub-frame advances from drifting over long clips.
+priv fn advance_clock(p:ClipClock,end:f64,rate:f64,left:f64) -> (ClipClock,f64) {
+    let need = (end-p.at-p.carry)/rate
+    if left >= need-0.000000001 { return (.{at:end},std.f64.max(0.0,left-need)) }
+    let add = left*rate+p.carry
+    let q = p.at+add
+    (.{at:q,carry:add-(q-p.at)},0.0)
+}
 priv fn play(c:Chart,mut a:Actor,i:u64,live:bool,mut n:News) -> Flow {
     let s = c.parts[i]
     spread(c,mut a,s)
     let left = s.pace*(if s.by == NO { 1.0 } else { std.num.clamp<f64>(a.dials[s.by],0.0,2.0) })
     let f = still()
-    let p = a.clocks[i]
+    let clock = a.clocks[s.slot]
     if s.count == 1 {
         // One clip counts its own frames, so that full speed stays exact.
         let k = c.leaves[s.from].clip
         let end = c.graph.clips[k].ticks.to_f64()
         while left > 0.0 {
-            if p >= end { if !s.loops { break }; p = 0.0 }
-            let q = if p+left < end-0.000000001 { p+left } else { end }
-            f = join(f,travel(c.graph.clips[k],chart_frame(p),chart_frame(q)))
-            if live { ring(c.graph.clips[k],chart_frame(p),chart_frame(q),s.node,i,mut n) }
-            left = if q < end { 0.0 } else { left-(end-p) }
-            p = q
+            if clock.at >= end { if !s.loops { break }; clock = .{} }
+            let next = advance_clock(clock,end,1.0,left)
+            let before = chart_frame(clock.at)
+            let after = chart_frame(next.0.at)
+            f = join(f,travel(c.graph.clips[k],before,after))
+            if live { ring(c.graph.clips[k],before,after,s.node,i,mut n) }
+            left = next.1
+            clock = next.0
         }
-        if live && !s.loops && a.clocks[i] < end && p >= end { n.evaluated = true }
-        a.clocks[i] = p
+        if live && !s.loops && a.clocks[s.slot].at < end && clock.at >= end { n.evaluated = true }
+        a.clocks[s.slot] = clock
         return f
     }
     let first = prominent(a,s)
     while left > 0.0 {
-        if p >= s.laps.to_f64() { if !s.loops { break }; p = 0.0 }
-        let k = std.num.min<u64>(p.to_u64(),s.laps-1)
+        if clock.at >= s.laps.to_f64() { if !s.loops { break }; clock = .{} }
+        let k = std.num.min<u64>(clock.at.to_u64(),s.laps-1)
         let rate = 0.0
         for l in s.from..s.from+s.count { let b = c.leaves[l].bounds+k; rate += a.weights[l]/(c.bounds[b+1]-c.bounds[b]) }
-        let need = ((k+1).to_f64()-p)/rate
-        let q = if left < need-0.000000001 { std.f64.min(p+left*rate,(k+1).to_f64()) } else { (k+1).to_f64() }
+        let next = advance_clock(clock,(k+1).to_f64(),rate,left)
         let sum = still()
         for l in s.from..s.from+s.count {
             let w = a.weights[l]
@@ -639,19 +670,19 @@ priv fn play(c:Chart,mut a:Actor,i:u64,live:bool,mut n:News) -> Flow {
             let leaf = c.leaves[l]
             let from = c.bounds[leaf.bounds+k]
             let size = c.bounds[leaf.bounds+k+1]-from
-            let before = chart_frame(from+size*(p-k.to_f64()))
-            let after = chart_frame(from+size*(q-k.to_f64()))
+            let before = chart_frame(step_frame(from,size,k,clock))
+            let after = chart_frame(step_frame(from,size,k,next.0))
             let g = travel(c.graph.clips[leaf.clip],before,after)
             sum = .{shift:plus(sum.shift,scale(g.shift,w)),yaw:sum.yaw+g.yaw*w}
             // The clip with the most weight is the one that is heard.
             if live && l == first { ring(c.graph.clips[leaf.clip],before,after,s.node,i,mut n) }
         }
         f = join(f,sum)
-        left = if left < need { 0.0 } else { left-need }
-        p = q
+        left = next.1
+        clock = next.0
     }
-    if live && !s.loops && a.clocks[i] < s.laps.to_f64() && p >= s.laps.to_f64() { n.evaluated = true }
-    a.clocks[i] = p
+    if live && !s.loops && a.clocks[s.slot].at < s.laps.to_f64() && clock.at >= s.laps.to_f64() { n.evaluated = true }
+    a.clocks[s.slot] = clock
     f
 }
 /// Ten increments of 0.1 can fall just short of a mark. Snap only at the
@@ -720,12 +751,12 @@ priv fn pose_into(c:Chart,mut a:Actor,i:u64,at:u64,layers:bool) {
             let used = 0u64
             let one = s.from
             for l in s.from..s.from+s.count { if a.weights[l] > 0.0 { used += 1; one = l } }
-            if used <= 1 { clip_into(c,mut a,s,i,one,o); return }
+            if used <= 1 { clip_into(c,mut a,s,one,o); return }
             for k in 0..j { a.work[o+k] = .{x:0.0,y:0.0,z:0.0,w:0.0} }
             for l in s.from..s.from+s.count {
                 let w = a.weights[l]
                 if w == 0.0 { continue }
-                clip_into(c,mut a,s,i,l,o+j)
+                clip_into(c,mut a,s,l,o+j)
                 for k in 0..j {
                     let sum = lanes(a.work[o+k])
                     let q = lanes(a.work[o+j+k])
@@ -758,13 +789,14 @@ priv fn pose_into(c:Chart,mut a:Actor,i:u64,at:u64,layers:bool) {
         }
     }
 }
-priv fn leaf_frame(c:Chart,a:Actor,s:Part,i:u64,l:u64) -> f64 {
-    let f = if s.count == 1 { a.clocks[i] } else { frame_at(c,c.leaves[l],s.laps,a.clocks[i]) }
+priv fn leaf_frame(c:Chart,a:Actor,s:Part,l:u64) -> f64 {
+    let t = a.clocks[s.slot]
+    let f = if s.count == 1 { t.at } else { frame_at(c,c.leaves[l],s.laps,t) }
     let ticks = c.graph.clips[c.leaves[l].clip].ticks.to_f64()
     chart_frame(if f > ticks { f-ticks } else { f })
 }
-priv fn clip_into(c:Chart,mut a:Actor,s:Part,i:u64,l:u64,o:u64) {
-    let f = leaf_frame(c,a,s,i,l)
+priv fn clip_into(c:Chart,mut a:Actor,s:Part,l:u64,o:u64) {
+    let f = leaf_frame(c,a,s,l)
     let k = c.leaves[l].clip
     for m in 0..c.rig.len() { a.work[o+m] = .{} }
     for m in 0..c.graph.indices[k].len() { a.work[o+c.graph.indices[k][m]] = angle_in(c.graph.clips[k].tracks[m],f) }
@@ -796,7 +828,7 @@ priv fn look(c:Chart,a:Actor,i:u64,w:f64,mut v:View) {
         .Clips => {
             for l in s.from..s.from+s.count {
                 if a.weights[l] > 0.0 {
-                    v.loads.push(.{node:s.node,place:i,clip:c.graph.clips[c.leaves[l].clip].id,frame:leaf_frame(c,a,s,i,l),weight:w*a.weights[l]})
+                    v.loads.push(.{node:s.node,place:i,clip:c.graph.clips[c.leaves[l].clip].id,frame:leaf_frame(c,a,s,l),weight:w*a.weights[l]})
                 }
             }
         }
