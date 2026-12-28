@@ -88,7 +88,7 @@ stride length would require the distance between successive strikes of one foot.
 
 The [replay](../examples/consumer/prism/stride_replay.blood) runs separately from timing. It compares every retained pose buffer and gameplay field between one and four lanes at each detail setting. Across detail settings it compares gameplay, including clocks, weights, state changes and markers. A temporary dial edit at tick 450 must be detected even though the displayed pose is unchanged.
 
-Each clip clock carries rounding error into the next tick. Only clip nodes need these clocks, so the example uses 24 extra bytes per character. The native tests compare a blend against the integer frame number on all 100,000 ticks and check a marker on frame 257 after 256 one-frame steps. Run `blood test --engine native -k "rakt.motion"` in the engine package.
+Each clip clock carries rounding error into the next tick. Only clip nodes need these clocks, so the example uses 24 extra bytes per character. The native tests compare a blend against the integer frame number on all 100,000 ticks and check a marker on frame 257 after 256 one-frame steps. When playback speed changes just before a step, the rounded clock can read the next step while its carried fraction is still negative. The player uses both parts to choose the interval and decide when to wrap or finish. A regression at frame 22,048 checks that all 2,050 markers are delivered through the last frame. Run `blood test --engine native --release -k "rakt.motion"` in the engine package.
 
 With compensated clocks, the Linux release export reproduced all 900 rows byte for byte on replay.
 The trace's BLAKE3 digest was `bacd9b29906bed96718f1eead698ded6208da30a1b1985fa248a20f4c79408af`.
