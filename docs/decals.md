@@ -15,7 +15,7 @@
 
 A point's place at rest comes from the undeformed mesh. Decals therefore follow anything that moves, turns or bends.
 
-- **Order:** higher layers lie on top. Within a layer, newer ones do. A point shows at most 16.
+- **Order:** higher layers lie on top. Within a layer, newer ones do. A point shows at most 16. Both the fast and exhaustive paths set `over` only when more than 16 marks actually cover this point. A nearby mark on a different surface does not count.
 - **Limits:** `slope` sets the steepest angle and so the largest stretch. `kinds` picks the surfaces that take a decal.
 - **Time:** `life` and `fade` make a decal disappear, and `sweep` removes it.
 - **Full pool:** the oldest decal of the lowest layer makes room. A new decal never pushes out a higher layer.
@@ -48,7 +48,7 @@ Times are from one core of a shared Linux x86-64 virtual machine.
 
 ## Limits
 
-- The Metal renderer does not draw decals yet. GPU time and memory are not measured.
+- The Metal renderer does not draw decals yet. GPU time and memory are not measured. [`rakt.kernels.lay_marks`](shared-shaders.md) lays them on a graphics device, tried on a software one.
 - Losses with a coarse mesh are at the edges of marks, where its flat sides differ from the round body.
 - 28 of 3,919 points had more than 16 decals. Those at the bottom were left out.
 - The caller supplies the place at rest for bent meshes.

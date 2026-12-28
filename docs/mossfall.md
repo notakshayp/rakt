@@ -51,6 +51,48 @@ The export writes `prism-results/mossfall/pose-<tick>.json` with the camera, inp
 | `owners` | One-based game asset ID |
 | `detail` | Selected tier plus one |
 
+## Check interaction reach
+
+In the exported SDK, run `blood run prism.mossfall_reach --release` to exercise the interaction at the courier. The first press uses the shared gameplay and CPU collision path with a solid collider in front of the courier. The second press removes that collider at the same camera pose. The first press must leave reach, lamp and cue false. With a clear path all three become true. The **Mossfall interaction** benchmark runs the same check. The cue is a gameplay event.
+
+## Check packed geometry uploads
+
+Run `blood run prism.mossfall --release` from a fresh SDK export with Blood 0.0.19. The CPU replay and Metal game use the same upload rule. They submit the lamp at first draw and when its light state changes, and continue to update the meadow, waterfall and courier at each submitted frame. Sparse captures compare the light state against the last submission.
+
+| Native Linux x86-64, 1,080 ticks | [2e2381b](https://github.com/notakshayp/rakt/commit/2e2381b72c94570edd9951fa602c6fca4838a473) | State-based uploads |
+| --- | ---: | ---: |
+| Lamp uploads | 1,080 | 2 |
+| Packed geometry committed by the CPU replay | 81,890,496 B | 80,295,056 B |
+| Peak logical resident geometry | 376,760 B | 376,760 B |
+
+The **Mossfall route** benchmark checks the two lamp uploads and packed geometry total. Both exports produced the same gameplay digest, cue at tick 825, and 49 byte-identical CPU images. All six pose records matched after excluding only `audit.geometry.uploaded_bytes`. The reduction is 1,595,440 packed bytes per route. Device transfer and frame pacing still require the Metal run below.
+
+## Measure CPU mesh staging
+
+Use `blood run prism.mossfall --release` in the SDK export above. The CPU replay and Metal uploader clear and refill one staging mesh. The Metal upload copies the packed vertices and indices before the next fill. The CPU gallery still prepares its own meshes.
+
+| Native Linux x86-64, 3,238 preparations after tick zero | [4568b0b](https://github.com/notakshayp/rakt/commit/4568b0b01923dda116238eb53ff0306991c10201) fresh buffers | Reused staging |
+| --- | ---: | ---: |
+| Heap allocations while preparing meshes | 49,202 | 0 |
+| Cumulative heap bytes allocated during preparation | 254,202,512 B | 0 B |
+
+For the baseline, export the linked revision and copy in the updated `prism/hollow_route.blood`. Inside `hollow_replay`, remove the shared `let staging = hollow_mesh()` and replace the `prepare_hollow` call with the baseline's fresh construction, `let staging = hollow_asset(i,t,s.near,s.active)`. The report still prints, and its new zero-allocation check fails. The counters cover only mesh fills after the initial scene upload. They exclude initial allocation, inspection, driver memory and draw or display timing.
+
+Both runs submitted 80,295,056 packed bytes. The `mesh_digest` over every submitted vertex and index buffer was `3e3b2c82efff5dea4cb49693d78b632b25f2b1c71bad20ebede7ef52b77d752a`. All 49 CPU PNGs and six pose records matched byte for byte, with the gameplay digest unchanged and the cue still at tick 825. The **Mossfall route** row checks the warm allocation counts and verifies the packed digest across both replays.
+
+## Measure draw list reuse
+
+In [#3](https://github.com/notakshayp/rakt/issues/3), the Metal scene renderer keeps storage for the shadow, reflection and camera draw lists on its owner thread. Encoding consumes each list before the next submission can refill it. The owning `scene_plan` API remains available for isolated queries.
+
+Run `blood run prism.mossfall --release` in the exported SDK above with Blood 0.0.19. The two real route replays plan from the same geometry at the same ticks. One uses the new reusable API and the other starts with fresh draw lists at every tick. Each pass checks the ordered handles and index counts against the CPU audit.
+
+| Planner memory on native Linux x86-64, 1,079 calls after tick zero | Fresh lists | Reused lists |
+| --- | ---: | ---: |
+| Heap allocations | 15,336 | 6,474 |
+| Cumulative allocation bytes | 3,857,568 | 1,916,304 |
+
+The reusable run still allocates temporary frustum planes. These counters cover just the CPU scene planner. They exclude mesh packing, graphics driver storage and display timing. All 49 CPU images and six pose records match the unmodified [9481c2d](https://github.com/notakshayp/rakt/commit/9481c2d1fe4989b4fc2befd4cfcf7a3964919527) route byte for byte. The geometry digest, gameplay digest and cue at tick 825 also match. The **Mossfall route** row fails if planner allocations or allocated bytes stop falling on the same route.
+
 ## Run the Apple silicon build
 
 The shared device check is `blood run rakt.bench -- --metal`. For manual control, continue in the exported directory on a Mac with a graphical session.
@@ -75,7 +117,7 @@ To switch modes change the marker, sign again and reopen. Check `prism-results/m
 * `proof` captures six pairs with culling enabled and disabled, checks the planned draw counts and records the replay digest. The comparison is between two Metal submissions at each pose. At tick 825 a separate upward view saves the legacy sky, noon and midnight in `sky-*-825.png`. The noon and midnight center pixels must match the CPU sky within one code value per channel. The three captures happen outside the timed walk.
 * `walk` plays the automatic route in a window and fires the sound. It records work time including synchronization, completion intervals, GPU timing and peak RSS. The separate `display` summary uses Metal presentation timestamps, with at most two retained drawables and a 100 ms deadline per receipt. Waiting can slow the next frame. Manual play uses the original input path without sampling.
 
-  The first 30 frames are warmup. Display samples 1 through 1,050 correspond to ticks 30 through 1,079. A complete measurement needs 1,049 consecutive intervals and all 1,050 focus, input and GPU samples. Read `display.interval` for p50, p95, p99 and the maximum in microseconds, `display.input` for input sampling to presentation, and `display.missed_30` for intervals over 33,333 µs. A complete measurement can miss the target. Check `display.target_30` separately. The 30 Hz walk cannot establish 60 Hz throughput.
+  The first 30 frames are warmup. The clock order check spans the entire capture, including any received warmup timestamps. The reported intervals exclude warmup. Display samples 1 through 1,050 correspond to ticks 30 through 1,079. A complete measurement needs 1,049 consecutive intervals and all 1,050 focus, input and GPU samples. Read `display.interval` for p50, p95, p99 and the maximum in microseconds, `display.input` for input sampling to presentation, and `display.missed_30` for intervals over 33,333 µs. A complete measurement can miss the target. Check `display.target_30` separately. The 30 Hz walk cannot establish 60 Hz throughput.
 * `film` writes 1,080 fixed-step frames in `prism-results/mossfall/`. To mux the existing cue at tick 825 after a successful capture, run the command below. This is an offline export.
 * `play` accepts input. The gameplay digest can diverge from the automatic route.
 

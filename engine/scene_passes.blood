@@ -17,10 +17,15 @@ pub struct SceneViews {
 }
 
 pub struct ScenePlan {
-    pub shadow:ChunkPass
-    pub mirror:ChunkPass
-    pub camera:ChunkPass
-    pub target_bytes:u64
+    pub shadow:ChunkPass = empty_scene_pass()
+    pub mirror:ChunkPass = empty_scene_pass()
+    pub camera:ChunkPass = empty_scene_pass()
+    pub target_bytes:u64 = 0
+}
+
+priv fn empty_scene_pass() -> ChunkPass {
+    let zero = v(0.0,0.0,0.0)
+    empty_chunk_pass(.{camera:.{eye:zero},side:zero,up:zero,forward:zero,width:0,height:0})
 }
 
 /// Check the single-reflector scene contract before creating any GPU objects.
@@ -45,26 +50,38 @@ pub fn scene_gaps(requests:[IndexedRequest]) -> Vec<IndexedGap> {
 }
 
 pub fn scene_plan(store:ChunkStore,views:SceneViews) -> Result<ScenePlan,str> {
+    let plan = ScenePlan {}
+    let issue = scene_plan_into(store,views,mut plan)
+    if !issue.is_empty() { return .Err(move issue) }
+    .Ok(move plan)
+}
+
+/// Refill the three lists, retaining storage for the next scene draw.
+/// Consume them only on success (an empty error). Rejection resets target_bytes.
+pub fn scene_plan_into(store:ChunkStore,views:SceneViews,mut plan:ScenePlan) -> str {
+    plan.target_bytes = 0
     let p = views.camera
     let l = views.light
-    if !indexed_extent(p.width,p.height) || !projection_valid(p) { return .Err("invalid_camera") }
-    if !indexed_extent(l.width,l.height) || !projection_valid(l) { return .Err("invalid_light") }
-    if !std.f64.is_finite(views.water_y) { return .Err("invalid_reflector") }
+    if !indexed_extent(p.width,p.height) || !projection_valid(p) { return "invalid_camera" }
+    if !indexed_extent(l.width,l.height) || !projection_valid(l) { return "invalid_light" }
+    if !std.f64.is_finite(views.water_y) { return "invalid_reflector" }
     if views.point is .Some(lamp) {
         if !rakt.lighting.valid(lamp) || lamp.origin is .None || lamp.outer != -1.0 || lamp.inner != -1.0 {
-            return .Err("invalid_point")
+            return "invalid_point"
         }
-        let origin = lamp.origin ?? return .Err("invalid_point")
+        let origin = lamp.origin ?? return "invalid_point"
         if std.f64.abs(origin.x) > 1000000.0 || std.f64.abs(origin.y) > 1000000.0 ||
-           std.f64.abs(origin.z) > 1000000.0 || lamp.range_m < 0.001 { return .Err("point_bounds") }
+           std.f64.abs(origin.z) > 1000000.0 || lamp.range_m < 0.001 { return "point_bounds" }
     }
     let bytes = (p.width*p.height*2+l.width*l.height)*8
-    if bytes > views.target_limit { return .Err("target_budget") }
-    let .Ok(s) = chunk_pass(store,.{lens:l,unculled:views.unculled}) else { return .Err("invalid_light") }
-    let .Ok(m) = chunk_pass(store,.{lens:p,water_y:.Some(views.water_y),unculled:views.unculled})
-        else { return .Err("invalid_reflector") }
-    let .Ok(c) = chunk_pass(store,.{lens:p,unculled:views.unculled}) else { return .Err("invalid_camera") }
-    .Ok(.{shadow:move s,mirror:move m,camera:move c,target_bytes:bytes})
+    if bytes > views.target_limit { return "target_budget" }
+    if !fill_chunk_pass(store,.{lens:l,unculled:views.unculled},mut plan.shadow).is_empty() { return "invalid_light" }
+    if !fill_chunk_pass(store,.{lens:p,water_y:.Some(views.water_y),unculled:views.unculled},mut plan.mirror).is_empty() {
+        return "invalid_reflector"
+    }
+    if !fill_chunk_pass(store,.{lens:p,unculled:views.unculled},mut plan.camera).is_empty() { return "invalid_camera" }
+    plan.target_bytes = bytes
+    ""
 }
 
 test "scene plans enforce the combined surface budget and independent light extent" {
@@ -84,6 +101,33 @@ test "scene plans enforce the combined surface budget and independent light exte
     assert scene_plan(store,views) is .Err("invalid_reflector")
     views.camera.height = 0
     assert scene_plan(store,views) is .Err("invalid_camera")
+}
+
+test "replanning keeps draw order and drops stale visibility after a rejected request" {
+    let store = ChunkStore {}
+    let .Some(positive) = chunk_layout(chunk_triangle(5.0)) else { assert false; return }
+    let .Some(negative) = chunk_layout(chunk_triangle(-5.0)) else { assert false; return }
+    let .Ok(a) = commit_chunk(mut store,positive,.None) else { assert false; return }
+    let .Ok(b) = commit_chunk(mut store,negative,.None) else { assert false; return }
+    let lens = projection(.{eye:v(0.0,1.0,0.0)},320,180)
+    let views = SceneViews {camera:lens,light:lens,water_y:0.0,unculled:true}
+    let plan = ScenePlan {}
+    assert scene_plan_into(store,views,mut plan).is_empty()
+    assert plan.shadow.draws.len() == 2 && plan.mirror.draws.len() == 2 && plan.camera.draws.len() == 2
+    assert plan.camera.draws[0].handle == a && plan.camera.draws[1].handle == b
+    let limit = plan.target_bytes
+    views.target_limit = limit-1
+    assert scene_plan_into(store,views,mut plan) == "target_budget" && plan.target_bytes == 0
+    views.target_limit = limit
+    views.unculled = false
+    assert scene_plan_into(store,views,mut plan).is_empty()
+    assert plan.shadow.draws.len() == 1 && plan.camera.draws.len() == 1
+    assert plan.shadow.draws[0].handle == a && plan.camera.draws[0].handle == a
+    assert plan.mirror.reverse_winding && plan.mirror.clip_sign == 1.0
+    assert retire_chunk(mut store,a)
+    assert scene_plan_into(store,views,mut plan).is_empty()
+    assert plan.shadow.draws.is_empty() && plan.mirror.draws.is_empty() && plan.camera.draws.is_empty()
+    assert plan.target_bytes == limit
 }
 
 test "mapped materials pass scene preflight while distinct opacity sizes name the asset" {

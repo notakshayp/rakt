@@ -61,7 +61,7 @@ Shadow differences are at soft edges and very thin posts. The lamp shadows and t
 
 ## Limits
 
-- The Metal renderer does not use this yet. GPU time and memory are not measured.
+- The Metal renderer does not use this yet. GPU time and memory are not measured. [`rakt.kernels.shine`](shared-shaders.md) lights a picture on a graphics device, tried on a software one. Drawing the shadow pictures there is still open.
 - With 256 lamps, 48 cast shadows, and up to 82 of their tiles did not fit at once. The least important sides then stay dark.
 - Thin things far away can lose their shadow between texels.
 - Lamps are points. They have no size of their own.
