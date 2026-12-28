@@ -41,13 +41,15 @@ priv const SMALL:(u64,u64) = (160,90)
 /// Where light that has bounced is known: close over the table, and in the room.
 priv const NEAR:rakt.paths.Grid = .{from:.{x:-0.90,y:0.030,z:-0.58},step:0.09,across:21,up:4,deep:15}
 priv const WIDE:rakt.paths.Grid = .{from:.{x:-2.25,y:-0.68,z:-2.10},step:0.35,across:12,up:8,deep:13}
+/// Maximum additional samples for moving pieces.
+priv const DETAIL_SAMPLES:u64 = 32768
 /// Frames at rest until the picture is done, and ways of light for a photo.
 priv const ENOUGH:u64 = 64
 priv const PHOTO:u64 = 1024
 /// Entries of four bytes in each list. The first ten come from the scene.
 priv fn sizes(r:rakt.paths.Rows,output:(u64,u64)) -> Vec<u64> {
     let s = output.0*output.1
-    let small = SIZES[4].0*SIZES[4].1
+    let small = SIZES[4].0*SIZES[4].1+DETAIL_SAMPLES
     let l = LARGE.0*LARGE.1
     let p = (4+rakt.paths.grid_count(NEAR,WIDE)*6+rakt.paths.LIGHTS*4)*4
     [r.boxes.len(),r.kids.len(),r.tris.len(),r.faces.len(),r.looks.len(),r.stuff.len(),r.texels.len(),rakt.paths.TOPS*12,rakt.paths.TOPS,16,
@@ -195,6 +197,32 @@ priv fn moving_area(shot:rakt.paths.Shot,box:[f64;6]) -> u64 {
     }
     rakt.paths.active_rect(v,b)
 }
+/// Extra samples for a translating piece. The moving surface loses
+/// history as it uncovers itself. Give it one sample per two native
+/// pixels along each axis, with a fixed upper bound on extra work.
+priv fn piece_detail(s:Session,shot:rakt.paths.Shot,things:[rakt.paths.Thing]) -> [u64;3] {
+    let (w,h) = s.output
+    if w <= 2*SIZES[s.size].0 || h <= 2*SIZES[s.size].1 { return [0u64;3] }
+    let eye = rakt.paths.eye_view(shot,0.02,(0.0,0.0)) ?? return [0u64;3]
+    let first = 256u64
+    let last = 0u64
+    let b = [1.0e30f64,1.0e30,1.0e30,-1.0e30,-1.0e30,-1.0e30]
+    for i in 0..std.num.min<u64>(things.len(),s.previous.len()) {
+        if same_pose(things[i],s.previous[i]) || !same_shape(things[i],s.previous[i]) { continue }
+        first = std.num.min<u64>(first,i)
+        last = i
+        for j in 0u64..3 { b[j] = std.f64.min(b[j],s.bounds[i][j]); b[j+3] = std.f64.max(b[j+3],s.bounds[i][j+3]) }
+    }
+    if first > last { return [0u64;3] }
+    let box = rakt.paths.active_rect(eye,b)
+    if box == 0 { return [0u64;3] }
+    let x = w*(box&255)/255
+    let y = h*((box>>8)&255)/255
+    let a = (w*((box>>16)&255)/255-x)/2
+    let d = (h*(box>>24)/255-y)/2
+    if a*d == 0 || a*d > DETAIL_SAMPLES { return [0u64;3] }
+    [x|(y<<16),a|(d<<16),first|(last<<8)]
+}
 priv const STEP_NS:u64 = 16666667
 /// Start a live frame on a game tick. A fast GPU should never enqueue a
 /// duplicate camera pose between ticks. Idle windows and photos have their
@@ -280,8 +308,10 @@ priv fn plan(mut s:Session,i:Input,steps:u64) -> Option<Vec<Order>> {
         for k in 0u64..2 { out.push(.Floats {to:BAKED+k,at:views*4,v:rows.clone()}) }
     }
     let area = 0u64
+    let patch = [0u64;3]
     if geometry {
         let b = changed_shadows(mut s,things.view_of()) ?? return .None
+        if !s.fresh { patch = piece_detail(s,shot,things.view_of()) }
         if now == s.was && !detail && !s.fresh && s.output.0 >= 640 && s.output.1 >= 360 { area = moving_area(shot,b) }
     }
     if shot.sun_ink.x == 0.0 { s.stale[22] = false }
@@ -336,15 +366,21 @@ priv fn plan(mut s:Session,i:Input,steps:u64) -> Option<Vec<Order>> {
         let still = s.calm >= 8 && !any && !s.fresh
         v[0] = w.to_f64()
         v[1] = h.to_f64()
+        // The interactive kernels use three otherwise unused scene
+        // parameters for the extra rectangle and its instance range.
+        let samples = w*h+(patch[1]&65535)*(patch[1]>>16)
+        v[3] = samples.to_f64()
+        for j in 0u64..3 { v[5+j] = patch[j].to_f64() }
         v[8] = if phased { 2.0 } else if still { 0.0 } else { 1.0 }
         // Real mirrors where the device has time for them.
         for x in [views.to_f64(),slide.0,slide.1,if s.size >= 2 { 0.24 } else { 0.0 },sw.to_f64(),sh.to_f64(),bright,area.to_f64()] { v.push(x) }
-        for k in [LOOK,DEEPER] { out.push(.Run {kernel:k,lists:[0,1,2,3,4,5,6,7,8,9,s.probes,met,DEEP,NOW],numbers:v.clone(),count:w*h}) }
+        for k in [LOOK,DEEPER] { out.push(.Run {kernel:k,lists:[0,1,2,3,4,5,6,7,8,9,s.probes,met,DEEP,NOW],numbers:v.clone(),count:samples}) }
         let v2:Vec<f64> = [sw.to_f64(),sh.to_f64(),w.to_f64(),h.to_f64(),if s.fresh { 1.0 } else { 0.0 },if !still { 0.0 } else if s.done == 0 { 1.0 } else { 2.0 }]
         for q in now { v2.push(q) }
         for q in s.was { v2.push(q) }
         v2.push(if now != s.was { 0.0 } else if met == s.visible && !day && !any { 2.0 } else { 1.0 })
         v2.push(area.to_f64())
+        for k in patch { v2.push(k.to_f64()) }
         for q in [slide.0,slide.1] { v2.push(q) }
         out.push(.Run {kernel:JOIN,lists:[NOW,met,s.visible,MOTION,PAST+s.flip,PAST+1-s.flip,2,7],numbers:move v2,count:sw*sh})
         s.visible = met
@@ -445,7 +481,7 @@ test "a frame has all its orders, and at rest the device sleeps" {
                 let ks = kernels()
                 assert l.len() == ks[k].lists.len() && v.len() == ks[k].numbers.len() && rakt.shade.pack(ks[k],v.view_of()) is .Some(_) && c > 0
                 for i in 0..l.len() { assert l[i] < n.len(); if ks[k].lists[i].written { for j in 0..l.len() { assert j == i || l[j] != l[i] } } }
-                if k == LOOK { learn(mut q,c,c*3) }
+                if k == LOOK { assert v[6] == 0.0; learn(mut q,c,c*3) }
                 if k == JOIN { assert (l[1] != l[2]) == (t == 0 || t == 400) }
                 if k == GATHER { assert t == 0 }
                 if k == TRACE { photos += 1 }
@@ -578,9 +614,14 @@ test "photo and play use current shadow maps throughout a lift and turn" {
             assert q.level == 1 && q.good == 0 && q.shown == q.output
             let lit = 0u64
             for o in list { match o {
-                .Run {kernel:k,lists:_,numbers:v,count:_} => {
+                .Run {kernel:k,lists:_,numbers:v,count:count} => {
                     assert k != TRACE
                     if k == LOOK || k == DEEPER {
+                        let a = v[6].to_u64()&65535
+                        let h = v[6].to_u64()>>16
+                        assert a*h > 0 && a*h <= DETAIL_SAMPLES
+                        assert count == v[3].to_u64() && count == v[0].to_u64()*v[1].to_u64()+a*h
+                        assert (v[5].to_u64()&65535)+2*a <= q.output.0 && (v[5].to_u64()>>16)+2*h <= q.output.1
                         assert v[8] == 2.0
                         let phase = v[4].to_u64()%4
                         let rows = 0u64

@@ -40,7 +40,7 @@ A pawn that reaches the end becomes a queen. Press 2, 3 or 4 before that move fo
 
 ## What you see
 
-The game draws solid surfaces and glass at the window’s pixel dimensions. Picking and projection follow the same aspect ratio. The device adjusts how many lighting samples it computes without changing the size of the picture. Each sample comes from a visible surface. To reuse earlier light during a move, the renderer follows the piece and checks which surface was there before.
+The game draws solid surfaces and glass at the window’s pixel dimensions. Picking and projection follow the same aspect ratio. The device adjusts how many lighting samples it computes without changing the size of the picture. Each sample comes from a visible surface. To reuse earlier light during a move, the renderer follows the piece and checks which surface was there before. When the lighting grid is coarse, a moving piece can receive up to 32,768 extra samples. The renderer checks visibility before tracing any extra glass or mirror rays.
 
 The window, sun and candle give soft shadows. The game prepares indirect light at startup, refreshes it in stages after a change, and traces rays through glass and for reflective surfaces. Once the lighting settles, the device stops drawing until something changes. The opponent searches on a separate worker.
 
