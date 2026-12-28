@@ -97,6 +97,22 @@ The fix reports `{"pending":false,"key":36,"started":true}`.
 The idle control reports `{"pending":true,"key":49,"started":true}`
 on both revisions.
 
+### Resume controller input after regaining focus
+
+In the SDK export, run `blood run beacon.audit --release` and inspect
+`refocus_pad`. The audit leaves the window with a neutral controller, presses
+A between the last blurred poll and the first focused poll, then returns to
+the window while A is still down. It releases A and presses it again on a
+later poll. A separate control returns to the window with every button up.
+
+On the previous logic the first focused poll started the crossing
+(`phase_after_refocus=1`, `held_after_refocus=true`). A fresh A press then
+turned the pier lantern (`moves_after_fresh_press=1`). The first focused poll
+now samples a baseline (`phase_after_refocus=0`, `held_after_refocus=false`).
+The release leaves no action held. The fresh A press starts the crossing at
+zero turns. The neutral control still accepts the next A press. This check
+uses synthetic controller samples.
+
 ## Try native controls on Apple silicon
 
 After the same export, build the [Mac entry](../examples/consumer/beacon/native.blood)
@@ -134,8 +150,9 @@ labels. Its declared native signatures and the extra selectors are in
 Text editing handles committed key characters and grapheme deletion.
 The first extended controller supplies navigation. It remains selected
 if the device list changes order. On replacement, held buttons must
-come up before they can trigger an action. If an extended controller
-supports haptics, its own alignments request a 35% pulse on a supported
+come up before they can trigger an action. The first controller poll
+after the window regains focus also sets a baseline. If an extended
+controller supports haptics, its own alignments request a 35% pulse on a supported
 actuator. The host uses a haptic-only engine for that controller and
 AppKit alignment feedback for pointer and trackpad input. Neither a
 parsed pattern nor an event replay proves physical vibration.
