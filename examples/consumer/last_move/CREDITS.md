@@ -8,4 +8,8 @@ The models come from the Khronos glTF Sample Assets, <https://github.com/Khronos
 | Glass Hurricane Candle Holder | Wayfair, LLC, 2021. Model and textures by Eric Chadwick | CC BY 4.0 |
 | Glass Vase with Flowers | Glass vase by Eric Chadwick, flowers by Rico Cilliers, 2023 | CC0 1.0 |
 
-Changes: textures are halved in size, the vase is a quarter larger, and pieces are placed one by one. The room, the table, the chair, the books, the coins, the flame and all sounds are made in code.
+The game halves the texture sizes, enlarges the vase by a quarter and places each piece individually. The room, the table, the chair, the books, the coins, the flame and all sounds are made in code.
+
+The title screen and installer use a picture rendered in Last Move with these models in their starting position. The rakt path tracer rendered the green side of the board at 1344 × 1536 with 80 samples per pixel. The layouts crop this same picture to fit each window.
+
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) · [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)

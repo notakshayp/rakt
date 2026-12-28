@@ -24,6 +24,8 @@ Unpack `Last-Move-linux-x86_64.tar.gz` and start `play.sh`. It needs Vulkan 1.3,
 
 ## Controls
 
+Select **Play**, press Return or press Space to start. Clicking the picture keeps you on the title screen. Choose **Settings** to change the opponent or photo mode, or to toggle music where available. Select **Back** or press Esc to return to the title. **Quit** closes the game.
+
 | To | Do this |
 | --- | --- |
 | Pick up a piece, put it down | Click it, then click a square with a coin |
@@ -48,7 +50,7 @@ The window, sun and candle give soft shadows. The game prepares indirect light a
 
 ## Check a build
 
-On a Mac, run the installed app from Terminal. The first command saves PNGs and `result.json` at 2560 × 1664. The second opens a window, clicks two squares and turns the camera while the opponent thinks.
+On a Mac, run the installed app from Terminal. The first command saves PNGs and `result.json` at 2560 × 1664. The second opens a window, clicks Play and two squares and turns the camera while the opponent thinks.
 
 ```sh
 app="/Applications/Last Move.app/Contents/MacOS/last-move"
@@ -62,7 +64,7 @@ For another display size append `- WIDTH HEIGHT` to the first command, for examp
 - The windowless check measures planning through Metal completion. PNG writing and the separate per-step replays in `parts` happen outside those samples. `gpu_ms_middle` and `gpu_ms_slow` come from Metal’s batch timestamps. The window trial measures event handling through presentation submission and batch completion. `interval_ms_slow` measures the 95th percentile between consecutive completed window frames, including pacing and excluding idle stretches. Neither measures the time a pixel reaches the panel.
 - `wide` and `tall` give the output dimensions. `small_wide` and `small_tall` give the last lighting grid. Review a turning frame as well as the final position. A successful game check verifies the moves and final frame. It does not guarantee a frame rate.
 
-On Windows the installed executable accepts `try 600 PATH_TO_PNG`. This opens and resizes the game window, sends two clicks, and saves the resulting frame and a text report. On Linux these commands produce matched seated and close views, including a turning frame and the menu.
+On Windows the installed executable accepts `try 600 PATH_TO_PNG`. This opens and resizes the game window, clicks Play and two squares, and saves the title screen, the resulting frame and a text report. On Linux these commands produce matched seated and close views, including a turning frame and the menu.
 
 ```sh
 ./play stills models 1 14 12 0 50 102 strict 2560 1664
@@ -74,6 +76,8 @@ Each run writes to `last-move`. Save the first set before running the second. Om
 ## Build it yourself
 
 See `.github/workflows/last-move.yml` and `.github/workflows/last-move-windows.yml` for the exact Blood 0.0.19 build, model revision, tests and packaging steps. The models are separate from this repository. [CREDITS](CREDITS.md) names their authors.
+
+The title and installer share the game capture in `last_move_mac/start.png`. Run `./play artwork models artwork` on Linux or `"$app" artwork artwork` on macOS to preview the layouts in the `artwork` directory. The credits and licenses are in `Contents/Resources` inside the Mac app and in `docs` in the Windows and Linux installations.
 
 ## Limits
 
