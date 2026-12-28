@@ -86,6 +86,20 @@ priv fn hollow_entries(keys:Vec<rakt.spatial.ChunkHandle>,s:HollowTick,channels:
     inventory
 }
 
+priv fn hollow_draws_match(pass:rakt.spatial.ChunkPass,audit:rakt.spatial.SceneAudit,
+                          keys:[rakt.spatial.ChunkHandle],offset:u64) -> bool {
+    let cursor:u64 = 0
+    for i in 0..keys.len() {
+        let decision = audit.decisions[offset+i]
+        if !decision.submitted { continue }
+        if cursor == pass.draws.len() { return false }
+        let draw = pass.draws[cursor]
+        if draw.handle != keys[i] || draw.indices != 3*decision.triangles { return false }
+        cursor += 1
+    }
+    cursor == pass.draws.len()
+}
+
 @derive(std.Json)
 priv struct HollowReplay {
     ok:bool = false
@@ -106,12 +120,16 @@ priv struct HollowReplay {
     mesh_allocations:u64 = 0
     mesh_allocation_bytes:u64 = 0
     mesh_digest:str = ""
+    plan_allocations:u64 = 0
+    plan_allocation_bytes:u64 = 0
+    fresh_plan_allocations:u64 = 0
+    fresh_plan_allocation_bytes:u64 = 0
     first_bytes:u64 = 0
     elapsed_ns:u64 = 0
     crc:str = ""
 }
 
-priv fn hollow_replay(save:bool) -> Option<HollowReplay> needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+priv fn hollow_replay(save:bool,reuse_plan:bool) -> Option<HollowReplay> needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
     let keys:Vec<rakt.spatial.ChunkHandle> = []
     let store = rakt.spatial.ChunkStore {}
     let channels = Vec.filled<u64>(12,0)
@@ -121,6 +139,7 @@ priv fn hollow_replay(save:bool) -> Option<HollowReplay> needs { std.sys.Fs,std.
     let motion = HollowState {}
     let submitted_lamp:Option<bool> = .None
     let staging = hollow_mesh()
+    let plan = rakt.spatial.ScenePlan {}
     let hasher = std.hash.Blake3.new()
     let meshes = std.hash.Blake3.new()
     let start = std.sys.Clock.now()
@@ -153,8 +172,23 @@ priv fn hollow_replay(save:bool) -> Option<HollowReplay> needs { std.sys.Fs,std.
         submitted_lamp = .Some(s.active)
         let inventory = hollow_entries(keys,s,channels.view_of())
         let v = hollow_views(s)
+        let allocations = std.perf.heap_allocs()
+        let bytes = std.perf.heap_bytes()
+        if reuse_plan {
+            if !rakt.spatial.scene_plan_into(store,v,mut plan).is_empty() { return .None }
+        } else {
+            let .Ok(fresh) = rakt.spatial.scene_plan(store,v) else { return .None }
+            plan = move fresh
+        }
+        if t > 0 {
+            r.plan_allocations += std.perf.heap_allocs()-allocations
+            r.plan_allocation_bytes += std.perf.heap_bytes()-bytes
+        }
         let .Ok(a) = rakt.spatial.audit_scene(store,v,inventory.view_of()) else { return .None }
-        if !a.ready || a.decisions.len() != 36 || a.geometry.live != 12 { return .None }
+        if !a.ready || a.decisions.len() != 36 || a.geometry.live != 12 || plan.target_bytes != a.target_bytes ||
+           !hollow_draws_match(plan.shadow,a,keys.view_of(),0) ||
+           !hollow_draws_match(plan.mirror,a,keys.view_of(),12) ||
+           !hollow_draws_match(plan.camera,a,keys.view_of(),24) { return .None }
         if t == 0 { r.first_bytes = a.geometry.resident_bytes }
         for i in 0u64..12 {
             let d = a.decisions[24+i]
@@ -186,13 +220,16 @@ priv fn hollow_replay(save:bool) -> Option<HollowReplay> needs { std.sys.Fs,std.
 pub fn mossfall() -> u8 needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock } {
     provide { std.sys.SystemFs,std.sys.SystemStdio,std.sys.Clock.Live } {
         std.sys.Fs.make_dir_all("prism-results/mossfall") ?? return 3
-        let a = hollow_replay(true) ?? { std.sys.Stdio.eprintln("first replay"); return 1 }
-        let b = hollow_replay(false) ?? { std.sys.Stdio.eprintln("second replay"); return 1 }
+        let a = hollow_replay(true,true) ?? { std.sys.Stdio.eprintln("reused plan replay"); return 1 }
+        let b = hollow_replay(false,false) ?? { std.sys.Stdio.eprintln("fresh plan replay"); return 1 }
+        a.fresh_plan_allocations = b.plan_allocations
+        a.fresh_plan_allocation_bytes = b.plan_allocation_bytes
         std.sys.Stdio.write_out("${std.json.encode(a)}\n") ?? return 3
         if a.ok && b.ok && a.crc == b.crc && a.uploaded_bytes == b.uploaded_bytes &&
            a.mesh_digest == b.mesh_digest && a.steady_meshes == 3238 && b.steady_meshes == 3238 &&
            a.mesh_allocations == 0 && b.mesh_allocations == 0 &&
            a.mesh_allocation_bytes == 0 && b.mesh_allocation_bytes == 0 &&
+           a.plan_allocations < b.plan_allocations && a.plan_allocation_bytes < b.plan_allocation_bytes &&
            a.shadow_triangles == b.shadow_triangles && a.visible_triangles == b.visible_triangles &&
            a.reflection_triangles == b.reflection_triangles { 0 } else { 1 }
     }
