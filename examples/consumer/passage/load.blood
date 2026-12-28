@@ -1,0 +1,224 @@
+namespace passage
+
+@derive(std.Json)
+priv struct Loading {
+    requests:u64
+    files:u64
+    ticks:u64
+    workers:u64
+    compressed:u64
+    packed:u64
+    metadata_bytes:u64
+    trace_bytes:u64
+    atlas_bytes:u64
+    fallback_bytes:u64
+    staging_peak:u64
+    io:rakt.travel.Stats
+    clock:Clock
+    reference:str
+    state:str
+    trace:str
+    verified_probes:u64
+}
+priv struct Landscape { fine:Atlas, report:Loading }
+priv struct Run {
+    q:rakt.travel.Queue
+    store:rakt.residency.Store
+    fine:Atlas
+    workers:Vec<u64>
+    trace:Vec<Snapshot>
+    arrived:Vec<u64>
+    asks:Vec<rakt.residency.Errand>
+    uploads:Vec<rakt.residency.Upload>
+    loaded:u64 = 0
+    ticks:u64 = 0
+}
+
+@derive(Copy)
+priv struct Stamp { ns:u64,thread:u64,allocations:u64,bytes:u64,copies:u64 }
+priv fn now(timed:bool) -> u64 { if timed { std.perf.now_ns() } else { 0 } }
+priv fn stamp(timed:bool) -> Stamp {
+    .{ns:now(timed),thread:std.perf.thread_id(),allocations:std.perf.heap_allocs(),
+      bytes:std.perf.heap_bytes(),copies:std.perf.buffer_copies()}
+}
+
+/// The resident texture payloads are moved to a CPU terrain atlas at the
+/// upload boundary. There is no claim of a GPU allocation or copy here.
+priv fn starting(r:Route) -> Option<Run> {
+    let limits = rakt.residency.Limits {cpu_bytes:16*MB,gpu_bytes:TILES*MB,staging_bytes:16*MB,
+        reads:16,upload_bytes:16*MB}
+    let assets:Vec<rakt.residency.Asset> = []
+    for i in 0..TILES {
+        let x = i%16
+        let y = i/16
+        let visit = x*8+(if x%2 == 0 { y } else { 7-y })
+        let b = r.index.blocks[visit]
+        if b.asset != i+1 { return .None }
+        let center = rakt.spatial.v(x.to_f64()*256.0-1920.0,0.0,y.to_f64()*256.0-128.0)
+        assets.push(.{id:i+1,kind:.Texture,center:center,radius:182.0,
+            levels:[rakt.travel.level(b,0.0) ?? return .None]})
+    }
+    let .Ok(store) = rakt.residency.open(limits,move assets) else { return .None }
+    let .Ok(q) = rakt.travel.open(r.index.clone(),.{active:8,budget:16*MB}) else { return .None }
+    .Some(.{q:move q,store:move store,fine:atlas(SIZE),workers:Vec.with_capacity(16),
+        trace:Vec.with_capacity(2048),arrived:Vec.filled<u64>(TILES,0),
+        asks:Vec.with_capacity(limits.reads),uploads:Vec.with_capacity(limits.reads)})
+}
+
+priv fn step(mut s:Run,io:rakt.travel.Desk,timed:bool,begin:u64,mut p:Phases) -> bool {
+    s.ticks += 1
+    let x = -107.0+19.0*s.ticks.to_f64()/60.0
+    let viewer = rakt.residency.Viewer {eye:rakt.spatial.v(x,34.0,0.0),
+        velocity:rakt.spatial.v(19.0,0.0,0.0),reach_m:5000.0}
+    if !rakt.residency.update_into(mut s.store,s.ticks,[viewer],mut s.asks) { return false }
+    p.asks = s.asks.len()
+    let planned = now(timed)
+    rakt.travel.withdraw(mut s.q,s.store)
+    for e in s.asks {
+        // Trackside first, then the horizon. Favour earlier packs on a tie.
+        if !rakt.travel.enqueue(mut s.q,e,if e.asset <= 32 { 2 } else { 1 },s.ticks+512+e.file*8) { return false }
+    }
+    s.asks.truncate(0)
+    if !rakt.travel.pump(mut s.q,io,s.ticks) { return false }
+    let dispatched = now(timed)
+    while rakt.travel.poll(mut s.q,io) is .Some(reply) {
+        if reply.status != .Ready || !rakt.residency.accept(mut s.store,move reply.parcel) { return false }
+        p.received += 1
+        let fresh = true
+        for id in s.workers { if id == reply.worker { fresh = false } }
+        if fresh { s.workers.push(reply.worker) }
+    }
+    let accepted = now(timed)
+    if !rakt.residency.uploads_into(mut s.store,mut s.uploads) || s.uploads.len() != p.received { return false }
+    for i in 0..s.uploads.len() {
+        let id = s.uploads[i].asset
+        if id == 0 || id > TILES || s.uploads[i].level != 0 || s.uploads[i].data.len() != MB ||
+           !s.fine.tiles[id-1].is_empty() { return false }
+        s.fine.tiles[id-1] = std.mem.take(mut s.uploads[i].data)
+        s.arrived[id-1] = s.ticks
+        s.loaded += 1
+    }
+    s.uploads.truncate(0)
+    let transferred = now(timed)
+    if !rakt.travel.pump(mut s.q,io,s.ticks) { return false }
+    let refilled = now(timed)
+    if !rakt.residency.exact(s.store) || rakt.travel.stats(s.q).bytes > 16*MB { return false }
+    let published = now(timed)
+    p.plan_ns = planned-begin
+    p.dispatch_ns = dispatched-planned
+    p.accept_ns = accepted-dispatched
+    // The two extra clock reads stay inside the original publication span.
+    p.publish_ns = published-accepted
+    p.atlas_ns = transferred-accepted
+    p.refill_ns = refilled-transferred
+    p.audit_ns = published-refilled
+    true
+}
+
+priv fn play(mut s:Run,io:rakt.travel.Desk,low:Atlas,setup:Stamp,mut clock:Clock) -> bool needs { std.tasks.Tasks } {
+    let costs:Vec<u64> = Vec.with_capacity(2048)
+    if setup.thread != std.perf.thread_id() { return false }
+    clock.setup_allocations = std.perf.heap_allocs()-setup.allocations
+    clock.setup_heap_bytes = std.perf.heap_bytes()-setup.bytes
+    let start = now(clock.timed)
+    clock.setup_ns = start-setup.ns
+    clock.launch_ns = clock.setup_ns-clock.manifest_ns-clock.planner_ns
+    while s.loaded < TILES && s.ticks < 2048 {
+        let begin = stamp(clock.timed)
+        let p = Phases {}
+        if !step(mut s,io,clock.timed,begin.ns,mut p) { return false }
+        let row = sample_tiles(low,s.fine,s.ticks,rakt.travel.stats(s.q).bytes) ?? return false
+        let sampled = now(clock.timed)
+        if row.fine != s.loaded { return false }
+        s.trace.push(row)
+        if begin.thread != std.perf.thread_id() { return false }
+        p.allocations = std.perf.heap_allocs()-begin.allocations
+        p.heap_bytes = std.perf.heap_bytes()-begin.bytes
+        p.copies = std.perf.buffer_copies()-begin.copies
+        let end = now(clock.timed)
+        let cost = end-begin.ns
+        p.sample_ns = cost-p.plan_ns-p.dispatch_ns-p.accept_ns-p.publish_ns
+        p.trace_ns = end-sampled
+        p.probe_ns = p.sample_ns-p.trace_ns
+        s.trace[s.ticks-1].phase = p
+        clock.update_allocations += p.allocations
+        clock.update_heap_bytes += p.heap_bytes
+        clock.update_copies += p.copies
+        clock.worst_atlas_ns = std.num.max(clock.worst_atlas_ns,p.atlas_ns)
+        clock.worst_refill_ns = std.num.max(clock.worst_refill_ns,p.refill_ns)
+        clock.worst_audit_ns = std.num.max(clock.worst_audit_ns,p.audit_ns)
+        clock.worst_probe_ns = std.num.max(clock.worst_probe_ns,p.probe_ns)
+        clock.worst_trace_ns = std.num.max(clock.worst_trace_ns,p.trace_ns)
+        if clock.timed {
+            let due = start+s.ticks*16666667
+            s.trace[s.ticks-1].cost_ns = cost
+            s.trace[s.ticks-1].finished_ns = end-start
+            costs.push(cost)
+            if cost > 500000 { clock.over_wait += 1 }
+            if end > due { clock.missed += 1 }
+            clock.elapsed_ns = end-start
+            if end < due && s.loaded < TILES { std.tasks.sleep(std.time.nanos(due-end)) ?? return false }
+        } else if s.loaded < TILES {
+            std.tasks.sleep(std.time.millis(1)) ?? return false
+        }
+    }
+    if s.loaded != TILES || s.trace.is_empty() || s.trace[0].coarse == 0 ||
+       s.trace[s.ticks-1].fine != TILES { return false }
+    if clock.timed {
+        if costs.is_empty() || clock.elapsed_ns == 0 { return false }
+        costs.sort()
+        clock.p50_ns = costs[(costs.len()-1)/2]
+        clock.p95_ns = costs[(95*costs.len()-1)/100]
+        clock.worst_ns = costs[costs.len()-1]
+        clock.mib_s = 128000000000.0/clock.elapsed_ns.to_f64()
+        clock.within = on_target(clock)
+    }
+    true
+}
+
+priv fn load(r:Route,timed:bool,setup:Stamp) -> Option<Landscape> needs { std.sys.Fs,std.tasks.Tasks } {
+    let manifest = now(timed)
+    let s = starting(r) ?? return .None
+    let io = rakt.travel.desk()
+    let clock = Clock {timed:timed,manifest_ns:manifest-setup.ns,planner_ns:now(timed)-manifest}
+    let ok = scope {
+        let hands:Vec<std.tasks.Task<(),std.tasks.NoError>> = Vec.with_capacity(4)
+        for _ in 0u64..4 {
+            let h:std.tasks.Task<(),std.tasks.NoError> = fork { rakt.travel.worker(io,r.names.view_of()) }
+            hands.push_linear(move h)
+        }
+        let good = play(mut s,io,r.fallback,setup,mut clock)
+        rakt.travel.close(io)
+        for h in move hands { let _ = std.tasks.Task.join(move h) }
+        good
+    }
+    rakt.travel.release(move io)
+    let q = rakt.travel.stats(s.q)
+    let p = rakt.residency.stats(s.store)
+    if !ok || q.running != 0 || q.pending != 0 || q.bytes != 0 || q.failed != 0 || q.cancelled != 0 ||
+       q.expired != 0 || q.accepted != TILES || q.dispatched != TILES || q.verified != TILES*MB ||
+       q.disk_bytes != r.packed || q.peak_bytes > 16*MB || p.in_flight != 0 || p.cpu_now != 0 ||
+       p.upload_bytes != TILES*MB || p.uploads != TILES || p.gpu_now != TILES*MB { return .None }
+    // The final atlas is checked independently of the per-block digests.
+    let h = std.hash.Blake3.new()
+    for i in 0..TILES {
+        let id = route_asset(i)
+        if rakt.residency.best(s.store,id) != .Some(0) || s.fine.tiles[id-1].len() != MB { return .None }
+        h.update(s.fine.tiles[id-1].view_of())
+    }
+    let state = std.enc.hex_32(h.finish())
+    if state != r.expected { return .None }
+    let trace:Vec<u8> = []
+    for row in s.trace {
+        if !verify_sample(r.fallback,s.fine,s.arrived.view_of(),row) { return .None }
+        trace.push_str(std.json.encode(row))
+        trace.push(10)
+    }
+    std.sys.Fs.write_atomic("passage-results/trace.jsonl",trace) ?? return .None
+    let report = Loading {requests:p.reads,files:r.names.len(),ticks:s.ticks,workers:s.workers.len(),
+        compressed:r.compressed,packed:r.packed,metadata_bytes:r.metadata_bytes,trace_bytes:trace.len(),
+        atlas_bytes:p.upload_bytes,fallback_bytes:TILES*SMALL*SMALL*4,
+        staging_peak:p.cpu_peak,io:q,clock:clock,reference:r.expected.clone(),state:move state,
+        trace:hash(trace.view_of()),verified_probes:TILES*s.ticks}
+    .Some(.{fine:move s.fine,report:move report})
+}
