@@ -1,0 +1,128 @@
+namespace rakt.graph
+
+priv fn raster_pair() -> Graph {
+    let g = graph_pair()
+    for i in 0..g.resources.len() {
+        g.resources[i].width = 320
+        g.resources[i].height = 180
+    }
+    g
+}
+
+priv fn painted_layer(id:u64,z:f64,color:u32) -> Layer {
+    let m = std.bytes.Bytes.new()
+    for p in [rakt.spatial.v(-1.0,-1.0,z),rakt.spatial.v(1.0,-1.0,z),rakt.spatial.v(0.0,1.0,z)] {
+        rakt.spatial.append_world(mut m,p,color)
+    }
+    .{id:id,data:rakt.spatial.indexed(m)}
+}
+
+test "shared raster refuses a camera outside the shader range before drawing" {
+    provide { std.sys.Clock.Live } {
+        let g = raster_pair()
+        let data:Vec<Layer> = [painted_layer(20,8.0,0x663311),painted_layer(10,4.0,0x1199cc)]
+        let c = rakt.spatial.Camera {eye:rakt.spatial.v(0.0,0.0,0.0)}
+        c.near_m = 1.0e48
+        assert capture_cpu(g,data.view_of(),c,true) is .Err("raster_camera")
+        c.near_m = -2.0
+        assert capture_cpu(g,data.view_of(),c,true) is .Err("raster_camera")
+        c.near_m = 0.08
+        c.eye.z = 1.0e48
+        assert capture_cpu(g,data.view_of(),c,true) is .Err("raster_camera")
+        c.eye.z = 0.0
+        c.focal_px = 1.0e48
+        assert capture_cpu(g,data.view_of(),c,true) is .Err("raster_camera")
+    }
+}
+
+test "shared raster checks every camera field before preparing spans" {
+    let g = raster_pair()
+    let layers:Vec<Layer> = [painted_layer(20,8.0,1),painted_layer(10,4.0,2)]
+    let caps = Capabilities {backend:.Vulkan,fusion:true}
+    for x in [f64.NAN,f64.INFINITY,-f64.INFINITY] {
+        for i in 0u64..7 {
+            let c = rakt.spatial.Camera {eye:rakt.spatial.v(0.0,0.0,0.0)}
+            if i == 0 { c.eye.x = x }
+            if i == 1 { c.eye.y = x }
+            if i == 2 { c.eye.z = x }
+            if i == 3 { c.yaw = x }
+            if i == 4 { c.pitch = x }
+            if i == 5 { c.near_m = x }
+            if i == 6 { c.focal_px = x }
+            assert raster_plan(g,layers.view_of(),c,caps,true) is .Err("raster_camera")
+        }
+    }
+    let c = rakt.spatial.Camera {eye:rakt.spatial.v(0.0,0.0,0.0),focal_px:1.0e-48}
+    assert raster_plan(g,layers.view_of(),c,caps,false) is .Err("raster_camera")
+}
+
+test "shared raster compares all pass ID bits and refuses invalid tolerances" {
+    provide { std.sys.Clock.Live } {
+        let g = raster_pair()
+        g.passes[1].id = u64.MAX
+        g.passes[0].after[0] = u64.MAX
+        let layers:Vec<Layer> = [painted_layer(20,8.0,1),painted_layer(u64.MAX,4.0,2)]
+        let c = rakt.spatial.Camera {eye:rakt.spatial.v(0.0,0.0,0.0)}
+        let .Ok(a) = capture_cpu(g,layers.view_of(),c,false) else { assert false; return }
+        let .Ok(b) = capture_cpu(g,layers.view_of(),c,true) else { assert false; return }
+        assert a.trace.schedule.steps[0].id == u64.MAX && b.trace.timestamps[0].id == u64.MAX
+        for q in [f64.NAN,f64.INFINITY,-0.001,1.001] { assert compare(a,b,q) is .Err("tolerance") }
+        b.trace.schedule.steps[0].id -= 4294967296
+        assert compare(a,b,1.0) is .Err("pass_order")
+        b.trace.schedule.steps.truncate(0)
+        assert compare(a,b,0.0) is .Err("pass_count")
+    }
+}
+
+test "shared raster aligns spans and keeps reversed draws and depth across groups" {
+    provide { std.sys.Clock.Live } {
+        let g = raster_pair()
+        let d:Vec<Layer> = [painted_layer(20,8.0,0x663311),painted_layer(10,4.0,0x1199cc)]
+        let c = rakt.spatial.Camera {eye:rakt.spatial.v(0.0,0.0,0.0)}
+        for b in [Backend.Cpu,.Vulkan,.Metal,.D3D12] {
+            let .Ok(p) = raster_plan(g,d.view_of(),c,.{backend:b,fusion:true},true) else { assert false; return }
+            assert p.schedule.groups == 1 && p.schedule.steps[0].source == 1 && p.schedule.steps[1].source == 0
+            assert p.spans.len() == 2 && p.spans[0].vertices == 0 && p.spans[0].indices == 48
+            assert p.spans[1].vertices == 64 && p.spans[1].indices == 112 && p.spans[1].count == 3 && p.bytes == 124
+            let .Ok(q) = raster_plan(g,d.view_of(),c,.{backend:b},true) else { assert false; return }
+            assert q.schedule.groups == 2 && q.schedule.attachment_bytes == 5*p.schedule.attachment_bytes
+        }
+        let .Ok(a) = capture_cpu(g,d.view_of(),c,false) else { assert false; return }
+        let .Ok(b) = capture_cpu(g,d.view_of(),c,true) else { assert false; return }
+        let .Ok(same) = compare(a,b,0.0) else { assert false; return }
+        assert a.pixels[90*320+160] == 0x1199cc && same.pixels == 57600 && same.outside == 0
+        b.pixels[0] = b.pixels[0]^1
+        let .Ok(changed) = compare(a,b,0.0) else { assert false; return }
+        assert changed.outside == 1 && changed.max_error == 1.0/255.0
+        b.pixels.truncate(1)
+        assert compare(a,b,0.0) is .Err("image_extent") && png(b).len() == 0
+        b.height = u64.MAX
+        assert png(b).len() == 0
+    }
+}
+
+test "shared raster rejects one broken binding before either executor can read it" {
+    let g = raster_pair()
+    let d:Vec<Layer> = [painted_layer(20,8.0,0x663311),painted_layer(10,4.0,0x1199cc)]
+    let c = rakt.spatial.Camera {eye:rakt.spatial.v(0.0,0.0,0.0)}
+    let caps = Capabilities {backend:.Vulkan,fusion:true}
+    assert raster_plan(g,d.view_of()[0..1],c,caps,true) is .Err("layer_count")
+    d[1].id = 4294967306
+    assert raster_plan(g,d.view_of(),c,caps,true) is .Err("layer_id")
+    d[1].id = 10
+    d[1].data.indices.set(8,3)
+    assert raster_plan(g,d.view_of(),c,caps,true) is .Err("layer_mesh")
+    d[1].data.indices.set(8,2)
+    d[1].data.indices.push_byte(0)
+    assert raster_plan(g,d.view_of(),c,caps,true) is .Err("layer_mesh")
+    d[1] = painted_layer(10,3.0e38,0x1199cc)
+    assert raster_plan(g,d.view_of(),c,caps,true) is .Err("layer_range")
+    d[1] = painted_layer(10,std.f32.from_bits(0x7fc00000).to_f64(),0x1199cc)
+    assert raster_plan(g,d.view_of(),c,caps,true) is .Err("layer_mesh")
+    d[1] = painted_layer(10,4.0,0x1199cc)
+    g.passes[0].indirect = .Prefer
+    assert raster_plan(g,d.view_of(),c,caps,true) is .Err("raster_operation")
+    g.passes[0].indirect = .Off
+    g.resources[1].width = 4294967616
+    assert raster_plan(g,d.view_of(),c,caps,true) is .Err(_)
+}
