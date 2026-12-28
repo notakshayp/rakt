@@ -160,6 +160,14 @@ Export the SDK at [2d52c34](https://github.com/notakshayp/rakt/commit/2d52c343f5
 
 All 49 CPU PNGs, six pose records, both digests and the cue at tick 825 matched. The CPU count measures writes to the game staging buffer. Foreground Metal rendering and frame pacing require the device run below.
 
+## Verify display receipts
+
+The automatic walk writes `prism-results/mossfall/display-attempts.json` after the timed loop and both final receipts. It contains 1,080 observations with frame and simulation tick, monotonic input and display samples, focus, and submission, acquire, wait and GPU durations. The walk report includes the hash of the exact bytes as `display_receipt` and records peak RSS before writing.
+
+The Metal benchmark reads at most 512 KiB, matches the file to the fresh walk report, verifies ticks 0 through 1,079 and recomputes the full `display` summary using the existing 30-frame warmup and the reported RSS. It copies matched receipts to `mossfall-display-attempts.json` beside the benchmark report. A complete, recomputed measurement can miss the display budget.
+
+On Linux, run `blood test --engine native --release --show-output -k 'Mossfall display receipts'`. The **Mossfall display receipts** benchmark runs the same synthetic control. It accepts 1,080 observations that produce 1,049 intervals and a p95 of 40,000 µs. It rejects a claimed p95 of 33,000 µs, stale receipt bytes and a skipped simulation tick. These are verifier checks. Actual rendering and pacing still require the foreground Apple Silicon run.
+
 ## Run the Apple silicon build
 
 The shared device check is `blood run rakt.bench -- --metal`. For manual control, continue in the exported directory on a Mac with a graphical session.
