@@ -268,6 +268,30 @@ A device needs to accept no more than 65,535 groups in a row. With 64 calls each
 
 Memory in these tables is every buffer that the example holds at once, also the ones for the results that are wrong on purpose.
 
+## Fog without temporal sampling
+
+Pass `steady:false` to `rakt.haze.fog_frame_numbers` when filling the CPU reference with the same setting. The device samples each box at its centre and ignores any supplied previous view. `fog_numbers` still uses temporal sampling, including on the first frame after a cut.
+
+Use Blood 0.0.19, the [standalone SDK export](metal-consumer.md#check-assets-before-opening-metal) and the [Linux Vulkan tools](linux-vulkan.md#what-you-need). From the exported consumer run:
+
+```sh
+status=0
+blood run shadecheck.main --release -- fog-still legacy || status=$?
+test "$status" -eq 1
+blood run shadecheck.main --release -- fog-still
+```
+
+The first command uses the earlier packing path and exits 1. The second exits 0. Both run the same fog shader on an 8 × 8 × 8 grid. A narrow puff occupies one centred cell on frame 1. Frame 2 removes it while the prior device buffer is still present.
+
+| Frame 1 | Earlier packing | Centred packing |
+| --- | ---: | ---: |
+| CPU thickness at the selected cell | 0.4 | 0.4 |
+| Device thickness at the selected cell | 0 | 0.400000006 |
+| Cell values over 0.00001 from the CPU | 4 | 0 |
+| Largest ray-sum difference | 0.556210 | 0.00000000609 |
+
+Frame 2 was clear on both sides with centred packing. The check used two dispatches and at most 39,972 bytes of buffer payload per frame. Both commands ran with Vulkan validation on llvmpipe (Mesa 25.0.7, LLVM 19.1.7) with empty stderr. This verifies software Vulkan parity for part of [#209](https://github.com/notakshayp/rakt/issues/209).
+
 ## Limits
 
 - Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling, lamps with their shadows and decals are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.

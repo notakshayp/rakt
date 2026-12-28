@@ -118,7 +118,7 @@ A separate 241-tick pass puts a wall behind the player. One pivot overlap and on
 
 ## Select a gameplay camera by priority
 
-Offer the eligible rigs on the simulation clock. Each rig has a nonzero stable ID, a signed priority and a desired pose. The director selects the highest priority and uses the lowest ID on a tie. Offer order can change each tick. The first winner is immediate. When it changes, including during an existing transition, the next blend starts from the outgoing pose at that same tick. The same winning ID can supply an updated desired pose without restarting the blend.
+Offer the eligible rigs on the simulation clock. Each rig has a nonzero stable ID, a signed priority and a desired pose. The director selects the highest priority and uses the lowest ID on a tie. Offer order can change each tick. The first winner is immediate. When it changes, including during an existing transition, the next blend starts from the outgoing pose at that same tick. The outgoing rig uses its current offer if still eligible, or its last valid offer if it was removed. The same winning ID can supply an updated desired pose without restarting the blend.
 
 ```blood
 let director = rakt.camera.director(24,.Smooth) ?? return .None
@@ -143,3 +143,15 @@ Prism offers five rigs over 96 fixed ticks. From ticks 12 through 27 it reverses
 | ![Direct cut at the new camera](evidence/camera-priority-cut-28.png) | ![Managed handoff at the outgoing pose](evidence/camera-priority-director-28.png) |
 
 The native Linux run measured a largest eye step of 1,728 mm with direct cuts and 99 mm with the director. The 15 tie flips fell to zero. All 96 selected IDs and poses matched bit for bit on replay. The command writes both PNGs to `prism-results/camera-priority/`. The **Gameplay camera priority** row runs the same CPU fixture without capture.
+
+### Hand off from a moving rig
+
+The same `prism.camera_priority` command also starts a linear blend toward a rail camera that moves 250 mm per tick. A third rig takes priority halfway through the blend at tick 6. The fixture compares that handoff with a control that keeps the outgoing rig selected through tick 6.
+
+| Eye position along the rail | Prior engine | Current engine |
+| --- | ---: | ---: |
+| Outgoing pose at tick 6 | 1,500 mm | 1,500 mm |
+| First pose after the switch | 1,375 mm | 1,500 mm |
+| Destination at tick 14 | −1,000 mm | −1,000 mm |
+
+To reproduce the first column, copy only `examples/consumer/prism/camera_priority.blood` from this revision into an SDK export of its parent and run `blood run prism.camera_priority --release`. The old run reports `ok: false` because it uses the outgoing rig's previous offer. The current run reports `ok: true`. These are deterministic CPU poses. This check does not measure live switching or wall clearance.

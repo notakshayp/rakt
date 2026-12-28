@@ -1,6 +1,7 @@
 namespace rakt.host
 
 priv const GATE_WORKER_HEADER:str = "rakt-gate-1\n"
+priv const BROKEN_WORKER_HEADER:str = "rakt-gate-2-broken\n"
 priv const GATE_CONTROLS:str = "0123456789abcdefghijklmnopqrstuv"
 priv const GATE_RECEIPT_LIMIT:u64 = 3600
 priv const GATE_WORKER_BYTES:u64 = 65536
@@ -11,7 +12,15 @@ pub struct GateWorkerResult {
 }
 
 pub fn start_gate_receipts() -> bool needs { std.sys.Stdio } {
-    std.sys.Stdio.write_out(GATE_WORKER_HEADER) ?? return false
+    start_gate_receipts_for(.Connected)
+}
+
+priv fn gate_header(wiring:rakt.courtyard.Wiring) -> str {
+    if wiring == .Disconnected { BROKEN_WORKER_HEADER } else { GATE_WORKER_HEADER }
+}
+
+pub fn start_gate_receipts_for(wiring:rakt.courtyard.Wiring) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(gate_header(wiring)) ?? return false
     true
 }
 
@@ -37,14 +46,19 @@ priv fn gate_worker_error(error:str) -> GateWorkerResult {
 /// Own the bounded window outside the process that can trap. A receipt is
 /// emitted only after the ordinary Gate step and tape append have completed.
 pub fn finish_gate_worker(folder:str,out:std.sys.BytesOutput,record_requested:bool) -> GateWorkerResult needs { std.sys.Fs } {
+    finish_gate_worker_for(folder,out,record_requested,.Connected)
+}
+
+priv fn finish_gate_worker_for(folder:str,out:std.sys.BytesOutput,record_requested:bool,wiring:rakt.courtyard.Wiring) -> GateWorkerResult needs { std.sys.Fs } {
     if out.truncated || out.timed_out || out.spawn is .Some(_) || out.stdout.len() > GATE_WORKER_BYTES {
         return gate_worker_error("gate_worker_io")
     }
     let raw = std.text.from_utf8(out.stdout) ?? return gate_worker_error("gate_worker_protocol")
-    if !raw.starts_with(GATE_WORKER_HEADER) { return gate_worker_error("gate_worker_protocol") }
+    let header = gate_header(wiring)
+    if !raw.starts_with(header) { return gate_worker_error("gate_worker_protocol") }
 
-    let recorder = rakt.courtyard.gate_recorder(120) ?? return gate_worker_error("gate_worker_protocol")
-    let first = GATE_WORKER_HEADER.len()
+    let recorder = rakt.courtyard.gate_recorder_for(120,wiring) ?? return gate_worker_error("gate_worker_protocol")
+    let first = header.len()
     let at = first
     while at < raw.len() && raw.byte(at) != 10 {
         if at-first == GATE_RECEIPT_LIMIT { return gate_worker_error("gate_worker_protocol") }
@@ -89,12 +103,18 @@ pub fn finish_gate_worker(folder:str,out:std.sys.BytesOutput,record_requested:bo
 /// The fixed worker opens the same Gate scenario as the ordinary CLI.
 /// Caller-controlled output paths and diagnostics do not cross its pipe.
 pub fn supervise_gate(folder:str,record:bool) -> GateWorkerResult needs { std.sys.Fs,std.sys.Process } {
+    supervise_gate_for(folder,record,.Connected)
+}
+
+pub fn supervise_gate_for(folder:str,record:bool,wiring:rakt.courtyard.Wiring) -> GateWorkerResult needs { std.sys.Fs,std.sys.Process } {
     let program = std.sys.Process.self_path() ?? return gate_worker_error("gate_worker_io")
-    let args:Vec<str> = if record { ["__gate-worker","--record"] } else { ["__gate-worker"] }
+    let args:Vec<str> = ["__gate-worker"]
+    if wiring == .Disconnected { args.push("--broken") }
+    if record { args.push("--record") }
     let cmd = std.sys.Command {program:program,args:move args,cwd:".",stdout:.Capture,
         stderr:.Inherit,timeout_ns:10000000000}
     let output = std.sys.run_bytes(cmd,GATE_WORKER_BYTES) ?? return gate_worker_error("gate_worker_io")
-    finish_gate_worker(folder,output,record)
+    finish_gate_worker_for(folder,output,record,wiring)
 }
 
 test "Gate worker round trips every logical control mask" {
@@ -125,5 +145,11 @@ test "Gate worker refuses corrupt or incomplete receipts before publication" {
         let broken_record = finish_gate_worker("unused",.{status:.Code(3),
             stdout:std.bytes.of_str("${GATE_WORKER_HEADER}0\n{\"ok\":")},true)
         assert broken_record.code == 3 && broken_record.report.contains("gate_worker_protocol")
+        let wrong_wiring = finish_gate_worker_for("unused",.{status:.Code(101),
+            stdout:std.bytes.of_str("${GATE_WORKER_HEADER}0")},false,.Disconnected)
+        assert wrong_wiring.code == 3 && wrong_wiring.report.contains("gate_worker_protocol")
+        let wrong_header = finish_gate_worker("unused",.{status:.Code(101),
+            stdout:std.bytes.of_str("${BROKEN_WORKER_HEADER}0")},false)
+        assert wrong_header.code == 3 && wrong_header.report.contains("gate_worker_protocol")
     }
 }

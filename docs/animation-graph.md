@@ -53,10 +53,17 @@ Compile again after changing the rig hierarchy. The loader checks each parent ro
 - All clips in a blend with `steps` need the same marker codes in the same order. A loop may start on either foot. A rule with `step` enters the next state at the same part of its stride.
 - Rules can test dials with `above`, `below`, `least`, `most`, `equal` or `other`. Use `done` to wait until a clip ends or `after` to require time in the state. A `once` dial resets to zero when a rule testing it fires.
 - A fading source continues to move without sending markers or taking decisions. An interrupted fade starts from the last displayed pose. `wait` defers the rule until the fade ends. A `pose_only` fade holds the source rotations and gives the incoming clip full movement immediately.
+- Entering a nested machine starts a fresh visit. If its first rule takes a pose-only fade before the machine has displayed a frame, the source is the rest pose. Later interruptions in that visit still use the last pose displayed by that machine.
 - `Detail.cadence` sets the interval between base pose evaluations from 1 to 16 ticks. Entry, state changes, markers and the end of a non-looping clip force an update. Set `layers` to false for distant characters. A `live` outermost layer can keep updating on a held base pose when layers are enabled.
 - `playhead` returns the leading base clip, frame and completion flag after stepping. It allocates no trace. The first declared clip wins a tie.
 
 ## Inspect a tick
+
+To check re-entry, run `blood test -k "a nested pose fade"`. The fixture raises
+an arm for six ticks and then walks with the arm down for six. Each time the
+gesture starts, the four-tick fade should lift the arm by 8.30° on its first
+tick. Keeping the previous visit's raised arm made the second lift start at
+51.34°. The test checks three visits each at cadences of 1, 4 and 16 ticks.
 
 `news.changes` contains the source state, destination, rule and interruption flag. `news.heard` contains the ordered marker codes. The same node can occur in several places with independent clocks. The `place` field distinguishes those instances.
 

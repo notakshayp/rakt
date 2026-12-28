@@ -28,7 +28,7 @@ This demo generates a stock Gate replay on request. The checks below cover inter
 
 ## Preserve a checkpoint across an interrupted write
 
-Use a dedicated, trusted folder for one writer at a time. `checkpoint` validates an existing capture, stages it and publishes it through the [save store](saves.md). The store reuses a fixed pair of generations with CRC32 over the serialized payload. `recover` replays the most recent committed generation through the Gate simulation, with fallback on a damaged envelope or checksum. It reports the generation and any recovery reason. The capture format and the normal `replay` command are unchanged.
+Use a dedicated, trusted folder for one writer at a time. `checkpoint` validates an existing capture, stages it and publishes it through the [save store](saves.md). The store reuses a fixed pair of generations with CRC32 over the serialized payload. `recover` replays the most recent committed generation through the Gate simulation, with fallback on a damaged envelope or checksum. It reports the generation and any recovery reason. Connected Gate captures use format 1. The regular `replay` command still reads standard `.rkt` tapes.
 
 The shared **Gate crash recovery** row uses the following commands in separate processes. The writer probe stages an extra input, writes a separate fixture for the second publication and exits before publishing. A second probe damages the pending envelope and confirms publication is refused.
 
@@ -87,6 +87,34 @@ blood build rakt.headless -o rakt
 The idle fixture misses the open-gate goal at tick 140. The baseline returned exit 1 and created no store. With capture enabled it still returns exit 1, commits generation 1 and replays 120 inputs from checkpoint 20 to tick 140 at position 32. Supplying the fixture file as the destination refuses the write while preserving the goal diagnostic and exit 1.
 
 The last commands obstruct the optional `--record` tape with a regular file called `out`. The scenario exits 3 and reports `record_error: "write_failed"` alongside `goal_timeout`. Recovery independently replays the same 120 inputs through tick 140 from `recorded`. A successful Gate run with the same tape obstruction reports `record_write_failed` and creates no crash capture.
+
+### Replay the disconnected plate
+
+The stock `broken` scenario walks to the plate with its trigger disconnected.
+It ends at position 108 after 40 ticks with the gate still closed.
+
+```sh
+mkdir -p out
+dir=$(mktemp -d out/broken-gate.XXXXXX)
+blood build rakt.headless -o rakt
+./rakt scenario run broken --crash-store "$dir/store"
+printf 'scenario exit=%s\n' "$?"
+./rakt crash-window recover "$dir/store"
+```
+
+The previous engine rejected the flag with exit 2 and created no store.
+[Baseline db061ed](https://github.com/notakshayp/rakt/commit/db061ede7cab350ebd7bbb0d7931c9883440c56f)
+
+The scenario now exits 1 with the original `goal_timeout` and a committed
+generation. A fresh Linux x86-64 recovery process reports the checkpoint,
+40 verified inputs and the closed gate.
+
+```text
+{"ok":true,"generation":1,"recovery":null,"checkpoint_tick":0,"verified_inputs":40,"state":{"tick":40,"x":108,"opened_at":0}}
+```
+
+The shared Gate timeout check repeats this route. Its window uses format 2
+to select the disconnected plate. Format 1 still uses the connected plate.
 
 ## Capture a Gate runtime trap
 

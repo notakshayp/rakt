@@ -49,6 +49,16 @@ Run `blood run prism.archive_plan` in the [standalone export](metal-consumer.md#
 3. Join once `ready.is_set()` is true. Joining an unstarted job immediately can let the pool run it inline. The compiler rejects this with `variant_owner`. Consume the linear result exactly once with `finish_programs(mut g,move request,move prepared)`. Successful publication switches all states together. On a failed shader, the old cache and selection survive. To abandon a request, call `cancel_programs`, then collect and finish the worker anyway to release its states. A cancelled or superseded result returns `renderer_changed`.
 4. Use `select_program` as before. `program_audit` reports deferred requests during load, misses after publication and unexpected synchronous builds after the first indexed draw. `unexpected_programs` retains up to 64 attempts with build, key and sequence number. Selection performs no source lookup or compilation. See the [complete game loop](../examples/consumer/prism/program_route.blood).
 
+### Load a large catalog
+
+Run `blood run prism.variant_catalog --release` in the [standalone export](metal-consumer.md#check-assets-before-opening-metal). The route requests 64 programs from the end of a 65,536-entry catalog. It repeats the first key and requests one missing key. The planner retains 63 entries in first-use order and reserves slot zero for the over-budget and missing keys.
+
+```json
+{"ok":true,"catalog":65536,"retained":63,"first":65535,"last":65473,"stripped":65472,"missing":1,"over_budget":1}
+```
+
+Both warmup paths use `plan_catalog` to get the original source positions from the lookup that selected each key. The previous renderer repeated a linear search for each retained key after planning. On this fixture it compared 4,126,815 keys in those searches. The new path keeps the same 63 positions and removes those searches before dispatching the worker. This is CPU preparation for [#318](https://github.com/notakshayp/rakt/issues/318). Shader compilation and first-run frame intervals require a foreground device check.
+
 ### Identity and limits
 
 The [portable format](../engine/program_archive.blood) fingerprints the indexed ABI revision, fixed attachments, Metal device registry ID, system version hash, compiler ID, build ID, fallback source and ordered material/pass keys with exact source digests. The system version hash comes from Foundation. A stale, truncated or damaged entry is rejected before giving its data to Metal. A strict state lookup uses `MTLPipelineOptionFailOnBinaryArchiveMiss`. An incompatible driver archive causes a recorded rejection and a background build. The game supplies trusted shader sources on both runs.

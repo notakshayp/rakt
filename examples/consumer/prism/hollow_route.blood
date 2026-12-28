@@ -120,10 +120,14 @@ priv struct HollowReplay {
     mesh_allocations:u64 = 0
     mesh_allocation_bytes:u64 = 0
     mesh_digest:str = ""
+    vertex_tag_reads:u64 = 0
     slot_corner_reads:u64 = 0
     separate_slot_corner_reads:u64 = 0
+    upload_index_reads:u64 = 0
+    separate_layout_index_reads:u64 = 0
     cutout_mask:u64 = 0
     material_mask:u64 = 0
+    tagged_uploads_verified:bool = false
     plan_allocations:u64 = 0
     plan_allocation_bytes:u64 = 0
     fresh_plan_allocations:u64 = 0
@@ -167,16 +171,23 @@ priv fn hollow_replay(save:bool,baseline:bool) -> Option<HollowReplay> needs { s
             meshes.update(staging.vertices.view_of())
             meshes.update(staging.indices.view_of())
             channels[i] = rakt.spatial.material_channels(staging)
-            let shape = rakt.spatial.chunk_layout(staging) ?? return .None
             let corners = staging.indices.len()/4
-            let slots = if baseline {
+            let checked:Option<(rakt.spatial.ChunkLayout,rakt.spatial.SceneMeshSlots)> = if baseline {
+                let shape = rakt.spatial.chunk_layout(staging) ?? return .None
+                let slots = rakt.spatial.scene_mesh_slots(staging)
+                r.upload_index_reads += corners*2
                 r.slot_corner_reads += corners*2
-                rakt.spatial.SceneMeshSlots {cutouts:rakt.spatial.cutout_slots(staging),
-                    materials:rakt.spatial.scene_slots(staging)}
+                // Retain the independent slot controls outside the upload count.
+                if slots.cutouts != rakt.spatial.cutout_slots(staging) ||
+                    slots.materials != rakt.spatial.scene_slots(staging) { return .None }
+                .Some((shape,slots))
             } else {
-                r.slot_corner_reads += corners
-                rakt.spatial.scene_mesh_slots(staging)
+                r.upload_index_reads += corners
+                rakt.spatial.scene_chunk_layout(staging)
             }
+            let .Some((shape,slots)) = checked else { return .None }
+            r.vertex_tag_reads += slots.vertex_tag_reads
+            r.slot_corner_reads += slots.corner_word_reads
             r.cutout_mask |= slots.cutouts ?? return .None
             r.material_mask |= slots.materials ?? return .None
             let old:Option<rakt.spatial.ChunkHandle> = if t == 0 { .None } else { .Some(keys[i]) }
@@ -232,12 +243,38 @@ priv fn hollow_replay(save:bool,baseline:bool) -> Option<HollowReplay> needs { s
     .Some(move r)
 }
 
+/// Apply each selector class to the actual near courier mesh at the cue.
+/// Its shared corners still use the full tagged admission path.
+priv fn hollow_tagged_uploads() -> bool {
+    let staging = hollow_asset(9,825,true,true)
+    let corners = staging.indices.len()/4
+    let vertices = staging.vertices.len()/16
+    if vertices == 0 || corners <= vertices { return false }
+    let cutout = rakt.spatial.cutout_word(3,2,0,0) ?? return false
+    let material = rakt.spatial.scene_word(5,2,0,0) ?? return false
+    for word in [cutout,material] {
+        for i in 0..vertices {
+            staging.vertices.set(i*16+14,((word>>16)&255).to_u8())
+            staging.vertices.set(i*16+15,(word>>24).to_u8())
+        }
+        let .Some((layout,slots)) = rakt.spatial.scene_chunk_layout(staging) else { return false }
+        let store = rakt.spatial.ChunkStore {}
+        if rakt.spatial.commit_chunk(mut store,layout,.None) is .Err(_) { return false }
+        if slots.vertex_tag_reads != 1 || slots.corner_word_reads != corners ||
+           slots.cutouts != .Some(if word == cutout { 8 } else { 0 }) ||
+           slots.materials != .Some(if word == material { 32 } else { 0 }) { return false }
+    }
+    true
+}
+
 pub fn mossfall() -> u8 needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock } {
     provide { std.sys.SystemFs,std.sys.SystemStdio,std.sys.Clock.Live } {
         std.sys.Fs.make_dir_all("prism-results/mossfall") ?? return 3
         let a = hollow_replay(true,false) ?? { std.sys.Stdio.eprintln("reused plan replay"); return 1 }
         let b = hollow_replay(false,true) ?? { std.sys.Stdio.eprintln("separate scans and fresh plan replay"); return 1 }
         a.separate_slot_corner_reads = b.slot_corner_reads
+        a.separate_layout_index_reads = b.upload_index_reads
+        a.tagged_uploads_verified = hollow_tagged_uploads()
         a.fresh_plan_allocations = b.plan_allocations
         a.fresh_plan_allocation_bytes = b.plan_allocation_bytes
         std.sys.Stdio.write_out("${std.json.encode(a)}\n") ?? return 3
@@ -245,7 +282,9 @@ pub fn mossfall() -> u8 needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock } {
            a.mesh_digest == b.mesh_digest && a.steady_meshes == 3238 && b.steady_meshes == 3238 &&
            a.mesh_allocations == 0 && b.mesh_allocations == 0 &&
            a.mesh_allocation_bytes == 0 && b.mesh_allocation_bytes == 0 &&
-           a.slot_corner_reads > 0 && b.slot_corner_reads == a.slot_corner_reads*2 &&
+           a.tagged_uploads_verified && a.vertex_tag_reads > 0 &&
+           a.vertex_tag_reads+a.slot_corner_reads < a.upload_index_reads &&
+           b.slot_corner_reads == a.upload_index_reads*2 && b.upload_index_reads == a.upload_index_reads*2 &&
            a.cutout_mask == b.cutout_mask && a.material_mask == b.material_mask &&
            a.plan_allocations == 0 && a.plan_allocation_bytes == 0 &&
            b.plan_allocations > 0 && b.plan_allocation_bytes > 0 &&
