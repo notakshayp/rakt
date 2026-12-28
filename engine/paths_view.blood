@@ -146,7 +146,8 @@ pub fn light_rows(list:[View]) -> Vec<f64> {
 /// lights. Both layers have eye_wide by eye_tall native pixels. Only the
 /// selected samples need shading. It writes light and distance. Surfaces smoother
 /// than `clear` mirror what is really there, others what the probes know. With
-/// `quick` each frame asks half of the window, which is enough while things move.
+/// With quick 1, sample half the window. Quick 2 uses only the four
+/// current maps chosen by the low two bits of frame, one per quadrant.
 /// Places that need rays, which are glass and mirrors, are left with a distance
 /// below zero. `look_deep` with the same lists and numbers does those. Apart,
 /// both are far quicker, as most places never need the long text for rays.
@@ -212,6 +213,9 @@ float3 soft_sky(float3 d) {
 }
 // The window, the sun and the flame. `skip` looks at only one in so many places
 // of the window.
+uint current_port(uint k) {
+    return quick == 2u ? (k&10u)+(frame&1u)+((frame&2u)<<1) : k;
+}
 float3 lights(float3 p,float3 f,float3 n,float3 v,float3 rest,float3 f0,float rough,uint skip,uint seed,uint t) {
     float3 sum = float3(0.0,0.0,0.0);
     float3 pu = float3(port_u_x,port_u_y,port_u_z);
@@ -226,7 +230,10 @@ float3 lights(float3 p,float3 f,float3 n,float3 v,float3 rest,float3 f0,float ro
     float3 q = p+f*0.004;
     // Sixteen places make a good shine on what is dull. `mirrored` has the rest.
     float dull = duller(rough);
-    for (uint k = first; k < 16u; k += skip) {
+    // Iterate quadrants only once each when using phased shadows.
+    uint step_by = quick == 2u ? 4u : skip;
+    for (uint j = quick == 2u ? 0u : first; j < 16u; j += step_by) {
+        uint k = quick == 2u ? current_port((j&8u)+((j&4u)>>1)) : j;
         float3 w = port+pu*((float(k%4u)+0.5)*0.25)+pv*((float(k/4u)+0.5)*0.25)-p;
         float d2 = dot(w,w);
         float far = sqrt(d2);
@@ -244,7 +251,7 @@ float3 lights(float3 p,float3 f,float3 n,float3 v,float3 rest,float3 f0,float ro
         if (hidden(k,here,way*clamp(gap/max(far-gap,0.2)*0.24,0.002,0.30)) > 0.003) continue;
         sum += give;
     }
-    sum = sum*(float(skip)/16.0);
+    sum = sum*(float(step_by)/16.0);
     float3 sun = float3(sun_way_x,sun_way_y,sun_way_z);
     float slope = dot(sun,area);
     if (slope > 0.0 && dot(sun,f) > 0.0 && sun_ink_x > 0.0) {
@@ -332,7 +339,7 @@ priv const ONE_RAY:str = "        if (real && quick == 0u) { float3 through = fl
 "
 priv const NO_RAY:str = ""
 priv const MIRROR_END:str = "        uint place = uint(clamp(su*4.0-0.5+dice(seed,10u+k,t),0.0,3.0))+4u*uint(clamp(sv*4.0-0.5+dice(seed,14u+k,t),0.0,3.0));
-        if (behind(place,p+w*0.006,float2(0.0,0.0)) > 0.004) continue;
+        if (behind(current_port(place),p+w*0.006,float2(0.0,0.0)) > 0.004) continue;
         sum += soft_sky(w)*each;
         share += each;
     }
@@ -636,9 +643,11 @@ priv const HISTORY:str = "float4 history(uint i) {
 /// of `wide` by `tall` grows out of smaller ones of `from_wide` by `from_tall`.
 /// Lists: shaded samples, current and previous native visibility, translation
 /// back to the previous pose per instance (w is validity), and the two
-/// histories. The incoming light has already been compressed using `bright`.
+/// histories, followed by the triangle edges and instance transforms.
+/// The incoming light has already been compressed using `bright`.
 /// The last number of each history entry is how many pictures it holds. `still` is 1 when nothing moved for the first
-/// time and 2 from then on, so that all pictures count alike.
+/// time and 2 from then on, so that all pictures count alike. fixed_eye
+/// is 1 during lighting changes and 2 for an unchanged view and scene.
 pub fn joined() -> rakt.shade.Kernel {
     let n:Vec<rakt.shade.Number> = []
     for q in ["wide","tall","from_wide","from_tall","jump","still"] { n.push(.{name:q.clone(),of:.Uint}) }
@@ -646,14 +655,27 @@ pub fn joined() -> rakt.shade.Kernel {
     view_names(mut n,"_was")
     n.push(.{name:"fixed_eye",of:.Uint})
     for q in ["slide_x","slide_y"] { n.push(.{name:q.clone(),of:.Float}) }
-    .{name:"joined",lists:[.{name:"now_lit",of:.Float4},.{name:"visible_now",of:.Uint},.{name:"visible_then",of:.Uint},.{name:"motion",of:.Float4},.{name:"past",of:.Uint2},.{name:"next_past",of:.Uint2,written:true}],numbers:move n,group:[128,1,1],long:true,body:"${HISTORY}void remember(uint i,float4 q) {
+    .{name:"joined",lists:[.{name:"now_lit",of:.Float4},.{name:"visible_now",of:.Uint},.{name:"visible_then",of:.Uint},.{name:"motion",of:.Float4},.{name:"past",of:.Uint2},.{name:"next_past",of:.Uint2,written:true},.{name:"edges",of:.Float},.{name:"poses",of:.Float}],numbers:move n,group:[128,1,1],long:true,body:"${HISTORY}void remember(uint i,float4 q) {
     uint4 v = uint4(clamp(q*float4(65535.0,65535.0,65535.0,512.0),float4(0.0,0.0,0.0,0.0),float4(65535.0,65535.0,65535.0,65535.0))+0.5);
     next_past[i] = uint2(v.x|(v.y<<16),v.z|(v.w<<16));
 }
 // The second layer is depth-tested against the first. A glass pawn top
 // must move with the pawn even when the board behind it is still.
-uint owner_now(uint i) {
-    return visible_now[i+wide*tall]>>24;
+// Reproject the actual native face. A lighting sample on the same
+// object can lie several pixels away, especially on a grazing surface.
+float3 edge_at(uint t) { return float3(edges[t],edges[t+1u],edges[t+2u]); }
+float3 pose_at(uint t) { return float3(poses[t],poses[t+1u],poses[t+2u]); }
+float face_distance(uint seen,float3 o,float3 d,float fallback) {
+    if (seen == 0u) return fallback;
+    uint t = ((seen&16777215u)-1u)*9u;
+    uint a = (seen>>24)*24u;
+    float3 n = cross(edge_at(t+3u),edge_at(t+6u));
+    float3 w = n.x*pose_at(a)+n.y*pose_at(a+4u)+n.z*pose_at(a+8u);
+    float z = dot(w,d);
+    float3 offset = float3(poses[a+3u],poses[a+7u],poses[a+11u]);
+    if (abs(z) < 1.0e-18) return fallback;
+    float r = (dot(n,edge_at(t)-offset)-dot(w,o))/z;
+    return r > 0.0 && r < 1.0e5 ? r : fallback;
 }
 uint owner_then(uint i) {
     return visible_then[i+wide*tall]>>24;
@@ -667,7 +689,8 @@ void run(uint3 id) {
     int y = int(i/wide);
     // The full resolution silhouette decides which lighting samples belong
     // here. Never borrow the depth of the piece in front of the board.
-    uint thing = owner_now(i);
+    uint seen = visible_now[i+wide*tall];
+    uint thing = seen>>24;
     float sx = float(wide)/float(from_wide);
     float sy = float(tall)/float(from_tall);
     float ux = (float(x)+0.5)/sx-0.5-slide_x;
@@ -676,7 +699,7 @@ void run(uint3 id) {
     // directly when the camera and its surface are both stationary. Edges
     // and newly revealed pixels still use the full reconstruction below.
     float4 shift = motion[thing];
-    if (jump == 0u && fixed_eye != 0u && shift.w > 0.5 && dot(shift.xyz,shift.xyz) == 0.0 && owner_then(i) == thing) {
+    if (jump == 0u && (fixed_eye == 2u || (fixed_eye == 1u && shift.w > 0.5 && dot(shift.xyz,shift.xyz) == 0.0 && owner_then(i) == thing))) {
         uint px = uint(clamp(floor(ux+0.5),0.0,float(from_wide)-1.0));
         uint py = uint(clamp(floor(uy+0.5),0.0,float(from_tall)-1.0));
         float4 q = now_lit[py*from_wide+px];
@@ -688,7 +711,15 @@ void run(uint3 id) {
             float3 t = q.xyz;
             float4 o = history(i);
             float age = still == 2u ? o.w : min(o.w,still == 1u ? 1.0 : 2.0);
-            remember(i,float4(mix(o.xyz,t,count/(age+count)),age+count));
+            // A moving shadow or reflected highlight has no geometry
+            // velocity here. Respond to a large change even when the
+            // current light sample falls between native pixels.
+            float blend = count/(age+count);
+            if (fixed_eye == 1u) {
+                float3 delta = t-o.xyz;
+                blend = max(blend,0.55*smoothstep(0.0016,0.035,dot(delta,delta)));
+            }
+            remember(i,float4(mix(o.xyz,t,blend),age+count));
             return;
         }
     }
@@ -738,7 +769,9 @@ void run(uint3 id) {
     float a = (float(x)+0.5)/float(wide)*2.0-1.0;
     float b = 1.0-(float(y)+0.5)/float(tall)*2.0;
     float3 d = normalize(float3(ahead_x,ahead_y,ahead_z)+float3(side_x,side_y,side_z)*a+float3(upward_x,upward_y,upward_z)*b);
-    float3 p = float3(eye_x,eye_y,eye_z)+d*near+shift.xyz-float3(eye_was_x,eye_was_y,eye_was_z);
+    float3 origin = float3(eye_x,eye_y,eye_z);
+    near = face_distance(seen,origin,d,near);
+    float3 p = origin+d*near+shift.xyz-float3(eye_was_x,eye_was_y,eye_was_z);
     float3 xs = float3(side_was_x,side_was_y,side_was_z);
     float3 ys = float3(upward_was_x,upward_was_y,upward_was_z);
     float z = dot(p,float3(ahead_was_x,ahead_was_y,ahead_was_z));
@@ -774,8 +807,10 @@ void run(uint3 id) {
     float3 margin = square*1.6+0.012;
     float3 kept = clamp(old.xyz,mean-margin,mean+margin);
     float travel = abs(fx-float(x))+abs(fy-float(y));
-    float age = clamp(old.w,0.0,10.0/(1.0+0.18*travel));
-    float counts = max(close,0.06);
+    // Keep fine texture through a pan without letting a single noisy ray
+    // replace the history. Reject stale highlights outside the local range.
+    float age = clamp(old.w,0.0,6.0/(1.0+0.05*travel));
+    float counts = clamp(close,0.09,0.62);
     remember(i,float4(mix(kept,c,counts/(age+counts)),age+counts));
 }
 "}
