@@ -1401,12 +1401,15 @@ pub struct ProgramArchive {
     pub directory:str
     pub compiler:u64
     pub limits:rakt.variants.Limits
+    /// Optional read-only directory in the trusted installed game.
+    pub packaged_directory:str = ""
 }
 
 @derive(Copy,std.Json)
 pub struct Warmup {
     pub source_bytes:u64 = 0
     pub disk_bytes:u64 = 0
+    pub packaged_archive:bool = false
     pub libraries:u64 = 0
     pub archive_hits:u64 = 0
     pub compiled:u64 = 0
@@ -1490,38 +1493,50 @@ priv fn archived_state(device:u64,desc:u64,archive:u64) -> u64 needs { ProgramMe
     state
 }
 
-priv fn archive_bytes(file:str,limits:rakt.variants.Limits) -> Vec<u8> needs { std.sys.Fs } {
-    let stat = std.sys.Fs.stat(file) ?? return []
-    if !(stat.kind is .File) || !rakt.variants.archive_fits(limits,stat.len) { return [] }
-    let data = std.sys.Fs.read(file) ?? return []
-    if data.len() != stat.len { return [] }
-    data
-}
-
 priv fn clear_piece(file:str) needs { std.sys.Fs } {
     if std.sys.Fs.exists(file) ?? false { std.sys.Fs.remove(file) ?? return }
 }
 
-priv fn load_archive(device:u64,config:ProgramArchive,id:str,mut info:Warmup) -> u64 needs { ProgramMetal,std.sys.Fs } {
-    let bin = "${config.directory}/pipelines.bin"
-    let tag = "${config.directory}/pipelines.id"
-    if !(std.sys.Fs.exists(bin) ?? false) && !(std.sys.Fs.exists(tag) ?? false) { return 0 }
-    let data = archive_bytes(bin,config.limits)
-    let size = (std.sys.Fs.stat(tag) ?? { info.rejected = true; clear_piece(bin); return 0 }).len
-    if !data.is_empty() && size == rakt.variants.STAMP_BYTES {
-        let stamp = std.sys.Fs.read_text(tag) ?? ""
-        if stamp == rakt.variants.archive_stamp(id,data.view_of()) {
-            let archive = metal_archive(device,bin)
-            if archive != 0 {
-                info.disk_bytes = data.len()+size
-                return archive
-            }
-        }
+priv fn clear_archive(dir:str) needs { std.sys.Fs } {
+    clear_piece("$dir/pipelines.id")
+    clear_piece("$dir/pipelines.bin")
+}
+
+priv fn archive_present(dir:str) -> bool needs { std.sys.Fs } {
+    !dir.is_empty() && ((std.sys.Fs.exists("$dir/pipelines.bin") ?? false) ||
+        (std.sys.Fs.exists("$dir/pipelines.id") ?? false))
+}
+
+priv fn open_archive(device:u64,entry:rakt.variants.ArchiveEntry,mut info:Warmup) -> u64 needs { ProgramMetal } {
+    let archive = metal_archive(device,entry.path)
+    if archive == 0 { info.rejected = true }
+    else {
+        info.disk_bytes = entry.disk_bytes
+        info.packaged_archive = entry.packaged
     }
-    info.rejected = true
-    clear_piece(tag)
-    clear_piece(bin)
-    0
+    archive
+}
+
+priv fn load_archive(device:u64,config:ProgramArchive,id:str,mut info:Warmup) -> u64 needs { ProgramMetal,std.sys.Fs } {
+    let candidate = rakt.variants.archive_candidate(config.directory,config.packaged_directory,id,config.limits)
+    let .Some(entry) = candidate else {
+        let local = archive_present(config.directory)
+        if local { clear_archive(config.directory) }
+        info.rejected = local || archive_present(config.packaged_directory)
+        return 0
+    }
+    if entry.packaged {
+        if archive_present(config.directory) {
+            info.rejected = true
+            clear_archive(config.directory)
+        }
+        return open_archive(device,entry,mut info)
+    }
+    let local = open_archive(device,entry,mut info)
+    if local != 0 { return local }
+    clear_archive(config.directory)
+    let packaged = rakt.variants.archive_candidate("",config.packaged_directory,id,config.limits) ?? return 0
+    open_archive(device,packaged,mut info)
 }
 
 /// Replace the fixed entry only after validating the size. Write its stamp
@@ -1534,8 +1549,7 @@ priv fn save_archive(archive:u64,config:ProgramArchive,id:str) -> u64 needs { Pr
     defer clear_piece(temp)
     let url = file_url(temp)
     if url == 0 || ProgramMetal.flag(archive,ProgramMetal.sel(c"serializeToURL:error:"),url,0) == 0 { return 0 }
-    let data = archive_bytes(temp,config.limits)
-    if data.is_empty() { return 0 }
+    let data = rakt.variants.read_archive_binary(temp,config.limits) ?? return 0
     let stamp = rakt.variants.archive_stamp(id,data.view_of())
     std.sys.Fs.rename(temp,"$path/pipelines.bin") ?? return 0
     std.sys.Fs.write_atomic("$path/pipelines.id",stamp) ?? { clear_piece("$path/pipelines.bin"); return 0 }
@@ -1552,6 +1566,7 @@ priv fn compile_route(device:u64,config:ProgramArchive,id:str,sources:Vec<str>,m
     let fresh = if writing { metal_archive(device,"") } else { 0u64 }
     defer worker_drop(fresh)
     let complete = fresh != 0
+    let archive_missed = false
     for code in sources {
         let d = program_descriptor(device,code)
         if d == 0 { built.error = "variant_library"; return }
@@ -1561,7 +1576,10 @@ priv fn compile_route(device:u64,config:ProgramArchive,id:str,sources:Vec<str>,m
         if state != 0 {
             built.info.archive_hits += 1
         } else {
-            if archive != 0 { built.info.rejected = true }
+            if archive != 0 {
+                built.info.rejected = true
+                archive_missed = true
+            }
             if complete {
                 let add = ProgramMetal.sel(c"addRenderPipelineFunctionsWithDescriptor:error:")
                 complete = ProgramMetal.flag(fresh,add,d,0) != 0
@@ -1573,9 +1591,8 @@ priv fn compile_route(device:u64,config:ProgramArchive,id:str,sources:Vec<str>,m
         }
         built.states.push(state)
     }
-    if archive != 0 && built.info.rejected {
-        clear_piece("${config.directory}/pipelines.id")
-        clear_piece("${config.directory}/pipelines.bin")
+    if archive_missed {
+        if !built.info.packaged_archive { clear_archive(config.directory) }
         built.info.disk_bytes = 0
     }
     if complete && !sources.is_empty() { built.info.disk_bytes = save_archive(fresh,config,id) }
@@ -1614,8 +1631,11 @@ pub fn prepare_programs(request:ProgramRequest,ready:std.sync.WaitFlag)
         ready.notify_all()
         return .{id:request.id.clone(),serial:request.serial,result:move result}
     }
-    let device = ProgramMetal.default_gpu()
-    if device == 0 || ProgramMetal.send(device,ProgramMetal.sel(c"registryID")) != request.target.device {
+    let separate = rakt.variants.distinct_archive_directories(request.config.directory,request.config.packaged_directory)
+    let device = if separate { ProgramMetal.default_gpu() } else { 0u64 }
+    if !separate {
+        result.error = "archive_config"
+    } else if device == 0 || ProgramMetal.send(device,ProgramMetal.sel(c"registryID")) != request.target.device {
         result.error = "archive_device"
     } else { compile_route(device,request.config,request.id,request.sources,mut result) }
     worker_drop(device)
@@ -1632,7 +1652,8 @@ pub fn begin_programs(mut g:Renderer,m:rakt.variants.Manifest,programs:[Program]
     if g.device == 0 || g.mesh == 0 || g.finish != 0 || g.fallback_id.is_empty() { return .Err("indexed_required") }
     if g.warming { return .Err("variant_busy") }
     if config.directory.is_empty() || config.compiler == 0 || config.limits.disk_bytes > rakt.variants.PROGRAM_BYTES ||
-       config.limits.source_bytes > rakt.variants.PROGRAM_BYTES { return .Err("archive_config") }
+       config.limits.source_bytes > rakt.variants.PROGRAM_BYTES ||
+       config.packaged_directory == config.directory { return .Err("archive_config") }
     let retained = retained_programs(m,programs)
     if retained is .Err(reason) { return .Err(reason.clone()) }
     let .Ok(ids) = retained else { return .Err("invalid_manifest") }
