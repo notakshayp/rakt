@@ -13,6 +13,8 @@
 
 Call [`prepare`](../engine/instance_selection.blood) with a `rakt.spatial.ChunkView` and medium and fine diameter thresholds. Use `select` to get three lists of slot and ID pairs and `direct` to encode the 16-byte members. The software path consumes these actual bytes through [`raster`](../engine/instance_raster.blood). Pass the current pool snapshot and a matching selection. The diagnostic raster supports integral multiples of 320 × 180 up to 1920 × 1080. It clips individual triangles against the near plane. Reflection and far-plane clipping are at instance granularity on the CPU.
 
+For each selected row, `raster` checks the slot, tier and matching nonzero 64-bit ID before drawing. Invalid membership returns `instance_identity`. An out-of-range center or radius, a non-finite transform or a scale inconsistent with the culling radius returns `instance_transform`. For example, writing a float32 NaN at byte 16 of a selected row now fails even with an intact ID. Unselected rows are not inspected. Run `blood test -k 'packed instance raster'` in the repository for malformed rows and valid boundary cases.
+
 The [scene view contract](../engine/scene_passes.blood) supplies the three lenses. Visibility conservatively tests the axis-aligned cube of each instance against the [chunk frustum](visibility.md#resident-chunks). Normals are quantized to 1,024 steps and the plane offset expands outwards by a bound on the rounding error. The fixed-point representation makes CPU and compute decisions reproducible. Plane origins share the position limit. Projected diameter uses rounded focal pixels over axial depth. Near crossings use the finest tier. Grove sets thresholds of 4 and 20 pixels. Each view starts independently, without hysteresis.
 
 ## Execute on Metal
