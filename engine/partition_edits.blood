@@ -1,0 +1,76 @@
+namespace rakt.partition
+
+priv fn apply(mut w:World,slot:u64,e:Change) {
+    let k = slot*CAPACITY+e.item
+    w.contents[k].item.value = e.value
+    w.contents[k].removed = e.removed
+}
+
+priv fn good_change(w:World,e:Change) -> bool {
+    e.cell < w.index.len() && e.item < w.index[e.cell].page.count && in_range(e.value)
+}
+
+/// A linked list per owner bounds lookups by the number of placements
+/// in one page. Replacing an edit does not spend another journal slot.
+pub fn change(mut w:World,e:Change) -> bool {
+    if !good_change(w,e) { return false }
+    let first = w.index[e.cell].edit
+    let j = first
+    while j != 0 && w.changes[j-1].change.item != e.item { j = w.changes[j-1].next }
+    if j != 0 { w.changes[j-1].change = e }
+    else {
+        if w.changes.len() == w.limits.edits { return false }
+        w.changes.push(.{change:e,next:first})
+        w.index[e.cell].edit = w.changes.len()
+        w.totals.edits += 1
+    }
+    let k = w.index[e.cell].slot
+    if k > 0 && w.slots[k-1].stage == .Resident { apply(mut w,k-1,e) }
+    true
+}
+
+priv const JOURNAL:u64 = 0x31544944454b52
+
+/// Capture only the changes. No page bytes or temporary request state.
+pub fn save(w:World) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(32+w.changes.len()*32)
+    out.push_u64_le(JOURNAL)
+    out.push_u64_le(w.signature)
+    out.push_u64_le(w.changes.len())
+    for d in w.changes {
+        let e = d.change
+        out.push_u64_le(e.cell)
+        out.push_u64_le(e.item)
+        out.push_u64_le((e.value+BIAS).to_u64())
+        out.push_u64_le(if e.removed { 1 } else { 0 })
+    }
+    let sum = std.hash.xxh64(out.view_of(),JOURNAL)
+    out.push_u64_le(sum)
+    out
+}
+
+/// Load before the first frame. Check the directory identity, all fields,
+/// and uniqueness before publishing any entry, even with a valid checksum.
+pub fn restore(mut w:World,raw:[u8]) -> bool {
+    if w.totals.tick != 0 || !w.changes.is_empty() || raw.len() < 32 ||
+       word(raw,0) != JOURNAL || word(raw,8) != w.signature { return false }
+    let n = word(raw,16)
+    if n > w.limits.edits || raw.len() != 32+n*32 ||
+       word(raw,raw.len()-8) != std.hash.xxh64(raw[0..raw.len()-8],JOURNAL) { return false }
+    let seen:Map<u64,bool> = Map.new()
+    let rows = Vec.with_capacity<Change>(n)
+    for i in 0..n {
+        let k = 24+i*32
+        let value = word(raw,k+16)
+        let removed = word(raw,k+24)
+        if value > 2000000000 || removed > 1 { return false }
+        let e = Change {cell:word(raw,k),item:word(raw,k+8),value:value.to_i64()-BIAS,removed:removed==1}
+        if !good_change(w,e) { return false }
+        let where = e.cell*CAPACITY+e.item
+        if seen.lookup(where) is .Some(_) { return false }
+        seen.insert(where,true)
+        rows.push(e)
+    }
+    for row in rows { if !change(mut w,row) { return false } }
+    true
+}

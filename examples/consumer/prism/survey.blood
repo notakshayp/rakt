@@ -24,10 +24,12 @@ priv fn survey_state(prior:u64,command:u64) -> u64 {
     (prior%1000)*10+command
 }
 
-priv fn bank_sample(k:rakt.survey.Key,state:u64,previous:bool) -> rakt.survey.Observation {
+priv enum BankAssets { Clean, Planted, Replaced }
+
+priv fn bank_sample(k:rakt.survey.Key,state:u64,assets:BankAssets) -> rakt.survey.Observation {
     // The previous generator is a stable, separately selectable control.
     // Alter asset data, never the result of a check.
-    let fault = if previous || k.tick != 37 || k.route != 2 || k.seed < 41 || k.seed > 47 {
+    let fault = if assets is .Clean || k.tick != 37 || k.route != 2 || k.seed < 41 || k.seed > 47 {
         0u64
     } else { k.seed-40 }
     let stones:Vec<u64> = []
@@ -62,12 +64,13 @@ priv fn bank_sample(k:rakt.survey.Key,state:u64,previous:bool) -> rakt.survey.Ob
     // Over the whole four-metre traverse the post is inside the low
     // reflection and above the primary image. A shared list loses it.
     let layers:u64 = if fault == 6 { 9 } else { 2 }
-    let marker:u64 = if fault == 7 { 0 } else { 1 }
+    let outward_marker = fault != 7 || assets is .Replaced
+    let return_marker = fault != 7 || assets is .Planted
     .{key:k,input:survey_input(k),state:state,x_mm:x.to_i64()-2000,y_mm:2000,z_mm:0,yaw_mdeg:0,
         object_id:post.id,pass_id:if mirror { 1 } else { 0 },support_gap_mm:base-floor,seam_mm:east-floor,
         reachable:walkable_bank(stones.view_of()),collider_required:true,hit:hit,expected_visible:mirror,
         selected:rakt.spatial.intersects(pass,post),bytes:layers*320*180*4,
-        custom_failure:if marker == 0 { 701 } else { 0 }}
+        custom_failure:if !outward_marker { 701 } else if !return_marker { 702 } else { 0 }}
 }
 
 @derive(std.Json)
@@ -79,24 +82,24 @@ priv struct SurveyCard {
     replays:u64
 }
 
-priv fn repeat_bank(k:rakt.survey.Key,inputs:[u64]) -> rakt.survey.Observation {
+priv fn repeat_bank(k:rakt.survey.Key,inputs:[u64],assets:BankAssets) -> rakt.survey.Observation {
     let s:u64 = 0
     for value in inputs { s = survey_state(s,value) }
-    bank_sample(k,s,false)
+    bank_sample(k,s,assets)
 }
 
 priv fn shrink_bank(sample:rakt.survey.Observation,limits:rakt.survey.Limits,
-                    change:rakt.survey.Change,history:[u64]) -> Option<SurveyCard> {
+                    change:rakt.survey.Change,history:[u64],assets:BankAssets) -> Option<SurveyCard> {
     let .Some(search) = rakt.survey.reduce(sample,limits) else { return .None }
     while rakt.survey.start(search) is .Some(_) {
         let first = rakt.survey.start(search) ?? return .None
         let window = history[first..]
-        let got = repeat_bank(sample.key,window)
+        let got = repeat_bank(sample.key,window,assets)
         if !rakt.survey.trial(mut search,got) { continue }
         let inputs:Vec<u64> = []
         for value in window { inputs.push(value) }
         for _ in 0u64..2 {
-            if repeat_bank(sample.key,inputs.view_of()) != sample { return .None }
+            if repeat_bank(sample.key,inputs.view_of(),assets) != sample { return .None }
         }
         return .Some(.{begin:first,inputs:move inputs,observed:sample,change:change,replays:2})
     }
@@ -123,13 +126,13 @@ pub fn survey_bank() -> u8 needs { std.sys.Stdio,std.sys.Clock } {
             let key = survey_input(k)
             history.push(key)
             state = survey_state(state,key)
-            let baseline = bank_sample(k,state,true)
-            let now = bank_sample(k,state,false)
+            let baseline = bank_sample(k,state,.Clean)
+            let now = bank_sample(k,state,.Planted)
             let delta = rakt.survey.compare(baseline,now,limits) ?? return 1
             if baseline.pass_id == 1 { reflected += 1 }
             if delta.previous != 0 { return 1 }
             if delta.introduced != 0 {
-                let .Some(card) = shrink_bank(now,limits,delta,history.view_of()) else { return 1 }
+                let .Some(card) = shrink_bank(now,limits,delta,history.view_of(),.Planted) else { return 1 }
                 if card.inputs.len() != 4 || card.begin != 34 || cards.len() >= 7 { return 1 }
                 let codes:Vec<u64> = [1,2,4,8,16,32,64]
                 if delta.introduced != codes[cards.len()] || k.seed != 41+cards.len() { return 1 }
@@ -141,6 +144,27 @@ pub fn survey_bank() -> u8 needs { std.sys.Stdio,std.sys.Clock } {
         if mask != 127 || cards.len() != 7 || reflected != 2304 || elapsed == 0 { return 1 }
         std.sys.Stdio.write_out("{\"ok\":true,\"poses\":$n,\"reflections\":$reflected,\"baseline_failures\":0,\"elapsed_ns\":$elapsed,\"plan\":${std.json.encode(p)},\"cases\":${std.json.encode(cards)}}\n") ?? return 3
         0
+    }
+}
+
+pub fn survey_rule_change() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.SystemStdio } {
+        let k = rakt.survey.Key {seed:47,route:2,tick:37}
+        let inputs:Vec<u64> = []
+        for tick in 0..k.tick+1 { inputs.push(survey_input(.{seed:k.seed,route:k.route,tick:tick})) }
+        let previous = repeat_bank(k,inputs.view_of(),.Planted)
+        let current = repeat_bank(k,inputs.view_of(),.Replaced)
+        let limits = rakt.survey.Limits {support_mm:5,seam_mm:1,bytes:700000}
+        let change = rakt.survey.compare(previous,current,limits) ?? return 1
+        let replay:Option<SurveyCard> = if change.introduced == 64 {
+            shrink_bank(current,limits,change,inputs.view_of(),.Replaced)
+        } else { .None }
+        let ok = previous.custom_failure == 701 && current.custom_failure == 702 &&
+            change.previous == 64 && change.current == 64 && change.introduced == 64 && change.cleared == 64 &&
+            replay is .Some(card) && card.begin == 34 && card.inputs.len() == 4 && card.replays == 2
+        let data = "{\"ok\":$ok,\"previous_rule\":${previous.custom_failure},\"current_rule\":${current.custom_failure},\"change\":${std.json.encode(change)},\"replay\":${std.json.encode(replay)}}"
+        std.sys.Stdio.write_out("$data\n") ?? return 3
+        if ok { 0 } else { 1 }
     }
 }
 
@@ -166,8 +190,8 @@ priv fn show_bank_case(args:Vec<str>) -> u8 needs { std.sys.Stdio } {
         if v != survey_input(.{seed:seed,route:route,tick:step}) { return 2 }
         inputs.push(v)
     }
-    let sample = repeat_bank(k,inputs.view_of())
-    let before = bank_sample(k,sample.state,true)
+    let sample = repeat_bank(k,inputs.view_of(),.Planted)
+    let before = bank_sample(k,sample.state,.Clean)
     let delta = rakt.survey.compare(before,sample,.{support_mm:5,seam_mm:1,bytes:700000}) ?? return 1
     std.sys.Stdio.write_out("{\"ok\":true,\"sample\":${std.json.encode(sample)},\"change\":${std.json.encode(delta)}}\n") ?? return 3
     0
@@ -184,9 +208,9 @@ test "the camera list regression from build 817e080 clears with independent refl
         support_gap_mm:0,seam_mm:0,reachable:true,collider_required:true,hit:true,
         expected_visible:true,selected:false,bytes:460800,custom_failure:0}
     let inputs:Vec<u64> = [6,2,7,3]
-    let faulty = repeat_bank(recorded.key,inputs.view_of())
+    let faulty = repeat_bank(recorded.key,inputs.view_of(),.Planted)
     assert faulty == recorded
-    let fixed = bank_sample(recorded.key,faulty.state,true)
+    let fixed = bank_sample(recorded.key,faulty.state,.Clean)
     let .Some(diff) = rakt.survey.compare(recorded,fixed,.{support_mm:5,seam_mm:1,bytes:700000})
         else { assert false; return }
     assert diff.previous == 16 && diff.cleared == 16 && diff.introduced == 0 && diff.current == 0

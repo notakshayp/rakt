@@ -1,0 +1,659 @@
+namespace rakt.entities
+
+/// Dense tables are a simulation path for the same handles as World. A cell
+/// is a rakt.cells key assigned by the game. Membership is fixed until the
+/// next load, including when the game chooses to stream a cell in or out.
+pub const MAX_ROWS:u64 = 262144
+priv const BLOCK:u64 = 2048
+priv const ZERO:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}
+priv const ONE:rakt.spatial.Point = .{x:1.0,y:1.0,z:1.0}
+
+@derive(Copy,std.Json)
+pub struct Member {
+    pub handle:Handle
+    pub components:u64 = 0
+    pub cell:u64 = 0
+    pub parent:u64 = 0
+    pub link:u64 = 0
+    pub rig:Option<Rig> = .None
+    pub prefab:u64 = 0
+    pub value:i64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct Pose3 {
+    pub at:rakt.spatial.Point = ZERO
+    pub rotation:rakt.motion.Q = .{}
+    pub scale:rakt.spatial.Point = ONE
+}
+
+@derive(Copy,std.Json)
+pub struct Row {
+    pub key:Member
+    pub local:Pose3 = .{}
+    /// Local metres per second.
+    pub velocity:rakt.spatial.Point = ZERO
+    /// Last tick that changed local position, world position or local velocity.
+    pub changed:u64 = 0
+}
+
+@derive(std.Json)
+pub struct TableSnapshot {
+    pub format:u64 = 1
+    pub level:u64
+    pub epoch:u64
+    pub tick:u64 = 0
+    pub rows:Vec<Row>
+}
+
+/// Columns of an affine transform. A rotated child under uneven scale can
+/// have non-perpendicular world axes, which a second Pose3 cannot express.
+@derive(Copy)
+pub struct Frame {
+    pub at:rakt.spatial.Point
+    pub x:rakt.spatial.Point
+    pub y:rakt.spatial.Point
+    pub z:rakt.spatial.Point
+}
+
+@derive(Copy)
+priv struct Shape { rotation:rakt.motion.Q, scale:rakt.spatial.Point }
+@derive(Copy)
+priv struct Basis { x:rakt.spatial.Point, y:rakt.spatial.Point, z:rakt.spatial.Point }
+
+@derive(Copy)
+priv struct Site { local:rakt.spatial.Point, world:rakt.spatial.Point, changed:u64 }
+
+/// Keep cold metadata, velocity and orientation out of the position buffers.
+/// Double-buffer motion and rates. A failed update publishes neither a new
+/// tick nor a single position, even on an error in the last child.
+pub struct Table {
+    level:u64
+    epoch:u64
+    tick:u64
+    keys:Vec<Member>
+    shapes:Vec<Shape>
+    axes:Vec<Basis>
+    rates:Vec<rakt.spatial.Point>
+    proposed:Vec<rakt.spatial.Point>
+    live:Vec<Site>
+    draft:Vec<Site>
+    by_parent:Vec<(u64,u64)>
+    by_cell:Vec<(u64,u64)>
+    /// Parent then child row indices in topological order. Roots omitted.
+    edges:Vec<(u64,u64)>
+}
+
+pub fn row_count(t:Table) -> u64 { t.keys.len() }
+pub fn row_tick(t:Table) -> u64 { t.tick }
+
+/// Reserved vector payload, excluding the stack object and allocator headers.
+pub fn table_bytes(t:Table) -> u64 {
+    t.keys.cap()*std.mem.size_of<Member>()+t.shapes.cap()*std.mem.size_of<Shape>()+
+    t.axes.cap()*std.mem.size_of<Basis>()+(t.rates.cap()+t.proposed.cap())*std.mem.size_of<rakt.spatial.Point>()+
+    (t.live.cap()+t.draft.cap())*std.mem.size_of<Site>()+
+    (t.by_parent.cap()+t.by_cell.cap()+t.edges.cap())*std.mem.size_of<(u64,u64)>()
+}
+
+priv fn member_index(keys:[Member],id:u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = keys.len()
+    while lo < hi {
+        let mid = (lo+hi)/2
+        let here = keys[mid].handle.id
+        if here == id { return .Some(mid) }
+        if here < id { lo = mid+1 } else { hi = mid }
+    }
+    .None
+}
+
+pub fn row_handle(t:Table,id:u64) -> Option<Handle> {
+    let i = member_index(t.keys.view_of(),id) ?? return .None
+    .Some(t.keys[i].handle)
+}
+
+priv fn table_index(t:Table,h:Handle) -> Option<u64> {
+    let i = member_index(t.keys.view_of(),h.id) ?? return .None
+    if t.keys[i].handle != h { return .None }
+    .Some(i)
+}
+
+priv fn row(t:Table,i:u64) -> Row {
+    .{key:t.keys[i],local:.{at:t.live[i].local,rotation:t.shapes[i].rotation,scale:t.shapes[i].scale},
+      velocity:t.rates[i],changed:t.live[i].changed}
+}
+
+pub fn row_at(t:Table,i:u64) -> Option<Row> {
+    if i >= row_count(t) { return .None }
+    .Some(row(t,i))
+}
+
+/// Direct indexed read for drawing or a later system. The row number is
+/// valid only for this layout. Persist handles across structural changes.
+pub fn position_at(t:Table,i:u64) -> Option<rakt.spatial.Point> {
+    if i >= row_count(t) { return .None }
+    .Some(t.live[i].world)
+}
+
+pub fn world_frame(t:Table,h:Handle) -> Option<Frame> {
+    let i = table_index(t,h) ?? return .None
+    let a = t.axes[i]
+    .Some(.{at:t.live[i].world,x:a.x,y:a.y,z:a.z})
+}
+
+/// A "place" event marks a motion change on the current tick. This includes
+/// stopping a row even if its position stays fixed. Use row_at for the rate.
+/// A since query can find older changes, but events cover only the latest tick.
+pub fn row_event(t:Table,h:Handle) -> Option<Event> {
+    let i = table_index(t,h) ?? return .None
+    if t.tick == 0 || t.live[i].changed != t.tick { return .None }
+    .Some(.{level:t.level,tick:t.tick,kind:"place",id:h.id})
+}
+
+priv fn offset_axis(b:Basis,p:rakt.spatial.Point) -> rakt.spatial.Point {
+    rakt.spatial.v(b.x.x*p.x+b.y.x*p.y+b.z.x*p.z,
+                   b.x.y*p.x+b.y.y*p.y+b.z.y*p.z,
+                   b.x.z*p.x+b.y.z*p.y+b.z.z*p.z)
+}
+
+priv fn bounded(p:rakt.spatial.Point) -> bool {
+    std.f64.abs(p.x) <= 1.0e9 && std.f64.abs(p.y) <= 1.0e9 && std.f64.abs(p.z) <= 1.0e9
+}
+
+priv fn shape(p:Pose3) -> Option<Basis> {
+    let q = p.rotation
+    let s = p.scale
+    if !bounded(p.at) || !bounded(s) || !(s.x > 0.0 && s.y > 0.0 && s.z > 0.0) ||
+       !(std.f64.abs(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w-1.0) < 0.000001) { return .None }
+    .Some(.{x:rakt.motion.rotate(q,rakt.spatial.v(s.x,0.0,0.0)),
+            y:rakt.motion.rotate(q,rakt.spatial.v(0.0,s.y,0.0)),
+            z:rakt.motion.rotate(q,rakt.spatial.v(0.0,0.0,s.z))})
+}
+
+priv fn axis_ok(p:rakt.spatial.Point) -> bool { bounded(p) && rakt.spatial.dot(p,p) >= 1.0e-24 }
+
+priv fn parent_of(k:Member) -> u64 {
+    if k.rig is .Some(r) { return r.target }
+    k.parent
+}
+
+/// The second sort key is the row index, hence stable ID order inside a group.
+priv fn group(rows:[(u64,u64)],key:u64) -> (u64,u64) {
+    let lo = 0u64
+    let hi = rows.len()
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if rows[mid].0 < key { lo = mid+1 } else { hi = mid }
+    }
+    let first = lo
+    hi = rows.len()
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if rows[mid].0 <= key { lo = mid+1 } else { hi = mid }
+    }
+    (first,lo)
+}
+
+/// Discover edges breadth first. This accepts unordered input, handles a
+/// chain as deep as the whole table and never recurses through a cycle.
+priv fn topology(mut t:Table) -> str {
+    let n = row_count(t)
+    let queue:Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k = t.keys[i]
+        let p = parent_of(k)
+        if k.link != 0 && member_index(t.keys.view_of(),k.link) is .None { return "link" }
+        if p == 0 { queue.push(i) }
+        else if member_index(t.keys.view_of(),p) is .None { return "parent" }
+    }
+    let next = 0u64
+    while next < queue.len() {
+        let i = queue[next]
+        next += 1
+        let (first,end) = group(t.by_parent.view_of(),t.keys[i].handle.id)
+        for j in first..end {
+            let child = t.by_parent[j].1
+            let a = t.axes[i]
+            let b = t.axes[child]
+            let c = Basis {x:offset_axis(a,b.x),y:offset_axis(a,b.y),z:offset_axis(a,b.z)}
+            let p = rakt.motion.plus(t.live[i].world,offset_axis(a,t.live[child].local))
+            if !axis_ok(c.x) || !axis_ok(c.y) || !axis_ok(c.z) || !bounded(p) { return "transform" }
+            t.axes[child] = c
+            t.live[child].world = p
+            t.edges.push((i,child))
+            queue.push(child)
+        }
+    }
+    if queue.len() != n { return "cycle" }
+    ""
+}
+
+pub fn table(s:TableSnapshot) -> Result<Table,str> {
+    if s.format != 1 || s.level == 0 || s.epoch == 0 { return .Err("schema") }
+    let n = s.rows.len()
+    if n > MAX_ROWS { return .Err("capacity") }
+    let order:Vec<(u64,u64)> = Vec.with_capacity(n)
+    for i in 0..n { order.push((s.rows[i].key.handle.id,i)) }
+    order.sort()
+    let t = Table {level:s.level,epoch:s.epoch,tick:s.tick,
+        keys:Vec.with_capacity(n),shapes:Vec.with_capacity(n),axes:Vec.with_capacity(n),rates:Vec.with_capacity(n),proposed:[],
+        live:Vec.with_capacity(n),draft:[],by_parent:Vec.with_capacity(n),by_cell:Vec.with_capacity(n),edges:[]}
+    for i in 0..n {
+        let item = s.rows[order[i].1]
+        let k = item.key
+        if k.handle.id == 0 || i > 0 && order[i-1].0 == k.handle.id { return .Err("id") }
+        if k.handle.epoch != s.epoch || k.handle.serial == 0 { return .Err("handle") }
+        if rakt.cells.decode(k.cell) is .None { return .Err("cell") }
+        if k.rig is .Some(r) && (k.parent != 0 || r.target == 0 || !std.f64.is_finite(r.pitch) ||
+            !std.f64.is_finite(r.focal_px) || r.focal_px <= 0.0) { return .Err("rig") }
+        if item.changed > s.tick { return .Err("time") }
+        let a = shape(item.local) ?? return .Err("transform")
+        if !axis_ok(a.x) || !axis_ok(a.y) || !axis_ok(a.z) || !bounded(item.velocity) { return .Err("transform") }
+        t.keys.push(k)
+        t.shapes.push(.{rotation:item.local.rotation,scale:item.local.scale})
+        t.axes.push(a)
+        t.rates.push(item.velocity)
+        t.live.push(.{local:item.local.at,world:item.local.at,changed:item.changed})
+        t.by_parent.push((parent_of(k),i))
+        t.by_cell.push((k.cell,i))
+    }
+    t.by_parent.sort()
+    t.by_cell.sort()
+    let error = topology(mut t)
+    if !error.is_empty() { return .Err(move error) }
+    t.draft = t.live.clone()
+    t.proposed = t.rates.clone()
+    .Ok(move t)
+}
+
+/// A detached save or network image. Rebuild with table after validating
+/// game-specific identifiers. All derived indices and frames are recomputed.
+pub fn table_snapshot(t:Table) -> TableSnapshot {
+    let rows:Vec<Row> = Vec.with_capacity(row_count(t))
+    for i in 0..row_count(t) { rows.push(row(t,i)) }
+    .{level:t.level,epoch:t.epoch,tick:t.tick,rows:move rows}
+}
+
+/// Adopt the legacy loader's exact handles, prefab inheritance and links.
+/// No new fields are required in an existing level file.
+pub fn from_world(w:World) -> Result<Table,str> {
+    let s = TableSnapshot {level:w.level,epoch:w.epoch,tick:w.tick,rows:Vec.with_capacity(count(w))}
+    for e in w.entities {
+        let p = e.local
+        s.rows.push(.{key:.{handle:e.handle,components:e.components,parent:e.parent,link:e.link,
+            rig:e.rig,prefab:e.prefab,value:e.value},
+            local:.{at:rakt.spatial.v(p.x,p.y,p.z),rotation:rakt.motion.yaw(p.yaw),scale:rakt.motion.scale(ONE,p.scale)}})
+    }
+    table(s)
+}
+
+@derive(Copy)
+pub struct Filter {
+    pub required:u64 = 0
+    pub excluded:u64 = 0
+    pub parent:Option<u64> = .None
+    pub cell:Option<u64> = .None
+    /// Exclusive lower bound in the queried column's clock.
+    pub since:Option<u64> = .None
+}
+
+priv fn valid_filter(f:Filter,tick:u64) -> bool {
+    if f.since is .Some(k) && k > tick { return false }
+    if f.cell is .Some(k) && rakt.cells.decode(k) is .None { return false }
+    (f.required & f.excluded) == 0
+}
+
+priv fn selected(k:Member,changed:u64,f:Filter) -> bool {
+    if f.since is .Some(s) && changed <= s { return false }
+    if f.cell is .Some(c) && k.cell != c { return false }
+    if f.parent is .Some(p) && parent_of(k) != p { return false }
+    (k.components & f.required) == f.required && (k.components & f.excluded) == 0
+}
+
+priv fn subset(t:Table,f:Filter) -> (u64,u64) {
+    if f.cell is .Some(k) { return group(t.by_cell.view_of(),k) }
+    if f.parent is .Some(k) { return group(t.by_parent.view_of(),k) }
+    (0,row_count(t))
+}
+
+priv fn target(t:Table,f:Filter,i:u64) -> u64 {
+    if f.cell is .Some(_) { return t.by_cell[i].1 }
+    if f.parent is .Some(_) { return t.by_parent[i].1 }
+    i
+}
+
+pub fn select_rows(t:Table,f:Filter,mut out:Vec<Handle>) -> bool {
+    if !valid_filter(f,t.tick) { return false }
+    let (first,end) = subset(t,f)
+    out.clear()
+    for i in first..end {
+        let j = target(t,f,i)
+        if selected(t.keys[j],t.live[j].changed,f) { out.push(t.keys[j].handle) }
+    }
+    true
+}
+
+@derive(Copy)
+pub struct Work {
+    pub visited:u64
+    pub worker_allocations:u64
+    pub worker_copies:u64
+}
+
+/// Resources 0 and 1 are the read-only layout and current motion/rates.
+/// Use these declarations with rakt.crew.plan before a run.
+pub fn motion_job() -> rakt.crew.Job { .{reads:[0],writes:[1]} }
+
+priv fn stage_motion(keys:[Member],old:[Site],rates:[rakt.spatial.Point],mut draft:[Site],
+                     f:Filter,tick:u64,dt:f64) -> Option<Work> needs { std.tasks.Tasks } {
+    let all = f.required == 0 && f.excluded == 0 && f.since is .None && f.parent is .None && f.cell is .None
+    let valid = std.sync.Atomic.new(true)
+    let total = std.sync.Atomic.new(0u64)
+    let heaps = std.sync.Atomic.new(0u64)
+    let copies = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut draft,BLOCK) { block, part =>
+        let heap = std.perf.heap_allocs()
+        let copied = std.perf.buffer_copies()
+        let count = 0u64
+        for j in 0..part.len() {
+            let i = block*BLOCK+j
+            let q = old[i]
+            if !all && !selected(keys[i],q.changed,f) { part[j] = q; continue }
+            let p = rakt.motion.plus(q.local,rakt.motion.scale(rates[i],dt))
+            if !bounded(p) { valid.store(false,.Relaxed); break }
+            let moved = p.x != q.local.x || p.y != q.local.y || p.z != q.local.z
+            part[j] = .{local:p,world:p,changed:if moved { tick } else { q.changed }}
+            count += 1
+        }
+        let _ = total.fetch_add(count,.Relaxed)
+        let _ = heaps.fetch_add(std.perf.heap_allocs()-heap,.Relaxed)
+        let _ = copies.fetch_add(std.perf.buffer_copies()-copied,.Relaxed)
+    }
+    if !valid.load(.Relaxed) { return .None }
+    .Some(.{visited:total.load(.Relaxed),worker_allocations:heaps.load(.Relaxed),worker_copies:copies.load(.Relaxed)})
+}
+
+/// Integrate local translations on disjoint ranges. Resolve inherited
+/// movement in parent order even when a child did not match the filter.
+pub fn advance_rows(mut t:Table,f:Filter,seconds:f64) -> Option<Work> needs { std.tasks.Tasks } {
+    if !valid_filter(f,t.tick) || t.tick == std.u64.MAX || !(seconds > 0.0 && seconds <= 1.0) { return .None }
+    let next = t.tick+1
+    let done = stage_motion(t.keys.view_of(),t.live.view_of(),t.rates.view_of(),mut t.draft.view_of_mut(),f,next,seconds) ?? return .None
+    for edge in t.edges {
+        let i = edge.1
+        let p = rakt.motion.plus(t.draft[edge.0].world,offset_axis(t.axes[edge.0],t.draft[i].local))
+        if !bounded(p) { return .None }
+        let before = t.live[i].world
+        if p.x != before.x || p.y != before.y || p.z != before.z { t.draft[i].changed = next }
+        t.draft[i].world = p
+    }
+    std.mem.swap(mut t.live,mut t.draft)
+    t.tick = next
+    .Some(done)
+}
+
+@derive(Copy,std.Json)
+pub struct Rate { pub handle:Handle, pub velocity:rakt.spatial.Point }
+
+/// A game or a preceding field rule can steer any subset of rows. Accept
+/// strictly ascending IDs only, so a conflicting order is never ambiguous.
+/// Walk commands and rows once. Unmentioned entities keep moving as before.
+/// Changing velocity alone updates Row.changed. Repeating a stop generates
+/// no event while both local and world positions stay unchanged.
+pub fn steer_rows(mut t:Table,changes:[Rate],seconds:f64) -> Option<Work> needs { std.tasks.Tasks } {
+    if changes.is_empty() { return advance_rows(mut t,.{},seconds) }
+    if changes.len() > row_count(t) { return .None }
+    let k = 0u64
+    for i in 0..row_count(t) {
+        let rate = t.rates[i]
+        if k < changes.len() && changes[k].handle.id <= t.keys[i].handle.id {
+            if changes[k].handle != t.keys[i].handle || !bounded(changes[k].velocity) { return .None }
+            rate = changes[k].velocity
+            k += 1
+        }
+        t.proposed[i] = rate
+    }
+    if k != changes.len() { return .None }
+    std.mem.swap(mut t.rates,mut t.proposed)
+    let .Some(done) = advance_rows(mut t,.{},seconds) else {
+        std.mem.swap(mut t.rates,mut t.proposed)
+        return .None
+    }
+    // A stop command changes velocity even when it leaves position intact.
+    for i in 0..row_count(t) {
+        let a = t.rates[i]
+        let b = t.proposed[i]
+        if a.x != b.x || a.y != b.y || a.z != b.z { t.live[i].changed = t.tick }
+    }
+    .Some(done)
+}
+
+priv fn parcel() -> TableSnapshot {
+    .{level:3,epoch:7,rows:[
+        .{key:.{handle:.{id:30,epoch:7,serial:3},components:3,cell:15,parent:20},local:.{at:.{x:0.0,y:1.0,z:0.0}}},
+        .{key:.{handle:.{id:20,epoch:7,serial:2},components:2,cell:15,parent:10},
+          local:.{at:.{x:1.0,y:0.0,z:0.0},rotation:.{x:0.7071067811865476,w:0.7071067811865476}}},
+        .{key:.{handle:.{id:10,epoch:7,serial:1},components:1,cell:4},
+          local:.{at:.{x:1.0,y:1.0,z:1.0},scale:.{x:2.0,y:3.0,z:4.0}},
+          velocity:.{x:1.0,y:0.0,z:0.0}}]}
+}
+
+test "entity columns combine uneven scale and arbitrary rotation, then propagate changed parents" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let .Ok(t) = table(parcel()) else { assert false; return }
+        let hits:Vec<Handle> = []
+        assert select_rows(t,.{required:2,excluded:4,cell:.Some(15)},mut hits)
+        assert hits.len() == 2 && hits[0].id == 20 && hits[1].id == 30
+        let h = hits[1]
+        assert select_rows(t,.{required:2,excluded:1},mut hits) && hits.len() == 1 && hits[0].id == 20
+        let .Some(before) = world_frame(t,h) else { assert false; return }
+        assert rakt.motion.distance(before.at,rakt.spatial.v(3.0,1.0,5.0)) < 0.000001
+        assert rakt.motion.distance(before.y,rakt.spatial.v(0.0,0.0,4.0)) < 0.000001
+        assert select_rows(t,.{parent:.Some(20),since:.Some(0)},mut hits) && hits.is_empty()
+        assert advance_rows(mut t,.{required:1,excluded:2},0.25) is .Some(_)
+        assert select_rows(t,.{since:.Some(0)},mut hits) && hits.len() == 3
+        assert select_rows(t,.{parent:.Some(20),since:.Some(0)},mut hits) && hits.len() == 1 && hits[0] == h
+        let .Some(after) = world_frame(t,h) else { assert false; return }
+        assert after.at.x == 3.25 && after.at.y == before.at.y && after.at.z == before.at.z
+        assert !select_rows(t,.{required:2,excluded:2},mut hits)
+        assert !select_rows(t,.{since:.Some(2)},mut hits)
+        assert !select_rows(t,.{cell:.Some(std.u64.MAX)},mut hits)
+        assert row_at(t,std.u64.MAX) is .None
+        assert world_frame(t,.{id:h.id,epoch:8,serial:h.serial}) is .None
+        assert world_frame(t,.{id:h.id,epoch:h.epoch,serial:4}) is .None
+        let .Some(note) = row_event(t,h) else { assert false; return }
+        assert note.id == h.id && note.tick == 1 && note.kind == "place" && note.level == 3
+        assert advance_rows(mut t,.{required:8},0.25) is .Some(_)
+        assert row_event(t,h) is .None && select_rows(t,.{since:.Some(1)},mut hits) && hits.is_empty()
+    }
+}
+
+test "entity columns reject broken data, non finite numbers and silent handle truncation" {
+    let p = parcel()
+    p.rows[2].key.parent = 30
+    assert table(p) is .Err("cycle")
+    p.rows[2].key.parent = 100
+    assert table(p) is .Err("parent")
+    p.rows[2].key.parent = 0
+    p.rows[0].key.handle.id = 20
+    assert table(p) is .Err("id")
+    p.rows[0].key.handle.id = 4294967316
+    let .Ok(t) = table(p) else { assert false; return }
+    let .Some(q) = row_at(t,2) else { assert false; return }
+    assert q.key.handle.id == 4294967316 && world_frame(t,q.key.handle) is .Some(_)
+    p.rows[0].key.handle.epoch = 1
+    assert table(p) is .Err("handle")
+    p.rows[0].key.handle.epoch = 7
+    p.rows[0].local.scale.x = 0.0
+    assert table(p) is .Err("transform")
+    p.rows[0].local.scale.x = 1.0
+    p.rows[0].local.rotation.w = 0.0
+    assert table(p) is .Err("transform")
+    p.rows[0].local.rotation.w = 1.0
+    p.rows[1].velocity.z = std.f64.from_bits(0x7ff8000000000000)
+    assert table(p) is .Err("transform")
+    p.rows[1].velocity.z = 0.0
+    p.rows[1].changed = 1
+    assert table(p) is .Err("time")
+    p.rows[1].changed = 0
+    p.format = 2
+    assert table(p) is .Err("schema")
+}
+
+test "entity columns roll back even when only the final child leaves the supported world" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let p = parcel()
+        p.rows[0].velocity.z = 1000000000.0
+        let .Ok(t) = table(p) else { assert false; return }
+        let held = std.json.encode(table_snapshot(t))
+        assert advance_rows(mut t,.{},1.0) is .None
+        assert advance_rows(mut t,.{},std.f64.from_bits(0x7ff0000000000000)) is .None
+        assert advance_rows(mut t,.{},0.0) is .None
+        assert held == std.json.encode(table_snapshot(t))
+        assert advance_rows(mut t,.{parent:.Some(0)},0.25) is .Some(_)
+        let now = table_snapshot(t)
+        assert now.tick == 1 && now.rows[0].local.at.x == 1.25 && now.rows[2].local.at.z == 0.0
+        let copy = std.json.decode<TableSnapshot>(std.json.encode(now)) ?? { assert false; return }
+        let .Ok(peer) = table(copy) else { assert false; return }
+        assert std.json.encode(table_snapshot(peer)) == std.json.encode(now)
+        assert advance_rows(mut t,.{},0.1) is .Some(_) && advance_rows(mut peer,.{},0.1) is .Some(_)
+        assert std.json.encode(table_snapshot(peer)) == std.json.encode(table_snapshot(t))
+    }
+}
+
+test "entity columns adopt the original level, including a follow camera and fresh handles" {
+    let w = World {}
+    assert load(mut w,std.json.encode(test_level())).is_empty()
+    let .Ok(t) = from_world(w) else { assert false; return }
+    for h in query(w,0) {
+        let .Some(e) = read(w,h) else { assert false; return }
+        let .Some(f) = world_frame(t,h) else { assert false; return }
+        assert rakt.motion.distance(f.at,rakt.spatial.v(e.pose.x,e.pose.y,e.pose.z)) < 0.000001
+    }
+    let image = table_snapshot(t)
+    assert image.rows[1].key.value == 9 && image.rows[0].key.rig is .Some(_)
+    assert transition(mut w,test_level()).is_empty()
+    let .Some(h) = handle(w,2) else { assert false; return }
+    assert world_frame(t,h) is .None
+}
+
+test "entity columns guard capacity, empty selections, malformed references and the last tick" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let p = parcel()
+        p.rows[0].key.link = std.u64.MAX
+        assert table(p) is .Err("link")
+        p.rows[0].key.link = 0
+        p.rows[0].key.cell = 4611686018427387904
+        assert table(p) is .Err("cell")
+        p.rows[0].key.cell = 0
+        p.rows[0].key.rig = .Some(.{target:10})
+        assert table(p) is .Err("rig")
+        p.rows[0].key.rig = .None
+        p.tick = std.u64.MAX
+        let .Ok(t) = table(p) else { assert false; return }
+        assert advance_rows(mut t,.{},0.1) is .None
+        let .Ok(empty) = table(.{level:9,epoch:7,rows:[]}) else { assert false; return }
+        let .Some(stats) = advance_rows(mut empty,.{},0.1) else { assert false; return }
+        assert stats.visited == 0 && row_tick(empty) == 1 && row_count(empty) == 0
+        let hits:Vec<Handle> = []
+        assert select_rows(t,.{cell:.Some(4611686018427387903)},mut hits) && hits.is_empty()
+        assert select_rows(t,.{parent:.Some(std.u64.MAX)},mut hits) && hits.is_empty()
+        assert row_at(empty,0) is .None && row_handle(empty,10) is .None
+    }
+}
+
+test "entity columns reject an oversized table before sorting or building indices" {
+    let item = Row {key:.{handle:.{id:1,epoch:9,serial:1}}}
+    let image = TableSnapshot {level:1,epoch:9,rows:Vec.filled<Row>(MAX_ROWS+1,item)}
+    assert table(image) is .Err("capacity")
+}
+
+test "entity columns follow long parent chains in either declaration order" {
+    let n = 2049u64
+    let p = TableSnapshot {level:1,epoch:9,rows:Vec.with_capacity(n)}
+    for i in 0..n {
+        let id = std.u64.MAX-i
+        p.rows.push(.{key:.{handle:.{id:id,epoch:9,serial:i+1},parent:if i == 0 { 0 } else { id+1 }},
+            local:.{at:rakt.spatial.v(1.0,0.0,0.0)}})
+    }
+    let .Ok(t) = table(p) else { assert false; return }
+    let .Some(last) = position_at(t,0) else { assert false; return }
+    assert last.x == n.to_f64()
+    let q = table_snapshot(t)
+    let .Ok(copy) = table(q) else { assert false; return }
+    let .Some(again) = position_at(copy,0) else { assert false; return }
+    assert again.x == last.x
+    q.rows[n-1].key.parent = q.rows[0].key.handle.id
+    assert table(q) is .Err("cycle")
+}
+
+test "entity columns steer a subset and publish the new rates only with a successful tick" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let .Ok(t) = table(parcel()) else { assert false; return }
+        let .Some(a) = row_handle(t,10) else { assert false; return }
+        let .Some(b) = row_handle(t,30) else { assert false; return }
+        let drive = Rate {handle:a,velocity:rakt.spatial.v(0.0,2.0,0.0)}
+        let late = Rate {handle:b,velocity:rakt.spatial.v(0.0,0.0,1.0e9)}
+        let held = std.json.encode(table_snapshot(t))
+        assert steer_rows(mut t,[drive,late],1.0) is .None
+        assert steer_rows(mut t,[late,drive],0.25) is .None
+        assert steer_rows(mut t,[drive,drive],0.25) is .None
+        late.velocity.z = std.f64.NAN
+        assert steer_rows(mut t,[late],0.25) is .None
+        late.velocity.z = 0.0
+        late.handle.serial += 1
+        assert steer_rows(mut t,[late],0.25) is .None
+        assert held == std.json.encode(table_snapshot(t))
+        assert steer_rows(mut t,[drive],0.25) is .Some(_)
+        assert advance_rows(mut t,.{},0.25) is .Some(_)
+        let .Some(root) = row_at(t,0) else { assert false; return }
+        assert root.local.at.x == 1.0 && root.local.at.y == 2.0 && root.velocity.y == 2.0
+        assert steer_rows(mut t,[.{handle:a,velocity:ZERO}],0.25) is .Some(_)
+        let hits:Vec<Handle> = []
+        assert select_rows(t,.{since:.Some(2)},mut hits) && hits.len() == 1 && hits[0] == a
+        assert advance_rows(mut t,.{},0.5) is .Some(_)
+        assert select_rows(t,.{since:.Some(3)},mut hits) && hits.is_empty()
+    }
+}
+
+test "entity columns report one place event on stopping even when no position changes" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let .Ok(t) = table(parcel()) else { assert false; return }
+        let .Some(parent) = row_handle(t,10) else { assert false; return }
+        let .Some(child) = row_handle(t,20) else { assert false; return }
+        let .Some(before) = world_frame(t,parent) else { assert false; return }
+        assert row_event(t,parent) is .None
+        let stop = Rate {handle:parent,velocity:ZERO}
+        assert steer_rows(mut t,[stop],0.25) is .Some(_)
+        let .Some(after) = world_frame(t,parent) else { assert false; return }
+        let .Some(root) = row_at(t,0) else { assert false; return }
+        assert after.at.x == before.at.x && after.at.y == before.at.y && after.at.z == before.at.z
+        assert root.changed == 1 && root.velocity.x == 0.0
+        let .Some(note) = row_event(t,parent) else { assert false; return }
+        assert note.id == parent.id && note.level == 3 && note.tick == 1 && note.kind == "place"
+        let hits:Vec<Handle> = []
+        assert select_rows(t,.{since:.Some(0)},mut hits) && hits.len() == 1 && hits[0] == parent
+        assert row_event(t,child) is .None
+        assert steer_rows(mut t,[stop],0.0) is .None
+        assert row_tick(t) == 1 && row_event(t,parent) is .Some(_)
+        assert steer_rows(mut t,[stop],0.25) is .Some(_)
+        assert row_tick(t) == 2 && row_event(t,parent) is .None
+        assert select_rows(t,.{since:.Some(1)},mut hits) && hits.is_empty()
+        assert select_rows(t,.{since:.Some(0)},mut hits) && hits.len() == 1
+    }
+}
+
+test "entity columns preserve the old level boundary while the same handles grow beyond it" {
+    let game = Level {id:8,prefabs:[.{id:9,components:1}],instances:[]}
+    for i in 0u64..1024 { game.instances.push(.{id:i+1,prefab:9}) }
+    let w = World {}
+    assert transition(mut w,game).is_empty()
+    let .Ok(first) = from_world(w) else { assert false; return }
+    let .Some(old) = handle(w,1024) else { assert false; return }
+    game.instances.push(.{id:1025,prefab:9})
+    assert transition(mut w,game) == "capacity" && read(w,old) is .Some(_)
+    let image = table_snapshot(first)
+    image.rows.push(.{key:.{handle:.{id:1025,epoch:old.epoch,serial:1025},prefab:9,components:1}})
+    let .Ok(more) = table(image) else { assert false; return }
+    assert row_count(more) == 1025 && row_handle(more,1024) == .Some(old)
+}

@@ -1,5 +1,7 @@
 namespace rakt.checks
 
+priv const SURVEY_PNG_LIMIT:u64 = 4194304
+
 priv fn power_source(consumer:str) -> str needs { std.sys.Process,std.sys.Stdio } {
     let raw = output(consumer,"/usr/bin/pmset",["-g","batt"]) ?? ""
     if raw.starts_with("Now drawing from 'AC Power'") { return "ac" }
@@ -76,6 +78,10 @@ priv fn device_rows(v:std.json.Value) -> bool {
         let queued = i == 2 || i == 3 || i == 5
         let timing = obj(r,"interval")
         let p = num(timing,"p95_us")
+        let missed_30 = obj(r,"missed_30").as_u64() ?? return false
+        let missed_60 = obj(r,"missed_60").as_u64() ?? return false
+        if missed_30 > missed_60 || missed_60 >= n ||
+           obj(r,"skipped").as_u64() != .Some(0) || obj(r,"missing_gpu").as_u64() != .Some(0) { return false }
         if rakt.host.number(row,"order") != i || yes(row,"queued") != queued ||
            rakt.host.string(row,"gameplay") != game || num(row,"hits") == 0 ||
            !yes(r,"complete") || num(r,"frames") != n || num(r,"focused") != n ||
@@ -88,6 +94,69 @@ priv fn device_rows(v:std.json.Value) -> bool {
         if queued && p > 16666 { pass60 = false }
     }
     yes(v,"target_30") == pass30 && yes(v,"stretch_60") == pass60
+}
+
+/// Verify the recorded attempts after the trial has finished. Recompute the
+/// verdict with the same clock origin the standalone app used.
+priv fn device_attempts_match(raw:std.json.Value,summary:std.json.Value) -> bool {
+    let begin = obj(raw,"begin_us").as_u64() ?? return false
+    let expected = std.json.decode<rakt.trials.ResultSet>(summary.encode()) ?? return false
+    let attempts = obj(raw,"observations")
+    if attempts.len() != expected.frames { return false }
+    let rows = std.json.decode<Vec<rakt.trials.Observation>>(attempts.encode()) ?? return false
+    // The Prism camera, collision ray and landmark use this zero-based tick.
+    for i in 0..rows.len() { if rows[i].stamp.tick != i { return false } }
+    let actual = rakt.trials.analyze(rows.view_of(),begin,expected.peak_rss_bytes) ?? return false
+    actual.summary.complete && std.json.encode(actual.summary) == std.json.encode(expected) &&
+        std.json.encode(actual.timeline) == obj(raw,"display").encode()
+}
+
+/// Verify the collision sequence archived with the timing of this pass.
+priv fn device_gameplay_match(points:std.json.Value,frames:u64,row:std.json.Value) -> bool {
+    if frames < 600 || points.len() != frames { return false }
+    let lap = Vec.with_capacity<bool>(600)
+    let digest = std.hash.Blake3.new()
+    let hits:u64 = 0
+    for i in 0..frames {
+        let point = points.at(i) ?? return false
+        let hit = obj(point,"collision").as_bool() ?? return false
+        if i < 600 {
+            lap.push(hit)
+            if hit { hits += 1 }
+            digest.update(if hit { "1" } else { "0" })
+        } else if hit != lap[i%600] { return false }
+    }
+    hits > 0 && hits < 600 && obj(row,"hits").as_u64() == .Some(hits) &&
+        rakt.host.string(row,"gameplay") == std.enc.hex_32(digest.finish())
+}
+
+priv fn device_saved_pass_match(raw:std.json.Value,row:std.json.Value) -> bool {
+    let summary = obj(row,"result")
+    device_gameplay_match(obj(raw,"landmarks"),num(summary,"frames"),row) &&
+        device_attempts_match(raw,summary)
+}
+
+priv fn device_attempts_path(dir:str,runs:std.json.Value) -> bool needs { std.sys.Fs } {
+    for i in 0u64..6 {
+        let raw = std.sys.Fs.read_text("$dir/pass-$i.json") ?? return false
+        let row = runs.at(i) ?? return false
+        let digest = rakt.host.string(row,"pass_digest")
+        if digest.len() != 64 || std.enc.hex_32(std.hash.blake3(raw)) != digest { return false }
+        if !device_saved_pass_match(parse(raw),row) { return false }
+    }
+    true
+}
+
+priv fn device_archive_matches(dir:str,profile:std.json.Value) -> bool needs { std.sys.Fs } {
+    let poses = obj(profile,"pose_pngs")
+    if poses.len() != 12 { return false }
+    for i in 0u64..12 {
+        let hash = (poses.at(i) ?? .Null).as_str() ?? return false
+        if hash.len() != 64 { return false }
+        let image = std.sys.Fs.read_regular_bounded_nofollow("$dir/pose-$i.png",SURVEY_PNG_LIMIT) ?? return false
+        if std.enc.hex_32(std.hash.blake3(image.view_of())) != hash { return false }
+    }
+    device_attempts_path(dir,obj(profile,"runs"))
 }
 
 priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Fs } {
@@ -136,11 +205,12 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
         return
     }
     let copy = output(".","cp",["-R","$consumer/prism-results/survey",r.dir.clone()]) is .Some(_)
-    let ok = released && copy && device_rows(result) && manifest.power_start != "unknown" &&
-        manifest.power_start == manifest.power_end
+    let ok = released && copy && device_rows(result) &&
+        device_archive_matches("${r.dir}/survey",result) &&
+        manifest.power_start != "unknown" && manifest.power_start == manifest.power_end
     let data = "{\"manifest\":$meta,\"profile\":${result.encode()}}"
     if !ok {
-        report(mut r,title,"fail","Incomplete profile, changed power source or parity mismatch",data)
+        report(mut r,title,"fail","Incomplete profile, changed power source or inconsistent pass or parity evidence",data)
         return
     }
     let final_row = obj(obj(result,"runs").at(5) ?? .Null,"result")
@@ -154,4 +224,173 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
 
 test "a smoke test cannot substitute for measured paired trials" {
     assert !device_rows(parse(r#"{"ok":true,"parity":true,"complete":true,"target_30":true,"runs":[]}"#))
+}
+
+test "sustained profile refuses missing deadline counters" {
+    let rows = ""
+    for i in 0u64..6 {
+        let n:u64 = if i == 5 { 18001 } else { 600 }
+        let queued = i == 2 || i == 3 || i == 5
+        if i > 0 { rows.push(",") }
+        rows.push("{\"order\":$i,\"queued\":$queued,\"gameplay\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"hits\":320,\"result\":{\"complete\":true,\"frames\":$n,\"focused\":$n,\"peak_rss_bytes\":1024,\"first_display_us\":50,\"missed_30\":0,\"missed_60\":0,\"skipped\":0,\"missing_gpu\":0,\"input\":{\"count\":$n},\"gpu\":{\"count\":$n},\"interval\":{\"count\":${n-1},\"p50_us\":16600,\"p95_us\":16600,\"p99_us\":16600,\"peak_us\":16600},\"span_us\":300000000}}")
+    }
+    let raw = "{\"ok\":true,\"parity\":true,\"complete\":true,\"target_30\":true,\"stretch_60\":true,\"runs\":[$rows]}"
+    assert device_rows(parse(raw)) == true
+    assert device_rows(parse(raw.replace("\"missed_30\":0,",""))) == false
+    assert device_rows(parse(raw.replace("\"missed_60\":0,",""))) == false
+}
+
+test "sustained profile ties its summary to recorded frame attempts" {
+    let rows:Vec<rakt.trials.Observation> = []
+    for i in 0u64..5 {
+        let t = 1000+i*16000+(if i >= 2 { 24000u64 } else { 0 })
+        rows.push(.{stamp:.{frame:i+1,tick:i,input_us:.Some(t-500),presented_us:.Some(t),cut:i == 0},
+            focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
+    }
+    let trial = rakt.trials.analyze(rows.view_of(),100,.Some(1024)) ?? { assert false; return }
+    assert trial.summary.complete && trial.summary.missed_30 == 1 && trial.summary.missed_60 == 1
+    let summary = std.json.encode(trial.summary)
+    let timeline = std.json.encode(trial.timeline)
+    let before = std.json.encode(rows)
+    let log = "{\"observations\":$before,\"display\":$timeline,\"begin_us\":100}"
+    assert device_attempts_match(parse(log),parse(summary))
+    let wrong_count = summary.replace("\"missed_30\":1,","\"missed_30\":0,")
+    assert !device_attempts_match(parse(log),parse(wrong_count))
+    assert !device_attempts_match(parse(log.replace("\"begin_us\":100","\"begin_us\":101")),parse(summary))
+    rows[2].stamp.presented_us = .None
+    let lost = std.json.encode(rows)
+    assert !device_attempts_match(parse("{\"observations\":$lost,\"display\":$timeline,\"begin_us\":100}"),parse(summary))
+    assert !device_attempts_match(parse("{\"observations\":$before,\"display\":[],\"begin_us\":100}"),parse(summary))
+}
+
+priv fn saved_gameplay_fixture() -> Option<(Vec<str>,u64,str)> {
+    // Match the crystal and ray of the standalone Prism trial.
+    let world = rakt.physics.World {}
+    if !rakt.physics.insert(mut world,[.{id:4,center:.{x:0.0,y:2.75,z:0.0},half:.{x:0.72,y:1.18,z:0.72}}]) { return .None }
+    let landmarks:Vec<str> = []
+    let digest = std.hash.Blake3.new()
+    let count:u64 = 0
+    for i in 0u64..601 {
+        let x = 1.5*std.f64.sin((i%600).to_f64()*0.010471975512)
+        let ray = rakt.physics.ray(world,.{x:x,y:2.75,z:-4.0},.{x:0.0,y:0.0,z:8.0},.{})
+        let hit = ray.hit is .Some(_)
+        if i < 600 {
+            if hit { count += 1 }
+            digest.update(if hit { "1" } else { "0" })
+        }
+        landmarks.push("{\"collision\":$hit}")
+    }
+    .Some((move landmarks,count,std.enc.hex_32(digest.finish())))
+}
+
+priv fn saved_tick_fixture(landmarks:Vec<str>,count:u64,gameplay:str,first_lap_offset:u64,next_lap_offset:u64) -> Option<bool> {
+    let attempts:Vec<rakt.trials.Observation> = []
+    for i in 0..landmarks.len() {
+        let time = 1000+i*16600
+        attempts.push(.{stamp:.{frame:i+1,tick:i,input_us:.Some(time-500),presented_us:.Some(time),cut:i == 0},
+            focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
+    }
+    let authored = rakt.trials.analyze(attempts.view_of(),100,.Some(1024)) ?? return .None
+    for i in 0..attempts.len() {
+        attempts[i].stamp.tick = i+(if i < 600 { first_lap_offset } else { next_lap_offset })
+    }
+    // Recompute display rows so the timing validator sees a consistent
+    // archive even when the attempt ticks disagree with the route.
+    let trial = rakt.trials.analyze(attempts.view_of(),100,.Some(1024)) ?? return .None
+    let summary = std.json.encode(authored.summary)
+    if std.json.encode(trial.summary) != summary { return .None }
+    let published = parse("{\"hits\":$count,\"gameplay\":\"$gameplay\",\"result\":$summary}")
+    let flags = std.text.join(landmarks,",")
+    let display = std.json.encode(trial.timeline)
+    let observations = std.json.encode(attempts)
+    let raw = parse("{\"observations\":$observations,\"display\":$display,\"landmarks\":[$flags],\"begin_us\":100}")
+    .Some(device_saved_pass_match(raw,published))
+}
+
+test "sustained gameplay matches the saved collision sequence" {
+    let .Some((landmarks,count,gameplay)) = saved_gameplay_fixture() else { assert false; return }
+    let row = parse("{\"hits\":$count,\"gameplay\":\"$gameplay\"}")
+    let saved = parse("[${std.text.join(landmarks,",")}]")
+    assert device_gameplay_match(saved,601,row)
+    assert saved_tick_fixture(landmarks,count,gameplay,0,0) == .Some(true)
+    assert !device_gameplay_match(.Null,601,row)
+    assert !device_gameplay_match(saved,601,parse("{\"hits\":${count+1},\"gameplay\":\"$gameplay\"}"))
+    assert !device_gameplay_match(saved,601,parse("{\"hits\":$count,\"gameplay\":\"incorrect\"}"))
+    landmarks[600] = "{}"
+    assert !device_gameplay_match(parse("[${std.text.join(landmarks,",")}]"),601,row)
+    landmarks[600] = "{\"collision\":false}"
+    assert !device_gameplay_match(parse("[${std.text.join(landmarks,",")}]"),601,row)
+}
+
+test "sustained profile refuses attempt ticks shifted by a lap" {
+    let .Some((landmarks,count,gameplay)) = saved_gameplay_fixture() else { assert false; return }
+    assert saved_tick_fixture(landmarks,count,gameplay,600,600) == .Some(false)
+}
+
+test "sustained profile refuses a skipped tick at the lap boundary" {
+    let .Some((landmarks,count,gameplay)) = saved_gameplay_fixture() else { assert false; return }
+    assert saved_tick_fixture(landmarks,count,gameplay,0,1) == .Some(false)
+}
+
+test "sustained profile requires archived passes and parity PNGs to match the capture" {
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.SystemStdio } {
+        std.sys.Fs.make_dir_all("out") ?? { assert false; return }
+        let dir = output(".","mktemp",["-d","out/survey-poses.XXXXXX"]) ?? { assert false; return }
+        defer { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+        let .Some((landmarks,count,gameplay)) = saved_gameplay_fixture() else { assert false; return }
+        let rows:Vec<str> = []
+        for pass in 0u64..6 {
+            let frames:u64 = if pass == 5 { 18001 } else { 600 }
+            let attempts = Vec.with_capacity<rakt.trials.Observation>(frames)
+            let collision = Vec.with_capacity<str>(frames)
+            for i in 0..frames {
+                let time = 1000+i*16667
+                attempts.push(.{stamp:.{frame:i+1,tick:i,input_us:.Some(time-500),presented_us:.Some(time),cut:i == 0},
+                    focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
+                let point = landmarks[i%600]
+                collision.push(if pass == 5 && i == 602 { point.replace("}",",\"depth_m\":17.5}") } else { point.clone() })
+            }
+            let trial = rakt.trials.analyze(attempts.view_of(),100,.Some(1024)) ?? { assert false; return }
+            let queued = pass == 2 || pass == 3 || pass == 5
+            let flags = std.text.join(collision,",")
+            let raw = "{\"observations\":${std.json.encode(attempts)},\"display\":${std.json.encode(trial.timeline)},\"landmarks\":[$flags],\"begin_us\":100}"
+            let receipt = std.enc.hex_32(std.hash.blake3(raw))
+            rows.push("{\"order\":$pass,\"queued\":$queued,\"hits\":$count,\"gameplay\":\"$gameplay\",\"pass_digest\":\"$receipt\",\"result\":${std.json.encode(trial.summary)}}")
+            std.sys.Fs.write_atomic("$dir/pass-$pass.json",raw) ?? { assert false; return }
+        }
+        let names = ["cells-autumn","cells-winter","contact-and-reflections","courier-delayed","decals","digging",
+            "entity-snow","fog-and-clouds","history-reference","lamps","lookout","signal-night-0"]
+        let hashes:Vec<str> = []
+        for i in 0..names.len() {
+            let image = std.sys.Fs.read_regular_bounded_nofollow("docs/evidence/${names[i]}.png",SURVEY_PNG_LIMIT) ?? { assert false; return }
+            hashes.push(std.enc.hex_32(std.hash.blake3(image.view_of())))
+            std.sys.Fs.write_atomic("$dir/pose-$i.png",image.view_of()) ?? { assert false; return }
+        }
+        let profile = parse("{\"ok\":true,\"parity\":true,\"complete\":true,\"target_30\":true,\"stretch_60\":false,\"runs\":[${std.text.join(rows,",")}],\"pose_pngs\":${std.json.encode(hashes)}}")
+        assert device_rows(profile)
+        let good = device_archive_matches(dir,profile)
+        let pass = "$dir/pass-5.json"
+        let authored = std.sys.Fs.read_text(pass) ?? { assert false; return }
+        let changed = authored.replace("\"depth_m\":17.5","\"depth_m\":18.5")
+        assert changed != authored
+        std.sys.Fs.write_atomic(pass,changed) ?? { assert false; return }
+        let changed_pass = device_archive_matches(dir,profile)
+        std.sys.Fs.write_atomic(pass,authored) ?? { assert false; return }
+        let incomplete = parse(profile.encode().replace("\"pass_digest\":","\"unused_digest\":"))
+        let missing_receipt = device_archive_matches(dir,incomplete)
+        assert "$good,$changed_pass,$missing_receipt" == "true,false,false"
+        let last = "$dir/pose-11.png"
+        let captured = std.sys.Fs.read_regular_bounded_nofollow(last,SURVEY_PNG_LIMIT) ?? { assert false; return }
+        std.sys.Fs.remove(last) ?? { assert false; return }
+        let missing = device_archive_matches(dir,profile)
+        let _ = output(".","ln",["-s","../../docs/evidence/signal-night-0.png",last.clone()]) ?? { assert false; return }
+        let linked = device_archive_matches(dir,profile)
+        std.sys.Fs.remove(last) ?? { assert false; return }
+        std.sys.Fs.write_atomic(last,captured.view_of()[0..captured.len()-1]) ?? { assert false; return }
+        let truncated = device_archive_matches(dir,profile)
+        let other = std.sys.Fs.read_regular_bounded_nofollow("$dir/pose-0.png",SURVEY_PNG_LIMIT) ?? { assert false; return }
+        std.sys.Fs.write_atomic(last,other.view_of()) ?? { assert false; return }
+        let substituted = device_archive_matches(dir,profile)
+        assert "$good,$missing,$linked,$truncated,$substituted" == "true,false,false,false,false"
+    }
 }

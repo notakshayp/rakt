@@ -30,6 +30,12 @@ Game fonts often hold only the letters a game needs. Keep the font's layout tabl
 | Put a screen in the world | `Sign`, with `meet` for drawing and for pointing |
 | Check colors | `contrast`. Text needs at least 4.5. |
 
+The text field's capacity and cursor positions use Unicode scalar values.
+When a commit or draft would exceed capacity, the field accepts the longest
+prefix of complete graphemes that fits. If the first grapheme cannot fit,
+an existing selection stays in place. An empty composition update removes
+the active draft.
+
 ## Check it
 
 The **Menus in four languages** row in the [shared suite](benchmarks.md) completes a menu with 18 key presses, a name typed through an input method and a settings page. In an exported SDK:
@@ -53,6 +59,23 @@ blood run menucheck.main --release
 Every screen here is laid out again each frame. Keep a `Screen` while its text stays the same to save most of this time. Times are from one core of a shared Linux x86-64 virtual machine.
 
 During development, 18,037 texts in the three scripts matched HarfBuzz glyph for glyph and place for place, with the full Noto Sans fonts. 24,000 mixed orderings matched an independent implementation of Unicode's direction rules. The engine's own tests keep a few HarfBuzz results.
+
+### Text field capacity
+
+Run from the repository root with Blood 0.0.19.
+
+```sh
+blood test -k 'text field' --engine native --release
+```
+
+With these tests on the previous engine revision, a commit of `xe\u{301}`
+to a field containing `a` with two free scalar slots produced `axe`. A woman
+astronaut emoji replacing `XY` in `aXYz` produced a woman followed by a dangling
+joiner. [Baseline 5a92cb2](https://github.com/notakshayp/rakt/commit/5a92cb2ad6523cf1bd3d2029471794a0613e41f5)
+
+The first commit produces `ax` and the second keeps `aXYz`.
+The tests also check an accent that fits exactly, the draft cursor and cancellation.
+This is a portable text-field check. [Issue #46](https://github.com/notakshayp/rakt/issues/46)
 
 ## Limits
 
