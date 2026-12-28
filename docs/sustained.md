@@ -6,7 +6,9 @@ This trial measures a foreground 720p Metal window running [Prism](../examples/c
 
 Use Blood 0.0.19, a graphical session and one dedicated machine. Close other workloads and keep power, display settings and focus steady. Run only one timed scene on the machine. From a committed checkout, use `blood run rakt.bench -- --sustain` for automatic launch or `blood run rakt.bench -- --sustain-desktop` to open the signed Journey bundle when prompted. Allow at least six minutes. The launch deadline is 20 minutes. Escape cancels the game.
 
-This mode exports a clean copy and runs only the profile. Normal CI exercises the analysis tests and marks device execution skipped. A mismatched machine rejects an explicit request. An exclusive directory under `out/benchmarks` prevents two copies of this trial in the same checkout. That lock cannot detect another worktree or unrelated applications. If interrupted, confirm the app and benchmark have ended before removing a stale empty `presentation.lock` directory.
+This mode exports a clean copy and runs only the profile. Normal CI exercises the analysis tests and marks device execution skipped. A mismatched machine rejects an explicit request. Before building Journey, the runner acquires an exclusive directory in the macOS user's system temporary directory. Both launch modes share it across checkouts. Coordinate other applications and accounts separately. After an interruption, confirm Journey and the benchmark have ended before removing a stale empty lock with `rmdir "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)/rakt-sustained-presentation.lock"`.
+
+Run `blood test --engine native --release -k 'sustained profile shares its lock between checkouts'` to verify contention without opening a window. The test creates two separate working directories, acquires from the first, rejects an acquisition from the second, then releases and retries successfully. On macOS it also resolves the actual lock location from both directories and checks that it is the same. The former checkout-relative lock allowed both attempts. [Issue #76](https://github.com/notakshayp/rakt/issues/76)
 
 ## Protocol
 
