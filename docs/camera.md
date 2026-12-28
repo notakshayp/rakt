@@ -52,3 +52,106 @@ Errors are root mean squares of displayed green, from 0 to 1, over four frames. 
 ## Limits
 
 The blur is a CPU reference and too slow for play. The Metal version, its GPU time and the link to the [look graph](looks.md) are not done. Thin objects that move fast blur less evenly than on film, and nothing outside the picture can blur into it. For exact results in exported video, use [film export](film.md).
+
+## Keep the camera clear of walls
+
+Use [`rakt.camera.boom`](../engine/camera_boom.blood) after the physics update. Give it the shoulder pivot, the desired eye, the lens clearance radius in metres and an outward travel limit per simulation tick. The sphere sweeps the line from the pivot to the desired eye. A wall pulls the eye in immediately and leaves one millimetre of backoff. When room opens up the eye moves outward at the requested rate. The result includes the resolved eye, distance and first blocker on the desired line. Pass the returned distance on the next tick, or pass `.None` after a deliberate camera cut.
+
+Use the physics filter and ignored body ID to pass through the player's collider. Choose a radius that covers the camera's near plane. Invalid coordinates or settings and an obstructed pivot return `.None`. Choose a different pivot or viewing mode in that case. Aim and project from the returned eye with the game's own camera. This query uses the supplied world snapshot and the physics shape rules, including one-sided meshes. Orientation, interpolation across moving pivots, and blending between camera rigs are separate.
+
+After [exporting the SDK](physics.md#run-the-independent-lab), run:
+
+```sh
+blood run prism.shoulder_boom --release
+```
+
+The fixture moves a shoulder alongside a wall for 18,000 fixed ticks, the equivalent of five minutes at 60 Hz. A trigger and an excluded layer lie on the centre line. The baseline checks the centre ray at each shoulder pose. The ray passes, but a separate point-to-box distance check finds the lens sphere inside the wall. The swept sphere clears all the checked poses. The test repeats the route and compares the exact eye, arm length and blocker at each tick.
+
+| Measured CPU result | Observed |
+| --- | ---: |
+| Clipped poses with a centre ray | 4,560 |
+| Clipped poses with a swept sphere | 0 |
+| Boom distance at the grazing pose with a 3 m target | 1,349 mm |
+| Largest outward recovery step | 80 mm |
+| Returns to full distance | 60 |
+| Identical replay poses | 18,000 |
+
+The **Shoulder camera** row in the [shared suite](benchmarks.md) reports the same checks. Route time includes preparing the test world, comparing collision against the wall and saving the pose trace. Live frame time and rig blending require separate checks.
+
+## Blend between gameplay cameras
+
+Sample [`rakt.camera.blend`](../engine/camera_blend.blood) from the simulation clock. Pass the fixed starting and destination cameras, the elapsed ticks and the duration. The first and final samples return the original cameras. Use `.Smooth` to ease in and out, or `.Linear` for evenly spaced samples. Yaw takes the shortest arc across the wrap. At an exact endpoint the stored yaw can return to a different turn while the heading stays continuous. Use wrapped angular differences to measure the turn between samples. Eye position, pitch, focal length and near distance interpolate. Use the last sampled pose as the start if the destination changes during a transition.
+
+```blood
+let camera = rakt.camera.blend(from,to,elapsed,duration,.Smooth) ?? return .None
+let desired = rakt.physics.V {x:camera.eye.x,y:camera.eye.y,z:camera.eye.z}
+let arm = rakt.camera.boom(world,pivot,desired,settings,previous_m) ?? return .None
+camera.eye = rakt.spatial.v(arm.eye.x,arm.eye.y,arm.eye.z)
+```
+
+For a shoulder view use the current pivot and physics snapshot. Carry the resolved arm distance to the next tick. The blend samples the desired view, and the boom can still pull the view in immediately when a wall newly obstructs it. Use a deliberate cut for a teleport. A blend refuses a zero duration, non-finite camera input or a nonpositive focal distance or near plane. It does not choose a camera, track a target or plan a path around level geometry.
+
+### Check five camera poses
+
+After [exporting the SDK](physics.md#run-the-independent-lab), run:
+
+```sh
+blood run prism.camera_blend --release -- --captures
+```
+
+Both controls use the same five authored poses and change the target pose at the same ticks. The smooth route interpolates each transition over 60 fixed ticks. The paired PNGs show the separate consumer's software raster at tick 15 of the first transition, before the blend reaches its destination.
+
+| Direct switch | Smooth blend |
+| --- | --- |
+| ![Direct switch already at the right-hand viewpoint](evidence/camera-cut-15.png) | ![A quarter of the way in time from the left-hand viewpoint](evidence/camera-blend-15.png) |
+
+The command writes these images to `prism-results/camera-blends/`. In the native Linux run:
+
+| Measurement | Direct switch | Smooth blend |
+| --- | ---: | ---: |
+| Largest clear-space eye step | 1,728 mm | 44 mm |
+| Largest yaw step | 504 mrad | 13 mrad |
+| Largest zoom step | 35 px | 0.875 px |
+| Exact keys in clear space | 5 | 5 |
+
+A separate 241-tick pass puts a wall behind the player. One pivot overlap and one sweep resolve each camera sample. The wall blocks all 241 desired views, the resolved lens clips zero times and its largest move is 30 mm. Replaying the wall pass matches all 241 poses bit for bit. The **Gameplay camera blend** row in the [shared suite](benchmarks.md) checks the same route. The images and timings are from the CPU fixture. Live player switching, rails, shake and editor controls are separate work.
+
+## Select a gameplay camera by priority
+
+Offer the eligible rigs on the simulation clock. Each rig has a nonzero stable ID, a signed priority and a desired pose. The director selects the highest priority and uses the lowest ID on a tie. Offer order can change each tick. The first winner is immediate. When it changes, including during an existing transition, the next blend starts from the outgoing pose at that same tick. The outgoing rig uses its current offer if still eligible, or its last valid offer if it was removed. The same winning ID can supply an updated desired pose without restarting the blend.
+
+```blood
+let director = rakt.camera.director(24,.Smooth) ?? return .None
+// In the fixed-tick update, carry the director to the next tick.
+let selected = rakt.camera.direct(mut director,eligible,tick) ?? return .None
+```
+
+A director accepts 1–32 poses per tick and rejects repeated IDs, invalid poses and a backwards clock. A rejected offer preserves the prior state. The scan does no physics work. For collision, pass the selected pose to the [swept shoulder boom](#keep-the-camera-clear-of-walls). Live game integration and editor preview remain open.
+
+### Check an interrupted selection
+
+Run the command below after [exporting the SDK](physics.md#run-the-independent-lab).
+
+```sh
+blood run prism.camera_priority --release -- --captures
+```
+
+Prism offers five rigs over 96 fixed ticks. From ticks 12 through 27 it reverses the order of two equal-priority rigs each tick. At tick 28 it changes the winner during the previous 24-tick blend. The direct-cut control takes the first rig on a tie. The director switches only on the four intended changes and continues from the outgoing sampled pose. These paired software captures show the same scene at the interruption tick.
+
+| Direct priority cut | Managed handoff |
+| --- | --- |
+| ![Direct cut at the new camera](evidence/camera-priority-cut-28.png) | ![Managed handoff at the outgoing pose](evidence/camera-priority-director-28.png) |
+
+The native Linux run measured a largest eye step of 1,728 mm with direct cuts and 99 mm with the director. The 15 tie flips fell to zero. All 96 selected IDs and poses matched bit for bit on replay. The command writes both PNGs to `prism-results/camera-priority/`. The **Gameplay camera priority** row runs the same CPU fixture without capture.
+
+### Hand off from a moving rig
+
+The same `prism.camera_priority` command also starts a linear blend toward a rail camera that moves 250 mm per tick. A third rig takes priority halfway through the blend at tick 6. The fixture compares that handoff with a control that keeps the outgoing rig selected through tick 6.
+
+| Eye position along the rail | Prior engine | Current engine |
+| --- | ---: | ---: |
+| Outgoing pose at tick 6 | 1,500 mm | 1,500 mm |
+| First pose after the switch | 1,375 mm | 1,500 mm |
+| Destination at tick 14 | −1,000 mm | −1,000 mm |
+
+To reproduce the first column, copy only `examples/consumer/prism/camera_priority.blood` from this revision into an SDK export of its parent and run `blood run prism.camera_priority --release`. The old run reports `ok: false` because it uses the outgoing rig's previous offer. The current run reports `ok: true`. These are deterministic CPU poses. This check does not measure live switching or wall clearance.

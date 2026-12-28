@@ -20,6 +20,14 @@ Run `blood run rakt.bench` from the repository root or `blood run prism.variants
 3. A successful warmup selects the fallback. Use `select_program` before each draw. A missing key or stale build returns slot zero and selects the fallback immediately. Log the requested key with the result. The selection path takes no shader source and never calls the compiler.
 4. Inspect `program_stats` for the installed build, active slot, entries, requests and misses. A replacement resets counters. An exact hit preserves them. A failed build leaves the old cache active. Only publish the new build to the game once warmup succeeds. Shut down the renderer to release all states.
 
+### Feed fallback requests into the next cook
+
+After a route, read `rakt.mac.program_misses` before changing the renderer. It keeps up to 64 distinct requested build, material and pass combinations in first-encounter order and counts repeat requests. Loading fallbacks are reported through `program_audit` as deferred. Successful selections perform the normal slot lookup. The log uses fixed storage and records only numeric IDs. `program_misses_dropped` counts fallback requests for keys that could not be retained after capacity was reached.
+
+Filter rows to the nonzero build you are cooking, then append their keys to the authored `Manifest.used` list and supply the corresponding catalog entries. The usual slot and source budgets still apply. Call `clear_program_misses` at a route boundary to collect fresh feedback. Lifetime counters in `program_audit` are independent of that reset.
+
+Run `blood run prism.variant_feedback` in the [standalone export](metal-consumer.md#check-assets-before-opening-metal). The cold selection control requests material 3 pass 2, material 8 pass 1, and material 3 pass 2 again at build 21. All three requests use slot zero. On the earlier build, `program_audit` reported three misses and only the last key, material 3 pass 2. The new rows report two attempts for material 3 pass 2 and one for material 8 pass 1. Both enter the next plan in that order, and the three selections allocate no heap memory. The fixture runs the production selection and planning paths without opening a device or measuring frame times.
+
 ## Device check
 
 Run `blood run rakt.bench -- --metal` on an Apple Silicon desktop. The [probe](../examples/consumer/prism/variants.blood) opens the fallback, times the first program build and then repeats the same request. Two laps compare the [inspection shader](../examples/consumer/prism/material.metal) against the shaded fallback. Each selected image must repeat, and all four fallback captures must exactly match the original. Invalid source replacement must preserve the active program. Changing the build must invalidate the previous key.
@@ -41,6 +49,16 @@ Run `blood run prism.archive_plan` in the [standalone export](metal-consumer.md#
 3. Join once `ready.is_set()` is true. Joining an unstarted job immediately can let the pool run it inline. The compiler rejects this with `variant_owner`. Consume the linear result exactly once with `finish_programs(mut g,move request,move prepared)`. Successful publication switches all states together. On a failed shader, the old cache and selection survive. To abandon a request, call `cancel_programs`, then collect and finish the worker anyway to release its states. A cancelled or superseded result returns `renderer_changed`.
 4. Use `select_program` as before. `program_audit` reports deferred requests during load, misses after publication and unexpected synchronous builds after the first indexed draw. `unexpected_programs` retains up to 64 attempts with build, key and sequence number. Selection performs no source lookup or compilation. See the [complete game loop](../examples/consumer/prism/program_route.blood).
 
+### Load a large catalog
+
+Run `blood run prism.variant_catalog --release` in the [standalone export](metal-consumer.md#check-assets-before-opening-metal). The route requests 64 programs from the end of a 65,536-entry catalog. It repeats the first key and requests one missing key. The planner retains 63 entries in first-use order and reserves slot zero for the over-budget and missing keys.
+
+```json
+{"ok":true,"catalog":65536,"retained":63,"first":65535,"last":65473,"stripped":65472,"missing":1,"over_budget":1}
+```
+
+Both warmup paths use `plan_catalog` to get the original source positions from the lookup that selected each key. The previous renderer repeated a linear search for each retained key after planning. On this fixture it compared 4,126,815 keys in those searches. The new path keeps the same 63 positions and removes those searches before dispatching the worker. This is CPU preparation for [#318](https://github.com/notakshayp/rakt/issues/318). Shader compilation and first-run frame intervals require a foreground device check.
+
 ### Identity and limits
 
 The [portable format](../engine/program_archive.blood) fingerprints the indexed ABI revision, fixed attachments, Metal device registry ID, system version hash, compiler ID, build ID, fallback source and ordered material/pass keys with exact source digests. The system version hash comes from Foundation. A stale, truncated or damaged entry is rejected before giving its data to Metal. A strict state lookup uses `MTLPipelineOptionFailOnBinaryArchiveMiss`. An incompatible driver archive causes a recorded rejection and a background build. The game supplies trusted shader sources on both runs.
@@ -48,6 +66,31 @@ The [portable format](../engine/program_archive.blood) fingerprints the indexed 
 Source and disk limits each accept up to 64 MiB. The source limit covers retained variants. The disk limit covers a single archive and the 128-byte BLAKE3 identity and checksum stamp. The writer checks the serialized size before replacing the entry and writes the stamp last. An oversize candidate is discarded. An interrupted write becomes a miss if the stamp no longer matches. Reserve separate space for temporary serialization, the fallback, concurrent old and new state sets, compiler scratch and opaque driver allocations. The 64-slot cap also bounds the number of resident states per set.
 
 Both manifests use the existing Objective-C runtime and Metal device functions. Added names are `registryID`, `NSProcessInfo`, `processInfo`, `operatingSystemVersionString`, `hash`, `NSURL`, `fileURLWithPath:`, `NSArray`, `arrayWithObject:`, `MTLBinaryArchiveDescriptor`, `setUrl:`, `newBinaryArchiveWithDescriptor:error:`, `addRenderPipelineFunctionsWithDescriptor:error:`, `serializeToURL:error:`, `setBinaryArchives:` and `newRenderPipelineStateWithDescriptor:options:reflection:error:`.
+
+## Package a compatible archive
+
+For [#318](https://github.com/notakshayp/rakt/issues/318), place `pipelines.bin` and `pipelines.id` from a matching target build in an immutable installed game asset directory. Pass that directory as `ProgramArchive.packaged_directory` when calling `begin_programs`. Leave it empty for local caching alone. Use a separate writable cache directory. The worker prefers a valid local archive, then checks the installed pair, then prepares the route from source. Both files must be regular, within the disk budget and match the existing target and content stamp. The packaged directory only supplies input. Treat its path and contents as part of the trusted game installation.
+
+If Metal opens a packaged archive but reports a strict pipeline miss, the worker builds that pipeline from source and leaves the installed pair untouched. The renderer continues selecting its fallback while the worker prepares the route. `finish_programs` publishes the complete set together. A failed preparation leaves the previous set available.
+
+From the [standalone export](metal-consumer.md#check-assets-before-opening-metal), run `blood run prism.archive_package --release -- package-demo`. The command creates a fresh temporary directory at the supplied path and reports its checks before removing it. The fixture uses the 889 exact bytes of Prism's [material shader](../examples/consumer/prism/material.metal) to exercise file selection and stamp validation. Expect `selected_bytes` to be 1,017 with the 128-byte stamp. A local pair takes precedence, an incomplete local pair uses the installed copy, and wrong identity, over-budget, truncated, linked and missing inputs are refused. The tool checks file handling without loading Metal.
+
+In the Linux native run the previous local-only lookup selected zero bytes with an empty cache. The packaged path selected 1,017 bytes for the same identity `1168d654580d2c3bf3cc2c01eb422d3ed0e5fa7d08199043e09d6277e4ab32a9` and left the installed pair byte-for-byte intact.
+
+To check strict device hits, first complete the `cold` stage below on the target device. In that same export, package the generated pair and launch the explicit probe mode.
+
+```sh
+mkdir -p Cache.app/Contents/Resources/program-archive
+cp prism-results/program-cache/pipelines.bin prism-results/program-cache/pipelines.id \
+    Cache.app/Contents/Resources/program-archive/
+printf '%s' packaged > Cache.app/Contents/Resources/program-profile.txt
+codesign --force --sign - Cache.app
+codesign --verify --strict Cache.app
+open -n -W Cache.app
+cat prism-results/program-packaged.json
+```
+
+On a matching target the probe starts with an empty writable cache and expects `packaged_archive: true`, two strict pipeline hits, zero pipeline builds and images matching the cold route. It still compiles two shader libraries from source on the worker. The receipt binds the recorded Metal device, OS, compiler, build and sources. The Linux check cannot establish compatibility across machines, driver hits or first-launch frame intervals.
 
 ## Two process comparison
 

@@ -53,7 +53,7 @@ priv fn game_shader(scene:str, args:Vec<str>) -> str needs { std.sys.Fs } {
     } else { "" }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let args = std.os.args()
     let command = args.get(0) ?? "help"
     let arg = args.get(1) ?? ""
@@ -110,8 +110,8 @@ priv fn invalid_project() -> u8 needs { std.sys.Stdio } {
 }
 
 /// Portable entry. Nothing in this call graph opens a window.
-pub fn headless() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+pub fn headless() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess } {
         cli(std.os.args(),false)
     }
 }
@@ -120,9 +120,21 @@ priv fn doctor(gpu:str) -> u8 needs { std.sys.Stdio } {
     return emit("{\"ok\":true,\"engine\":\"0.0.1\",\"built_with\":\"Blood 0.0.19\",\"hz\":60,\"renderer\":\"cpu\",\"gpu\":\"$gpu\",\"sdk\":\"unprobed\",\"network\":false}")
 }
 
+priv fn crash_checkpoint(file:str,folder:str) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    let raw = read(file,rakt.host.CRASH_WINDOW_BYTES)
+    let t = std.json.decode<rakt.courtyard.GateWindow>(raw) ?? return invalid("Missing or malformed gate window")
+    match rakt.host.publish_gate_crash(folder,t) {
+        .Ok(r) => { return emit("{\"ok\":true,\"generation\":${r.generation},\"tick\":${t.expected.tick}}") }
+        .Err(reason) => { return emit("{\"ok\":false,\"error\":${std.json.encode(reason)}}") }
+    }
+}
+
 priv fn crash_window(args:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    if args.len() == 4 && args[1] == "checkpoint" && !args[2].is_empty() && !args[3].is_empty() {
+        return crash_checkpoint(args[2],args[3])
+    }
     if args.len() != 3 || args[2].is_empty() {
-        return invalid("Expected crash-window demo FILE or crash-window replay FILE")
+        return invalid("Expected crash-window demo FILE, replay FILE, checkpoint FILE DIR or recover DIR")
     }
     if args[1] == "demo" {
         let t = rakt.courtyard.gate_window_demo() ?? return invalid("Could not record gate window")
@@ -135,18 +147,56 @@ priv fn crash_window(args:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
         }
         return emit("{\"ok\":true,\"checkpoint_tick\":${t.checkpoint.tick},\"inputs\":${t.inputs.len()},\"bytes\":${raw.len()}}")
     }
+    if args[1] == "recover" {
+        match rakt.host.recover_gate_crash(args[2]) {
+            .Ok(r) => { return emit("{\"ok\":true,\"generation\":${r.generation},\"recovery\":${std.json.encode(r.recovery)},\"checkpoint_tick\":${r.checkpoint_tick},\"verified_inputs\":${r.verified_inputs},\"state\":${std.json.encode(r.state)}}") }
+            .Err(reason) => { return emit("{\"ok\":false,\"error\":${std.json.encode(reason)}}") }
+        }
+    }
     if args[1] == "replay" {
-        let raw = read(args[2],65536)
+        let raw = read(args[2],rakt.host.CRASH_WINDOW_BYTES)
         let t = std.json.decode<rakt.courtyard.GateWindow>(raw) ?? return invalid("Missing or malformed gate window")
         match rakt.courtyard.verify_gate_window(t) {
             .Ok(s) => { return emit("{\"ok\":true,\"checkpoint_tick\":${t.checkpoint.tick},\"verified_inputs\":${t.inputs.len()},\"state\":${std.json.encode(s)}}") }
             .Err(reason) => { return emit("{\"ok\":false,\"error\":${std.json.encode(reason)}}") }
         }
     }
-    invalid("Expected crash-window demo FILE or crash-window replay FILE")
+    invalid("Expected crash-window demo FILE, replay FILE, checkpoint FILE DIR or recover DIR")
 }
 
-priv fn cli(args: Vec<str>, native: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn scenario_crash_folder(args:Vec<str>) -> Result<Option<str>,str> {
+    let folder:Option<str> = .None
+    if !args.contains("--crash-store") { return .Ok(.None) }
+    for i in 3..args.len() {
+        if args[i] != "--crash-store" { continue }
+        let arg = args.get(i+1) ?? ""
+        if folder is .Some(_) || arg.is_empty() || arg.starts_with("--") {
+            return .Err("Expected scenario run gate or broken with --crash-store DIR")
+        }
+        folder = .Some(arg.clone())
+    }
+    .Ok(move folder)
+}
+
+priv fn run_scenario(name:str,spec:rakt.host.Scenario,write_tape:bool,worker:Option<rakt.courtyard.Wiring>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    let tape = rakt.host.record(.{})
+    let report = if worker is .Some(wiring) {
+        if !rakt.host.start_gate_receipts_for(wiring) { return 3 }
+        rakt.host.play_observed(spec,mut tape,|input| rakt.host.send_gate_receipt(input))
+    } else { rakt.host.play(spec,mut tape) }
+    let recorded = !write_tape || try {
+        std.sys.Fs.make_dir_all("out")?
+        std.sys.Fs.write_atomic("out/$name.rkt",std.json.encode(tape))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !recorded {
+        if worker is .Some(_) { let _ = emit("\n$report") }
+        return 3
+    }
+    if worker is .Some(_) { emit("\n$report") } else { emit(report) }
+}
+
+priv fn cli(args: Vec<str>, native: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let command = args.get(0) ?? "help"
     let arg = args.get(1) ?? ""
     if command == "demo" { return emit(rakt.host.demo(arg)) }
@@ -231,7 +281,7 @@ priv fn cli(args: Vec<str>, native: bool) -> u8 needs { std.sys.Fs, std.sys.Stdi
     }
     if command == "capabilities" || command == "help" || command == "--help" {
         let windowed = if native { r#""metal --json","play [signal]","play NAME [--cpu]","watch [FILE] [--cpu]","mcp --project ROOT --visible","# } else { "" }
-        return emit("{\"schema\":1,\"commands\":[$windowed\"demo bounce|contacts\",\"audio FILE\",\"trace FILE [FRAME]\",\"profile FILE [QUERY]\",\"timeline FILE\",\"pace FILE HZ MAX_MISSES [WINDOW_FRAMES]\",\"photo FILE TICK X Y [--hd|--pinhole]\",\"capture FILE TICK [--film] [--hd] | [--pass ids|depth|albedo|normals|shadow]\",\"doctor\",\"scenario run NAME\",\"replay FILE --verify\",\"crash-window demo|replay FILE\",\"mcp --project ROOT\",\"session --json\",\"policy\"],\"tools\":${rakt.host.catalogue()}}")
+        return emit("{\"schema\":1,\"commands\":[$windowed\"demo bounce|contacts\",\"audio FILE\",\"trace FILE [FRAME]\",\"profile FILE [QUERY]\",\"timeline FILE\",\"pace FILE HZ MAX_MISSES [WINDOW_FRAMES]\",\"photo FILE TICK X Y [--hd|--pinhole]\",\"capture FILE TICK [--film] [--hd] | [--pass ids|depth|albedo|normals|shadow]\",\"doctor\",\"scenario run NAME\",\"scenario run gate --crash-store DIR\",\"scenario run broken --crash-store DIR\",\"replay FILE --verify\",\"crash-window demo|replay FILE\",\"crash-window checkpoint FILE DIR\",\"crash-window recover DIR\",\"mcp --project ROOT\",\"session --json\",\"policy\"],\"tools\":${rakt.host.catalogue()}}")
     }
     if command == "mcp" || command == "session" {
         if command == "mcp" {
@@ -241,8 +291,26 @@ priv fn cli(args: Vec<str>, native: bool) -> u8 needs { std.sys.Fs, std.sys.Stdi
         rakt.host.serve_with_traces(command == "session",recordings(root)) ?? return 3
         return 0
     }
+    if command == "__gate-worker" {
+        let broken = arg == "--broken"
+        let name = if broken { "broken" } else { "gate" }
+        let record_index:u64 = if broken { 2 } else { 1 }
+        let record = (args.get(record_index) ?? "") == "--record"
+        if args.len() != record_index+(if record { 1 } else { 0 }) { return 2 }
+        let spec = std.json.decode<rakt.host.Scenario>(read("fixtures/$name.json",32768)) ?? return 2
+        if spec.scene != name { return 2 }
+        let wiring = rakt.courtyard.wiring(name) ?? return 2
+        return run_scenario(name,spec,record,.Some(wiring))
+    }
     if command == "scenario" && arg == "run" {
         let name = args.get(2) ?? ""
+        let configured = scenario_crash_folder(args)
+        if configured is .Err(reason) { return invalid(reason) }
+        let .Ok(crash) = configured else { return 2 }
+        let wiring = rakt.courtyard.wiring(name)
+        if crash is .Some(_) && wiring is .None {
+            return invalid("Crash capture is supported for the gate and broken scenarios")
+        }
         if name == "signal" {
             if args.contains("--record") { return invalid("Use scenario run signal --json to inspect the fixed course") }
             return emit("{${rakt.signal.inspect_fields()}}")
@@ -250,13 +318,14 @@ priv fn cli(args: Vec<str>, native: bool) -> u8 needs { std.sys.Fs, std.sys.Stdi
         if !rakt.host.valid_scene(name) && name != "panorama" { return invalid("Expected signal, ember, gate, broken, bell, panorama or silent") }
         let file = "fixtures/$name.json"
         let spec = std.json.decode<rakt.host.Scenario>(read(file,32768)) ?? return invalid("Missing or malformed $file")
-        let tape = rakt.host.record(.{})
-        let report = rakt.host.play(spec,mut tape)
-        if args.contains("--record") {
-            std.sys.Fs.make_dir_all("out") ?? return 3
-            std.sys.Fs.write_atomic("out/$name.rkt",std.json.encode(tape)) ?? return 3
+        if crash is .Some(folder) {
+            if spec.scene != name { return invalid("Expected a matching Gate scenario fixture") }
+            let route = wiring ?? return invalid("Expected a Gate scenario")
+            let watched = rakt.host.supervise_gate_for(folder,args.contains("--record"),route)
+            std.sys.Stdio.write_out("${watched.report}\n") ?? return 3
+            return watched.code
         }
-        return emit(report)
+        return run_scenario(name,spec,args.contains("--record"),.None)
     }
     if command == "replay" && args.contains("--verify") {
         let tape = std.json.decode<rakt.host.Tape>(read(arg,1048576)) ?? return invalid("Missing or malformed recording $arg")

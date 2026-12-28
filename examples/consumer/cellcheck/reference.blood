@@ -1,0 +1,186 @@
+namespace cellcheck
+
+/// Intentionally exhaustive control for this route. It uses integer metres,
+/// two axial sweeps and the known east overhang of ordinal zero. No calls to
+/// the selector, its neighbour code or its overlap test.
+@derive(Copy)
+priv struct Sweep { home:u64, lead:u64, direction:i64, vertical:bool }
+
+priv fn scan(p:rakt.partition.Player) -> Sweep {
+    let x = p.x.to_i64()
+    let z = p.z.to_i64()
+    let xx = x+(p.vx*p.lead_s).to_i64()
+    let zz = z+(p.vz*p.lead_s).to_i64()
+    let lead = if xx<0 || zz<0 || xx>=METRES.to_i64() || zz>=METRES.to_i64() { CELLS }
+        else { (zz/100*80+xx/100).to_u64() }
+    .{home:(z/100*80+x/100).to_u64(),lead:lead,direction:if p.vz<0.0 { -1 } else { 1 },vertical:p.id==2}
+}
+
+priv fn priority(a:Sweep,id:u64,flags:u64) -> u64 {
+    if a.home==id { return 5 }
+    if a.lead==id { return 4 }
+    let dx = (id%80).to_i64()-(a.home%80).to_i64()
+    let dz = (id/80).to_i64()-(a.home/80).to_i64()
+    if dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1 {
+        if (if a.vertical { dz } else { dx }) == a.direction { return 3 }
+        return 1
+    }
+    if (flags&STORY)!=0 && a.home%20==0 && id==(a.home+401)%CELLS { return 2 }
+    0
+}
+
+priv fn reason(rank:u64) -> rakt.partition.Why {
+    if rank==5 { .Here } else if rank==4 { .Predicted } else if rank==3 { .Facing }
+    else if rank==2 { .Linked } else { .Nearby }
+}
+
+priv struct Oracle {
+    loaded:Vec<bool>
+    ranks:Vec<u64>
+    visited:Vec<bool>
+    walked:Vec<bool>
+    flown:Vec<bool>
+    hash:std.hash.Blake3
+    checks:u64 = 0
+    crossings:u64 = 0
+    links:u64 = 0
+    visible:u64 = 0
+    modes:u64 = 0
+    left:bool = false
+    returned:bool = false
+}
+
+priv fn oracle() -> Oracle {
+    .{loaded:Vec.filled<bool>(CELLS,false),ranks:Vec.filled<u64>(CELLS,0),visited:Vec.filled<bool>(CELLS,false),
+        walked:Vec.filled<bool>(80,false),flown:Vec.filled<bool>(80,false),hash:std.hash.Blake3.new()}
+}
+
+/// All persistent reference, queue and sample allocations. The hash
+/// carries its own state in Oracle. These bytes belong to the verifier.
+priv fn control_bytes() -> u64 {
+    std.mem.size_of<Oracle>()+CELLS*std.mem.size_of<u64>()+(2*CELLS+160)*std.mem.size_of<bool>()+
+        2*std.mem.size_of<Vec<Due>>()+16*std.mem.size_of<Due>()+
+        std.mem.size_of<Vec<u64>>()+FRAMES*std.mem.size_of<u64>()
+}
+
+priv fn remember(mut o:Oracle,c:rakt.partition.Choice) {
+    let k = match c.why {
+        .Here => 5u8
+        .Predicted => 4u8
+        .Facing => 3u8
+        .Linked => 2u8
+        .Nearby => 1u8
+        .Across => 0u8
+    }
+    o.hash.update([c.cell.to_u8(),(c.cell>>8).to_u8(),c.via.to_u8(),(c.via>>8).to_u8(),
+        c.player.to_u8(),k,if c.ready { 1u8 } else { 0u8 }])
+}
+
+priv fn ready(o:Oracle,id:u64) -> bool {
+    o.ranks[id]>0 && o.loaded[id] && (id%80==0 || o.loaded[id-1])
+}
+
+priv fn wanted(o:Oracle,id:u64) -> bool {
+    o.ranks[id]>0 || (id%80<79 && o.ranks[id+1]>0)
+}
+
+/// Check every field and stable ordinal in every requested page, including
+/// the *absence* of unready, disabled, removed and non-crossing things.
+priv fn inspect(w:rakt.partition.World,mut o:Oracle,id:u64,t:u64,bits:u64) -> bool {
+    if rakt.partition.count(w,id)!=size(id) { return false }
+    let local = ready(o,id)
+    let east = id%80<79 && ready(o,id+1)
+    for j in 0..size(id) {
+        o.checks += 1
+        let item = rakt.partition.thing(w,id,j)
+        if !local && !(east && j==0) {
+            if item is .Some(_) { return false }
+            continue
+        }
+        let expected = tree(id,j)
+        let changed = t>=20 && id==HOME
+        if changed && j==0 { expected.value = 777 }
+        if (expected.layers & bits) != expected.layers || (changed && j==1) {
+            if item is .Some(_) { return false }
+        } else {
+            if item != .Some(expected) { return false }
+            o.visible += 1
+            if !local { o.crossings += 1 }
+        }
+    }
+    true
+}
+
+priv fn check(w:rakt.partition.World,mut o:Oracle,t:u64) -> bool {
+    let a = scan(walker(t))
+    let b = scan(pilot(t))
+    let bits = season(t)
+    o.modes |= 1u64<<bits.to_u8()
+    o.walked[a.home%80] = true
+    o.flown[b.home/80] = true
+    let direct = 0u64
+    for id in 0..CELLS {
+        let rank = std.num.max(priority(a,id,bits),priority(b,id,bits))
+        o.ranks[id] = rank
+        if rank>0 { direct += 1 }
+        o.visited[id] = false
+    }
+    let owners = 0u64
+    for id in 0..CELLS {
+        if wanted(o,id) { owners += 1 } else {
+            o.loaded[id] = false
+            if rakt.partition.thing(w,id,0) is .Some(_) { return false }
+        }
+        if rakt.partition.active(w,id) != ready(o,id) { return false }
+    }
+    if direct!=rakt.partition.selected(w).len() || owners!=rakt.partition.owners(w).len() { return false }
+    let last = 6u64
+    let previous = 0u64
+    let at = 0u64
+    for c in rakt.partition.selected(w) {
+        let id = c.cell
+        if id>=CELLS || o.ranks[id]==0 { return false }
+        let k = o.ranks[id]
+        let first = priority(a,id,bits)==k
+        if k>last || (k==last && id<=previous) || c.why!=reason(k) || c.ready!=ready(o,id) ||
+           c.player!=(if first { 1u64 } else { 2u64 }) || c.via!=(if first { a.home } else { b.home }) { return false }
+        if k==2 { o.links += 1 }
+        let p = tile(id)
+        if (bits&NIGHT)==0 { p.lamp = 0; p.sound = 0 }
+        let parts = rakt.partition.resources(w,id)
+        if c.ready { if parts != .Some(p) { return false } } else if parts is .Some(_) { return false }
+        last = k
+        previous = id
+        remember(mut o,c)
+        for offset in 0u64..2 {
+            if offset==1 && id%80==0 { continue }
+            let owner = id-offset
+            if o.visited[owner] { continue }
+            if at>=owners { return false }
+            let got = rakt.partition.owners(w)[at]
+            let expected = rakt.partition.Choice {cell:owner,player:c.player,ready:o.loaded[owner],
+                via:if offset==0 { c.via } else { id },why:if offset==0 { c.why } else { .Across }}
+            if got!=expected || !inspect(w,mut o,owner,t,bits) { return false }
+            o.visited[owner] = true
+            remember(mut o,got)
+            at += 1
+        }
+    }
+    if at!=owners { return false }
+    if t==20 && !edited(w) { return false }
+    if t>200 && t<4000 && !wanted(o,HOME) && !o.loaded[HOME] { o.left = true }
+    if t>=4000 && o.left && edited(w) { o.returned = true }
+    for p in [walker(t),pilot(t)] {
+        let floor = tile(scan(p).home).floor_mm
+        if rakt.partition.ground(w,p.x,p.z)!=.Some(floor) { return false }
+    }
+    o.hash.update([bits.to_u8(),direct.to_u8(),owners.to_u8(),o.visible.to_u8(),(o.visible>>8).to_u8(),
+        (o.visible>>16).to_u8(),o.crossings.to_u8(),(o.crossings>>8).to_u8()])
+    true
+}
+
+priv fn traversed(seen:[bool]) -> u64 {
+    let count = 0u64
+    for bit in seen { if bit { count += 1 } }
+    count
+}

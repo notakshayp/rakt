@@ -83,6 +83,14 @@ The signed Depot app verified the original red square, patched green square and 
 
 For [#179](https://github.com/notakshayp/rakt/issues/179), run `blood run rakt.bench -- --depot` from a clean committed checkout with Blood 0.0.19 on a graphical Apple Silicon Mac. Keep other benchmarks idle. After the CPU release checks, the runner signs and launches Depot in 20 fresh processes, one at a time. Odd launches start with the original install and even launches start with the patch. Both versions must pass both pixel checks on every launch. The ordinary `--metal` and `--desktop` suites still run Depot once, original first.
 
-Find **Release on Metal** in `out/benchmarks/report.json`. Its `data.rows` hold the order and original and patched timings. Each total runs from opening the install through the second readback and pixel check. The six stages cover file reads, asset decoding, renderer setup, upload, first readback and moved readback. The nested setup times cover device, queue, shader library, pipeline and depth state. Setup also includes Cocoa pool creation and shader identification. These are elapsed CPU nanoseconds including waits. They exclude process launch and teardown.
+Find **Release on Metal** in `out/benchmarks/report.json`. Its `data.rows` hold the trial number, order, and original and patched timings. The runner signs each launch with its expected position from 1 through 20. A receipt with a missing or wrong position fails before the summary is calculated, even if its order and timings are otherwise valid. Each total runs from opening the install through the second readback and pixel check. The six stages cover file reads, asset decoding, renderer setup, upload, first readback and moved readback. The nested setup times cover device, queue, shader library, pipeline and depth state. Setup also includes Cocoa pool creation and shader identification. These are elapsed CPU nanoseconds including waits. They exclude process launch and teardown.
 
-The four groups in `data.summary` each contain ten totals. Cold means first in a new process and warm means second with a new renderer in that process. OS and driver caches remain untouched. At ten samples nearest-rank p95 equals the worst time. The repeated trial still needs a named Mac run. The portable test checks grouping and invalid samples only. The cause of the earlier delay remains open.
+The four groups in `data.summary` each contain ten totals. Cold means first in a new process and warm means second with a new renderer in that process. OS and driver caches remain untouched. At ten samples nearest-rank p95 equals the worst time. The repeated trial still needs a named Mac run. The cause of the earlier delay remains open.
+
+The portable check reuses the receipt from trial 1 in position 3. Both positions are original-first. With just the test fixture copied onto the baseline, the assertion fails because the summarizer accepts all 20 rows. The fixed summarizer rejects the reused receipt and still accepts a complete series. The ordinary single-launch receipt has the same fields as before.
+
+```sh
+blood test --engine native --release -k 'Depot rejects a receipt reused'
+```
+
+The portable fixture checks the receipt positions. It supplies no device timings.

@@ -1,0 +1,167 @@
+namespace rakt.camera
+
+/// Offer only the rigs that are eligible at this game tick.
+@derive(Copy)
+pub struct Rig {
+    pub id:u64
+    pub priority:i64
+    pub pose:rakt.spatial.Camera
+}
+
+@derive(Copy)
+priv struct Handoff {
+    from:rakt.spatial.Camera
+    started:u64
+}
+
+@derive(Copy)
+priv struct CameraTrack {
+    target:Rig
+    tick:u64
+    handoff:Option<Handoff> = .None
+}
+
+pub struct Director {
+    duration:u64
+    curve:BlendCurve
+    track:Option<CameraTrack> = .None
+}
+
+@derive(Copy)
+pub struct DirectedCamera {
+    pub rig:u64
+    pub pose:rakt.spatial.Camera
+}
+
+pub const MAX_RIGS:u64 = 32
+
+/// The first winner is immediate. Later switches blend over duration ticks.
+pub fn director(duration:u64,curve:BlendCurve) -> Option<Director> {
+    if duration == 0 { return .None }
+    .Some(.{duration:duration,curve:curve})
+}
+
+priv fn priority_winner(rigs:[Rig]) -> Option<Rig> {
+    if rigs.is_empty() || rigs.len() > MAX_RIGS { return .None }
+    let winner = rigs[0]
+    for i in 0..rigs.len() {
+        let rig = rigs[i]
+        if rig.id == 0 || !valid_camera(rig.pose) { return .None }
+        for j in 0..i {
+            if rigs[j].id == rig.id { return .None }
+        }
+        if rig.priority > winner.priority || (rig.priority == winner.priority && rig.id < winner.id) {
+            winner = rig
+        }
+    }
+    .Some(winner)
+}
+
+priv fn directed_pose(track:CameraTrack,tick:u64,duration:u64,curve:BlendCurve) -> Option<rakt.spatial.Camera> {
+    if track.handoff is .Some(handoff) {
+        return blend(handoff.from,track.target.pose,tick-handoff.started,duration,curve)
+    }
+    .Some(track.target.pose)
+}
+
+/// Pick the highest priority, breaking ties by the lowest stable ID.
+/// An interruption uses the outgoing rig at this tick, including its current
+/// offer when available. A removed rig uses its last valid offer.
+/// Invalid offers and backwards clocks leave the last valid track intact.
+pub fn direct(mut d:Director,rigs:[Rig],tick:u64) -> Option<DirectedCamera> {
+    let target = priority_winner(rigs) ?? return .None
+    let track = CameraTrack {target:target,tick:tick}
+    if d.track is .Some(previous) {
+        if tick < previous.tick { return .None }
+        if target.id == previous.target.id {
+            track.handoff = previous.handoff
+        } else {
+            let outgoing = previous
+            for rig in rigs {
+                if rig.id == outgoing.target.id {
+                    outgoing.target = rig
+                    break
+                }
+            }
+            let from = directed_pose(outgoing,tick,d.duration,d.curve) ?? return .None
+            track.handoff = .Some(.{from:from,started:tick})
+        }
+    }
+    let pose = directed_pose(track,tick,d.duration,d.curve) ?? return .None
+    d.track = .Some(track)
+    .Some(.{rig:target.id,pose:pose})
+}
+
+priv fn test_rig(id:u64,priority:i64,x:f64) -> Rig {
+    .{id:id,priority:priority,pose:.{eye:rakt.spatial.v(x,0.0,0.0)}}
+}
+
+test "camera director breaks ties by stable rig ID and follows a moving winner" {
+    let .Some(d) = director(8,.Linear) else { assert false; return }
+    let a = test_rig(1,4,0.0)
+    let b = test_rig(2,4,8.0)
+    let .Some(first) = direct(mut d,[b,a],0) else { assert false; return }
+    assert first.rig == 1 && first.pose.eye.x == 0.0
+    a.pose.eye.x = 1.0
+    let .Some(moved) = direct(mut d,[a,b],1) else { assert false; return }
+    assert moved.rig == 1 && moved.pose.eye.x == 1.0
+    b.priority = 5
+    let .Some(start) = direct(mut d,[a,b],2) else { assert false; return }
+    let .Some(end) = direct(mut d,[b,a],10) else { assert false; return }
+    assert start.rig == 2 && start.pose.eye.x == 1.0 && end.pose.eye.x == 8.0
+}
+
+test "camera director samples the outgoing blend when interrupted across a tick gap" {
+    let .Some(d) = director(8,.Linear) else { assert false; return }
+    let a = test_rig(1,0,0.0)
+    let b = test_rig(2,1,8.0)
+    let c = test_rig(3,2,-4.0)
+    assert direct(mut d,[a],0) is .Some(_)
+    assert direct(mut d,[a,b],2) is .Some(_)
+    let .Some(handoff) = direct(mut d,[a,b,c],6) else { assert false; return }
+    assert handoff.rig == 3 && handoff.pose.eye.x == 4.0
+    let .Some(mid) = direct(mut d,[c,b,a],10) else { assert false; return }
+    assert mid.rig == 3 && mid.pose.eye.x == 0.0
+    let .Some(end) = direct(mut d,[b,c],14) else { assert false; return }
+    assert end.rig == 3 && end.pose.eye.x == -4.0
+}
+
+test "camera director refuses invalid offers without changing its transition clock" {
+    assert director(0,.Linear) is .None
+    let .Some(d) = director(8,.Linear) else { assert false; return }
+    let a = test_rig(1,0,0.0)
+    let b = test_rig(2,1,8.0)
+    assert direct(mut d,[a],0) is .Some(_)
+    assert direct(mut d,[a,b],2) is .Some(_)
+    assert direct(mut d,[a,b],1) is .None
+    assert direct(mut d,[],20) is .None
+    assert direct(mut d,[a,a],20) is .None
+    assert direct(mut d,[test_rig(0,0,0.0),b],20) is .None
+    assert direct(mut d,[test_rig(3,0,std.f64.from_bits(0x7ff0000000000000)),b],20) is .None
+    let extra:Vec<Rig> = []
+    for i in 1..MAX_RIGS+2 { extra.push(test_rig(i,0,0.0)) }
+    assert direct(mut d,extra.view_of(),20) is .None
+    let .Some(mid) = direct(mut d,[a,b],6) else { assert false; return }
+    assert mid.rig == 2 && mid.pose.eye.x == 4.0
+}
+
+test "camera director samples a moving outgoing rig before handing off" {
+    let .Some(d) = director(8,.Linear) else { assert false; return }
+    let .Some(removed) = director(8,.Linear) else { assert false; return }
+    let a = test_rig(1,0,0.0)
+    let b = test_rig(2,1,8.0)
+    let c = test_rig(3,2,-4.0)
+    assert direct(mut d,[a],0) is .Some(_)
+    assert direct(mut removed,[a],0) is .Some(_)
+    assert direct(mut d,[a,b],2) is .Some(_)
+    assert direct(mut removed,[a,b],2) is .Some(_)
+    b.pose.eye.x = 16.0
+    b.pose.focal_px = 880.0
+    let .Some(current) = direct(mut d,[c,a,b],6) else { assert false; return }
+    let .Some(last_known) = direct(mut removed,[a,c],6) else { assert false; return }
+    assert current.rig == 3 && current.pose.eye.x == 8.0
+    assert current.pose.focal_px == (a.pose.focal_px+b.pose.focal_px)*0.5
+    assert last_known.rig == 3 && last_known.pose.eye.x == 4.0
+    let .Some(end) = direct(mut d,[c],14) else { assert false; return }
+    assert end.rig == 3 && end.pose.eye.x == -4.0
+}

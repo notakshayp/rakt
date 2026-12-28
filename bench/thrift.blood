@@ -1,18 +1,81 @@
 namespace rakt.checks
 
+priv fn thrift_digest(s:str) -> bool {
+    if s.len() != 64 { return false }
+    for c in s.chars() {
+        let v:u32 = c
+        if !(v >= 48 && v <= 57) && !(v >= 97 && v <= 102) { return false }
+    }
+    true
+}
+
+// The off step saves CPU time in the test, but costs exactly as much
+// as either enabled step in the control. Check both complete histories.
+priv fn pressure_valid(d:std.json.Value) -> bool {
+    let a = obj(d,"contacts")
+    let b = obj(d,"flat")
+    let game = rakt.host.string(a,"gameplay")
+    yes(d,"ok") && yes(d,"model") && num(d,"ticks") == 360 && obj(d,"wrong").as_u64() == .Some(0) &&
+        obj(a,"changes").encode() == "[32,53,173,293]" && obj(a,"next_steps").encode() == "[4,0,4,8]" &&
+        num(a,"over") == 24 && obj(a,"at_floor").as_u64() == .Some(0) && num(a,"saved") == 36 &&
+        num(a,"hits") == 241 && num(a,"samples") == 1356 && thrift_digest(game) &&
+        obj(b,"changes").encode() == "[]" && obj(b,"next_steps").encode() == "[]" &&
+        num(b,"over") == 60 && num(b,"at_floor") == 58 && obj(b,"saved").as_u64() == .Some(0) &&
+        num(b,"hits") == 241 && num(b,"samples") == 2880 && rakt.host.string(b,"gameplay") == game
+}
+
+// Consume the reported total one entry at a time. Guard each subtraction
+// so even a forged unsigned length or cost cannot wrap and look affordable.
+priv fn thrift_ledger(q:std.json.Value) -> bool {
+    let labels = ["render scale","light probes","fog boxes across","shadow tiles a frame","lamps","contact shadow steps","hair strands","decals","moving faces"]
+    let amounts = obj(q,"amounts")
+    let items = obj(q,"ledger")
+    if items.len() != labels.len() || amounts.len() != labels.len() { return false }
+    let total = obj(q,"total")
+    let cpu = num(total,"cpu_us")
+    let gpu = num(total,"gpu_us")
+    let bytes = num(total,"bytes")
+    if cpu == 0 || gpu == 0 || bytes == 0 || bytes > num(q,"bytes") { return false }
+    for i in 0..labels.len() {
+        let line = items.at(i) ?? return false
+        let value = (amounts.at(i) ?? return false).as_f64() ?? return false
+        if rakt.host.string(line,"name") != labels[i] || !std.f64.is_finite(value) || value < 0.0 || amount(line,"amount") != value { return false }
+        let x = obj(line,"cpu_us").as_u64() ?? return false
+        let y = obj(line,"gpu_us").as_u64() ?? return false
+        let z = obj(line,"bytes").as_u64() ?? return false
+        if x > cpu || y > gpu || z > bytes || x > 1000000 || y > 1000000 { return false }
+        if value == 0.0 {
+            if labels[i] != "contact shadow steps" || x != 0 || y != 0 || z != 0 { return false }
+        } else if x == 0 || y == 0 || z == 0 { return false }
+        cpu -= x
+        gpu -= y
+        bytes -= z
+    }
+    cpu == 0 && gpu == 0 && bytes == 0
+}
+
 /// Four modelled machines must hold their frame rate for five minutes without
 /// swinging, climb where there is room, and leave the game untouched.
 priv fn thrift_valid(d:std.json.Value) -> bool {
     let rows = obj(d,"rows")
     let names = ["Fanless Air","Larger Mac","Desktop","Phone"]
     let rates = [30u64,60,60,30]
+    let processor = [9000u64,6000,6500,7000]
+    let graphics = [26000u64,14000,14500,22000]
+    let memory = [600000000u64,1500000000,3000000000,300000000]
     if !yes(d,"ok") || !yes(d,"repeat") || !yes(d,"same_game") || rows.len() != 4 { return false }
+    let state = rakt.host.string(rows.at(0) ?? return false,"state")
+    if !thrift_digest(state) { return false }
     for i in 0u64..4 {
         let q = rows.at(i) ?? return false
+        if num(q,"cpu_budget_us") != processor[i] || num(q,"gpu_budget_us") != graphics[i] || num(q,"bytes") != memory[i] || !thrift_ledger(q) { return false }
         let limit = 1000.0/rates[i].to_f64()
-        if rakt.host.string(q,"class") != names[i] || num(q,"hz") != rates[i] || num(q,"frames") != rates[i]*300 || rakt.host.string(q,"state").len() != 64 ||
-           !(amount(q,"p95_ms") > 0.0 && amount(q,"p95_ms") < limit) || !(amount(q,"last_minute_p95_ms") < limit) || rakt.host.number(q,"late")*100 > num(q,"frames") ||
-           rakt.host.number(q,"swings") > 1 || rakt.host.number(q,"changes") > 30 || num(q,"peak_bytes") == 0 || num(q,"peak_bytes") > num(q,"bytes") { return false }
+        let late = obj(q,"late").as_u64() ?? return false
+        let swings = obj(q,"swings").as_u64() ?? return false
+        let changes = obj(q,"changes").as_u64() ?? return false
+        if rakt.host.string(q,"class") != names[i] || num(q,"hz") != rates[i] || num(q,"frames") != rates[i]*300 || rakt.host.string(q,"state") != state ||
+           !(amount(q,"p95_ms") > 0.0 && amount(q,"p95_ms") < limit) || !(amount(q,"last_minute_p95_ms") > 0.0 && amount(q,"last_minute_p95_ms") < limit) ||
+           late >= num(q,"frames")/100 || swings > 1 || changes > 30 || num(q,"peak_bytes") == 0 || num(q,"peak_bytes") > num(q,"bytes") { return false }
     }
     let air = rows.at(0) ?? return false
     let desk = rows.at(2) ?? return false
@@ -20,6 +83,8 @@ priv fn thrift_valid(d:std.json.Value) -> bool {
 }
 
 priv fn thrift_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let pressure = parse(output(consumer,"blood",["run","thriftcheck.main","--release","--","--pressure"]) ?? "")
+    metric(mut r,"Contact shadow budget",pressure_valid(pressure),"Model · ${num(obj(pressure,"contacts"),"over")} over CPU budget versus ${num(obj(pressure,"flat"),"over")} of 360 ticks · same Valley ray results",pressure)
     let data = parse(output(consumer,"blood",["run","thriftcheck.main","--release"]) ?? "")
     let valid = thrift_valid(data)
     let image = std.sys.Fs.read("$consumer/prism-results/thrift/thrift.png") ?? { report(mut r,"Machine budgets","fail","No chart",data.encode()); return }
@@ -30,4 +95,60 @@ priv fn thrift_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.St
 
 test "machine budget claims need all four machines" {
     assert !thrift_valid(.Null) && !thrift_valid(parse("{\"ok\":true,\"repeat\":true,\"same_game\":true,\"rows\":[{},{},{},{}]}"))
+}
+
+test "machine pressure evidence must contain both traces and the same game" {
+    let good = r#"{"ok":true,"model":true,"ticks":360,"wrong":0,"contacts":{"changes":[32,53,173,293],"next_steps":[4,0,4,8],"over":24,"at_floor":0,"saved":36,"hits":241,"samples":1356,"gameplay":"adb972a8ed507dd4a1cc885e386668293722fa2c90fa804995547c9f7b41d4e1"},"flat":{"changes":[],"next_steps":[],"over":60,"at_floor":58,"saved":0,"hits":241,"samples":2880,"gameplay":"adb972a8ed507dd4a1cc885e386668293722fa2c90fa804995547c9f7b41d4e1"}}"#
+    assert pressure_valid(parse(good))
+    assert !pressure_valid(.Null) && !pressure_valid(parse(good.replace("wrong","missing")))
+    assert !pressure_valid(parse(good.replace("32,53","32,52")))
+    assert !pressure_valid(parse(good.replace("58","0")))
+    assert !pressure_valid(parse(good.replace("adb97","false")))
+    assert !pressure_valid(parse(good.replace("2880,\"gameplay\":\"adb97","2880,\"gameplay\":\"bdb97")))
+    assert !pressure_valid(parse(good.replace("2880","2881")))
+}
+
+priv fn thrift_sample(name:str,hz:u64,worth:u64,cpu:u64,gpu:u64,bytes:u64) -> str {
+    // The smallest real profile. Deliberately include a free off level.
+    let names = ["render scale","light probes","fog boxes across","shadow tiles a frame","lamps","contact shadow steps","hair strands","decals","moving faces"]
+    let amounts:Vec<f64> = [0.5f64,16.0,32.0,2.0,16.0,0.0,0.2,1000.0,4.0]
+    let processors = [200u64,150,100,250,150,0,250,40,300]
+    let graphics = [3200u64,350,300,500,500,0,400,150,250]
+    let storage = [40u64,4,2,40,1,0,6,1,20]
+    let parts:Vec<str> = []
+    for i in 0..names.len() {
+        parts.push("{\"name\":\"${names[i]}\",\"amount\":${amounts[i]},\"cpu_us\":${processors[i]},\"gpu_us\":${graphics[i]},\"bytes\":${storage[i]*1000000}}")
+    }
+    let costs = "\"cpu_budget_us\":$cpu,\"gpu_budget_us\":$gpu,\"bytes\":$bytes,\"peak_bytes\":114000000,\"total\":{\"cpu_us\":1440,\"gpu_us\":5650,\"bytes\":114000000}"
+    let plan = "\"amounts\":${std.json.encode(amounts)},\"ledger\":[${std.text.join(parts,",")}]"
+    "{\"class\":\"$name\",\"hz\":$hz,\"frames\":${hz*300},\"p95_ms\":12.0,\"last_minute_p95_ms\":13.0,\"late\":0,\"late_fixed\":6000,\"swings\":1,\"changes\":14,$costs,$plan,\"start_worth\":1,\"end_worth\":$worth,\"state\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}"
+}
+
+priv fn thrift_samples() -> str {
+    let rows:Vec<str> = [thrift_sample("Fanless Air",30,3,9000,26000,600000000),thrift_sample("Larger Mac",60,4,6000,14000,1500000000),
+        thrift_sample("Desktop",60,5,6500,14500,3000000000),thrift_sample("Phone",30,2,7000,22000,300000000)]
+    "{\"ok\":true,\"repeat\":true,\"same_game\":true,\"rows\":[${std.text.join(rows,",")}]}"
+}
+
+test "machine pressure four class results require matched state and bounded late ticks" {
+    let sample = thrift_samples()
+    assert thrift_valid(parse(sample))
+    assert !thrift_valid(parse(sample.replace("2,\"state\":\"01","2,\"state\":\"02")))
+    assert !thrift_valid(parse(sample.replace("\"late\":0","\"late\":18446744073709551615")))
+    assert !thrift_valid(parse(sample.replace("\"late\":0,","")))
+    assert !thrift_valid(parse(sample.replace("13.0","0.0")))
+}
+
+test "machine pressure requires the nine feature costs to add up" {
+    let sample = thrift_samples()
+    assert thrift_valid(parse(sample))
+    assert !thrift_valid(parse(sample.replace("ledger","absent")))
+    assert !thrift_valid(parse(sample.replace("1440","1439")))
+    assert !thrift_valid(parse(sample.replace("5650","5651")))
+    assert !thrift_valid(parse(sample.replace("\"bytes\":114000000","\"bytes\":114000001")))
+    assert !thrift_valid(parse(sample.replace("\"bytes\":40000000","\"bytes\":18446744073709551615")))
+    assert !thrift_valid(parse(sample.replace("hair strands","decals")))
+    assert !thrift_valid(parse(sample.replace("\"amount\":0.5","\"amount\":0.6")))
+    assert !thrift_valid(parse(sample.replace("\"cpu_us\":0,","")))
+    assert !thrift_valid(parse(sample.replace("26000","26001")))
 }
