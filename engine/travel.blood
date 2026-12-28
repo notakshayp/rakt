@@ -1,0 +1,122 @@
+namespace rakt.travel
+
+/// A bounded disk block for one level of a residency asset. Larger levels
+/// should be split into pages at cook time. Visit order need not match IDs.
+@derive(Copy)
+pub struct Block {
+    pub visit:u64
+    pub asset:u64
+    pub level:u64
+    pub file:u64
+    pub offset:u64
+    pub packed:u64
+    pub bytes:u64
+    pub check:u64
+    pub decoded:u64
+}
+pub struct Directory { pub version:u64, pub sizes:Vec<u64>, pub blocks:Vec<Block> }
+pub struct Packed { pub block:Block, pub data:Vec<u8> }
+pub const PAGE_BYTES:u64 = 1048576
+pub const MAX_INDEX:u64 = 40+64*8+4096*72
+
+priv fn checksum(bytes:[u8]) -> u64 { std.bytes.load_u64_le(std.hash.blake3(bytes),0) }
+
+priv fn safe(b:Block) -> bool {
+    b.asset != 0 && b.level < 16 && b.file < 64 && b.bytes > 0 && b.bytes <= PAGE_BYTES &&
+        b.packed > 0 && b.packed <= b.bytes && b.offset <= 9223372036854775807-b.packed &&
+        (b.packed != b.bytes || b.check == b.decoded)
+}
+
+/// Store a zlib stream only when it is smaller. A raw block can become the
+/// final payload just by transferring ownership of the file buffer.
+pub fn cook(raw:[u8],visit:u64,asset:u64,level:u64,file:u64,offset:u64) -> Option<Packed> {
+    if raw.is_empty() || raw.len() > PAGE_BYTES { return .None }
+    let data = std.compress.deflate.deflate_zlib_level(raw,1)
+    if data.len() >= raw.len() { data = raw.to_vec() }
+    let b = Block {visit:visit,asset:asset,level:level,file:file,offset:offset,
+        packed:data.len(),bytes:raw.len(),check:checksum(data.view_of()),decoded:checksum(raw)}
+    if !safe(b) { return .None }
+    .Some(.{block:b,data:move data})
+}
+
+/// Create a reference for the ordinary residency planner. The game still
+/// chooses the position and visible error of the level.
+pub fn level(b:Block,error_m:f64) -> Option<rakt.residency.Level> {
+    if !safe(b) || !(error_m >= 0.0 && error_m < 1.0e7) { return .None }
+    .Some(.{error_m:error_m,bytes:b.bytes,file:b.file,offset:b.offset,packed:b.packed,check:b.check})
+}
+
+/// No unchecked allocation from a file header. Reject any prefix, trailing
+/// bytes, checksum mismatch, extra output or incomplete stream.
+pub fn decode(b:Block,move packed:Vec<u8>) -> Option<Vec<u8>> {
+    if !safe(b) || packed.len() != b.packed || checksum(packed.view_of()) != b.check { return .None }
+    if b.packed == b.bytes { return .Some(move packed) }
+    let raw:Vec<u8> = Vec.with_capacity(b.bytes)
+    let result = std.compress.deflate.inflate_zlib_consumed_into(packed.view_of(),
+        .{max_out:b.bytes,max_blocks:4096,size_hint:b.bytes},mut raw) ?? return .None
+    if result.consumed != b.packed || result.written != b.bytes || raw.len() != b.bytes ||
+       raw.cap() != b.bytes || checksum(raw.view_of()) != b.decoded { return .None }
+    .Some(move raw)
+}
+
+priv fn valid(d:Directory) -> bool {
+    if d.version != 1 || d.sizes.is_empty() || d.sizes.len() > 64 ||
+       d.blocks.is_empty() || d.blocks.len() > 4096 { return false }
+    let keys:Vec<(u64,u64)> = Vec.with_capacity(d.blocks.len())
+    let file = 0u64
+    let offset = 0u64
+    for i in 0..d.blocks.len() {
+        let b = d.blocks[i]
+        if !safe(b) || b.file >= d.sizes.len() || (i > 0 && b.visit <= d.blocks[i-1].visit) { return false }
+        if b.file != file {
+            if b.file != file+1 || offset == 0 || offset != d.sizes[file] { return false }
+            file = b.file
+            offset = 0
+        }
+        if b.offset != offset { return false }
+        offset += b.packed
+        keys.push((b.asset,b.level))
+    }
+    if file+1 != d.sizes.len() || offset != d.sizes[file] { return false }
+    keys.sort_by(|a,b| if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) })
+    for i in 1..keys.len() { if keys[i].0 == keys[i-1].0 && keys[i].1 == keys[i-1].1 { return false } }
+    true
+}
+
+/// Little-endian v1 directory. Only numbered file slots are stored, never
+/// file paths. The game chooses trusted paths separately.
+pub fn manifest(d:Directory) -> Option<Vec<u8>> {
+    if !valid(d) { return .None }
+    let out = std.bytes.Bytes.with_capacity(40+8*d.sizes.len()+72*d.blocks.len())
+    out.push_str("RAKTLOAD")
+    for n in [d.version,d.sizes.len(),d.blocks.len()] { out.push_u64_le(n) }
+    for n in d.sizes { out.push_u64_le(n) }
+    for b in d.blocks {
+        for n in [b.visit,b.asset,b.level,b.file,b.offset,b.packed,b.bytes,b.check,b.decoded] { out.push_u64_le(n) }
+    }
+    let sum = checksum(out.view_of())
+    out.push_u64_le(sum)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn directory(raw:[u8]) -> Result<Directory,str> {
+    if raw.len() < 40 || raw.len() > MAX_INDEX || raw[0..8] != b"RAKTLOAD" { return .Err("header") }
+    let version = std.bytes.load_u64_le(raw,8)
+    let files = std.bytes.load_u64_le(raw,16)
+    let count = std.bytes.load_u64_le(raw,24)
+    if version != 1 || files == 0 || files > 64 || count == 0 || count > 4096 ||
+       raw.len() != 40+8*files+72*count { return .Err("size") }
+    if checksum(raw[0..raw.len()-8]) != std.bytes.load_u64_le(raw,raw.len()-8) { return .Err("checksum") }
+    let d = Directory {version:version,sizes:Vec.with_capacity(files),blocks:Vec.with_capacity(count)}
+    for i in 0..files { d.sizes.push(std.bytes.load_u64_le(raw,32+8*i)) }
+    for i in 0..count {
+        let p = 32+8*files+72*i
+        d.blocks.push(.{visit:std.bytes.load_u64_le(raw,p),asset:std.bytes.load_u64_le(raw,p+8),
+            level:std.bytes.load_u64_le(raw,p+16),file:std.bytes.load_u64_le(raw,p+24),
+            offset:std.bytes.load_u64_le(raw,p+32),packed:std.bytes.load_u64_le(raw,p+40),
+            bytes:std.bytes.load_u64_le(raw,p+48),check:std.bytes.load_u64_le(raw,p+56),
+            decoded:std.bytes.load_u64_le(raw,p+64)})
+    }
+    if !valid(d) { return .Err("layout") }
+    .Ok(move d)
+}
