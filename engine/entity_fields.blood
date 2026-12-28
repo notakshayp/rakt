@@ -18,7 +18,8 @@ pub struct Sample<T> { pub value:T, pub changed:u64 = 0 }
 
 @derive(std.Json)
 pub struct FieldSnapshot<T> {
-    pub format:u64 = 1
+    pub format:u64 = 2
+    pub table_tick:u64
     pub level:u64
     pub epoch:u64
     pub resource:u64
@@ -48,7 +49,7 @@ priv fn bound(t:Table,level:u64,epoch:u64,handles:[Handle]) -> bool {
 }
 
 pub fn restore_field<T:Field + std.Copy + std.Storable>(t:Table,s:FieldSnapshot<T>) -> Option<Column<T>> {
-    if s.format != 1 || s.resource < 2 || s.samples.len() != row_count(t) ||
+    if s.format != 2 || s.table_tick != t.tick || s.resource < 2 || s.samples.len() != row_count(t) ||
        !bound(t,s.level,s.epoch,s.handles.view_of()) { return .None }
     for a in s.samples {
         if !a.value.valid_field() || a.changed > s.revision { return .None }
@@ -57,8 +58,12 @@ pub fn restore_field<T:Field + std.Copy + std.Storable>(t:Table,s:FieldSnapshot<
         live:s.samples.clone(),draft:s.samples.clone()})
 }
 
-pub fn field_snapshot<T:std.Copy + std.Storable>(c:Column<T>) -> FieldSnapshot<T> {
-    .{level:c.level,epoch:c.epoch,resource:c.resource,revision:c.revision,handles:c.handles.clone(),samples:c.live.clone()}
+/// Record the table clock at the save boundary. Component revisions run
+/// independently, so an idle field can have a much older change stamp.
+pub fn field_snapshot<T:std.Copy + std.Storable>(t:Table,c:Column<T>) -> Option<FieldSnapshot<T>> {
+    if !bound(t,c.level,c.epoch,c.handles.view_of()) { return .None }
+    .Some(.{table_tick:t.tick,level:c.level,epoch:c.epoch,resource:c.resource,revision:c.revision,
+        handles:c.handles.clone(),samples:c.live.clone()})
 }
 
 /// Supply one value per entity in ascending stable ID order. Resource IDs
@@ -209,15 +214,21 @@ test "entity columns require matching handles, counts and versions for typed cop
         let input = Vec.filled<Charge>(3,.{units:5,active:true})
         let .Some(c) = column(t,2,input.view_of()) else { assert false; return }
         assert apply_field(t,mut c,.{},Drain {}) is .Some(_)
-        let packet = std.json.encode(field_snapshot(c))
+        let .Some(saved) = field_snapshot(t,c) else { assert false; return }
+        let packet = std.json.encode(saved)
         let other = parcel()
         other.level += 1
         let .Ok(foreign) = table(other) else { assert false; return }
-        assert restore_field(foreign,field_snapshot(c)) is .None
+        assert field_snapshot(foreign,c) is .None
+        assert restore_field(foreign,saved) is .None
         assert apply_field(foreign,mut c,.{},Drain {}) is .None
         let s = std.json.decode<FieldSnapshot<Charge>>(packet) ?? { assert false; return }
         let .Some(copy) = restore_field(t,s) else { assert false; return }
-        assert field_revision(copy) == 1 && std.json.encode(field_snapshot(copy)) == packet
+        let .Some(again) = field_snapshot(t,copy) else { assert false; return }
+        assert field_revision(copy) == 1 && std.json.encode(again) == packet
+        s.format = 1
+        assert restore_field(t,s) is .None
+        s.format = 2
         s.samples[2].changed += 1
         assert restore_field(t,s) is .None
         s.samples[2].changed -= 1
@@ -274,4 +285,32 @@ test "entity columns count both published buffers and the handle list in memory 
     assert table_bytes(t) >= 3*(std.mem.size_of<Member>()+2*std.mem.size_of<Site>()+
         std.mem.size_of<Shape>()+std.mem.size_of<Basis>()+2*std.mem.size_of<rakt.spatial.Point>()+
         2*std.mem.size_of<(u64,u64)>())+2*std.mem.size_of<(u64,u64)>()
+}
+
+test "entity columns reject a typed copy saved at a different motion tick" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let .Ok(t) = table(parcel()) else { assert false; return }
+        let input = Vec.filled<Charge>(3,.{units:5,active:true})
+        let .Some(c) = column(t,2,input.view_of()) else { assert false; return }
+        let .Some(old) = field_snapshot(t,c) else { assert false; return }
+        let .Ok(peer) = table(table_snapshot(t)) else { assert false; return }
+        assert restore_field(t,old) is .Some(_)
+        assert advance_rows(mut t,.{},0.25) is .Some(_)
+        assert restore_field(t,old) is .None
+        let .Some(current) = field_snapshot(t,c) else { assert false; return }
+        assert current.revision == old.revision && current.table_tick == old.table_tick+1
+        assert restore_field(peer,current) is .None
+        let packet = std.json.encode(current)
+        let saved = std.json.decode<FieldSnapshot<Charge>>(packet) ?? { assert false; return }
+        assert restore_field(t,saved) is .Some(_)
+        assert restore_field(peer,old) is .Some(_)
+        let future = table_snapshot(t)
+        future.tick += 4294967296
+        let .Ok(high) = table(future) else { assert false; return }
+        assert restore_field(high,current) is .None
+        let .Some(far) = field_snapshot(high,c) else { assert false; return }
+        let decoded = std.json.decode<FieldSnapshot<Charge>>(std.json.encode(far)) ?? { assert false; return }
+        assert restore_field(high,decoded) is .Some(_)
+        assert restore_field(t,decoded) is .None
+    }
 }

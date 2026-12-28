@@ -93,7 +93,21 @@ These counts include only flakes that changed a pixel after view clipping, depth
 4. Give `advance_rows` a filter and a step in (0, 1] seconds. Children inherit motion even outside the filter. To steer, use `steer_rows` with velocity changes in strictly increasing handle ID order. Every row advances and unmentioned velocities persist. A stale handle, bad step, non-finite input or out-of-range child rejects the entire motion tick. A successful call publishes the new buffers by swapping their roles.
 5. Define one copyable record per extra component. Implement `Field.valid_field` for input and result checks, and `Rule.apply_row` for the game rule. Return `None` to cancel the column update. Use `column` with one value for each ascending ID and a distinct resource number of at least 2. A rule reads the handle, world position, previous component and immutable inputs. A failed rule leaves the whole column and its revision unchanged.
 6. Use `motion_job` and `field_job` with [the crew planner](frame-crew.md). Resource 0 is the layout and 1 is current motion. A field job reads both and writes its own column. Declare additional dependencies if a rule reads other data. The example checks that motion precedes light, then runs each system across disjoint blocks of 2,048 rows. The engine resolves parent links in precomputed order after the workers finish.
-7. Use `select_field` with `since` from `field_revision` for component changes. This clock is independent of `row_tick`. For a save or peer copy, take `table_snapshot` and `field_snapshot` at the same boundary. Rebuild a detached table and use `restore_field` on each field. It checks level, epoch, count, every handle, every stamp and the component validator. Publish the restored game after all its parts pass.
+7. Use `select_field` with `since` from `field_revision` for component changes. This clock is independent of `row_tick`. For a save or peer copy, take `table_snapshot` and `field_snapshot(t,c)` at the same boundary. A field from another level, epoch or set of handles returns `.None`. Rebuild a detached table and use `restore_field` on each field. It checks the table tick, level, epoch, count, every handle, every stamp and the component validator. Publish the restored game after all its parts pass.
+
+### Copy a field with its table
+
+Version 2 of the typed field packet includes the table tick at capture.
+An unchanged field at revision 0 can be saved at ticks 0 and 1. Each
+copy restores with its own table. Swapping the tables fails even when
+all handles and field values match. Motion and component clocks remain
+independent. The check uses the whole 64-bit tick. It rejects the earlier
+experimental packet without a tick. The level JSON and motion table
+formats are unchanged.
+
+Capture once all systems have published. A tick cannot distinguish
+multiple edits within a tick or two histories at the same tick. Games
+that keep alternative histories must also pair the saves by history.
 
 ### Read motion changes
 
