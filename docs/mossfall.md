@@ -51,6 +51,52 @@ The export writes `prism-results/mossfall/pose-<tick>.json` with the camera, inp
 | `owners` | One-based game asset ID |
 | `detail` | Selected tier plus one |
 
+## Check interaction reach
+
+In the exported SDK, run `blood run prism.mossfall_reach --release` to exercise the interaction at the courier. The first press uses the shared gameplay and CPU collision path with a solid collider in front of the courier. The second press removes that collider at the same camera pose. The first press must leave reach, lamp and cue false. With a clear path all three become true. The **Mossfall interaction** benchmark runs the same check. The cue is a gameplay event.
+
+## Check packed geometry uploads
+
+Run `blood run prism.mossfall --release` from a fresh SDK export with Blood 0.0.19. The CPU replay and Metal game use the same upload rule. They submit the lamp at first draw and when its light state changes, and continue to update the meadow, waterfall and courier at each submitted frame. Sparse captures compare the light state against the last submission.
+
+| Native Linux x86-64, 1,080 ticks | [2e2381b](https://github.com/notakshayp/rakt/commit/2e2381b72c94570edd9951fa602c6fca4838a473) | State-based uploads |
+| --- | ---: | ---: |
+| Lamp uploads | 1,080 | 2 |
+| Packed geometry committed by the CPU replay | 81,890,496 B | 80,295,056 B |
+| Peak logical resident geometry | 376,760 B | 376,760 B |
+
+The **Mossfall route** benchmark checks the two lamp uploads and packed geometry total. Both exports produced the same gameplay digest, cue at tick 825, and 49 byte-identical CPU images. All six pose records matched after excluding only `audit.geometry.uploaded_bytes`. The reduction is 1,595,440 packed bytes per route. Device transfer and frame pacing still require the Metal run below.
+
+## Measure CPU mesh staging
+
+Use `blood run prism.mossfall --release` in the SDK export above. The CPU replay and Metal uploader clear and refill one staging mesh. The Metal upload copies the packed vertices and indices before the next fill. The CPU gallery still prepares its own meshes.
+
+| Native Linux x86-64, 3,238 preparations after tick zero | [4568b0b](https://github.com/notakshayp/rakt/commit/4568b0b01923dda116238eb53ff0306991c10201) fresh buffers | Reused staging |
+| --- | ---: | ---: |
+| Heap allocations while preparing meshes | 49,202 | 0 |
+| Cumulative heap bytes allocated during preparation | 254,202,512 B | 0 B |
+
+For the baseline, export the linked revision and copy in the updated `prism/hollow_route.blood`. Inside `hollow_replay`, remove the shared `let staging = hollow_mesh()` and replace the `prepare_hollow` call with the baseline's fresh construction, `let staging = hollow_asset(i,t,s.near,s.active)`. The report still prints, and its new zero-allocation check fails. The counters cover only mesh fills after the initial scene upload. They exclude initial allocation, inspection, driver memory and draw or display timing.
+
+Both runs submitted 80,295,056 packed bytes. The `mesh_digest` over every submitted vertex and index buffer was `3e3b2c82efff5dea4cb49693d78b632b25f2b1c71bad20ebede7ef52b77d752a`. All 49 CPU PNGs and six pose records matched byte for byte, with the gameplay digest unchanged and the cue still at tick 825. The **Mossfall route** row checks the warm allocation counts and verifies the packed digest across both replays.
+
+## Measure draw list reuse
+
+In [#3](https://github.com/notakshayp/rakt/issues/3), the Metal scene renderer keeps storage for the shadow, reflection and camera draw lists on its owner thread. Encoding consumes each list before the next submission can refill it. The owning `scene_plan` API remains available for isolated queries.
+
+Run `blood run prism.mossfall --release` in the exported SDK above with Blood 0.0.19. The two route replays plan from the same geometry at the same ticks. One reuses the lists and the other starts with fresh lists at every tick. Each pass checks the ordered handles and index counts against the CPU audit.
+
+The three chunk passes now prepare their clipping planes in fixed storage. A view needs the near plane, four side planes, an optional far plane and, for a reflection, the water plane. Callers of `projection_frustum` and `reflection_frustum` can still append their own planes to the returned list.
+
+| Planner memory on native Linux x86-64, 1,079 calls after tick zero | [4af08e2](https://github.com/notakshayp/rakt/commit/4af08e2419c2c913ddd938e1953c944c56adfb85) | Fixed plane storage |
+| --- | ---: | ---: |
+| Reused lists, heap allocations | 6,474 | 0 |
+| Reused lists, cumulative allocation bytes | 1,916,304 | 0 |
+| Fresh lists, heap allocations | 15,336 | 8,862 |
+| Fresh lists, cumulative allocation bytes | 3,857,568 | 1,941,264 |
+
+Export both revisions and run the same command to reproduce the counts, then compare their `prism-results/mossfall` directories with `diff -r`. All 49 CPU PNGs and six pose records matched byte for byte. The geometry digest, gameplay digest and cue at tick 825 also matched. The **Mossfall route** row requires zero warmed heap allocations and zero cumulative allocation bytes for the reused planner. The counters cover CPU draw planning, outside mesh packing, driver storage and display timing.
+
 ## Run the Apple silicon build
 
 The shared device check is `blood run rakt.bench -- --metal`. For manual control, continue in the exported directory on a Mac with a graphical session.

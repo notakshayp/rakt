@@ -76,6 +76,10 @@ priv fn device_rows(v:std.json.Value) -> bool {
         let queued = i == 2 || i == 3 || i == 5
         let timing = obj(r,"interval")
         let p = num(timing,"p95_us")
+        let missed_30 = obj(r,"missed_30").as_u64() ?? return false
+        let missed_60 = obj(r,"missed_60").as_u64() ?? return false
+        if missed_30 > missed_60 || missed_60 >= n ||
+           obj(r,"skipped").as_u64() != .Some(0) || obj(r,"missing_gpu").as_u64() != .Some(0) { return false }
         if rakt.host.number(row,"order") != i || yes(row,"queued") != queued ||
            rakt.host.string(row,"gameplay") != game || num(row,"hits") == 0 ||
            !yes(r,"complete") || num(r,"frames") != n || num(r,"focused") != n ||
@@ -88,6 +92,53 @@ priv fn device_rows(v:std.json.Value) -> bool {
         if queued && p > 16666 { pass60 = false }
     }
     yes(v,"target_30") == pass30 && yes(v,"stretch_60") == pass60
+}
+
+/// Verify the recorded attempts after the trial has finished. Recompute the
+/// verdict with the same clock origin the standalone app used.
+priv fn device_attempts_match(raw:std.json.Value,summary:std.json.Value) -> bool {
+    let begin = obj(raw,"begin_us").as_u64() ?? return false
+    let expected = std.json.decode<rakt.trials.ResultSet>(summary.encode()) ?? return false
+    let attempts = obj(raw,"observations")
+    if attempts.len() != expected.frames { return false }
+    let rows = std.json.decode<Vec<rakt.trials.Observation>>(attempts.encode()) ?? return false
+    let actual = rakt.trials.analyze(rows.view_of(),begin,expected.peak_rss_bytes) ?? return false
+    actual.summary.complete && std.json.encode(actual.summary) == std.json.encode(expected) &&
+        std.json.encode(actual.timeline) == obj(raw,"display").encode()
+}
+
+/// Verify the collision sequence archived with the timing of this pass.
+priv fn device_gameplay_match(points:std.json.Value,frames:u64,row:std.json.Value) -> bool {
+    if frames < 600 || points.len() != frames { return false }
+    let lap = Vec.with_capacity<bool>(600)
+    let digest = std.hash.Blake3.new()
+    let hits:u64 = 0
+    for i in 0..frames {
+        let point = points.at(i) ?? return false
+        let hit = obj(point,"collision").as_bool() ?? return false
+        if i < 600 {
+            lap.push(hit)
+            if hit { hits += 1 }
+            digest.update(if hit { "1" } else { "0" })
+        } else if hit != lap[i%600] { return false }
+    }
+    hits > 0 && hits < 600 && obj(row,"hits").as_u64() == .Some(hits) &&
+        rakt.host.string(row,"gameplay") == std.enc.hex_32(digest.finish())
+}
+
+priv fn device_saved_pass_match(raw:std.json.Value,row:std.json.Value) -> bool {
+    let summary = obj(row,"result")
+    device_gameplay_match(obj(raw,"landmarks"),num(summary,"frames"),row) &&
+        device_attempts_match(raw,summary)
+}
+
+priv fn device_attempts_path(dir:str,runs:std.json.Value) -> bool needs { std.sys.Fs } {
+    for i in 0u64..6 {
+        let raw = std.sys.Fs.read_text("$dir/pass-$i.json") ?? return false
+        let row = runs.at(i) ?? return false
+        if !device_saved_pass_match(parse(raw),row) { return false }
+    }
+    true
 }
 
 priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Fs } {
@@ -136,11 +187,12 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
         return
     }
     let copy = output(".","cp",["-R","$consumer/prism-results/survey",r.dir.clone()]) is .Some(_)
-    let ok = released && copy && device_rows(result) && manifest.power_start != "unknown" &&
-        manifest.power_start == manifest.power_end
+    let ok = released && copy && device_rows(result) &&
+        device_attempts_path("${r.dir}/survey",obj(result,"runs")) &&
+        manifest.power_start != "unknown" && manifest.power_start == manifest.power_end
     let data = "{\"manifest\":$meta,\"profile\":${result.encode()}}"
     if !ok {
-        report(mut r,title,"fail","Incomplete profile, changed power source or parity mismatch",data)
+        report(mut r,title,"fail","Incomplete profile, inconsistent frame or collision records, changed power source or parity mismatch",data)
         return
     }
     let final_row = obj(obj(result,"runs").at(5) ?? .Null,"result")
@@ -154,4 +206,71 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
 
 test "a smoke test cannot substitute for measured paired trials" {
     assert !device_rows(parse(r#"{"ok":true,"parity":true,"complete":true,"target_30":true,"runs":[]}"#))
+}
+
+test "sustained profile refuses missing deadline counters" {
+    let rows = ""
+    for i in 0u64..6 {
+        let n:u64 = if i == 5 { 18001 } else { 600 }
+        let queued = i == 2 || i == 3 || i == 5
+        if i > 0 { rows.push(",") }
+        rows.push("{\"order\":$i,\"queued\":$queued,\"gameplay\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"hits\":320,\"result\":{\"complete\":true,\"frames\":$n,\"focused\":$n,\"peak_rss_bytes\":1024,\"first_display_us\":50,\"missed_30\":0,\"missed_60\":0,\"skipped\":0,\"missing_gpu\":0,\"input\":{\"count\":$n},\"gpu\":{\"count\":$n},\"interval\":{\"count\":${n-1},\"p50_us\":16600,\"p95_us\":16600,\"p99_us\":16600,\"peak_us\":16600},\"span_us\":300000000}}")
+    }
+    let raw = "{\"ok\":true,\"parity\":true,\"complete\":true,\"target_30\":true,\"stretch_60\":true,\"runs\":[$rows]}"
+    assert device_rows(parse(raw)) == true
+    assert device_rows(parse(raw.replace("\"missed_30\":0,",""))) == false
+    assert device_rows(parse(raw.replace("\"missed_60\":0,",""))) == false
+}
+
+test "sustained profile ties its summary to recorded frame attempts" {
+    let rows:Vec<rakt.trials.Observation> = []
+    for i in 0u64..5 {
+        let t = 1000+i*16000+(if i >= 2 { 24000u64 } else { 0 })
+        rows.push(.{stamp:.{frame:i+1,tick:i,input_us:.Some(t-500),presented_us:.Some(t),cut:i == 0},
+            focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
+    }
+    let trial = rakt.trials.analyze(rows.view_of(),100,.Some(1024)) ?? { assert false; return }
+    assert trial.summary.complete && trial.summary.missed_30 == 1 && trial.summary.missed_60 == 1
+    let summary = std.json.encode(trial.summary)
+    let timeline = std.json.encode(trial.timeline)
+    let before = std.json.encode(rows)
+    let log = "{\"observations\":$before,\"display\":$timeline,\"begin_us\":100}"
+    assert device_attempts_match(parse(log),parse(summary))
+    let wrong_count = summary.replace("\"missed_30\":1,","\"missed_30\":0,")
+    assert !device_attempts_match(parse(log),parse(wrong_count))
+    assert !device_attempts_match(parse(log.replace("\"begin_us\":100","\"begin_us\":101")),parse(summary))
+    rows[2].stamp.presented_us = .None
+    let lost = std.json.encode(rows)
+    assert !device_attempts_match(parse("{\"observations\":$lost,\"display\":$timeline,\"begin_us\":100}"),parse(summary))
+    assert !device_attempts_match(parse("{\"observations\":$before,\"display\":[],\"begin_us\":100}"),parse(summary))
+}
+
+test "sustained gameplay matches the saved collision sequence" {
+    // Match the crystal and ray of the standalone Prism trial.
+    let world = rakt.physics.World {}
+    assert rakt.physics.insert(mut world,[.{id:4,center:.{x:0.0,y:2.75,z:0.0},half:.{x:0.72,y:1.18,z:0.72}}])
+    let landmarks:Vec<str> = []
+    let digest = std.hash.Blake3.new()
+    let count:u64 = 0
+    for i in 0u64..601 {
+        let x = 1.5*std.f64.sin((i%600).to_f64()*0.010471975512)
+        let ray = rakt.physics.ray(world,.{x:x,y:2.75,z:-4.0},.{x:0.0,y:0.0,z:8.0},.{})
+        let hit = ray.hit is .Some(_)
+        if i < 600 {
+            if hit { count += 1 }
+            digest.update(if hit { "1" } else { "0" })
+        }
+        landmarks.push("{\"collision\":$hit}")
+    }
+    let gameplay = std.enc.hex_32(digest.finish())
+    let row = parse("{\"hits\":$count,\"gameplay\":\"$gameplay\"}")
+    let saved = parse("[${std.text.join(landmarks,",")}]")
+    assert device_gameplay_match(saved,601,row)
+    assert !device_gameplay_match(.Null,601,row)
+    assert !device_gameplay_match(saved,601,parse("{\"hits\":${count+1},\"gameplay\":\"$gameplay\"}"))
+    assert !device_gameplay_match(saved,601,parse("{\"hits\":$count,\"gameplay\":\"incorrect\"}"))
+    landmarks[600] = "{}"
+    assert !device_gameplay_match(parse("[${std.text.join(landmarks,",")}]"),601,row)
+    landmarks[600] = "{\"collision\":false}"
+    assert !device_gameplay_match(parse("[${std.text.join(landmarks,",")}]"),601,row)
 }

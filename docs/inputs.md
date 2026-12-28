@@ -69,6 +69,34 @@ They exclude native presentation, OS event delivery and hardware latency.
 The `synthetic` flag is always true for this benchmark. The notification
 count describes queued feedback requests.
 
+### Cancel a pending Select key change
+
+In the SDK export, run `blood run beacon.audit --release`. The
+`rebind` cases focus **Select key**, hold keyboard Return, then use
+gamepad Back or Next to move to Start. After Return releases, pressing
+Return again must start the session.
+
+On native Linux x86-64 the baseline at [`ab7bf0f`](https://github.com/notakshayp/rakt/commit/ab7bf0f8017503b1b13298c065253f3728c57d00)
+with the updated audit exited 1. Both cases reported
+`{"pending":true,"key":49,"started":false}`, so the change to Space
+survived leaving the setting. With the fix both cases report
+`{"pending":false,"key":36,"started":true}` and the audit exits 0.
+A deliberate rebind commits when the last Confirm source releases.
+The audit uses synthetic events and can run headless.
+
+The same audit reports `unplug_rebind.held` after gamepad A starts the
+rebind, Return joins Confirm, and the gamepad is unplugged. Confirm
+remains held by Return, which must keep its binding when released. The
+`idle` control unplugs a gamepad that never held Confirm. This leaves
+the pending keyboard-only change intact.
+
+On native Linux x86-64 the baseline at [`31b1e77`](https://github.com/notakshayp/rakt/commit/31b1e7791808a6be643e4a51667b8fd1cbb9fbe9)
+with the updated audit and original disconnect logic exited 1.
+The held case reported `{"pending":true,"key":49,"started":false}`.
+The fix reports `{"pending":false,"key":36,"started":true}`.
+The idle control reports `{"pending":true,"key":49,"started":true}`
+on both revisions.
+
 ## Try native controls on Apple silicon
 
 After the same export, build the [Mac entry](../examples/consumer/beacon/native.blood)
@@ -121,7 +149,9 @@ family with `bind` and feed nonrepeating down and up transitions to
 `transition`. An action stays held until its last source releases it.
 Reject conflicting rebinds and perform a rebind after the old key comes
 up. Use `gate` on focus, pause and ownership changes. Apply its returned
-release edges to gameplay and do the same on `unplug`. Use `insert` and
+release edges to gameplay and do the same on `unplug`. Call `held_by`
+before unplugging if a device-level cancellation depends on its held
+action even when another device still holds that action. Use `insert` and
 `erase` for focused text. Drain `feedback` each frame to deliver the
 bounded pulses on supported devices.
 

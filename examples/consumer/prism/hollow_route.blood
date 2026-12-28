@@ -19,9 +19,12 @@ priv struct HollowState {
     used:bool = false
 }
 
+priv const HOLLOW_COURIER:u64 = 10
+priv const HOLLOW_LAMP_SLOT:u64 = 10
+
 priv fn hollow_world(mut w:rakt.physics.World) -> bool {
     rakt.physics.insert(mut w,[
-        .{id:10,center:.{x:0.12,y:1.1,z:5.4},half:.{x:0.39,y:0.91,z:0.26}},
+        .{id:HOLLOW_COURIER,center:.{x:0.12,y:1.1,z:5.4},half:.{x:0.39,y:0.91,z:0.26}},
         .{id:6,center:.{x:-1.9,y:3.53,z:0.0},half:.{x:3.5,y:0.53,z:4.0}},
         .{id:11,center:.{x:-0.29,y:1.56,z:5.16},half:.{x:0.125,y:0.165,z:0.125}}
     ])
@@ -39,7 +42,8 @@ priv fn hollow_tick(mut state:HollowState,w:rakt.physics.World,tick:u64,automati
     let yaw = 0.77*window*window+1.39*turn*turn*(3.0-2.0*turn)+state.yaw
     // Constrain the assisted reach to the forward cone, including manual yaw.
     let facing = (0.12-x)*std.f64.sin(yaw)+(5.4-z)*std.f64.cos(yaw)
-    let can = reach.hit is .Some(_) && facing > 0.84*std.f64.sqrt((0.12-x)*(0.12-x)+(5.4-z)*(5.4-z))
+    let can = reach.hit is .Some(hit) && hit.id == HOLLOW_COURIER &&
+        facing > 0.84*std.f64.sqrt((0.12-x)*(0.12-x)+(5.4-z)*(5.4-z))
     let interact = state.interact || (automatic && state.step >= 825 && !state.used)
     if interact && can { state.active = !state.active; state.used = true }
     state.interact = false
@@ -60,8 +64,13 @@ priv fn hollow_views(s:HollowTick) -> rakt.spatial.SceneViews {
         point:if s.active { .Some(glow) } else { .None }}
 }
 
-priv fn should_upload(i:u64,t:u64) -> bool {
-    t == 0 || i == 4 || i == 8 || i == 9 || i == 10
+// Compare against the preceding submission, since proof can skip simulation ticks.
+priv fn should_upload(i:u64,active:bool,submitted_lamp:Option<bool>) -> bool {
+    if submitted_lamp is .Some(lit) {
+        i == 4 || i == 8 || i == 9 || (i == HOLLOW_LAMP_SLOT && active != lit)
+    } else {
+        true
+    }
 }
 
 priv fn hollow_entries(keys:Vec<rakt.spatial.ChunkHandle>,s:HollowTick,channels:[u64]) -> Vec<rakt.spatial.SceneEntry> {
@@ -75,6 +84,20 @@ priv fn hollow_entries(keys:Vec<rakt.spatial.ChunkHandle>,s:HollowTick,channels:
             required_channels:channel,accepted_channels:channels[i],required_views:required})
     }
     inventory
+}
+
+priv fn hollow_draws_match(pass:rakt.spatial.ChunkPass,audit:rakt.spatial.SceneAudit,
+                          keys:[rakt.spatial.ChunkHandle],offset:u64) -> bool {
+    let cursor:u64 = 0
+    for i in 0..keys.len() {
+        let decision = audit.decisions[offset+i]
+        if !decision.submitted { continue }
+        if cursor == pass.draws.len() { return false }
+        let draw = pass.draws[cursor]
+        if draw.handle != keys[i] || draw.indices != 3*decision.triangles { return false }
+        cursor += 1
+    }
+    cursor == pass.draws.len()
 }
 
 @derive(std.Json)
@@ -92,12 +115,21 @@ priv struct HollowReplay {
     visible_triangles:u64 = 0
     resident_bytes:u64 = 0
     uploaded_bytes:u64 = 0
+    lamp_uploads:u64 = 0
+    steady_meshes:u64 = 0
+    mesh_allocations:u64 = 0
+    mesh_allocation_bytes:u64 = 0
+    mesh_digest:str = ""
+    plan_allocations:u64 = 0
+    plan_allocation_bytes:u64 = 0
+    fresh_plan_allocations:u64 = 0
+    fresh_plan_allocation_bytes:u64 = 0
     first_bytes:u64 = 0
     elapsed_ns:u64 = 0
     crc:str = ""
 }
 
-priv fn hollow_replay(save:bool) -> Option<HollowReplay> needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+priv fn hollow_replay(save:bool,reuse_plan:bool) -> Option<HollowReplay> needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
     let keys:Vec<rakt.spatial.ChunkHandle> = []
     let store = rakt.spatial.ChunkStore {}
     let channels = Vec.filled<u64>(12,0)
@@ -105,7 +137,11 @@ priv fn hollow_replay(save:bool) -> Option<HollowReplay> needs { std.sys.Fs,std.
     let world = rakt.physics.World {}
     if !hollow_world(mut world) { return .None }
     let motion = HollowState {}
+    let submitted_lamp:Option<bool> = .None
+    let staging = hollow_mesh()
+    let plan = rakt.spatial.ScenePlan {}
     let hasher = std.hash.Blake3.new()
+    let meshes = std.hash.Blake3.new()
     let start = std.sys.Clock.now()
     for t in 0u64..1080 {
         let s = hollow_tick(mut motion,world,t,true)
@@ -115,18 +151,44 @@ priv fn hollow_replay(save:bool) -> Option<HollowReplay> needs { std.sys.Fs,std.
         if s.near { r.near_ticks += 1 }
         hasher.update(std.json.encode(s))
         for i in 0u64..12 {
-            if !should_upload(i,t) { continue }
-            let m = hollow_asset(i,t,s.near,s.active)
-            channels[i] = rakt.spatial.material_channels(m)
-            let shape = rakt.spatial.chunk_layout(m) ?? return .None
+            if !should_upload(i,s.active,submitted_lamp) { continue }
+            let allocations = std.perf.heap_allocs()
+            let bytes = std.perf.heap_bytes()
+            prepare_hollow(mut staging,i,t,s.near,s.active)
+            if t > 0 {
+                r.steady_meshes += 1
+                r.mesh_allocations += std.perf.heap_allocs()-allocations
+                r.mesh_allocation_bytes += std.perf.heap_bytes()-bytes
+            }
+            meshes.update(staging.vertices.view_of())
+            meshes.update(staging.indices.view_of())
+            channels[i] = rakt.spatial.material_channels(staging)
+            let shape = rakt.spatial.chunk_layout(staging) ?? return .None
             let old:Option<rakt.spatial.ChunkHandle> = if t == 0 { .None } else { .Some(keys[i]) }
             let .Ok(handle) = rakt.spatial.commit_chunk(mut store,shape,old) else { return .None }
             if t == 0 { keys.push(handle) } else if handle != keys[i] { return .None }
+            if i == HOLLOW_LAMP_SLOT { r.lamp_uploads += 1 }
         }
+        submitted_lamp = .Some(s.active)
         let inventory = hollow_entries(keys,s,channels.view_of())
         let v = hollow_views(s)
+        let allocations = std.perf.heap_allocs()
+        let bytes = std.perf.heap_bytes()
+        if reuse_plan {
+            if !rakt.spatial.scene_plan_into(store,v,mut plan).is_empty() { return .None }
+        } else {
+            let .Ok(fresh) = rakt.spatial.scene_plan(store,v) else { return .None }
+            plan = move fresh
+        }
+        if t > 0 {
+            r.plan_allocations += std.perf.heap_allocs()-allocations
+            r.plan_allocation_bytes += std.perf.heap_bytes()-bytes
+        }
         let .Ok(a) = rakt.spatial.audit_scene(store,v,inventory.view_of()) else { return .None }
-        if !a.ready || a.decisions.len() != 36 || a.geometry.live != 12 { return .None }
+        if !a.ready || a.decisions.len() != 36 || a.geometry.live != 12 || plan.target_bytes != a.target_bytes ||
+           !hollow_draws_match(plan.shadow,a,keys.view_of(),0) ||
+           !hollow_draws_match(plan.mirror,a,keys.view_of(),12) ||
+           !hollow_draws_match(plan.camera,a,keys.view_of(),24) { return .None }
         if t == 0 { r.first_bytes = a.geometry.resident_bytes }
         for i in 0u64..12 {
             let d = a.decisions[24+i]
@@ -146,9 +208,10 @@ priv fn hollow_replay(save:bool) -> Option<HollowReplay> needs { std.sys.Fs,std.
     r.elapsed_ns = std.sys.Clock.now()-start
     let stats = rakt.spatial.chunk_stats(store)
     r.crc = std.enc.hex_32(hasher.finish())
+    r.mesh_digest = std.enc.hex_32(meshes.finish())
     r.resident_bytes = stats.peak_bytes
     r.uploaded_bytes = stats.uploaded_bytes
-    r.ok = r.ticks == 1080 && r.events.len() == 1 && r.events[0] == 825 &&
+    r.ok = r.ticks == 1080 && r.lamp_uploads == 2 && r.events.len() == 1 && r.events[0] == 825 &&
         r.sheltered > 100 && r.reachable > 120 && r.near_ticks > 120 && r.near_ticks < 540 &&
         r.off_camera > 0 && r.excluded > 0 && r.uploaded_bytes < r.first_bytes*r.ticks/2
     .Some(move r)
@@ -157,11 +220,71 @@ priv fn hollow_replay(save:bool) -> Option<HollowReplay> needs { std.sys.Fs,std.
 pub fn mossfall() -> u8 needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock } {
     provide { std.sys.SystemFs,std.sys.SystemStdio,std.sys.Clock.Live } {
         std.sys.Fs.make_dir_all("prism-results/mossfall") ?? return 3
-        let a = hollow_replay(true) ?? { std.sys.Stdio.eprintln("first replay"); return 1 }
-        let b = hollow_replay(false) ?? { std.sys.Stdio.eprintln("second replay"); return 1 }
+        let a = hollow_replay(true,true) ?? { std.sys.Stdio.eprintln("reused plan replay"); return 1 }
+        let b = hollow_replay(false,false) ?? { std.sys.Stdio.eprintln("fresh plan replay"); return 1 }
+        a.fresh_plan_allocations = b.plan_allocations
+        a.fresh_plan_allocation_bytes = b.plan_allocation_bytes
         std.sys.Stdio.write_out("${std.json.encode(a)}\n") ?? return 3
         if a.ok && b.ok && a.crc == b.crc && a.uploaded_bytes == b.uploaded_bytes &&
+           a.mesh_digest == b.mesh_digest && a.steady_meshes == 3238 && b.steady_meshes == 3238 &&
+           a.mesh_allocations == 0 && b.mesh_allocations == 0 &&
+           a.mesh_allocation_bytes == 0 && b.mesh_allocation_bytes == 0 &&
+           a.plan_allocations == 0 && a.plan_allocation_bytes == 0 &&
+           b.plan_allocations > 0 && b.plan_allocation_bytes > 0 &&
            a.shadow_triangles == b.shadow_triangles && a.visible_triangles == b.visible_triangles &&
            a.reflection_triangles == b.reflection_triangles { 0 } else { 1 }
+    }
+}
+
+test "Mossfall submits all chunks initially and only animated chunks steadily" {
+    for i in 0u64..12 {
+        let animated = i == 4 || i == 8 || i == 9
+        assert should_upload(i,false,.None)
+        assert should_upload(i,false,.Some(false)) == animated
+        assert should_upload(i,true,.Some(true)) == animated
+        assert should_upload(i,true,.Some(false)) == (animated || i == HOLLOW_LAMP_SLOT)
+    }
+}
+
+test "Mossfall sparse submissions keep the lamp toggle and allow a manual return to dark" {
+    let world = rakt.physics.World {}
+    assert hollow_world(mut world)
+    let motion = HollowState {}
+    let submitted_lamp:Option<bool> = .None
+    let uploads:Vec<u64> = []
+    for tick in 0u64..1080 {
+        let s = hollow_tick(mut motion,world,tick,true)
+        if tick != 0 && tick != 775 && tick != 850 && tick != 1079 { continue }
+        if should_upload(HOLLOW_LAMP_SLOT,s.active,submitted_lamp) { uploads.push(tick) }
+        submitted_lamp = .Some(s.active)
+    }
+    assert uploads.view_of() == [0u64,850]
+    assert submitted_lamp == .Some(true)
+    motion.step = 825
+    motion.interact = true
+    let dark = hollow_tick(mut motion,world,1080,false)
+    assert dark.chime && !dark.active
+    assert should_upload(HOLLOW_LAMP_SLOT,dark.active,submitted_lamp)
+    assert !should_upload(HOLLOW_LAMP_SLOT,dark.active,.Some(dark.active))
+}
+
+/// Exercise the live simulation against a solid object between the camera and
+/// the courier. Removing the obstacle leaves the original route geometry.
+pub fn mossfall_reach() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.SystemStdio } {
+        let world = rakt.physics.World {}
+        let blocker:u64 = 99
+        if !hollow_world(mut world) ||
+           !rakt.physics.insert(mut world,[.{id:blocker,center:.{x:0.12,y:1.77,z:4.88},half:.{x:0.28,y:0.8,z:0.12}}]) { return 1 }
+        let state = HollowState {step:825,interact:true}
+        let blocked = hollow_tick(mut state,world,0,false)
+        if !rakt.physics.remove(mut world,blocker) { return 1 }
+        state.interact = true
+        let clear = hollow_tick(mut state,world,1,false)
+        let ok = !blocked.in_reach && !blocked.active && !blocked.chime &&
+            clear.in_reach && clear.active && clear.chime
+        let json = "{\"ok\":$ok,\"blocked\":{\"reach\":${blocked.in_reach},\"lamp\":${blocked.active},\"cue\":${blocked.chime}},\"clear\":{\"reach\":${clear.in_reach},\"lamp\":${clear.active},\"cue\":${clear.chime}}}"
+        std.sys.Stdio.write_out("$json\n") ?? return 3
+        if ok { 0 } else { 1 }
     }
 }
