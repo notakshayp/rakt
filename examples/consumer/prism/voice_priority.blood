@@ -10,20 +10,25 @@ priv struct VoiceTake {
 }
 
 @derive(std.Json)
-priv struct VoiceProof { ok:bool, takes:Vec<VoiceTake> }
+priv struct VoiceProof { ok:bool, takes:Vec<VoiceTake>, batches:Vec<VoiceTake> }
 
-priv fn priority_take(name:str,order:[u64],second_at:u64,second_priority:u64) -> Option<VoiceTake> {
-    let mixer = rakt.acoustics.open(2,8,1) ?? return .None
-    let starts:Vec<u64> = [0,second_at,2,3]
-    let priorities:Vec<u64> = [1,second_priority,3,1]
-    // Distinct constant PCM16 values make the voice left in the mix observable.
+priv fn priority_cues(mut mixer:rakt.acoustics.Mixer,order:[u64],starts:[u64],priorities:[u64]) -> bool {
+    // Distinct constant PCM16 values make the voices in the mix observable.
     let levels:Vec<u8> = [16,32,64,8]
     for id in order {
         let cue = rakt.acoustics.Cue {id:id,at:starts[id-1],frames:8,source:.{position:.{}},priority:priorities[id-1]}
         let pcm:Vec<u8> = []
         for _ in 0..8 { pcm.push(0); pcm.push(levels[id-1]) }
-        if !rakt.acoustics.queue(mut mixer,cue) || !rakt.acoustics.feed(mut mixer,id,0,pcm.view_of()) { return .None }
+        if !rakt.acoustics.queue(mut mixer,cue) || !rakt.acoustics.feed(mut mixer,id,0,pcm.view_of()) { return false }
     }
+    true
+}
+
+priv fn priority_take(name:str,order:[u64],second_at:u64,second_priority:u64) -> Option<VoiceTake> {
+    let mixer = rakt.acoustics.open(2,8,1) ?? return .None
+    let starts:Vec<u64> = [0,second_at,2,3]
+    let priorities:Vec<u64> = [1,second_priority,3,1]
+    if !priority_cues(mut mixer,order,starts.view_of(),priorities.view_of()) { return .None }
     let air = rakt.acoustics.Geometry {}
     let ear = rakt.acoustics.Listener {motion:.{position:.{}}}
     let frames = rakt.acoustics.render(mut mixer,air,ear,4) ?? return .None
@@ -47,6 +52,42 @@ priv fn priority_take(name:str,order:[u64],second_at:u64,second_priority:u64) ->
     .Some(.{name:name.clone(),ok:ok,stolen:victim.id,pcm_left:(frames[2].left*32768.0).to_i64(),events:move events})
 }
 
+priv fn batch_take(name:str,order:[u64],last_priority:u64,slots:u64,winner:u64) -> Option<VoiceTake> {
+    let mixer = rakt.acoustics.open(slots,8,1) ?? return .None
+    if !priority_cues(mut mixer,order,[0,0,2,2],[1,5,2,last_priority]) { return .None }
+    let ear = rakt.acoustics.Listener {motion:.{position:.{}}}
+    let frames = rakt.acoustics.render(mut mixer,.{},ear,4) ?? return .None
+    let events = rakt.acoustics.events(mut mixer)
+    let metrics = rakt.acoustics.metrics(mixer)
+    let expected:Vec<rakt.acoustics.Event> = [
+        .{id:1,kind:rakt.acoustics.START,sample:0},
+        .{id:2,kind:rakt.acoustics.START,sample:0},
+    ]
+    let ample = slots == 4
+    if ample {
+        expected.push(.{id:order[2],kind:rakt.acoustics.START,sample:2})
+        expected.push(.{id:order[3],kind:rakt.acoustics.START,sample:2})
+    } else {
+        expected.push(.{id:1,kind:rakt.acoustics.STOLEN,sample:2})
+        expected.push(.{id:winner,kind:rakt.acoustics.START,sample:2})
+        let rejected = if winner == 3 { 4u64 } else { 3u64 }
+        expected.push(.{id:rejected,kind:rakt.acoustics.REJECTED,sample:2})
+    }
+    let pcm = (frames[2].left*32768.0).to_i64()
+    let want = if ample { 21722i64 } else if winner == 3 { 17377i64 } else { 7240i64 }
+    let ok = std.json.encode(events) == std.json.encode(expected) && pcm == want &&
+        (frames[2].right*32768.0).to_i64() == want &&
+        metrics.starts == (if ample { 4 } else { 3 }) &&
+        metrics.steals == (if ample { 0 } else { 1 }) &&
+        metrics.rejected == (if ample { 0 } else { 1 }) &&
+        metrics.underruns == 0 && metrics.clipped == 0
+    let stolen = 0u64
+    for event in events {
+        if event.kind == rakt.acoustics.STOLEN { stolen = event.id; break }
+    }
+    .Some(.{name:name.clone(),ok:ok,stolen:stolen,pcm_left:pcm,events:move events})
+}
+
 priv fn voice_priority_proof() -> Option<VoiceProof> {
     let ordered:Vec<u64> = [1,2,3,4]
     let reversed:Vec<u64> = [2,1,3,4]
@@ -55,9 +96,16 @@ priv fn voice_priority_proof() -> Option<VoiceProof> {
     takes.push(priority_take("reverse queue",reversed.view_of(),1,1) ?? return .None)
     takes.push(priority_take("same sample",ordered.view_of(),0,1) ?? return .None)
     takes.push(priority_take("different priority",ordered.view_of(),1,2) ?? return .None)
+    let batches:Vec<VoiceTake> = []
+    batches.push(batch_take("lower arrival queued first",ordered.view_of(),4,2,4) ?? return .None)
+    batches.push(batch_take("higher arrival queued first",[1,2,4,3],4,2,4) ?? return .None)
+    batches.push(batch_take("equal arrivals",ordered.view_of(),2,2,3) ?? return .None)
+    batches.push(batch_take("equal arrivals reversed",[1,2,4,3],2,2,4) ?? return .None)
+    batches.push(batch_take("slots available",ordered.view_of(),4,4,0) ?? return .None)
     let ok = true
     for take in takes { if !take.ok { ok = false } }
-    .Some(.{ok:ok,takes:move takes})
+    for take in batches { if !take.ok { ok = false } }
+    .Some(.{ok:ok,takes:move takes,batches:move batches})
 }
 
 pub fn voice_priority() -> u8 needs { std.sys.Stdio } {
@@ -74,4 +122,11 @@ test "voice stealing retains the older cue among equal priorities" {
     assert proof.takes[1].ok
     assert proof.takes[2].ok
     assert proof.takes[3].ok
+}
+
+
+test "simultaneous cues only emit start receipts for admitted voices" {
+    let proof = voice_priority_proof() ?? { assert false; return }
+    assert proof.batches.len() == 5
+    for take in proof.batches { assert take.ok }
 }
