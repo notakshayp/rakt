@@ -86,10 +86,28 @@ priv fn gate_timeout_capture_check(mut r:Run,root:str) needs { std.sys.Fs,std.sy
     let saved = parse(expect(dir,"../../rakt",["scenario","run","gate","--crash-store","saved"],1) ?? "")
     let replay = parse(output(dir,"../../rakt",["crash-window","recover","saved"]) ?? "")
     let refused = parse(expect(dir,"../../rakt",["scenario","run","gate","--crash-store","fixtures/gate.json"],1) ?? "")
-    let success = parse(output(root,"./rakt",["scenario","run","gate","--crash-store","out/gate-timeout-success"]) ?? "")
+    let ordinary_success = output(root,"./rakt",["scenario","run","gate","--record"]) ?? ""
+    let ordinary_tape = std.sys.Fs.read_text("$root/out/gate.rkt") ?? ""
+    let opted_success = output(root,"./rakt",["scenario","run","gate","--record","--crash-store","out/gate-timeout-success"]) ?? ""
+    let opted_tape = std.sys.Fs.read_text("$root/out/gate.rkt") ?? ""
+    let success = parse(opted_success)
     let unchanged = obj(normal,"crash_capture").is_null() && yes(success,"ok") &&
         obj(success,"crash_capture").is_null() &&
-        !(std.sys.Fs.exists("$root/out/gate-timeout-success") ?? true)
+        !(std.sys.Fs.exists("$root/out/gate-timeout-success") ?? true) &&
+        ordinary_success == opted_success && !ordinary_tape.is_empty() && ordinary_tape == opted_tape
+    let small_fixture = try {
+        std.sys.Fs.write_atomic(fixture,r#"{"scene":"gate","seed":7,"goal":"open","steps":[{"ticks":29,"input":{}}]}"#)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !small_fixture { report(mut r,name,"fail","Could not create the short Gate timeout fixture","null"); return }
+    let small = parse(expect(dir,"../../rakt",["scenario","run","gate","--crash-store","short"],1) ?? "")
+    let short_replay = parse(output(dir,"../../rakt",["crash-window","recover","short"]) ?? "")
+    let short_state = obj(short_replay,"state")
+    let short_ok = obj(small,"error").as_str() == .Some("goal_timeout") && num(small,"tick") == 29 &&
+        yes(obj(small,"crash_capture"),"ok") && yes(short_replay,"ok") &&
+        obj(short_replay,"checkpoint_tick").as_u64() == .Some(0) && num(short_replay,"verified_inputs") == 29 &&
+        num(short_state,"tick") == 29 && obj(short_state,"x").as_i64() == .Some(32) &&
+        obj(short_state,"opened_at").as_u64() == .Some(0)
     let malformed = try {
         std.sys.Fs.write_atomic(fixture,r#"{"scene":"gate","#)?
         true
@@ -105,7 +123,67 @@ priv fn gate_timeout_capture_check(mut r:Run,root:str) needs { std.sys.Fs,std.sy
         yes(replay,"ok") && num(replay,"generation") == 1 &&
         num(replay,"checkpoint_tick") == 20 && num(replay,"verified_inputs") == 120 &&
         num(state,"tick") == 140 && obj(state,"x").as_i64() == .Some(32) &&
-        obj(state,"opened_at").as_u64() == .Some(0) && unchanged && refused_fixture
-    let data = parse("{\"ok\":${std.json.encode(valid)},\"failure\":${saved.encode()},\"replay\":${replay.encode()},\"storage_refusal\":${blocked.encode()}}")
+        obj(state,"opened_at").as_u64() == .Some(0) && unchanged && short_ok && refused_fixture
+    let data = parse("{\"ok\":${std.json.encode(valid)},\"failure\":${saved.encode()},\"replay\":${replay.encode()},\"short_replay\":${short_replay.encode()},\"recorded_success_matches\":${std.json.encode(unchanged)},\"storage_refusal\":${blocked.encode()}}")
     metric(mut r,name,valid,"Goal timeout still exits 1 · 120 inputs replayed through tick 140 · write refusal preserves the diagnostic",data)
+}
+
+/// Standalone trap fixture. The worker has no filesystem service and keeps
+/// its only output to the Gate receipt pipe.
+priv fn trap_after_gate_route(args:Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if !rakt.host.start_gate_receipts() { return 3 }
+    let gate = rakt.courtyard.Scene {}
+    for tick in 1u64..142 {
+        let keys = rakt.core.Input {right:tick <= 40,left:tick > 40 && tick <= 60}
+        if tick == 141 {
+            if gate.player.x != 72 || gate.opened_at != 30 { return 3 }
+            let marker:Vec<u8> = [0]
+            return marker[args.len()]
+        }
+        rakt.courtyard.step(mut gate,keys,tick)
+        if !rakt.host.send_gate_receipt(keys) { return 3 }
+    }
+    0
+}
+
+pub fn gate_trap_probe() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Process } {
+    provide { std.sys.SystemEnv,std.sys.SystemFs,std.sys.SystemStdio,std.sys.SystemProcess } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--worker" { return trap_after_gate_route(args) }
+        if args.len() != 1 { return 2 }
+        let program = std.sys.Process.self_path() ?? return 3
+        let command = std.sys.Command {program:program,args:["--worker"],cwd:".",
+            stdout:.Capture,stderr:.Inherit,timeout_ns:10000000000}
+        let out = std.sys.run_bytes(command,65536) ?? return 3
+        let result = rakt.host.finish_gate_worker(args[0],out)
+        std.sys.Stdio.write_out("${result.report}\n") ?? return 3
+        result.code
+    }
+}
+
+priv fn gate_trap_capture_check(mut r:Run,root:str) needs { std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    let name = "Gate trap capture"
+    let program = "./out/gate-trap-probe"
+    let folder = "out/gate-trap-store"
+    if !build(root,"rakt.checks.gate_trap_probe",program) {
+        report(mut r,name,"fail","Could not build the Gate runtime trap fixture","null")
+        return
+    }
+    let raw = expect(root,program,["--worker"],101) ?? ""
+    let no_capture = !(std.sys.Fs.exists("$root/$folder") ?? true)
+    let captured = parse(expect(root,program,[folder.clone()],101) ?? "")
+    let refused = parse(expect(root,program,["package.blood"],101) ?? "")
+    let replay = parse(output(root,"./rakt",["crash-window","recover",folder]) ?? "")
+    let saved = obj(captured,"crash_capture")
+    let state = obj(replay,"state")
+    let valid = raw.starts_with("rakt-gate-1\n") && no_capture &&
+        obj(captured,"error").as_str() == .Some("runtime_trap") && num(captured,"worker_exit") == 101 &&
+        num(captured,"tick") == 140 && yes(saved,"ok") && num(saved,"generation") == 1 &&
+        obj(refused,"error").as_str() == .Some("runtime_trap") && num(refused,"worker_exit") == 101 &&
+        obj(obj(refused,"crash_capture"),"ok").as_bool() == .Some(false) &&
+        yes(replay,"ok") && num(replay,"generation") == 1 && num(replay,"checkpoint_tick") == 20 &&
+        num(replay,"verified_inputs") == 120 && num(state,"tick") == 140 &&
+        obj(state,"x").as_i64() == .Some(72) && num(state,"opened_at") == 30
+    let data = parse("{\"ok\":${std.json.encode(valid)},\"worker_only_no_capture\":${std.json.encode(no_capture)},\"capture\":${captured.encode()},\"storage_refusal\":${refused.encode()},\"replay\":${replay.encode()}}")
+    metric(mut r,name,valid,"Native bounds trap keeps exit 101 · fresh process replays 120 inputs through tick 140 · gate opens at 30",data)
 }

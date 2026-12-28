@@ -80,6 +80,19 @@ For the baseline, export the linked revision and copy in the updated `prism/holl
 
 Both runs submitted 80,295,056 packed bytes. The `mesh_digest` over every submitted vertex and index buffer was `3e3b2c82efff5dea4cb49693d78b632b25f2b1c71bad20ebede7ef52b77d752a`. All 49 CPU PNGs and six pose records matched byte for byte, with the gameplay digest unchanged and the cue still at tick 825. The **Mossfall route** row checks the warm allocation counts and verifies the packed digest across both replays.
 
+## Measure draw list reuse
+
+In [#3](https://github.com/notakshayp/rakt/issues/3), the Metal scene renderer keeps storage for the shadow, reflection and camera draw lists on its owner thread. Encoding consumes each list before the next submission can refill it. The owning `scene_plan` API remains available for isolated queries.
+
+Run `blood run prism.mossfall --release` in the exported SDK above with Blood 0.0.19. The two real route replays plan from the same geometry at the same ticks. One uses the new reusable API and the other starts with fresh draw lists at every tick. Each pass checks the ordered handles and index counts against the CPU audit.
+
+| Planner memory on native Linux x86-64, 1,079 calls after tick zero | Fresh lists | Reused lists |
+| --- | ---: | ---: |
+| Heap allocations | 15,336 | 6,474 |
+| Cumulative allocation bytes | 3,857,568 | 1,916,304 |
+
+The reusable run still allocates temporary frustum planes. These counters cover just the CPU scene planner. They exclude mesh packing, graphics driver storage and display timing. All 49 CPU images and six pose records match the unmodified [9481c2d](https://github.com/notakshayp/rakt/commit/9481c2d1fe4989b4fc2befd4cfcf7a3964919527) route byte for byte. The geometry digest, gameplay digest and cue at tick 825 also match. The **Mossfall route** row fails if planner allocations or allocated bytes stop falling on the same route.
+
 ## Run the Apple silicon build
 
 The shared device check is `blood run rakt.bench -- --metal`. For manual control, continue in the exported directory on a Mac with a graphical session.
