@@ -1,7 +1,10 @@
 namespace prism
 
 priv struct Courier {
-    graph:rakt.motion.Player
+    graph:rakt.motion.Actor
+    news:rakt.motion.News
+    head:rakt.motion.Playhead = .{clip:0,frame:0.0,done:false}
+    choice:rakt.motion.Choice = .{clip:0}
     cadence:u64
     mode:u64 = 0
     left:Anchor = .{}
@@ -11,6 +14,7 @@ priv struct Courier {
     first_grip:u64 = 0
     touchdown:u64 = 0
     markers:Vec<u64> = []
+    body:Vec<rakt.motion.Transform> = []
 }
 
 priv struct Anchor {
@@ -20,6 +24,7 @@ priv struct Anchor {
 
 @derive(std.Json)
 priv struct MotionLimits {
+    changes:u64 = 0
     evaluated:u64 = 0
     planted:u64 = 0
     slide_m:f64 = 0.0
@@ -40,6 +45,7 @@ priv struct Course {
 
 /// The courier has longer legs and forearms than the source performer.
 priv fn courier_course(raw:str) -> Option<Course> {
+    if raw.len() > 1048576 { return .None }
     let data = std.json.decode<rakt.motion.Library>(raw) ?? return .None
     let rig = data.source.clone()
     if rig.len() != 15 { return .None }
@@ -52,6 +58,7 @@ priv fn courier_course(raw:str) -> Option<Course> {
     let mesh:Vec<rakt.motion.Vertex> = []
     // One tapered ribbon per bone, two triangles with blended shoulders.
     for i in 1..rig.len() {
+        if rig[i].parent == 0 { return .None }
         let a = rig[i].parent-1
         for corner in [0u64,2,1,1,2,3] {
             let end = corner >= 2
@@ -116,23 +123,50 @@ priv fn move_hand(g:rakt.motion.Graph,mut p:rakt.motion.Pose,mut actor:Courier,
     true
 }
 
-priv fn start_courier_clip(g:rakt.motion.Graph,mut a:Courier,t:u64,mut limits:MotionLimits) -> bool {
-    if t == 13 {
+priv struct CourierRoute { plan:rakt.motion.Chart, sprint:u64 }
+
+priv fn courier_route(g:rakt.motion.Graph,text:str) -> Option<CourierRoute> {
+    let .Ok(c) = rakt.motion.chart(g.clone(),text) else { return .None }
+    let sprint = rakt.motion.dial(c,"sprint") ?? return .None
+    .Some(.{plan:move c,sprint:sprint})
+}
+
+priv fn courier_actor(r:CourierRoute,cadence:u64) -> Courier {
+    .{graph:rakt.motion.actor(r.plan),news:rakt.motion.news_for(r.plan),cadence:cadence}
+}
+
+/// The game asks for a forward step once the turn is complete. The chart owns
+/// the transitions, fades, markers and the upper-body layer.
+priv fn courier_advance(g:rakt.motion.Graph,r:CourierRoute,mut a:Courier,mut limits:MotionLimits) -> bool {
+    if a.head.done && a.head.clip == 1 {
         let choice = rakt.motion.choose(g,a.graph.pose,2,rakt.spatial.v(0.0,0.0,0.1),0.0,5) ?? return false
         if choice.clip != 2 || choice.frame != 0 || choice.comparisons != 5 { return false }
         limits.comparisons += choice.comparisons
-        return rakt.motion.transition(g,mut a.graph,choice,3)
+        a.choice = choice
+        if !rakt.motion.set(mut a.graph,r.sprint,1.0) { return false }
+    } else if a.head.done && a.head.clip == 2 {
+        if !rakt.motion.set(mut a.graph,r.sprint,0.0) { return false }
     }
-    let id:u64 = if t == 1 { 1 } else if t == 37 { 3 } else if t == 55 { 4 } else if t == 61 { 5 } else { 0 }
-    id == 0 || rakt.motion.transition(g,mut a.graph,.{clip:id},3)
+    if !rakt.motion.step(r.plan,mut a.graph,.{cadence:a.cadence},mut a.news) { return false }
+    let head = rakt.motion.playhead(r.plan,a.graph) ?? return false
+    if head.frame < 1.0 || head.frame > 100000.0 || head.frame != std.f64.floor(head.frame) { return false }
+    if head.clip != a.choice.clip { a.choice = .{clip:head.clip} }
+    a.head = head
+    if a.news.evaluated { limits.evaluated += 1 }
+    limits.changes += a.news.changes.len()
+    true
 }
 
-priv fn courier_tick(course:Course,mut a:Courier,t:u64,mut limits:MotionLimits,mut debug:Vec<str>,show:bool) -> bool {
+priv fn courier_tick(course:Course,r:CourierRoute,mut a:Courier,t:u64,mut limits:MotionLimits,mut debug:Vec<str>,show:bool) -> bool {
+    courier_advance(course.animation,r,mut a,mut limits) && courier_contacts(course,mut a,t,mut limits,mut debug,show)
+}
+
+priv fn courier_contacts(course:Course,mut a:Courier,t:u64,mut limits:MotionLimits,mut debug:Vec<str>,show:bool) -> bool {
     let g = course.animation
-    if !start_courier_clip(g,mut a,t,mut limits) { return false }
-    let sample = rakt.motion.advance(g,mut a.graph,a.cadence) ?? return false
-    if sample.evaluated { limits.evaluated += 1 }
-    for code in sample.markers {
+    let frame = a.head.frame.to_u64()
+    for h in a.news.heard {
+        let code = h.code
+        if code > 99 { return false }
         a.markers.push(t*100+code)
         if code != 16 {
             a.mode = code
@@ -143,22 +177,22 @@ priv fn courier_tick(course:Course,mut a:Courier,t:u64,mut limits:MotionLimits,m
     let p = a.graph.pose.clone()
     let root = floor_sample(course.terrain,p.root) ?? return false
     p.root.y += root.point.y
-    let clip = sample.selection.clip
-    if clip == 2 && !rakt.motion.layer(g,mut p,6,sample.frame,0.65) { return false }
+    let clip = a.head.clip
     if clip == 3 {
-        let body = course.flight[sample.frame-1]
+        if frame > course.flight.len() { return false }
+        let body = course.flight[frame-1]
         if body.contact && a.touchdown == 0 { a.touchdown = t }
         let sim = p.clone()
         sim.root.y = root.point.y+body.height
         sim.local[7] = body.rotation
         let weights = Vec.filled<f64>(g.rig.len(),0.0)
-        weights[7] = 0.5*std.f64.sin(sample.frame.to_f64()*3.141592653589793/18.0)
+        weights[7] = 0.5*std.f64.sin(a.head.frame*3.141592653589793/18.0)
         if !rakt.motion.handoff(mut p,sim,1.0,weights.view_of()) { return false }
     }
     let both = a.mode == 13 || a.mode == 15
     if !shoe(g,course.terrain,mut p,mut a.left,.{base:1,middle:2,tip:3},both || a.mode == 11,clip == 2,mut limits) ||
        !shoe(g,course.terrain,mut p,mut a.right,.{base:4,middle:5,tip:6},both || a.mode == 12,clip == 2,mut limits) { return false }
-    if clip == 5 && !move_hand(g,mut p,mut a,sample.frame,mut limits) { return false }
+    if clip == 5 && !move_hand(g,mut p,mut a,frame,mut limits) { return false }
     let final_pose = rakt.motion.world(g.rig.view_of(),p) ?? return false
     for i in [3u64,6] {
         let sole = final_pose[i].p
@@ -169,18 +203,21 @@ priv fn courier_tick(course:Course,mut a:Courier,t:u64,mut limits:MotionLimits,m
     if vertices.len() != 84 { return false }
     limits.skinned += vertices.len()
     if show && (t == 12 || t == 36 || t == 45 || t == 54 || t == 68) {
+        let sample = rakt.motion.Sample {tick:a.graph.tick,selection:a.choice,frame:frame,evaluated:a.news.evaluated,markers:[]}
+        for h in a.news.heard { sample.markers.push(h.code) }
         debug.push("{\"sample\":${std.json.encode(sample)},\"root\":${std.json.encode(p.root)},\"joints\":${std.json.encode(final_pose)},\"vertex\":${std.json.encode(vertices[83])}}")
     }
+    if show { a.body = move final_pose }
     true
 }
 
-priv fn courier_trial(course:Course,n:u64) -> str needs { std.sys.Clock } {
+priv fn courier_trial(course:Course,r:CourierRoute,n:u64) -> str needs { std.sys.Clock } {
     let actors:Vec<Courier> = []
     for i in 0..n {
         let cadence:u64 = if i < 8 { 1 } else if i < 32 { 2 } else { 4 }
-        let graph = rakt.motion.player(course.animation)
-        graph.pose.root.z = i.to_f64()*1.5
-        actors.push(.{graph:move graph,cadence:cadence})
+        let a = courier_actor(r,cadence)
+        a.graph.pose.root.z = i.to_f64()*1.5
+        actors.push(move a)
     }
     let costs:Vec<u64> = []
     let limits = MotionLimits {}
@@ -188,7 +225,7 @@ priv fn courier_trial(course:Course,n:u64) -> str needs { std.sys.Clock } {
     for t in 1u64..73 {
         let start = std.sys.Clock.now()
         for i in 0..n {
-            if !courier_tick(course,mut actors[i],t,mut limits,mut debug,false) { return "tick_$t-$i" }
+            if !courier_tick(course,r,mut actors[i],t,mut limits,mut debug,false) { return "tick_$t-$i" }
         }
         costs.push(std.sys.Clock.now()-start)
     }
@@ -206,22 +243,34 @@ priv fn courier_trial(course:Course,n:u64) -> str needs { std.sys.Clock } {
 pub fn courier() -> u8 needs { std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Stdio } {
     provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Live,std.sys.SystemStdio } {
         let args = std.os.args()
-        if args.len() != 1 { return 2 }
+        if args.len() < 1 || args.len() > 3 { return 2 }
+        let mode = if args.len() == 3 { args[2] } else { "" }
+        if mode != "" && mode != "--proof" && mode != "--gallery" && mode != "--film" { return 2 }
         let raw = std.sys.Fs.read_text(args[0]) ?? return 1
         let course = courier_course(raw) ?? { std.sys.Stdio.eprintln("courier_setup"); return 1 }
+        let text = std.sys.Fs.read_text(if args.len() >= 2 { args[1] } else { "prism/courier-plan.json" }) ?? return 1
+        let route = courier_route(course.animation,text) ?? { std.sys.Stdio.eprintln("courier_chart"); return 1 }
+        let proof = courier_proof(course.animation,route,text) ?? { std.sys.Stdio.eprintln("courier_reference"); return 1 }
+        if mode == "--proof" { std.sys.Stdio.write_out("${std.json.encode(proof)}\n") ?? return 3; return 0 }
+        if mode == "--gallery" || mode == "--film" {
+            let gallery = courier_gallery(course,route,text,mode == "--film") ?? { std.sys.Stdio.eprintln("courier_gallery"); return 1 }
+            std.sys.Stdio.write_out("${std.json.encode(gallery)}\n") ?? return 3
+            return 0
+        }
         let debug:Vec<str> = []
         let limits = MotionLimits {}
-        let a = Courier {graph:rakt.motion.player(course.animation),cadence:1}
+        let a = courier_actor(route,1)
         for t in 1u64..73 {
-            if !courier_tick(course,mut a,t,mut limits,mut debug,true) { std.sys.Stdio.eprintln("courier_pose_$t"); return 1 }
+            if !courier_tick(course,route,mut a,t,mut limits,mut debug,true) { std.sys.Stdio.eprintln("courier_pose_$t"); return 1 }
         }
         let results:Vec<str> = []
         for n in [1u64,32,256] {
-            let data = courier_trial(course,n)
+            let data = courier_trial(course,route,n)
             if !data.starts_with("{") { std.sys.Stdio.eprintln(data); return 1 }
             results.push(move data)
         }
-        std.sys.Stdio.write_out("{\"ok\":true,\"crowds\":[${std.text.join(results,",")}],\"poses\":[${std.text.join(debug,",")}]}\n") ?? return 3
+        let pictures = courier_gallery(course,route,text,false) ?? { std.sys.Stdio.eprintln("courier_gallery"); return 1 }
+        std.sys.Stdio.write_out("{\"ok\":true,\"graph\":${std.json.encode(proof)},\"gallery\":${std.json.encode(pictures)},\"crowds\":[${std.text.join(results,",")}],\"poses\":[${std.text.join(debug,",")}]}\n") ?? return 3
         0
     }
 }

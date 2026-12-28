@@ -1,0 +1,823 @@
+namespace rakt.motion
+
+/// A chart is an animation graph as data: clips that blend by numbers, layers
+/// for parts of the body, and states with rules, inside one another. Nodes and
+/// dials go by name. One node may be used in many places. Each place then has
+/// its own clocks and states.
+@derive(std.Json)
+pub struct Plan { pub version:u64, pub dials:Vec<Dial>, pub nodes:Vec<Node>, pub first:str }
+/// A number that the game sets. A rule that tests a `once` dial and fires sets
+/// it back to zero.
+@derive(std.Json)
+pub struct Dial { pub name:str, pub start:f64 = 0.0, pub once:bool = false }
+/// `clips`: up to 16 clips at places on a line or a plane, blended by the dials
+/// `x` and `y`. Those with `steps` keep in step by these marker codes, others by
+/// their length. `pace` is multiplied by the dial `pace_by`, from 0 to 2.
+/// `layer`: `over` on top of `base` for the joints in `mask`, by the dial
+/// `weight_by` or fully. With `adds` it adds the difference between `over` and
+/// the first frame of the clip `zero`, or the rig at rest.
+/// A `live` layer at the root updates every tick, even if its base is held.
+/// `states`: one state at a time, the first one first. The first rule that
+/// holds fires, at most one in a tick.
+@derive(std.Json)
+pub struct Node {
+    pub name:str
+    pub kind:str
+    pub spots:Vec<Spot> = []
+    pub x:str = ""
+    pub y:str = ""
+    pub loops:bool = true
+    pub steps:Vec<u64> = []
+    pub pace:f64 = 1.0
+    pub pace_by:str = ""
+    pub base:str = ""
+    pub over:str = ""
+    pub mask:Vec<Share> = []
+    pub weight_by:str = ""
+    pub adds:bool = false
+    pub live:bool = false
+    pub zero:u64 = 0
+    pub states:Vec<Stage> = []
+    pub rules:Vec<Rule> = []
+}
+@derive(Copy,std.Json)
+pub struct Spot { pub clip:u64, pub x:f64 = 0.0, pub y:f64 = 0.0 }
+@derive(Copy,std.Json)
+pub struct Share { pub role:u64, pub weight:f64 = 1.0 }
+@derive(std.Json)
+pub struct Stage { pub name:str, pub node:str }
+/// From any state when `from` is empty. `done` waits until a clip that does not
+/// loop is over, `after` for ticks in the state, `wait` for a running fade.
+/// `step` goes on in the same step of the walk.
+/// A pose-only fade keeps the old rotations still and hands the complete
+/// movement and event clock to the new clip on its first tick.
+@derive(std.Json)
+pub struct Rule { pub to:str, pub from:str = "", pub when:Vec<Test> = [], pub fade:u64 = 0, pub done:bool = false, pub after:u64 = 0, pub wait:bool = false, pub step:bool = false, pub pose_only:bool = false }
+/// `is` is above, below, least, most, equal or other.
+@derive(std.Json)
+pub struct Test { pub dial:str, pub is:str, pub than:f64 = 0.0 }
+
+priv const NO:u64 = 4294967295
+@derive(Copy)
+priv struct Leaf { clip:u64, x:f64, y:f64, bounds:u64 }
+@derive(Copy)
+priv enum Kind { Clips, Layer, States }
+/// One place where a node is used.
+@derive(Copy)
+priv struct Part { kind:Kind, node:u64, from:u64 = 0, count:u64 = 0, x:u64 = NO, y:u64 = NO, by:u64 = NO, loops:bool = true, pace:f64 = 1.0, laps:u64 = 1, start:f64 = 0.0, base:u64 = 0, over:u64 = 0, mask:u64 = 0, masked:u64 = 0, adds:bool = false, live:bool = false, zero:u64 = NO, slot:u64 = 0 }
+@derive(Copy)
+priv struct Check { dial:u64, is:u64, than:f64 }
+@derive(Copy)
+priv struct Turn { from:u64, to:u64, checks:u64, count:u64, fade:u64, done:bool, after:u64, wait:bool, step:bool, pose_only:bool }
+@derive(Copy)
+priv struct Held { joint:u64, weight:f64 }
+/// A checked plan with its clips. Characters share it.
+pub struct Chart {
+    pub rig:Vec<Joint>
+    priv graph:Graph
+    priv plan:Plan
+    priv parts:Vec<Part>
+    priv leaves:Vec<Leaf>
+    priv bounds:Vec<f64>
+    priv kids:Vec<u64>
+    priv turns:Vec<Vec<Turn>>
+    priv checks:Vec<Check>
+    priv held:Vec<Held>
+    priv zeros:Vec<Q>
+    priv slots:u64 = 0
+    priv room:u64 = 0
+    priv events:u64 = 0
+    priv changes:u64 = 0
+    priv root_limit:f64 = ROOT_LIMIT
+    priv stamp:u64
+}
+
+priv fn named(list:[Node],name:str) -> Option<u64> { for i in 0..list.len() { if list[i].name == name { return .Some(i) } }; .None }
+priv fn dial_at(p:Plan,name:str) -> Option<u64> { for i in 0..p.dials.len() { if p.dials[i].name == name { return .Some(i) } }; .None }
+/// An empty name is no dial.
+priv fn dial_or(p:Plan,name:str) -> Option<u64> { if name == "" { .Some(NO) } else { dial_at(p,name) } }
+
+priv const ROOT_LIMIT:f64 = 3.4028234663852886e38
+priv const MAX_STEP_BOUNDS:u64 = 262144
+priv fn within_root(p:rakt.spatial.Point,limit:f64) -> bool {
+    std.f64.abs(p.x) <= limit && std.f64.abs(p.y) <= limit && std.f64.abs(p.z) <= limit
+}
+/// Reserve enough space to finish a tick without moving the root beyond
+/// single precision. At most eight frames cross at most nine intervals.
+/// Within one interval a clip moves up to two radii, twice if it wraps.
+/// Blends are convex. Round 9*4 up to 64 for rotation and rounding error.
+priv fn root_limit(g:Graph) -> f64 {
+    let radius = 0.0
+    for c in g.clips {
+        let start = c.root[0].p
+        for q in c.root {
+            let d = delta(q.p,start)
+            radius = std.f64.max(radius,std.f64.abs(d.x)+std.f64.abs(d.y)+std.f64.abs(d.z))
+        }
+    }
+    ROOT_LIMIT-64.0*radius
+}
+/// A game can edit the public rig between compile and chart. Re-check all
+/// track indices before indexing even the optional additive reference pose.
+priv fn chart_source(g:Graph) -> bool {
+    if !valid_rig(g.rig.view_of()) || g.clips.is_empty() || g.clips.len() > 128 || g.indices.len() != g.clips.len() { return false }
+    for j in g.rig { if !within_root(j.offset,ROOT_LIMIT) { return false } }
+    for i in 0..g.clips.len() {
+        let c = g.clips[i]
+        if !clip_valid(c) || c.tracks.len() != g.indices[i].len() || (lookup(g,c.id) ?? NO) != i { return false }
+        for q in c.root { if !within_root(q.p,ROOT_LIMIT) || std.f64.abs(q.yaw) > ROOT_LIMIT { return false } }
+        for k in 0..c.tracks.len() {
+            let j = g.indices[i][k]
+            if j >= g.rig.len() || g.rig[j].role != c.tracks[k].role { return false }
+        }
+    }
+    true
+}
+/// Read a plan for clips that `compile` accepted. The error names what is wrong.
+pub fn chart(move g:Graph,raw:str) -> Result<Chart,str> {
+    if raw.len() > 1048576 { return .Err("size") }
+    if !chart_source(g) { return .Err("source") }
+    let limit = root_limit(g)
+    if !(limit >= 0.0) { return .Err("motion") }
+    let p = std.json.decode<Plan>(raw) ?? return .Err("plan")
+    if p.version != 1 { return .Err("version") }
+    if p.dials.len() > 64 || p.nodes.is_empty() || p.nodes.len() > 256 { return .Err("size") }
+    for i in 0..p.dials.len() { let d = p.dials[i]; if d.name == "" || !std.f64.is_finite(d.start) || (dial_at(p,d.name) ?? NO) != i { return .Err("dial") } }
+    // Characters belong to one plan with one set of clips.
+    let stamp = std.hash.xxh64(std.bytes.of_str(raw).view_of(),g.rig.len())
+    stamp = std.hash.xxh64(std.bytes.of_str(std.json.encode(g.rig)).view_of(),stamp)
+    for q in g.clips { stamp = std.hash.xxh64(std.bytes.of_str(std.json.encode(q)).view_of(),stamp) }
+    let c = Chart {rig:g.rig.clone(),graph:move g,plan:move p,parts:[],leaves:[],bounds:[],kids:[],turns:[],checks:[],held:[],zeros:[],stamp:stamp,root_limit:limit}
+    for i in 0..c.plan.nodes.len() {
+        if c.plan.nodes[i].name == "" || (named(c.plan.nodes.view_of(),c.plan.nodes[i].name) ?? NO) != i { return .Err("node") }
+        c.turns.push(turns_of(mut c,i) ?? return .Err("rule"))
+    }
+    let first = named(c.plan.nodes.view_of(),c.plan.first) ?? return .Err("first")
+    match unfold(mut c,first,0) { .Ok(n) => { c.room = n }, .Err(e) => { return .Err(e) } }
+    let used = Vec.filled<bool>(c.plan.nodes.len(),false)
+    for p in c.parts { used[p.node] = true }
+    for u in used { if !u { return .Err("unused") } }
+    let bound = news_bound(c,0)
+    if bound.0 > 65536 { return .Err("events") }
+    c.events = bound.0
+    c.changes = bound.1
+    .Ok(move c)
+}
+priv fn turns_of(mut c:Chart,i:u64) -> Option<Vec<Turn>> {
+    let out:Vec<Turn> = []
+    let n = c.plan.nodes[i].rules.len()
+    if n > 256 || c.plan.nodes[i].states.len() > 64 { return .None }
+    for k in 0..n {
+        let checks = c.checks.len()
+        let r = c.plan.nodes[i].rules[k].clone()
+        let from = NO
+        let to = NO
+        for s in 0..c.plan.nodes[i].states.len() { let q = c.plan.nodes[i].states[s].name.clone(); if q == r.from { from = s }; if q == r.to { to = s } }
+        if to == NO || (r.from != "" && from == NO) || r.fade > 600 || r.when.len() > 16 { return .None }
+        for t in r.when {
+            let is = if t.is == "above" { 0u64 } else if t.is == "below" { 1 } else if t.is == "least" { 2 } else if t.is == "most" { 3 } else if t.is == "equal" { 4 } else if t.is == "other" { 5 } else { return .None }
+            if !std.f64.is_finite(t.than) { return .None }
+            c.checks.push(.{dial:dial_at(c.plan,t.dial) ?? return .None,is:is,than:t.than})
+        }
+        out.push(.{from:from,to:to,checks:checks,count:r.when.len(),fade:r.fade,done:r.done,after:r.after,wait:r.wait,step:r.step,pose_only:r.pose_only})
+    }
+    .Some(move out)
+}
+/// Make the parts of one place. The result is how many poses it needs to work.
+priv fn unfold(mut c:Chart,i:u64,deep:u64) -> Result<u64,str> {
+    if deep > 16 { return .Err("depth") }
+    if c.parts.len() >= 1024 { return .Err("size") }
+    let at = c.parts.len()
+    // Each occurrence has a clock and independent weights. The authored
+    // marker schedule is immutable, so keep it once per clip node.
+    if c.plan.nodes[i].kind == "clips" {
+        for k in 0..at {
+            let source = c.parts[k]
+            if source.node != i { continue }
+            let copy = source
+            copy.from = c.leaves.len()
+            for j in source.from..source.from+source.count { let leaf = c.leaves[j]; c.leaves.push(leaf) }
+            c.parts.push(copy)
+            return .Ok(if source.count > 1 { 2 } else { 1 })
+        }
+    }
+    let n = c.plan.nodes[i].clone()
+    if n.live && (deep != 0 || n.kind != "layer") { return .Err("live") }
+    if n.kind == "clips" {
+        let s = Part {kind:.Clips,node:i,from:c.leaves.len(),count:n.spots.len(),loops:n.loops,pace:n.pace}
+        s.x = dial_or(c.plan,n.x) ?? return .Err("dial")
+        s.y = dial_or(c.plan,n.y) ?? return .Err("dial")
+        s.by = dial_or(c.plan,n.pace_by) ?? return .Err("dial")
+        if n.spots.is_empty() || n.spots.len() > 16 || !(n.pace > 0.0 && n.pace <= 4.0) || n.steps.len() > 16 { return .Err("clips") }
+        let order:Vec<u64> = []
+        for k in 0..n.spots.len() {
+            let q = n.spots[k]
+            if !(std.f64.abs(q.x) <= 1.0e9 && std.f64.abs(q.y) <= 1.0e9) { return .Err("spot") }
+            for m in 0..k { let o = n.spots[m]; if std.f64.abs(o.x-q.x)+std.f64.abs(o.y-q.y) < 0.000001 { return .Err("spot") } }
+            let clip = lookup(c.graph,q.clip) ?? return .Err("clip")
+            let bounds = NO
+            for j in s.from..c.leaves.len() {
+                let earlier = c.leaves[j]
+                if earlier.clip == clip { bounds = earlier.bounds; break }
+            }
+            if bounds != NO {
+                c.leaves.push(.{clip:clip,x:q.x,y:q.y,bounds:bounds})
+                continue
+            }
+            let codes:Vec<u64> = []
+            let b = bounds_of(c.graph.clips[clip],n.steps.view_of(),n.loops,order.view_of(),mut codes) ?? return .Err("steps")
+            if b.len() > MAX_STEP_BOUNDS-c.bounds.len() { return .Err("bounds") }
+            if k == 0 { order = codes.clone(); s.laps = b.len()-1 } else if b.len()-1 != s.laps { return .Err("steps") }
+            c.leaves.push(.{clip:clip,x:q.x,y:q.y,bounds:c.bounds.len()})
+            for v in b { c.bounds.push(v) }
+        }
+        c.parts.push(s)
+        if s.count > 1 && s.loops { c.parts[at].start = phase_at(c,s,0.0) }
+        return .Ok(if s.count > 1 { 2 } else { 1 })
+    }
+    if n.kind == "layer" {
+        let base = named(c.plan.nodes.view_of(),n.base) ?? return .Err("base")
+        let over = named(c.plan.nodes.view_of(),n.over) ?? return .Err("over")
+        let s = Part {kind:.Layer,node:i,adds:n.adds,live:n.live,mask:c.held.len(),masked:n.mask.len()}
+        s.by = dial_or(c.plan,n.weight_by) ?? return .Err("dial")
+        if n.mask.is_empty() || n.mask.len() > c.rig.len() { return .Err("mask") }
+        for k in 0..n.mask.len() {
+            let q = n.mask[k]
+            let j = joint(c.rig.view_of(),q.role) ?? return .Err("mask")
+            if !(q.weight >= 0.0 && q.weight <= 1.0) { return .Err("mask") }
+            for m in 0..k { if n.mask[m].role == q.role { return .Err("mask") } }
+            c.held.push(.{joint:j,weight:q.weight})
+        }
+        if n.zero != 0 {
+            let clip = lookup(c.graph,n.zero) ?? return .Err("clip")
+            s.zero = c.zeros.len()
+            for q in local_at(c.graph,clip,0) { c.zeros.push(inverse(q)) }
+        }
+        c.parts.push(s)
+        let a = match unfold(mut c,base,deep+1) { .Ok(x) => x, .Err(e) => { return .Err(e) } }
+        c.parts[at].base = at+1
+        c.parts[at].over = c.parts.len()
+        let b = match unfold(mut c,over,deep+1) { .Ok(x) => x, .Err(e) => { return .Err(e) } }
+        return .Ok(std.num.max<u64>(a,b+1))
+    }
+    if n.kind != "states" { return .Err("kind") }
+    if n.states.is_empty() { return .Err("state") }
+    let from = c.kids.len()
+    c.parts.push(.{kind:.States,node:i,from:from,count:n.states.len(),slot:c.slots})
+    c.slots += 1
+    for _ in n.states { c.kids.push(0) }
+    let most = 0u64
+    for k in 0..n.states.len() {
+        for m in 0..k { if n.states[m].name == n.states[k].name { return .Err("state") } }
+        if n.states[k].name == "" { return .Err("state") }
+        c.kids[from+k] = c.parts.len()
+        most = std.num.max<u64>(most,match unfold(mut c,named(c.plan.nodes.view_of(),n.states[k].node) ?? return .Err("state"),deep+1) { .Ok(x) => x, .Err(e) => { return .Err(e) } })
+    }
+    .Ok(most+1)
+}
+/// First matching cyclic rotation. A repeated prefix can be as long as the
+/// route, so search the doubled marker sequence with a prefix table.
+priv fn rotation_at(at:[(u64,u64)],order:[u64],first:u64) -> Option<u64> {
+    if order.is_empty() {
+        for i in 0..at.len() { if at[i].1 == first { return .Some(i) } }
+        return .None
+    }
+    if order.len() != at.len() || order[0] != first { return .None }
+    let prefix = Vec.filled<u64>(order.len(),0)
+    let n = 0u64
+    for i in 1..order.len() {
+        while n > 0 && order[i] != order[n] { n = prefix[n-1] }
+        if order[i] == order[n] { n += 1 }
+        prefix[i] = n
+    }
+    n = 0
+    for i in 0..at.len()*2-1 {
+        let code = at[i%at.len()].1
+        while n > 0 && code != order[n] { n = prefix[n-1] }
+        if code == order[n] { n += 1 }
+        if n == order.len() { return .Some(i+1-n) }
+    }
+    .None
+}
+
+/// Frames where the steps of a clip begin, and where the last one ends. A clip
+/// that loops begins with the first code of `steps`, or in the order that the
+/// first clip has, and so may end past its last frame.
+priv fn bounds_of(c:Clip,steps:[u64],loops:bool,order:[u64],mut codes:Vec<u64>) -> Option<Vec<f64>> {
+    let at:Vec<(u64,u64)> = []
+    for i in 0..steps.len() {
+        for j in 0..i { if steps[i] == steps[j] { return .None } }
+        let found = false
+        for m in c.markers { if m.code == steps[i] { found = true; break } }
+        if !found { return .None }
+    }
+    for m in c.markers { for s in steps { if s == m.code { if !at.is_empty() && at[at.len()-1].0 == m.at { return .None }; at.push((m.at,m.code)); break } } }
+    if at.is_empty() { return if steps.is_empty() { .Some([0.0,c.ticks.to_f64()]) } else { .None } }
+    let n = at.len()
+    let out:Vec<f64> = []
+    if !loops {
+        out.push(0.0)
+        for q in at { codes.push(q.1); if q.0 < c.ticks { out.push(q.0.to_f64()) } }
+        out.push(c.ticks.to_f64())
+        for i in 0..order.len() { if order.len() != n || order[i] != codes[i] { return .None } }
+        return .Some(move out)
+    }
+    let r = rotation_at(at.view_of(),order,steps[0]) ?? return .None
+    for i in 0..n { codes.push(at[(r+i)%n].1); out.push((at[(r+i)%n].0+(if r+i >= n { c.ticks } else { 0 })).to_f64()) }
+    out.push((at[r].0+c.ticks).to_f64())
+    .Some(move out)
+}
+
+/// What a machine does now. A frozen fade keeps its source pose.
+@derive(Copy)
+priv struct Run { now:u64 = 0, from:u64 = NO, since:u64 = 0, fade:u64 = 0, elapsed:u64 = 0, shift:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}, yaw:f64 = 0.0, held:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}, held_yaw:f64 = 0.0, frozen:bool = false, pose_only:bool = false }
+/// One character. Use `news_for` at setup to reserve the trace for this plan.
+pub struct Actor {
+    pub pose:Pose
+    pub tick:u64 = 0
+    priv dials:Vec<f64>
+    priv clocks:Vec<f64>
+    priv weights:Vec<f64>
+    priv runs:Vec<Run>
+    priv shown:Vec<Q>
+    priv held:Vec<Q>
+    priv work:Vec<Q>
+    priv stamp:u64
+}
+pub fn actor(c:Chart) -> Actor {
+    let j = c.graph.rig.len()
+    let a = Actor {pose:rest(c.graph.rig.view_of()),dials:[],clocks:Vec.filled<f64>(c.parts.len(),0.0),weights:Vec.filled<f64>(c.leaves.len(),0.0),runs:Vec.filled<Run>(c.slots,.{}),shown:Vec.filled<Q>(c.slots*j,.{}),held:Vec.filled<Q>(c.slots*j,.{}),work:Vec.filled<Q>(c.room*j,.{}),stamp:c.stamp}
+    for d in c.plan.dials { a.dials.push(d.start) }
+    begin(c,mut a,0)
+    a
+}
+/// Reserved bytes, including the actor, list headers and unused list space.
+pub fn actor_bytes(a:Actor) -> u64 {
+    std.mem.size_of<Actor>()+(a.pose.local.cap()+a.shown.cap()+a.held.cap()+a.work.cap())*std.mem.size_of<Q>()+
+        (a.dials.cap()+a.clocks.cap()+a.weights.cap())*std.mem.size_of<f64>()+a.runs.cap()*std.mem.size_of<Run>()
+}
+pub fn dial(c:Chart,name:str) -> Option<u64> { dial_at(c.plan,name) }
+/// Set a dial. False for an unknown one and for what is no number.
+pub fn set(mut a:Actor,dial:u64,v:f64) -> bool { if dial >= a.dials.len() || !std.f64.is_finite(v) { return false }; a.dials[dial] = v; true }
+pub fn dialed(a:Actor,dial:u64) -> Option<f64> { if dial >= a.dials.len() { .None } else { .Some(a.dials[dial]) } }
+
+/// A marker that was passed, and the node it came from.
+@derive(Copy,std.Json)
+pub struct Heard { pub code:u64, pub node:u64, pub place:u64 = 0 }
+/// A state that changed: the node, both states and the rule, by their numbers
+/// in the plan. `cut` tells that an unfinished fade was held and left.
+@derive(Copy,std.Json)
+pub struct Change { pub node:u64, pub from:u64, pub to:u64, pub rule:u64, pub cut:bool, pub place:u64 = 0 }
+pub struct News { pub heard:Vec<Heard>, pub changes:Vec<Change>, pub evaluated:bool = false }
+pub fn news() -> News { .{heard:Vec.with_capacity(16),changes:Vec.with_capacity(16)} }
+/// Reserve once. A blend hears one lead clip per tick. Each step consumes at
+/// least one tick at unit pace, so a partial first and last step can touch
+/// at most ceil(pace) + 1 segments. Only the active state can emit events.
+priv fn news_bound(c:Chart,i:u64) -> (u64,u64) {
+    let s = c.parts[i]
+    match s.kind {
+        .Clips => {
+            let markers = 0u64
+            for k in s.from..s.from+s.count {
+                markers = std.num.max(markers,c.graph.clips[c.leaves[k].clip].markers.len())
+            }
+            let pace = if s.by == NO { s.pace } else { s.pace*2.0 }
+            (markers*(if s.loops { std.f64.ceil(pace).to_u64()+1 } else { 1 }),0)
+        }
+        .Layer => {
+            let a = news_bound(c,s.base)
+            let b = news_bound(c,s.over)
+            (a.0+b.0,a.1+b.1)
+        }
+        .States => {
+            let events = 0u64
+            let changes = 0u64
+            for k in s.from..s.from+s.count {
+                let b = news_bound(c,c.kids[k])
+                events = std.num.max(events,b.0)
+                changes = std.num.max(changes,b.1)
+            }
+            (events,changes+1)
+        }
+    }
+}
+pub fn news_for(c:Chart) -> News { .{heard:Vec.with_capacity(c.events),changes:Vec.with_capacity(c.changes)} }
+pub fn news_bytes(n:News) -> u64 {
+    std.mem.size_of<News>()+n.heard.cap()*std.mem.size_of<Heard>()+n.changes.cap()*std.mem.size_of<Change>()
+}
+/// Far characters hold their pose for up to 16 ticks and may leave out layers.
+/// States, markers and the way of the root are the same for every detail.
+@derive(Copy)
+pub struct Detail { pub cadence:u64 = 1, pub layers:bool = true }
+
+priv struct Flow { shift:rakt.spatial.Point, yaw:f64 }
+priv fn still() -> Flow { .{shift:rakt.spatial.v(0.0,0.0,0.0),yaw:0.0} }
+priv fn join(a:Flow,b:Flow) -> Flow { .{shift:plus(a.shift,if a.yaw == 0.0 { b.shift } else { rotate(yaw(a.yaw),b.shift) }),yaw:a.yaw+b.yaw} }
+priv fn fits_chart(c:Chart,a:Actor) -> bool {
+    let j = c.graph.rig.len()
+    if c.rig.len() != j { return false }
+    for k in 0..j {
+        let x = c.rig[k]
+        let y = c.graph.rig[k]
+        if x.role != y.role || x.parent != y.parent || !chart_position(x.offset,y.offset) { return false }
+    }
+    a.stamp == c.stamp && a.dials.len() == c.plan.dials.len() &&
+        a.clocks.len() == c.parts.len() && a.weights.len() == c.leaves.len() &&
+        a.runs.len() == c.slots && a.pose.local.len() == j && a.work.len() == c.room*j &&
+        a.held.len() == c.slots*j && a.shown.len() == c.slots*j
+}
+
+/// One game tick. The root moves as the clips do, in the direction it faces.
+pub fn step(c:Chart,mut a:Actor,d:Detail,mut n:News) -> bool {
+    n.heard.truncate(0)
+    n.changes.truncate(0)
+    n.evaluated = false
+    if !fits_chart(c,a) || d.cadence == 0 || d.cadence > 16 || a.tick == u64.MAX ||
+       !within_root(a.pose.root,c.root_limit) || !valid_rotation(a.pose.facing) ||
+       n.heard.cap() < c.events || n.changes.cap() < c.changes { return false }
+    for q in a.pose.local { if !valid_rotation(q) { return false } }
+    let f = drive(c,mut a,0,true,mut n)
+    a.pose.root = plus(a.pose.root,rotate(a.pose.facing,f.shift))
+    a.pose.facing = product(a.pose.facing,yaw(f.yaw))
+    a.tick += 1
+    let top = c.parts[0]
+    n.evaluated = a.tick == 1 || n.evaluated || !n.heard.is_empty() || !n.changes.is_empty() || a.tick%d.cadence == 0
+    if n.evaluated { pose_into(c,mut a,if top.live { top.base } else { 0 },0,d.layers) }
+    if n.evaluated || top.live {
+        for j in 0..a.pose.local.len() { a.pose.local[j] = a.work[j] }
+    }
+    // Keep the bare pose in work[0] so a held frame never accumulates layers.
+    if top.live && d.layers && share(a,top) > 0.0 {
+        pose_into(c,mut a,top.over,1,true)
+        for m in top.mask..top.mask+top.masked {
+            let h = c.held[m]
+            a.pose.local[h.joint] = layer_rotation(c,a,top,h,0,share(a,top))
+        }
+    }
+    true
+}
+
+/// Back to the beginning, with everything inside.
+priv fn begin(c:Chart,mut a:Actor,i:u64) {
+    let s = c.parts[i]
+    match s.kind {
+        .Clips => { a.clocks[i] = s.start }
+        .Layer => { begin(c,mut a,s.base); begin(c,mut a,s.over) }
+        .States => { a.runs[s.slot] = .{}; for k in 0..s.count { begin(c,mut a,c.kids[s.from+k]) } }
+    }
+}
+priv fn over(c:Chart,a:Actor,i:u64) -> bool {
+    let s = c.parts[i]
+    match s.kind {
+        .Clips => !s.loops && a.clocks[i] >= (if s.count == 1 { c.graph.clips[c.leaves[s.from].clip].ticks.to_f64() } else { s.laps.to_f64() })
+        .Layer => over(c,a,s.base)
+        .States => over(c,a,c.kids[s.from+a.runs[s.slot].now])
+    }
+}
+/// The clips that lead a part: those of the base, of the state it is in.
+priv fn lead(c:Chart,a:Actor,i:u64) -> u64 {
+    let s = c.parts[i]
+    match s.kind { .Clips => i, .Layer => lead(c,a,s.base), .States => lead(c,a,c.kids[s.from+a.runs[s.slot].now]) }
+}
+
+/// Primary clip of the incoming state. This is also the one that emits base
+/// markers, with the first declared clip winning ties. No trace allocation.
+@derive(Copy,std.Json)
+pub struct Playhead { pub clip:u64, pub frame:f64, pub done:bool }
+pub fn playhead(c:Chart,a:Actor) -> Option<Playhead> {
+    if !fits_chart(c,a) || a.tick == 0 { return .None }
+    let i = lead(c,a,0)
+    let s = c.parts[i]
+    let k = prominent(a,s)
+    .Some(.{clip:c.graph.clips[c.leaves[k].clip].id,frame:leaf_frame(c,a,s,i,k),done:over(c,a,i)})
+}
+priv fn prominent(a:Actor,s:Part) -> u64 {
+    let first = s.from
+    for l in s.from+1..s.from+s.count { if a.weights[l] > a.weights[first] { first = l } }
+    first
+}
+/// From a frame of the first clip to steps, and back.
+priv fn phase_at(c:Chart,s:Part,frame:f64) -> f64 {
+    let b = c.leaves[s.from].bounds
+    let f = if frame < c.bounds[b] { frame+c.graph.clips[c.leaves[s.from].clip].ticks.to_f64() } else { frame }
+    for k in 0..s.laps { if f < c.bounds[b+k+1] { return k.to_f64()+(f-c.bounds[b+k])/(c.bounds[b+k+1]-c.bounds[b+k]) } }
+    if s.loops { 0.0 } else { s.laps.to_f64() }
+}
+priv fn frame_at(c:Chart,l:Leaf,laps:u64,phase:f64) -> f64 {
+    let k = std.num.min<u64>(phase.to_u64(),laps-1)
+    let from = c.bounds[l.bounds+k]
+    from+(c.bounds[l.bounds+k+1]-from)*(phase-k.to_f64())
+}
+/// Go on in the same step. Parts with other numbers of steps go by their share.
+priv fn follow(c:Chart,mut a:Actor,old:u64,clock:f64,next:u64) {
+    let s = c.parts[old]
+    let t = c.parts[next]
+    if !s.loops || !t.loops { return }
+    if old == next { a.clocks[next] = clock; return }
+    let p = if s.count == 1 { phase_at(c,s,clock) } else { clock }
+    if s.laps != t.laps { p = p/s.laps.to_f64()*t.laps.to_f64() }
+    if p >= t.laps.to_f64() { p = 0.0 }
+    let ticks = c.graph.clips[c.leaves[t.from].clip].ticks.to_f64()
+    let f = if t.count == 1 { frame_at(c,c.leaves[t.from],t.laps,p) } else { p }
+    a.clocks[next] = if t.count == 1 && f >= ticks { f-ticks } else { f }
+}
+
+priv fn drive(c:Chart,mut a:Actor,i:u64,live:bool,mut n:News) -> Flow {
+    let s = c.parts[i]
+    match s.kind {
+        .Clips => play(c,mut a,i,live,mut n)
+        .Layer => {
+            let f = drive(c,mut a,s.base,live,mut n)
+            let _ = drive(c,mut a,s.over,live && share(a,s) > 0.0,mut n)
+            f
+        }
+        .States => {
+            if live { decide(c,mut a,i,mut n) }
+            let r = a.runs[s.slot]
+            r.since += 1
+            if r.from != NO { r.elapsed += 1; if r.elapsed >= r.fade { r.from = NO } }
+            a.runs[s.slot] = r
+            let f = drive(c,mut a,c.kids[s.from+r.now],live,mut n)
+            if r.from != NO && !r.pose_only {
+                let t = r.elapsed.to_f64()/r.fade.to_f64()
+                // What fades out goes on, but takes no decisions and is not heard.
+                let o = if r.frozen { Flow {shift:r.held,yaw:r.held_yaw} } else { drive(c,mut a,c.kids[s.from+r.from],false,mut n) }
+                f = .{shift:mix(o.shift,f.shift,t),yaw:o.yaw+(f.yaw-o.yaw)*t}
+            }
+            a.runs[s.slot].shift = f.shift
+            a.runs[s.slot].yaw = f.yaw
+            f
+        }
+    }
+}
+priv fn share(a:Actor,s:Part) -> f64 { if s.by == NO { 1.0 } else { std.num.clamp<f64>(a.dials[s.by],0.0,1.0) } }
+priv fn holds(c:Chart,a:Actor,t:Turn) -> bool {
+    for k in t.checks..t.checks+t.count {
+        let q = c.checks[k]
+        let v = a.dials[q.dial]
+        if !(if q.is == 0 { v > q.than } else if q.is == 1 { v < q.than } else if q.is == 2 { v >= q.than } else if q.is == 3 { v <= q.than } else if q.is == 4 { v == q.than } else { v != q.than }) { return false }
+    }
+    true
+}
+priv fn decide(c:Chart,mut a:Actor,i:u64,mut n:News) {
+    let s = c.parts[i]
+    let r = a.runs[s.slot]
+    for k in 0..c.turns[s.node].len() {
+        let t = c.turns[s.node][k]
+        if (if t.from == NO { t.to == r.now } else { t.from != r.now }) || r.since < t.after || (t.wait && r.from != NO) || !holds(c,a,t) || (t.done && !over(c,a,c.kids[s.from+r.now])) { continue }
+        for q in t.checks..t.checks+t.count { if c.plan.dials[c.checks[q].dial].once { a.dials[c.checks[q].dial] = 0.0 } }
+        let cut = r.from != NO || t.to == r.now
+        if cut || t.pose_only { let j = c.rig.len(); for m in s.slot*j..(s.slot+1)*j { a.held[m] = a.shown[m] } }
+        n.changes.push(.{node:s.node,from:r.now,to:t.to,rule:k,cut:cut,place:i})
+        let old = lead(c,a,c.kids[s.from+r.now])
+        let clock = a.clocks[old]
+        begin(c,mut a,c.kids[s.from+t.to])
+        // Re-entering a nested machine can select a different child. Its old
+        // clock was reset by begin, even if the outer state did not change.
+        if t.step { follow(c,mut a,old,clock,lead(c,a,c.kids[s.from+t.to])) }
+        a.runs[s.slot] = .{now:t.to,from:if t.fade == 0 { NO } else { r.now },fade:t.fade,held:r.shift,held_yaw:r.yaw,frozen:cut || t.pose_only,pose_only:t.pose_only}
+        return
+    }
+}
+
+/// How much of each clip: full at its own place, none at that of any other,
+/// and in between by the nearest ones. On a line that is a plain blend.
+priv fn spread(c:Chart,mut a:Actor,s:Part) {
+    if s.count == 1 { a.weights[s.from] = 1.0; return }
+    let x = if s.x == NO { 0.0 } else { std.num.clamp<f64>(a.dials[s.x],-1.0e9,1.0e9) }
+    let y = if s.y == NO { 0.0 } else { std.num.clamp<f64>(a.dials[s.y],-1.0e9,1.0e9) }
+    let sum = 0.0
+    for i in s.from..s.from+s.count {
+        let p = c.leaves[i]
+        let w = 1.0
+        for j in s.from..s.from+s.count {
+            if i == j { continue }
+            let q = c.leaves[j]
+            let u = q.x-p.x
+            let v = q.y-p.y
+            w = std.f64.min(w,1.0-((x-p.x)*u+(y-p.y)*v)/(u*u+v*v))
+        }
+        a.weights[i] = std.f64.max(w,0.0)
+        sum += a.weights[i]
+    }
+    if sum > 0.0 { for i in s.from..s.from+s.count { a.weights[i] = a.weights[i]/sum } } else { a.weights[s.from] = 1.0 }
+}
+priv fn play(c:Chart,mut a:Actor,i:u64,live:bool,mut n:News) -> Flow {
+    let s = c.parts[i]
+    spread(c,mut a,s)
+    let left = s.pace*(if s.by == NO { 1.0 } else { std.num.clamp<f64>(a.dials[s.by],0.0,2.0) })
+    let f = still()
+    let p = a.clocks[i]
+    if s.count == 1 {
+        // One clip counts its own frames, so that full speed stays exact.
+        let k = c.leaves[s.from].clip
+        let end = c.graph.clips[k].ticks.to_f64()
+        while left > 0.0 {
+            if p >= end { if !s.loops { break }; p = 0.0 }
+            let q = if p+left < end-0.000000001 { p+left } else { end }
+            f = join(f,travel(c.graph.clips[k],chart_frame(p),chart_frame(q)))
+            if live { ring(c.graph.clips[k],chart_frame(p),chart_frame(q),s.node,i,mut n) }
+            left = if q < end { 0.0 } else { left-(end-p) }
+            p = q
+        }
+        if live && !s.loops && a.clocks[i] < end && p >= end { n.evaluated = true }
+        a.clocks[i] = p
+        return f
+    }
+    let first = prominent(a,s)
+    while left > 0.0 {
+        if p >= s.laps.to_f64() { if !s.loops { break }; p = 0.0 }
+        let k = std.num.min<u64>(p.to_u64(),s.laps-1)
+        let rate = 0.0
+        for l in s.from..s.from+s.count { let b = c.leaves[l].bounds+k; rate += a.weights[l]/(c.bounds[b+1]-c.bounds[b]) }
+        let need = ((k+1).to_f64()-p)/rate
+        let q = if left < need-0.000000001 { std.f64.min(p+left*rate,(k+1).to_f64()) } else { (k+1).to_f64() }
+        let sum = still()
+        for l in s.from..s.from+s.count {
+            let w = a.weights[l]
+            if w == 0.0 { continue }
+            let leaf = c.leaves[l]
+            let from = c.bounds[leaf.bounds+k]
+            let size = c.bounds[leaf.bounds+k+1]-from
+            let before = chart_frame(from+size*(p-k.to_f64()))
+            let after = chart_frame(from+size*(q-k.to_f64()))
+            let g = travel(c.graph.clips[leaf.clip],before,after)
+            sum = .{shift:plus(sum.shift,scale(g.shift,w)),yaw:sum.yaw+g.yaw*w}
+            // The clip with the most weight is the one that is heard.
+            if live && l == first { ring(c.graph.clips[leaf.clip],before,after,s.node,i,mut n) }
+        }
+        f = join(f,sum)
+        left = if left < need { 0.0 } else { left-need }
+        p = q
+    }
+    if live && !s.loops && a.clocks[i] < s.laps.to_f64() && p >= s.laps.to_f64() { n.evaluated = true }
+    a.clocks[i] = p
+    f
+}
+/// Ten increments of 0.1 can fall just short of a mark. Snap only at the
+/// sampling boundary so a very slow clip still accumulates its full clock.
+priv fn chart_frame(t:f64) -> f64 {
+    let frame = std.f64.floor(t+0.5)
+    if std.f64.abs(frame-t) <= 0.000000001 { frame } else { t }
+}
+/// Markers after one frame and up to another, which may lie past the end.
+priv fn ring(c:Clip,from:f64,to:f64,node:u64,place:u64,mut n:News) {
+    let ticks = c.ticks.to_f64()
+    for m in c.markers { let at = m.at.to_f64(); if at > from && at <= to { n.heard.push(.{code:m.code,node:node,place:place}) } }
+    if to > ticks { for m in c.markers { let at = m.at.to_f64()+ticks; if at > from && at <= to { n.heard.push(.{code:m.code,node:node,place:place}) } } }
+}
+priv fn travel(c:Clip,from:f64,to:f64) -> Flow {
+    let ticks = c.ticks.to_f64()
+    if from >= ticks { return travel_in(c,from-ticks,to-ticks) }
+    if to <= ticks { return travel_in(c,from,to) }
+    join(travel_in(c,from,ticks),travel_in(c,0.0,to-ticks))
+}
+priv fn travel_in(c:Clip,from:f64,to:f64) -> Flow {
+    let a = root_in(c,from)
+    let b = root_in(c,to)
+    let d = delta(b.p,a.p)
+    .{shift:if a.yaw == 0.0 { d } else { rotate(yaw(-a.yaw),d) },yaw:b.yaw-a.yaw}
+}
+/// `root_at` between ticks.
+priv fn root_in(c:Clip,t:f64) -> RootKey {
+    for i in 1..c.root.len() {
+        let b = c.root[i]
+        if t > b.at.to_f64() { continue }
+        let a = c.root[i-1]
+        let k = (t-a.at.to_f64())/(b.at-a.at).to_f64()
+        return .{at:0,p:mix(a.p,b.p,k),yaw:a.yaw+(b.yaw-a.yaw)*k}
+    }
+    c.root[c.root.len()-1]
+}
+/// `angle_at` between ticks.
+priv fn angle_in(t:Track,at:f64) -> Q {
+    let last = t.keys.len()-1
+    if at <= t.keys[0].at.to_f64() { return normal4(lanes(t.keys[0].rotation)) }
+    if at > t.keys[last].at.to_f64() { return normal4(lanes(t.keys[last].rotation)) }
+    let lo = 1u64
+    let hi = last
+    while lo < hi { let m = (lo+hi)/2; if t.keys[m].at.to_f64() < at { lo = m+1 } else { hi = m } }
+    let a = t.keys[lo-1]
+    let b = t.keys[lo]
+    blend4(a.rotation,b.rotation,(at-a.at.to_f64())/(b.at-a.at).to_f64())
+}
+
+priv fn layer_rotation(c:Chart,a:Actor,s:Part,h:Held,o:u64,w:f64) -> Q {
+    let top = a.work[o+c.rig.len()+h.joint]
+    let q = a.work[o+h.joint]
+    if s.adds {
+        let extra = if s.zero == NO { top } else { product4(c.zeros[s.zero+h.joint],top) }
+        product4(q,blend4(.{},extra,w*h.weight))
+    } else { blend4(q,top,w*h.weight) }
+}
+/// Write the pose of a part to `work` from pose `at` on, and use what follows.
+priv fn pose_into(c:Chart,mut a:Actor,i:u64,at:u64,layers:bool) {
+    let s = c.parts[i]
+    let j = c.rig.len()
+    let o = at*j
+    match s.kind {
+        .Clips => {
+            let used = 0u64
+            let one = s.from
+            for l in s.from..s.from+s.count { if a.weights[l] > 0.0 { used += 1; one = l } }
+            if used <= 1 { clip_into(c,mut a,s,i,one,o); return }
+            for k in 0..j { a.work[o+k] = .{x:0.0,y:0.0,z:0.0,w:0.0} }
+            for l in s.from..s.from+s.count {
+                let w = a.weights[l]
+                if w == 0.0 { continue }
+                clip_into(c,mut a,s,i,l,o+j)
+                for k in 0..j {
+                    let sum = lanes(a.work[o+k])
+                    let q = lanes(a.work[o+j+k])
+                    let r = std.simd.f64x4.add(sum,std.simd.f64x4.mul(q,std.simd.f64x4.splat(if scalar4(sum,q) < 0.0 { -w } else { w })))
+                    a.work[o+k] = .{x:std.simd.f64x4.lane(r,0),y:std.simd.f64x4.lane(r,1),z:std.simd.f64x4.lane(r,2),w:std.simd.f64x4.lane(r,3)}
+                }
+            }
+            for k in 0..j { a.work[o+k] = normal4(lanes(a.work[o+k])) }
+        }
+        .Layer => {
+            pose_into(c,mut a,s.base,at,layers)
+            let w = share(a,s)
+            if !layers || w == 0.0 { return }
+            pose_into(c,mut a,s.over,at+1,layers)
+            for m in s.mask..s.mask+s.masked {
+                let h = c.held[m]
+                a.work[o+h.joint] = layer_rotation(c,a,s,h,o,w)
+            }
+        }
+        .States => {
+            let r = a.runs[s.slot]
+            pose_into(c,mut a,c.kids[s.from+r.now],at,layers)
+            let held = s.slot*j
+            if r.from != NO {
+                let t = r.elapsed.to_f64()/r.fade.to_f64()
+                if !r.frozen { pose_into(c,mut a,c.kids[s.from+r.from],at+1,layers) }
+                for k in 0..j { a.work[o+k] = blend4(if r.frozen { a.held[held+k] } else { a.work[o+j+k] },a.work[o+k],t) }
+            }
+            for k in 0..j { a.shown[held+k] = a.work[o+k] }
+        }
+    }
+}
+priv fn leaf_frame(c:Chart,a:Actor,s:Part,i:u64,l:u64) -> f64 {
+    let f = if s.count == 1 { a.clocks[i] } else { frame_at(c,c.leaves[l],s.laps,a.clocks[i]) }
+    let ticks = c.graph.clips[c.leaves[l].clip].ticks.to_f64()
+    chart_frame(if f > ticks { f-ticks } else { f })
+}
+priv fn clip_into(c:Chart,mut a:Actor,s:Part,i:u64,l:u64,o:u64) {
+    let f = leaf_frame(c,a,s,i,l)
+    let k = c.leaves[l].clip
+    for m in 0..c.rig.len() { a.work[o+m] = .{} }
+    for m in 0..c.graph.indices[k].len() { a.work[o+c.graph.indices[k][m]] = angle_in(c.graph.clips[k].tracks[m],f) }
+}
+
+/// A clip that takes part in the pose: its node, frame and share of the whole.
+/// What lies in a layer counts by the weight of the layer.
+@derive(Copy,std.Json)
+pub struct Load { pub node:u64, pub clip:u64, pub frame:f64, pub weight:f64, pub place:u64 }
+/// The state that each machine in use is in, and how far a fade has come.
+@derive(Copy,std.Json)
+pub struct Standing { pub node:u64, pub state:u64, pub from:u64, pub blend:f64, pub ticks:u64, pub frozen:bool, pub place:u64 }
+@derive(Copy,std.Json)
+pub struct Influence { pub node:u64, pub place:u64, pub role:u64, pub weight:f64, pub adds:bool }
+@derive(std.Json)
+pub struct View { pub loads:Vec<Load>, pub states:Vec<Standing>, pub mask:Vec<Influence> }
+/// Current clocks and target weights, even when the game holds a distant
+/// pose. The place distinguishes multiple uses of the same named node.
+pub fn view(c:Chart,a:Actor) -> Option<View> {
+    if !fits_chart(c,a) { return .None }
+    let v = View {loads:[],states:[],mask:[]}
+    look(c,a,0,1.0,mut v)
+    .Some(move v)
+}
+priv fn look(c:Chart,a:Actor,i:u64,w:f64,mut v:View) {
+    let s = c.parts[i]
+    if w <= 0.0 { return }
+    match s.kind {
+        .Clips => {
+            for l in s.from..s.from+s.count {
+                if a.weights[l] > 0.0 {
+                    v.loads.push(.{node:s.node,place:i,clip:c.graph.clips[c.leaves[l].clip].id,frame:leaf_frame(c,a,s,i,l),weight:w*a.weights[l]})
+                }
+            }
+        }
+        .Layer => {
+            let top = w*share(a,s)
+            for k in s.mask..s.mask+s.masked {
+                let h = c.held[k]
+                v.mask.push(.{node:s.node,place:i,role:c.rig[h.joint].role,weight:top*h.weight,adds:s.adds})
+            }
+            look(c,a,s.base,w,mut v)
+            look(c,a,s.over,top,mut v)
+        }
+        .States => {
+            let r = a.runs[s.slot]
+            let t = if r.from == NO { 1.0 } else { r.elapsed.to_f64()/r.fade.to_f64() }
+            v.states.push(.{node:s.node,place:i,state:r.now,from:if r.from < s.count { r.from } else { r.now },blend:t,ticks:r.since,frozen:r.from != NO && r.frozen})
+            look(c,a,c.kids[s.from+r.now],w*t,mut v)
+            if r.from < s.count && !r.frozen { look(c,a,c.kids[s.from+r.from],w*(1.0-t),mut v) }
+        }
+    }
+}
+/// The names behind the numbers of a trace.
+pub fn node_name(c:Chart,node:u64) -> Option<str> { if node >= c.plan.nodes.len() { .None } else { .Some(c.plan.nodes[node].name.clone()) } }
+pub fn state_name(c:Chart,node:u64,state:u64) -> Option<str> { if node >= c.plan.nodes.len() || state >= c.plan.nodes[node].states.len() { .None } else { .Some(c.plan.nodes[node].states[state].name.clone()) } }
