@@ -185,7 +185,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --release -k 'placed world'
 ```
 
 ```text
-ok listed=0 picked=25 executed=25 passed=25 failed=0 skipped=0 refused=0
+ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
 ```
 
 ## One frame
@@ -247,6 +247,25 @@ at the adjacent representable value on each side.
    once. An owner serving only a neighbouring cell reveals just the
    objects crossing into a ready cell. `Across` explains that extra read.
    Changing layers does not renumber placements or force a page reload.
+
+### When two players share a reader
+
+If the available reads or slots cannot cover every current centre, pages
+that have waited longer go first. This includes the neighbouring pages
+needed for a crossing. A page keeps its place through one failed read.
+Leaving the group of current centres and their dependencies loses that
+place. With enough capacity the normal read order is unchanged. The
+`selected` and `owners` lists always keep their original priority order.
+
+The native tests give two players one reader. One player alternates
+between cells 0 and 2 while the other waits in cell 3. Previously the
+reader kept serving the moving player. With one-tick replies, cell 3 is
+active on tick 3. With two-tick replies the first read is cancelled and
+returns late. Cell 3 is active on tick 5. The result holds in either
+player order. Another test checks that cell 3 and its crossing object
+appear together even when the object belongs to cell 2.
+
+### Saving changes
 
 `change` addresses an item by cell and local index. It stores a new signed
 game value and a removal flag. The [journal](../engine/partition_edits.blood)
