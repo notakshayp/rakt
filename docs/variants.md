@@ -67,6 +67,31 @@ Source and disk limits each accept up to 64 MiB. The source limit covers retaine
 
 Both manifests use the existing Objective-C runtime and Metal device functions. Added names are `registryID`, `NSProcessInfo`, `processInfo`, `operatingSystemVersionString`, `hash`, `NSURL`, `fileURLWithPath:`, `NSArray`, `arrayWithObject:`, `MTLBinaryArchiveDescriptor`, `setUrl:`, `newBinaryArchiveWithDescriptor:error:`, `addRenderPipelineFunctionsWithDescriptor:error:`, `serializeToURL:error:`, `setBinaryArchives:` and `newRenderPipelineStateWithDescriptor:options:reflection:error:`.
 
+## Package a compatible archive
+
+For [#318](https://github.com/notakshayp/rakt/issues/318), place `pipelines.bin` and `pipelines.id` from a matching target build in an immutable installed game asset directory. Pass that directory as `ProgramArchive.packaged_directory` when calling `begin_programs`. Leave it empty for local caching alone. Use a separate writable cache directory. The worker prefers a valid local archive, then checks the installed pair, then prepares the route from source. Both files must be regular, within the disk budget and match the existing target and content stamp. The packaged directory only supplies input. Treat its path and contents as part of the trusted game installation.
+
+If Metal opens a packaged archive but reports a strict pipeline miss, the worker builds that pipeline from source and leaves the installed pair untouched. The renderer continues selecting its fallback while the worker prepares the route. `finish_programs` publishes the complete set together. A failed preparation leaves the previous set available.
+
+From the [standalone export](metal-consumer.md#check-assets-before-opening-metal), run `blood run prism.archive_package --release -- package-demo`. The command creates a fresh temporary directory at the supplied path and reports its checks before removing it. The fixture uses the 889 exact bytes of Prism's [material shader](../examples/consumer/prism/material.metal) to exercise file selection and stamp validation. Expect `selected_bytes` to be 1,017 with the 128-byte stamp. A local pair takes precedence, an incomplete local pair uses the installed copy, and wrong identity, over-budget, truncated, linked and missing inputs are refused. The tool checks file handling without loading Metal.
+
+In the Linux native run the previous local-only lookup selected zero bytes with an empty cache. The packaged path selected 1,017 bytes for the same identity `1168d654580d2c3bf3cc2c01eb422d3ed0e5fa7d08199043e09d6277e4ab32a9` and left the installed pair byte-for-byte intact.
+
+To check strict device hits, first complete the `cold` stage below on the target device. In that same export, package the generated pair and launch the explicit probe mode.
+
+```sh
+mkdir -p Cache.app/Contents/Resources/program-archive
+cp prism-results/program-cache/pipelines.bin prism-results/program-cache/pipelines.id \
+    Cache.app/Contents/Resources/program-archive/
+printf '%s' packaged > Cache.app/Contents/Resources/program-profile.txt
+codesign --force --sign - Cache.app
+codesign --verify --strict Cache.app
+open -n -W Cache.app
+cat prism-results/program-packaged.json
+```
+
+On a matching target the probe starts with an empty writable cache and expects `packaged_archive: true`, two strict pipeline hits, zero pipeline builds and images matching the cold route. It still compiles two shader libraries from source on the worker. The receipt binds the recorded Metal device, OS, compiler, build and sources. The Linux check cannot establish compatibility across machines, driver hits or first-launch frame intervals.
+
 ## Two process comparison
 
 Use `blood run rakt.bench -- --metal` on Apple Silicon. To isolate this check, run the following inside the standalone export. Each launch starts a new process. The cold run removes only Prism's three cache files in its results directory. The warm run reuses that directory. The guard probe uses a separate directory.
