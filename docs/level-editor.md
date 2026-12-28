@@ -27,6 +27,21 @@ Everything in the large picture was built by pointer and keys, starting from the
 
 **Snap** rounds places to half a metre, heights to a quarter, turns to 15 degrees and sizes to a tenth. One drag is one undo step, whatever it changed.
 
+## Picking objects and lamps
+
+Use `rakt.studio.pick_hit(studio,x,y)` for a window position after calling
+`picture`. A hit carries the original 64-bit ID in either `object` or `lamp`.
+The other field is zero. Both are zero over the background or outside
+the view. Opening another saved scene clears the hit table until the
+next picture. The pointer and the selection outline use this same table.
+
+The older `pick` returns a number for callers that expect object IDs below
+100,000 and lamp IDs plus 100,000. It returns zero for an object that
+would look like a lamp or a lamp whose sum would overflow. Use `pick_hit`
+to distinguish object 100001 from lamp 1 and object 4294967297 from
+object 1. The render target still uses one 32-bit index per pixel. Each
+drawn object or lamp adds two 64-bit identifiers to the frame table.
+
 ## Put it in a game
 
 1. `open` a `Studio` with the game's assets and some ground.
