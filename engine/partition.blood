@@ -88,7 +88,7 @@ priv struct Index {
     edit:u64 = 0
     shown:u64 = 0
     // Zero is healthy, one gets an immediate retry. Later failures
-    // retain the failed ticket so they can retry oldest first.
+    // retain the latest attempt ticket so they can retry oldest first.
     failure:u64 = 0
     links:u8 = 0
     wanted:bool = false
@@ -363,6 +363,28 @@ priv fn enqueue_centre(mut w:World,id:u64,mut queued:u64) {
     w.index[id].waiting = queued.to_u8()
 }
 
+/// Count actual dispatches, including those issued together. A stalled
+/// reader or a jump in the simulation clock cannot skip a retry turn.
+priv const RETRY_INTERVAL:u64 = 8
+
+priv fn oldest_retry(w:World,centre_first:bool) -> u64 {
+    let chosen = w.index.len()
+    let oldest = std.u64.MAX
+    // Owners for player centres and crossings form a prefix. Stop at
+    // its end only if an eligible member was found on a priority turn.
+    let found_centre = false
+    for o in w.owners {
+        if found_centre && !w.index[o.cell].centre { break }
+        let failed = w.index[o.cell].failure
+        if w.index[o.cell].slot == 0 && failed > 1 && failed < oldest {
+            oldest = failed
+            chosen = o.cell
+            found_centre = centre_first && w.index[o.cell].centre
+        }
+    }
+    chosen
+}
+
 priv fn issue(mut w:World,previous:[u64]) {
     let queued = 0u64
     for id in previous { enqueue_centre(mut w,id,mut queued) }
@@ -380,7 +402,16 @@ priv fn issue(mut w:World,previous:[u64]) {
     let deferred = false
     while w.totals.outstanding < w.limits.reads {
         let id = w.index.len()
-        while prior < previous.len() {
+        // Fresh pages normally go first. Even with uninterrupted arrivals,
+        // a deferred page gets a turn at least once every eight requests.
+        if w.totals.corrupt >= 2 && w.totals.requested%RETRY_INTERVAL == RETRY_INTERVAL-1 {
+            // Alternate priority and unrestricted turns. A broken
+            // prediction must not keep a current crossing hidden, and
+            // a broken crossing must not block predictions forever.
+            let centre_first = (w.totals.requested / RETRY_INTERVAL)%2 == 0
+            id = oldest_retry(w,centre_first)
+        }
+        while id == w.index.len() && prior < previous.len() {
             let cell = previous[prior]
             prior += 1
             if w.index[cell].waiting == 0 || w.index[cell].slot != 0 { continue }
@@ -395,24 +426,17 @@ priv fn issue(mut w:World,previous:[u64]) {
             id = cell
             break
         }
-        // One permanently bad page must not monopolise a scarce reader.
-        // Scan only the admitted pages, and only on repeated failures.
-        if id == w.index.len() && deferred {
-            let oldest = std.u64.MAX
-            for o in w.owners {
-                let failed = w.index[o.cell].failure
-                if w.index[o.cell].slot == 0 && failed > 1 && failed < oldest {
-                    oldest = failed
-                    id = o.cell
-                }
-            }
-        }
+        // Use spare capacity immediately if no fresh work is left.
+        if id == w.index.len() && deferred { id = oldest_retry(w,false) }
         if id == w.index.len() { break }
         while k < w.slots.len() && w.slots[k].stage != .Free { k += 1 }
         if k == w.slots.len() { break }
         let p = w.index[id].page
         let job = Read {cell:id,slot:k,ticket:w.totals.tick*8+w.reads.len(),offset:p.offset,bytes:p.count*STRIDE,check:p.check,world:w.signature}
         w.slots[k] = .{stage:.Reading,job:job}
+        // Rotate at dispatch. Cancellation must not give the same page
+        // the next reserved turn while another page has kept waiting.
+        if w.index[id].failure > 1 { w.index[id].failure = job.ticket }
         w.index[id].slot = k+1
         w.reads.push(job)
         w.totals.requested += 1
