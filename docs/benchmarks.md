@@ -315,6 +315,10 @@ The `tick_segments` control uses ticks 18, 19, 3 and 4. The previous analyzer co
 
 The `cadence` control uses six intervals per rate. On [31dec785](https://github.com/notakshayp/rakt/commit/31dec7859b52fd7c34a8e89ec6c754187b8aad9b), nominal 30 and 60 Hz stamps reported two and four misses. Both rates now report zero misses and pass their corresponding sustained-trial p95 budgets. Moving the last presentation to 33,335 µs or 16,668 µs after its predecessor produces one miss. The 50 Hz control passes at 20,000 µs and misses at 20,001 µs. The fixture supplies quantized timestamps and does not measure display hardware. The [archived Metal warmup summary](evidence/program-recheck-warm.json) has a 33,334 µs p99 interval at 30 Hz. Individual stamps and a new foreground M5 trial are separate evidence.
 
+Call `rakt.timing.longest_display_miss_streak` on the result of `presented_route` to find the earliest longest sequence of consecutive misses. The first and last frame IDs identify the presentations ending the late intervals. Cuts, skips and on-time intervals end a streak. A clean route returns null.
+
+Run `blood run prism.presented_streak --release` in the exported SDK. In the previous analysis, both the spread and burst cases returned two misses and a 20,000 µs p99. The new query identifies one consecutive late interval ending at frame 32 in the spread case and two ending at frames 34–35 in the burst case. In the six-late-interval control, marking frame 34 as a cut reduces the longest streak to three. Skipping that frame reduces it to two and the earliest tie wins. Quantized nominal 30 and 60 Hz receipts both return null. The fixture uses supplied clock samples for [#67](https://github.com/notakshayp/rakt/issues/67).
+
 The `display_endpoints` control reports startup delay to the first observed display and the span between the first and last observed displays. Run it from the exported SDK with Blood 0.0.19.
 
 ```sh
