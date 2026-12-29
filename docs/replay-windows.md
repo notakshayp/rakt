@@ -23,6 +23,16 @@ A valid window with unmatched current views preserves the route and probe eviden
 
 Inserting a probe for pixel 1333 before the selected pixel in the prior and candidate lists leaves both `named_prior_pixel` and `named_actual_pixel` at 1334. The earlier implementation substituted pixel 1333 in both records. Removing the candidate record for pixel 1334 now yields `missing_probe_window=false` and `missing_probe_route=true`. Call `check_route_pair` for the route verdict when a named probe is unavailable.
 
+### Check a stationary sampling phase
+
+For [#67](https://github.com/notakshayp/rakt/issues/67), `stationary_phase` renders the fence three times with zero layer motion and a fixed camera. The prior image at tick 2 and the candidate at tick 3 use an X sample offset of 0 px. The tick 3 control uses 0.0625 px. The candidate renders the same colors as the prior image. The control differs, so the previous route check reported a repeat and requested replay from tick 2 even though the 0.0625 px drift was within tolerance.
+
+```sh
+blood run prism.evidence_windows --release | jq '{ok, phase: (.stationary_phase | {failed, surfaces, route: (.route | {stable, drift_px, jitter, repeated, replay_from})}), held: (.windows[3] | {failed, route: (.route | {repeated, replay_from})})}'
+```
+
+The phase window keeps 2,904 stable samples and `drift_px=0.0625`. It reports `failed=false`, `jitter=false`, `repeated=false`, `surfaces=null` and `replay_from=null`. A false `repeated` flag in an unaligned window leaves held color unverified. The independently seeded hold at matched sample positions still reports `failed=true`, `repeated=true` and `replay_from=24`. This is a CPU-rendered diagnostic fixture with null presentation intervals.
+
 ### Check timing at a segment start
 
 A cut frame starts a new segment and has no incoming `interval_us`. It can be the prior view for the next pair. The next frame can carry a measured interval within that segment. The route verdict and replay window both reject a cut view with a recorded incoming interval.
