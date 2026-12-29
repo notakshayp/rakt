@@ -96,6 +96,38 @@ Each frame asks for 24 calls at most. The device holds 4.1 MiB for the house and
 
 Times are from three runs one after the other on an idle host, without the first frame. That one has no past to read, and takes 12 to 13 ms on the CPU. Single precision sends a few rays past an edge that the CPU still meets.
 
+### Boxed reflection probes at a large origin
+
+In the exported consumer, run this probe-only check with Blood 0.0.19.
+
+```sh
+blood run shadecheck.main --release -- probe-origin
+```
+
+For the baseline, copy the current `shadecheck/main.blood` and
+`shadecheck/probe_origin.blood` into a standalone consumer exported from
+[c6b264c](https://github.com/notakshayp/rakt/commit/c6b264c42c7f898f48c92f3fdd7ca419f4461ee8).
+
+The view looks at a plane four metres away. It takes colour from a boxed
+probe with a directional gradient and zero screen-space hits. Translate the
+camera, plane and probe together to move the comparison to each world
+origin. On llvmpipe (LLVM 19.1.7), the 128 pixels at each origin gave these
+counts against the CPU reference at a linear RGB channel tolerance of 0.00001.
+
+| Origin | Different pixels before | Different pixels after | Maximum channel error before | Maximum channel error after |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 m | 0 | 0 | 1.19 × 10⁻⁷ | 1.19 × 10⁻⁷ |
+| 16,777,216 m | 128 | 0 | 0.702439 | 1.19 × 10⁻⁷ |
+| −16,777,216 m | 128 | 0 | 0.572079 | 1.19 × 10⁻⁷ |
+
+Both runs had one dispatch and used 16,624 bytes of buffers per origin,
+with empty validation stderr. The baseline returns 1 and the corrected
+run returns 0. The host now subtracts the camera from the probe centre and
+box before converting to single precision. The screen rays, shader and binding
+layout are unchanged. The check covers software Vulkan correctness for
+[#209](https://github.com/notakshayp/rakt/issues/209). Physical GPU timing is
+outside this test.
+
 ### Reflection history at a large origin
 
 Run the focused check in the exported consumer with Blood 0.0.19.
