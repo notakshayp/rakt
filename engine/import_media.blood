@@ -101,6 +101,8 @@ pub fn png_pixels(data:[u8],most:u64) -> Option<rakt.squash.Image> {
     let payload = std.bytes.Bytes.new()
     // Set by the first IDAT, even an empty one.
     let begun = false
+    // Set by the first chunk after them. All IDAT chunks stand together.
+    let ended = false
     let at = 8u64
     let complete = false
     while at < data.len() {
@@ -110,6 +112,8 @@ pub fn png_pixels(data:[u8],most:u64) -> Option<rakt.squash.Image> {
         let tag = data[at+4..at+8]
         let part = data[at+8..at+8+n]
         if std.hash.crc32(data[at+4..at+8+n]) != std.bytes.load_u32_be(data,at+8+n) { return .None }
+        for c in tag { if (c|32) < 97 || (c|32) > 122 { return .None } }
+        if begun && tag != b"IDAT" { ended = true }
         at += n+12
         if tag == b"IHDR" {
             if side != 0 || n != 13 || part[8] != 8 ||
@@ -127,7 +131,7 @@ pub fn png_pixels(data:[u8],most:u64) -> Option<rakt.squash.Image> {
             // One alpha per leading color. The rest are solid.
             if table.is_empty() || !clear.is_empty() || begun || n == 0 || n > table.len()/3 { return .None }
             clear = part.to_vec()
-        } else if tag == b"IDAT" { begun = true; payload.push_bytes(part) }
+        } else if tag == b"IDAT" { if ended { return .None }; begun = true; payload.push_bytes(part) }
         else if tag == b"IEND" {
             if n != 0 || at != data.len() { return .None }
             complete = true
@@ -147,18 +151,23 @@ pub fn png_pixels(data:[u8],most:u64) -> Option<rakt.squash.Image> {
             let b = if y > 0 { raw[i-row].to_u64() } else { 0u64 }
             let c = if y > 0 && x >= channels { raw[i-row-channels].to_u64() } else { 0u64 }
             raw[i] = ((raw[i].to_u64()+predict(filter,a,b,c))%256).to_u8()
-            let v = raw[i]
-            if kind == 3 {
+        }
+        let line = raw.view_of()[y*row+1..y*row+row]
+        if kind == 6 { for v in line { rgba.push(v) } }
+        else if kind == 2 {
+            for x in 0..side { rgba.push(line[x*3]); rgba.push(line[x*3+1]); rgba.push(line[x*3+2]); rgba.push(255) }
+        } else if kind == 3 {
+            for v in line {
                 let k = v.to_u64()
                 if k*3 >= table.len() { return .None }
                 for c in 0u64..3 { rgba.push(table[k*3+c]) }
                 rgba.push(if k < clear.len() { clear[k] } else { 255 })
-            } else if channels < 3 {
-                if x%channels == 0 { rgba.push(v); rgba.push(v); rgba.push(v) }
-                if x%channels == channels-1 { rgba.push(if channels == 2 { v } else { 255 }) }
-            } else {
-                rgba.push(v)
-                if channels == 3 && x%3 == 2 { rgba.push(255) }
+            }
+        } else {
+            for x in 0..side {
+                let v = line[x*channels]
+                for _ in 0u64..3 { rgba.push(v) }
+                rgba.push(if kind == 4 { line[x*2+1] } else { 255 })
             }
         }
     }
@@ -279,4 +288,71 @@ test "an empty PNG data chunk still ends the place for palette chunks" {
     assert first.rgba == [255u8,0,0,255]
     assert png_pixels(png_made(1,1,8,3,[("IDAT",[]),("PLTE",red.clone())],[0u8,0]).view_of(),16) is .None
     assert png_pixels(png_made(1,1,8,3,[("PLTE",red.clone()),("IDAT",[]),("tRNS",[0])],[0u8,0]).view_of(),16) is .None
+}
+
+test "PNG data chunks stand together and chunk names are letters" {
+    let packed = std.compress.deflate.deflate_zlib([0u8,9]).view_of().to_vec()
+    let start = packed.view_of()[0..3].to_vec()
+    let rest = packed.view_of()[3..].to_vec()
+    let red:Vec<u8> = [255,0,0]
+    // png_made adds the real data chunk last, after the chunks listed here.
+    for kind in [0u8,3] {
+        let table:Vec<u8> = Vec.filled<u8>(30,7)
+        let lead:Vec<(str,Vec<u8>)> = if kind == 3 { [("PLTE",table)] } else { [] }
+        let near = lead.clone(); near.push(("tEXt",red.clone())); near.push(("IDAT",[]))
+        assert png_pixels(png_made(1,1,8,kind,near,[0u8,9]).view_of(),16) is .Some(_)
+        let split = lead.clone(); split.push(("IDAT",[])); split.push(("tEXt",red.clone()))
+        assert png_pixels(png_made(1,1,8,kind,split,[0u8,9]).view_of(),16) is .None
+        let odd = lead.clone(); odd.push(("tRN+",[0]))
+        assert png_pixels(png_made(1,1,8,kind,odd,[0u8,9]).view_of(),16) is .None
+    }
+    for between in [false,true] {
+        let out = std.bytes.Bytes.new()
+        out.push_u32_be(0x89504e47)
+        out.push_u32_be(0x0d0a1a0a)
+        png_part(mut out,b"IHDR",[0u8,0,0,1,0,0,0,1,8,0,0,0,0])
+        png_part(mut out,b"IDAT",start.view_of())
+        if between { png_part(mut out,b"tEXt",b"a") }
+        png_part(mut out,b"IDAT",rest.view_of())
+        png_part(mut out,b"IEND",b"")
+        assert (png_pixels(out.view_of(),16) is .None) == between
+    }
+}
+
+test "PNG refuses color keys, suggested palettes and unknown color types" {
+    let sizes:[u64;7] = [1,0,3,1,2,0,4]
+    for kind in [0u8,2,4,6] {
+        let rows = Vec.filled<u8>(1+sizes[kind.to_u64()],0)
+        assert png_pixels(png_made(1,1,8,kind,[],rows.view_of()).view_of(),16) is .Some(_)
+        let key = Vec.filled<u8>(if kind == 2 { 6 } else { 2 },0)
+        assert png_pixels(png_made(1,1,8,kind,[("tRNS",key)],rows.view_of()).view_of(),16) is .None
+        assert png_pixels(png_made(1,1,8,kind,[("PLTE",[1,2,3])],rows.view_of()).view_of(),16) is .None
+    }
+    for kind in [1u8,5,7] { for n in 2u64..6 {
+        assert png_pixels(png_made(1,1,8,kind,[("PLTE",[1,2,3])],Vec.filled<u8>(n,0).view_of()).view_of(),16) is .None
+        assert png_pixels(png_made(1,1,8,kind,[],Vec.filled<u8>(n,0).view_of()).view_of(),16) is .None
+    } }
+    assert png_pixels(png_made(1,1,8,3,[("PLTE",[1,2,3]),("tRNS",[])],[0u8,0]).view_of(),16) is .None
+}
+
+test "gray and palette files cook to the same texture as RGBA" {
+    let gray:Vec<u8> = []
+    let index:Vec<u8> = []
+    let full:Vec<u8> = []
+    let table:Vec<u8> = []
+    for i in 0u64..16 { for _ in 0u64..3 { table.push((i*13).to_u8()) } }
+    for y in 0u64..4 {
+        gray.push(0); index.push(0); full.push(0)
+        for x in 0u64..4 { let i = y*4+x; let v = (i*13).to_u8(); gray.push(v); index.push(i.to_u8()); for _ in 0u64..3 { full.push(v) }; full.push(255) }
+    }
+    let a = png_made(4,4,8,0,[],gray.view_of())
+    let b = png_made(4,4,8,3,[("PLTE",table)],index.view_of())
+    let c = png_made(4,4,8,6,[],full.view_of())
+    for role in [rakt.spatial.AtlasRole.Color,rakt.spatial.AtlasRole.Mask] {
+        let want = png(c.view_of(),role) ?? { assert false; return }
+        let first = png(a.view_of(),role) ?? { assert false; return }
+        let second = png_wrapped(b.view_of(),role,.Repeat) ?? { assert false; return }
+        let third = png_wrapped(c.view_of(),role,.Repeat) ?? { assert false; return }
+        assert first.data.view_of() == want.data.view_of() && second.data.view_of() == third.data.view_of()
+    }
 }
