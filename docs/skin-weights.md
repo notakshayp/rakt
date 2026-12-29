@@ -4,7 +4,7 @@
 
 `rakt.weights` gives a mesh its first skin weights from its triangles and a skeleton made of bone segments. It runs offline on the CPU.
 
-Distance to a bone is measured through the inside of the mesh. A hand that hangs next to a leg gets no weight from the leg.
+Distance to a bone is measured through the inside of the mesh, so a hand that hangs next to a leg takes little or no weight from it. A plain straight distance drags such parts along.
 
 | Straight distance | Through the mesh | Through a mesh with holes |
 | --- | --- | --- |
@@ -78,6 +78,6 @@ Time is the median of five runs on a shared Linux x86-64 virtual machine. The ru
 
 - The worst stretch is in the crotch when the legs spread by 80 degrees. The two legs trade weight there within a few centimetres. With `falloff` 2 and `least` 0.01 the stretch stays under 2.8, but 0.096 of the weight then crosses to the other leg. No setting tried met both targets.
 - Triangles must agree on which way they wind. If they do not, less of the inside is filled and distance runs along the surface.
-- Steps through cells make distances up to about a tenth longer than the shortest way.
+- Steps through cells make distances up to 13% longer than the shortest way.
 - Four weights only. Painting, mirroring, copying and showing weights are not part of this.
 - Not tried on a scanned or hand-made character, or timed on a Mac.
