@@ -47,9 +47,11 @@ blood run platecheck.main --release
 | Six labels that grow with the picture | 5.9 µs | 16 µs | 54 µs |
 | Memory allocated to draw them | 0 | 0 | 0 |
 | PNG of a flat picture with those labels | 0.74 ms | 2.6 ms | 9.1 ms |
-| Memory allocated in total for one PNG | 1.1 MB | 2.0 MB | 5.1 MB |
+| The PNG file | 1.6 kB | 3.6 kB | 9.0 kB |
+| Temporary rows, freed after packing | 173 kB | 692 kB | 2.77 MB |
+| All memory allocated for one PNG, with the rows and the file | 1.1 MB | 2.0 MB | 5.1 MB |
 
-Times are from one core of a shared Linux x86-64 virtual machine. A detailed picture takes longer to pack than a flat one.
+Times are from one core of a shared Linux x86-64 virtual machine. A detailed picture takes longer to pack than a flat one. The total counts every allocation, also those freed on the way, so it is not the peak. The peak was not measured.
 
 ## Limits
 
