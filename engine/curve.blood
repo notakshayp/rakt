@@ -23,6 +23,8 @@ pub enum Fault {
     Uneven,
     /// A distance before the start or past the end.
     Range,
+    /// A row that does not fit this curve at its present length. Make a new one.
+    Stale,
     /// Not one whole piece fits.
     Short,
     /// A mesh piece with a bad index, an empty triangle or a point outside its length.
@@ -410,16 +412,32 @@ pub fn row(c:Curve,spacing:f64,rest:Rest) -> Result<Row,Fault> {
     })
 }
 
-/// How many separate marks a row has: one more than its steps, unless the last
-/// would stand on the first of a closed curve.
-pub fn marks(c:Curve,r:Row) -> u64 { if c.closed && r.left < LENGTH_ERROR { r.steps } else { r.steps+1 } }
+/// A row's fields are open, and an edit can change the length under it. It
+/// fits when its steps and what is left add up to the curve as it is now.
+priv fn fits(c:Curve,r:Row) -> bool {
+    if r.steps == 0 || r.steps >= MOST_MARKS || !near(r.spacing) || r.spacing < NEAR ||
+       !(r.first >= 0.0) || !(r.left >= 0.0) { return false }
+    let all = length(c)
+    // `row` allows this much rounding when a spacing fits exactly.
+    let slack = r.spacing*0.000000001+all*0.00000000000001
+    std.f64.abs(r.spacing*r.steps.to_f64()+r.left-all) <= slack &&
+        (r.first == 0.0 || std.f64.abs(r.first-r.left*0.5) <= slack)
+}
 
-/// The distance of mark i, counting from zero.
+/// How many separate marks a row has: one more than its steps, unless the last
+/// would stand on the first of a closed curve. Never more than `MOST_MARKS`.
+pub fn marks(c:Curve,r:Row) -> Result<u64,Fault> {
+    if !fits(c,r) { return .Err(.Stale) }
+    .Ok(if c.closed && r.left < LENGTH_ERROR { r.steps } else { r.steps+1 })
+}
+
+/// The distance of mark i, counting from zero. A row made before the length
+/// changed is refused as `Stale`.
 pub fn mark(c:Curve,r:Row,i:u64) -> Result<f64,Fault> {
-    if i > r.steps || r.steps >= MOST_MARKS { return .Err(.Range) }
+    if !fits(c,r) { return .Err(.Stale) }
+    if i > r.steps { return .Err(.Range) }
     let s = r.first+r.spacing*i.to_f64()
     let all = length(c)
-    if !std.f64.is_finite(s) { return .Err(.Number) }
     // Closed or exact rows end on the curve's end and not a rounding away.
     .Ok(if s > all-0.000000001 || (i == r.steps && r.left < LENGTH_ERROR) { all } else { s })
 }
@@ -677,7 +695,7 @@ test "a refused edit leaves the curve as it was" {
 test "marks state where the leftover length goes" {
     let c = made(line(10.0),false)?
     let end = row(c,3.0,.End)?
-    assert end.steps == 3 && end.first == 0.0 && std.f64.abs(end.left-1.0) < 0.000000001 && marks(c,end) == 4
+    assert end.steps == 3 && end.first == 0.0 && std.f64.abs(end.left-1.0) < 0.000000001 && marks(c,end)? == 4
     let both = row(c,3.0,.Both)?
     assert std.f64.abs(both.first-0.5) < 0.000000001 && both.spacing == 3.0
     let share = row(c,3.0,.Share)?
@@ -693,7 +711,59 @@ test "marks state where the leftover length goes" {
     let round = made(ring(12.0,0.0),true)?
     let posts = row(round,2.0,.Share)?
     // The last mark would stand on the first.
-    assert marks(round,posts) == posts.steps
+    assert marks(round,posts)? == posts.steps
+}
+
+test "a row from another length or with broken numbers places nothing" {
+    let c = made(line(10.0),false)?
+    let forged = Row {first:-1.0,spacing:1.0,steps:2,left:0.0}
+    assert mark(c,forged,0).err() == .Some(.Stale)
+    // Made for 20 m, then used on 10 m: no two marks may land on one end.
+    let long = row(made(line(20.0),false)?,2.0,.End)?
+    for i in 0u64..11 { assert mark(c,long,i).err() == .Some(.Stale) }
+    // The same after an edit, whether the curve shrank or grew.
+    for far in [20.0f64,40.0] { for rest in [Rest.End,Rest.Both,Rest.Share] {
+        let road = made(line(30.0),false)?
+        let old = row(road,4.0,rest)?
+        assert mark(road,old,0).is_ok()
+        let _ = change(mut road,1,.{at:point(0.0,0.0,far),enter:point(0.0,0.0,-8.0),leave:point(0.0,0.0,8.0)})?
+        for i in 0u64..9 { assert mark(road,old,i).err() == .Some(.Stale) }
+        let fresh = row(road,4.0,rest)?
+        assert mark(road,fresh,fresh.steps).is_ok()
+    } }
+    let good = row(c,3.0,.Both)?
+    for bad in [0.0f64/0.0,1.0/0.0,-1.0/0.0,-1.0,0.0,1.0e300] { for part in 0u64..3 {
+        // Starting at zero turns this into a sound `End` row.
+        if part == 0 && bad == 0.0 { continue }
+        let r = good
+        if part == 0 { r.first = bad } else if part == 1 { r.spacing = bad } else { r.left = bad }
+        assert mark(c,r,0).err() == .Some(.Stale)
+    } }
+    for steps in [0u64,2,4,MOST_MARKS,18446744073709551615] {
+        let r = good
+        r.steps = steps
+        assert mark(c,r,0).err() == .Some(.Stale)
+          assert marks(c,r).err() == .Some(.Stale)
+    }
+      assert marks(c,forged).err() == .Some(.Stale) && marks(c,long).err() == .Some(.Stale)
+}
+
+test "the longest row and exact fits stay valid" {
+    let c = made(line(65535.0),false)?
+    let r = row(c,1.0,.End)?
+    assert r.steps == MOST_MARKS-1 && mark(c,r,r.steps)? == length(c)
+      assert marks(c,r)? == MOST_MARKS
+    for spacing in [0.1f64,0.3,0.7,1.0/3.0,2.5,9.999] { for closed in [false,true] { for rest in [Rest.End,Rest.Both,Rest.Share] {
+        let d = made(if closed { ring(12.0,3.0) } else { bends() },closed)?
+        let w = row(d,spacing,rest)?
+        let last = -1.0f64
+        for i in 0..w.steps+1 {
+            let s = mark(d,w,i)?
+            assert s > last && s <= length(d)
+            last = s
+        }
+          assert marks(d,w)? <= w.steps+1
+    } } }
 }
 
 test "a bent piece keeps its length and its seams meet exactly" {

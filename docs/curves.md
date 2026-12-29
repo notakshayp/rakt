@@ -49,6 +49,7 @@ Some things after the edit do change, and `Edit` reports them:
 - Distances shift by `longer`. Pieces and posts after the edit slide along, so bend them again.
 - The frame of later segments turns by one angle, `turn`, although their shape is the same. In the example it is 0.2°. It cannot stay both free of twist and unchanged.
 - On an open curve, nothing before the distance `from` changes. On a closed curve the frame can turn everywhere.
+- Rows belong to the length they were made for. After an edit that changes the length, `marks` and `mark` refuse an old one as `Stale`, so call `row` again.
 - `Share` and `Both` depend on the whole length, so their marks move before the edit too.
 
 ## Accuracy and refusals
