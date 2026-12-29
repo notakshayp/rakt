@@ -54,13 +54,13 @@ These were chosen before the first measurement.
 
 | Target | Limit | Measured | |
 | --- | --- | --- | --- |
-| Time for 100,000 points and seven joints, one thread, release build | 5 s | 0.18 s for 109,312 points | Met |
+| Time for 100,000 points and seven joints, one thread, release build | 5 s | 0.23 s for 109,312 points | Met |
 | Longest stretch of any edge over the 20 test poses, posed length over rest length | 3.0 | 2.67 | Met on the bodies below, not at every tilt |
 | Weight of one leg's joints on any point of the other leg below the crotch | 0.01 | 0.18 | **Missed** |
 
 The gap target is missed near the crotch. The legs are 30 mm apart up to a height of 0.78 m and join at 0.82 m, and the skin just below the join is shared so that it can stretch. Below 0.70 m at most 0.022 crosses on the bodies below, against 0.28 with straight distance.
 
-The result depends a little on how the mesh lies in the grid. In 48 random turns of the closed body, 47 stayed under a stretch of 3.0 and one did not: by 70.8 degrees about (0.067, −0.668, −0.741) it reaches 3.04, and 3.11 with 109,312 points. There 0.22 crosses the whole gap. Over all 48 turns at most 0.030 crosses below 0.70 m. In 40 other random turns the closed body reached at most 3.04, and the body with holes 3.00, with at most 0.031 below 0.70 m.
+The result depends a little on how the mesh lies in the grid. In 48 random turns of the closed body, 47 stayed under a stretch of 3.0 and one did not: by 70.8 degrees about (0.067, −0.668, −0.741) it reaches 3.04, and 3.11 with 109,312 points. There 0.22 crosses the whole gap. Over all 48 turns at most 0.030 crosses below 0.70 m. In 40 other random turns the closed body went over the limit twice, with 3.04 at most, and the body with holes once, by a hair (3.0001). At most 0.031 crossed below 0.70 m.
 
 An earlier version reported this target as met because it measured only below 0.70 m. The limits have not changed. The defaults have: `falloff` went from 4 to 2 and `least` from 0.01 to 0.1. They were chosen on this one figure.
 
@@ -80,7 +80,7 @@ blood run weightcheck.main --release
 | Closed, turned by 45 degrees | 13,274 | 2.43 | 6.44 | 0.169 | 0.280 | 0.022 | 0.280 |
 | With holes, turned by 45 degrees | 12,753 | 2.43 | 6.44 | 0.166 | 0.280 | 0.021 | 0.280 |
 
-Time is the median of five runs on a shared Linux x86-64 virtual machine. The run may hold up to 23 MB besides its input. Outside the suite, stretch was 2.64 for the same body with 595,174 points, and at most 2.88 when turned by 15, 30, 60 and 75 degrees about the vertical.
+Time is the median of five runs on a shared Linux x86-64 virtual machine. The run may hold up to 44 MB besides its input. Outside the suite, stretch was 2.64 for the same body with 595,174 points, and at most 2.88 when turned by 15, 30, 60 and 75 degrees about the vertical.
 
 `--grid` also saves the filled cells and 84 distances as `prism-results/weights/grid.json`. A separate search with SciPy 1.18.1 on those cells, written from the rules above, gave the same distances to within 4 × 10⁻¹⁶ m.
 
