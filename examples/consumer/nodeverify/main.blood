@@ -1,0 +1,141 @@
+namespace nodeverify
+
+/// Functional comparison only. No timing claim for a software device.
+@derive(std.Json)
+priv struct Report {
+    ok:bool = false
+    device:str = ""
+    software:bool = false
+    pipelines:u64 = 0
+    edits:u64 = 0
+    samples:u64 = 0
+    max_error:f64 = 0.0
+    max_offset_m:f64 = 0.0
+}
+
+priv fn compare(mut r:Report,m:rakt.surface_graph.Material,q:rakt.surface_graph.Instance,
+        a:rakt.surface_graph.Atlas,points:[rakt.spatial.Point],buffers:[vulkan.Buffer]) -> bool needs { vulkan.Heap } {
+    for i in 0..points.len() {
+        let p = points[i]
+        let f = rakt.surface_graph.sample(m,q,a,p.x,p.y,p.z) ?? return false
+        let expected = nodecheck.components(f)
+        for j in 0u64..11 {
+            let value = vulkan.getf(buffers[2+j/4],i*4+j%4)
+            let error = std.f64.abs(value-expected[j])
+            if !std.f64.is_finite(error) { return false }
+            r.max_error = std.f64.max(r.max_error,error)
+            if j==8 { r.max_offset_m = std.f64.max(r.max_offset_m,error) }
+        }
+        if vulkan.getf(buffers[4],i*4+3)!=0.0 { return false }
+    }
+    r.samples += points.len()
+    true
+}
+
+priv fn batch(mut d:vulkan.Device,mut p:vulkan.Pen,buffers:[vulkan.Buffer],pipeline:u64,
+        work:rakt.surface_graph.Dispatch) -> Result<bool,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap } {
+    if buffers.len()!=6 || work.output_bytes!=buffers[0].size || work.numbers.len()!=buffers[5].size ||
+       work.coordinates.len()*4!=work.output_bytes || buffers[2].size!=work.output_bytes ||
+       buffers[3].size!=work.output_bytes || buffers[4].size!=work.output_bytes {
+        return .Err(.{call:"sizes",code:-1})
+    }
+    for i in 0..work.coordinates.len() {
+        if !vulkan.put32(buffers[0],i,std.f32.to_bits(work.coordinates[i])) { return .Err(.{call:"coordinates",code:-1}) }
+    }
+    for i in 0..work.numbers.len()/4 {
+        if !vulkan.put32(buffers[5],i,std.bytes.load_u32_le(work.numbers.view_of(),i*4)) {
+            return .Err(.{call:"numbers",code:-1})
+        }
+    }
+    // A missed write must not look like a correct zero or a previous edit.
+    for k in 2u64..5 { for i in 0..work.output_bytes/4 {
+        if !vulkan.put32(buffers[k],i,0x7fc00000) { return .Err(.{call:"outputs",code:-1}) }
+    } }
+    let _ = vulkan.begin(d,mut p)?
+    let w = vulkan.words()
+    for b in buffers { vulkan.add_address(mut w,b.address) }
+    if !vulkan.run_rows(d,mut p,pipeline,w,work.groups_x,1) { return .Err(.{call:"dispatch",code:-1}) }
+    let _ = vulkan.finish(mut d,mut p)?
+    .Ok(true)
+}
+
+priv fn recipe(mut d:vulkan.Device,mut p:vulkan.Pen,mut r:Report,a:rakt.surface_graph.Atlas,
+        id:u64) -> Result<bool,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+    let text = nodecheck.recipe(id) ?? return .Err(.{call:"recipe",code:-1})
+    let .Ok(m) = rakt.surface_graph.open(text,0) else { return .Err(.{call:"material",code:-1}) }
+    let k = rakt.surface_graph.kernel(m)
+    let .Ok(source) = rakt.shade.write(k,.Glsl) else { return .Err(.{call:"source",code:-1}) }
+    let words = vulkan.compile(source,"comp","prism-results/nodes/check-$id") ?? return .Err(.{call:"glslang",code:-1})
+    let module = vulkan.shader(d,mut p,words.view_of())?
+    let pipeline = match vulkan.compute(d,mut p,module) {
+        .Ok(x) => x
+        .Err(e) => { vulkan.drop_shader(d,module); return .Err(move e) }
+    }
+    r.pipelines += 1
+    let buffers:Vec<vulkan.Buffer> = []
+    let result = evaluate(mut d,mut p,mut r,a,m,pipeline,mut buffers)
+    for b in move buffers { vulkan.drop_buffer(d,move b) }
+    vulkan.drop_pipeline(d,pipeline)
+    vulkan.drop_shader(d,module)
+    move result
+}
+
+priv fn evaluate(mut d:vulkan.Device,mut p:vulkan.Pen,mut r:Report,a:rakt.surface_graph.Atlas,
+        m:rakt.surface_graph.Material,pipeline:u64,mut buffers:Vec<vulkan.Buffer>)
+        -> Result<bool,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap } {
+    let q = rakt.surface_graph.instance(m)
+    let points = Vec.filled<rakt.spatial.Point>(4096,rakt.spatial.v(0.0,0.0,0.0))
+    let pixels = rakt.surface_graph.texels(a)
+    for t in 0u64..64 {
+        if !rakt.surface_graph.set_value(m,mut q,1,t.to_f64()/63.0) { return .Err(.{call:"edit",code:-1}) }
+        r.edits += 1
+        for i in 0..points.len() {
+            let xyz = nodecheck.probe(i,t)
+            points[i] = rakt.spatial.v(xyz[0],xyz[1],xyz[2])
+        }
+        let work = rakt.surface_graph.dispatch(m,q,a,points.view_of()) ?? return .Err(.{call:"prepare",code:-1})
+        if t==0 {
+            let bytes = work.output_bytes
+            for size in [bytes,pixels.len()*4,bytes,bytes,bytes,work.numbers.len()] {
+                let b = vulkan.buffer(mut d,mut p,size)?
+                buffers.push(move b)
+            }
+            for i in 0..pixels.len() {
+                if !vulkan.put32(buffers[1],i,pixels[i]) { return .Err(.{call:"atlas",code:-1}) }
+            }
+        }
+        let _ = batch(mut d,mut p,buffers.view_of(),pipeline,work)?
+        if !compare(mut r,m,q,a,points.view_of(),buffers.view_of()) { return .Err(.{call:"readback",code:-1}) }
+    }
+    .Ok(true)
+}
+
+priv fn run(mut p:vulkan.Pen,mut r:Report) -> Result<bool,vulkan.Fault>
+        needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+    let a = nodecheck.maps() ?? return .Err(.{call:"maps",code:-1})
+    let d = vulkan.open(mut p,"",true,[])?
+    r.device = d.name.clone()
+    r.software = d.kind==4
+    for id in 0u64..4 {
+        if recipe(mut d,mut p,mut r,a,id) is .Err(e) {
+            vulkan.shut(move d)
+            return .Err(move e)
+        }
+    }
+    vulkan.shut(move d)
+    r.ok = r.pipelines==4 && r.edits==256 && r.samples==1048576 && r.max_error<=0.001 && r.max_offset_m<=0.001
+    .Ok(r.ok)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio,std.sys.Fs,std.sys.Process } {
+    provide { vulkan.Vk,vulkan.Heap } {
+        let _ = std.sys.Fs.make_dir_all("prism-results/nodes") ?? return 2
+        let p = vulkan.pen(262144) ?? return 2
+        let r = Report {}
+        let result = run(mut p,mut r)
+        vulkan.drop_pen(move p)
+        if result is .Err(why) { std.sys.Stdio.eprintln("${why.call} ${why.code}") }
+        let _ = std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+        if r.ok { 0 } else { 1 }
+    }
+}
