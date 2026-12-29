@@ -36,6 +36,29 @@ the vertex position at every sample. Set a maximum absolute error of
 the CPU and software-device checks. Compare 64 batches of 4,096 samples
 per material and keep control work outside the timing.
 
+## Distance filtering
+
+A distant surface can put many source texels under one pixel. For a
+known square footprint call `rakt.surface_graph.filtered(atlas,span)`
+once at load time. Pass the returned atlas to the same graph using
+`sample` or `dispatch`. It averages each linear RGB sheet independently
+and rounds each output channel once. The span must divide the side
+exactly and be at least two. An empty atlas or invalid span returns
+`.None`. Keep the source atlas for close views. At span four the new
+level uses one sixteenth of the original texel storage.
+
+In the exported consumer run `blood run nodecheck.main --release -- --distance`.
+It writes `center.png` and `filtered.png` in `prism-results/nodes`.
+Both views show the same 384 × 384 brick pattern at 96 × 96. The reference
+averages sixteen full graph evaluations per pixel. The 9,216 filtered
+pixels must have lower mean absolute linear RGB error than ordinary
+bilinear sampling and at most 0.002 error per channel.
+
+This test measures brick albedo. The caller chooses the level. Nonlinear
+operations such as normalizing a vector after filtering can differ from
+averaging the shaded result. Automatic footprint selection, anisotropy
+and physical device costs remain open.
+
 ## Try a material
 
 The [studio](../examples/consumer/nodecheck) renders the same material on a
