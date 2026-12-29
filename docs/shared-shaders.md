@@ -301,6 +301,25 @@ These nearest-rank percentiles include first frames. In each large pair, the sec
 
 The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the four rings of the sun.
 
+#### Local lamps at a large origin
+
+Export the consumer as described in [Linux Vulkan](linux-vulkan.md#what-you-need) and use Blood 0.0.19. The control runs the earlier absolute packing on the same scene. Each run uses the existing `shine` kernel with Vulkan validation enabled.
+
+```sh
+blood run shadecheck.main --release -- lamp-origin absolute
+blood run shadecheck.main --release -- lamp-origin
+```
+
+The CPU lit all 64 receiver pixels at each origin. At large origins, absolute single-precision data rounded away the small lamp-to-surface separation. The updated packing uses `rakt.lamps.lamp_rows_from` and `sun_rows_from` with the same origin as the receiver positions. It subtracts the origin in Blood before converting to device floats. Depth, directions, tile indices, shadow maps and the shader stay the same. The world-space packers remain available for consumers that use world-space positions throughout.
+
+| Camera origin on llvmpipe | Absolute-packed pixels lit | Camera-relative pixels lit | Pixels outside the 0.00001 RGB tolerance, before → after |
+| --- | ---: | ---: | ---: |
+| 0 m | 64 | 64 | 0 → 0 |
+| +16,777,216 m | 0 | 64 | 64 → 0 |
+| −16,777,216 m | 0 | 64 | 64 → 0 |
+
+The absolute control exited 1 with a maximum linear RGB channel error of 1.312264. The camera-relative run exited 0 with a maximum of 0.000000198. Each origin uses one dispatch and 18,756 bytes of buffers in both runs. Validation stderr was empty. This is a deterministic software-device lighting check for [#209](https://github.com/notakshayp/rakt/issues/209).
+
 `rakt.kernels.lay_marks` does the work of [`rakt.decals.lay`](decals.md) for a list of surface points. `rakt.decals.rows` prepares the pool. Its pictures never change, so ask for them once.
 
 | 10,000 marks in the yard, every pixel at 640 × 360 | From afar | Close, two moments |

@@ -1,0 +1,153 @@
+namespace rakt.finish
+
+/// Independent path reference. It shares input validation and vector math
+/// with the direct evaluator, but no lighting, split, slab or GGX routines.
+/// Average the paths for each branch separately, then sum the averages.
+/// Diffuse includes fabric. Emission and uncovered background are separate.
+@derive(Copy,Eq)
+pub enum Branch { Diffuse, Base, Coat, Flakes, Transmission }
+
+@derive(Copy)
+pub struct Step {
+    pub direction:rakt.spatial.Point
+    pub weight:rakt.spatial.Point
+    pub offset_m:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}
+}
+
+@derive(Copy)
+pub struct Walker {
+    m:Material
+    u:rakt.spatial.Point
+    v:rakt.spatial.Point
+    n:rakt.spatial.Point
+    eye:rakt.spatial.Point
+    view:rakt.spatial.Point
+}
+
+pub fn walker(m:Material,eye:rakt.spatial.Point) -> Option<Walker> {
+    if !valid(m) { return .None }
+    let e = unit(eye) ?? return .None
+    let n = unit(m.sample.normal) ?? return .None
+    let z = rakt.spatial.dot(e,n)
+    if z < 1.0e-6 { return .None }
+    let t = if m.anisotropy > 0.0 { unit(m.tangent) ?? return .None }
+            else if std.f64.abs(n.x) < 0.8 { rakt.spatial.v(1.0,0.0,0.0) } else { rakt.spatial.v(0.0,1.0,0.0) }
+    let v = unit(rakt.spatial.cross(n,t)) ?? return .None
+    let u = rakt.spatial.cross(v,n)
+    .Some(.{m:m,u:u,v:v,n:n,eye:e,view:.{x:rakt.spatial.dot(e,u),y:rakt.spatial.dot(e,v),z:std.f64.min(z,1.0)}})
+}
+
+priv fn schlick(f:f64,z:f64) -> f64 {
+    let s = std.f64.max(0.0,1.0-z)
+    let q = s*s
+    f+(1.0-f)*(q*q*s)
+}
+
+@derive(Copy)
+priv struct Pieces {
+    top:f64, cloth:f64, flake:f64, spec:rakt.spatial.Point, matte:f64, pass:f64
+}
+
+/// Compute the transmitted power directly from the two wave admittances.
+/// This reference does not use the reflected amplitudes in divide.
+priv fn crossing(n:f64,z:f64) -> f64 {
+    if n == 1.0 { return 1.0 }
+    let k = (1.0-n)/(1.0+n)
+    let f = k*k
+    let fast = 1.0-schlick(f,z)
+    if f >= 0.02 { return fast }
+    let eta = 1.0/n
+    let c = std.f64.sqrt((1.0-eta)*(1.0+eta)+eta*eta*z*z)
+    let s = eta*z+c
+    let p = z+eta*c
+    let power = std.f64.min(1.0,2.0*eta*z*c*(1.0/(s*s)+1.0/(p*p)))
+    if f <= 0.01 { return power }
+    let t = (0.02-f)/0.01
+    fast+(power-fast)*t*t*(3.0-2.0*t)
+}
+
+priv fn pieces(m:Material,z:f64) -> Pieces {
+    let edge = 1.0-z
+    let top = schlick(0.04,z)*m.coat
+    let cloth = m.sheen*(1.0-top)*(0.1+0.9*edge*edge*edge)
+    let left = 1.0-top-cloth
+    let t = left*(1.0-m.flakes)
+    let a = m.sample.albedo
+    let pass = crossing(m.ior,z)
+    let spec = 1.0-pass
+    let conductor = t*m.sample.metalness
+    let glass = t*(1.0-m.sample.metalness)
+    let diffuse = glass*pass
+    .{top:top,cloth:cloth,flake:left*m.flakes,
+        spec:.{x:glass*spec+conductor*schlick(a.x,z),y:glass*spec+conductor*schlick(a.y,z),z:glass*spec+conductor*schlick(a.z,z)},
+        matte:diffuse*(1.0-m.transmission),pass:diffuse*m.transmission}
+}
+
+priv fn through_slab(w:Walker) -> Step {
+    let m = w.m
+    let q = pieces(m,w.view.z)
+    let s = Step {direction:rakt.motion.scale(w.eye,-1.0),weight:rakt.motion.scale(m.sample.albedo,q.pass*m.sample.alpha)}
+    if q.pass == 0.0 || m.thickness_m == 0.0 { return s }
+    let eta = 1.0/m.ior
+    let z = w.view.z
+    let c = std.f64.sqrt((1.0-eta)*(1.0+eta)+eta*eta*z*z)
+    let depth = m.thickness_m/c
+    let p = rakt.motion.scale(w.eye,-eta)
+    s.offset_m = rakt.motion.scale(rakt.motion.plus(p,rakt.motion.scale(w.n,eta*z-c)),depth)
+    let exit = crossing(m.ior,z)
+    s.weight.x *= exit*std.f64.exp(-depth*m.absorption_m.x)
+    s.weight.y *= exit*std.f64.exp(-depth*m.absorption_m.y)
+    s.weight.z *= exit*std.f64.exp(-depth*m.absorption_m.z)
+    s
+}
+
+priv fn contribution(w:Walker,which:Branch,z:f64) -> rakt.spatial.Point {
+    let a = pieces(w.m,w.view.z)
+    let b = pieces(w.m,z)
+    if which == .Coat {
+        let k = std.f64.min(a.top,b.top)
+        return rakt.spatial.v(k,k,k)
+    }
+    if which == .Flakes { return rakt.motion.scale(w.m.flake_color,std.f64.min(a.flake,b.flake)) }
+    if which == .Diffuse {
+        return rakt.motion.plus(rakt.motion.scale(w.m.sample.albedo,std.f64.min(a.matte,b.matte)),
+            rakt.motion.scale(w.m.sheen_color,std.f64.min(a.cloth,b.cloth)))
+    }
+    rakt.spatial.v(std.f64.min(a.spec.x,b.spec.x),std.f64.min(a.spec.y,b.spec.y),std.f64.min(a.spec.z,b.spec.z))
+}
+
+/// Two uniform coordinates in [0,1). A path with zero weight contributes
+/// zero, even if it hit the underside. Never discard it from the divisor.
+/// Visible GGX normals via the spherical cap construction of Dupuy & Benyoub.
+pub fn bounce(w:Walker,which:Branch,a:f64,b:f64) -> Option<Step> {
+    if !(a >= 0.0 && a < 1.0 && b >= 0.0 && b < 1.0) { return .None }
+    if which == .Transmission { return .Some(through_slab(w)) }
+    let mask = w.m.sample.alpha
+    let turn = 6.283185307179586*b
+    let l = rakt.spatial.v(0.0,0.0,1.0)
+    if which == .Diffuse {
+        let r = std.f64.sqrt(a)
+        l = rakt.spatial.v(r*std.f64.cos(turn),r*std.f64.sin(turn),std.f64.sqrt(1.0-a))
+    } else {
+        let m = w.m
+        let r = if which == .Coat { m.coat_roughness } else if which == .Flakes { m.flake_roughness } else { m.sample.roughness }
+        let ratio = if which == .Base { std.f64.sqrt(1.0-0.9*m.anisotropy) } else { 1.0 }
+        let x = r*r/ratio
+        let y = r*r*ratio
+        let e = w.view
+        let v = rakt.spatial.v(e.x*x,e.y*y,e.z)
+        v = rakt.motion.scale(v,1.0/std.f64.sqrt(rakt.spatial.dot(v,v)))
+        let z = 1.0-a*(1.0+v.z)
+        let rr = std.f64.sqrt(std.f64.max(0.0,1.0-z*z))
+        let h = rakt.spatial.v(x*(v.x+rr*std.f64.cos(turn)),y*(v.y+rr*std.f64.sin(turn)),std.f64.max(0.0,v.z+z))
+        let hh = rakt.spatial.dot(h,h)
+        let zero = Step {direction:w.n,weight:rakt.spatial.v(0.0,0.0,0.0)}
+        if hh == 0.0 { return .Some(zero) }
+        l = rakt.spatial.minus(rakt.motion.scale(h,2.0*rakt.spatial.dot(h,e)/hh),e)
+        if l.z <= 0.0 { return .Some(zero) }
+        let slope = (x*x*l.x*l.x+y*y*l.y*l.y)/(l.z*l.z)
+        mask *= 2.0/(1.0+std.f64.sqrt(1.0+slope))
+    }
+    let dir = rakt.motion.plus(rakt.motion.scale(w.n,l.z),rakt.motion.plus(rakt.motion.scale(w.u,l.x),rakt.motion.scale(w.v,l.y)))
+    .Some(.{direction:dir,weight:rakt.motion.scale(contribution(w,which,std.f64.min(1.0,l.z)),mask)})
+}

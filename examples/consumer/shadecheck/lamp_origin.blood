@@ -1,0 +1,95 @@
+namespace shadecheck
+
+@derive(std.Json)
+priv struct LampOriginRow {
+    origin:f64, pixels:u64, cpu_lit:u64, device_lit:u64 = 0, different:u64 = 0,
+    nonfinite:u64 = 0, worst:f64 = 0.0, calls:u64 = 1, bytes:u64
+}
+@derive(std.Json)
+priv struct LampOrigins { ok:bool, device:str, software:bool, rows:Vec<LampOriginRow> }
+
+/// The same close lamp and patch of surface points at three world origins.
+priv fn lamp_origin_row(mut d:vulkan.Device,mut p:vulkan.Pen,origin:f64,absolute:bool) -> Result<LampOriginRow,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+    let wide = 8u64
+    let tall = 8u64
+    let count = wide*tall
+    let eye = rakt.lamps.Eye {eye:rakt.spatial.v(origin+0.25,0.0,0.0),forward:rakt.spatial.v(0.0,0.0,1.0),side:rakt.spatial.v(1.0,0.0,0.0),up:rakt.spatial.v(0.0,1.0,0.0),wide:0.035,tall:0.035,near:0.1,far:20.0}
+    let lamps:Vec<rakt.lamps.Lamp> = [.{id:1,place:rakt.spatial.v(origin+0.625,0.0,4.0),reach:0.75,power:rakt.spatial.v(0.1,0.06,0.02)}]
+    let sorted = rakt.lamps.sort(eye,lamps.view_of()) ?? return .Err(.{call:"sort",code:-1})
+    let sun = rakt.lamps.cast([],8,[])
+    let atlas = rakt.lamps.atlas()
+    let zero = rakt.spatial.v(0.0,0.0,0.0)
+    let origin_of_rows = if absolute { zero } else { eye.eye }
+    let normal = rakt.spatial.v(1.0,0.0,0.0)
+    let shot = rakt.nearby.Shot {wide:wide,tall:tall,eye:eye,depth:[],out:[],light:[]}
+    let places:Vec<f64> = []
+    let normals:Vec<f64> = []
+    let wanted:Vec<rakt.spatial.Point> = []
+    let cpu_lit = 0u64
+    for i in 0..count {
+        let x = (i%wide).to_f64()+0.5
+        let y = (i/wide).to_f64()+0.5
+        let point = rakt.nearby.place(shot,x,y,4.0)
+        let light = rakt.lamps.arriving(atlas,sorted,lamps.view_of(),sun,zero,zero,point,normal,x/wide.to_f64(),y/tall.to_f64(),4.0)
+        if light.x > 0.0 { cpu_lit += 1 }
+        wanted.push(light)
+        let local = rakt.spatial.minus(point,origin_of_rows)
+        for q in [local.x,local.y,local.z,4.0] { places.push(q) }
+        for q in [normal.x,normal.y,normal.z,0.0] { normals.push(q) }
+    }
+    let args = rakt.lamps.shine_numbers(wide,tall,sorted,sun,zero,zero)
+    let packed = rakt.lamps.lamp_rows_from(lamps.view_of(),origin_of_rows)
+    let lists:Vec<vulkan.Buffer> = []
+    let old = d.allocated
+    for i in 0u64..10 {
+        let fresh = match i {
+            0 => room(mut d,mut p,places.view_of()),
+            1 => room(mut d,mut p,normals.view_of()),
+            2 => room(mut d,mut p,packed.view_of()),
+            5 => whole(mut d,mut p,sorted.first.view_of()),
+            6 => whole(mut d,mut p,sorted.list.view_of()),
+            9 => vulkan.buffer(mut d,mut p,count*16),
+            _ => room(mut d,mut p,[])
+        }
+        match fresh { .Ok(b) => { lists.push(b) }, .Err(e) => { return .Err(move e) } }
+    }
+    let at:Vec<u64> = []
+    for b in lists { at.push(b.address) }
+    let resident = d.allocated-old
+    let current = d.allocated
+    if once(mut d,mut p,rakt.kernels.shine(),at.view_of(),args.view_of(),count) is .Err(e) { return .Err(move e) }
+    let row = LampOriginRow {origin:origin,pixels:count,cpu_lit:cpu_lit,bytes:resident+d.allocated-current}
+    for i in 0..count {
+        let w = wanted[i]
+        let got = [vulkan.getf(lists[9],i*4),vulkan.getf(lists[9],i*4+1),vulkan.getf(lists[9],i*4+2)]
+        if got[0] > 0.0 { row.device_lit += 1 }
+        let expected = [w.x,w.y,w.z]
+        let gap = 0.0
+        let finite = true
+        for c in 0u64..3 {
+            let difference = std.f64.abs(got[c]-expected[c])
+            if std.f64.is_finite(difference) { gap = std.f64.max(gap,difference) }
+            else { finite = false }
+        }
+        if !finite { row.nonfinite += 1 }
+        if !finite || gap > 0.00001 { row.different += 1 }
+        row.worst = std.f64.max(row.worst,gap)
+    }
+    for b in move lists { vulkan.drop_buffer(d,move b) }
+    .Ok(move row)
+}
+
+priv fn lamp_origin_demo(mut p:vulkan.Pen,absolute:bool) -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let d = match vulkan.open(mut p,"",true,[]) { .Ok(q) => q, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 } }
+    defer vulkan.shut(move d)
+    let result = LampOrigins {ok:true,device:d.name.clone(),software:d.kind == 4,rows:[]}
+    for origin in [0.0f64,16777216.0,-16777216.0] {
+        let r = match lamp_origin_row(mut d,mut p,origin,absolute) {
+            .Ok(q) => q, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 }
+        }
+        if r.different != 0 || r.cpu_lit != 64 || r.device_lit != 64 { result.ok = false }
+        result.rows.push(move r)
+    }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? return 3
+    if result.ok { 0 } else { 1 }
+}
