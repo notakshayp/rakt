@@ -179,7 +179,7 @@ priv fn mesh_plan(positions:[rakt.spatial.Point],indices:[u32],joints:u64,settin
     let n = positions.len()
     // In real numbers, because a caller may raise every limit.
     let work = cells.to_f64()*3.0+joints.to_f64()*(cells.to_f64()*26.0+n.to_f64()*8.0)+segments.to_f64()*(walk(size)+n).to_f64()
-    let cap = caps(positions,indices,origin,settings.cell)
+    let cap = caps(positions,indices,origin,size,settings.cell)
     let count = indices.len()/3
     let rims = !cap.edge.is_empty()
     if rims { work += cells.to_f64()*3.0 }
@@ -241,36 +241,68 @@ priv fn corners(positions:[rakt.spatial.Point],indices:[u32],cap:Caps,t:u64) -> 
     [lay(positions[e.0.to_u64()]),lay(positions[e.1.to_u64()]),lay(cap.middle[cap.rim[t-count].to_u64()])]
 }
 
-@derive(Copy,Eq,Hash)
-priv struct Spot { x:i64, y:i64, z:i64 }
+/// A place in the weld grid along one axis, a hundredth of a cell wide. `more`
+/// looks a little to one side.
+@inline
+priv fn notch(x:f64,origin:f64,cell:f64,more:f64) -> u64 { std.num.max<i64>(std.f64.floor((x-origin)/(cell*0.01)+more).to_i64(),0).to_u64() }
 
-/// Find the open rims and join each to the middle of its edges. Points less
-/// than a hundred-thousandth of a cell apart always count as one, because
-/// files often repeat a point with another rounding.
-priv fn caps(positions:[rakt.spatial.Point],indices:[u32],origin:[f64;3],cell:f64) -> Caps {
-    let root:Vec<u32> = []
-    let seen = Map.new<Spot,u32>()
-    let wide = cell*0.01
+/// The weld place of each point that a triangle uses, sorted by place and then
+/// by point. The bounds of the grid come from the same points, and it has fewer
+/// than 2^32 cells, so a place always fits in 64 bits.
+priv fn spots(positions:[rakt.spatial.Point],indices:[u32],origin:[f64;3],size:[u64;3],cell:f64) -> Vec<(u64,u32)> {
+    let used = Vec.filled<bool>(positions.len(),false)
+    let n = 0u64
+    for i in indices { if !used[i.to_u64()] { used[i.to_u64()] = true; n += 1 } }
+    let list = Vec.with_capacity<(u64,u32)>(n)
     for i in 0..positions.len() {
-        root.push(i.to_u32())
-        let lo = [0i64;3]
-        let hi = [0i64;3]
+        if !used[i] { continue }
         let q = lay(positions[i])
-        for k in 0u64..3 {
-            // A point that no triangle uses can be far off.
-            let at = std.num.clamp<f64>((q[k]-origin[k])/wide,-1000000000000000.0,1000000000000000.0)
-            lo[k] = std.f64.floor(at).to_i64()
-            hi[k] = std.f64.floor(at+0.001).to_i64()
-        }
-        for x in lo[0]..=hi[0] { for y in lo[1]..=hi[1] { for z in lo[2]..=hi[2] {
-            let key = Spot {x:x,y:y,z:z}
-            if seen.lookup(key) is .Some(other) { join(mut root,i.to_u32(),other) } else { seen.insert(key,i.to_u32()) }
+        list.push((notch(q[0],origin[0],cell,0.0)+size[0]*100*(notch(q[1],origin[1],cell,0.0)+size[1]*100*notch(q[2],origin[2],cell,0.0)),i.to_u32()))
+    }
+    list.sort()
+    list
+}
+
+/// Join points less than a hundred-thousandth of a cell apart, because files
+/// often repeat a point with another rounding.
+priv fn weld(positions:[rakt.spatial.Point],indices:[u32],origin:[f64;3],size:[u64;3],cell:f64,mut root:Vec<u32>) {
+    let list = spots(positions,indices,origin,size,cell)
+    for i in 1..list.len() { if list[i].0 == list[i-1].0 { join(mut root,list[i].1,list[i-1].1) } }
+    for (own,i) in list {
+        let q = lay(positions[i.to_u64()])
+        let lo = [0u64;3]
+        let hi = [0u64;3]
+        for k in 0u64..3 { lo[k] = notch(q[k],origin[k],cell,-0.001); hi[k] = notch(q[k],origin[k],cell,0.001) }
+        if lo == hi { continue }
+        for z in lo[2]..=hi[2] { for y in lo[1]..=hi[1] { for x in lo[0]..=hi[0] {
+            let key = x+size[0]*100*(y+size[1]*100*z)
+            if key == own { continue }
+            // The first entry of that place, if it has any.
+            let a = 0u64
+            let b = list.len()
+            while a < b { let m = (a+b)/2; if list[m].0 < key { a = m+1 } else { b = m } }
+            if a < list.len() && list[a].0 == key { join(mut root,i,list[a].1) }
         } } }
     }
+}
+
+/// Find the open rims and join each to the middle of its edges. Every list has
+/// its full size from the start, so that `plan` can state what they take.
+priv fn caps(positions:[rakt.spatial.Point],indices:[u32],origin:[f64;3],size:[u64;3],cell:f64) -> Caps {
+    let root = Vec.with_capacity<u32>(positions.len())
+    for i in 0..positions.len() { root.push(i.to_u32()) }
+    weld(positions,indices,origin,size,cell,mut root)
     // Edges walked from the lower point to the higher, and the other way. What
     // is left when both are taken off against each other is open.
-    let up:Vec<u64> = []
-    let down:Vec<u64> = []
+    let ups = 0u64
+    let downs = 0u64
+    for t in 0..indices.len()/3 { for k in 0u64..3 {
+        let a = top(mut root,indices[t*3+k])
+        let b = top(mut root,indices[t*3+(k+1)%3])
+        if a < b { ups += 1 } else if b < a { downs += 1 }
+    } }
+    let up = Vec.with_capacity<u64>(ups)
+    let down = Vec.with_capacity<u64>(downs)
     for t in 0..indices.len()/3 { for k in 0u64..3 {
         let a = top(mut root,indices[t*3+k]).to_u64()
         let b = top(mut root,indices[t*3+(k+1)%3]).to_u64()
@@ -279,57 +311,69 @@ priv fn caps(positions:[rakt.spatial.Point],indices:[u32],origin:[f64;3],cell:f6
     up.sort()
     down.sort()
     let c = Caps {edge:[],rim:[],middle:[]}
-    let i = 0u64
-    let j = 0u64
-    while i < up.len() || j < down.len() {
-        if i < up.len() && j < down.len() && up[i] == down[j] { i += 1; j += 1; continue }
-        if j == down.len() || i < up.len() && up[i] < down[j] {
-            c.edge.push(((up[i]&4294967295).to_u32(),(up[i]>>32).to_u32()))
-            i += 1
-        } else {
-            c.edge.push(((down[j]>>32).to_u32(),(down[j]&4294967295).to_u32()))
-            j += 1
+    // Count what is open, then keep it.
+    for round in 0u64..2 {
+        let i = 0u64
+        let j = 0u64
+        let open = 0u64
+        while i < up.len() || j < down.len() {
+            if i < up.len() && j < down.len() && up[i] == down[j] { i += 1; j += 1; continue }
+            open += 1
+            if j == down.len() || i < up.len() && up[i] < down[j] {
+                if round == 1 { c.edge.push(((up[i]&4294967295).to_u32(),(up[i]>>32).to_u32())) }
+                i += 1
+            } else {
+                if round == 1 { c.edge.push(((down[j]>>32).to_u32(),(down[j]&4294967295).to_u32())) }
+                j += 1
+            }
         }
+        if open == 0 { return c }
+        if round == 0 { c.edge = Vec.with_capacity<(u32,u32)>(open) }
     }
-    if c.edge.is_empty() { return c }
     for e in c.edge { join(mut root,e.0,e.1) }
     let number = Vec.filled<u32>(positions.len(),NOWHERE)
-    let edges:Vec<f64> = []
+    let rims = 0u64
+    c.rim = Vec.with_capacity<u32>(c.edge.len())
     for e in c.edge {
         let r = top(mut root,e.0).to_u64()
-        if number[r] == NOWHERE { number[r] = edges.len().to_u32(); edges.push(0.0); c.middle.push(rakt.spatial.v(0.0,0.0,0.0)) }
-        let n = number[r].to_u64()
+        if number[r] == NOWHERE { number[r] = rims.to_u32(); rims += 1 }
         c.rim.push(number[r])
+    }
+    let edges = Vec.filled<f64>(rims,0.0)
+    c.middle = Vec.filled<rakt.spatial.Point>(rims,rakt.spatial.v(0.0,0.0,0.0))
+    for i in 0..c.edge.len() {
+        let n = c.rim[i].to_u64()
         edges[n] += 1.0
         // Measured from the corner of the grid, so that a mesh far away keeps its digits.
-        let a = lay(positions[e.0.to_u64()])
-        let b = lay(positions[e.1.to_u64()])
+        let a = lay(positions[c.edge[i].0.to_u64()])
+        let b = lay(positions[c.edge[i].1.to_u64()])
         c.middle[n].x += (a[0]-origin[0]+b[0]-origin[0])*0.5
         c.middle[n].y += (a[1]-origin[1]+b[1]-origin[1])*0.5
         c.middle[n].z += (a[2]-origin[2]+b[2]-origin[2])*0.5
     }
-    for n in 0..edges.len() {
+    for n in 0..rims {
         let m = c.middle[n]
         c.middle[n] = rakt.spatial.v(origin[0]+m.x/edges[n],origin[1]+m.y/edges[n],origin[2]+m.z/edges[n])
     }
     // A long rim, such as the seam of a sleeve with both its ends, would get
     // caps that hollow out the limb. Cap only rims that are close to flat and
     // round, where most of the cap faces one way. Others stay open.
-    let faces = Vec.filled<rakt.spatial.Point>(edges.len(),rakt.spatial.v(0.0,0.0,0.0))
-    let area = Vec.filled<f64>(edges.len(),0.0)
+    let faces = Vec.filled<rakt.spatial.Point>(rims,rakt.spatial.v(0.0,0.0,0.0))
+    let area = Vec.filled<f64>(rims,0.0)
     for i in 0..c.edge.len() {
         let n = c.rim[i].to_u64()
         let x = rakt.spatial.cross(rakt.spatial.minus(positions[c.edge[i].0.to_u64()],c.middle[n]),rakt.spatial.minus(positions[c.edge[i].1.to_u64()],c.middle[n]))
         faces[n] = rakt.motion.plus(faces[n],x)
         area[n] += std.f64.sqrt(rakt.spatial.dot(x,x))
     }
-    let kept = Caps {edge:[],rim:[],middle:[]}
+    let kept = 0u64
     for i in 0..c.edge.len() {
         let n = c.rim[i].to_u64()
-        if std.f64.sqrt(rakt.spatial.dot(faces[n],faces[n])) >= area[n]*ROUND { kept.edge.push(c.edge[i]); kept.rim.push(c.rim[i]) }
+        if std.f64.sqrt(rakt.spatial.dot(faces[n],faces[n])) >= area[n]*ROUND { c.edge[kept] = c.edge[i]; c.rim[kept] = c.rim[i]; kept += 1 }
     }
-    kept.middle = c.middle.clone()
-    kept
+    c.edge.truncate(kept)
+    c.rim.truncate(kept)
+    c
 }
 
 priv fn top(mut root:Vec<u32>,at:u32) -> u32 {
@@ -717,6 +761,8 @@ priv struct Near { joint:[u32;5], far:[f64;5] }
 pub fn bind(positions:[rakt.spatial.Point],indices:[u32],bones:[Bone],settings:Settings,limits:Limits) -> Skin fails { Refusal } {
     let (p,cap) = check(positions,indices,bones,settings,limits)?
     let v = fill(positions,indices,cap,p,settings.cell)
+    // Only the inside test needs the caps.
+    cap = .{edge:[],rim:[],middle:[]}
     let g = groups(bones)
     let joints = g.joint.len()
     let r = Skin {joints:[],weights:[],outside:Vec.with_capacity<u32>(joints),report:.{plan:p,surface:0,inside:0,joints:joints,reached:0,loose_pieces:0,loose_points:0}}
