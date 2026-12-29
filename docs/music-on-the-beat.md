@@ -75,7 +75,7 @@ The largest step between two frames at the change must not exceed the largest st
 
 Only the last row proves that the fade is needed. In the others the melody and drums make larger steps than a cut would.
 
-Times are from several runs on a shared Linux x86-64 virtual machine. The slowest block took between 0.4 and 1.3 ms in different runs. Nothing was measured on a Mac.
+Times are from several runs on a shared Linux x86-64 virtual machine. The slowest block took between 0.4 and 3.1 ms in different runs. Nothing was measured on a Mac.
 
 ## Limits
 
@@ -84,5 +84,6 @@ Times are from several runs on a shared Linux x86-64 virtual machine. The slowes
 - Silent layers cost as much as loud ones, because they play on to stay in step.
 - A layer that is switched off on the same beat as a new section can let up to 4 ms of the new one through while it falls.
 - Layers are added without a limit. Leave room, or use the limiter in [live sound](live-sound.md).
+- Make songs with `rakt.music.song`, which checks its data. A `Song` put together by hand without its data still stops the program when it plays, here and in a `rakt.music.Deck`.
 - Music does not step back for speech here, as `rakt.music.next` can.
 - The game may ask between blocks only. It cannot ask for a frame inside a block that was already rendered.
