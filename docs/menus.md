@@ -24,6 +24,7 @@ Game fonts often hold only the letters a game needs. Keep the font's layout tabl
 | Need | Call |
 | --- | --- |
 | Move the focus ring and scroll smoothly | `progress`, which jumps at once with reduced motion |
+| Pick the visible control while scrolling animates | `hit_screen` with the same starting scroll and progress as `paint_screen` |
 | Type and edit | `field`, `insert`, `erase`, `move_caret` |
 | Show an input method's draft | `compose`, then `insert` when it is accepted |
 | Place the input method's list | `composing_at`, which gives the visible anchor or `None` when it is out of view |
@@ -35,6 +36,9 @@ When a commit or draft would exceed capacity, the field accepts the longest
 prefix of complete graphemes that fits. If the first grapheme cannot fit,
 an existing selection stays in place. An empty composition update removes
 the active draft.
+
+Use `hit` for a settled `Tree`. During an animated transition, its scroll offset
+describes the destination, and the painted rows can still be elsewhere.
 
 ## Check it
 
@@ -104,6 +108,30 @@ grapheme boundary if the edit joins text on both sides. IME draft cursors
 still use the offset supplied by the input method. The shared menu row
 includes all three routes in its `text_boundaries` result. Physical input and
 the host input method remain outside this portable check. [Issue #46](https://github.com/notakshayp/rakt/issues/46)
+
+### Pointer hits during animated scrolling
+
+In the exported SDK, run `blood run prism.menu_hits --release` with Blood
+0.0.19. The probe paints six controls into a 320 × 120 viewport and checks
+which control the pointer selects at (64, 32) as scroll moves from 0 to
+232 px. For the baseline, copy `prism/menu_hit.blood` into the SDK
+exported from [555ff6e](https://github.com/notakshayp/rakt/commit/555ff6e95f24064094131f520579baa92fbcf4e4)
+and replace its `menu_pointer` return expression with
+`rakt.ui.hit(s.tree,x.to_u64(),y.to_u64()) ?? 0`.
+
+| Native Linux x86-64 frame | Painted button ID | Baseline hit | Revised hit |
+| --- | ---: | ---: | ---: |
+| Start | 1 | 5 | 1 |
+| Halfway | 3 | 5 | 3 |
+| Settled | 5 | 5 | 5 |
+| Reduced motion | 5 | 5 | 5 |
+| Halfway, button 3 disabled | 3 | 5 | None |
+
+The baseline exits 1 and the revised probe exits 0. The revised check also
+rejects four points outside the viewport and lands on button 3 exactly at
+its fractional top edge. The shared menu report records this probe under
+`pointer_hits`. Physical-device verification remains open under
+[#46](https://github.com/notakshayp/rakt/issues/46).
 
 ### Input method anchor during scrolling
 
