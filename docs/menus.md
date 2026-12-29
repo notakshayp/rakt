@@ -27,7 +27,7 @@ Game fonts often hold only the letters a game needs. Keep the font's layout tabl
 | Pick the visible control while scrolling animates | `hit_screen` with the same starting scroll and progress as `paint_screen` |
 | Type and edit | `field`, `insert`, `erase`, `move_caret` |
 | Show an input method's draft | `compose`, then `insert` when it is accepted |
-| Place the input method's list | `composing_at`, which gives the visible anchor or `None` when it is out of view |
+| Place the input method's list | `composing_at` for a settled screen, or `composing_at_screen` with the same starting scroll and progress as `paint_screen` |
 | Put a screen in the world | `Sign`, with `meet` for drawing and for pointing |
 | Check colors | `contrast`. Text needs at least 4.5. |
 
@@ -158,6 +158,31 @@ into the SDK exported from [694487f](https://github.com/notakshayp/rakt/commit/6
 The field retains focus while scrolled away. Its active draft still shows
 `keeperÉ` with the caret at scalar 7 when it returns. The shared menu row
 records this route as `ime_anchor`. [Issue #46](https://github.com/notakshayp/rakt/issues/46)
+
+### Input method anchor during animated scroll
+
+From the exported Prism SDK, run `blood run prism.menu_anchor_glide --release`
+with Blood 0.0.19. The native fixture paints a focused text box with an active
+draft at 200% text size, then reads the candidate anchor as the menu scrolls
+from 0 to 108 pixels. It records the clipped caret from the drawing list and
+the candidate anchor in the same viewport.
+
+For the baseline at [a100993](https://github.com/notakshayp/rakt/commit/a100993df311c15b6c0ba2ee6a14ca5a1259cc30),
+copy only the revised `prism/menu_anchor.blood` into the exported SDK and
+use `rakt.ui.composing_at(s,faces,field)` for the anchor in
+`menu_anchor_frame`. The control exits 1 and the revised fixture exits 0.
+
+| Native Linux x86-64 step | Painted caret y / height (px) | Baseline anchor | Revised anchor y / height (px) |
+| --- | ---: | ---: | ---: |
+| Start | 28 / 67.584 | `null` | 28 / 67.584 |
+| Halfway | 0 / 41.584 | `null` | 0 / 41.584 |
+| Settled | `null` | `null` | `null` |
+| Reduced motion | `null` | `null` | `null` |
+
+The field keeps focus and the draft stays intact. A host can use the anchor
+to position its candidate list while drawing the same frame. The shared
+menu check records this as `animated_anchor`. Host input method and physical
+device verification remain open under [#46](https://github.com/notakshayp/rakt/issues/46).
 
 ## Limits
 
