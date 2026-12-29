@@ -77,6 +77,34 @@ The first commit produces `ax` and the second keeps `aXYz`.
 The tests also check an accent that fits exactly, the draft cursor and cancellation.
 This is a portable text-field check. [Issue #46](https://github.com/notakshayp/rakt/issues/46)
 
+### Joined graphemes after editing
+
+In the exported SDK, run the native Prism text check with Blood 0.0.19.
+
+```sh
+blood run prism.menu_text_boundaries --release
+blood run menucheck.main --release
+```
+
+The three routes take separate regional indicators and turn them into one
+flag. One pastes the first indicator in front of the second. The others
+delete the space between them or replace it with an input-method draft
+and then cancel that draft. For the baseline, copy only
+`prism/menu_text.blood` into the SDK exported from
+[2a977e1](https://github.com/notakshayp/rakt/commit/2a977e18e24b57068b761bcf03a4ba90fcf9bd6e).
+
+| Native Linux x86-64 route | Baseline caret / next Backspace | Revised caret / next Backspace |
+| --- | --- | --- |
+| Paste an adjacent indicator | 1 / leaves the second indicator | 2 / clears the flag |
+| Delete the separator between indicators | 1 / leaves the second indicator | 2 / clears the flag |
+| Cancel a draft between indicators | 1 / leaves the second indicator | 2 / clears the flag |
+
+The caret counts Unicode scalars. A committed edit places it on the next
+grapheme boundary if the edit joins text on both sides. IME draft cursors
+still use the offset supplied by the input method. The shared menu row
+includes all three routes in its `text_boundaries` result. Physical input and
+the host input method remain outside this portable check. [Issue #46](https://github.com/notakshayp/rakt/issues/46)
+
 ## Limits
 
 - The Metal shader, its GPU time and the link to the system's own input method are not done.
