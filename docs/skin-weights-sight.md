@@ -58,7 +58,7 @@ Measuring distance through the inside is the idea of O. Dionne and M. de Lasa, *
 
 ## Limits and refusals
 
-`plan` checks the input and returns the most bytes a run holds and the work known beforehand. `Limits` caps points, triangles, bone segments and work. How many triangles stand in the way of a line is not known in advance, so `bind` counts as it goes and refuses with `Work` once it passes the limit. `report.work` has the total. `bind` refuses with a `Refusal` instead of trapping: empty input, an index count that is not a multiple of three, indices out of range, coordinates that are not finite or beyond 10⁹ m, a mesh smaller than 10⁻¹⁰⁰ m, joint numbers over 65,534, a `reach` outside 1.01 to 16, and anything over a limit.
+`plan` checks the input and returns the most bytes a run holds and the work known beforehand. `Limits` caps points, triangles, bone segments and work. How many triangles stand in the way of a line is not known in advance, so `bind` counts each step before it is taken and refuses with `Work` if it does not fit in the limit. `report.work` has the total. `bind` refuses with a `Refusal` instead of trapping: empty input, an index count that is not a multiple of three, indices out of range, coordinates that are not finite or beyond 10⁹ m, a mesh smaller than 10⁻¹⁰⁰ m, joint numbers over 65,534, a `reach` outside 1.01 to 16, and anything over a limit.
 
 ## Targets
 
