@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Added [labels and PNG files for pictures of any size](docs/picture-labels.md) and moved the service room to them.
+
 * Drew the [service room](docs/service-room.md) of The Last Crossing before and after the repair, on the CPU, with a check that the failed breaker can be found without color.
 
 * The [PNG reader](docs/models.md#png-pictures) accepts gray, gray with alpha and palette pictures, with 1, 2 or 4 bits per pixel for gray and palette.
