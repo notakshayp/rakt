@@ -206,7 +206,7 @@ let group = rakt.camera.frame_group(lens,targets,0.1,6.0) ?? return .None
 lens.camera = group.camera
 ```
 
-The fit checks four side planes, near clearance and any supplied far plane. The edges of a shifted lens can limit how far the camera pulls back. The fit rejects malformed targets or a group that cannot fit within the valid distance range. It checks the actual eye after world-coordinate rounding. A rounded eye that fails any lens plane or moves beyond the budget is refused, and `pullback_m` reports the distance the eye actually moved. The solve uses no physics queries. Treat the result as the desired view and use the [shoulder boom](#keep-the-camera-clear-of-walls) when walls constrain the camera. Combined group framing and wall clearance still require a route check for [#295](https://github.com/notakshayp/rakt/issues/295).
+The fit checks four side planes, near clearance and any supplied far plane. The edges of a shifted lens can limit how far the camera pulls back. The fit rejects malformed targets or a group that cannot fit within the valid distance range. It checks the actual eye after world-coordinate rounding. If a rounded eye fails the fit, the solver tries up to three further retreats within the solved bounds, based on the next representable coordinate along each axis. Every candidate has to pass all lens planes and the movement budget. The solver returns the smallest passing candidate it tried, and `pullback_m` reports the distance the eye actually moved. The solve uses no physics queries. Treat the result as the desired view and use the [shoulder boom](#keep-the-camera-clear-of-walls) when walls constrain the camera. Combined group framing and wall clearance still require a route check for [#295](https://github.com/notakshayp/rakt/issues/295).
 
 From the [standalone Prism workspace](metal-consumer.md), render the same 120-tick spread and reunion with the fixed lead camera and with group framing.
 
@@ -243,3 +243,15 @@ Run `blood run prism.camera_group --release | jq '.origins'` in the exported SDK
 | 10¹⁶ | 1 / 2 | Reports 1.5 m, moves 2 m | Reports and moves 2 m, nearest depth 1.5 m |
 
 The baseline route exits 1 with the added checks. The revised route exits 0. The original 120-tick route counts and both PNGs match the earlier export. The focused native tests also reject a rounded pose that crosses a far plane or shifted side plane. [Issue #295](https://github.com/notakshayp/rakt/issues/295)
+
+### Keep a side-plane fit after translating the shot
+
+Run `blood run prism.camera_group --release | jq '.translations'` with Blood 0.0.19 in the standalone SDK. In a 180 × 180 projection with 90 px focal length and a one-eighth inset, put two 0.6 m spheres at X ±1.575 m, 2 m ahead of the eye. Translate the camera and actors along Z together. The budget is 2 m. For the control, copy only the updated `prism/camera_group.blood` into an SDK exported from [c3c2055](https://github.com/notakshayp/rakt/commit/c3c2055b636bc15ef7b6b155406b126bebab660e).
+
+| Eye Z in metres | Control pullback | Revised pullback |
+| ---: | ---: | ---: |
+| 0 | 1.1 m | 1.1 m |
+| 4,096 | No fit | 1.1000000000003638 m |
+| 16,777,216 | No fit | 1.1000000014901161 m |
+
+Both translated poses still refuse a 1.1 m budget or a 3.7 m far plane because the next representable retreat would cross the bound. The control fixture exits 1 and the revised fixture exits 0. All 120 earlier CPU replay poses match, and both tick-60 PNGs still match the committed captures byte for byte. [Issue #295](https://github.com/notakshayp/rakt/issues/295)
