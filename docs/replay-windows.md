@@ -33,6 +33,16 @@ blood run prism.evidence_windows --release | jq '{ok, phase: (.stationary_phase 
 
 The phase window keeps 2,904 stable samples and `drift_px=0.0625`. It reports `failed=false`, `jitter=false`, `repeated=false`, `surfaces=null` and `replay_from=null`. A false `repeated` flag in an unaligned window leaves held color unverified. The independently seeded hold at matched sample positions still reports `failed=true`, `repeated=true` and `replay_from=24`. This is a CPU-rendered diagnostic fixture with null presentation intervals.
 
+### Check camera drift after translating the origin
+
+The same CPU-rendered fence depth and stable pixels feed three lens comparisons for [#67](https://github.com/notakshayp/rakt/issues/67). Add 0.25 reference pixels to the reported focal length at the local origin and again with both eyes translated east by 2⁴⁴ m. At the distant origin, the earlier projection rounded reconstructed world positions before measuring their drift and crossed the 0.05 output-pixel threshold. Projecting relative to the control eye gives 0.0460477941 px at both origins. A one-reference-pixel focal change still gives 0.1841911765 px and requests replay from frame 24.
+
+```sh
+blood run prism.evidence_windows --release | jq '{ok, origins: (.drift_origins | map_values({stable, drift_px, jitter, replay_from}))}'
+```
+
+The earlier diagnostic reported 0.0525390625 px and requested frame 24 at the distant origin. All three comparisons use 2,424 stable pixels. The six injected faults and the 56-frame clean trace are unchanged. The translated coordinates are a numerical stress test with supplied camera poses and no device timing.
+
 ### Check timing at a segment start
 
 A cut frame starts a new segment and has no incoming `interval_us`. It can be the prior view for the next pair. The next frame can carry a measured interval within that segment. The route verdict and replay window both reject a cut view with a recorded incoming interval.
