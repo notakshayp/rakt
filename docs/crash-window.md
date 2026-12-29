@@ -30,7 +30,7 @@ This demo generates a stock Gate replay on request. The checks below cover inter
 
 Use a dedicated, trusted folder for one writer at a time. `checkpoint` validates an existing capture, stages it and publishes it through the [save store](saves.md). The store reuses a fixed pair of generations with CRC32 over the serialized payload. `recover` replays the most recent committed generation through the Gate simulation, with fallback on a damaged envelope or checksum. It reports the generation and any recovery reason. Connected Gate captures use format 1. The regular `replay` command still reads standard `.rkt` tapes.
 
-The shared **Gate crash recovery** row uses the following commands in separate processes. The writer probe stages an extra input, writes a separate fixture for the second publication and exits before publishing. A second probe damages the pending envelope and confirms publication is refused.
+The shared **Gate crash recovery** row uses the following commands in separate processes. Copying the committed file to the pending path reproduces the disk state after atomic publication and before cleanup. The writer probe then stages an extra input, writes a separate fixture for the second publication and exits before publishing. A second probe damages the pending envelope and confirms publication is refused.
 
 ```sh
 mkdir -p out
@@ -39,6 +39,8 @@ blood build rakt.headless -o rakt
 blood build rakt.checks.stage_gate_crash_probe -o out/gate-crash-stage
 ./rakt crash-window demo "$dir/first.json"
 ./rakt crash-window checkpoint "$dir/first.json" "$dir/store"
+cp "$dir/store/slot-1-1.json" "$dir/store/slot-1.pending"
+./rakt crash-window recover "$dir/store"
 ./out/gate-crash-stage "$dir/store" "$dir/next.json"
 ./rakt crash-window recover "$dir/store"
 ./out/gate-crash-stage "$dir/store" "$dir/next.json" --refuse-publish
@@ -51,12 +53,13 @@ printf '%s' '{"crc32":' > "$dir/store/slot-1-0.json"
 
 | Recovery step | Generation | Ending tick | Reason |
 | --- | ---: | ---: | --- |
+| Published bytes remain on the pending path after cleanup is interrupted | 1 | 3,601 | — |
 | Writer exits after staging | 1 | 3,601 | `interrupted` |
 | Publication refuses the damaged pending file | 1 | 3,601 | `interrupted` |
 | Replacement is published | 2 | 3,602 | — |
 | Test truncates generation 2 | 1 | 3,601 | `envelope` |
 
-Each replay confirms position 110 and the gate opening at tick 3,530. The process interruption is at the boundary between staging and publication. Truncation is injected into the disposable test store. Power loss and a physical full disk still need verification.
+Each replay confirms position 110 and the gate opening at tick 3,530. With Blood 0.0.19 on Linux, [a0eabb8](https://github.com/notakshayp/rakt/commit/a0eabb84327e9ce5e80db1ab79ef571b3d8f7989) reported `"recovery":"interrupted"` for the already committed bytes, while the revised reader reports `"recovery":null` and replays the same 120 inputs. The recovery command leaves the pending file intact. The writer probe exercises a separate interruption before publication. Truncation is injected into the disposable test store. Power loss and a physical full disk still need verification.
 
 ## Capture a Gate goal timeout
 

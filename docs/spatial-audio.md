@@ -220,8 +220,9 @@ on Linux x86-64.
    mono PCM16 frames to `feed`, or give `feed_file` a seekable descriptor
    and validated PCM offset. A late producer skips elapsed source frames.
    Do file I/O outside the audio callback.
-4. Move emitters with `move_source`. Update `bus` levels and pass a listener
-   with a unit right axis to `render`. The same pull API serves queued
+4. Move emitters with `move_source`. Use `bus` for an immediate change or
+   `blend_buses` for a transition. Pass a listener with a unit right axis
+   to `render`. The same pull API serves queued
    playback and `stereo_wav`. The host owns device submission. Drain
    `events` regularly and inspect `metrics` for dropped notices, active
    buffer cost, clipped frames and missing voice samples.
@@ -236,6 +237,54 @@ on Linux x86-64.
 The model keeps up to eight earliest unobstructed single reflections.
 Delays saturate at 4,095 samples, about 58.5 metres. The strongest
 listener room supplies a cross-channel feedback delay with a boundary
-fade. The simulation updates paths at block boundaries. This CPU
-reference allocates output and path storage per pull. A low-latency
-host can pre-render blocks on a worker before device submission.
+fade. The simulation updates paths at block boundaries. The convenience
+`render` function allocates its returned block. A low-latency host can
+supply preallocated output to `render_into` on a worker before device
+submission.
+
+## Blend between bus settings
+
+Part of [#303](https://github.com/notakshayp/rakt/issues/303).
+`bus_snapshot` returns an owned list of the last completed gains in bus
+order. Save that list or pass it to `blend_buses` with a duration in
+mixer samples. The mixer moves each gain linearly toward its target.
+A 960-sample blend takes 40 ms at 24 kHz. The last sample of the blend
+uses the target exactly, whether the host renders a single block or
+splits it. Retargeting starts from the current gains. An immediate
+`bus` change cancels the blend for that bus alone. A zero duration
+applies all target gains immediately.
+
+The list must contain one gain per bus, each finite and between zero and
+one. The maximum duration is 1,440,000 samples (60 seconds). An invalid
+target leaves the current mix intact. Call these functions on the
+same producer that renders the mixer. Previously stored room feedback
+continues to decay after a bus gain changes.
+
+Run the standalone [pickup comparison](../examples/consumer/prism/mixer_bus_blend.blood)
+with Blood 0.0.19. Use the SDK export above, including its copy of
+`docs/evidence/ember.wav` as `source.wav`.
+
+```sh
+blood run prism.mixer_bus_blend --release -- source.wav bus-cut.wav bus-blend.wav
+```
+
+Both clips reproduce the same 5,500 Ember pickup frames through the
+CPU mixer. At sample 896, the first clip mutes the bus immediately
+and the second starts a 960-sample blend.
+
+| Native Linux observation | Immediate mute | Blend |
+| --- | ---: | ---: |
+| One-sample jump at the transition, PCM16 steps | 7,578 | 186 |
+| Underruns | 0 | 0 |
+
+[Immediate mute](evidence/mixer-bus-cut.wav) · [40 ms blend](evidence/mixer-bus-blend.wav)
+
+The immediate mute clip matches a separate render on
+[b84f21c](https://github.com/notakshayp/rakt/commit/b84f21c5b63844bdc90aab096a9d58d0120d96dd)
+byte for byte. The existing 68,400-frame cave walk also matches across
+the two builds.
+
+The **Mixer bus blend** row in the shared benchmark checks the expected
+gain on every sample, exact output across different block splits, and
+zero heap allocations in the preallocated render blocks. These are
+offline CPU captures. Device playback and loudness remain open.
