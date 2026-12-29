@@ -218,6 +218,38 @@ ordinary supervisor exit=3
 
 The ordinary-exit control sends the same inputs and returns code 136 without a signal. It leaves the store empty. The save contains logical inputs and the typed checkpoint. Worker diagnostics still go only to stderr.
 
+### Capture a Gate worker bus signal
+
+For [#219](https://github.com/notakshayp/rakt/issues/219), the native probe raises SIGBUS after completing the same 140 Gate steps. This checks the operating-system exit status and replay after the signal.
+
+```sh
+mkdir -p out
+dir=$(mktemp -d out/gate-bus.XXXXXX)
+blood build rakt.headless --release -o rakt
+blood build rakt.checks.gate_trap_probe --release -o out/gate-trap-probe
+status=0
+./out/gate-trap-probe "$dir/store" --bus || status=$?
+printf 'supervisor exit=%s\n' "$status"
+./rakt crash-window recover "$dir/store"
+
+status=0
+./out/gate-trap-probe "$dir/ordinary" --exit-bus || status=$?
+printf 'ordinary supervisor exit=%s\n' "$status"
+test ! -e "$dir/ordinary"
+```
+
+Copy only the updated `bench/crash_store.blood` into [255f7bf](https://github.com/notakshayp/rakt/commit/255f7bf4751ef60363595083350da2fa737bd232) to run the same probe on the baseline supervisor. On Linux x86-64 with Blood 0.0.19, the baseline returned exit 3 with `gate_worker_io` and recovery returned `empty`. The revised Linux run produced:
+
+```text
+{"ok":false,"error":"worker_bus_error","worker_signal":7,"tick":140,"crash_capture":{"ok":true,"generation":1}}
+supervisor exit=135
+{"ok":true,"generation":1,"recovery":null,"checkpoint_tick":20,"verified_inputs":120,"state":{"tick":140,"x":72,"opened_at":30}}
+{"ok":false,"error":"gate_worker_io"}
+ordinary supervisor exit=3
+```
+
+On macOS the probe expects SIGBUS 10 and supervisor exit 138. The ordinary worker exit with the corresponding numeric code leaves the store empty on either platform. Recovery uses the same typed Gate checkpoint and input window as the other signal controls.
+
 ### Capture a Gate worker watchdog expiry
 
 For [#219](https://github.com/notakshayp/rakt/issues/219), run the same fixture with `--watchdog`. The worker sends 140 completed receipts, then waits past the production supervisor's ten-second deadline. Copy only the updated `bench/crash_store.blood` into a checkout of [c60e58f](https://github.com/notakshayp/rakt/commit/c60e58f11f320643640ba5f6904905cb8a10e0aa) and use the same builds to reproduce the baseline.
@@ -240,4 +272,4 @@ supervised exit=3
 
 The supervisor reads the receipt pipe during the run. Reads and reaping share the original deadline. The supervisor stops the worker before it publishes a capture from the validated prefix. The protocol still rejects truncated, malformed and oversized receipt data. The local store contains only the typed Gate replay window.
 
-The `--terminate` control sends SIGTERM after the same route. It returns exit 3 with `gate_worker_io` and leaves the store empty. The shared Gate trap capture check covers the bounds trap, abort, arithmetic signal, segmentation signal, watchdog and ordinary exits. Live games, other exit causes, general event logs and physical disk failures still need verification. A worker that stops before the first completed step has no replay to save.
+The `--terminate` control sends SIGTERM after the same route. It returns exit 3 with `gate_worker_io` and leaves the store empty. The shared Gate trap capture check covers the bounds trap, abort, arithmetic, bus and segmentation signals, watchdog and ordinary exits. Live games, other exit causes, general event logs and physical disk failures still need verification. A worker that stops before the first completed step has no replay to save.
