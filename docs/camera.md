@@ -265,3 +265,30 @@ blood test --engine native --release --show-output -k 'group camera benchmark re
 ```
 
 The complete report passes. Reports with an absent or empty translation list, three zero origins, a missing refusal flag, or a pullback outside the tolerance must fail. Each control retains the successful route and rounded-eye measurements. The shared benchmark at [3641c98](https://github.com/notakshayp/rakt/commit/3641c9836e4a3e13983a0cc65558d481250fb9d4) accepted these controls because it never inspected the translations. In an exported SDK, `blood test --engine native --release -k 'group camera demo requires all translated poses and refusal controls'` checks the same guards on the demo's typed measurements.
+
+### Frame the group at a wall
+
+For [#295](https://github.com/notakshayp/rakt/issues/295), use `rakt.camera.widen_group` when a [projection boom](#clear-the-projected-near-plane) moves the camera closer than the desired group view. Sweep with clearance for the lowest permitted focal length, then give the resulting eye, the original lens settings and the same targets to the width check. For an eye that already frames the group, the authored focal length is returned unchanged. Otherwise the solver widens up to the explicit bound. It keeps the eye, orientation, near plane and projection shift. It returns no view if the whole group still cannot fit or violates the near or far plane. The game decides what to do when both characters cannot fit.
+
+After [exporting the SDK](physics.md#run-the-independent-lab), run from the consumer package:
+
+```sh
+blood run prism.camera_wall_group --release -- --captures
+```
+
+The 120-tick CPU route compares the original group fit followed by projection-boom collision with the same boom and the bounded width correction. The rear wall obstructs the desired camera on 75 ticks. Both passes have an 80 mm maximum outward step and the same eye and wall clearance at the widest spread. The command writes the two tick-60 captures to `prism-results/camera-wall-group/`.
+
+| Fixed focal length | Wall-constrained width correction |
+| --- | --- |
+| ![The teal lead actor at the left of the narrow frame and the partner out of view](evidence/camera-wall-group-fixed-60.png) | ![Both actors visible from the same eye in the widened frame](evidence/camera-wall-group-widened-60.png) |
+
+| Blood 0.0.19 native Linux x86-64, CPU scene | Fixed focal length | Width correction |
+| --- | ---: | ---: |
+| Ticks with both target spheres and visible actor IDs inside the 10% inset | 32 | 120 |
+| Ticks without any partner ID pixels | 15 | 0 |
+| Partner ID pixels at tick 60 | 0 | 498 |
+| Eye Z at tick 60 | −4,899 mm | −4,899 mm |
+| Focal length at tick 60 | 170 px | 87.095 px |
+| Wall contacts against the lens clearance sphere | 0 | 0 |
+
+The corrected route restored the authored eye and focal length when the actors reunited. A second pass matched all 120 poses and actor ID counts. The **Group camera at a wall** benchmark checks the same scene. Framing checks the bounds against the lens. Occlusion between the camera and a target, arbitrary wall layouts, foreground input and Metal timing require separate checks.
