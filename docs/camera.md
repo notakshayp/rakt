@@ -195,3 +195,36 @@ The same `prism.camera_priority` command also starts a linear blend toward a rai
 | Destination at tick 14 | −1,000 mm | −1,000 mm |
 
 To reproduce the first column, copy only `examples/consumer/prism/camera_priority.blood` from this revision into an SDK export of its parent and run `blood run prism.camera_priority --release`. The old run reports `ok: false` because it uses the outgoing rig's previous offer. The current run reports `ok: true`. These are deterministic CPU poses. This check does not measure live switching or wall clearance.
+
+## Frame a moving group
+
+Give [`rakt.camera.frame_group`](../engine/camera_group.blood) the authored projection and 1–32 world-space spheres covering the actors. The camera moves backward only as far as needed to fit every sphere within the inset at each edge. It keeps the authored orientation and focal length. The inset is a fraction of the full viewport on each side, below one half. Supply the maximum pullback in metres.
+
+```blood
+let lens = rakt.spatial.projection(camera,320,180)
+let group = rakt.camera.frame_group(lens,targets,0.1,6.0) ?? return .None
+lens.camera = group.camera
+```
+
+The fit checks four side planes, near clearance and any supplied far plane. The edges of a shifted lens can limit how far the camera pulls back. The fit rejects malformed targets or a group that cannot fit within the valid distance range. The solve uses no physics queries. Treat the result as the desired view and use the [shoulder boom](#keep-the-camera-clear-of-walls) when walls constrain the camera. Combined group framing and wall clearance still require a route check for [#295](https://github.com/notakshayp/rakt/issues/295).
+
+From the [standalone Prism workspace](metal-consumer.md), render the same 120-tick spread and reunion with the fixed lead camera and with group framing.
+
+```sh
+blood run prism.camera_group --release -- --captures
+```
+
+The two matched tick-60 PNGs come from the native CPU renderer. The orange block represents the second actor. The command writes the images to `prism-results/camera-group/`. The **Group camera framing** row runs the same fixture without saving the PNGs.
+
+| Fixed lead camera | Group framing |
+| --- | --- |
+| ![Lead actor visible at the widest part of the route](evidence/camera-group-fixed-60.png) | ![Both separated actors inside the camera at the same tick](evidence/camera-group-fit-60.png) |
+
+| Native Linux x86-64 with Blood 0.0.19 | Fixed | Group |
+| --- | ---: | ---: |
+| Ticks that lose an actor | 35 | 0 |
+| Ticks with both actors inside the 10% inset | 45 | 120 |
+| Second-actor pixels at the widest spread | 0 | 440 |
+| Maximum pullback in metres | 0 | 4.934 |
+
+The group camera returned to the authored eye as the actors reunited. The second run reproduced all 120 poses and actor ID counts. The reported route time covers CPU drawing and ID checks. Foreground Metal timing, player-controlled changes and a route with walls remain pending.

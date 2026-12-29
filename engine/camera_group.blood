@@ -1,0 +1,173 @@
+namespace rakt.camera
+
+@derive(Copy)
+pub struct GroupTarget {
+    pub center:rakt.spatial.Point
+    pub radius_m:f64
+}
+
+@derive(Copy)
+pub struct GroupFrame {
+    pub camera:rakt.spatial.Camera
+    pub pullback_m:f64 = 0.0
+}
+
+pub const MAX_GROUP_TARGETS:u64 = 32
+
+@derive(Copy)
+priv struct GroupPlane {
+    normal:rakt.spatial.Point
+    radius_scale:f64
+    gain:f64
+}
+
+priv fn group_plane(axis:rakt.spatial.Point,forward:rakt.spatial.Point,side:f64,slope:f64) -> GroupPlane {
+    let normal = rakt.spatial.v(side*axis.x+slope*forward.x,side*axis.y+slope*forward.y,
+        side*axis.z+slope*forward.z)
+    .{normal:normal,radius_scale:std.f64.sqrt(rakt.spatial.dot(normal,normal)),
+        gain:-rakt.spatial.dot(normal,forward)}
+}
+
+/// Keep all target spheres inside the lens by moving its eye backward.
+/// Inset is the fraction of the viewport reserved at each edge.
+/// A fit beyond the movement budget or optional far plane returns no pose.
+pub fn frame_group(lens:rakt.spatial.Projection,targets:[GroupTarget],inset:f64,max_pullback_m:f64) -> Option<GroupFrame> {
+    if targets.is_empty() || targets.len() > MAX_GROUP_TARGETS || !valid_camera(lens.camera) ||
+       !rakt.spatial.projection_valid(lens) || !std.f64.is_finite(inset) || inset < 0.0 || inset >= 0.5 ||
+       !std.f64.is_finite(max_pullback_m) || max_pullback_m < 0.0 { return .None }
+    let forward = lens.forward
+    let half_y = (1.0-2.0*inset)*90.0/lens.camera.focal_px
+    let half_x = half_y*lens.width.to_f64()/lens.height.to_f64()
+    // The farthest point of a sphere along a plane normal is its centre
+    // plus its radius scaled by the normal's length. A plane's signed gain
+    // determines how that distance changes as the eye moves back.
+    let planes = [group_plane(lens.side,forward,1.0,lens.shift_x-half_x),
+        group_plane(lens.side,forward,-1.0,-lens.shift_x-half_x),
+        group_plane(lens.up,forward,1.0,lens.shift_y-half_y),
+        group_plane(lens.up,forward,-1.0,-lens.shift_y-half_y)]
+    for plane in planes {
+        if !std.f64.is_finite(plane.gain) || !std.f64.is_finite(plane.radius_scale) { return .None }
+    }
+
+    let near = std.num.max(0.001,lens.camera.near_m)
+    let depth_gain = rakt.spatial.dot(forward,forward)
+    let depth_scale = std.f64.sqrt(depth_gain)
+    let pullback = 0.0
+    let limit = max_pullback_m
+    for target in targets {
+        if !std.f64.is_finite(target.radius_m) || target.radius_m <= 0.0 { return .None }
+        let offset = rakt.spatial.minus(target.center,lens.camera.eye)
+        let depth = rakt.spatial.dot(offset,forward)
+        let depth_radius = target.radius_m*depth_scale
+        let near_required = (near-depth+depth_radius)/depth_gain
+        if !std.f64.is_finite(near_required) { return .None }
+        pullback = std.num.max(pullback,near_required)
+        if lens.far_m is .Some(far) {
+            let far_limit = (far-depth-depth_radius)/depth_gain
+            if !std.f64.is_finite(far_limit) { return .None }
+            limit = std.num.min(limit,far_limit)
+        }
+        for plane in planes {
+            let distance = rakt.spatial.dot(plane.normal,offset)+target.radius_m*plane.radius_scale
+            if !std.f64.is_finite(distance) { return .None }
+            if plane.gain == 0.0 {
+                if distance > 0.0 { return .None }
+                continue
+            }
+            let bound = distance/plane.gain
+            if plane.gain > 0.0 { pullback = std.num.max(pullback,bound) }
+            else { limit = std.num.min(limit,bound) }
+        }
+    }
+    if pullback > limit { return .None }
+    let camera = lens.camera
+    if pullback > 0.0 {
+        let eye = camera.eye
+        camera.eye = rakt.spatial.v(eye.x-forward.x*pullback,eye.y-forward.y*pullback,
+            eye.z-forward.z*pullback)
+        if !valid_camera(camera) { return .None }
+    }
+    .Some(.{camera:camera,pullback_m:pullback})
+}
+
+test "group camera fits both sphere boundaries and keeps the authored lens" {
+    let camera = rakt.spatial.Camera {eye:.{x:0.0,y:0.0,z:0.0},focal_px:90.0,near_m:0.2}
+    let lens = rakt.spatial.projection(camera,180,180)
+    let lead = GroupTarget {center:.{x:-0.5,y:0.0,z:2.0},radius_m:0.25}
+    let other = GroupTarget {center:.{x:2.0,y:0.0,z:2.0},radius_m:0.8}
+    let together = frame_group(lens,[lead,other],0.125,2.0) ?? { assert false; return }
+    let reverse = frame_group(lens,[other,lead],0.125,2.0) ?? { assert false; return }
+    let alone = frame_group(lens,[lead],0.125,0.0) ?? { assert false; return }
+    assert together.pullback_m == 2.0 && together.camera.eye.z == -2.0
+    assert together.camera.focal_px == 90.0 && together.camera.near_m == 0.2
+    assert std.json.encode(together.camera) == std.json.encode(reverse.camera)
+    assert alone.pullback_m == 0.0 && std.json.encode(alone.camera) == std.json.encode(camera)
+    assert frame_group(lens,[lead,other],0.125,1.999) is .None
+    lens.shift_x = 0.125
+    let shifted = frame_group(lens,[lead,other],0.125,4.0) ?? { assert false; return }
+    assert shifted.pullback_m > together.pullback_m && shifted.pullback_m < 3.0
+}
+
+test "group camera refuses unsafe ranges and malformed inputs" {
+    let lens = rakt.spatial.projection(.{eye:.{x:0.0,y:0.0,z:0.0},near_m:0.5},320,180)
+    let close = GroupTarget {center:.{x:0.0,y:0.0,z:0.2},radius_m:0.2}
+    let fit = frame_group(lens,[close],0.0,1.0) ?? { assert false; return }
+    assert fit.pullback_m == 0.5
+    let broken = lens
+    broken.far_m = .Some(0.85)
+    assert frame_group(broken,[close],0.0,1.0) is .None
+    broken = lens
+    broken.shift_x = 1.0
+    assert frame_group(broken,[close],0.0,1.0) is .None
+    broken = lens
+    broken.width = 0
+    assert frame_group(broken,[close],0.0,1.0) is .None
+    let bad = close
+    bad.center.z = std.f64.NAN
+    assert frame_group(lens,[bad],0.0,1.0) is .None
+    bad = close
+    bad.radius_m = 0.0
+    assert frame_group(lens,[bad],0.0,1.0) is .None
+    assert frame_group(lens,[close],0.5,1.0) is .None
+    assert frame_group(lens,[close],0.0,std.f64.INFINITY) is .None
+    assert frame_group(lens,[],0.0,1.0) is .None
+    let too_many = Vec.filled<GroupTarget>(MAX_GROUP_TARGETS+1,close)
+    assert frame_group(lens,too_many.view_of(),0.0,1.0) is .None
+}
+
+test "group camera pulls back along a rotated lens at the far limit" {
+    let camera = rakt.spatial.Camera {eye:.{x:4.0,y:2.0,z:1.0},yaw:1.5707963267948966,
+        focal_px:90.0,near_m:0.25}
+    let lens = rakt.spatial.projection(camera,180,180)
+    lens.far_m = .Some(2.0)
+    let target = GroupTarget {center:.{x:2.0,y:2.0,z:0.0},radius_m:0.25}
+    let result = frame_group(lens,[target],0.0,5.0) ?? { assert false; return }
+    assert result.pullback_m > 3.35 && result.pullback_m < 3.36
+    assert result.camera.yaw == camera.yaw && result.camera.eye.y == camera.eye.y
+    assert std.f64.abs(result.camera.eye.z-camera.eye.z) < 0.000000001
+    assert std.f64.abs(result.camera.eye.x-camera.eye.x+result.pullback_m) < 0.000000001
+    lens.far_m = .Some(1.6)
+    assert frame_group(lens,[target],0.0,5.0) is .None
+}
+
+test "group camera treats off-axis planes as upper bounds or fixed sides" {
+    let camera = rakt.spatial.Camera {eye:.{x:0.0,y:0.0,z:0.0},focal_px:90.0}
+    let lens = rakt.spatial.projection(camera,180,180)
+    lens.shift_x = 0.75
+    let inside = GroupTarget {center:.{x:-2.0,y:0.0,z:2.0},radius_m:0.2}
+    let near = GroupTarget {center:.{x:-2.0,y:0.0,z:1.0},radius_m:0.2}
+    let unchanged = frame_group(lens,[inside],0.25,0.0) ?? { assert false; return }
+    let fits = frame_group(lens,[inside,near],0.25,6.0) ?? { assert false; return }
+    assert unchanged.pullback_m == 0.0 && fits.pullback_m > 0.856 && fits.pullback_m < 0.857
+
+    let tight = inside
+    tight.center.x = -0.75
+    assert frame_group(lens,[tight],0.25,6.0) is .Some(_)
+    assert frame_group(lens,[tight,near],0.25,6.0) is .None
+
+    lens.shift_x = 0.5
+    tight.center.x = -0.5
+    assert frame_group(lens,[tight],0.25,0.0) is .Some(_)
+    tight.center.x = 0.1
+    assert frame_group(lens,[tight],0.25,6.0) is .None
+}
