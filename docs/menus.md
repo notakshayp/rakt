@@ -184,6 +184,28 @@ to position its candidate list while drawing the same frame. The shared
 menu check records this as `animated_anchor`. Host input method and physical
 device verification remain open under [#46](https://github.com/notakshayp/rakt/issues/46).
 
+### Input method anchor before and after a draft
+
+From the exported Prism SDK, run `blood run prism.menu_anchor_cursor --release`
+with Blood 0.0.19. The fixture draws a focused, pre-filled text box at 200%,
+starts an accent draft, then commits it and moves the caret left. It compares
+the candidate anchor with geometry from the CPU drawing list.
+
+For the baseline at [41aef92](https://github.com/notakshayp/rakt/commit/41aef926744a0ccc3f0304c9e7c97c8add2f1b55),
+copy only the revised `prism/menu_anchor.blood` into that SDK and run the same
+command. The baseline exits 1. The revised fixture exits 0.
+
+| Native Linux x86-64 step | Painted caret x (px) | Baseline anchor x (px) | Revised anchor x (px) |
+| --- | ---: | ---: | ---: |
+| Open the pre-filled field | 144 | 40 | 144.128 |
+| Type a draft with the caret after the accent | 163 | 144.128 | 144.128 |
+| Commit the accent and move left | 144 | 163.328 | 144.128 |
+
+The anchor uses the current caret before a draft exists and returns to it
+after commit. During a draft it stays at the draft start. The shared menu
+check records this as `cursor_anchor`. Host input method and device checks
+remain open in [#46](https://github.com/notakshayp/rakt/issues/46).
+
 ## Limits
 
 - The Metal shader, its GPU time and the link to the system's own input method are not done.
