@@ -30,7 +30,7 @@ Each point has at most four joints, strongest first. Weights are multiples of 1/
 
 ## How it works
 
-1. Cells that a triangle touches are the surface. A cell is inside if at least three of the six directions along the axes leave the mesh more often than they enter it. For this test only, every open rim is first closed by a virtual cap that runs to the middle of the rim. Without caps, the gap between two holes that face each other could look closed in. If caps would leave less than half of the inside, as in a body of separate plates, they are not used. A mesh may be inside out as a whole: the winding that fills more cells counts.
+1. Cells that a triangle touches are the surface. A cell is inside if at least three of the six directions along the axes leave the mesh more often than they enter it. For this test only, open rims that are close to flat and round are first closed by a virtual cap that runs to the middle of the rim. Long rims, such as an open seam, stay open. Without caps, the gap between two holes that face each other could look closed in. If caps would leave less than half of the inside, as in a body of separate plates, they are not used. A mesh may be inside out as a whole: the winding that fills more cells counts.
 2. For each joint, Dijkstra's search runs from the cells its bones pass through to all surface and inside cells. It steps to the 26 cells around each one, but goes past an edge or a corner only where cells with shared sides lead the same way.
 3. A point takes its distance from between the middles of the eight cells around it, without reading across a gap. The four nearest joints share the weight.
 
@@ -103,6 +103,7 @@ No setting tried brought the whole gap under 0.01.
 - **Clothes over limbs.** The space under a dress or a wide coat looks the same as a limb with open ends, so it is filled and the legs share weight through it. Weigh the body alone, then the clothes.
 - **Winding.** Triangles must agree on which way they wind. If they do not, or if every triangle is doubled for both sides, the inside stays closed. Bones in the middle of a limb then touch nothing, and `bind` lists their joints in `outside` or refuses.
 - **Separate plates.** If one limb is made of plates that do not share points and the rest is not, the caps can leave that limb hollow. Join points in the same place first.
+- **Long openings.** A strip about a cell wide that is missing along both legs can leave part of a limb hollow, and its joint without weight. A single-sided sheet that wraps 220 degrees around the body and faces it, such as a cape, hollowed out part of a leg.
 - **Many joints at one place.** Four weights cannot stand for five joints that are equally near. The weights change fast around such a place, for example in the middle of a hub with many arms.
 - **Distance.** Steps through cells make distances up to 13% longer than the shortest way in open space.
 - Four weights only. Painting, mirroring, copying and showing weights are not part of this.
