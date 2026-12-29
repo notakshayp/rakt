@@ -26,7 +26,7 @@ Game fonts often hold only the letters a game needs. Keep the font's layout tabl
 | Move the focus ring and scroll smoothly | `progress`, which jumps at once with reduced motion |
 | Type and edit | `field`, `insert`, `erase`, `move_caret` |
 | Show an input method's draft | `compose`, then `insert` when it is accepted |
-| Place the input method's list | `composing_at` |
+| Place the input method's list | `composing_at`, which gives the visible anchor or `None` when it is out of view |
 | Put a screen in the world | `Sign`, with `meet` for drawing and for pointing |
 | Check colors | `contrast`. Text needs at least 4.5. |
 
@@ -104,6 +104,32 @@ grapheme boundary if the edit joins text on both sides. IME draft cursors
 still use the offset supplied by the input method. The shared menu row
 includes all three routes in its `text_boundaries` result. Physical input and
 the host input method remain outside this portable check. [Issue #46](https://github.com/notakshayp/rakt/issues/46)
+
+### Input method anchor during scrolling
+
+In the exported SDK, run the Prism anchor check with Blood 0.0.19.
+
+```sh
+blood run prism.menu_anchor --release
+blood run menucheck.main --release
+```
+
+The check composes `É` after `keeper` in a focused text box, then scrolls
+the menu so that the anchor is partly visible and then fully hidden.
+Focusing the text box again restores the anchor. The viewport is 400 × 240
+pixels with text at 200%. For the baseline, copy only `prism/menu_anchor.blood`
+into the SDK exported from [694487f](https://github.com/notakshayp/rakt/commit/694487f2178bab92f914ca64e43bb573e6124530).
+
+| Native Linux x86-64 step | Baseline anchor y / height (px) | Revised anchor y / height (px) |
+| --- | ---: | ---: |
+| Start composing | 28 / 67.584 | 28 / 67.584 |
+| Scroll 33 px | −5 / 67.584 | 0 / 62.584 |
+| Scroll 816 px | −788 / 67.584 | `null` |
+| Refocus the field | 16 / 67.584 | 16 / 67.584 |
+
+The field retains focus while scrolled away. Its active draft still shows
+`keeperÉ` with the caret at scalar 7 when it returns. The shared menu row
+records this route as `ime_anchor`. [Issue #46](https://github.com/notakshayp/rakt/issues/46)
 
 ## Limits
 
