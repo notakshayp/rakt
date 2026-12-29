@@ -78,6 +78,30 @@ The fixture moves a shoulder alongside a wall for 18,000 fixed ticks, the equiva
 
 The **Shoulder camera** row in the [shared suite](benchmarks.md) reports the same checks. Route time includes preparing the test world, comparing collision against the wall and saving the pose trace. Live frame time and rig blending require separate checks.
 
+### Clear the projected near plane
+
+Use `rakt.camera.boom_projection` with the desired `rakt.spatial.Projection` when the viewport, focal length, near distance or lens shift can change. It sizes the swept sphere to contain the farthest near-plane corner and honours the game's minimum radius. It uses the same pivot and sweep, collision filters and bounded recovery as the fixed-radius boom. The sphere is conservative and can shorten the arm before the near plane would touch the wall. Invalid projections and obstructed pivots return `.None`.
+
+In the [standalone export](physics.md#run-the-independent-lab), run:
+
+```sh
+blood run prism.camera_near_plane --release -- --captures
+```
+
+The same scripted shoulder move runs for 18,000 ticks with the default 250 mm boom and with projection clearance. An independent wall-box check measures the rendered near-plane corners. The two CPU captures in `prism-results/camera-near-plane/` show tick 150, one of the deepest fixed-radius intrusions.
+
+| Fixed radius | Projection clearance |
+| --- | --- |
+| ![Camera with part of its near plane through the wall](evidence/camera-near-fixed-150.png) | ![Camera pulled back to keep the near plane clear](evidence/camera-near-fitted-150.png) |
+
+| Linux CPU result, Blood 0.0.19 | Fixed radius | Projection clearance |
+| --- | ---: | ---: |
+| Clipped near-plane poses | 4,800 | 0 |
+| Peak near-plane intrusion | 144 mm | 0 mm |
+| Returns to full distance | 60 | 60 |
+
+The fitted camera's largest outward step was 69 mm with an 80 mm limit. All 18,000 fitted poses matched their replay. The portable **Camera near-plane clearance** benchmark runs the probe without captures. Foreground Metal and live camera switching remain separate checks for [#295](https://github.com/notakshayp/rakt/issues/295).
+
 ## Blend between gameplay cameras
 
 Sample [`rakt.camera.blend`](../engine/camera_blend.blood) from the simulation clock. Pass the fixed starting and destination cameras, the elapsed ticks and the duration. The first and final samples return the original cameras. Use `.Smooth` to ease in and out, or `.Linear` for evenly spaced samples. Yaw takes the shortest arc across the wrap. At an exact endpoint the stored yaw can return to a different turn while the heading stays continuous. Use wrapped angular differences to measure the turn between samples. Eye position, pitch, focal length and near distance interpolate. Use the last sampled pose as the start if the destination changes during a transition.

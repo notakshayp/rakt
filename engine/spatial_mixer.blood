@@ -22,6 +22,8 @@ pub const END:u64 = 2
 pub const STOLEN:u64 = 3
 pub const REJECTED:u64 = 4
 
+priv const EVENT_LIMIT:u64 = 256
+
 @derive(Copy,std.Json)
 pub struct Metrics {
     pub samples:u64 = 0
@@ -53,10 +55,18 @@ priv struct Voice {
     toward:[f64;5] = [0.0;5]
 }
 
+@derive(Copy)
+priv struct Bus {
+    from_gain:f64 = 1.0
+    target:f64 = 1.0
+    start:u64 = 0
+    length:u64 = 0
+}
+
 pub struct Mixer {
     limit:u64
     capacity:u64
-    gains:Vec<f64>
+    gains:Vec<Bus>
     voices:Vec<Voice> = []
     log:Vec<Event> = []
     meters:Metrics = .{}
@@ -69,8 +79,9 @@ pub struct Mixer {
 /// share a hard limit of twice the playback voice count.
 pub fn open(voices:u64,page_frames:u64,buses:u64) -> Option<Mixer> {
     if voices == 0 || voices > 32 || page_frames < 4 || page_frames > 65536 || buses == 0 || buses > 16 { return .None }
-    .Some(.{limit:voices,capacity:page_frames,gains:Vec.filled<f64>(buses,1.0),
-            feedback:Vec.filled<Stereo>(HISTORY,.{}),meters:.{peak_buffer_bytes:HISTORY*16}})
+    .Some(.{limit:voices,capacity:page_frames,gains:Vec.filled<Bus>(buses,.{}),
+            log:Vec.with_capacity<Event>(EVENT_LIMIT),feedback:Vec.filled<Stereo>(HISTORY,.{}),
+            meters:.{peak_buffer_bytes:HISTORY*16}})
 }
 
 priv fn count_buffers(mut m:Mixer) {
@@ -93,16 +104,69 @@ pub fn headphones(mut m:Mixer,on:bool) {
 
 pub fn metrics(m:Mixer) -> Metrics { m.meters }
 
+/// Drain an owned event snapshot while keeping the mixer's bounded storage.
 pub fn events(mut m:Mixer) -> Vec<Event> {
     let result = m.log.clone()
-    m.log = []
+    m.log.truncate(0)
     result
 }
 
+/// Change one bus immediately and cancel its current transition.
 pub fn bus(mut m:Mixer,id:u64,gain:f64) -> bool {
     if id >= m.gains.len() || !(gain >= 0.0 && gain <= 1.0) { return false }
-    m.gains[id] = gain
+    m.gains[id] = .{target:gain}
     true
+}
+
+priv fn bus_level(b:Bus,played:u64) -> f64 {
+    if b.length == 0 || played-b.start >= b.length { return b.target }
+    let t = (played-b.start).to_f64()/b.length.to_f64()
+    b.from_gain+(b.target-b.from_gain)*t
+}
+
+/// Capture all bus gains in bus order at the last completed sample.
+pub fn bus_snapshot(m:Mixer) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(m.gains.len())
+    for b in m.gains { out.push(bus_level(b,m.meters.samples)) }
+    out
+}
+
+/// Blend from the current bus levels over the next samples. A zero-length
+/// blend applies immediately. An invalid request leaves the whole mix intact.
+pub fn blend_buses(mut m:Mixer,gains:[f64],samples:u64) -> bool {
+    if gains.len() != m.gains.len() || samples > 60*RATE { return false }
+    for gain in gains { if !(gain >= 0.0 && gain <= 1.0) { return false } }
+    let start = m.meters.samples
+    for i in 0..gains.len() {
+        let target = gains[i]
+        let from_gain = bus_level(m.gains[i],start)
+        m.gains[i] = .{from_gain:from_gain,target:target,start:start,
+            length:if from_gain == target { 0 } else { samples }}
+    }
+    true
+}
+
+test "mixer bus snapshots retarget and preserve an immediate override" {
+    let m = open(1,8,2) ?? { assert false; return }
+    let ear = Listener {motion:.{position:.{}}}
+    let out = Vec.with_capacity<Stereo>(2)
+    assert bus_snapshot(m) == [1.0,1.0]
+    assert blend_buses(mut m,[0.0,0.5],4) && bus_snapshot(m) == [1.0,1.0]
+    assert render_into(mut m,.{},ear,2,mut out)
+    assert bus_snapshot(m) == [0.5,0.75]
+    assert !blend_buses(mut m,[0.0],4) && !blend_buses(mut m,[0.0,0.0],60*RATE+1)
+    assert !blend_buses(mut m,[0.25,1.1],1)
+    assert !blend_buses(mut m,[0.25,std.f64.from_bits(0x7ff8000000000000)],1)
+    assert bus_snapshot(m) == [0.5,0.75]
+    assert bus(mut m,0,0.25) && render_into(mut m,.{},ear,1,mut out)
+    assert bus_snapshot(m) == [0.25,0.625]
+    assert blend_buses(mut m,[0.75,0.125],2) && render_into(mut m,.{},ear,1,mut out)
+    assert bus_snapshot(m) == [0.5,0.375]
+    assert render_into(mut m,.{},ear,1,mut out) && bus_snapshot(m) == [0.75,0.125]
+    let saved = bus_snapshot(m)
+    assert blend_buses(mut m,[0.0,1.0],2) && render_into(mut m,.{},ear,1,mut out)
+    assert blend_buses(mut m,saved.view_of(),0) && bus_snapshot(m) == [0.75,0.125]
+    assert render_into(mut m,.{},ear,2,mut out) && bus_snapshot(m) == [0.75,0.125]
 }
 
 priv fn voice_index(m:Mixer,id:u64) -> Option<u64> {
@@ -194,8 +258,22 @@ pub fn feed_file(mut m:Mixer,id:u64,fd:std.os.Fd,offset:u64,max_frames:u64) -> O
 }
 
 priv fn mark(mut m:Mixer,id:u64,kind:u64,at:u64) {
-    if m.log.len() == 256 { m.meters.dropped_events += 1; return }
+    if m.log.len() == EVENT_LIMIT { m.meters.dropped_events += 1; return }
     m.log.push(.{id:id,kind:kind,sample:at})
+}
+
+test "mixer event storage preserves the cap and snapshots across a drain" {
+    let m = open(1,4,1) ?? { assert false; return }
+    for i in 0u64..(EVENT_LIMIT+1) { mark(mut m,i+1,START,i) }
+    let batch = events(mut m)
+    assert batch.len() == EVENT_LIMIT && metrics(m).dropped_events == 1
+    assert batch[0].id == 1 && batch[EVENT_LIMIT-1].sample == EVENT_LIMIT-1
+    assert events(mut m).is_empty()
+    mark(mut m,EVENT_LIMIT+2,END,EVENT_LIMIT+1)
+    let next = events(mut m)
+    assert next.len() == 1 && next[0].id == EVENT_LIMIT+2 && next[0].kind == END
+    assert next[0].sample == EVENT_LIMIT+1 && metrics(m).dropped_events == 1
+    assert batch[0].id == 1 && batch[0].kind == START
 }
 
 /// Resolve contention at the scheduled sample. Equal priorities retain
@@ -331,8 +409,8 @@ pub fn render(mut m:Mixer,g:Geometry,ear:Listener,n:u64) -> Option<Vec<Stereo>> 
 }
 
 /// Render into caller-owned storage. Each voice reuses its path scratch
-/// space, while the output and event log can still grow. A refused block
-/// leaves the mixer clock unchanged.
+/// space and the event log is reserved when opening the mixer. The output
+/// can still grow. A refused block leaves the mixer clock unchanged.
 pub fn render_into(mut m:Mixer,g:Geometry,ear:Listener,n:u64,mut output:Vec<Stereo>) -> bool {
     output.truncate(0)
     if n == 0 || n > 4096 || m.meters.samples > std.u64.MAX-n || !valid_motion(ear.motion) ||
@@ -360,7 +438,7 @@ pub fn render_into(mut m:Mixer,g:Geometry,ear:Listener,n:u64,mut output:Vec<Ster
         let mix = Stereo {}
         for i in 0..m.voices.len() {
             if !m.voices[i].active || m.voices[i].done { continue }
-            let gain = m.gains[m.voices[i].cue.bus]
+            let gain = bus_level(m.gains[m.voices[i].cue.bus],at+1)
             if !sample(mut m.voices[i],at,gain,on,mut mix) { m.meters.underruns += 1 }
             if m.voices[i].done {
                 let id = m.voices[i].cue.id
