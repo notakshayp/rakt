@@ -33,9 +33,7 @@ Each point has at most four joints, strongest first. Weights are multiples of 1/
 3. Distances spread from there along the edges of the mesh with Dijkstra's search. That gives the shortest way for joints that a point does not see.
 4. The five nearest joints share the weight by the square of a line that falls from one at the nearest distance to zero at `reach` times that. The share of the fifth is taken from all, so that joints can trade places without a jump.
 
-Holes need no repair, because no step has to know what is inside. The mesh may be inside out as a whole, unless it is only a garment with a lining.
-
-Clothes with a thickness are a special case. A garment with a lining goes around the bones from outside, so its outer layer cannot see them. A piece counts as a garment when about as much of it faces its bones as faces away, on all sides, and at most a quarter of its points see their nearest bone from behind. Lines from such a piece may pass its lining once. A helmet, a bracelet or a belt counts as one too, so it bends.
+Holes need no repair, because no step has to know what is inside. The mesh may be inside out as a whole.
 
 Measuring distance through the inside is the idea of O. Dionne and M. de Lasa, *Geodesic Voxel Binding for Production Character Meshes*, SCA 2013, pages 173–180, [doi:10.1145/2485895.2485919](https://doi.org/10.1145/2485895.2485919). This is a different method without voxels. Lines are tested against triangles as in Möller and Trumbore, *Fast, Minimum Storage Ray/Triangle Intersection*, 1997, and walk a grid as in Amanatides and Woo, *A Fast Voxel Traversal Algorithm*, 1987. That grid only makes the search faster and does not change the result.
 
@@ -101,23 +99,22 @@ Legs that are closer together also share more skin at the join, so more crosses 
 
 ### Clothes
 
-Garments cut from the body, moved out and given a lining, on the same poses. The first version is the one that filled the mesh with cells. Drift is how far a garment point moves from the skin that it was cut from.
+**Use clothes without a lining, as one open layer.** A garment with a thickness has its bones on the outside. Its lining hides them from the outer layer, so most of the garment follows one bone and the legs or arms walk out of it.
+
+These garments were cut from the body and moved out, on the same poses. The first version is the one that filled the mesh with cells. Drift is how far a garment point moves from the skin that it was cut from.
 
 | Garment | Longest stretch | Largest drift | First version | First version |
 | --- | ---: | ---: | ---: | ---: |
 | Trousers without a lining | 2.4 | 44 mm | 8.1 | 143 mm |
-| Trousers, 3 mm thick | 2.6 | 66 mm | 15.7 | 197 mm |
-| The same on a body with holes | 2.6 | 66 mm | 15.7 | 197 mm |
-| Shirt, 5 mm thick | 1.8 | 26 mm | 2.0 | 25 mm |
-| Coat, 15 mm thick | 1.8 | 52 mm | 2.0 | 51 mm |
+| Shirt without a lining | 1.8 | 18 mm | 2.0 | 17 mm |
+| Trousers, 3 mm thick | 2.3 | **808 mm** | 15.7 | 197 mm |
+| Shirt, 5 mm thick | 1.0 | **500 mm** | 2.0 | 25 mm |
+| Sleeves, 3 mm thick | 1.0 | **199 mm** | 1.6 | 13 mm |
 | Shoes, 5 mm thick | 1.0 | 9 mm | 15.2 | 130 mm |
-| Trousers, 20 mm padding, legs run into each other | 19.2 | 1089 mm | 14.4 | 427 mm |
 | Open dress | 5.8 | | 3.6 | |
 | Open cape | 3.6 | | 1.0 | |
 
-The figures for the thick trousers are the same with the hem at ten heights from 0.08 to 0.45 m.
-
-So clothes that follow the limbs do better with lines of sight. A dress or a cape that hangs free did better with cells.
+So open clothes that follow the limbs do better with lines of sight. Shirts and sleeves with a lining did better with cells, and so did a dress or a cape that hangs free. Trousers with a lining tear with cells too: paint those by hand.
 
 ### A real character
 
@@ -138,8 +135,9 @@ No setting tried met the gap and stretch targets together.
 ## Limits of the method
 
 - **Arms that hang close to the body.** Skin in the armpit is near both. With an arm raised by 90 degrees from hanging, an edge there grew 6.7 times as long, against 12.9 with the first version. Where a hand touches the hip as one surface, they stick together. A pose with the arms out works best.
-- **Clothes over limbs.** A dress or a cape sees the bones and bends with them, but tears where the legs part: up to 5.8 and 3.6 times. Trouser legs that run into each other tear too. None of them change the weights of the body.
+- **Clothes over limbs.** A dress or a cape sees the bones and bends with them, but tears where the legs part: up to 5.8 and 3.6 times. None of them change the weights of the body.
 - **Holes at a sharp edge.** Points on the rim can look through the opening at a limb right next to it.
+- **Clothes with a lining** mostly follow one bone. `loose_pieces` counts the ones that see no bone at all, but trousers can see one along the hem and are not counted.
 - **Folds and slivers.** At a corner folded back on itself the side that a line starts on can be wrong.
 - **Winding.** Triangles must agree on which way they wind. Parts that do not may take weight from bones outside them, or none.
 - **Many joints at one place.** Four weights cannot stand for five joints that are equally near. The weights change fast around such a place.
