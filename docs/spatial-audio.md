@@ -135,6 +135,28 @@ room, and it measures replacement order and mixed output. Playback on a
 device and the broader mixing features in [#303](https://github.com/notakshayp/rakt/issues/303)
 remain separate.
 
+## Check reflection storage across blocks
+
+Part of [#303](https://github.com/notakshayp/rakt/issues/303). The mixer reuses the path storage reserved when it queues a voice. The query still returns the earliest eight reflections in the same order. It can insert one candidate before trimming the list.
+
+Export the standalone SDK with Blood 0.0.19 and run
+
+```sh
+blood run prism.mixer_storage --release
+```
+
+The fixture queues one PCM16 voice in a one-wall space. The reflected path has a delay of 210 samples. It allocates the output buffers and warms one block before counting heap allocations across eight subsequent blocks. It runs the same control without a wall.
+
+| Native Linux observation | Previous | Revised |
+| --- | ---: | ---: |
+| Allocations across eight warmed blocks with a wall | 8 | 0 |
+| Allocations across eight warmed blocks without a wall | 0 | 0 |
+| Underruns with the wall | 0 | 0 |
+
+To exercise the previous mixer, copy only `prism/mixer_storage.blood` into an SDK export from [8a1e7ec](https://github.com/notakshayp/rakt/commit/8a1e7ecbf08b34477621904b816aaddc1803f53c). The previous fixture exits 1 because it sees eight allocations. The revised fixture exits 0. Both report the same reflected WAV BLAKE3 digest `60938ec482758e42da996b9e1609d8e5214641b6e348b2bcfbb67269c59d4c13`. Removing the wall changes the PCM.
+
+The stock 68,400-frame cave walk also produces a byte-identical WAV. The allocation count covers a preallocated, warmed producer block. Queueing a voice, growing the event log and growing the output buffer can allocate. For a device callback use the separate [speaker line](live-sound.md).
+
 ## Check simultaneous cue arrivals
 
 Use the same standalone command and copy just the current
