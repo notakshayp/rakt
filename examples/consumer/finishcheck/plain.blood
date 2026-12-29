@@ -1,0 +1,160 @@
+namespace finishcheck
+
+/// Keep separate timings for choosing the plain route and using it.
+/// Alternate the order to avoid always warming the second shading batch.
+@derive(Copy,std.Json)
+priv struct PlainPair {
+    direct_first:bool
+    selection_ns:u64 = 0
+    direct_ns:u64 = 0
+    selected_ns:u64 = 0
+}
+
+@derive(std.Json)
+priv struct PlainTrial {
+    pairs:Vec<PlainPair>
+    selection_p50_ns:u64 = 0
+    selection_p95_ns:u64 = 0
+    direct_p50_ns:u64 = 0
+    direct_p95_ns:u64 = 0
+    selected_p50_ns:u64 = 0
+    selected_p95_ns:u64 = 0
+    slower:bool = false
+    channels:u64 = 0
+    direct:str = ""
+    selected:str = ""
+    physical_changed:u64 = 0
+    flipped:bool = false
+    allocations:u64 = 0
+    heap_bytes:u64 = 0
+    copies:u64 = 0
+}
+
+priv fn same_bits(a:rakt.spatial.Point,b:rakt.spatial.Point) -> bool {
+    std.f64.to_bits(a.x) == std.f64.to_bits(b.x) && std.f64.to_bits(a.y) == std.f64.to_bits(b.y) &&
+        std.f64.to_bits(a.z) == std.f64.to_bits(b.z)
+}
+
+priv fn plain_time(timed:bool) -> u64 { if timed { std.perf.now_ns() } else { 0 } }
+
+/// Both sets of draws run this exact loop on separate material arrays. The
+/// direct path receives the original samples, the other receives plain_sample's
+/// output. Rotate the light sequence every batch.
+priv fn plain_batch(samples:[rakt.surface.Sample],lights:[rakt.surface.Light],step:u64,
+                    mut colors:[rakt.spatial.Point]) -> bool {
+    for i in 0..BATCH {
+        colors[i] = rakt.surface.shade(samples[i],lights[(i+step)%BATCH]) ?? return false
+    }
+    true
+}
+
+/// Compare the two models with one opaque, uncoated sample under direct light.
+/// Changing the full physical model into the plain shader must fail this check.
+priv fn physical_control(lights:[rakt.surface.Light]) -> Option<u64> {
+    let m = subject(0)
+    let changed = 0u64
+    for l in lights {
+        let direct = l
+        direct.ambient = v(0.0,0.0,0.0)
+        let old = rakt.surface.shade(m.sample,direct) ?? return .None
+        let h = rakt.finish.prepare(m,direct.eye) ?? return .None
+        let physical = once(h,direct) ?? return .None
+        let delta = diff(old,physical)
+        if !std.f64.is_finite(delta) { return .None }
+        if delta > 0.001 { changed += 1 }
+    }
+    .Some(changed)
+}
+
+priv fn plain_trial(timed:bool) -> Option<PlainTrial> {
+    let p = rakt.finish.plan(.Air,[0]) ?? return .None
+    let lights:Vec<rakt.surface.Light> = Vec.with_capacity(BATCH)
+    let materials:Vec<rakt.finish.Material> = Vec.with_capacity(BATCH)
+    let original:Vec<rakt.surface.Sample> = Vec.with_capacity(BATCH)
+    for i in 0..BATCH {
+        let angle = TAU*i.to_f64()/BATCH.to_f64()
+        let x = std.f64.cos(angle)
+        let y = std.f64.sin(angle)
+        lights.push(.{eye:v(x,y,0.8),source:v(0.45,0.56,0.7),radiance:v(1.0,0.8,0.71),
+            ambient:v(0.08,0.1,0.19),behind:v(0.65,0.73,0.88)})
+        let m = subject(0)
+        m.sample.normal = v(x*0.24,y*0.24,1.0)
+        m.sample.roughness = 0.05+0.9*hash(i)
+        m.sample.metalness = (i%17).to_f64()/16.0
+        m.sample.occlusion = (i%13).to_f64()/12.0
+        m.sample.alpha = (i%29).to_f64()/28.0
+        m.sample.emission = v(0.01*hash(i+9),0.001,0.08*hash(i+25))
+        original.push(m.sample)
+        materials.push(m)
+    }
+    let selected = Vec.filled<rakt.surface.Sample>(BATCH,original[0])
+    let a = Vec.filled<rakt.spatial.Point>(BATCH,v(0.0,0.0,0.0))
+    let b = Vec.filled<rakt.spatial.Point>(BATCH,v(0.0,0.0,0.0))
+    let reference = std.bytes.Bytes.with_capacity(BATCH*RUNS*24)
+    let observed = std.bytes.Bytes.with_capacity(BATCH*RUNS*24)
+    let prep:Vec<u64> = Vec.with_capacity(RUNS)
+    let before:Vec<u64> = Vec.with_capacity(RUNS)
+    let after:Vec<u64> = Vec.with_capacity(RUNS)
+    let r = PlainTrial {pairs:Vec.with_capacity(RUNS),physical_changed:physical_control(lights.view_of()) ?? return .None}
+    if r.physical_changed == 0 { return .None }
+    for step in 0..WARM+RUNS {
+        let pair = PlainPair {direct_first:step%2 == 0}
+        let calls = std.perf.heap_allocs()
+        let bytes = std.perf.heap_bytes()
+        let copies = std.perf.buffer_copies()
+        let start = plain_time(timed)
+        for i in 0..BATCH {
+            selected[i] = rakt.finish.plain_sample(p,materials[i]) ?? return .None
+        }
+        let ready = plain_time(timed)
+        if pair.direct_first {
+            if !plain_batch(original.view_of(),lights.view_of(),step,mut a) { return .None }
+            let split = plain_time(timed)
+            if !plain_batch(selected.view_of(),lights.view_of(),step,mut b) { return .None }
+            pair.selected_ns = plain_time(timed)-split
+            pair.direct_ns = split-ready
+        } else {
+            if !plain_batch(selected.view_of(),lights.view_of(),step,mut b) { return .None }
+            let split = plain_time(timed)
+            if !plain_batch(original.view_of(),lights.view_of(),step,mut a) { return .None }
+            pair.direct_ns = plain_time(timed)-split
+            pair.selected_ns = split-ready
+        }
+        pair.selection_ns = ready-start
+        r.allocations += std.perf.heap_allocs()-calls
+        r.heap_bytes += std.perf.heap_bytes()-bytes
+        r.copies += std.perf.buffer_copies()-copies
+        for i in 0..BATCH {
+            if !same_bits(a[i],b[i]) { return .None }
+            if step >= WARM {
+                if !mark(mut reference,a[i]) || !mark(mut observed,b[i]) { return .None }
+                r.channels += 3
+            }
+        }
+        if step < WARM { continue }
+        r.pairs.push(pair)
+        prep.push(pair.selection_ns)
+        before.push(pair.direct_ns)
+        after.push(pair.selected_ns)
+    }
+    let wrong = b[BATCH-1]
+    wrong.z = std.f64.from_bits(std.f64.to_bits(wrong.z)^1)
+    r.flipped = !same_bits(a[BATCH-1],wrong)
+    r.direct = std.enc.hex_32(std.hash.blake3(reference.view_of()))
+    r.selected = std.enc.hex_32(std.hash.blake3(observed.view_of()))
+    if !r.flipped || r.channels != 3*BATCH*RUNS || r.direct != r.selected ||
+       r.allocations != 0 || r.heap_bytes != 0 || r.copies != 0 { return .None }
+    prep.sort()
+    before.sort()
+    after.sort()
+    let middle = RUNS/2-1
+    let high = (RUNS*95+99)/100-1
+    r.selection_p50_ns = prep[middle]
+    r.selection_p95_ns = prep[high]
+    r.direct_p50_ns = before[middle]
+    r.direct_p95_ns = before[high]
+    r.selected_p50_ns = after[middle]
+    r.selected_p95_ns = after[high]
+    r.slower = r.selected_p50_ns.to_f64() > 1.05*r.direct_p50_ns.to_f64()
+    .Some(move r)
+}
