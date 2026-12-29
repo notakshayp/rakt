@@ -16,7 +16,7 @@
 4. `bend` repeats a small mesh along the curve. In the mesh, X is sideways, Y is up and Z runs from 0 to its length.
 5. `change` replaces one point.
 
-Every function that can refuse returns a `Fault` with the reason. None of them traps on bad input.
+Every function that can refuse returns a `Fault` with the reason. None of them traps on bad input. Only `build` can make a `Curve`, and other packages cannot write its fields or decode one from JSON. To save a curve, keep its points, whether it is closed and its up, then build it again. Two curves are the same to the last bit when their `stamp` is equal.
 
 ## What is left over
 
