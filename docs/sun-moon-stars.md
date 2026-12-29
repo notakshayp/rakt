@@ -61,7 +61,7 @@ The first five targets were set before the first measurement. The last two bound
 
 Times are medians from one core of a shared Linux x86-64 virtual machine. The moon is about 0.5° wide.
 
-A separate run outside the repository compared 3,000 random times and places over the whole range, with three stars each. The worst errors were 0.0114° for the sun, 0.0266° for the moon and 0.0085° for the stars. That is a sample, not a limit.
+A separate run outside the repository compared 3,000 random times and places over the whole range, with three stars each. The worst errors were 0.0114° for the sun, 0.0260° for the moon and 0.0085° for the stars. That is a sample, not a limit.
 
 The unit tests also repeat worked examples from the book for the calendar, sidereal time, sun, moon, precession, nodding axis and flattened ground, and compare the moon with DE440s at 40 random times.
 
