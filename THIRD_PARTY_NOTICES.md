@@ -15,3 +15,7 @@ The star places, drifts and magnitudes in examples/consumer/heavencheck/referenc
 The image in docs/reference/monsoon.jpg is original AI-generated concept art for discussion. No game loads it. Last Light uses procedural shading and original Blood-synthesized audio.
 
 The optional [Alpine Scans demo](docs/alpine-scans.md) uses [Poly Haven assets](https://polyhaven.com/license) under CC0 1.0. The repository includes the [download manifest](docs/evidence/alpine-scans-assets.json) and rendered sample images. The source textures and models are downloaded separately.
+
+## Unicode CLDR
+
+The plural rules in engine/words.blood and the reference forms in examples/consumer/wordcheck/reference.json are derived from the cardinal plural rules of [Unicode CLDR 49.1.0](https://github.com/unicode-org/cldr-json/tree/49.1.0), taken from the cldr-core package. The rules and forms come under the Unicode License V3. Its full text is at the end of [engine/words.blood](engine/words.blood) and [beside the reference](examples/consumer/wordcheck/UNICODE-LICENSE.md), so it goes along with an exported SDK or example. Keep it with copies of either file. The example sentences are original.
