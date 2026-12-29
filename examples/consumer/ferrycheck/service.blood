@@ -1,0 +1,240 @@
+namespace ferrycheck
+
+/// The service room at the 300-second save and just after the third breaker
+/// resets at 480 seconds. Both pictures come from the same route, inputs and
+/// checkpoint as `ferrycheck.main`.
+const CLIP_HZ:u64 = 24
+const CLIP_FRAMES:u64 = 144
+/// The lever moves for half a second from here.
+const REACH:u64 = 36
+const MOVES:u64 = 12
+
+/// All five likenesses in both pictures, for one of the three simulated kinds of
+/// color blindness.
+@derive(std.Json)
+priv struct Seen { kind:rakt.hue.Kind, before:Vec<f64>, after:Vec<f64> }
+priv fn seen_fits(s:Seen) -> bool { fits(s.before.view_of(),.Some(FAILED)) && fits(s.after.view_of(),.None) }
+@derive(std.Json)
+priv struct Service {
+    ok:bool, reason:str, wide:u64, tall:u64, triangles:u64, tree_bytes:u64
+    save:Option<Beat>, repaired:Option<Beat>, restored:bool, restored_same:bool
+    before:Option<Reading>, after:Option<Reading>, least_alike:f64, kinds:Vec<Seen>, false_repairs:u64
+    moved_faults:u64, moved_found:u64, color_only_apart:f64, color_only:Vec<f64>
+    repeat:bool, refused:u64, refusals:u64
+    power_frame:u64, music_frame:u64, heard_frame:Option<u64>, bar_frames:u64, picture_ns:u64, clip:bool
+}
+
+/// The game at the checkpoint, either straight on or from a loaded save.
+priv fn at_save(reload:bool) -> Option<(Game,Beat,bool)> {
+    let g = Game {world:street() ?? return .None}
+    let _ = act(mut g,.{second:120,x:0.0,action:.Talk}) ?? return .None
+    let b = act(mut g,.{second:300,x:24.0,action:.Unlock}) ?? return .None
+    let loaded = false
+    if reload {
+        provide { std.sys.MemFs } { let back = resume(g) ?? return .None; g = move back }
+        // What the loaded world says, and not what the old one said.
+        b = beat(g,b.caption) ?? return .None
+        loaded = true
+    }
+    .Some((move g,move b,loaded))
+}
+priv fn repair(mut g:Game) -> Option<Beat> { act(mut g,.{second:480,x:24.0,action:.Repair}) }
+
+/// What the room shows follows from the game's own lamp and nothing else.
+priv fn powered(g:Game) -> Option<bool> { let lamp = object(g.world,LAMP) ?? return .None; .Some(lamp.value == 1) }
+priv fn draw(g:Game,l:Lights,wide:u64,tall:u64) -> Option<rakt.ui.Picture> needs { std.tasks.Tasks } {
+    let on = powered(g) ?? return .None
+    let r = room(FAILED,if on { 1.0 } else { 0.0 }) ?? return .None
+    .Some(develop(shoot(r,l,wide,tall,2) ?? return .None,if on { 1.0 } else { 0.0 }))
+}
+
+/// The lamps catch, sag once and settle. One dip stays far from the three
+/// flashes a second that can harm people.
+priv fn surge(frames:u64) -> f64 {
+    let k:[f64;13] = [0.10,0.35,0.60,0.62,0.48,0.40,0.45,0.60,0.75,0.86,0.93,0.97,1.0]
+    if frames < 13 { k[frames] } else { 1.0 }
+}
+
+priv fn clip(l:Lights,wide:u64,tall:u64,heard:[rakt.acoustics.Stereo]) -> Option<bool> needs { std.sys.Fs,std.tasks.Tasks } {
+    let (g,_,_) = at_save(true) ?? return .None
+    let since = 0u64
+    let held:Option<Shot> = .None
+    for i in 0..CLIP_FRAMES {
+        // The lever moves first. The game changes state when it clicks home.
+        if i == REACH+MOVES { let _ = repair(mut g) ?? return .None }
+        let on = powered(g) ?? return .None
+        if i <= REACH+MOVES && i >= REACH || held is .None {
+            let u = if i < REACH { 0.0 } else { (i-REACH).to_f64()/MOVES.to_f64() }
+            held = .Some(shoot(room(FAILED,u*u*(3.0-2.0*u)) ?? return .None,l,wide,tall,2) ?? return .None)
+        }
+        let s = held ?? return .None
+        let picture = develop(s,if on { surge(since) } else { 0.0 })
+        held = .Some(move s)
+        if on { since += 1 }
+        std.sys.Fs.write_atomic("service-results/frame-$i.png",picture_png(picture)) ?? return .None
+    }
+    std.sys.Fs.write_atomic("service-results/sound.wav",(rakt.acoustics.stereo_wav(heard) ?? return .None).view_of()) ?? return .None
+    .Some(true)
+}
+
+/// Put a blank picture, and then one with two hanging levers, in place of each
+/// simulated repair. The pictures before it stay right. Returns how many were
+/// refused, out of six. `odd` alone would pass them all.
+priv fn false_repairs(dark:rakt.ui.Picture,lit:rakt.ui.Picture) -> Option<u64> {
+    let no = 0u64
+    let y0 = dot_of(dark,at(0.0,BOARD_Y+0.27,2.528)).1.to_u64()
+    let y1 = dot_of(dark,at(0.0,BOARD_Y-0.24,2.528)).1.to_u64()
+    let from = dot_of(dark,at(breaker_x(FAILED)-0.11,BOARD_Y,2.528)).0.to_u64()
+    let across = dot_of(dark,at(breaker_x(FAILED)+0.11,BOARD_Y,2.528)).0.to_u64()-from
+    for kind in rakt.hue.KINDS {
+        let before = rakt.hue.view(dark,kind) ?? return .None
+        let two = rakt.hue.view(lit,kind) ?? return .None
+        for i in [1u64,3] {
+            let to = dot_of(dark,at(breaker_x(i)-0.11,BOARD_Y,2.528)).0.to_u64()
+            for y in y0..y1 { for x in 0..across { two.rgb[y*dark.width+to+x] = before.rgb[y*dark.width+from+x] } }
+        }
+        let blank = rakt.ui.Picture {width:dark.width,height:dark.height,rgb:Vec.filled<u32>(dark.rgb.len(),0)}
+        for wrong in [move blank,move two] {
+            let scores = read(before) ?? return .None
+            let bad = read(wrong) ?? return .None
+            if fits(scores.likeness.view_of(),.Some(FAILED)) && bad.odd is .None && !seen_fits(.{kind:kind,before:move scores.likeness,after:move bad.likeness}) { no += 1 }
+        }
+    }
+    .Some(no)
+}
+
+/// Everything here must be refused.
+priv fn wrong_inputs(p:rakt.ui.Picture) -> (u64,u64) {
+    let all = 0u64
+    let no = 0u64
+    let zero:f64 = 0.0
+    for lift in [-0.1f64,1.1,zero/zero,1.0/zero] { all += 1; if room(FAILED,lift) is .None { no += 1 } }
+    all += 1
+    if room(BREAKERS,0.0) is .None { no += 1 }
+    // Noon, a day that does not exist and a place that does not exist.
+    for (d,h,n) in [(26i64,11i64,48.0f64),(32,20,48.0),(26,20,91.0)] { all += 1; if cloud(.{year:2026,month:12,day:d,hour:h},.{latitude:n,longitude:15.0}) is .None { no += 1 } }
+    for q in [rakt.ui.Picture {width:0,height:0,rgb:[]},rakt.ui.Picture {width:p.width,height:p.height+1,rgb:p.rgb.clone()},rakt.ui.Picture {width:p.width,height:1,rgb:p.rgb.view_of()[..p.width].to_vec()}] { all += 1; if read(q) is .None { no += 1 } }
+    all += 1
+    if sound(10,10,true) is .None { no += 1 }
+    (all,no)
+}
+
+/// The first claim that does not hold, or nothing.
+priv fn inspect(mut r:Service,captures:bool) -> str needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks } {
+    let _ = std.sys.Fs.make_dir_all("service-results") ?? return "folder"
+    let l = lights() ?? return "night"
+    let (g,save,loaded) = at_save(true) ?? return "save"
+    let (straight,same,_) = at_save(false) ?? return "save"
+    r.restored = loaded
+    let start = std.sys.Clock.now()
+    let before = draw(g,l,r.wide,r.tall) ?? return "picture"
+    r.picture_ns = std.sys.Clock.now()-start
+    let fixed = repair(mut g) ?? return "repair"
+    let also = repair(mut straight) ?? return "repair"
+    r.restored_same = std.json.encode(save) == std.json.encode(same) && std.json.encode(fixed) == std.json.encode(also)
+    let after = draw(g,l,r.wide,r.tall) ?? return "picture"
+    std.sys.Fs.write_atomic("service-results/before.png",picture_png(before)) ?? return "file"
+    std.sys.Fs.write_atomic("service-results/after.png",picture_png(after)) ?? return "file"
+    r.save = .Some(move save)
+    r.repaired = .Some(move fixed)
+    let dark = read(before) ?? return "read"
+    let lit = read(after) ?? return "read"
+    for i in 0..BREAKERS { if i != FAILED { r.least_alike = std.f64.min(r.least_alike,dark.likeness[i]) }; r.least_alike = std.f64.min(r.least_alike,lit.likeness[i]) }
+    for kind in rakt.hue.KINDS {
+        let a = read(rakt.hue.view(before,kind) ?? return "hue") ?? return "read"
+        let b = read(rakt.hue.view(after,kind) ?? return "hue") ?? return "read"
+        r.kinds.push(.{kind:kind,before:move a.likeness,after:move b.likeness})
+    }
+    r.false_repairs = false_repairs(before,after) ?? return "hue"
+    let (tinted,apart) = only_color(after) ?? return "color"
+    r.color_only_apart = apart
+    r.color_only = (read(tinted) ?? return "read").likeness
+    // The reader must follow the fault to any breaker.
+    for i in 0..BREAKERS {
+        let scene = room(i,0.0) ?? return "room"
+        if i == FAILED {
+            r.triangles = rakt.rays.faces(scene.tree)
+            r.tree_bytes = rakt.rays.bytes(scene.tree)
+            // One strip alone gives the dots that the workers gave.
+            let strip = rows(scene,l,r.wide,r.tall,r.tall/2,r.tall/2+4,2) ?? return "picture"
+            let few = develop(.{wide:r.wide,tall:4,dots:move strip},0.0)
+            r.repeat = few.rgb.view_of() == before.rgb.view_of()[r.tall/2*r.wide..(r.tall/2+4)*r.wide]
+        }
+        r.moved_faults += 1
+        let there = read(develop(shoot(scene,l,320,180,2) ?? return "picture",0.0)) ?? return "read"
+        if fits(there.likeness.view_of(),.Some(i)) { r.moved_found += 1 }
+    }
+    let (all,no) = wrong_inputs(before)
+    r.refusals = all
+    r.refused = no
+    r.bar_frames = rakt.score.beat_at(BPM,RATE,4) ?? return "tempo"
+    r.power_frame = (REACH+MOVES)*RATE/CLIP_HZ
+    let (heard,began) = sound(r.power_frame,CLIP_FRAMES*RATE/CLIP_HZ,true) ?? return "sound"
+    r.music_frame = began ?? return "sound"
+    let (still,_) = sound(r.power_frame,CLIP_FRAMES*RATE/CLIP_HZ,false) ?? return "sound"
+    r.heard_frame = parted(heard.view_of(),still.view_of())
+    let tube = (dark.tube,lit.tube)
+    let board = (dark.board,lit.board)
+    let pier = (dark.pier,lit.pier)
+    let found = fits(dark.likeness.view_of(),.Some(FAILED)) && fits(lit.likeness.view_of(),.None)
+    r.before = .Some(move dark)
+    r.after = .Some(move lit)
+    if captures { r.clip = clip(l,r.wide,r.tall,heard.view_of()) ?? return "clip" }
+    if !r.restored || !r.restored_same { return "save" }
+    if !found { return "found" }
+    for k in r.kinds { if !seen_fits(k) { return "hue" } }
+    if r.false_repairs != 6 { return "false repairs" }
+    if tube.1 < tube.0+100.0 || pier.1 < pier.0+100.0 || board.1 < board.0*1.5 { return "light" }
+    if r.moved_found != r.moved_faults { return "moved" }
+    if r.color_only_apart < rakt.hue.LIMIT || !fits(r.color_only.view_of(),.None) { return "color" }
+    if !r.repeat { return "repeat" }
+    if r.refused != r.refusals { return "refusals" }
+    // A new note rises from silence, so allow it a hundredth of a second.
+    let first = r.heard_frame ?? return "music"
+    if first < r.bar_frames || first > r.bar_frames+RATE/100 || r.music_frame != r.bar_frames || r.music_frame < r.power_frame { return "music" }
+    ""
+}
+
+/// `--captures` draws the pictures at 640 × 360 and adds the clip's frames.
+pub fn service_room() -> u8 needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Env,std.tasks.Tasks } {
+    provide { std.sys.Clock.Live,std.sys.SystemStdio,std.sys.SystemFs,std.sys.SystemEnv,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let captures = args.len() == 1 && args[0] == "--captures"
+        if !args.is_empty() && !captures { return 2 }
+        let r = Service {ok:false,reason:"",wide:if captures { 640 } else { 320 },tall:if captures { 360 } else { 180 },triangles:0,tree_bytes:0,save:.None,repaired:.None,restored:false,restored_same:false,
+            before:.None,after:.None,least_alike:1.0,kinds:[],false_repairs:0,moved_faults:0,moved_found:0,color_only_apart:0.0,color_only:[],repeat:false,refused:0,refusals:0,power_frame:0,music_frame:0,heard_frame:.None,bar_frames:0,picture_ns:0,clip:false}
+        let why = inspect(mut r,captures)
+        r.ok = why == ""
+        r.reason = move why
+        std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+        if r.ok { 0 } else { 1 }
+    }
+}
+
+test "ferry service room refuses a wrong lever, night, picture and request" {
+    let (all,no) = wrong_inputs(.{width:320,height:180,rgb:Vec.filled<u32>(57600,0x808080)})
+    assert all == 12 && no == 12
+}
+
+test "ferry service room lamps sag once and settle" {
+    let dips = 0u64
+    for i in 1u64..40 { if surge(i) < surge(i-1) && surge(i+1) >= surge(i) { dips += 1 } }
+    assert dips == 1 && surge(12) == 1.0 && surge(500) == 1.0
+}
+
+test "ferry service room light follows the lamp in the game" {
+    let (g,_,_) = at_save(true) ?? { assert false; return }
+    assert powered(g) == .Some(false)
+    assert repair(mut g) is .Some(_)
+    assert powered(g) == .Some(true)
+}
+
+test "ferry service room refuses a blank simulated repair and one with two odd breakers" {
+    let dark:Vec<f64> = [0.78,0.87,-0.1,0.85,0.77]
+    let lit:Vec<f64> = [0.82,0.9,0.9,0.87,0.75]
+    let kind = rakt.hue.KINDS[0]
+    assert seen_fits(.{kind:kind,before:dark.clone(),after:lit.clone()})
+    let wrong:Vec<Vec<f64>> = [[0.0,0.0,0.0,0.0,0.0],[0.82,0.1,0.9,0.1,0.75],[0.82,0.9,0.1,0.87,0.75],[0.82,0.9,0.6,0.87,0.75],[0.82,0.9,0.9,0.87],[]]
+    for after in wrong { assert !seen_fits(.{kind:kind,before:dark.clone(),after:after.clone()}) }
+    assert !seen_fits(.{kind:kind,before:lit.clone(),after:lit.clone()})
+}
