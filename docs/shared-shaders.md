@@ -83,6 +83,31 @@ All results are finite. What passes through the fog differs by at most 0.000003.
 
 Each frame asks for 24 calls at most. The device holds 4.1 MiB for the house and 8.1 MiB for the tunnel. The check allows 24 calls and 16 MiB.
 
+### Bounced light at large world origins
+
+Use `rakt.bounce.device_frame` to prepare the three dispatches. It rebases bounding boxes, triangle origins, lamps and probe positions in Blood before they are packed as single precision. The origin shifts by whole ring widths, so stored light keeps its probe slots as the grid moves. The CPU reference and the shader text stay the same.
+
+With Blood 0.0.19 and [Vulkan validation](linux-vulkan.md#what-you-need), run these in the exported consumer.
+
+```sh
+blood run shadecheck.main --release -- glow-origin absolute    # Exit 1
+blood run shadecheck.main --release -- glow-origin             # Exit 0
+```
+
+On llvmpipe, both commands compared 500 surfaces after ten frames at each origin. The 16-wide ring makes the 20,971,520-cell translation preserve the slot indices and ray seeds. Each CPU reference uses the world and probes at its corresponding origin.
+
+| House origin (m) | Relative light error with absolute positions | Relative light error with rebased positions |
+| ---: | ---: | ---: |
+| 0 | 0.03323% | 0.03323% |
+| 16,777,216 | 114.40737% | 0.02268% |
+| −16,777,216 | 198.44392% | 0.02252% |
+
+The frame reports 24 dispatches and 5,015,340 buffer bytes at each origin, with empty validation stderr. The shared suite checks the 0.05% light and stored-probe limits. The existing 13-wide house and moving tunnel remain separate controls.
+
+The optional `glow-origin nonaligned` run tests the 13-wide ring at the same translations. The translation changes the slot and ray sequence relative to the local view, while the CPU and Vulkan still use the same seed at each respective origin. Rebased surface error at the negative origin is 0.06343%, compared with 201.09778% in absolute coordinates. Stored-probe error there is 0.00420%. The surface result still misses 0.05%, and the optional command returns 1. Arbitrary offsets, physical GPU execution and Metal timing remain open. [Issue #209](https://github.com/notakshayp/rakt/issues/209)
+
+### Screen-space reflections
+
 `rakt.kernels.mirror`, `smooth_colors` and `steady` do the work of [`rakt.nearby.reflect`, `smooth` and `settle`](contact-and-reflections.md). `rakt.nearby.mirror_numbers`, `probe_rows` and `steady_numbers` prepare what they read. The device blends its own frames.
 
 | Measured in eight frames of 57,600 pixels with a moving eye, about 15,000 of them reflect | Result |
