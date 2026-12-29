@@ -196,3 +196,113 @@ test "packed history keeps light apart from age and both signed color axes" {
     let b = unpacked([131071u32|(0x6400<<17),0,0,0,0])
     assert b[0] == 1.0 && b[3] == 1024.0
 }
+
+/// The original scalar reader always visits all 16 samples, including
+/// the neighbours whose color bounds still matter when weights are zero.
+priv fn reference_history(b:Build,x:f64,y:f64) -> [f64;4] {
+    let i = std.f64.floor(x-0.5)
+    let j = std.f64.floor(y-0.5)
+    let wx = cubic(x-0.5-i)
+    let wy = cubic(y-0.5-j)
+    let us = [0u64;4]
+    let right = (b.wide-1).to_f64()
+    let last = (b.tall-1).to_f64()
+    for p in 0u64..4 { us[p] = std.num.clamp<f64>(i+p.to_f64()-1.0,0.0,right).to_u64() }
+    let sum = [0.0f64;4]
+    let low = [1.0e9f64;3]
+    let high = [-1.0e9f64;3]
+    for q in 0u64..4 {
+        let row = std.num.clamp<f64>(j+q.to_f64()-1.0,0.0,last).to_u64()*b.wide
+        for p in 0u64..4 {
+            let k = b.old[row+us[p]].now
+            let w = wx[p]*wy[q]
+            for t in 0u64..4 { sum[t] += k[t].to_f64()*w }
+            if (p == 1 || p == 2) && (q == 1 || q == 2) { for t in 0u64..3 { low[t] = std.f64.min(low[t],k[t].to_f64()); high[t] = std.f64.max(high[t],k[t].to_f64()) } }
+        }
+    }
+    // Never brighter or darker than the four nearest.
+    for t in 0u64..3 { sum[t] = std.num.clamp<f64>(sum[t],low[t],high[t]) }
+    sum
+}
+
+test "history filtering agrees bit for bit at edges and subpixel offsets" {
+    let b = build(11,9) ?? { assert false; return }
+    for i in 0..b.old.len() {
+        let c = (i%7).to_f32()/7.0
+        b.old[i].now = [c,if i%4 == 0 { -0.0 } else { 0.25-c },c-0.125,(i%19).to_f32()]
+    }
+    // Just below, exactly on and just above each centre. Include both
+    // sides of the outermost pixels, where sampling repeats the edge.
+    for y in 0..b.tall { for x in 0..b.wide {
+        let cx = x.to_f64()+0.5
+        let cy = y.to_f64()+0.5
+        for a in [cx-0.5,std.f64.from_bits(std.f64.to_bits(cx)-1),cx,std.f64.from_bits(std.f64.to_bits(cx)+1),cx+0.375] {
+            for d in [cy-0.5,std.f64.from_bits(std.f64.to_bits(cy)-1),cy,std.f64.from_bits(std.f64.to_bits(cy)+1),cy+0.25] {
+                let expected = reference_history(b,a,d)
+                let got = recall(b,a,d)
+                for k in 0u64..4 { assert std.f64.to_bits(got[k]) == std.f64.to_bits(expected[k]) }
+            }
+        }
+    } }
+}
+
+test "history depth rejection respects the last neighbour and independent motion" {
+    let b = build(8,8) ?? { assert false; return }
+    let d = Dot {r:0.0,g:0.0,b:0.0,depth:4.0}
+    for i in 0..b.old.len() { b.old[i].depth = 1.0 }
+    assert hidden(b,2.5,3.5,26,d)
+    b.old[35].depth = 0.0
+    assert !hidden(b,2.5,3.5,26,d)
+    b.old[26].usual[2] = 0.25
+    assert hidden(b,2.5,3.5,26,d)
+    b.old[26].depth = 4.0
+    assert !hidden(b,2.5,3.5,26,d)
+    // Clipping the footprint must still inspect the final available pixel.
+    b.old[63].depth = 0.0
+    assert !hidden(b,6.0,6.0,54,d)
+    b.old[63].depth = 1.0
+    assert hidden(b,6.0,6.0,54,d)
+    b.old[18].depth = 4.0
+    assert !hidden(b,0.0,0.0,0,d)
+}
+
+test "a zero-weight row still bounds horizontal history and vice versa" {
+    let b = build(8,8) ?? { assert false; return }
+    // The two centre samples along each axis have equal light. The cubic
+    // overshoots them. Only the diagonal neighbour permits that overshoot.
+    b.old[18].now[0] = 0.5
+    b.old[19].now[0] = 0.5
+    b.old[26].now[0] = 0.5
+    b.old[27].now[0] = 0.8
+    assert recall(b,3.0,2.5)[0] == 0.5625
+    assert recall(b,2.5,3.0)[0] == 0.5625
+    b.old[27].now[0] = 0.5
+    assert recall(b,3.0,2.5)[0] == 0.5
+    assert recall(b,2.5,3.0)[0] == 0.5
+}
+
+test "shared upscaling keeps the same nine history fields across motion and cuts" {
+    let a = build(64,33) ?? { assert false; return }
+    let b = build(64,33) ?? { assert false; return }
+    let room = bytes(b)
+    provide { std.tasks.PoolTasks } {
+        for t in 0u64..12 {
+            if t == 6 { cut(mut a); cut(mut b) }
+            let w = if t%3 == 0 { 48u64 } else { 32u64 }
+            let f = stripes(w,16,shift(t,w,64),0.0,0.0)
+            for i in 0..f.dots.len() {
+                f.dots[i].move_x = if i%2 == 0 { 0.0 } else { 0.375/64.0 }
+                f.dots[i].move_y = if i%3 == 0 { 0.0 } else { -0.125/33.0 }
+                if (i+t)%17 == 0 { f.dots[i].depth = 1.0 }
+                if (i+t)%23 == 0 { f.dots[i].react = 1.0 }
+            }
+            assert add(mut a,f,24.0) && add_shared(mut b,f,24.0)
+            assert a.kept == b.kept && bytes(b) == room
+            for i in 0..a.wide*a.tall {
+                let u = kept_at(a,i) ?? { assert false; return }
+                let v = kept_at(b,i) ?? { assert false; return }
+                for k in 0u64..9 { assert std.f64.to_bits(u[k]) == std.f64.to_bits(v[k]) }
+            }
+        }
+    }
+}
