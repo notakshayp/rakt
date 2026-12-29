@@ -72,7 +72,7 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | [World project](world-project.md) | Launch a packaged 64 km² game, tune four levels at 24 CPU poses over two laps, verify six matched captures and replay the retained setting in a fresh process. Report per-level pixel errors, p50/p95/p99 in ns, peak RSS, host and resolution. Check each hardware target separately. |
 | [World streaming](streaming.md) | Compare two sources and eight detail slots with a 192-cell resident control. Check collision, rendered IDs, failures, cancellation and release. Record proxy draws, peak bytes, cold load and p95/p99 CPU frame time. |
 | [Placed worlds](cell-worlds.md) | Walk and fly 8 km through 1,000,000 placements twice. Check all 4,016 samples against an exhaustive control, interrupted reads, crossings, all layer masks, eviction and restart. Decode both 1280 × 720 captures and require a visible change outside the labels and maps. Verify the exact owner and reader total using local type sizes. Record reserved bytes, peak reads and CPU p50, p95 and p99 with a simulated reader. |
-| [Instance sweep](instances.md) | Sweep 1, 1,000 and 100,000 indexed instances across camera, reflection and light. Verify stable IDs, incremental ranges, overflow, packed uploads and 36 CPU raster frames per size. Outside the timer, require all 100,000 IDs at an 8 km far limit and none at 100 m on the ridge. With `--metal`, audit GPU-selected IDs and compare direct vs indirect images, frame p95 and device times. |
+| [Instance sweep](instances.md) | Sweep 1, 1,000 and 100,000 indexed instances across camera, reflection and light. Verify stable IDs, incremental ranges, overflow, packed uploads and 36 CPU raster frames per size. With `--metal`, audit GPU-selected IDs and compare direct vs indirect images, frame p95 and device times. |
 | Engine and SDK | Blood check and tests in the root and stand-alone consumer workspace, platform build and source policy. Mac also builds Prism and Alpine. |
 | [Spatial mixer](spatial-audio.md) | Compare streamed and offline stereo, measure wall and room arrivals and check event timing, voice priority, underruns and buffer cost. |
 | [Kiln transparency](transparency.md) | Track coverage, overdraw, weighted blend error and half-size smoke near a moving depth edge. Add Metal p95 and resource allocations with `--metal`. |
@@ -165,6 +165,14 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | [Courtyard on Metal](platforms.md#courtyard-frame-pacing) | 30 offscreen submissions and 2,160 live frames per sync setting. Inspect p95 frame interval, counts above 33.3 ms and how often the window had focus. |
 
 A pass means the stated checks succeeded. Timing is an observation. A GPU timestamp covers device work, submission measures CPU work to send a frame, and the live interval includes scheduling and display waits. Compare the same metric on the same hardware, resolution, build and settings. Look at the slowest 5% as well as the median.
+
+## Grove ridge control
+
+After the [instance sweep](instances.md#view-across-a-streamed-cell), inspect
+`grove-ridge.png` and the `ridge_visible` field on the 100,000-instance row.
+Outside the 36 timed frames the CPU must select all 100,000 IDs with the
+far plane at 8 km and none at 100 m. The image uses simplified trees.
+The count measures frustum selection before pixel coverage or occlusion.
 
 ## Alpine Pass
 
