@@ -90,6 +90,8 @@ priv fn device_rows(v:std.json.Value) -> bool {
     if !yes(v,"ok") || !yes(v,"parity") || !yes(v,"complete") || rows.len() != 6 { return false }
     let game = rakt.host.string(rows.at(0) ?? .Null,"gameplay")
     if game.len() != 64 { return false }
+    let period_30 = rakt.timing.display_period_us(30) ?? return false
+    let period_60 = rakt.timing.display_period_us(60) ?? return false
     let pass30 = true
     let pass60 = true
     for i in 0u64..6 {
@@ -111,10 +113,10 @@ priv fn device_rows(v:std.json.Value) -> bool {
            num(timing,"count") != n-1 || p == 0 || num(timing,"p50_us") > p ||
            num(timing,"p99_us") < p || num(timing,"peak_us") < num(timing,"p99_us") ||
            (i == 5 && num(r,"span_us") < 299000000) { return false }
-        if queued && p > 33333 { pass30 = false }
-        if queued && p > 16666 { pass60 = false }
+        if queued && p > period_30 { pass30 = false }
+        if queued && p > period_60 { pass60 = false }
     }
-    yes(v,"target_30") == pass30 && yes(v,"stretch_60") == pass60
+    obj(v,"target_30").as_bool() == .Some(pass30) && obj(v,"stretch_60").as_bool() == .Some(pass60)
 }
 
 /// Verify the recorded attempts after the trial has finished. Recompute the
@@ -346,6 +348,53 @@ test "sustained profile refuses missing deadline counters" {
     assert device_rows(parse(raw.replace("\"missed_60\":0,",""))) == false
 }
 
+priv fn exact_cadence_fixture(period:u64) -> Option<(str,rakt.trials.ResultSet)> {
+    let visits:Vec<str> = []
+    let sustained:Option<rakt.trials.ResultSet> = .None
+    for i in 0u64..6 {
+        let count:u64 = if i == 5 { 18001 } else { 600 }
+        let queued = i == 2 || i == 3 || i == 5
+        let attempts = Vec.with_capacity<rakt.trials.Observation>(count)
+        for n in 0..count {
+            let now = 1000+n*period
+            attempts.push(.{stamp:.{frame:n+1,tick:n,input_us:.Some(now-500),presented_us:.Some(now),cut:n == 0},
+                focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
+        }
+        let run = rakt.trials.analyze(attempts.view_of(),100,.Some(1024)) ?? return .None
+        if i == 5 { sustained = .Some(run.summary) }
+        let summary = std.json.encode(run.summary)
+        visits.push("{\"order\":$i,\"queued\":$queued,\"gameplay\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"hits\":1,\"result\":$summary}")
+    }
+    let summary = sustained ?? return .None
+    let rows = std.text.join(visits,",")
+    let profile = "{\"ok\":true,\"parity\":true,\"complete\":true,\"target_30\":${summary.target_30},\"stretch_60\":${summary.stretch_60},\"runs\":[$rows]}"
+    .Some((profile,summary))
+}
+
+test "sustained profile checks rounded presentation deadlines consistently" {
+    provide { std.sys.SystemStdio } {
+        let valid = true
+        for fixture in [(16667u64,true,true),(16668,true,false),(33334,true,false),(33335,false,false)] {
+            let (period,target,stretch) = fixture
+            let .Some((profile,summary)) = exact_cadence_fixture(period) else { assert false; return }
+            let verdict = device_rows(parse(profile))
+            let flags = "\"target_30\":$target,\"stretch_60\":$stretch,\"runs\":"
+            let wrong_target = "\"target_30\":${!target},\"stretch_60\":$stretch,\"runs\":"
+            let wrong_stretch = "\"target_30\":$target,\"stretch_60\":${!stretch},\"runs\":"
+            let missing_target = "\"stretch_60\":$stretch,\"runs\":"
+            let null_stretch = "\"target_30\":$target,\"stretch_60\":null,\"runs\":"
+            let stale30 = device_rows(parse(profile.replace(flags,wrong_target)))
+            let stale60 = device_rows(parse(profile.replace(flags,wrong_stretch)))
+            let missing30 = device_rows(parse(profile.replace(flags,missing_target)))
+            let null60 = device_rows(parse(profile.replace(flags,null_stretch)))
+            std.sys.Stdio.eprintln("{\"p95_us\":${summary.interval.p95_us},\"producer_30\":${summary.target_30},\"producer_60\":${summary.stretch_60},\"accepted\":$verdict,\"stale_target_accepted\":$stale30,\"stale_stretch_accepted\":$stale60,\"missing_target_accepted\":$missing30,\"null_stretch_accepted\":$null60}")
+            valid = valid && summary.interval.p95_us == period && summary.target_30 == target &&
+                summary.stretch_60 == stretch && verdict && !stale30 && !stale60 && !missing30 && !null60
+        }
+        assert valid
+    }
+}
+
 test "sustained profile ties its summary to recorded frame attempts" {
     let rows:Vec<rakt.trials.Observation> = []
     for i in 0u64..5 {
@@ -472,7 +521,7 @@ test "sustained profile requires archived passes and parity PNGs to match the ca
             hashes.push(std.enc.hex_32(std.hash.blake3(image.view_of())))
             std.sys.Fs.write_atomic("$dir/pose-$i.png",image.view_of()) ?? { assert false; return }
         }
-        let profile = parse("{\"ok\":true,\"parity\":true,\"complete\":true,\"target_30\":true,\"stretch_60\":false,\"runs\":[${std.text.join(rows,",")}],\"pose_pngs\":${std.json.encode(hashes)}}")
+        let profile = parse("{\"ok\":true,\"parity\":true,\"complete\":true,\"target_30\":true,\"stretch_60\":true,\"runs\":[${std.text.join(rows,",")}],\"pose_pngs\":${std.json.encode(hashes)}}")
         assert device_rows(profile)
         let good = device_archive_matches(dir,profile)
         let pass = "$dir/pass-5.json"
