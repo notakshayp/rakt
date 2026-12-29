@@ -100,5 +100,5 @@ On one core of a shared Linux x86-64 virtual machine, a curve of 256 segments ta
 - No level or banked frame yet.
 - `bend` always covers the whole curve. It cannot yet bend only the part after an edit.
 - The frame drifts slightly where a segment turns very fast. Over 400 random segments with sharp turns, the method drifted by at most 0.00002°. Drift adds up along a curve.
-- Folding is checked at the points and triangles of each piece. Two stretches of road that overlap are not detected.
+- Folding is checked for each piece on its own. A bend tight enough to matter is looked at in eight places for each 1/32 of a segment, so a fold much shorter than that can be missed. Two stretches of road that overlap are not detected.
 - Not timed on a Mac.
