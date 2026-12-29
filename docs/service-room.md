@@ -40,7 +40,7 @@ Both pictures share the camera, the exposure and the random numbers of each dot.
 
 ## Can the fault be seen without color?
 
-A reader gets only the brightness of each dot and the places of the five breakers. It compares each breaker with the other four. A middle correlation under 0.5 stands out, and the rest must reach 0.7.
+A reader gets only the brightness of each dot and the places of the five breakers. It compares each breaker with the other four. A middle correlation under 0.5 stands out, and the rest must reach 0.7. An answer counts only when all five scores keep to this, because a blank picture has no single odd breaker either.
 
 At 640 × 360:
 
@@ -51,8 +51,9 @@ At 640 × 360:
 
 | Control | Result |
 | --- | --- |
-| Both pictures as seen with each of three kinds of color blindness, from [`rakt.hue`](color-vision.md) | Same answers |
-| The fault moved to each of the five breakers | Found 5 of 5 |
+| Both pictures as seen with each of three kinds of color blindness, from [`rakt.hue`](color-vision.md) | Same answers, with all five scores inside the limits |
+| A blank picture, or one with two hanging levers, in place of each simulated repair | Refused 6 of 6 |
+| The fault moved to each of the five breakers, always at 320 × 180 | Found 5 of 5 |
 | The tube, the board and the pier lamp | All brighter after the repair |
 | The sound against a request for the dark music again | The same until the bar at 2.5 s, different from there |
 | A bad design, where only the color of breaker 3 changes and every dot keeps its brightness | Missed, as it should be |
