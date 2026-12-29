@@ -130,7 +130,7 @@ priv fn joints_of(bones:[Bone]) -> Vec<u32> {
     list
 }
 
-priv fn mesh_plan(positions:[rakt.spatial.Point],indices:[u32],joints:u64,settings:Settings,limits:Limits,segments:u64) -> Plan fails { Refusal } {
+priv fn mesh_plan(positions:[rakt.spatial.Point],indices:[u32],joints:u64,settings:Settings,limits:Limits,segments:u64) -> (Plan,Caps) fails { Refusal } {
     if !settings_ok(settings) { fail Refusal.Settings }
     if positions.is_empty() || indices.is_empty() { fail Refusal.Empty }
     if positions.len() > limits.points { fail Refusal.Points }
@@ -158,22 +158,28 @@ priv fn mesh_plan(positions:[rakt.spatial.Point],indices:[u32],joints:u64,settin
     let n = positions.len()
     // In real numbers, because a caller may raise every limit.
     let work = cells.to_f64()*3.0+joints.to_f64()*(cells.to_f64()*26.0+n.to_f64()*8.0)+segments.to_f64()*(walk(size)+n).to_f64()
-    for t in 0..indices.len()/3 {
-        let (a,b) = span(size,origin,settings.cell,lay(positions[indices[t*3].to_u64()]),lay(positions[indices[t*3+1].to_u64()]),lay(positions[indices[t*3+2].to_u64()]))
+    let cap = caps(positions,indices,origin,settings.cell)
+    let count = indices.len()/3
+    let rims = !cap.edge.is_empty()
+    if rims { work += cells.to_f64()*3.0 }
+    for t in 0..count+cap.edge.len() {
+        let c = corners(positions,indices,cap,t)
+        let (a,b) = span(size,origin,settings.cell,c[0],c[1],c[2])
         let x = (b[0]-a[0]+1).to_f64()
         let y = (b[1]-a[1]+1).to_f64()
         let z = (b[2]-a[2]+1).to_f64()
-        work += x*y*z+x*y+y*z+z*x
+        let flat = x*y+y*z+z*x
+        // An open mesh is counted twice, with its caps and without.
+        work += if t >= count { flat } else if rims { x*y*z+flat*2.0 } else { x*y*z+flat }
     }
     if !(work <= limits.work.to_f64()) || !(work < 9000000000000000.0) { fail Refusal.Work }
     // Cells: open 1, distance 8, heap 4 and place in it 4. Filling takes 5 of
-    // these before the search begins. Points: near 64, result 48 and up to 56 for loose ones.
-    .{size:size,cells:cells,bytes:cells*17+n*192+65536,work:work.to_u64(),origin:origin}
+    // these before the search begins. Points: near 64, result 48 and up to 56
+    // for loose ones. Corners of triangles: up to 32 while rims are looked for.
+    (.{size:size,cells:cells,bytes:cells*17+n*192+indices.len()*32+65536,work:work.to_u64(),origin:origin},cap)
 }
 
-/// Check everything and state the cost. `bind` refuses exactly what this does,
-/// and also a mesh with no bone inside.
-pub fn plan(positions:[rakt.spatial.Point],indices:[u32],bones:[Bone],settings:Settings,limits:Limits) -> Plan fails { Refusal } {
+priv fn check(positions:[rakt.spatial.Point],indices:[u32],bones:[Bone],settings:Settings,limits:Limits) -> (Plan,Caps) fails { Refusal } {
     if bones.is_empty() { fail Refusal.Empty }
     if bones.len() > limits.bones { fail Refusal.Bones }
     for b in bones {
@@ -183,27 +189,136 @@ pub fn plan(positions:[rakt.spatial.Point],indices:[u32],bones:[Bone],settings:S
     mesh_plan(positions,indices,joints_of(bones).len(),settings,limits,bones.len())?
 }
 
+/// Check everything and state the cost. `bind` refuses exactly what this does,
+/// and also a mesh with no bone inside.
+pub fn plan(positions:[rakt.spatial.Point],indices:[u32],bones:[Bone],settings:Settings,limits:Limits) -> Plan fails { Refusal } {
+    let (p,_) = check(positions,indices,bones,settings,limits)?
+    p
+}
+
 /// Fill a mesh with cells. A cell is inside when at least three of the six
 /// directions along the axes leave the mesh more often than they enter it.
 /// Holes and open ends take away some directions but rarely four. Triangles
 /// must agree on which way they wind. If they do not, the inside stays closed.
 pub fn volume(positions:[rakt.spatial.Point],indices:[u32],settings:Settings,limits:Limits) -> Volume fails { Refusal } {
-    let p = mesh_plan(positions,indices,0,settings,limits,0)?
-    fill(positions,indices,p,settings.cell)
+    let (p,cap) = mesh_plan(positions,indices,0,settings,limits,0)?
+    fill(positions,indices,cap,p,settings.cell)
 }
 
-priv fn fill(positions:[rakt.spatial.Point],indices:[u32],p:Plan,cell:f64) -> Volume {
-    let v = Volume {size:p.size,origin:p.origin,cell:cell,open:Vec.filled<u8>(p.cells,0)}
-    let step = [1u64,p.size[0],p.size[0]*p.size[1]]
+/// Triangles that close the open rims of a mesh. Each goes from the end of an
+/// edge back to its start and on to the middle of the rim the edge is part of.
+priv struct Caps { edge:Vec<(u32,u32)>, rim:Vec<u32>, middle:Vec<rakt.spatial.Point> }
+
+/// The corners of triangle `t`. The caps come after the triangles of the mesh.
+@inline
+priv fn corners(positions:[rakt.spatial.Point],indices:[u32],cap:Caps,t:u64) -> [[f64;3];3] {
     let count = indices.len()/3
+    if t < count { return [lay(positions[indices[t*3].to_u64()]),lay(positions[indices[t*3+1].to_u64()]),lay(positions[indices[t*3+2].to_u64()])] }
+    let e = cap.edge[t-count]
+    [lay(positions[e.0.to_u64()]),lay(positions[e.1.to_u64()]),lay(cap.middle[cap.rim[t-count].to_u64()])]
+}
+
+@derive(Copy,Eq,Hash)
+priv struct Spot { x:i64, y:i64, z:i64 }
+
+/// Find the open rims and join each to the middle of its edges. Points less
+/// than a hundred-thousandth of a cell apart always count as one, because
+/// files often repeat a point with another rounding.
+priv fn caps(positions:[rakt.spatial.Point],indices:[u32],origin:[f64;3],cell:f64) -> Caps {
+    let root:Vec<u32> = []
+    let seen = Map.new<Spot,u32>()
+    let wide = cell*0.01
+    for i in 0..positions.len() {
+        root.push(i.to_u32())
+        let lo = [0i64;3]
+        let hi = [0i64;3]
+        let q = lay(positions[i])
+        for k in 0u64..3 {
+            // A point that no triangle uses can be far off.
+            let at = std.num.clamp<f64>((q[k]-origin[k])/wide,-1000000000000000.0,1000000000000000.0)
+            lo[k] = std.f64.floor(at).to_i64()
+            hi[k] = std.f64.floor(at+0.001).to_i64()
+        }
+        for x in lo[0]..=hi[0] { for y in lo[1]..=hi[1] { for z in lo[2]..=hi[2] {
+            let key = Spot {x:x,y:y,z:z}
+            if seen.lookup(key) is .Some(other) { join(mut root,i.to_u32(),other) } else { seen.insert(key,i.to_u32()) }
+        } } }
+    }
+    // Edges walked from the lower point to the higher, and the other way. What
+    // is left when both are taken off against each other is open.
+    let up:Vec<u64> = []
+    let down:Vec<u64> = []
+    for t in 0..indices.len()/3 { for k in 0u64..3 {
+        let a = top(mut root,indices[t*3+k]).to_u64()
+        let b = top(mut root,indices[t*3+(k+1)%3]).to_u64()
+        if a < b { up.push((a<<32)|b) } else if b < a { down.push((b<<32)|a) }
+    } }
+    up.sort()
+    down.sort()
+    let c = Caps {edge:[],rim:[],middle:[]}
+    let i = 0u64
+    let j = 0u64
+    while i < up.len() || j < down.len() {
+        if i < up.len() && j < down.len() && up[i] == down[j] { i += 1; j += 1; continue }
+        if j == down.len() || i < up.len() && up[i] < down[j] {
+            c.edge.push(((up[i]&4294967295).to_u32(),(up[i]>>32).to_u32()))
+            i += 1
+        } else {
+            c.edge.push(((down[j]>>32).to_u32(),(down[j]&4294967295).to_u32()))
+            j += 1
+        }
+    }
+    if c.edge.is_empty() { return c }
+    for e in c.edge { join(mut root,e.0,e.1) }
+    let number = Vec.filled<u32>(positions.len(),NOWHERE)
+    let edges:Vec<f64> = []
+    for e in c.edge {
+        let r = top(mut root,e.0).to_u64()
+        if number[r] == NOWHERE { number[r] = edges.len().to_u32(); edges.push(0.0); c.middle.push(rakt.spatial.v(0.0,0.0,0.0)) }
+        let n = number[r].to_u64()
+        c.rim.push(number[r])
+        edges[n] += 1.0
+        // Measured from the corner of the grid, so that a mesh far away keeps its digits.
+        let a = lay(positions[e.0.to_u64()])
+        let b = lay(positions[e.1.to_u64()])
+        c.middle[n].x += (a[0]-origin[0]+b[0]-origin[0])*0.5
+        c.middle[n].y += (a[1]-origin[1]+b[1]-origin[1])*0.5
+        c.middle[n].z += (a[2]-origin[2]+b[2]-origin[2])*0.5
+    }
+    for n in 0..edges.len() {
+        let m = c.middle[n]
+        c.middle[n] = rakt.spatial.v(origin[0]+m.x/edges[n],origin[1]+m.y/edges[n],origin[2]+m.z/edges[n])
+    }
+    c
+}
+
+priv fn top(mut root:Vec<u32>,at:u32) -> u32 {
+    let a = at
+    while root[a.to_u64()] != a {
+        root[a.to_u64()] = root[root[a.to_u64()].to_u64()]
+        a = root[a.to_u64()]
+    }
+    a
+}
+priv fn join(mut root:Vec<u32>,a:u32,b:u32) {
+    let x = top(mut root,a)
+    let y = top(mut root,b)
+    if x < y { root[y.to_u64()] = x } else { root[x.to_u64()] = y }
+}
+
+/// The cells inside, as 2, and how many there are.
+priv fn inside(positions:[rakt.spatial.Point],indices:[u32],cap:Caps,p:Plan,cell:f64) -> (Vec<u8>,u64) {
+    let open = Vec.filled<u8>(p.cells,0)
+    let step = [1u64,p.size[0],p.size[0]*p.size[1]]
     for axis in 0u64..3 {
         let e = (axis+1)%3
         let f = (axis+2)%3
         let turns = Vec.filled<i32>(p.cells,0)
-        for t in 0..count {
-            let a = lay(positions[indices[t*3].to_u64()])
-            let b = lay(positions[indices[t*3+1].to_u64()])
-            let c = lay(positions[indices[t*3+2].to_u64()])
+        for t in 0..indices.len()/3+cap.edge.len() {
+            let q = corners(positions,indices,cap,t)
+            let a = q[0]
+            let b = q[1]
+            let c = q[2]
             let (lo,hi) = span(p.size,p.origin,cell,a,b,c)
             let ab = [b[e]-a[e],b[f]-a[f],b[axis]-a[axis]]
             let ac = [c[e]-a[e],c[f]-a[f],c[axis]-a[axis]]
@@ -236,8 +351,8 @@ priv fn fill(positions:[rakt.spatial.Point],indices:[u32],p:Plan,cell:f64) -> Vo
                 if k == 0 { continue }
                 // The low four bits count for triangles that wind outwards, the
                 // high four for a mesh that is inside out.
-                if below < 0 { v.open[at] += 1 } else if below > 0 { v.open[at] += 16 }
-                if sum-below > 0 { v.open[at] += 1 } else if sum-below < 0 { v.open[at] += 16 }
+                if below < 0 { open[at] += 1 } else if below > 0 { open[at] += 16 }
+                if sum-below > 0 { open[at] += 1 } else if sum-below < 0 { open[at] += 16 }
             }
         } }
     }
@@ -245,8 +360,23 @@ priv fn fill(positions:[rakt.spatial.Point],indices:[u32],p:Plan,cell:f64) -> Vo
     // either cell by cell would also fill the space between two limbs.
     let plain = 0u64
     let turned = 0u64
-    for x in v.open { if x%16 >= 3 { plain += 1 }; if x/16 >= 3 { turned += 1 } }
-    for i in 0..p.cells { v.open[i] = if (if plain >= turned { v.open[i]%16 } else { v.open[i]/16 }) >= 3 { 2 } else { 0 } }
+    for x in open { if x%16 >= 3 { plain += 1 }; if x/16 >= 3 { turned += 1 } }
+    for i in 0..p.cells { open[i] = if (if plain >= turned { open[i]%16 } else { open[i]/16 }) >= 3 { 2 } else { 0 } }
+    (open,std.num.max<u64>(plain,turned))
+}
+
+priv fn fill(positions:[rakt.spatial.Point],indices:[u32],cap:Caps,p:Plan,cell:f64) -> Volume {
+    let (open,closed) = inside(positions,indices,cap,p,cell)
+    if !cap.edge.is_empty() {
+        // Caps close the gap between two holes that face each other. But they
+        // also flatten a mesh made of separate plates, which then fills better
+        // without them.
+        let (plain,most) = inside(positions,indices,.{edge:[],rim:[],middle:[]},p,cell)
+        if closed*2 < most { open = plain }
+    }
+    let v = Volume {size:p.size,origin:p.origin,cell:cell,open:open}
+    let step = [1u64,p.size[0],p.size[0]*p.size[1]]
+    let count = indices.len()/3
     for t in 0..count {
         let a = lay(positions[indices[t*3].to_u64()])
         let b = lay(positions[indices[t*3+1].to_u64()])
@@ -545,8 +675,8 @@ priv struct Near { joint:[u32;5], far:[f64;5] }
 /// Work out joints and weights for every point. The result depends only on the
 /// arguments.
 pub fn bind(positions:[rakt.spatial.Point],indices:[u32],bones:[Bone],settings:Settings,limits:Limits) -> Skin fails { Refusal } {
-    let p = plan(positions,indices,bones,settings,limits)?
-    let v = fill(positions,indices,p,settings.cell)
+    let (p,cap) = check(positions,indices,bones,settings,limits)?
+    let v = fill(positions,indices,cap,p,settings.cell)
     let joints = joints_of(bones)
     let r = Skin {joints:[],weights:[],outside:[],report:.{plan:p,surface:0,inside:0,joints:joints.len(),reached:0,loose_pieces:0,loose_points:0}}
     for c in v.open { if c == 1 { r.report.surface += 1 } else if c == 2 { r.report.inside += 1 } }
