@@ -1,13 +1,14 @@
 # Benchmarks and checks
 
-[Mac results](evidence/benchmarks.md) · [Machine-readable results](evidence/benchmarks.json) · [Latest CI runs](https://github.com/notakshayp/rakt/actions/workflows/check.yml) · [Play Alpine Pass](#play-the-standalone-example)
+[Mac results](evidence/benchmarks.md) · [Machine-readable results](evidence/benchmarks.json) · [Nightly runs](https://github.com/notakshayp/rakt/actions/workflows/nightly.yml) · [Play Alpine Pass](#play-the-standalone-example)
 
 ## Which run should I check?
 
 | Goal | Where to look or what to run |
 | --- | --- |
-| Review a pull request | Open the **Blood** workflow for the revision and read the Linux and macOS job summaries. Each one lists passes, failures and skips. Check the packaging step separately. |
-| Check a commit locally | Run `blood run rakt.bench` from the repository root. This is the same portable suite as CI. |
+| Review a pull request | Check that the quick **Blood** workflow passes on Linux and macOS. Then read the full suite and speed results that the author posted for the revision. |
+| Check main or a release | Open the [**Nightly** workflow](#when-each-suite-runs) and read the Linux and macOS job summaries. Each one lists passes, failures and skips. Check the packaging step separately. |
+| Check a commit locally | Run `blood run rakt.bench` from the repository root. This is the same portable suite as the nightly run. |
 | Compare visuals, GPU cost or pacing | Run `blood run rakt.bench -- --metal` in an Apple Silicon Mac desktop session. It includes the portable suite. |
 | Repeat Depot startup | Run `blood run rakt.bench -- --depot` on an Apple Silicon desktop for [20 alternating launches](bundles.md#repeating-the-depot-startup-trial) and the release checks alone. The repeated Mac measurements are pending. |
 | Inspect a single item | Open the [JSON report](evidence/benchmarks.json) and find its name in `checks`. Follow the guides below for individual debugging commands. |
@@ -17,6 +18,20 @@ Use Git and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.
 The latest report is `out/benchmarks/report.md` with data in `out/benchmarks/report.json`. Use the printed `out/benchmarks/<commit>-<run>/` directory to compare two runs. It retains both reports, the Mac app when built, and the Alpine image pairs after a hardware run. Successful runs discard their temporary source and build tree. Failed runs retain it for debugging. The runner returns 0 on success, 1 for failed checks, 2 for usage or setup errors and 3 for file or report errors.
 
 Hardware checks are **skipped** in portable mode. An explicit Metal request fails if Metal is unavailable. In a restricted terminal that cannot launch apps, use `blood run rakt.bench -- --desktop` and open each local bundle as its path appears. This runs the same measurements and waits up to five minutes per launch. Keep the machine awake, do one hardware run at a time and avoid competing workloads. The normal `--metal` path opens and closes the apps automatically.
+
+## When each suite runs
+
+| When | What runs |
+| --- | --- |
+| Every push to a pull request | `blood check`, `blood test`, the build, the policy check and `blood check` on the separate packages, on Linux and macOS |
+| Every night on main, if it changed since the last pass | `blood run rakt.bench` on both, `rakt.compare` on Linux and the Mac app packages |
+| Every push to a `release/` branch or a `v` tag | The same as the nightly run |
+
+Pull requests don't run the full suite in CI. Authors run `blood run rakt.bench` and `blood run rakt.compare -- HEAD^1` on the committed revision and post the results. Before a release, push its commit to a `release/` branch and tag it only after both platforms pass. To run the full suite on any other branch, start **Nightly** by hand from the Actions page.
+
+If a nightly job fails on main, the workflow opens an issue or adds to the open one. Fix that before merging other work.
+
+GitHub cancels a macOS job when no runner is free, with the message "The job was not acquired by Runner". That job did not run, so it is neither a pass nor a failure of the code. Run it again. The next nightly run also repeats a revision that did not pass on both platforms.
 
 ## What the report measures
 
@@ -104,6 +119,7 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | [Animation graph](animation-graph.md) | Drive a character by data through standing, walking, running, a jump, landing, aiming and sidesteps. Decode all 900 trace rows. Check seven decisions against the incoming state and all 48 marker times, codes and locations. Require 46 alternating steps, valid clip and joint weights, bounded leg turns and a visible difference without fades. In five 34-tick windows, peak forward ankle separation must exceed 0.75 m in each. Without step marks the lowest peak must fall below 0.65 m. Compare all 180,000 actor ticks on one and four lanes near and far, including retained poses at matching detail. A changed dial must be caught. Report reserved bytes per character, zero allocations, observed workers and p50/p95 in ns against the 1.0/0.4 ms targets. |
 | [Fog and clouds](fog-and-clouds.md) | Move a lamp through a foggy room, switch it off and open a door to the sun. Then look at clouds from below, inside and above. Compare both with fine steps. Require no light in a closed room, little left after the lamp goes out, and the cloud cover that was asked for. Report fill and ray time in ns. |
 | [Many lamps and shadows](lamps.md) | Walk past 1, 32 and 256 lamps under a low sun while a cart moves. Compare short lists with every lamp and shadows with rays. Require steady sun shadows, no light through roofs, exact reach and a fixed drawing budget. Report sorting and shadow time in ns. |
+| [Point shadow faces](lamps.md#point-shadow-faces) | Move a wheel beneath a steady lamp. Allow one tile to change, retain five, and compare every depth value and pixel with a fresh six-face draw. Save the matching frame as `shadow-faces.png`. Move the lamp, require no stale tile handles or leaked light at zero budget, then verify recovery. |
 | [Visual level editor](level-editor.md) | Build a level from nothing with a pointer and keys, undo and redo all of it, save, reopen, play and pause. Require the same level and frames as typed operations. Report time from input to change in ns, and drawing time. |
 | [Live sound path](live-sound.md) | Walk from a meadow into a cave while the music changes, a guide speaks and the sound device is replaced. Require no gap, exact event samples and the same result twice. Report delay, mixing time and callback time in ns, also with real threads. |
 | [Menus in four languages](menus.md) | Complete a menu in English, German, Arabic and Hindi at 100 and 200 percent with keys and an input method. Require every letter, visible focus, contrast and one batch, and draw a sign in the world. Report frame time in ns and memory. |
@@ -129,7 +145,7 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | [CPU buffers](../bench/portable.blood) | Seed 213 changes the color, depth or object count or the height in 64 trials. Reject draws, halos and PNG capture before changing a plane or collecting vertices. Restore the same view and require a triangle at the center with RGB 12, ID 7, reciprocal depth 1, 60 vertex bytes and a nonempty PNG. |
 | [Ground inputs](ground-inputs.md) | Seed 213 changes grids, height samples and queries in a separate game. Require 256 rounds, 2,816 rejections, 2,816 valid controls, 256 repairs, all 3,932,160 indices, a restored 1280 × 720 view and at least 20,000 changed fallback pixels. Recount the pixels from both PNG files. Report p10, p50, p95 and maximum batch time for 64 × 4,096 valid vertices, height lookups and surface queries each. Require zero allocations and matching sums. Compare the 1% target separately on the same host. |
 | [Hot paths](hot-paths.md) | Run contacts, animation, skinning, particles, culling, mixing, bounced light, fog, contact shadows and upscaling for 240 warm frames each. Require zero heap allocations and a positive p10 at or below p50. Report p50, p95 and p99 in ns. |
-| [Reviewed baselines](hot-paths.md#catch-a-regression) | Compare 49 machine-independent counters, including draws, triangles, uploads and allocations, with reviewed ceilings. A separate CI step compares speed with the base revision on one machine. |
+| [Reviewed baselines](hot-paths.md#catch-a-regression) | Compare 49 machine-independent counters, including draws, triangles, uploads and allocations, with reviewed ceilings. A separate nightly step compares speed with the last main revision that passed, on one machine. |
 | [Rigid shapes](physics.md#boxes-capsules-hulls-and-terrain) | Tumble 60 crates, capsules and wedges down triangle terrain past a stack of ten crates. Match three render rates and bound stack drift, overlap and terrain clearance. Report step time in ns. |
 | [Joints and motors](physics.md#hinges-sliders-motors-and-breakable-joints) | Swing a crane load into a stack, push a crate with a powered door and overload a chain. Match three render rates and a saved world, and bound anchor error, hinge overshoot and energy. |
 | Games, physics and audio | [Last Light](last-light.md) must match the six poses and rescue at tick 390. Gate, Ember, Bell and Panorama replay recorded ticks. The suite also exercises contacts, bounce, audio and the intentionally broken bell. |
@@ -192,7 +208,7 @@ With display sync off, each trial covers four stretches of the route. Discard 20
 
 ### Measured results
 
-The [full desktop run](evidence/benchmarks.md) on [72270f4](https://github.com/notakshayp/rakt/commit/72270f4ad86730052756bdca8a378d23c9826957) passed 30 checks on an Apple Silicon Mac. This is the recorded rendering baseline. Later additions to the portable suite are shown in CI.
+The [full desktop run](evidence/benchmarks.md) on [72270f4](https://github.com/notakshayp/rakt/commit/72270f4ad86730052756bdca8a378d23c9826957) passed 30 checks on an Apple Silicon Mac. This is the recorded rendering baseline. Later additions to the portable suite are shown in the nightly runs.
 
 | Mode | Mean triangles per frame | Median frame time, forward / reverse | p95 frame time, forward / reverse | Index bytes uploaded per 300 frames |
 | --- | ---: | ---: | ---: | ---: |
@@ -217,7 +233,7 @@ On an Apple Silicon Mac, run `blood run rakt.bench`. Copy the **Play with** comm
 
 ## Add a check
 
-Extend the [portable checks](../bench/portable.blood), [fixtures](../bench/fixtures.blood) or [Metal checks](../bench/metal.blood) in Blood. Include a deterministic input, the units and sample count, validation for missing data and a row in this guide. Use the common report writer. Link the CI summary or a revision-specific report from the pull request and state which hardware checks were skipped. Keep raw outputs under `out` and only publish reviewed evidence. Older individual experiments are in the [verification journal](status.md).
+Extend the [portable checks](../bench/portable.blood), [fixtures](../bench/fixtures.blood) or [Metal checks](../bench/metal.blood) in Blood. Include a deterministic input, the units and sample count, validation for missing data and a row in this guide. Use the common report writer. Link the nightly summary or a revision-specific report from the pull request and state which hardware checks were skipped. Keep raw outputs under `out` and only publish reviewed evidence. Older individual experiments are in the [verification journal](status.md).
 
 ## Adaptive quality
 
