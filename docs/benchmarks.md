@@ -169,6 +169,14 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 
 A pass means the stated checks succeeded. Timing is an observation. A GPU timestamp covers device work, submission measures CPU work to send a frame, and the live interval includes scheduling and display waits. Compare the same metric on the same hardware, resolution, build and settings. Look at the slowest 5% as well as the median.
 
+## Grove ridge control
+
+After the [instance sweep](instances.md#view-across-a-streamed-cell), inspect
+`grove-ridge.png` and the `ridge_visible` field on the 100,000-instance row.
+Outside the 36 timed frames the CPU must select all 100,000 IDs with the
+far plane at 8 km and none at 100 m. The image uses simplified trees.
+The count measures frustum selection before pixel coverage or occlusion.
+
 ## Alpine Pass
 
 [Full detail](evidence/alpine-full.png) · [Adaptive detail](evidence/alpine-adaptive.png) · [Scene source](../examples/consumer/alpine/main.blood)
