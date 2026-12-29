@@ -70,7 +70,7 @@ It refuses points and lines, more than four joints per vertex, a third texture c
 
 The caller gets no picture, and no reason, for 1, 2, 4 or 16 bits per channel, interlacing, a transparent color key in a gray or RGB file, a palette suggested in an RGB or RGBA file, a missing, repeated or misplaced palette, and an index outside the palette. Picture data split by another chunk, a chunk name that is not four letters and bytes after the end of the file are refused too. Some other readers accept suggested palettes and trailing bytes.
 
-In an exported SDK, `blood run pngcheck.main --release` reads [four pictures](../examples/consumer/pngcheck/pictures) written by Pillow 13.0.0 and compares a checksum of all pixels with Pillow's own decoding. It then changes one byte in 1,600 copies, repairs their CRC, and cuts each file at every length. Each damaged copy must give a picture or a refusal. Another 1,600 copies have one byte changed in the unpacked rows, which reaches the filters and the palette. They must give the same pixels as Pillow, or a refusal for a bad filter or index. Every cut file must be refused.
+In an exported SDK, `blood run pngcheck.main --release` reads [four pictures](../examples/consumer/pngcheck/pictures) written by Pillow 13.0.0 and compares a checksum of all pixels with Pillow's own decoding. It then changes one byte in 1,600 copies, repairs their CRC, and cuts each file at every length. Each damaged copy must give a picture or a refusal. Another 1,600 copies, all different, have one byte changed in the unpacked rows, which reaches the filters and the palette. They must give the same pixels as Pillow, or a refusal for a bad filter or index. Every cut file must be refused.
 
 ## Check it
 
