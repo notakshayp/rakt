@@ -31,7 +31,7 @@ For [#164](https://github.com/notakshayp/rakt/issues/164), pass the scene and th
 
 Call `mapped_sample` with the cooked surface, interpolated UVs in set order and a mip index. Each map uses its own transform, one bilinear lookup and a level clamped to its last mip. Pass the resulting sample to `rakt.surface.shade` with one tangent-space light. Base color and emission use sRGB, while tangent normals and occlusion, roughness and metalness use linear channels. Missing slots use glTF defaults. Missing referenced bytes or UVs reject the operation.
 
-This CPU path covers opaque lit materials and RGB8 or RGBA8 PNGs with power-of-two dimensions up to 1,024 pixels per side. Rectangular charts keep their aspect ratio and stop the mip chain when the short edge reaches one texel. Both axes must use the same wrap mode. Nearest magnification is unsupported. Use an explicit mip index regardless of the minification filter. The one-image asset bank, disk streaming and Metal drawing are unchanged.
+This CPU path covers opaque lit materials and [8-bit PNGs](#png-pictures) with power-of-two dimensions up to 1,024 pixels per side. Rectangular charts keep their aspect ratio and stop the mip chain when the short edge reaches one texel. Both axes must use the same wrap mode. Nearest magnification is unsupported. Use an explicit mip index regardless of the minification filter. The one-image asset bank, disk streaming and Metal drawing are unchanged.
 
 Run `blood run yard.mapped_banner` in the [exported consumer](visibility.md), or `blood run rakt.bench` at the root. [Yard](../examples/consumer/yard/mapped.blood) imports its skinned banner with five map uses sharing three 8 × 8 images. Check the normal across a mirrored tile at mip 3, missing resources, the neutral material and emission in darkness. Expect 16,320 bytes and `[600000,400000,300000,107930]` in parts per million for occlusion, roughness, metalness and red emission.
 
@@ -56,6 +56,21 @@ Run `blood run yard.rectangular_banner` in the same export to replace only the p
 It refuses points and lines, more than four joints per vertex, a third texture coordinate set used by a material, and any other required extension, including Draco, Meshopt and KTX2. Export without compression.
 
 `Limits` caps the document, buffers, nodes, vertices, indices and animation numbers. The caps count across the whole file, so a small file cannot ask for unlimited memory.
+
+## PNG pictures
+
+`rakt.assets.png_pixels(bytes,most)` returns RGBA8 rows for a picture of any size up to `most` pixels per side. It is part of [#338](https://github.com/notakshayp/rakt/issues/338).
+
+| PNG color type | Result |
+| --- | --- |
+| Gray | The value fills red, green and blue. Alpha is 255. |
+| Gray with alpha | The same, with the file's alpha |
+| RGB and RGBA | Unchanged |
+| Palette | The color from the table, with the alpha from `tRNS` when present |
+
+The caller gets no picture, and no reason, for 1, 2, 4 or 16 bits per channel, interlacing, a transparent color key in a gray or RGB file, a palette suggested in an RGB file, a missing, repeated or misplaced palette, and an index outside the palette.
+
+In an exported SDK, `blood run pngcheck.main --release` reads [four pictures](../examples/consumer/pngcheck/pictures) written by Pillow 13.0.0 and compares a checksum of all pixels with Pillow's own decoding. It then changes one byte in 1,600 copies, repairs their CRC, and cuts each file at every length. Each damaged copy must give a picture or a refusal. Every cut file must be refused.
 
 ## Check it
 

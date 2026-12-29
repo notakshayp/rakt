@@ -49,7 +49,8 @@ priv fn predict(mode:u8,a:u64,b:u64,c:u64) -> u64 {
     c
 }
 
-/// Read non-interlaced RGB8 or RGBA8, with CRC and bounded zlib checks.
+/// Read a non-interlaced PNG with 8 bits per channel, with CRC and bounded zlib
+/// checks. Gray, gray with alpha, RGB, RGBA and palette pictures are accepted.
 /// The glTF usage selects the encoding. PNG display metadata cannot retag a
 /// normal or roughness map as color.
 pub fn png(data:[u8],role:rakt.spatial.AtlasRole) -> Option<rakt.spatial.TextureAtlas> {
@@ -86,6 +87,7 @@ priv fn png_atlas(data:[u8],role:rakt.spatial.AtlasRole,wrap:rakt.spatial.AtlasW
 }
 
 /// The same checks for a rectangle of any size up to `most`, at most 16,384.
+/// Gray fills all three colors. A palette index outside its table is refused.
 /// Compress the result with `rakt.squash.cook`.
 pub fn png_pixels(data:[u8],most:u64) -> Option<rakt.squash.Image> {
     if data.len() < 57 || data.len() > 536870912 || most > 16384 || std.bytes.load_u32_be(data,0) != 0x89504e47 ||
@@ -93,6 +95,9 @@ pub fn png_pixels(data:[u8],most:u64) -> Option<rakt.squash.Image> {
     let side = 0u64
     let tall = 0u64
     let channels = 0u64
+    let kind = 0u8
+    let table:Vec<u8> = []
+    let clear:Vec<u8> = []
     let payload = std.bytes.Bytes.new()
     let at = 8u64
     let complete = false
@@ -105,20 +110,28 @@ pub fn png_pixels(data:[u8],most:u64) -> Option<rakt.squash.Image> {
         if std.hash.crc32(data[at+4..at+8+n]) != std.bytes.load_u32_be(data,at+8+n) { return .None }
         at += n+12
         if tag == b"IHDR" {
-            if side != 0 || n != 13 || part[8] != 8 || (part[9] != 2 && part[9] != 6) ||
+            if side != 0 || n != 13 || part[8] != 8 ||
                part[10] != 0 || part[11] != 0 || part[12] != 0 { return .None }
             side = std.bytes.load_u32_be(part,0).to_u64()
             tall = std.bytes.load_u32_be(part,4).to_u64()
             if side == 0 || side > most || tall == 0 || tall > most { return .None }
-            channels = if part[9] == 2 { 3 } else { 4 }
+            kind = part[9]
+            channels = if kind == 0 || kind == 3 { 1 } else if kind == 4 { 2 } else if kind == 2 { 3 } else if kind == 6 { 4 } else { return .None }
         } else if side == 0 { return .None }
-        else if tag == b"IDAT" { payload.push_bytes(part) }
+        else if tag == b"PLTE" && kind == 3 {
+            if !table.is_empty() || !clear.is_empty() || payload.len() != 0 || n == 0 || n > 768 || n%3 != 0 { return .None }
+            table = part.to_vec()
+        } else if tag == b"tRNS" && kind == 3 {
+            // One alpha per leading color. The rest are solid.
+            if table.is_empty() || !clear.is_empty() || payload.len() != 0 || n == 0 || n > table.len()/3 { return .None }
+            clear = part.to_vec()
+        } else if tag == b"IDAT" { payload.push_bytes(part) }
         else if tag == b"IEND" {
             if n != 0 || at != data.len() { return .None }
             complete = true
         } else if (tag[0]&32) == 0 || tag == b"tRNS" { return .None }
     }
-    if !complete || payload.len() == 0 { return .None }
+    if !complete || payload.len() == 0 || (kind == 3 && table.is_empty()) { return .None }
     let row = side*channels+1
     let raw = std.compress.deflate.inflate_zlib(payload.view_of(),.{max_out:row*tall}) ?? return .None
     if raw.len() != row*tall { return .None }
@@ -132,8 +145,19 @@ pub fn png_pixels(data:[u8],most:u64) -> Option<rakt.squash.Image> {
             let b = if y > 0 { raw[i-row].to_u64() } else { 0u64 }
             let c = if y > 0 && x >= channels { raw[i-row-channels].to_u64() } else { 0u64 }
             raw[i] = ((raw[i].to_u64()+predict(filter,a,b,c))%256).to_u8()
-            rgba.push(raw[i])
-            if channels == 3 && x%3 == 2 { rgba.push(255) }
+            let v = raw[i]
+            if kind == 3 {
+                let k = v.to_u64()
+                if k*3 >= table.len() { return .None }
+                for c in 0u64..3 { rgba.push(table[k*3+c]) }
+                rgba.push(if k < clear.len() { clear[k] } else { 255 })
+            } else if channels < 3 {
+                if x%channels == 0 { rgba.push(v); rgba.push(v); rgba.push(v) }
+                if x%channels == channels-1 { rgba.push(if channels == 2 { v } else { 255 }) }
+            } else {
+                rgba.push(v)
+                if channels == 3 && x%3 == 2 { rgba.push(255) }
+            }
         }
     }
     .Some(.{width:side,height:tall,rgba:move rgba})
@@ -174,4 +198,75 @@ test "wrapped PNG charts preserve either rectangular orientation through the sho
         let color = rakt.spatial.atlas_sample(atlas,0,2,-0.25,1.75) ?? { assert false; return }
         assert std.f64.abs(color.r-0.2) < 0.0000001 && std.f64.abs(color.b-0.6) < 0.0000001
     }
+}
+
+priv fn png_part(mut out:std.bytes.Bytes,tag:[u8],body:[u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(body)
+    let sum = std.hash.crc32(out.view_of()[start..])
+    out.push_u32_be(sum)
+}
+
+/// A picture of any color type from its raw rows, with the given chunks
+/// between the header and the data.
+priv fn png_made(width:u32,height:u32,bits:u8,kind:u8,parts:Vec<(str,Vec<u8>)>,rows:[u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x89504e47)
+    out.push_u32_be(0x0d0a1a0a)
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(width)
+    header.push_u32_be(height)
+    header.push_byte(bits)
+    header.push_byte(kind)
+    header.push_u24_be(0)
+    png_part(mut out,b"IHDR",header.view_of())
+    for p in parts { png_part(mut out,p.0,p.1.view_of()) }
+    let packed = std.compress.deflate.deflate_zlib(rows)
+    png_part(mut out,b"IDAT",packed.view_of())
+    png_part(mut out,b"IEND",b"")
+    out
+}
+
+test "gray PNGs repeat one channel and keep their alpha through every filter" {
+    // Rows use filters 0 to 4. Every row decodes to 10, 20, 30.
+    let rows:Vec<u8> = [0,10,20,30, 1,10,10,10, 2,0,0,0, 3,5,5,5, 4,0,0,0]
+    let gray = png_pixels(png_made(3,5,8,0,[],rows.view_of()).view_of(),16) ?? { assert false; return }
+    assert gray.width == 3 && gray.height == 5 && gray.rgba.len() == 60
+    for y in 0u64..5 { for x in 0u64..3 {
+        let v = (10*(x+1)).to_u8()
+        assert gray.rgba[(y*3+x)*4..(y*3+x)*4+4] == [v,v,v,255]
+    } }
+    // The filter looks back two bytes, so alpha never mixes with the shade.
+    let pairs:Vec<u8> = [1,10,200,10,20, 2,1,0,1,0]
+    let both = png_pixels(png_made(2,2,8,4,[],pairs.view_of()).view_of(),16) ?? { assert false; return }
+    assert both.rgba == [10u8,10,10,200,20,20,20,220,11,11,11,200,21,21,21,220]
+    assert png_pixels(png_made(1,1,16,0,[],[0u8,1,2]).view_of(),16) is .None
+    assert png_pixels(png_made(1,1,8,0,[("PLTE",[1,2,3])],[0u8,1]).view_of(),16) is .None
+    assert png_pixels(png_made(1,1,8,0,[("tRNS",[0,1])],[0u8,1]).view_of(),16) is .None
+}
+
+test "palette PNGs look up colors and refuse damaged tables" {
+    let rows:Vec<u8> = [0,0,1,2, 1,2,255,255]
+    let table:Vec<u8> = [255,0,0,0,255,0,0,0,255]
+    let solid = png_pixels(png_made(3,2,8,3,[("PLTE",table.clone())],rows.view_of()).view_of(),16) ?? { assert false; return }
+    assert solid.rgba == [255u8,0,0,255,0,255,0,255,0,0,255,255,0,0,255,255,0,255,0,255,255,0,0,255]
+    let clear = png_pixels(png_made(3,2,8,3,[("PLTE",table.clone()),("tRNS",[0,128])],rows.view_of()).view_of(),16) ?? { assert false; return }
+    assert clear.rgba == [255u8,0,0,0,0,255,0,128,0,0,255,255,0,0,255,255,0,255,0,128,255,0,0,0]
+    let large:Vec<u8> = []
+    for _ in 0u64..771 { large.push(7) }
+    let bad:Vec<Vec<(str,Vec<u8>)>> = [
+        [],
+        [("PLTE",[])],
+        [("PLTE",[255,0,0,0])],
+        [("PLTE",[255,0,0,0,255,0])],
+        [("PLTE",large)],
+        [("PLTE",table.clone()),("PLTE",table.clone())],
+        [("tRNS",[0]),("PLTE",table.clone())],
+        [("PLTE",table.clone()),("tRNS",[0]),("tRNS",[0])],
+        [("PLTE",table.clone()),("tRNS",[0,1,2,3])]
+    ]
+    for parts in bad { assert png_pixels(png_made(3,2,8,3,parts.clone(),rows.view_of()).view_of(),16) is .None }
+    assert png_pixels(png_made(3,2,4,3,[("PLTE",table.clone())],rows.view_of()).view_of(),16) is .None
 }
