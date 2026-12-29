@@ -32,7 +32,7 @@ let direction = rakt.heavens.turn(sky.stars,sirius)
 | Slow turning and nodding of the earth's axis | The yearly 0.006° swing of the stars (aberration) |
 | Drift of the stars | Distance of the stars |
 
-The formulas come from Jean Meeus, *Astronomical Algorithms*, second edition, chapters 7, 11, 12, 21, 22, 25, 47 and 48. The moon uses the 34 largest terms in longitude, 19 in latitude and the largest corrections. It leaves out the slow fading of terms with the sun's angle, below 0.0006°. The clock correction uses the polynomials by Espenak and Meeus, NASA/TP-2006-214141.
+The formulas come from Jean Meeus, *Astronomical Algorithms*, second edition, chapters 7, 11, 12, 21, 22, 25, 47 and 48. The moon uses the 34 largest terms in longitude, 19 in latitude and the largest corrections. It leaves out the slow fading of terms with the sun's angle, below 0.001°. The clock correction uses the polynomials by Espenak and Meeus, NASA/TP-2006-214141.
 
 ## Check it
 
@@ -52,7 +52,7 @@ The first five targets were set before the first measurement. The last two bound
 | Lit share of the moon | 0.002 | 0.0002 | |
 | Lit side, for moons 1% to 99% lit | 1° | 0.024° | |
 | Eight stars without aberration, clock read as UT1 | 0.001° | 0.0001° | |
-| Distance of the moon | 100 km | 49 km | |
+| Distance of the moon | 20 km | 15 km | |
 
 | Cost | Time |
 | --- | ---: |
@@ -61,13 +61,13 @@ The first five targets were set before the first measurement. The last two bound
 
 Times are medians from one core of a shared Linux x86-64 virtual machine. The moon is about 0.5° wide.
 
-A separate run outside the repository compared 3,000 random times and places over the whole range, with three stars each. The worst errors were 0.0114° for the sun, 0.0260° for the moon and 0.0085° for the stars. That is a sample, not a limit.
+A separate run outside the repository compared 3,000 random times and places over the whole range, with three stars each. The worst errors were 0.0114° for the sun, 0.0260° for the moon and 0.0085° for the stars, and 32 km for the distance of the moon. That is a sample, not a limit.
 
 The unit tests also repeat worked examples from the book for the calendar, sidereal time, sun, moon, precession, nodding axis and flattened ground, and compare the moon with DE440s at 40 random times.
 
 ### Where the numbers come from
 
-- `reference.json` was made by a script outside the repository. It calls Skyfield's `wgs84.latlon`, `observe`, `apparent` and `altaz` without pressure, so there is no refraction.
+- `reference.json` was made by a script outside the repository. It calls Skyfield's `wgs84.latlon`, `observe`, `apparent` and `altaz` without pressure, so there is no refraction. The distance of the moon is the plain distance at that moment, without the time light needs.
 - Star places, drifts and visual magnitudes come from [Wikidata](https://www.wikidata.org), read by Hipparcos number on 29 December 2026. Wikidata publishes its data under [CC0](https://creativecommons.org/publicdomain/zero/1.0/).
 - Skyfield reads dates from 1972 to 2026 as UTC. For other years the reference uses UT1, the time of the turning earth, because UTC did not exist in its present form or its leap seconds are unknown.
 
