@@ -49,10 +49,10 @@ A request fails with a `Refusal` that says why and where. A name without a value
 | `MissingForm` | A plural form is absent |
 | `Unused` | The game never uses the key, or a row's form or language can never be shown |
 | `Duplicate` | A second row for the same key, language and form. The first one is shown. |
-| `Differs` | The names are not those of the source sentences |
+| `Differs` | The names are not those of the source sentences, or a plural sentence lacks `{count}` |
 | `Malformed` | Broken braces or a bad name |
 
-Blank texts count as missing. A translation may leave out `{count}` only where its form means a single number, such as One in English or Two in Arabic. An unused key is reported once and not looked into.
+Blank texts count as missing. A plural sentence may leave out `{count}` only where its form means a single number, such as One in English or Two in Arabic. This also holds for the source language. An unused key is reported once and not looked into.
 
 Tables that follow CLDR also have Other in Russian and Polish, for decimals. It is allowed and never shown.
 
