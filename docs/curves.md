@@ -28,7 +28,9 @@ A curve is rarely a whole number of steps long. Steps are never narrower than yo
 | `Both` | Half stays bare at each end |
 | `Share` | Every step widens a little, so nothing is left |
 
-`bend` takes `End` or `Both`, because `Share` would stretch the mesh. To close a loop with no gap, make the piece `length(curve) / count` long.
+On a closed curve, `marks` counts one mark for each step, so the leftover length adds to the gap before the first mark. `Share` spreads it evenly.
+
+`bend` takes `End` or `Both`, because `Share` would stretch the mesh. A leftover under 0.01 mm is joined to the last piece. To close a loop with no gap, make the piece `length(curve) / count` long.
 
 Distances run along the curve itself. Posts set off to one side stand closer together on the inside of a bend and further apart on the outside.
 
@@ -54,23 +56,21 @@ Some things after the edit do change, and `Edit` reports them:
 
 ## Accuracy and refusals
 
-These limits were set before measuring.
-
 | Limit | Value |
 | --- | --- |
-| Length of a segment | Estimated error of at most 0.01 mm, or refused |
+| Length of a segment | Estimated error of at most 0.01 mm, or refused. The estimate includes a margin of three, but is not a proof |
 | Position at a distance | Within 0.01 mm of SciPy in the checks |
-| Up direction | Within 0.01° of SciPy in the checks |
-| Tightest radius | 1 cm |
+| Up direction | Within 0.01° of SciPy in the checks. No estimate is made for other curves |
+| Tightest radius | 1 cm. `radius` reports up to about a tenth less than the true smallest radius |
 | Fastest turn | Within 15° of the middle direction over each 1/32 of a segment, which rules out cusps |
 | Corner between handles | 0.01° |
 | Shortest handle or gap between points | 1 mm |
-| Largest coordinate | 1,000 km |
+| Largest coordinate | 1,000 km for points and for the ends of their handles |
 | Marks in a row | 65,536 |
 | Mesh piece | 4,096 points and 8,192 triangles |
 | Bent mesh | 1,048,576 points and as many triangles |
 
-`bend` also refuses a piece whose two ends differ, a triangle that would cover more than half a radian of a bend, and a piece wide enough to fold on the inside of a bend. Add cross-sections to follow a tight bend.
+`bend` also refuses a piece whose two ends differ, a triangle that would cover more than half a radian of a bend, and a piece that would fold because it reaches past the centre of a bend. Add cross-sections to follow a tight bend.
 
 ## Check it
 
@@ -88,7 +88,7 @@ blood run curvecheck.main --release
 | Largest frame error | under 0.000001° | under 0.000001° |
 | Largest seam gap | 0 at 946 points | 0 at 1,060 points |
 
-The edit recalculated two of four segments and left the first nine of the road's pieces untouched. Spacing and piece length are measured by adding up 4,096 chords for each segment, which is itself only good to about a micrometre.
+The edit recalculated two of four segments and the first nine of the road's 41 pieces came out identical. The demo bends all 41 again. Spacing and piece length are measured by adding up 4,096 chords for each segment, which is itself only good to about a micrometre.
 
 The reference lengths, positions and frames come from SciPy 1.18.1, and mpmath 1.4.1 confirmed the lengths to 30 digits. The script that made them is not in the repository, which holds only Blood code.
 
@@ -98,5 +98,7 @@ On one core of a shared Linux x86-64 virtual machine, a curve of 256 segments ta
 
 - No snapping, branches, crossings, ground shaping, lanes, cables or editor tools yet.
 - No level or banked frame yet.
-- Folding is checked inside each piece. Two stretches of road that overlap are not detected.
+- `bend` always covers the whole curve. It cannot yet bend only the part after an edit.
+- The frame drifts slightly where a segment turns very fast. Over 400 random segments with sharp turns, the method drifted by at most 0.00002°. Drift adds up along a curve.
+- Folding is checked at the points and triangles of each piece. Two stretches of road that overlap are not detected.
 - Not timed on a Mac.
