@@ -509,6 +509,38 @@ Clear controls matched exactly and validation produced no stderr. The
 software Vulkan results. Metal and physical GPU timing remain open in
 [#209](https://github.com/notakshayp/rakt/issues/209).
 
+### Check fog cleanup on a failed pass
+
+From the same exported SDK with Blood 0.0.19 and Vulkan validation, run
+
+```sh
+VK_LAYER_DUPLICATE_MESSAGE_LIMIT=100 blood run shadecheck.main --release -- fog-cells-cleanup
+```
+
+The first control refuses the last allocation after creating 12 mapped
+buffers. The second completes the fog dispatch, then passes zero rays to
+the ray-sum dispatch. Both must refuse for the expected reason and shut down
+the software device without Vulkan validation messages. Check stdout and
+stderr. The JSON summary reports both expected refusals separately.
+
+For the control on [3ddcdc6](https://github.com/notakshayp/rakt/commit/3ddcdc60fab9ec6b2ad376737e2f5971dfe5611d),
+copy the revised shadecheck files into a disposable export. Restore the
+original body of `once` and move the deferred buffer-release loop in
+`fog_cells_case` back to the success exit. Keep the new refusal controls.
+
+| Validation reports on llvmpipe | Success-only cleanup | Cleanup on exit |
+| --- | ---: | ---: |
+| Last allocation refused | 24 | 0 |
+| Ray-sum dispatch refused | 30 | 0 |
+
+The first case left 12 buffers and their device allocations live. The second
+left 14 buffers, 14 device allocations, one pipeline and one shader module
+live. The regular six-frame `fog-cells` receipt is byte-identical after
+the fix. The shared **Simulation fog error cleanup on Vulkan** row checks
+both failure responses and refuses validation messages on either stream.
+The failure controls exercise resource ownership on software Vulkan.
+[Issue #209](https://github.com/notakshayp/rakt/issues/209)
+
 ## Limits
 
 - Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling, lamps with their shadows and decals are written this way so far. The original `fog` pass refuses simulation grids. Use `fog_cells` to supply one. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
