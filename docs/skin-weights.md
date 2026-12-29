@@ -28,24 +28,26 @@ Each point has at most four joints, strongest first. Weights are multiples of 1/
 
 ## How it works
 
-1. Points in the same place count as one, so seams between materials do not matter. The same place means closer than a millionth of the longest side of the mesh, measured point to point. A row of such points is one place too.
-2. For each point and joint, take the nearest place on the joint's segments. The point sees it if the line to it starts under the surface and no other triangle of the same connected piece is in the way. The distance is then straight. A line that only touches an edge counts as blocked.
+1. Points in the same place count as one, so seams between materials do not matter. The same place means closer than a millionth of the skeleton's longest side, measured point to point. The size of the mesh does not count, so a floor or a sky changes nothing. A row of such points is one place too.
+2. For each point and joint, take the nearest place on the joint's segments. The point sees it if the line to it starts under the surface and no other triangle of the same connected piece is in the way. The distance is then straight. A line that only touches an edge counts as blocked. Each larger piece has a search grid of its own, which only saves time.
 3. Distances spread from there along the edges of the mesh with Dijkstra's search. That gives the shortest way for joints that a point does not see.
 4. The five nearest joints share the weight by the square of a line that falls from one at the nearest distance to zero at `reach` times that. The share of the fifth is taken from all, so that joints can trade places without a jump.
 
 Holes need no repair, because no step has to know what is inside. The mesh may be inside out as a whole.
 
+Clothes with a thickness are a special case. A garment with a lining goes around the bones from outside, so its outer layer cannot see them. A piece counts as a garment when about as much of it faces its bones as faces away, on all sides. Lines from such a piece may pass its lining once.
+
 Measuring distance through the inside is the idea of O. Dionne and M. de Lasa, *Geodesic Voxel Binding for Production Character Meshes*, SCA 2013, pages 173–180, [doi:10.1145/2485895.2485919](https://doi.org/10.1145/2485895.2485919). This is a different method without voxels. Lines are tested against triangles as in Möller and Trumbore, *Fast, Minimum Storage Ray/Triangle Intersection*, 1997, and walk a grid as in Amanatides and Woo, *A Fast Voxel Traversal Algorithm*, 1987. That grid only makes the search faster and does not change the result.
 
 ## Bones outside and loose pieces
 
-- A joint that no point sees gets no weight and is listed in `outside`. If that is true of all joints, `bind` refuses with `NoBoneInside`. The usual cause is different units.
+- A joint gets no weight and is listed in `outside` if no point sees it, or only behind five nearer ones. If that is true of all joints, `bind` refuses with `NoBoneInside`. The usual cause is different units.
 - A separate piece that sees no bone, such as a button or a floor, follows the one bone nearest to it in a straight line. The whole piece gets that bone, so it never bends. `report` counts these pieces and their points.
 - A point that no triangle uses follows its own nearest bone, wherever it lies.
 
 ## Limits and refusals
 
-`plan` checks the input and returns the most bytes a run holds and the work known beforehand. `Limits` caps points, triangles, bone segments and work. How many triangles stand in the way of a line is not known in advance, so `bind` counts as it goes and refuses with `Work` once it passes the limit. `report.work` has the total. `bind` refuses with a `Refusal` instead of trapping: empty input, an index count that is not a multiple of three, indices out of range, coordinates that are not finite or beyond 10⁹ m, a mesh with no size, joint numbers over 65,534, a `reach` outside 1.01 to 16, and anything over a limit.
+`plan` checks the input and returns the most bytes a run holds and the work known beforehand. `Limits` caps points, triangles, bone segments and work. How many triangles stand in the way of a line is not known in advance, so `bind` counts as it goes and refuses with `Work` once it passes the limit. `report.work` has the total. `bind` refuses with a `Refusal` instead of trapping: empty input, an index count that is not a multiple of three, indices out of range, coordinates that are not finite or beyond 10⁹ m, a mesh smaller than 10⁻¹⁰⁰ m, joint numbers over 65,534, a `reach` outside 1.01 to 16, and anything over a limit.
 
 ## Targets
 
@@ -53,7 +55,7 @@ These were chosen before the first measurement of the first version and have not
 
 | Target | Limit | Measured | |
 | --- | --- | --- | --- |
-| Time for 100,000 points and seven joints, one thread, release build | 5 s | 1.2 s for 109,312 points | Met |
+| Time for 100,000 points and seven joints, one thread, release build | 5 s | 1.3 to 1.8 s for 109,312 points | Met |
 | Longest stretch of any edge over the 20 test poses, posed length over rest length | 3.0 | 2.79 at most | Met |
 | Weight of one leg's joints on any point of the other leg below the crotch | 0.01 | 0.045 below, 0.072 at most | **Missed** |
 
@@ -79,7 +81,7 @@ blood run weightcheck.main --release
 
 The body is exactly symmetric, so some lines run along an edge and rounding decides them. That is why the turned rows differ a little. Without that symmetry all angles gave the same figures.
 
-Time is the median of five runs on a shared Linux x86-64 virtual machine. The run may hold up to 39 MB besides its input. With 900 joints in place of the nine bones it took 2.4 s.
+Time is the median of five runs, on a shared Linux x86-64 virtual machine where that median varied as shown. The run may hold up to 42 MB besides its input. With 900 joints in place of the nine bones it took 1.7 to 2.7 s.
 
 A separate program with SciPy 1.18.1 worked the weights out again from the rules above. It tests every line against every triangle, decides what is inside by winding number and runs a full search for each joint. On a closed body, the same body turned, and one with arms, all weights agree to within 2.1 × 10⁻⁵. Rounding to 1/65536 explains that.
 
@@ -93,9 +95,27 @@ Measured outside the suite with the default setting.
 | Legs 5 mm apart | 2.74 | 0.329 | 0 |
 | Cut into four parts with points of their own | 2.60 | 0.050 | 0 |
 | With a floor, which stays rigid | 2.60 | 0.050 | 0 |
-| With a cape or a dress | 2.60 | 0.050 | 0 |
+| With a cape, a dress or other clothes | 2.60 | 0.050 | 0 |
 
 Legs that are closer together also share more skin at the join, so more crosses just below it.
+
+### Clothes
+
+Garments cut from the body, moved out and given a lining, on the same poses. The first version is the one that filled the mesh with cells. Drift is how far a garment point moves from the skin that it was cut from.
+
+| Garment | Longest stretch | Largest drift | First version | First version |
+| --- | ---: | ---: | ---: | ---: |
+| Trousers without a lining | 2.4 | 44 mm | 8.1 | 143 mm |
+| Trousers, 3 mm thick | 2.6 | 66 mm | 15.7 | 197 mm |
+| The same with holes | 8.3 | 332 mm | 15.7 | 197 mm |
+| Shirt, 5 mm thick | 1.8 | 26 mm | 2.0 | 25 mm |
+| Coat, 15 mm thick | 1.8 | 52 mm | 2.0 | 51 mm |
+| Shoes, 5 mm thick | 1.0 | 9 mm | 15.2 | 130 mm |
+| Trousers, 20 mm padding, legs run into each other | 19.2 | 1089 mm | 14.4 | 427 mm |
+| Open dress | 5.8 | | 3.6 | |
+| Open cape | 3.6 | | 1.0 | |
+
+So clothes that follow the limbs do better with lines of sight. A dress or a cape that hangs free did better with cells.
 
 ### A real character
 
@@ -116,8 +136,9 @@ No setting tried met the gap and stretch targets together.
 ## Limits of the method
 
 - **Arms that hang close to the body.** Skin in the armpit is near both. With an arm raised by 90 degrees from hanging, an edge there grew 6.7 times as long, against 12.9 with the first version. Where a hand touches the hip as one surface, they stick together. A pose with the arms out works best.
-- **Clothes over limbs.** A dress or a cape sees the bones and bends with them, but tears where the legs part: up to 5.8 and 3.6 times. They do not change the weights of the body.
+- **Clothes over limbs.** A dress or a cape sees the bones and bends with them, but tears where the legs part: up to 5.8 and 3.6 times. Trouser legs that run into each other tear too. None of them change the weights of the body.
 - **Holes at a sharp edge.** Points on the rim can look through the opening at a limb right next to it.
+- **Folds and slivers.** At a corner folded back on itself the side that a line starts on can be wrong.
 - **Winding.** Triangles must agree on which way they wind. Parts that do not may take weight from bones outside them, or none.
 - **Many joints at one place.** Four weights cannot stand for five joints that are equally near. The weights change fast around such a place.
 - **Large triangles.** Distance along the surface follows edges, so it is longer than the true way on a coarse mesh.
