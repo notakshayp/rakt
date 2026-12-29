@@ -1,0 +1,156 @@
+namespace rakt.travel
+
+priv fn errand(b:Block,lane:u64) -> rakt.residency.Errand {
+    .{asset:b.asset,level:b.level,file:b.file,offset:b.offset,packed:b.packed,bytes:b.bytes,
+      check:b.check,lane:lane,ticket:lane+1}
+}
+
+test "travel dispatch prioritizes urgency then deadline then travel order and never reuses active budget" {
+    let d = sample_route() ?? { assert false; return }
+    let first = errand(d.blocks[0],0)
+    let next = errand(d.blocks[1],1)
+    let last = errand(d.blocks[2],2)
+    let .Ok(q) = open(d.clone(),.{active:3,budget:8192}) else { assert false; return }
+    assert enqueue(mut q,last,1,10) && enqueue(mut q,next,1,20) && enqueue(mut q,first,2,30)
+    assert !enqueue(mut q,last,9,4)
+    let io = desk()
+    defer release(move io)
+    assert pump(mut q,io,1)
+    assert stats(q).running == 1 && stats(q).pending == 2 && stats(q).bytes == 4096+first.packed
+    let a = take(io) ?? { assert false; return }
+    assert a.e.asset == first.asset && !reprioritize(mut q,first,3,4)
+    assert reprioritize(mut q,next,1,10)
+    assert cancel(mut q,first)
+    assert pump(mut q,io,2) && stopped(io,a) && stats(q).running == 1
+    // A cancellation after a worker has produced valid data must still win.
+    send(io,.{work:a,result:.Ready,data:Vec.filled<u8>(4096,3),read:a.b.packed,worker:1})
+    let result = poll(mut q,io) ?? { assert false; return }
+    assert result.status == .Cancelled && result.parcel.data.is_empty() && stats(q).bytes == 0
+    assert pump(mut q,io,2)
+    let b = take(io) ?? { assert false; return }
+    assert b.e.asset == next.asset
+    assert pump(mut q,io,11) && stopped(io,b)
+    send(io,.{work:b,result:.Io,data:[],read:0,worker:1})
+    let late = poll(mut q,io) ?? { assert false; return }
+    let expired = poll(mut q,io) ?? { assert false; return }
+    assert late.status == .Expired && expired.status == .Expired && poll(mut q,io) is .None
+    let s = stats(q)
+    assert s.running == 0 && s.pending == 0 && s.bytes == 0 && s.verified == 0 &&
+        s.cancelled == 1 && s.expired == 2 && s.peak_bytes <= 8192
+    close(io)
+}
+
+test "travel refuses oversized limits, forged residency requests and regressing time" {
+    let d = sample_route() ?? { assert false; return }
+    assert open(d.clone(),.{active:0}) is .Err(_)
+    assert open(d.clone(),.{active:65}) is .Err(_)
+    assert open(d.clone(),.{budget:1}) is .Err(_)
+    assert open(d.clone(),.{budget:u64.MAX}) is .Err(_)
+    let .Ok(q) = open(d.clone(),.{}) else { assert false; return }
+    let e = errand(d.blocks[0],0)
+    let wrong = e
+    wrong.lane = u64.MAX
+    assert !enqueue(mut q,wrong,1,4)
+    wrong = e
+    wrong.asset = 42
+    assert !enqueue(mut q,wrong,1,4)
+    wrong = e
+    wrong.ticket = 0
+    assert !enqueue(mut q,wrong,1,4)
+    wrong = e
+    wrong.offset = u64.MAX
+    assert !enqueue(mut q,wrong,1,4)
+    wrong = e
+    wrong.packed += 1
+    assert !enqueue(mut q,wrong,1,4)
+    let io = desk()
+    defer release(move io)
+    assert pump(mut q,io,4) && !pump(mut q,io,3)
+    assert !enqueue(mut q,e,1,3)
+    assert enqueue(mut q,e,1,4) && cancel(mut q,e)
+    assert pump(mut q,io,4)
+    let result = poll(mut q,io) ?? { assert false; return }
+    assert result.status == .Cancelled && result.read == 0 && stats(q).peak_bytes == 0
+    close(io)
+}
+
+test "travel workers reject truncation, missing files and same length corruption" {
+    provide { std.sys.MemFs } {
+        let p = sample(2,1,0,0) ?? { assert false; return }
+        let d = Directory {version:1,sizes:[p.data.len()],blocks:[p.block]}
+        let .Ok(q) = open(move d,.{}) else { assert false; return }
+        let io = desk()
+        defer release(move io)
+        let names:Vec<str> = ["world.bin"]
+        for i in 0u64..4 {
+            let e = errand(p.block,i)
+            if i == 1 { std.sys.Fs.write("world.bin",[1u8])? }
+            if i == 2 { let bad = p.data.clone(); bad[0] = bad[0]^1; std.sys.Fs.write("world.bin",bad)? }
+            if i == 3 { std.sys.Fs.write("world.bin",p.data)? }
+            assert enqueue(mut q,e,1,10) && pump(mut q,io,i+1)
+            let job = take(io) ?? { assert false; return }
+            send(io,read(io,job,names.view_of()))
+            let r = poll(mut q,io) ?? { assert false; return }
+            if i == 3 {
+                assert r.status == .Ready && r.parcel.data == Vec.filled<u8>(4096,1)
+            } else { assert r.status != .Ready && r.parcel.data.is_empty() }
+        }
+        assert stats(q).verified == 4096 && stats(q).failed == 3 && stats(q).bytes == 0
+        close(io)
+    }
+}
+
+test "travel accepts each live ticket and asset level once across all lanes" {
+    let d = sample_route() ?? { assert false; return }
+    let .Ok(q) = open(d.clone(),.{}) else { assert false; return }
+    let one = errand(d.blocks[0],0)
+    let copy = errand(d.blocks[0],1)
+    let two = errand(d.blocks[1],2)
+    assert enqueue(mut q,one,1,10)
+    assert !enqueue(mut q,copy,2,9)
+    two.ticket = one.ticket
+    assert !enqueue(mut q,two,2,9)
+    assert !cancel(mut q,copy) && stats(q).pending == 1
+}
+
+test "travel pumping a closed desk cannot revive an interrupted worker" {
+    let d = sample_route() ?? { assert false; return }
+    let e = errand(d.blocks[0],0)
+    let .Ok(q) = open(move d,.{}) else { assert false; return }
+    let io = desk()
+    defer release(move io)
+    assert enqueue(mut q,e,1,10) && pump(mut q,io,1)
+    let job = take(io) ?? { assert false; return }
+    close(io)
+    assert stopped(io,job)
+    assert !pump(mut q,io,2)
+    assert stopped(io,job) && q.tick == 1
+}
+
+test "travel transfers a literal page and cancels a running job before opening" {
+    provide { std.sys.MemFs } {
+        let p = cook([4u8,5,6],0,1,0,0,0) ?? { assert false; return }
+        let d = Directory {version:1,sizes:[3],blocks:[p.block]}
+        let .Ok(q) = open(move d,.{budget:3,active:1}) else { assert false; return }
+        let io = desk()
+        defer release(move io)
+        let names:Vec<str> = ["literal"]
+        std.sys.Fs.write("literal",p.data)?
+        let e = errand(p.block,0)
+        assert enqueue(mut q,e,1,4) && pump(mut q,io,1)
+        let job = take(io) ?? { assert false; return }
+        send(io,read(io,job,names.view_of()))
+        let r = poll(mut q,io) ?? { assert false; return }
+        assert r.status == .Ready && r.read == 3 && r.parcel.data == [4u8,5,6] && stats(q).peak_bytes == 3
+        e.ticket = 2
+        assert enqueue(mut q,e,1,4) && pump(mut q,io,2)
+        let next = take(io) ?? { assert false; return }
+        assert cancel(mut q,e) && pump(mut q,io,3)
+        let answer = read(io,next,names.view_of())
+        assert answer.result == .Cancelled && answer.read == 0
+        send(io,move answer)
+        let no = poll(mut q,io) ?? { assert false; return }
+        assert no.status == .Cancelled && stats(q).disk_bytes == 3 && stats(q).verified == 3
+        close(io)
+    }
+}
