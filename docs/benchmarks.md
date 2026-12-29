@@ -76,6 +76,7 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | Engine and SDK | Blood check and tests in the root and stand-alone consumer workspace, platform build and source policy. Mac also builds Prism and Alpine. |
 | [Spatial mixer](spatial-audio.md) | Compare streamed and offline stereo, measure wall and room arrivals and check event timing, voice priority, underruns and buffer cost. |
 | [Mixer reflection storage](spatial-audio.md#check-reflection-storage-across-blocks) | Render one PCM16 voice with a wall reflection delayed by 210 samples. After one warmup block compare eight preallocated blocks against a no-wall control. Both must allocate zero times and avoid underruns. |
+| [Mixer event storage](spatial-audio.md#check-event-storage-after-a-drain) | Drain a START event, then measure a preallocated block with a second cue. Require zero allocations, no drops or underruns and the exact PCM digest. |
 | [Kiln transparency](transparency.md) | Track coverage, overdraw, weighted blend error and half-size smoke near a moving depth edge. Add Metal p95 and resource allocations with `--metal`. |
 | [Slab response](surfaces.md) | Wet one slab, compare filtered PBR samples, sliding and impact filter gains with its dry twin, then reload in a separate process. |
 | [Asset reload](assets.md) | Draw a skinned glTF banner, replace its texture, lose a binary reference and recover. Check dependent revisions, PCM and mip data, cooked fingerprints, resident bytes and reload latency. |

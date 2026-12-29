@@ -22,6 +22,8 @@ pub const END:u64 = 2
 pub const STOLEN:u64 = 3
 pub const REJECTED:u64 = 4
 
+priv const EVENT_LIMIT:u64 = 256
+
 @derive(Copy,std.Json)
 pub struct Metrics {
     pub samples:u64 = 0
@@ -70,7 +72,8 @@ pub struct Mixer {
 pub fn open(voices:u64,page_frames:u64,buses:u64) -> Option<Mixer> {
     if voices == 0 || voices > 32 || page_frames < 4 || page_frames > 65536 || buses == 0 || buses > 16 { return .None }
     .Some(.{limit:voices,capacity:page_frames,gains:Vec.filled<f64>(buses,1.0),
-            feedback:Vec.filled<Stereo>(HISTORY,.{}),meters:.{peak_buffer_bytes:HISTORY*16}})
+            log:Vec.with_capacity<Event>(EVENT_LIMIT),feedback:Vec.filled<Stereo>(HISTORY,.{}),
+            meters:.{peak_buffer_bytes:HISTORY*16}})
 }
 
 priv fn count_buffers(mut m:Mixer) {
@@ -93,9 +96,10 @@ pub fn headphones(mut m:Mixer,on:bool) {
 
 pub fn metrics(m:Mixer) -> Metrics { m.meters }
 
+/// Drain an owned event snapshot while keeping the mixer's bounded storage.
 pub fn events(mut m:Mixer) -> Vec<Event> {
     let result = m.log.clone()
-    m.log = []
+    m.log.truncate(0)
     result
 }
 
@@ -194,8 +198,22 @@ pub fn feed_file(mut m:Mixer,id:u64,fd:std.os.Fd,offset:u64,max_frames:u64) -> O
 }
 
 priv fn mark(mut m:Mixer,id:u64,kind:u64,at:u64) {
-    if m.log.len() == 256 { m.meters.dropped_events += 1; return }
+    if m.log.len() == EVENT_LIMIT { m.meters.dropped_events += 1; return }
     m.log.push(.{id:id,kind:kind,sample:at})
+}
+
+test "mixer event storage preserves the cap and snapshots across a drain" {
+    let m = open(1,4,1) ?? { assert false; return }
+    for i in 0u64..(EVENT_LIMIT+1) { mark(mut m,i+1,START,i) }
+    let batch = events(mut m)
+    assert batch.len() == EVENT_LIMIT && metrics(m).dropped_events == 1
+    assert batch[0].id == 1 && batch[EVENT_LIMIT-1].sample == EVENT_LIMIT-1
+    assert events(mut m).is_empty()
+    mark(mut m,EVENT_LIMIT+2,END,EVENT_LIMIT+1)
+    let next = events(mut m)
+    assert next.len() == 1 && next[0].id == EVENT_LIMIT+2 && next[0].kind == END
+    assert next[0].sample == EVENT_LIMIT+1 && metrics(m).dropped_events == 1
+    assert batch[0].id == 1 && batch[0].kind == START
 }
 
 /// Resolve contention at the scheduled sample. Equal priorities retain
@@ -331,8 +349,8 @@ pub fn render(mut m:Mixer,g:Geometry,ear:Listener,n:u64) -> Option<Vec<Stereo>> 
 }
 
 /// Render into caller-owned storage. Each voice reuses its path scratch
-/// space, while the output and event log can still grow. A refused block
-/// leaves the mixer clock unchanged.
+/// space and the event log is reserved when opening the mixer. The output
+/// can still grow. A refused block leaves the mixer clock unchanged.
 pub fn render_into(mut m:Mixer,g:Geometry,ear:Listener,n:u64,mut output:Vec<Stereo>) -> bool {
     output.truncate(0)
     if n == 0 || n > 4096 || m.meters.samples > std.u64.MAX-n || !valid_motion(ear.motion) ||
