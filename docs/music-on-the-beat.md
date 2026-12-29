@@ -39,10 +39,11 @@ The list holds 64 beats. Later ones are dropped, and `take_beats` returns how ma
 
 ## How it stays exact
 
-- **No drift.** A beat's frame is its number × 60 × rate ÷ tempo, rounded to the nearest frame. Nothing is added up. At 133 beats a minute and 24,000 Hz, adding rounded steps would be 540 frames, or 22 ms, early after an hour.
+- **No drift.** A beat's frame is its number × 60 × rate ÷ tempo, rounded to the nearest frame. Nothing is added up. The division itself adds less than a thousandth of a frame in the first year. At 133 beats a minute and 24,000 Hz, adding rounded steps would be 540 frames, or 22 ms, early after an hour.
 - **Loops follow the grid.** A pass can last one frame more or less than the stem. The stem then repeats its first frame or leaves out its last one.
-- **Changes fade over 4 ms**, beginning on the beat. The two sections keep equal power, so the same tone in both can be up to 3 dB louder for that moment. The start of a sharp drum on the first beat is softened too. A loop has no fade.
-- **Blocks do not matter.** `render_into` calls `next` for each frame, so any block size gives the same frames.
+- **Changes fade over 4 ms**, beginning on the beat. The two sections keep equal power, so the same tone in both can be up to 3 dB louder for that moment. The start of a sharp drum on the first beat is softened too, also when the music starts. A loop has no fade.
+- **The old section's next downbeat can be heard.** It plays on for 4 ms from the beat, at first almost at full level. From battle to calm, the drums peak at 0.351 in that time, where calm alone peaks at 0.022. All layers peak at 0.421 instead of 0.246. Prefer a soft first beat in loud sections, or test the change by ear.
+- **Blocks do not matter.** `render_into` calls `next` for each frame, so any block size gives the same frames. One call plays at most 1,048,576 frames. For more it returns `false`, empties the list and plays nothing.
 
 ## Check it
 
@@ -52,14 +53,15 @@ The **Music on the beat** row in the [shared suite](benchmarks.md) runs the exam
 blood run scorecheck.main --release
 ```
 
-It writes its own song of two sections and four layers at 133 beats a minute, and the clip above to `score-results/change.wav`. The targets were set before measuring.
+It writes its own song of two sections and four layers at 133 beats a minute, and the clip above to `score-results/change.wav`. The targets are constants in the example and were chosen before its first run.
 
 | Measured | Target | Result |
 | --- | ---: | ---: |
 | Start of the battle against its bar | 0 frames | 0 frames |
+| Frames after the fade that differ from the battle played alone | 0 of 64,866 | 0 of 64,866 |
 | Beats from the exact time, over a played hour | 0.5 frames | 0.496 frames |
 | 215,816 positions at 3 tempos, up to 24 hours, against exact fractions in Python | all | all |
-| Block sizes with the same output, from 1 frame to the whole take | 6 of 6 | 6 of 6 |
+| Block sizes with the same output, from 1 to 81,870 frames | 6 of 6 | 6 of 6 |
 | Wrong songs and requests refused | 17 of 17 | 17 of 17 |
 | Heap allocations while playing | 0 | 0 |
 | Two songs with eight layers at 48,000 Hz, share of one core | 5% | 2.4 to 2.7% |
@@ -67,13 +69,18 @@ It writes its own song of two sections and four layers at 133 beats a minute, an
 
 The largest step between two frames at the change must not exceed the largest step inside the two sections:
 
-| Layers | At the change | Inside calm | Inside battle | With a cut instead |
-| --- | ---: | ---: | ---: | ---: |
-| All | 0.030 | 0.050 | 0.272 | 0.037 |
-| Without drums | 0.028 | 0.046 | 0.072 | 0.037 |
-| Held bass and chords | 0.013 | 0.016 | 0.036 | 0.037 |
+| To | Layers | At the change | Inside calm | Inside battle | With a cut instead |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Battle | All | 0.030 | 0.050 | 0.272 | 0.037 |
+| Battle | Without drums | 0.028 | 0.046 | 0.072 | 0.037 |
+| Battle | Held bass and chords | 0.013 | 0.016 | 0.036 | 0.037 |
+| Battle | Drums | 0.032 | 0.040 | 0.272 | 0.0002 |
+| Calm | All | 0.062 | 0.050 | 0.272 | 0.053 |
+| Calm | Without drums | 0.017 | 0.046 | 0.072 | 0.054 |
+| Calm | Held bass and chords | 0.014 | 0.016 | 0.036 | 0.054 |
+| Calm | Drums | 0.055 | 0.040 | 0.272 | 0.004 |
 
-Only the last row proves that the fade is needed. In the others the melody and drums make larger steps than a cut would.
+The held notes prove that the fade is needed: a cut there makes a larger step than anything inside the music. The way to calm with drums does better with a cut, because the fade lets the start of the battle's kick through.
 
 Times are from several runs on a shared Linux x86-64 virtual machine. The slowest block took between 0.4 and 3.1 ms in different runs. Nothing was measured on a Mac.
 
@@ -84,6 +91,6 @@ Times are from several runs on a shared Linux x86-64 virtual machine. The slowes
 - Silent layers cost as much as loud ones, because they play on to stay in step.
 - A layer that is switched off on the same beat as a new section can let up to 4 ms of the new one through while it falls.
 - Layers are added without a limit. Leave room, or use the limiter in [live sound](live-sound.md).
-- Make songs with `rakt.music.song`, which checks its data. A `Song` put together by hand without its data still stops the program when it plays, here and in a `rakt.music.Deck`.
+- Make songs with `rakt.music.song`, which checks its data.
 - Music does not step back for speech here, as `rakt.music.next` can.
 - The game may ask between blocks only. It cannot ask for a frame inside a block that was already rendered.
