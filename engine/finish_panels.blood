@@ -1,0 +1,150 @@
+namespace rakt.finish
+
+// Matte and shiny light from a light with a size: a rectangle, a disc or a
+// ball of `rakt.panels`. See docs/shiny-lights.md.
+//
+// A surface throws light from the way l to the eye v where one of its tiny
+// facets lies square to v + l. Squash all heights by the square of the
+// roughness, and the facets that the eye can see fill an even half ball
+// (Dupuy and Benyoub, Sampling visible GGX normals with spherical caps, 2023).
+// Looked at from above it is a flat round picture, and the light covers a patch
+// of it. The shine is that patch, with what each spot of it passes on.
+
+/// The rim of the patch is halved until each piece is at most this long and
+/// this far from straight. The radius of the picture is one.
+const PANEL_LONG:f64 = 0.25
+const PANEL_BENT:f64 = 0.01
+/// Steps from the middle of the patch to its rim.
+const PANEL_STEPS:f64 = 12.0
+/// A point stands for a light when half its size over its distance is at most
+/// both of these, the second times the roughness squared and the cosine of the view.
+const PANEL_FAR:f64 = 1.0/96.0
+const PANEL_FAR_SHINE:f64 = 0.2
+
+/// Light from a light with a size on a prepared finish, towards the eye, for
+/// a lamp of this power: the matte and the shiny part together. `None` for
+/// what `rakt.panels.incoming` and `light` refuse, and for a finish with a coat,
+/// sheen, flakes, brushed metal or transmission. No shadow and no emission.
+pub fn panel(h:Hit,l:rakt.panels.Panel,p:rakt.spatial.Point,power:rakt.spatial.Point) -> Option<rakt.spatial.Point> {
+    let m = h.m
+    if !bounded(power,65504.0) || m.coat != 0.0 || m.sheen != 0.0 || m.flakes != 0.0 || m.anisotropy != 0.0 || m.transmission != 0.0 { return .None }
+    let none = rakt.spatial.v(0.0,0.0,0.0)
+    let sides = [rakt.panels.Side {from:none,bend:none,to:none};9]
+    let count = rakt.panels.outline(l,p,h.n,mut sides) ?? return .None
+    let (to,bright) = rakt.panels.seen(l,p)
+    if count == 0 || bright == 0.0 { return .Some(none) }
+    let k = if panel_far(h,l,to) {
+        rakt.motion.scale(light(h,to,rakt.spatial.v(1.0,1.0,1.0)) ?? return .None,rakt.panels.as_point(l,p,to) ?? return .None)
+    } else {
+        let shine = panel_sum(h,sides[0..count],false)
+        let all = if h.share.diffuse == 0.0 { shine } else { rakt.motion.plus(shine,panel_sum(h,sides[0..count],true)) }
+        rakt.motion.scale(all,bright*h.fraction*m.sample.alpha)
+    }
+    .Some(.{x:panel_lit(k.x)*power.x,y:panel_lit(k.y)*power.y,z:panel_lit(k.z)*power.z})
+}
+/// Next to nothing, rounding can end up below it.
+priv fn panel_lit(k:f64) -> f64 { if k < 0.0 { 0.0 } else { k } }
+priv fn panel_far(h:Hit,l:rakt.panels.Panel,to:rakt.spatial.Point) -> bool {
+    let size = rakt.panels.half(l)
+    let least = std.f64.min(PANEL_FAR,PANEL_FAR_SHINE*h.base.ax*h.nv)
+    size*size <= least*least*rakt.spatial.dot(to,to) && rakt.spatial.dot(to,h.n) >= size
+}
+
+/// The round picture, seen along `top`. Matte light uses the ways to the light
+/// themselves in place of the facets: `v` is zero and `a` is one.
+priv struct PanelView { n:rakt.spatial.Point, v:rakt.spatial.Point, a:f64, long:f64, top:rakt.spatial.Point, x:rakt.spatial.Point, y:rakt.spatial.Point }
+priv fn panel_view(h:Hit,matte:bool) -> PanelView {
+    let a = if matte { 1.0 } else { h.base.ax }
+    // The eye among the squashed facets.
+    let eye = if matte { h.n } else { rakt.motion.plus(rakt.motion.scale(h.v,a),rakt.motion.scale(h.n,(1.0-a)*h.nv)) }
+    let long = std.f64.sqrt(rakt.spatial.dot(eye,eye))
+    let top = rakt.motion.scale(eye,1.0/long)
+    let side = rakt.spatial.cross(if std.f64.abs(top.y) < 0.9 { rakt.spatial.v(0.0,1.0,0.0) } else { rakt.spatial.v(1.0,0.0,0.0) },top)
+    let x = rakt.motion.scale(side,1.0/std.f64.sqrt(rakt.spatial.dot(side,side)))
+    .{n:h.n,v:if matte { rakt.spatial.v(0.0,0.0,0.0) } else { h.v },a:a,long:long,top:top,x:x,y:rakt.spatial.cross(x,top)}
+}
+
+/// The rim of the patch in pieces: the middle and the end of each. A piece
+/// starts where the one before ends. (x, y) is the mean of the middles, which
+/// lies in the patch or close to it.
+const PANEL_MOST:u64 = 160
+priv struct PanelRim { count:u64, x:f64, y:f64, middle:[(f64,f64);160], end:[(f64,f64);160] }
+priv fn panel_rim(w:PanelView,sides:[rakt.panels.Side]) -> PanelRim {
+    let rim = PanelRim {count:0,x:0.0,y:0.0,middle:[(0.0,0.0);160],end:[(0.0,0.0);160]}
+    for s in sides { panel_halve(w,s,0.0,1.0,panel_spot(w,s,0.0),panel_spot(w,s,1.0),mut rim) }
+    for i in 0..rim.count { rim.x += rim.middle[i].0; rim.y += rim.middle[i].1 }
+    rim.x /= rim.count.to_f64()
+    rim.y /= rim.count.to_f64()
+    rim
+}
+/// Twice the slice from (x, y) to a piece, which counts as a parabola.
+priv fn panel_slice(rim:PanelRim,i:u64) -> f64 {
+    let from = rim.end[if i == 0 { rim.count-1 } else { i-1 }]
+    let (fx,fy) = (from.0-rim.x,from.1-rim.y)
+    let (mx,my) = (rim.middle[i].0-rim.x,rim.middle[i].1-rim.y)
+    let (tx,ty) = (rim.end[i].0-rim.x,rim.end[i].1-rim.y)
+    (4.0*(fx*my-fy*mx+mx*ty-my*tx)-(fx*ty-fy*tx))/3.0
+}
+
+/// What the eye gets for a brightness of one, shiny or matte.
+priv fn panel_sum(h:Hit,sides:[rakt.panels.Side],matte:bool) -> rakt.spatial.Point {
+    let w = panel_view(h,matte)
+    let rim = panel_rim(w,sides)
+    let nx = rakt.spatial.dot(w.n,w.x)
+    let ny = rakt.spatial.dot(w.n,w.y)
+    let nz = rakt.spatial.dot(w.n,w.top)
+    let sum = rakt.spatial.v(0.0,0.0,0.0)
+    for i in 0..rim.count {
+        let g = rakt.spatial.v(0.0,0.0,0.0)
+        for k in 0..PANEL_STEPS.to_u64() {
+            // Even steps in s, with 1 - s*s of the way out: they crowd at the rim.
+            let s = (k.to_f64()+0.5)/PANEL_STEPS
+            let t = 1.0-s*s
+            let x = rim.x+t*(rim.middle[i].0-rim.x)
+            let y = rim.y+t*(rim.middle[i].1-rim.y)
+            let height = std.f64.sqrt(std.f64.max(0.0,1.0-x*x-y*y))
+            let up = x*nx+y*ny+height*nz
+            // The height of the light above the surface, there.
+            let z = std.f64.min(1.0,if matte { up } else { 2.0*height*w.long*up/(w.a*w.a*(1.0-up*up)+up*up)-h.nv })
+            if z <= 0.0 { continue }
+            let b = divide(h.m,z)
+            if matte { g.x += s*t*std.f64.min(h.share.diffuse,b.diffuse); continue }
+            // The facets that hide the light.
+            let left = s*t*2.0*z/(z+std.f64.sqrt(w.a*w.a+(1.0-w.a*w.a)*z*z))
+            g.x += left*std.f64.min(h.share.spec.x,b.spec.x)
+            g.y += left*std.f64.min(h.share.spec.y,b.spec.y)
+            g.z += left*std.f64.min(h.share.spec.z,b.spec.z)
+        }
+        sum = rakt.motion.plus(sum,rakt.motion.scale(g,panel_slice(rim,i)))
+    }
+    // All the weights s*t come to this.
+    let steps = 0.25*(PANEL_STEPS+0.5/PANEL_STEPS)
+    if matte { return rakt.motion.scale(h.m.sample.albedo,0.5*sum.x/(3.141592653589793*steps)) }
+    // The whole picture stands for all facets that the eye sees.
+    rakt.motion.scale(sum,w.long/(3.141592653589793*(w.long+h.nv)*steps))
+}
+
+/// Where the place at t on a side of the light lies in the picture.
+priv fn panel_spot(w:PanelView,s:rakt.panels.Side,t:f64) -> (f64,f64) {
+    let l = rakt.motion.plus(rakt.motion.scale(s.from,(1.0-t)*(1.0-t)),rakt.motion.plus(rakt.motion.scale(s.bend,2.0*t*(1.0-t)),rakt.motion.scale(s.to,t*t)))
+    let q = rakt.motion.plus(rakt.motion.scale(w.v,std.f64.sqrt(rakt.spatial.dot(l,l))),l)
+    let r = rakt.motion.plus(q,rakt.motion.scale(w.n,(w.a-1.0)*rakt.spatial.dot(q,w.n)))
+    let k = 1.0/std.f64.sqrt(rakt.spatial.dot(r,r))
+    (rakt.spatial.dot(r,w.x)*k,rakt.spatial.dot(r,w.y)*k)
+}
+priv fn panel_halve(w:PanelView,s:rakt.panels.Side,t0:f64,t1:f64,from:(f64,f64),to:(f64,f64),mut rim:PanelRim) {
+    let t = 0.5*(t0+t1)
+    let m = panel_spot(w,s,t)
+    let (x,y) = (to.0-from.0,to.1-from.1)
+    let (u,v) = (m.0-0.5*(from.0+to.0),m.1-0.5*(from.1+to.1))
+    let done = x*x+y*y <= PANEL_LONG*PANEL_LONG && u*u+v*v <= PANEL_BENT*PANEL_BENT
+    // The rest of the room is kept for the halves that still wait.
+    if done || t1-t0 < 0.000000001 || rim.count >= PANEL_MOST-40 {
+        rim.middle[rim.count] = m
+        rim.end[rim.count] = to
+        rim.count += 1
+        return
+    }
+    panel_halve(w,s,t0,t,from,m,mut rim)
+    panel_halve(w,s,t,t1,m,to,mut rim)
+}
