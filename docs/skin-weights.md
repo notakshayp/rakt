@@ -21,7 +21,7 @@ part.weights = skin.weights.clone()
 
 The result has the layout of `rakt.gltf.Part`, so `rakt.faces.mesh` takes it unchanged. Bones and points must be in the same space.
 
-- **Joints.** `joint` is the number in the skin. Several segments may share one, such as hips with a branch to each leg. A segment without length works as a point. Give the last joint of a chain a segment to its tip: as a point, a head joint loses most of the head to the neck.
+- **Joints.** `joint` is the number in the skin. Several segments may share one, such as hips with a branch to each leg. A segment without length works as a point. Leave out bones that should not move skin, such as a root that runs from the ground into the hips. Give the last joint of a chain a segment to its tip: as a point, a head joint loses most of the head to the neck.
 - **`reach`.** The only setting. A joint has no weight on a point from this many times the distance of the nearest joint. More spreads a bend, less keeps limbs apart.
 
 Each point has at most four joints, strongest first. Weights are multiples of 1/65536, so they add up to exactly one as f32, in any order. Shares under 1/1024 are removed. Equal distances go to the joint that comes first in the bone list. The result depends only on the arguments. There is no grid to line up with, so turning the mesh changes nothing but rounding.
@@ -33,9 +33,9 @@ Each point has at most four joints, strongest first. Weights are multiples of 1/
 3. Distances spread from there along the edges of the mesh with Dijkstra's search. That gives the shortest way for joints that a point does not see.
 4. The five nearest joints share the weight by the square of a line that falls from one at the nearest distance to zero at `reach` times that. The share of the fifth is taken from all, so that joints can trade places without a jump.
 
-Holes need no repair, because no step has to know what is inside. The mesh may be inside out as a whole.
+Holes need no repair, because no step has to know what is inside. The mesh may be inside out as a whole, unless it is only a garment with a lining.
 
-Clothes with a thickness are a special case. A garment with a lining goes around the bones from outside, so its outer layer cannot see them. A piece counts as a garment when about as much of it faces its bones as faces away, on all sides. Lines from such a piece may pass its lining once.
+Clothes with a thickness are a special case. A garment with a lining goes around the bones from outside, so its outer layer cannot see them. A piece counts as a garment when about as much of it faces its bones as faces away, on all sides, and at most a quarter of its points see their nearest bone from behind. Lines from such a piece may pass its lining once. A helmet, a bracelet or a belt counts as one too, so it bends.
 
 Measuring distance through the inside is the idea of O. Dionne and M. de Lasa, *Geodesic Voxel Binding for Production Character Meshes*, SCA 2013, pages 173–180, [doi:10.1145/2485895.2485919](https://doi.org/10.1145/2485895.2485919). This is a different method without voxels. Lines are tested against triangles as in Möller and Trumbore, *Fast, Minimum Storage Ray/Triangle Intersection*, 1997, and walk a grid as in Amanatides and Woo, *A Fast Voxel Traversal Algorithm*, 1987. That grid only makes the search faster and does not change the result.
 
@@ -55,7 +55,7 @@ These were chosen before the first measurement of the first version and have not
 
 | Target | Limit | Measured | |
 | --- | --- | --- | --- |
-| Time for 100,000 points and seven joints, one thread, release build | 5 s | 1.3 to 1.8 s for 109,312 points | Met |
+| Time for 100,000 points and seven joints, one thread, release build | 5 s | 1.3 to 1.9 s for 109,312 points | Met |
 | Longest stretch of any edge over the 20 test poses, posed length over rest length | 3.0 | 2.79 at most | Met |
 | Weight of one leg's joints on any point of the other leg below the crotch | 0.01 | 0.045 below, 0.072 at most | **Missed** |
 
@@ -107,13 +107,15 @@ Garments cut from the body, moved out and given a lining, on the same poses. The
 | --- | ---: | ---: | ---: | ---: |
 | Trousers without a lining | 2.4 | 44 mm | 8.1 | 143 mm |
 | Trousers, 3 mm thick | 2.6 | 66 mm | 15.7 | 197 mm |
-| The same with holes | 8.3 | 332 mm | 15.7 | 197 mm |
+| The same on a body with holes | 2.6 | 66 mm | 15.7 | 197 mm |
 | Shirt, 5 mm thick | 1.8 | 26 mm | 2.0 | 25 mm |
 | Coat, 15 mm thick | 1.8 | 52 mm | 2.0 | 51 mm |
 | Shoes, 5 mm thick | 1.0 | 9 mm | 15.2 | 130 mm |
 | Trousers, 20 mm padding, legs run into each other | 19.2 | 1089 mm | 14.4 | 427 mm |
 | Open dress | 5.8 | | 3.6 | |
 | Open cape | 3.6 | | 1.0 | |
+
+The figures for the thick trousers are the same with the hem at ten heights from 0.08 to 0.45 m.
 
 So clothes that follow the limbs do better with lines of sight. A dress or a cape that hangs free did better with cells.
 
