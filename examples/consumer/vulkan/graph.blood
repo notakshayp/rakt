@@ -1,0 +1,135 @@
+namespace vulkan
+
+/// One opaque BGRA8 + reversed Depth32 pipeline across all extents and
+/// groups. Device addresses are bound here and never enter the game.
+pub struct GraphPipeline { device:u64, pipeline:u64 }
+
+pub fn graph_pipeline(d:Device,mut p:Pen,folder:str) -> Result<GraphPipeline,Fault>
+        needs { Heap,Vk,std.sys.Process,std.sys.Fs } {
+    if d.lost || p.spilled || p.size < 65536 { return .Err(.{call:"graph device",code:-1}) }
+    let pair = rakt.graph.draw_stages(.Glsl)
+    let a = compile(pair.vertex,"vert","$folder/indexed-v") ?? return .Err(.{call:"graph vertex",code:-1})
+    let b = compile(pair.fragment,"frag","$folder/indexed-f") ?? return .Err(.{call:"graph fragment",code:-1})
+    let v = match shader(d,mut p,a.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer drop_shader(d,v)
+    let f = match shader(d,mut p,b.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer drop_shader(d,f)
+    let q = match graphics(d,mut p,v,f,[44]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    .Ok(.{device:d.handle,pipeline:q})
+}
+
+pub fn drop_graph(d:Device,move q:GraphPipeline) needs { Vk } {
+    if q.device == d.handle { drop_pipeline(d,q.pipeline) }
+}
+
+/// Only report paths implemented by this executor. Device creation
+/// requires dynamic rendering. Both split and fused groups use it.
+pub fn graph_capabilities(d:Device) -> rakt.graph.Capabilities {
+    .{backend:.Vulkan,fusion:!d.lost && d.version >= 4206592}
+}
+
+pub struct GraphCapture {
+    pub frame:rakt.graph.Frame
+    pub groups:u64
+    pub draws:u64
+    pub triangles:u64
+    pub upload_bytes:u64
+    pub payload_bytes:u64
+    pub allocation_bytes:u64
+    pub device_ns:u64
+}
+
+priv fn upload_span(b:Buffer,offset:u64,data:[u8]) -> bool needs { Heap } {
+    if offset > b.size || data.len() > b.size-offset { return false }
+    Heap.write(b.at+offset,data)
+    true
+}
+
+// First five vectors match the graph camera record in the Metal adapter.
+// Positions and packed RGB stay untouched. Only addresses change per draw.
+priv fn graph_words(l:rakt.spatial.Projection,base:u64,s:rakt.graph.Span) -> Words {
+    let w = words()
+    let cam = l.camera
+    let near = std.f64.max(0.001,cam.near_m)
+    let lens = rakt.spatial.v(0.0,0.0,90.0*l.width.to_f64()/l.height.to_f64())
+    for v in [(cam.eye,0.0f64),(l.side,cam.focal_px),(l.up,1.0),(l.forward,near),(lens,0.0)] {
+        for n in [v.0.x,v.0.y,v.0.z,v.1] { add_float(mut w,n) }
+    }
+    add_address(mut w,base+s.vertices)
+    add_address(mut w,base+s.indices)
+    w
+}
+
+/// Submit one command buffer and synchronously read every linear RGB code.
+/// The pipeline survives. All other native storage belongs to this capture.
+pub fn capture_graph(mut d:Device,mut p:Pen,q:GraphPipeline,g:rakt.graph.Graph,
+        layers:[rakt.graph.Layer],camera:rakt.spatial.Camera,optimize:bool)
+        -> Result<GraphCapture,Fault> needs { Heap,Vk,std.sys.Clock } {
+    if d.lost || d.handle != q.device || p.spilled || p.size < 65536 {
+        return .Err(.{call:"graph device",code:-1})
+    }
+    let plan = match rakt.graph.raster_plan(g,layers,camera,graph_capabilities(d),optimize) {
+        .Ok(x) => x, .Err(e) => { return .Err(.{call:move e,code:-1}) }
+    }
+    let w = plan.lens.width
+    let h = plan.lens.height
+    let start = d.allocated
+    let mesh = match buffer(mut d,mut p,plan.bytes) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer drop_buffer(d,move mesh)
+    if mesh.address == 0 || mesh.address%16 != 0 || mesh.address > u64.MAX-plan.bytes {
+        return .Err(.{call:"graph alignment",code:-1})
+    }
+    for i in 0..layers.len() {
+        let s = plan.spans[i]
+        let m = layers[i].data
+        if !upload_span(mesh,s.vertices,m.vertices.view_of()) || !upload_span(mesh,s.indices,m.indices.view_of()) {
+            return .Err(.{call:"graph span",code:-1})
+        }
+    }
+    let read = match buffer(mut d,mut p,w*h*4) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer drop_buffer(d,move read)
+    let color = match image(mut d,mut p,w,h,44) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer drop_image(d,color)
+    let depth = match image(mut d,mut p,w,h,126) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer drop_image(d,depth)
+    let colors:Vec<Image> = [color]
+    let times = Vec.with_capacity<rakt.graph.Stamp>(layers.len())
+    let groups = 0u64
+    let triangles = 0u64
+    if begin(d,mut p) is .Err(e) { return .Err(move e) }
+    for step in plan.schedule.steps {
+        let t = std.sys.Clock.now()
+        // Vulkan has already copied all previous command arguments.
+        clear(mut p)
+        if step.group == groups {
+            if groups > 0 { done_drawing(d) }
+            groups += 1
+            group_into(d,mut p,mut colors,mut depth,[[0.0,0.0,0.0,1.0]],groups > 1,groups == plan.schedule.groups)
+        }
+        let s = plan.spans[step.source]
+        let args = graph_words(plan.lens,mesh.address,s)
+        if !draw(d,mut p,q.pipeline,args,s.count,1) {
+            done_drawing(d)
+            return .Err(.{call:"graph draw",code:-1})
+        }
+        triangles += s.count/3
+        times.push(.{id:step.id,start_ns:t,end_ns:std.sys.Clock.now()})
+    }
+    done_drawing(d)
+    if !copy_out(d,mut p,mut colors[0],read) { return .Err(.{call:"graph readback",code:-1}) }
+    let ns = match finish(mut d,mut p) {
+        .Ok(x) => x,
+        .Err(e) => {
+            // A fence timeout may still leave references in the queue.
+            let _ = Vk.wait_idle(d.handle)
+            return .Err(move e)
+        }
+    }
+    let pixels = Vec.with_capacity<u32>(w*h)
+    for i in 0..w*h { pixels.push(get32(read,i)&0xffffff) }
+    let frame = rakt.graph.Frame {width:w,height:h,pixels:move pixels,
+        trace:.{schedule:move plan.schedule,timestamps:move times}}
+    .Ok(.{frame:move frame,groups:groups,draws:layers.len(),triangles:triangles,
+          upload_bytes:plan.bytes,payload_bytes:plan.bytes+w*h*12,
+          allocation_bytes:d.allocated-start,device_ns:ns})
+}

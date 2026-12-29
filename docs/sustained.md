@@ -6,7 +6,18 @@ This trial measures a foreground 720p Metal window running [Prism](../examples/c
 
 Use Blood 0.0.19, a graphical session and one dedicated machine. Close other workloads and keep power, display settings and focus steady. Run only one timed scene on the machine. From a committed checkout, use `blood run rakt.bench -- --sustain` for automatic launch or `blood run rakt.bench -- --sustain-desktop` to open the signed Journey bundle when prompted. Allow at least six minutes. The launch deadline is 20 minutes. Escape cancels the game.
 
-This mode exports a clean copy and runs only the profile. Normal CI exercises the analysis tests and marks device execution skipped. A mismatched machine rejects an explicit request. An exclusive directory under `out/benchmarks` prevents two copies of this trial in the same checkout. That lock cannot detect another worktree or unrelated applications. If interrupted, confirm the app and benchmark have ended before removing a stale empty `presentation.lock` directory.
+This mode exports a clean copy and runs only the profile. Normal CI exercises the analysis tests and marks device execution skipped. A mismatched machine rejects an explicit request. Before building Journey, the runner acquires an exclusive directory in the macOS user's system temporary directory. Both launch modes share it across checkouts. Coordinate other applications and accounts separately.
+
+If the launch returns without a terminal Journey receipt, the check fails and keeps the shared lock. It publishes a failure row without copying the manifest or survey. This covers the launch deadline, a missing receipt and an `in_progress` receipt. A terminal Journey failure releases the lock. Confirm both Journey and the benchmark have exited before removing a stale lock. Run this cleanup in the same macOS account as the benchmark.
+
+```sh
+lock_dir=$(/usr/bin/getconf DARWIN_USER_TEMP_DIR) &&
+  rmdir "${lock_dir:?}/rakt-sustained-presentation.lock"
+```
+
+Run `blood test --engine native --release -k 'sustained profile shares its lock between checkouts'` to verify contention without opening a window. The test creates two separate working directories, acquires from the first, rejects an acquisition from the second, then releases and retries successfully. On macOS it also resolves the actual lock location from both directories and checks that it is the same. The former checkout-relative lock allowed both attempts. [Issue #76](https://github.com/notakshayp/rakt/issues/76)
+
+Run `blood test --engine native --release --show-output -k 'sustained profile retains its lock without terminal receipt'` to exercise the production result handler with test receipts and actual lock operations. On an unknown result, expect `acquired=true competing=false manifest=false survey=false`. A terminal failure then releases the lock and prints `terminal_failure_retry=true`. The previous completion path admitted the competing checkout and published the partial files. Foreground timing still requires the M5 trial.
 
 ## Protocol
 
