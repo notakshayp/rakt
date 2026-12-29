@@ -52,12 +52,14 @@ It writes twelve captures and the sheet above to `huecheck-results`.
 
 | Compared with | Result |
 | --- | --- |
-| DaltonLens-Python 0.1.5, `Simulator_Brettel1997` | 375 of 375 colors equal |
-| colour-science 0.4.6, `delta_E_CIE2000` | 125 distances within 0.00001 |
+| DaltonLens-Python 0.1.5, `Simulator_Brettel1997` | 125 colors in three views, all equal |
+| colour-science 0.4.6, `delta_E_CIE2000` | 125 pairs within 0.00001 |
 
-| Smallest distance | Protanopia | Deuteranopia | Tritanopia |
+| Smallest distance between two signals | Protanopia | Deuteranopia | Tritanopia |
 | --- | ---: | ---: | ---: |
 | Ordinary colors, as seen | 8.8 | 8.9 | 10.9 |
-| Suggested set for that kind, as seen | 35.6 | 35.7 | 30.6 |
+| Suggested set for that kind, as seen | 32.6 | 27.4 | 26.5 |
 
-The [reference values](../examples/consumer/huecheck/reference.json) came from a script outside this repository. DaltonLens shortens channel values when it writes a picture, so its linear result was rounded to the nearest value instead.
+The suggested sets were also checked on six dark backgrounds, from black to dark brown. Against `0x1b222c`, every suggested color has a contrast of at least 3 in all four views. The lowest is 3.1, for danger as seen with protanopia. The deuteranopia and tritanopia sets have a smaller distance than darker reds would give, in exchange for a warning color that stays visible. On another background, run `check` with it.
+
+The colors are every mix of the channel values 0, 64, 128, 192 and 255, with blue changing fastest. Color `i` is compared with color `(i*36+11)%125`. The [reference values](../examples/consumer/huecheck/reference.json) came from a script outside this repository. DaltonLens shortens channel values when it writes a picture, so its linear result was rounded to the nearest value instead. Its sRGB matrix has fewer digits than the engine's. Over all 16,777,216 colors that moves a result by one level in up to 6,175 colors a kind, none of them in this grid.
