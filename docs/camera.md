@@ -255,3 +255,13 @@ Run `blood run prism.camera_group --release | jq '.translations'` with Blood 0.0
 | 16,777,216 | No fit | 1.1000000014901161 m |
 
 Both translated poses still refuse a 1.1 m budget or a 3.7 m far plane because the next representable retreat would cross the bound. The control fixture exits 1 and the revised fixture exits 0. All 120 earlier CPU replay poses match, and both tick-60 PNGs still match the committed captures byte for byte. [Issue #295](https://github.com/notakshayp/rakt/issues/295)
+
+### Check the translation report
+
+From the repository root with Blood 0.0.19, run the same report validation used by the shared **Group camera framing** benchmark.
+
+```sh
+blood test --engine native --release --show-output -k 'group camera benchmark rejects stale translation evidence'
+```
+
+The complete report passes. Reports with an absent or empty translation list, three zero origins, a missing refusal flag, or a pullback outside the tolerance must fail. Each control retains the successful route and rounded-eye measurements. The shared benchmark at [3641c98](https://github.com/notakshayp/rakt/commit/3641c9836e4a3e13983a0cc65558d481250fb9d4) accepted these controls because it never inspected the translations. In an exported SDK, `blood test --engine native --release -k 'group camera demo requires all translated poses and refusal controls'` checks the same guards on the demo's typed measurements.
