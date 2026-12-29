@@ -130,19 +130,58 @@ priv fn shade_valid(d:std.json.Value) -> bool {
     true
 }
 
+priv fn contact_budget_ok(q:std.json.Value) -> bool {
+    let rows = obj(q,"rows")
+    if !yes(q,"ok") || rows.len() != 3 || obj(q,"software").as_bool() is .None ||
+       rakt.host.string(q,"device").is_empty() { return false }
+    let modes = [(2u64,6u64),(0,6),(2,0)]
+    for i in 0u64..3 {
+        let row = rows.at(i) ?? return false
+        let (cuts,steps) = modes[i]
+        if rakt.host.number(row,"cuts") != cuts || rakt.host.number(row,"steps") != steps ||
+           num(row,"pixels") != 57600 || rakt.host.number(row,"nonfinite") != 0 ||
+           num(row,"calls") != 1 || num(row,"bytes") < 1152064 || num(row,"bytes") > 2*1048576 { return false }
+        let mean = obj(row,"mean").as_f64() ?? return false
+        let worst = obj(row,"worst").as_f64() ?? return false
+        let different = rakt.host.number(row,"different")
+        if i == 0 {
+            if num(row,"cpu_dark") == 0 || num(row,"device_dark") == 0 || different > 10 ||
+               !(mean >= 0.0 && mean < 0.0001 && worst >= mean && worst < 0.25) { return false }
+        } else if rakt.host.number(row,"cpu_dark") != 0 || rakt.host.number(row,"device_dark") != 0 ||
+                  different != 0 || mean != 0.0 || worst != 0.0 { return false }
+    }
+    true
+}
+
+priv fn contact_budget_check(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let name = "Contact shadow budgets on Vulkan"
+    let missing = vulkan_require(false)
+    if !missing.is_empty() { vulkan_skip(mut r,name,missing); return }
+    let raw = hear(consumer,"blood",["run","shadecheck.main","--release","--","contact-budget"])
+    let q = parse(raw.line)
+    vulkan_rows(mut r,name,raw.there && raw.clean && contact_budget_ok(q),
+        "57,600 gallery pixels · enabled control and two disabled budgets match the CPU · one dispatch per budget",q)
+}
+
 priv fn stationary_fog_check(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
     let name = "Stationary fog on Vulkan"
     let missing = vulkan_require(false)
     if !missing.is_empty() { vulkan_skip(mut r,name,missing); return }
-    let fog_run = hear(consumer,"blood",["run","shadecheck.main","--release","--","fog-still"])
+    let fog_run = hear(consumer,"blood",["run","shadecheck.main","--release","--","fog-origin"])
     let fog_data = parse(fog_run.line)
     let frames = obj(fog_data,"rows")
-    let still_ok = yes(fog_data,"ok") && num(fog_data,"boxes") == 512 && frames.len() == 2 &&
+    let still_ok = yes(fog_data,"ok") && num(fog_data,"boxes") == 512 && frames.len() == 6 &&
         obj(fog_data,"software").as_bool() is .Some(_) && !rakt.host.string(fog_data,"device").is_empty()
-    for i in 0u64..2 {
+    let origins = [0.0f64,16777216.0,-16777216.0]
+    for i in 0u64..6 {
         let q = frames.at(i) ?? .Null
-        if num(q,"frame") != i+1 || rakt.host.number(q,"different") != 0 || num(q,"calls") != 2 ||
-            num(q,"bytes") == 0 || num(q,"bytes") > 65536 || amount(q,"cpu_thick") != (if i == 0 { 0.4 } else { 0.0 }) {
+        let tick = i%2
+        let expected = if tick == 0 { 0.4 } else { 0.0 }
+        if (obj(q,"origin").as_f64() ?? -1.0) != origins[i/2] || num(q,"frame") != tick+1 ||
+            rakt.host.number(q,"different") != 0 || num(q,"calls") != 2 || num(q,"bytes") == 0 ||
+            num(q,"bytes") > 65536 || amount(q,"cpu_thick") != expected ||
+            std.f64.abs((obj(q,"device_thick").as_f64() ?? -1.0)-expected) > 0.00001 ||
+            (obj(q,"cpu_puffs").as_u64() ?? 2) != 1-tick || (obj(q,"device_puffs").as_u64() ?? 2) != 1-tick {
             still_ok = false
         }
         for key in ["light_error","sums_error"] {
@@ -151,7 +190,7 @@ priv fn stationary_fog_check(mut r:Run,consumer:str) needs { std.sys.Process,std
         }
     }
     vulkan_rows(mut r,name,fog_run.there && fog_run.clean && still_ok,
-        "512 centred cells with a small puff, then clear air · both frames match the CPU without history",fog_data)
+        "512 centred cells with a small puff, then clear air · all six frames match the CPU at zero and both distant origins",fog_data)
 }
 
 priv fn mirror_history_ok(q:std.json.Value) -> bool {
@@ -260,6 +299,7 @@ priv fn shade_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Std
         }
         checked(mut r,name,good,"${kernels.len()} calculations written once · ${if mac { "Metal compiles" } else { "GLSL and HLSL compile" }}")
     }
+    contact_budget_check(mut r,consumer)
     stationary_fog_check(mut r,consumer)
     mirror_history_check(mut r,consumer)
     probe_origins_check(mut r,consumer)
@@ -287,4 +327,16 @@ test "a packed history must keep the new edge and each motion word" {
     assert !history_ok(parse("${start}\"bytes\":4161228,\"motion\":1,\"wrong_motion\":105}"),2)
     assert !history_ok(parse("${start}\"bytes\":4161228,\"motion\":0,\"wrong_motion\":0}"),2)
     assert !history_ok(parse("${start}\"bytes\":4161228,\"wrong_motion\":105}"),2)
+}
+
+test "disabled contact shadow budgets require exactly open pixels" {
+    let active = r#"{"cuts":2,"steps":6,"pixels":57600,"cpu_dark":15000,"device_dark":15000,"different":0,"nonfinite":0,"mean":0.00002,"worst":0.003,"calls":1,"bytes":1152064}"#
+    let off = r#""pixels":57600,"cpu_dark":0,"device_dark":0,"different":0,"nonfinite":0,"mean":0,"worst":0,"calls":1,"bytes":1152064"#
+    let prefix = r#"{"ok":true,"device":"llvmpipe","software":true,"rows":["#
+    let end = "{\"cuts\":2,\"steps\":0,$off}]}"
+    let valid = "$prefix$active,{\"cuts\":0,\"steps\":6,$off},$end"
+    assert contact_budget_ok(parse(valid))
+    let dark = r#"{"cuts":0,"steps":6,"pixels":57600,"cpu_dark":0,"device_dark":57600,"different":57600,"nonfinite":0,"mean":1,"worst":1,"calls":1,"bytes":1152064}"#
+    assert !contact_budget_ok(parse("$prefix$active,$dark,$end"))
+    assert !contact_budget_ok(parse("$prefix$active,$end"))
 }

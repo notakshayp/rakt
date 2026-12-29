@@ -377,6 +377,69 @@ The first command uses the earlier packing path and exits 1. The second exits 0.
 
 Frame 2 was clear on both sides with centred packing. The check used two dispatches and at most 39,972 bytes of buffer payload per frame. Both commands ran with Vulkan validation on llvmpipe (Mesa 25.0.7, LLVM 19.1.7) with empty stderr. This verifies software Vulkan parity for part of [#209](https://github.com/notakshayp/rakt/issues/209).
 
+### Fog puffs at large world origins
+
+In the exported consumer, keep the same camera-relative puff and clear frame
+at world X = 0 and ±16,777,216 metres.
+
+```sh
+status=0
+blood run shadecheck.main --release -- fog-origin absolute || status=$?
+test "$status" -eq 1
+blood run shadecheck.main --release -- fog-origin
+```
+
+The first command uses the absolute coordinates packed by
+[31dec785](https://github.com/notakshayp/rakt/commit/31dec7859b52fd7c34a8e89ec6c754187b8aad9b).
+The second subtracts the camera position in Blood before packing single
+precision inputs. Both run the same shader and compare all 512 cells and
+their ray sums with the CPU reference. On llvmpipe (LLVM 19.1.7), Vulkan
+validation produced no stderr in either run.
+
+| Puff frame | CPU fogged cells | Device cells before → after | Fields off by more than 0.00001 before → after | Largest ray-sum error before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 0 m | 1 | 1 → 1 | 0 → 0 | 6.09 × 10⁻⁹ → 6.09 × 10⁻⁹ |
+| +16,777,216 m | 1 | 4 → 1 | 12 → 0 | 0.612749 → 6.09 × 10⁻⁹ |
+| −16,777,216 m | 1 | 4 → 1 | 12 → 0 | 0.612749 → 6.09 × 10⁻⁹ |
+
+The clear frames had zero fogged cells and exact ray sums in both runs.
+Each frame used two dispatches and at most 39,972 buffer bytes. This is a
+software Vulkan correctness check for
+[#209](https://github.com/notakshayp/rakt/issues/209).
+
+For a new upload, use `fog_frame_numbers_from`, `puff_rows_from`,
+`lamp_rows_from` and `sun_rows_from` with the same origin, typically the
+current eye. The frame numbers move the previous eye and the ground height
+into that coordinate system. The two frame buffers still store only light
+and thickness. The existing functions without `_from` keep absolute
+coordinates.
+
+### Disable contact shadows
+
+Use Blood 0.0.19, the [standalone SDK export](metal-consumer.md#check-assets-before-opening-metal) and the [Linux Vulkan tools](linux-vulkan.md#what-you-need). From the exported consumer run:
+
+```sh
+blood run shadecheck.main --release -- contact-budget --pictures
+```
+
+The probe renders one gallery pose and sends its 320 × 180 depth and normals to the shared contact-shadow calculation. The CPU reference considers every pixel fully open when either budget is zero. The probe fills the result buffer with a sentinel before each dispatch so stale output cannot count as a pass.
+
+For the baseline, copy only `shadecheck/main.blood` and `shadecheck/contact_budget.blood` into an export of [2a977e1](https://github.com/notakshayp/rakt/commit/2a977e18e24b57068b761bcf03a4ba90fcf9bd6e). Leave its engine sources in place and run the same command. On Linux x86-64 with llvmpipe (LLVM 19.1.7), the old run exited 1 and the updated run exited 0. Both validation streams were clean.
+
+| Budget | CPU/GPU differences before | After | Worst absolute error before | After |
+| --- | ---: | ---: | ---: | ---: |
+| 2 cuts, 6 steps | 0 | 0 | 0.00252641 | 0.00252641 |
+| 0 cuts, 6 steps | 57,600 | 0 | 1.0 | 0 |
+| 2 cuts, 0 steps | 24,209 | 0 | 0.0000396967 | 0 |
+
+The enabled row counts differences above 0.01. Both disabled rows require exact agreement. Each budget took one dispatch and 1,152,064 buffer bytes before and after the change. The enabled mask was byte-identical.
+
+| Enabled control | Zero cuts before | Zero cuts after |
+| --- | --- | --- |
+| ![Contact shadow mask with two cuts and six steps](evidence/contact-budget-enabled.png) | ![Black mask with zero cuts before the fix](evidence/contact-budget-before.png) | ![Fully open white mask with zero cuts after the fix](evidence/contact-budget-after.png) |
+
+These are actual software Vulkan diagnostic masks saved under `prism-results/shade`. White means fully open. The shared **Contact shadow budgets on Vulkan** row verifies the three budgets without writing pictures. [#209](https://github.com/notakshayp/rakt/issues/209) tracks the remaining shader checks. Foreground Metal capture and timing remain open.
+
 ## Limits
 
 - Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling, lamps with their shadows and decals are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
