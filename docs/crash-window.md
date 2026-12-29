@@ -186,4 +186,26 @@ supervised exit=139
 
 The supervisor recognizes the operating-system signal. A normal child exit with code 139 cannot publish a capture. As with the abort case, the save contains the typed replay window, with no worker stderr or stack addresses.
 
-The `--terminate` control sends SIGTERM after the same route. It returns exit 3 with `gate_worker_io` and leaves the store empty. The shared Gate trap capture check runs the bounds trap, abort, segmentation signal and termination cases. Live games, other exit causes, general event logs and physical disk failures still need verification. A trap or fatal signal before the first completed step has no replay to save.
+### Capture a Gate worker watchdog expiry
+
+For [#219](https://github.com/notakshayp/rakt/issues/219), run the same fixture with `--watchdog`. The worker sends 140 completed receipts, then waits past the production supervisor's ten-second deadline. Copy only the updated `bench/crash_store.blood` into a checkout of [c60e58f](https://github.com/notakshayp/rakt/commit/c60e58f11f320643640ba5f6904905cb8a10e0aa) and use the same builds to reproduce the baseline.
+
+```sh
+dir=$(mktemp -d out/gate-watchdog.XXXXXX)
+status=0
+./out/gate-trap-probe "$dir/store" --watchdog || status=$?
+printf 'supervised exit=%s\n' "$status"
+./rakt crash-window recover "$dir/store"
+```
+
+On Linux x86-64 with Blood 0.0.19, the baseline returned `gate_worker_io` with exit 3 and recovery returned `empty`. The current build preserves exit 3 and the bounded receipt window.
+
+```text
+{"ok":false,"error":"worker_timeout","tick":140,"crash_capture":{"ok":true,"generation":1}}
+supervised exit=3
+{"ok":true,"generation":1,"recovery":null,"checkpoint_tick":20,"verified_inputs":120,"state":{"tick":140,"x":72,"opened_at":30}}
+```
+
+The supervisor reads the receipt pipe during the run. Reads and reaping share the original deadline. The supervisor stops the worker before it publishes a capture from the validated prefix. The protocol still rejects truncated, malformed and oversized receipt data. The local store contains only the typed Gate replay window.
+
+The `--terminate` control sends SIGTERM after the same route. It returns exit 3 with `gate_worker_io` and leaves the store empty. The shared Gate trap capture check covers the bounds trap, abort, segmentation signal, watchdog and termination cases. Live games, other exit causes, general event logs and physical disk failures still need verification. A worker that stops before the first completed step has no replay to save.
