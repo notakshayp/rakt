@@ -128,6 +128,29 @@ layout are unchanged. The check covers software Vulkan correctness for
 [#209](https://github.com/notakshayp/rakt/issues/209). Physical GPU timing is
 outside this test.
 
+### Check boxed reflection cleanup on a failed pass
+
+In the exported SDK, enable Vulkan validation and run with Blood 0.0.19.
+
+```sh
+VK_LAYER_DUPLICATE_MESSAGE_LIMIT=100 blood run shadecheck.main --release -- probe-origin-cleanup
+```
+
+The fixture refuses the sixth buffer, then tries a zero-count dispatch after
+all six buffers are present. Require both refusal flags and no Vulkan
+validation messages on either stream. The shared benchmark checks both
+streams even when the fixture exits zero.
+
+For the control on [27a3c49](https://github.com/notakshayp/rakt/commit/27a3c49ffd703affcb024bf8ba4f1d99a56ffe8a),
+copy the revised `shadecheck/main.blood` and `shadecheck/probe_origin.blood`
+into an exported SDK. Move only the deferred buffer release back to the
+successful end of `probe_origin_row`. On validation-enabled llvmpipe
+(LLVM 19.1.7), five buffers and their memory allocations survived the
+allocation refusal. Six more buffers and allocations survived the dispatch
+refusal. There were 22 live-object reports before the fix and zero after it.
+The normal `probe-origin` report is byte-identical across all three origins.
+This is a software Vulkan check for [#209](https://github.com/notakshayp/rakt/issues/209).
+
 ### Reflection history at a large origin
 
 Run the focused check in the exported consumer with Blood 0.0.19.
