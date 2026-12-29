@@ -170,7 +170,7 @@ priv fn gate_timeout_capture_check(mut r:Run,root:str) needs { std.sys.Fs,std.sy
 
 /// Standalone trap fixture. The worker has no filesystem service and keeps
 /// its only output to the Gate receipt pipe.
-priv fn trap_after_gate_route(args:Vec<str>,signal:i32,stall:bool) -> u8 needs { std.sys.Stdio,std.sys.Process,std.sys.Clock } {
+priv fn trap_after_gate_route(args:Vec<str>,signal:i32,stall:bool,normal_exit:u8) -> u8 needs { std.sys.Stdio,std.sys.Process,std.sys.Clock } {
     if !rakt.host.start_gate_receipts() { return 3 }
     let gate = rakt.courtyard.Scene {}
     for tick in 1u64..142 {
@@ -182,6 +182,7 @@ priv fn trap_after_gate_route(args:Vec<str>,signal:i32,stall:bool) -> u8 needs {
                 std.sys.Process.kill(std.sys.Process.pid().to_u64(),signal) ?? return 3
                 return 3
             }
+            if normal_exit != 0 { return normal_exit }
             let marker:Vec<u8> = [0]
             return marker[args.len()]
         }
@@ -195,11 +196,15 @@ pub fn gate_trap_probe() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio,std.
     provide { std.sys.SystemEnv,std.sys.SystemFs,std.sys.SystemStdio,std.sys.SystemProcess,std.sys.Clock.Live } {
         let args = std.os.args()
         let mode = args.get(1) ?? ""
-        if args.is_empty() || args.len() > 2 || (args.len() == 2 && mode != "--abort" && mode != "--segv" && mode != "--terminate" && mode != "--watchdog") { return 2 }
+        let fatal = mode == "--abort" || mode == "--fpe" || mode == "--segv"
+        let normal = mode == "--exit-136"
+        if args.is_empty() || args.len() > 2 || (args.len() == 2 && !fatal && !normal &&
+            mode != "--terminate" && mode != "--watchdog") { return 2 }
         // The production supervisor launches this same executable in worker mode.
-        if args[0] == "__gate-worker" && args.len() == 1 { return trap_after_gate_route(args,0,true) }
-        let signal:i32 = if mode == "--abort" { 6 } else if mode == "--segv" { 11 } else if mode == "--terminate" { 15 } else { 0 }
-        if args[0] == "--worker" { return trap_after_gate_route(args,signal,false) }
+        if args[0] == "__gate-worker" && args.len() == 1 { return trap_after_gate_route(args,0,true,0) }
+        let signal:i32 = if mode == "--abort" { 6 } else if mode == "--fpe" { 8 }
+            else if mode == "--segv" { 11 } else if mode == "--terminate" { 15 } else { 0 }
+        if args[0] == "--worker" { return trap_after_gate_route(args,signal,false,if normal { 136 } else { 0 }) }
         if mode == "--watchdog" {
             let result = rakt.host.supervise_gate(args[0],false)
             std.sys.Stdio.write_out("${result.report}\n") ?? return 3
@@ -208,11 +213,11 @@ pub fn gate_trap_probe() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio,std.
         let program = std.sys.Process.self_path() ?? return 3
         let command = std.sys.Command {program:program.clone(),args:["--worker"],cwd:".",
             stdout:.Capture,stderr:.Inherit,timeout_ns:10000000000}
-        if mode == "--abort" || mode == "--segv" {
+        if fatal {
             // This fixture needs only the receipt pipe. Suppress OS core files.
             command.program = "/bin/sh"
             command.args = ["-c",r#"ulimit -c 0 && exec "$@""#,"gate-worker",program,"--worker",mode.clone()]
-        } else if mode == "--terminate" { command.args.push(mode.clone()) }
+        } else if mode == "--terminate" || normal { command.args.push(mode.clone()) }
         let out = std.sys.run_bytes(command,65536) ?? return 3
         let result = rakt.host.finish_gate_worker(args[0],out,false)
         std.sys.Stdio.write_out("${result.report}\n") ?? return 3
@@ -239,6 +244,13 @@ priv fn gate_trap_capture_check(mut r:Run,root:str) needs { std.sys.Fs,std.sys.P
     let segv_folder = "out/gate-segv-store"
     let faulted = parse(expect(root,program,[segv_folder.clone(),"--segv"],139) ?? "")
     let fault_replay = parse(output(root,"./rakt",["crash-window","recover",segv_folder]) ?? "")
+    let fpe_folder = "out/gate-fpe-store"
+    let arithmetic = parse(expect(root,program,[fpe_folder.clone(),"--fpe"],136) ?? "")
+    let arithmetic_replay = parse(output(root,"./rakt",["crash-window","recover",fpe_folder]) ?? "")
+    let ordinary_folder = "out/gate-ordinary-136-store"
+    let ordinary = parse(expect(root,program,[ordinary_folder.clone(),"--exit-136"],3) ?? "")
+    let plain_exit = obj(ordinary,"error").as_str() == .Some("gate_worker_io") &&
+        obj(ordinary,"crash_capture").is_null() && !(std.sys.Fs.exists("$root/$ordinary_folder") ?? true)
     let watchdog_folder = "out/gate-watchdog-store"
     let timed = parse(expect(root,program,[watchdog_folder.clone(),"--watchdog"],3) ?? "")
     let timed_replay = parse(output(root,"./rakt",["crash-window","recover",watchdog_folder]) ?? "")
@@ -249,6 +261,7 @@ priv fn gate_trap_capture_check(mut r:Run,root:str) needs { std.sys.Fs,std.sys.P
     let saved = obj(captured,"crash_capture")
     let abort_saved = obj(aborted,"crash_capture")
     let fault_saved = obj(faulted,"crash_capture")
+    let arithmetic_saved = obj(arithmetic,"crash_capture")
     let timed_saved = obj(timed,"crash_capture")
     let valid = raw.starts_with("rakt-gate-1\n") && no_capture &&
         obj(captured,"error").as_str() == .Some("runtime_trap") && num(captured,"worker_exit") == 101 &&
@@ -260,10 +273,13 @@ priv fn gate_trap_capture_check(mut r:Run,root:str) needs { std.sys.Fs,std.sys.P
         num(aborted,"tick") == 140 && yes(abort_saved,"ok") && num(abort_saved,"generation") == 1 &&
         obj(faulted,"error").as_str() == .Some("worker_segfault") && num(faulted,"worker_signal") == 11 &&
         num(faulted,"tick") == 140 && yes(fault_saved,"ok") && num(fault_saved,"generation") == 1 &&
+        obj(arithmetic,"error").as_str() == .Some("worker_arithmetic_fault") && num(arithmetic,"worker_signal") == 8 &&
+        num(arithmetic,"tick") == 140 && yes(arithmetic_saved,"ok") && num(arithmetic_saved,"generation") == 1 &&
+        gate_trap_replay_matches(arithmetic_replay) && plain_exit &&
         obj(timed,"error").as_str() == .Some("worker_timeout") && num(timed,"tick") == 140 &&
         yes(timed_saved,"ok") && num(timed_saved,"generation") == 1 && gate_trap_replay_matches(timed_replay) && exit_control
-    let data = parse("{\"ok\":${std.json.encode(valid)},\"worker_only_no_capture\":${std.json.encode(no_capture)},\"capture\":${captured.encode()},\"storage_refusal\":${refused.encode()},\"replay\":${replay.encode()},\"abort\":${aborted.encode()},\"abort_replay\":${abort_replay.encode()},\"segv\":${faulted.encode()},\"segv_replay\":${fault_replay.encode()},\"watchdog\":${timed.encode()},\"watchdog_replay\":${timed_replay.encode()},\"ordinary_termination_no_capture\":${std.json.encode(exit_control)}}")
-    metric(mut r,name,valid,"Bounds trap, SIGABRT, SIGSEGV and watchdog each replay 120 inputs through tick 140 · ordinary termination leaves no capture",data)
+    let data = parse("{\"ok\":${std.json.encode(valid)},\"worker_only_no_capture\":${std.json.encode(no_capture)},\"capture\":${captured.encode()},\"storage_refusal\":${refused.encode()},\"replay\":${replay.encode()},\"abort\":${aborted.encode()},\"abort_replay\":${abort_replay.encode()},\"segv\":${faulted.encode()},\"segv_replay\":${fault_replay.encode()},\"arithmetic_fault\":${arithmetic.encode()},\"arithmetic_replay\":${arithmetic_replay.encode()},\"ordinary_exit_136_no_capture\":${std.json.encode(plain_exit)},\"watchdog\":${timed.encode()},\"watchdog_replay\":${timed_replay.encode()},\"ordinary_termination_no_capture\":${std.json.encode(exit_control)}}")
+    metric(mut r,name,valid,"Bounds trap, SIGABRT, SIGFPE, SIGSEGV and watchdog each replay 120 inputs through tick 140 · ordinary exit 136 and termination leave no capture",data)
 }
 
 priv fn gate_trap_replay_matches(replay:std.json.Value) -> bool {
