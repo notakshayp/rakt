@@ -37,7 +37,7 @@ blood run platecheck.main --release
 
 | Check | Result |
 | --- | --- |
-| Labels against the same crop of the fixed canvas, on plates of 37 × 19, 23 × 9, 7 × 31 and 1 × 1 | 19,476 the same, 0 different |
+| Labels against the same crop of the fixed canvas, on plates of 37 × 19, 23 × 9, 7 × 31 and 1 × 1 | 17,676 the same, 0 different |
 | Of those, cut by an edge or wholly outside | 13,798 and 3,488 |
 | Files read back and compared pixel by pixel, 1 × 1 to 640 × 360 | 6 of 6 |
 | Wrong sizes and scales refused | 21 of 21 |
