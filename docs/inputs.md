@@ -164,6 +164,30 @@ The release leaves no action held. The fresh A press starts the crossing at
 zero turns. The neutral control still accepts the next A press. This check
 uses synthetic controller samples.
 
+### Preserve explicit line breaks in translated controls
+
+Run `blood run beacon.audit --release` in the standalone export and inspect
+`explicit_lines`. For the earlier result, export
+[`c60e58f`](https://github.com/notakshayp/rakt/commit/c60e58f11f320643640ba5f6904905cb8a10e0aa)
+and copy in only the updated `beacon/audit.blood`. That fixture exits 1 and
+prints the earlier line and hit result to stderr.
+
+At 200% text size, the audit lays out a control labelled `Start\nHold\nSignal`
+above Back in a 560 × 225 panel. It tests a hit at the third visible line.
+
+| Native Linux audit, Blood 0.0.19 | Earlier | Updated |
+| --- | ---: | ---: |
+| Display lines in the first control | 1 | 3 |
+| Control height | 54 px | 130 px |
+| Top of the Back control | 74 px | 150 px |
+| Action at the third line | 2 (Back) | 1 (Start) |
+
+The full label stays in `Item.label` for accessibility. The display lines
+exclude the line separators, retain blank lines and accept LF and CRLF.
+The test verifies the same rectangles and hit targets used by the native
+host. Physical controller and pointer verification remain open under
+[#46](https://github.com/notakshayp/rakt/issues/46).
+
 ## Try native controls on Apple silicon
 
 After the same export, build the [Mac entry](../examples/consumer/beacon/native.blood)
@@ -225,7 +249,7 @@ bounded pulses on supported devices.
 
 Give each item a stable nonzero ID, role and localized label. Call
 `rakt.ui.layout` with logical viewport pixels and the previous focus.
-Rows wrap at spaces or Unicode grapheme boundaries. The tree exposes
+Each authored line wraps at spaces or Unicode grapheme boundaries. The tree exposes
 document-space rectangles, active tab order, line breaks, font size,
 focus and scroll offset. Use `navigate` for focus changes and `hit` for
 viewport-relative pointer or touch coordinates. Captions can be omitted
