@@ -55,10 +55,18 @@ priv struct Voice {
     toward:[f64;5] = [0.0;5]
 }
 
+@derive(Copy)
+priv struct Bus {
+    from_gain:f64 = 1.0
+    target:f64 = 1.0
+    start:u64 = 0
+    length:u64 = 0
+}
+
 pub struct Mixer {
     limit:u64
     capacity:u64
-    gains:Vec<f64>
+    gains:Vec<Bus>
     voices:Vec<Voice> = []
     log:Vec<Event> = []
     meters:Metrics = .{}
@@ -71,7 +79,7 @@ pub struct Mixer {
 /// share a hard limit of twice the playback voice count.
 pub fn open(voices:u64,page_frames:u64,buses:u64) -> Option<Mixer> {
     if voices == 0 || voices > 32 || page_frames < 4 || page_frames > 65536 || buses == 0 || buses > 16 { return .None }
-    .Some(.{limit:voices,capacity:page_frames,gains:Vec.filled<f64>(buses,1.0),
+    .Some(.{limit:voices,capacity:page_frames,gains:Vec.filled<Bus>(buses,.{}),
             log:Vec.with_capacity<Event>(EVENT_LIMIT),feedback:Vec.filled<Stereo>(HISTORY,.{}),
             meters:.{peak_buffer_bytes:HISTORY*16}})
 }
@@ -103,10 +111,62 @@ pub fn events(mut m:Mixer) -> Vec<Event> {
     result
 }
 
+/// Change one bus immediately and cancel its current transition.
 pub fn bus(mut m:Mixer,id:u64,gain:f64) -> bool {
     if id >= m.gains.len() || !(gain >= 0.0 && gain <= 1.0) { return false }
-    m.gains[id] = gain
+    m.gains[id] = .{target:gain}
     true
+}
+
+priv fn bus_level(b:Bus,played:u64) -> f64 {
+    if b.length == 0 || played-b.start >= b.length { return b.target }
+    let t = (played-b.start).to_f64()/b.length.to_f64()
+    b.from_gain+(b.target-b.from_gain)*t
+}
+
+/// Capture all bus gains in bus order at the last completed sample.
+pub fn bus_snapshot(m:Mixer) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(m.gains.len())
+    for b in m.gains { out.push(bus_level(b,m.meters.samples)) }
+    out
+}
+
+/// Blend from the current bus levels over the next samples. A zero-length
+/// blend applies immediately. An invalid request leaves the whole mix intact.
+pub fn blend_buses(mut m:Mixer,gains:[f64],samples:u64) -> bool {
+    if gains.len() != m.gains.len() || samples > 60*RATE { return false }
+    for gain in gains { if !(gain >= 0.0 && gain <= 1.0) { return false } }
+    let start = m.meters.samples
+    for i in 0..gains.len() {
+        let target = gains[i]
+        let from_gain = bus_level(m.gains[i],start)
+        m.gains[i] = .{from_gain:from_gain,target:target,start:start,
+            length:if from_gain == target { 0 } else { samples }}
+    }
+    true
+}
+
+test "mixer bus snapshots retarget and preserve an immediate override" {
+    let m = open(1,8,2) ?? { assert false; return }
+    let ear = Listener {motion:.{position:.{}}}
+    let out = Vec.with_capacity<Stereo>(2)
+    assert bus_snapshot(m) == [1.0,1.0]
+    assert blend_buses(mut m,[0.0,0.5],4) && bus_snapshot(m) == [1.0,1.0]
+    assert render_into(mut m,.{},ear,2,mut out)
+    assert bus_snapshot(m) == [0.5,0.75]
+    assert !blend_buses(mut m,[0.0],4) && !blend_buses(mut m,[0.0,0.0],60*RATE+1)
+    assert !blend_buses(mut m,[0.25,1.1],1)
+    assert !blend_buses(mut m,[0.25,std.f64.from_bits(0x7ff8000000000000)],1)
+    assert bus_snapshot(m) == [0.5,0.75]
+    assert bus(mut m,0,0.25) && render_into(mut m,.{},ear,1,mut out)
+    assert bus_snapshot(m) == [0.25,0.625]
+    assert blend_buses(mut m,[0.75,0.125],2) && render_into(mut m,.{},ear,1,mut out)
+    assert bus_snapshot(m) == [0.5,0.375]
+    assert render_into(mut m,.{},ear,1,mut out) && bus_snapshot(m) == [0.75,0.125]
+    let saved = bus_snapshot(m)
+    assert blend_buses(mut m,[0.0,1.0],2) && render_into(mut m,.{},ear,1,mut out)
+    assert blend_buses(mut m,saved.view_of(),0) && bus_snapshot(m) == [0.75,0.125]
+    assert render_into(mut m,.{},ear,2,mut out) && bus_snapshot(m) == [0.75,0.125]
 }
 
 priv fn voice_index(m:Mixer,id:u64) -> Option<u64> {
@@ -378,7 +438,7 @@ pub fn render_into(mut m:Mixer,g:Geometry,ear:Listener,n:u64,mut output:Vec<Ster
         let mix = Stereo {}
         for i in 0..m.voices.len() {
             if !m.voices[i].active || m.voices[i].done { continue }
-            let gain = m.gains[m.voices[i].cue.bus]
+            let gain = bus_level(m.gains[m.voices[i].cue.bus],at+1)
             if !sample(mut m.voices[i],at,gain,on,mut mix) { m.meters.underruns += 1 }
             if m.voices[i].done {
                 let id = m.voices[i].cue.id
