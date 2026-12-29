@@ -23,9 +23,18 @@ cmp prism-results/valley-preview/preview.png prism-results/valley-preview/settle
 | Target width | 640 px | 320 px |
 | Software render target memory | 7,372,800 B | 1,843,200 B |
 
-The current capture matched the original baseline byte for byte. Declining restores the same capture. Accepting the smaller preset selects render and detail tier 1. Invalid tier indices are refused. An attempted return to the heavier preset exceeds the demo's 5,500,000-byte target budget, so the game discards that preview and draws the accepted smaller preset again. The collision query matches. The full 640-frame comparison preserves all 32 captures and the gameplay digest.
+The current capture matched the original baseline byte for byte. Declining restores the same capture. Accepting the smaller preset selects render and detail tier 1. Invalid tier indices are refused. Before drawing another preview, Valley counts both the camera and shadow targets using the same calculation as its first-frame check. The heavier preset needs 7,372,800 bytes against a limit of 5,500,000 bytes, so Valley refuses it before the draw and keeps the accepted smaller preset.
 
-To compare recovery, copy only `prism/valley_preview.blood` from this revision into a second SDK export at [2a977e1](https://github.com/notakshayp/rakt/commit/2a977e18e24b57068b761bcf03a4ba90fcf9bd6e). In each export run `blood run prism.valley_preview --release` and inspect `settled`. The demo accepts the smaller preset, draws the quiet view for 24 samples using its measured target bytes and supplied timing values, then returns to the same grove pose.
+On [the earlier revision](https://github.com/notakshayp/rakt/commit/801968ad389d8617c31a10bcc85621c25b763425), sample `std.perf.heap_allocs()` immediately before and after `valley_scene(heavier,true,x,tick)` in `prism/valley_preview.blood`. The difference counts the heap allocations for that attempt. The revised run reports the same counter difference under `refusal.allocations`, alongside the target demand and limit.
+
+| Native Linux x86-64, rejected heavier preview | Earlier | With admission before drawing |
+| --- | ---: | ---: |
+| Heap allocations during the attempt | 6 | 0 |
+| Software render target bytes allocated | 7,372,800 | 0 |
+
+The four preview PNGs match byte for byte across revisions. The collision query matches. The full 640-frame comparison preserves all 32 captures and the gameplay digest.
+
+To reproduce the recovery comparison, copy only the [preview fixture from 801968a](https://github.com/notakshayp/rakt/blob/801968ad389d8617c31a10bcc85621c25b763425/examples/consumer/prism/valley_preview.blood) into an SDK exported from [2a977e1](https://github.com/notakshayp/rakt/commit/2a977e18e24b57068b761bcf03a4ba90fcf9bd6e). Run `blood run prism.valley_preview --release` in that SDK and in an SDK exported from 801968a, then inspect `settled`. The demo accepts the smaller preset, draws the quiet view for 24 samples using its measured target bytes and supplied timing values, then returns to the same grove pose.
 
 | Return to the grove at tick 18 | Baseline | Confirmed recovery limits |
 | --- | ---: | ---: |
