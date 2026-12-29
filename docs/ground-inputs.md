@@ -150,6 +150,35 @@ assert rakt.spatial.relief_at(tile,-5.75,10.5,0.75)==0.0
   Zero is a valid height too, so keep a separate loading state if the game
   needs to distinguish missing data from flat ground.
 
+## Keeping contact across a moving seam
+
+On small grids the camera could start the next change in terrain detail
+before the previous one had finished. A vertex on the coarse rim then
+moved away from its matching vertex on the fine rim. The two sides could
+also sample different heights. On a 32-cell grid with three levels and
+one-metre cells, moving the eye to x = −3.75 m put those vertices at
+z = 2 m and z = 1.674 m on the same edge.
+
+The shared rim is halfway to the coarse ring's outer edge. The eye can
+be another half snap away. Coarse rings now wait until at least that
+distance before changing position, detail or the blend into distant
+ground. The inner grid keeps its original transition. The existing
+320-cell Alpine grid already has enough space and keeps the same blend.
+
+In the exported consumer, run
+`blood test --engine native --release -k 'Gull Point keeps'`.
+The test moves the eye 16 m in quarter-metre steps. It measures both
+rims at the ridge peak and one micrometre to either side. The first
+filtered height at the peak is 2 m. All 390 samples must stay within
+10 micrometres of that height.
+
+| Blood 0.0.19 on Linux x86-64 | Samples outside tolerance | Largest distance from 2 m |
+| --- | ---: | ---: |
+| d1c8750 | 38 | 198.252 mm |
+| Delayed transition | 0 | 0.001 mm |
+
+These are CPU contact checks. Device rendering and timing remain open.
+
 ## Limits
 
 These checks cover the eleven CPU entry points for terrain rings and
