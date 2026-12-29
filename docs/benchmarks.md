@@ -317,6 +317,23 @@ Run `blood run prism.presented_warm_input --release` in the exported SDK to chec
 
 The same fixture separates two presentations with a missing receipt and drops the final presentation. When run against [df9530a](https://github.com/notakshayp/rakt/commit/df9530a3cb5fd561cda834996c878e5081680b79), `no_adjacent_presentations` is null. With the diagnostic summary, the two known 500 µs delays and 32 ms span remain. The interval count and worst-frame field are zero because no adjacent pair can be ranked. Both pacing verdicts are false. The ordinary route analyzer still requires at least one interval.
 
+### When no pair can measure pacing
+
+In the [standalone SDK](metal-consumer.md), run both Prism fixtures with Blood 0.0.19.
+
+```sh
+blood run prism.presented --release
+blood run prism.presented_warm_input --release
+```
+
+The first fixture supplies presentations at 21 and 53 ms with a skipped attempt between them. On [19edc4b](https://github.com/notakshayp/rakt/commit/19edc4b968a34e0df3023bdf848f5ae5d762c48c), `display_endpoints.no_pair_rejected` was false. The corrected Linux result is true. An ordinary `rakt.trials.analyze` call needs one adjacent pair. Restoring the middle presentation yields two measured intervals.
+
+The second fixture exercises `after_warmup`. Its `no_adjacent_presentations` summary still reports `span_us = 32000`, two 500 µs input delays, zero intervals and false for both budgets. Even with a zero-length warmup, that API keeps the diagnostic summary.
+
+![Five supplied attempts with three skips and two isolated presentations](evidence/trial-pairs.gif)
+
+**Limits.** The animation steps through supplied CPU timestamps at reduced speed. Display hardware and live frame pacing remain unmeasured.
+
 The `tick_segments` control uses ticks 18, 19, 3 and 4. The previous analyzer counted the unmarked reset as a 64,000 µs hitch at frame 3. It now refuses that route, including when the reset frame has no presentation. Marking the reset as a cut gives two 16,000 µs intervals with zero misses. The repeated-tick control gives three 16,000 µs intervals. These are supplied timestamps.
 
 The `cadence` control uses six intervals per rate. On [31dec785](https://github.com/notakshayp/rakt/commit/31dec7859b52fd7c34a8e89ec6c754187b8aad9b), nominal 30 and 60 Hz stamps reported two and four misses. Both rates now report zero misses and pass their corresponding sustained-trial p95 budgets. Moving the last presentation to 33,335 µs or 16,668 µs after its predecessor produces one miss. The 50 Hz control passes at 20,000 µs and misses at 20,001 µs. The fixture supplies quantized timestamps and does not measure display hardware. The [archived Metal warmup summary](evidence/program-recheck-warm.json) has a 33,334 µs p99 interval at 30 Hz. Individual stamps and a new foreground M5 trial are separate evidence.
