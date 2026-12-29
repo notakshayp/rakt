@@ -96,6 +96,40 @@ Each frame asks for 24 calls at most. The device holds 4.1 MiB for the house and
 
 Times are from three runs one after the other on an idle host, without the first frame. That one has no past to read, and takes 12 to 13 ms on the CPU. Single precision sends a few rays past an edge that the CPU still meets.
 
+### Reflection history at a large origin
+
+Run the focused check in the exported consumer with Blood 0.0.19.
+
+```sh
+blood run shadecheck.main --release -- mirror-history
+```
+
+For the baseline, copy the current `shadecheck/main.blood` and
+`shadecheck/mirror_history.blood` files into a consumer exported from
+[8a8539c](https://github.com/notakshayp/rakt/commit/8a8539cc824f953c60ddccb7ae80f0430ea100ec).
+
+The camera moves half a metre across a flat surface eight metres away.
+The CPU releases the rightmost column because it is newly visible.
+Both paths reproject their own prior frame. The check compares all
+256 pixels in both frames and requires a maximum linear RGB channel
+error of 0.00001.
+
+| Camera origin on llvmpipe | History pixels, CPU | History pixels, earlier shader inputs | History pixels, current shader inputs |
+| --- | ---: | ---: | ---: |
+| 0 m | 248 | 248 | 248 |
+| 16,777,216 m | 248 | 256 | 248 |
+
+At the far origin the earlier run returned 1 with 256 different pixels,
+a maximum channel error of 0.0078125 and history age 2 at the right edge.
+The current run returned 0 with zero differences at either origin and
+age 1 at the edge. Both used two dispatches and at most 16,500 bytes of
+Vulkan buffers per origin. Both had empty validation stderr.
+
+`rakt.nearby.steady_numbers` subtracts the earlier eye position in double
+precision before filling the existing single-precision fields. The kernel
+still computes in the same coordinate system and uses the same parameter
+layout. The result measures software Vulkan parity for [#209](https://github.com/notakshayp/rakt/issues/209).
+
 `rakt.kernels.bend` does the work of [`rakt.faces.change`](talking-faces.md) for a crowd that shares one mesh. `rakt.faces.mesh_rows` sorts the shapes by vertex for it, and `rakt.kernels.at_once` says how many members fit into one call.
 
 | Three frames of talking heads, 21,441 vertices each | 1 | 32 | 256 |
