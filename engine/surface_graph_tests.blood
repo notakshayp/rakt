@@ -1,0 +1,249 @@
+namespace rakt.surface_graph
+
+priv fn example(extra:str,switches:u64,base:u64,value:str) -> str {
+    "{\"version\":1,\"material\":9,\"switches\":$switches,\"maps\":1,\"parameters\":[{\"min\":0,\"max\":1,\"value\":$value}],\"functions\":[],\"nodes\":[
+        {\"id\":1,\"op\":\"uv\"},{\"id\":2,\"op\":\"sample\",\"a\":1,\"slot\":1},
+        {\"id\":3,\"op\":\"parameter\",\"slot\":1},{\"id\":4,\"op\":\"scalar\",\"x\":0},
+        {\"id\":5,\"op\":\"color\",\"x\":0.5,\"y\":0.5,\"z\":1},{\"id\":6,\"op\":\"scalar\",\"x\":1}
+        $extra],\"outputs\":{\"base\":$base,\"normal\":5,\"roughness\":3,\"metal\":4,\"offset\":4,\"opacity\":6,\"coat\":3}}"
+}
+
+priv fn swatches() -> Option<Atlas> { atlas(2,1,[0xff0000,0x00ff00,0x0000ff,0xffffff]) }
+
+test "surface graph rejects missing, cyclic, mistyped and hostile data, including dead paths" {
+    assert open(example("",0,3,"0.5"),0) is .Err(_)
+    assert open(example("",0,47,"0.5"),0) is .Err(_)
+    assert open(example("",0,2,"1e400"),0) is .Err(_)
+    for bad in [r#",{"id":2,"op":"uv"}"#,r#",{"id":7,"op":"sine","a":7}"#,
+        r#",{"id":7,"op":"sine","a":8},{"id":8,"op":"sine","a":7}"#,
+        r#",{"id":7,"op":"sine","a":2}"#,r#",{"id":7,"op":"uv","a":1}"#,
+        r#",{"id":7,"op":"mix","a":2,"b":1,"c":3}"#,r#",{"id":7,"op":"sample","a":1,"slot":4294967297}"#,
+        r#",{"id":7,"op":"parameter","slot":0}"#,r#",{"id":7,"op":"call","a":3,"slot":1}"#,
+        r#",{"id":7,"op":"scalar","x":1e100}"#,r#",{"id":7,"op":"uv); evil(); //"}"#,
+        r#",{"id":7,"op":"uv","op":"time"}"#,r#",{"id":18446744073709551615,"op":"time"}"#] {
+        assert open(example(bad,0,2,"0.5"),0) is .Err(_)
+    }
+    let deep = ""
+    for _ in 0u64..8192 { deep.push("[") }
+    assert open(deep,0) is .Err(_)
+    for _ in 0u64..4 { deep.push(deep.clone()) }
+    assert open(deep,0) is .Err(_)
+}
+
+test "surface graph samples real texels and keeps live parameters off the compiler path" {
+    let .Ok(m) = open(example("",0,2,"0.5"),0) else { assert false; return }
+    let a = swatches() ?? { assert false; return }
+    let left = instance(m)
+    let right = instance(m)
+    let before = kernel(m)
+    let start = std.perf.heap_allocs()
+    for n in 0u64..512 {
+        let v = if n%2==0 { 0.25f64 } else { 0.75f64 }
+        assert set_value(m,mut left,1,v)
+        let q = sample(m,left,a,-0.75,0.25,0.0) ?? { assert false; return }
+        assert q.sample.albedo.x==1.0 && q.sample.albedo.y==0.0 && q.sample.roughness==v && q.coat==v
+        assert q.sample.normal.z==1.0 && q.offset_m==0.0
+    }
+    assert std.perf.heap_allocs()==start
+    let q = sample(m,right,a,0.5,0.5,0.0) ?? { assert false; return }
+    assert q.sample.roughness==0.5 && q.sample.albedo.x==0.5 && q.sample.albedo.z==0.5
+    assert stats(m).builds==1 && stats(m).cached==1 && kernel(m).body==before.body
+    for v in [std.f64.NAN,std.f64.INFINITY,-0.01f64,1.1,1.0e100] { assert !set_value(m,mut left,1,v) }
+    assert !set_value(m,mut left,4294967297,0.125)
+    let actual = values(m,left,a,512) ?? { assert false; return }
+    assert actual[2]==0.75 && rakt.shade.pack(before,actual.view_of()) is .Some(_)
+    assert sample(m,left,a,std.f64.NAN,0.25,1.0) is .None && sample(m,left,a,1.0,1.0,1.0e100) is .None
+    assert values(m,left,a,0) is .None && values(m,left,a,1u64<<40) is .None
+    assert atlas(2,1,[0u32]) is .None && atlas(1u64<<63,8,[]) is .None && atlas(1,1,[0xffffffff]) is .None
+    for lang in [rakt.shade.Tongue.Glsl,.Hlsl,.Metal] { assert rakt.shade.write(before,lang) is .Ok(_) }
+}
+
+test "surface graph limits static alternatives, strips dead reads and reuses the selected build" {
+    let body = r#",{"id":7,"op":"switch","a":2,"b":5,"slot":1},
+        {"id":8,"op":"switch","a":7,"b":5,"slot":2},
+        {"id":9,"op":"switch","a":8,"b":5,"slot":3},
+        {"id":10,"op":"switch","a":9,"b":5,"slot":4}"#
+    assert open(example(body,5,10,"0.25"),0) is .Err(_)
+    let .Ok(m) = open(example(body,4,10,"0.25"),0) else { assert false; return }
+    assert stats(m).versions==16 && stats(m).reads==1 && stats(m).taps==4
+    for mask in 1u64..16 { assert select(mut m,mask) is .Ok(true) }
+    assert stats(m).cached==16 && stats(m).reads==0 && stats(m).builds==16
+    assert select(mut m,16) is .Err(_) && select(mut m,1u64<<63) is .Err(_)
+    for mask in 0u64..16 { assert select(mut m,mask) is .Ok(false) }
+    assert stats(m).builds==16 && stats(m).hits==16 && stats(m).mask==15
+    assert costs(m).len()==10 && !costs(m)[1].active && costs(m)[1].reads==0
+}
+
+test "surface graph reload is transactional for defaults, topology and malformed replacement" {
+    let .Ok(m) = open(example("",0,2,"0.5"),0) else { assert false; return }
+    let a = swatches() ?? { assert false; return }
+    let old = instance(m)
+    assert reload(mut m,example("",0,2,"0.25"),0) is .Ok(false)
+    let q = sample(m,instance(m),a,0.0,0.0,0.0) ?? { assert false; return }
+    assert q.coat==0.25 && sample(m,old,a,0.0,0.0,0.0) is .Some(f) && f.coat==0.5
+    assert reload(mut m,example("",0,8,"0.5"),0) is .Err(_)
+    assert reload(mut m,example("",0,2,"0.25"),1) is .Err(_)
+    assert stats(m).builds==1 && sample(m,old,a,0.0,0.0,0.0) is .Some(_)
+    assert reload(mut m,example("",0,5,"0.25"),0) is .Ok(true)
+    assert stats(m).builds==2 && stats(m).cached==1 && sample(m,old,a,0.0,0.0,0.0) is .None
+    let fresh = sample(m,instance(m),a,0.25,0.25,0.0) ?? { assert false; return }
+    assert fresh.sample.albedo.z==1.0
+}
+
+test "surface graph warns for an actual third read and keeps inactive branches free" {
+    let body = r#",{"id":7,"op":"sample","a":1,"slot":1},{"id":8,"op":"sample","a":1,"slot":1},
+        {"id":9,"op":"mix","a":2,"b":7,"c":3},{"id":10,"op":"mix","a":9,"b":8,"c":3},
+        {"id":11,"op":"switch","a":9,"b":10,"slot":1}"#
+    let .Ok(m) = open(example(body,1,11,"0.5"),0) else { assert false; return }
+    assert stats(m).reads==2 && !stats(m).warning
+    assert select(mut m,1) is .Ok(true) && stats(m).reads==3 && stats(m).warning && stats(m).taps==12
+    let total = 0u64
+    for c in costs(m) { total += c.ops }
+    assert total==stats(m).ops
+}
+
+priv fn function_file(body:str,calls:str,offset:u64) -> str {
+    "{\"version\":1,\"material\":19,\"switches\":0,\"maps\":0,\"parameters\":[],
+        \"functions\":[{\"input\":\"scalar\",\"nodes\":[$body],\"output\":2}],
+        \"nodes\":[{\"id\":1,\"op\":\"color\",\"x\":0.5,\"y\":0.5,\"z\":0.5},
+            {\"id\":2,\"op\":\"scalar\",\"x\":0.25},$calls],
+        \"outputs\":{\"base\":1,\"normal\":1,\"roughness\":2,\"metal\":2,\"offset\":$offset,\"opacity\":2,\"coat\":3}}"
+}
+
+test "surface graph functions are typed, reusable and bounded, with no recursive expansion" {
+    let square = r#"{"id":2,"op":"multiply","a":1,"b":1},{"id":1,"op":"argument"}"#
+    let calls = r#"{"id":4,"op":"call","slot":1,"a":3},{"id":3,"op":"call","slot":1,"a":2}"#
+    let .Ok(m) = open(function_file(square,calls,4),0) else { assert false; return }
+    let a = atlas(1,0,[]) ?? { assert false; return }
+    let f = sample(m,instance(m),a,0.0,0.0,0.0) ?? { assert false; return }
+    assert f.coat==0.0625 && f.offset_m==0.00390625 && f.sample.normal.z==1.0
+    assert stats(m).ops==2 && stats(m).instructions==4
+    let recursion = r#"{"id":2,"op":"call","slot":1,"a":1},{"id":1,"op":"argument"}"#
+    assert open(function_file(recursion,calls,4),0) is .Err(_)
+    let wrong = r#"{"id":3,"op":"call","slot":1,"a":1}"#
+    assert open(function_file(square,wrong,3),0) is .Err(_)
+    let large = ""
+    for i in 3u64..20 {
+        if i>3 { large.push(",") }
+        large.push("{\"id\":$i,\"op\":\"call\",\"slot\":1,\"a\":2}")
+    }
+    let many = square.clone()
+    for i in 3u64..9 { many.push(",{\"id\":$i,\"op\":\"invert\",\"a\":2}") }
+    assert open(function_file(many,large,3),0) is .Err(_)
+}
+
+test "surface graph movement rejects invalid public vertices and overlarge offsets" {
+    let p = rakt.spatial.v(1.0,2.0,3.0)
+    let n = rakt.spatial.v(0.0,-2.0,0.0)
+    assert vertex(p,n,0.25) is .Some(q) && q.y==1.75 && q.z==3.0
+    assert vertex(p,n,0.25001) is .None && vertex(p,n,std.f64.NAN) is .None
+    assert vertex(p,scalar(0.0),0.0) is .None && vertex(p,scalar(std.f64.INFINITY),0.0) is .None
+    assert vertex(scalar(1.0e100),n,0.0) is .None
+}
+
+test "surface graph validates a chosen mesh before displacement" {
+    let .Ok(m) = open(example("",0,2,"0.5"),0) else { assert false; return }
+    let a = swatches() ?? { assert false; return }
+    let q = instance(m)
+    let x = Vertex {position:rakt.spatial.v(0.0,0.0,1.0),normal:rakt.spatial.v(0.0,0.0,1.0),u:0.0,v:0.0}
+    let y = x
+    y.position.x = 1.0
+    let z = x
+    z.position.y = 1.0
+    assert displace(m,q,a,[x,y,z],[0,1,2],0.0) is .Some(v) && v.len()==3 && v[0].position.z==1.0
+    assert displace(m,q,a,[x,y,z],[0,1],0.0) is .None
+    assert displace(m,q,a,[x,y,z],[0,1,4294967298],0.0) is .None
+    assert displace(m,q,a,[x,y,z],[0,1,2],std.f64.NAN) is .None
+    z.v = std.f64.INFINITY
+    assert displace(m,q,a,[x,y,z],[0,1,2],0.0) is .None
+}
+
+test "surface graph dispatch refuses invalid coordinates and derives the buffer sizes" {
+    let .Ok(m) = open(example("",0,2,"0.25"),0) else { assert false; return }
+    let a = swatches() ?? { assert false; return }
+    let q = instance(m)
+    assert dispatch(m,q,a,[]) is .None
+    for bad in [std.f64.NAN,std.f64.INFINITY,-4097.0f64,1.0e18] {
+        assert dispatch(m,q,a,[rakt.spatial.v(0.0,bad,1.0)]) is .None
+        assert dispatch(m,q,a,[rakt.spatial.v(bad,1.0,1.0)]) is .None
+        assert dispatch(m,q,a,[rakt.spatial.v(1.0,1.0,bad)]) is .None
+    }
+    let points = Vec.filled<rakt.spatial.Point>(65,rakt.spatial.v(-2.5,1.0,0.0))
+    let work = dispatch(m,q,a,points.view_of()) ?? { assert false; return }
+    assert work.groups_x==2 && work.output_bytes==65*16 && work.coordinates.len()==65*4
+    assert work.coordinates[0]== -2.5f32 && work.coordinates[3]==0.0f32 && work.numbers.len()>0
+}
+
+test "surface graph arithmetic budget triggers even when there are no reads" {
+    let square = r#"{"id":2,"op":"multiply","a":1,"b":1},{"id":1,"op":"argument"}"#
+    let chain = ""
+    for id in 3u64..15 {
+        if id!=3 { chain.push(",") }
+        chain.push("{\"id\":$id,\"op\":\"sine\",\"a\":${id-1}}")
+    }
+    let .Ok(a) = open(function_file(square,chain,14),0) else { assert false; return }
+    assert stats(a).reads==0 && stats(a).ops==96 && !stats(a).warning
+    chain.push(r#",{"id":64,"op":"invert","a":14}"#)
+    let .Ok(b) = open(function_file(square,chain,64),0) else { assert false; return }
+    assert stats(b).reads==0 && stats(b).ops==97 && stats(b).warning
+}
+
+test "surface graph rejects stale instances and mismatched map counts on both execution paths" {
+    let .Ok(a) = open(example("",0,2,"0.25"),0) else { assert false; return }
+    let .Ok(b) = open(example("",0,5,"0.25"),0) else { assert false; return }
+    let q = instance(a)
+    let wrong = atlas(1,0,[]) ?? { assert false; return }
+    let ok = swatches() ?? { assert false; return }
+    let p = rakt.spatial.v(1.0,1.0,0.0)
+    assert sample(a,q,wrong,p.x,p.y,p.z) is .None
+    assert sample(b,q,ok,p.x,p.y,p.z) is .None
+    assert dispatch(a,q,wrong,[p]) is .None
+    assert dispatch(b,q,ok,[p]) is .None
+    assert !set_value(b,mut q,1,0.75)
+    assert sample(a,q,ok,p.x,p.y,p.z) is .Some(f) && f.coat==0.25
+}
+
+test "surface graph validates before selecting even when a bad node would be pruned" {
+    let bad = r#",{"id":7,"op":"switch","a":2,"b":3,"slot":1}"#
+    assert open(example(bad,1,7,"0.25"),0) is .Err(_)
+    assert open(example("",1,2,"0.25"),0) is .Err(_)
+    for extra in [r#",{"id":7.5,"op":"uv"}"#,r#",{"id":null,"op":"time"}"#,
+        r#",{"id":7,"op":"channel","a":1,"slot":3}"#,r#",{"id":7,"op":"sample","a":1,"slot":2}"#,
+        r#",{"id":7,"op":"mix","a":2,"b":2,"c":2}"#,r#",{"id":7,"op":"slide","a":1,"b":1,"c":3}"#,
+        r#",{"id":7,"op":"color","x":0,"y":1.1,"z":0}"#,r#",{"id":7,"op":"argument"}"#] {
+        assert open(example(extra,0,2,"0.25"),0) is .Err(_)
+    }
+}
+
+test "surface graph editor rejects a valid replacement incompatible with its bound textures" {
+    let .Ok(m) = open(example("",0,2,"0.5"),0) else { assert false; return }
+    let a = swatches() ?? { assert false; return }
+    let q = instance(m)
+    let different = r#"{"version":1,"material":9,"switches":0,"maps":2,
+        "parameters":[{"min":0,"max":1,"value":0.25}],"functions":[],
+        "nodes":[{"id":1,"op":"uv"},{"id":2,"op":"sample","a":1,"slot":2},
+            {"id":3,"op":"parameter","slot":1}],
+        "outputs":{"base":2,"normal":2,"roughness":3,"metal":3,"offset":3,"opacity":3,"coat":3}}"#
+    assert reload(mut m,different,0,true) is .Err(_)
+    assert stats(m).builds==1 && sample(m,q,a,0.0,0.0,0.0) is .Some(f) && f.coat==0.5
+    assert reload(mut m,different,0) is .Ok(true)
+    assert sample(m,instance(m),a,0.0,0.0,0.0) is .None
+}
+
+test "surface graph filters a distant footprint without mixing adjacent sheets" {
+    let .Ok(m) = open(example("",0,2,"0.5"),0) else { assert false; return }
+    let q = instance(m)
+    // A 4x4 footprint with a bright border. The four central texels are black.
+    let colors = Vec.filled<u32>(16,0xffffff)
+    for i in [5u64,6,9,10] { colors[i] = 0 }
+    let source = atlas(4,1,colors.view_of()) ?? { assert false; return }
+    let far = filtered(source,4) ?? { assert false; return }
+    let near = sample(m,q,source,0.5,0.5,0.0) ?? { assert false; return }
+    assert near.sample.albedo.x==0.0
+    for span in [0u64,1,3,5,std.u64.MAX] { assert filtered(source,span) is .None }
+    let layers = atlas(2,2,[0xff0000,0xff0000,0xff0000,0xff0000,0x000001,0x000002,0x000003,0x000004]) ?? { assert false; return }
+    let half = filtered(layers,2) ?? { assert false; return }
+    assert texels(half).len()==2 && texels(half)[0]==0xff0000 && texels(half)[1]==3
+    let f = sample(m,q,far,0.5,0.5,0.0) ?? { assert false; return }
+    assert std.f64.abs(f.sample.albedo.x-0.75)<0.002
+}
