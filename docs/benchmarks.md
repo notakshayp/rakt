@@ -178,7 +178,7 @@ GitHub cancels a macOS job when no runner is free, with the message "The job was
 | [Mesh detail](detail.md) | A 300-pose warmup and four measured laps over 10,000 bounds. Timing in ns covers one entire selection call. All 12 million classifications must be accounted for with zero selection allocations. History setup is separate. The approach and retreat must match the published sweep. |
 | [Vegetation](vegetation.md) | Walk from grass to the summit and reverse tile arrivals. Verify 32 placement hashes, 27 paired CPU poses, ground contacts, hand placements, collisions, bend and wind. Measure silhouette loss, draw batches, memory and p95 draw time. |
 | [Visible indices](detail.md#submit-visible-triangles) | Run `blood run rakt.measure_visibility` on the same 10,000 bounds. Look forward from (0, 12, 270) and turn 180° at 1920 × 1080. Each coarse, medium or fine marker has 1, 2 or 4 triangles. Resident, culled and adaptive byte counts must match the selector totals in both views, with zero allocations for pre-sized appends. The reversed view must submit fewer markers. Counts measure CPU submission work, not frame time. |
-| [Presentation clock](#presentation-clock) | Synthetic timestamps in an independent consumer. A cut and a skipped presentation break the timeline. Only the injected hitch exceeds one 60 Hz period. A backwards input sample disqualifies both the full and warmed trial. Zero and absent GPU counters give identical incomplete reports. |
+| [Presentation clock](#presentation-clock) | Synthetic timestamps in an independent consumer. A cut and a skipped presentation break the timeline. Only the injected hitch exceeds one 60 Hz period. A backwards input sample disqualifies both the full and warmed trial. A marked backwards simulation tick preserves within-segment intervals. Zero and absent GPU counters give identical incomplete reports. |
 | [Look graph](looks.md) | Three presets over seven frames. Require 561,600 identical off pixels, twelve independent node disables, editor persistence, HDR, cuts, resize and distinct captures. Record passes, targets, bytes and elapsed ns. On Metal compare display channels against the portable reference and report available GPU µs. |
 | [Frame attribution](frame-attribution.md) | Compare traced and untraced frames in 100 matched rounds. Recompute p50, p95, p99 and raw and wait-adjusted rankings from two saved Metal runs. Check the timeline, CLI and MCP. With `--metal`, repeat with a large upload, full-resolution reflection and 600 GPU intervals. |
 | [Shot export](film.md) | Resume a ten-frame range spanning a burst and a cut at 24 and 30 fps. Require all 80 PNGs and 20 clock files to match uninterrupted exports byte for byte. Report render and output time in ns and process peak RSS in bytes. Repeat on Metal with `--metal`. |
@@ -328,6 +328,18 @@ blood run prism.presented --release | jq '.gpu_evidence | map_values({complete, 
 ```
 
 Copy only the revised `prism/presented.blood` into an SDK exported from [27a3c49](https://github.com/notakshayp/rakt/commit/27a3c49ffd703affcb024bf8ba4f1d99a56ffe8a) to reproduce the older result. The previous report claimed four GPU measurements and passed both budgets with a zero duration. The revised report matches the absent-counter control exactly, keeps three measured GPU durations and three 16,000 µs display intervals, and leaves both budget verdicts false. The four-positive-duration control still passes. The fixture uses supplied timestamps for [#67](https://github.com/notakshayp/rakt/issues/67).
+
+### Retain trial diagnostics after a marked restart
+
+Run this control in the standalone SDK with Blood 0.0.19.
+
+```sh
+blood run prism.presented --release | jq '.trial_cuts | map_values(if type == "object" then {complete,target_30,stretch_60,intervals:.interval.count,peak_us:.interval.peak_us} else . end)'
+```
+
+Five display attempts follow simulation ticks 18, 19, 3, 4 and 5 after the simulated restart. The frame across the reset is 64,000 µs after its predecessor. With a cut there, the full trial keeps three within-segment intervals and the trial that discards one warmup attempt keeps two. Both peak at 16,000 µs and leave completion and both budgets false. The steady control keeps four intervals and passes. If warmup contains the whole cut, the two subsequent attempts give one steady interval and pass. Unmarked tick resets and repeated ticks still reject.
+
+Copy only the revised `prism/presented.blood` into an SDK exported from [a100993](https://github.com/notakshayp/rakt/commit/a100993df311c15b6c0ba2ee6a14ca5a1259cc30) to see the previous result. The three restart summaries are null. The [Presentation clock](#presentation-clock) benchmark checks the controls with supplied timestamps for [#67](https://github.com/notakshayp/rakt/issues/67).
 
 ## Check stable surfaces
 
