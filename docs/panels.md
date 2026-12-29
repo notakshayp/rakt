@@ -16,7 +16,7 @@ Each row shows the same light as a point, with its real shape, and by many sampl
 2. Call `incoming` with a place and the normal of the surface. Multiply the result by the power of the lamp and the color of the surface.
 3. Call `swift` instead to treat far flat lights as points.
 
-`None` means that something was wrong: a size outside 0.001 to 1,000 m, a direction without length, a number that is not finite, a place more than 1,000 km from zero on an axis, a reach that does not leave the light or is 10 km or more, or a place inside a ball.
+`None` means that something was wrong. That is a size outside 0.001 to 1,000 m, a direction without length, a number that is not finite, a place more than 1,000 km from zero on an axis, a reach that does not leave the light or is 10 km or more, or a place inside a ball.
 
 ## Brightness
 
@@ -34,9 +34,9 @@ There are three differences from `rakt.lamps.incoming`:
 - **Disc.** The same integral along the outline (Sparrow, *A new and simpler formulation for radiative angle factors*, 1963), solved here for an arc of the rim and the straight cut at the horizon.
 - **Ball.** The formula with the horizon from Snyder, *Area light sources for real-time graphics*, 1996, as given by Lagarde and de Rousiers, *Moving Frostbite to physically based rendering*, 2014.
 
-Everything behind a flat light, and its own plane, stays dark. Very near the face the light goes to pi times the brightness and no further.
+Everything behind a flat light, and its own plane, stays dark. A place that rounding alone moves off the plane counts as on it. Near the face the light goes to pi times the brightness and no further, before the fading.
 
-`sampled` is the reference. It spreads samples over the light and shares no formula with `incoming`. The same seed gives the same answer. It is too coarse for a place nearer to the light than a few gaps between samples.
+`sampled` is the reference. It spreads samples over the light. It shares only the checks and the fading with `incoming`. The same seed gives the same answer. It is too coarse for a place nearer to the light than a few gaps between samples.
 
 ## Far lights
 
@@ -55,8 +55,6 @@ The **Lights with a size** row in the [shared suite](benchmarks.md) runs the exa
 blood run panelcheck.main --release
 ```
 
-The targets were set before measuring.
-
 | Error | Target | Result |
 | --- | ---: | ---: |
 | Against SciPy 1.18.1, 9 places in the room and 23 in the unit tests | 0.0001% | Below it |
@@ -72,18 +70,20 @@ What is left against samples is noise in the samples. The reference doubles them
 
 | Time to light one place | 1 light | 32 lights | 256 lights |
 | --- | ---: | ---: | ---: |
-| Point lamp | 10 ns | 0.17 µs | 1.3 µs |
-| Rectangle | 60 ns | 1.6 µs | 13 µs |
-| Disc | 49 ns | 1.2 µs | 9.8 µs |
-| Ball | 18 to 56 ns | 0.42 to 1.3 µs | 3.3 to 9.9 µs |
-| Rectangle, `swift` | 32 ns | 1.1 µs | 8.5 µs |
-| Disc, `swift` | 25 ns | 0.76 µs | 5.9 µs |
+| Point lamp | 12 ns | 0.21 µs | 1.6 µs |
+| Rectangle | 79 ns | 2.1 µs | 17 µs |
+| Disc | 64 ns | 1.5 µs | 13 µs |
+| Ball | 28 ns | 0.54 µs | 4.4 µs |
+| Rectangle, `swift` | 44 ns | 1.4 µs | 11 µs |
+| Disc, `swift` | 35 ns | 0.93 µs | 7.5 µs |
 
-About 80% of the lights were far enough to count as points. Times are from one core of a shared Linux x86-64 virtual machine. Most moved by up to about 50% between runs. The ball took about 2.4 times as long as a point lamp in one build and 5.8 times in another of the same source, so take its time as a range. With many lights a rectangle took about 10 times as long as a point lamp and a disc 7 to 8 times.
+About 80% of the lights were far enough to count as points. Times are from one core of a shared Linux x86-64 virtual machine. They depend on the build and the machine, even for the same source. With many lights a rectangle took 10 to 12 times as long as a point lamp, a disc 5 to 9 times and a ball 2 to 6 times.
 
 ## Limits
 
 - No shadows, tubes, shiny reflection, light profiles, textured lights or units such as lumen.
 - The Metal and Vulkan renderers do not use this. Nothing was measured on a graphics device or a Mac.
 - `rakt.lamps.sort` does not know these lights yet.
-- Switching between the shape and a point can step by up to the error above.
+- Switching between the shape and a point can step by up to the error above. Where the light meets the surface or its own face at a flat angle, that was up to 5.6% of the little light that is there.
+- The fading is measured from the middle. A long light with a short reach is therefore dim near its ends, even close to its face.
+- `incoming` loses digits for tiny lights very far away. A square of 1 mm was off by up to 0.004% at 1 km and 0.4% at 9 km. `swift` uses a point there.
