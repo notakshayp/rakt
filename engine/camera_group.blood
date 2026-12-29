@@ -1,0 +1,295 @@
+namespace rakt.camera
+
+@derive(Copy)
+pub struct GroupTarget {
+    pub center:rakt.spatial.Point
+    pub radius_m:f64
+}
+
+@derive(Copy)
+pub struct GroupFrame {
+    pub camera:rakt.spatial.Camera
+    pub pullback_m:f64 = 0.0
+}
+
+pub const MAX_GROUP_TARGETS:u64 = 32
+
+@derive(Copy)
+priv struct GroupPlane {
+    normal:rakt.spatial.Point
+    radius_scale:f64
+    gain:f64
+}
+
+priv fn group_plane(axis:rakt.spatial.Point,forward:rakt.spatial.Point,side:f64,slope:f64) -> GroupPlane {
+    let normal = rakt.spatial.v(side*axis.x+slope*forward.x,side*axis.y+slope*forward.y,
+        side*axis.z+slope*forward.z)
+    .{normal:normal,radius_scale:std.f64.sqrt(rakt.spatial.dot(normal,normal)),
+        gain:-rakt.spatial.dot(normal,forward)}
+}
+
+/// Allow roundoff in the local plane arithmetic, independent of world origin.
+priv fn group_over(value:f64,bound:f64,extent:f64) -> bool {
+    !std.f64.is_finite(value) || !std.f64.is_finite(bound) || !std.f64.is_finite(extent) ||
+        value-bound > 3.552713678800501e-15*extent
+}
+
+priv fn group_contains(lens:rakt.spatial.Projection,eye:rakt.spatial.Point,targets:[GroupTarget],
+                       planes:[GroupPlane],near:f64,depth_scale:f64) -> bool {
+    for target in targets {
+        let offset = rakt.spatial.minus(target.center,eye)
+        let depth = rakt.spatial.dot(offset,lens.forward)
+        let radius = target.radius_m*depth_scale
+        let extent = std.num.max(std.f64.abs(depth),radius)
+        if group_over(near,depth-radius,std.num.max(extent,near)) { return false }
+        if lens.far_m is .Some(far) {
+            if group_over(depth+radius,far,std.num.max(extent,far)) { return false }
+        }
+        for plane in planes {
+            let distance = rakt.spatial.dot(plane.normal,offset)
+            let edge = target.radius_m*plane.radius_scale
+            let extent = std.num.max(edge,std.num.max(std.f64.abs(plane.normal.x*offset.x),
+                std.num.max(std.f64.abs(plane.normal.y*offset.y),std.f64.abs(plane.normal.z*offset.z))))
+            if group_over(distance,-edge,extent) { return false }
+        }
+    }
+    true
+}
+
+priv fn group_eye(lens:rakt.spatial.Projection,pullback:f64) -> rakt.spatial.Camera {
+    let camera = lens.camera
+    let eye = camera.eye
+    let forward = lens.forward
+    camera.eye = rakt.spatial.v(eye.x-forward.x*pullback,eye.y-forward.y*pullback,
+        eye.z-forward.z*pullback)
+    camera
+}
+
+priv fn group_eye_fit(lens:rakt.spatial.Projection,camera:rakt.spatial.Camera,targets:[GroupTarget],
+                      planes:[GroupPlane],near:f64,depth_scale:f64,budget:f64) -> Option<GroupFrame> {
+    if !valid_camera(camera) { return .None }
+    let travelled = rakt.motion.distance(lens.camera.eye,camera.eye)
+    if travelled == 0.0 || group_over(travelled,budget,budget) ||
+       !group_contains(lens,camera.eye,targets,planes,near,depth_scale) { return .None }
+    .Some(.{camera:camera,pullback_m:travelled})
+}
+
+/// Find the pullback that would move one rounded eye component one more float
+/// backward. The other components still follow the authored forward vector.
+priv fn group_next_retreat(original:f64,rounded:f64,forward:f64) -> f64 {
+    if forward == 0.0 { return std.f64.INFINITY }
+    let decreasing = forward > 0.0
+    let bits = std.f64.to_bits(rounded)
+    let next = if rounded == 0.0 {
+        if decreasing { 0x8000000000000001u64 } else { 1u64 }
+    } else if (rounded > 0.0) == decreasing { bits-1 } else { bits+1 }
+    (original-std.f64.from_bits(next))/forward
+}
+
+/// Keep all target spheres inside the lens by moving its eye backward.
+/// Inset is the fraction of the viewport reserved at each edge.
+/// Return the realised eye distance in metres. If rounding spoils the fit,
+/// try up to three further retreats within the limit, each based on the
+/// next representable coordinate along an eye axis.
+pub fn frame_group(lens:rakt.spatial.Projection,targets:[GroupTarget],inset:f64,max_pullback_m:f64) -> Option<GroupFrame> {
+    if targets.is_empty() || targets.len() > MAX_GROUP_TARGETS || !valid_camera(lens.camera) ||
+       !rakt.spatial.projection_valid(lens) || !std.f64.is_finite(inset) || inset < 0.0 || inset >= 0.5 ||
+       !std.f64.is_finite(max_pullback_m) || max_pullback_m < 0.0 { return .None }
+    let forward = lens.forward
+    let half_y = (1.0-2.0*inset)*90.0/lens.camera.focal_px
+    let half_x = half_y*lens.width.to_f64()/lens.height.to_f64()
+    // The farthest point of a sphere along a plane normal is its centre
+    // plus its radius scaled by the normal's length. A plane's signed gain
+    // determines how that distance changes as the eye moves back.
+    let planes = [group_plane(lens.side,forward,1.0,lens.shift_x-half_x),
+        group_plane(lens.side,forward,-1.0,-lens.shift_x-half_x),
+        group_plane(lens.up,forward,1.0,lens.shift_y-half_y),
+        group_plane(lens.up,forward,-1.0,-lens.shift_y-half_y)]
+    for plane in planes {
+        if !std.f64.is_finite(plane.gain) || !std.f64.is_finite(plane.radius_scale) { return .None }
+    }
+
+    let near = std.num.max(0.001,lens.camera.near_m)
+    let depth_gain = rakt.spatial.dot(forward,forward)
+    let depth_scale = std.f64.sqrt(depth_gain)
+    let pullback = 0.0
+    let limit = max_pullback_m
+    for target in targets {
+        if !std.f64.is_finite(target.radius_m) || target.radius_m <= 0.0 { return .None }
+        let offset = rakt.spatial.minus(target.center,lens.camera.eye)
+        let depth = rakt.spatial.dot(offset,forward)
+        let depth_radius = target.radius_m*depth_scale
+        let near_required = (near-depth+depth_radius)/depth_gain
+        if !std.f64.is_finite(near_required) { return .None }
+        pullback = std.num.max(pullback,near_required)
+        if lens.far_m is .Some(far) {
+            let far_limit = (far-depth-depth_radius)/depth_gain
+            if !std.f64.is_finite(far_limit) { return .None }
+            limit = std.num.min(limit,far_limit)
+        }
+        for plane in planes {
+            let distance = rakt.spatial.dot(plane.normal,offset)+target.radius_m*plane.radius_scale
+            if !std.f64.is_finite(distance) { return .None }
+            if plane.gain == 0.0 {
+                if distance > 0.0 { return .None }
+                continue
+            }
+            let bound = distance/plane.gain
+            if plane.gain > 0.0 { pullback = std.num.max(pullback,bound) }
+            else { limit = std.num.min(limit,bound) }
+        }
+    }
+    if pullback > limit { return .None }
+    if pullback == 0.0 { return .Some(.{camera:lens.camera}) }
+    let camera = group_eye(lens,pullback)
+    if group_eye_fit(lens,camera,targets,planes[0..4],near,depth_scale,max_pullback_m) is .Some(fit) {
+        return .Some(fit)
+    }
+    if !valid_camera(camera) { return .None }
+
+    let eye = lens.camera.eye
+    let rounded = camera.eye
+    let retreats = [group_next_retreat(eye.x,rounded.x,forward.x),
+        group_next_retreat(eye.y,rounded.y,forward.y),group_next_retreat(eye.z,rounded.z,forward.z)]
+    let best:Option<GroupFrame> = .None
+    let best_retreat = limit
+    for retreat in retreats {
+        if !std.f64.is_finite(retreat) || retreat <= pullback || retreat > best_retreat { continue }
+        let adjusted = group_eye(lens,retreat)
+        if group_eye_fit(lens,adjusted,targets,planes[0..4],near,depth_scale,max_pullback_m) is .Some(fit) {
+            best_retreat = retreat
+            best = .Some(fit)
+        }
+    }
+    best
+}
+
+test "group camera fits both sphere boundaries and keeps the authored lens" {
+    let camera = rakt.spatial.Camera {eye:.{x:0.0,y:0.0,z:0.0},focal_px:90.0,near_m:0.2}
+    let lens = rakt.spatial.projection(camera,180,180)
+    let lead = GroupTarget {center:.{x:-0.5,y:0.0,z:2.0},radius_m:0.25}
+    let other = GroupTarget {center:.{x:2.0,y:0.0,z:2.0},radius_m:0.8}
+    let together = frame_group(lens,[lead,other],0.125,2.0) ?? { assert false; return }
+    let reverse = frame_group(lens,[other,lead],0.125,2.0) ?? { assert false; return }
+    let alone = frame_group(lens,[lead],0.125,0.0) ?? { assert false; return }
+    assert together.pullback_m == 2.0 && together.camera.eye.z == -2.0
+    assert together.camera.focal_px == 90.0 && together.camera.near_m == 0.2
+    assert std.json.encode(together.camera) == std.json.encode(reverse.camera)
+    assert alone.pullback_m == 0.0 && std.json.encode(alone.camera) == std.json.encode(camera)
+    assert frame_group(lens,[lead,other],0.125,1.999) is .None
+    lens.shift_x = 0.125
+    let shifted = frame_group(lens,[lead,other],0.125,4.0) ?? { assert false; return }
+    assert shifted.pullback_m > together.pullback_m && shifted.pullback_m < 3.0
+}
+
+test "group camera refuses unsafe ranges and malformed inputs" {
+    let lens = rakt.spatial.projection(.{eye:.{x:0.0,y:0.0,z:0.0},near_m:0.5},320,180)
+    let close = GroupTarget {center:.{x:0.0,y:0.0,z:0.2},radius_m:0.2}
+    let fit = frame_group(lens,[close],0.0,1.0) ?? { assert false; return }
+    assert fit.pullback_m == 0.5
+    let broken = lens
+    broken.far_m = .Some(0.85)
+    assert frame_group(broken,[close],0.0,1.0) is .None
+    broken = lens
+    broken.shift_x = 1.0
+    assert frame_group(broken,[close],0.0,1.0) is .None
+    broken = lens
+    broken.width = 0
+    assert frame_group(broken,[close],0.0,1.0) is .None
+    let bad = close
+    bad.center.z = std.f64.NAN
+    assert frame_group(lens,[bad],0.0,1.0) is .None
+    bad = close
+    bad.radius_m = 0.0
+    assert frame_group(lens,[bad],0.0,1.0) is .None
+    assert frame_group(lens,[close],0.5,1.0) is .None
+    assert frame_group(lens,[close],0.0,std.f64.INFINITY) is .None
+    assert frame_group(lens,[],0.0,1.0) is .None
+    let too_many = Vec.filled<GroupTarget>(MAX_GROUP_TARGETS+1,close)
+    assert frame_group(lens,too_many.view_of(),0.0,1.0) is .None
+}
+
+test "group camera pulls back along a rotated lens at the far limit" {
+    let camera = rakt.spatial.Camera {eye:.{x:4.0,y:2.0,z:1.0},yaw:1.5707963267948966,
+        focal_px:90.0,near_m:0.25}
+    let lens = rakt.spatial.projection(camera,180,180)
+    lens.far_m = .Some(2.0)
+    let target = GroupTarget {center:.{x:2.0,y:2.0,z:0.0},radius_m:0.25}
+    let result = frame_group(lens,[target],0.0,5.0) ?? { assert false; return }
+    assert result.pullback_m > 3.35 && result.pullback_m < 3.36
+    assert result.camera.yaw == camera.yaw && result.camera.eye.y == camera.eye.y
+    assert std.f64.abs(result.camera.eye.z-camera.eye.z) < 0.000000001
+    assert std.f64.abs(result.camera.eye.x-camera.eye.x+result.pullback_m) < 0.000000001
+    lens.far_m = .Some(1.6)
+    assert frame_group(lens,[target],0.0,5.0) is .None
+}
+
+test "group camera treats off-axis planes as upper bounds or fixed sides" {
+    let camera = rakt.spatial.Camera {eye:.{x:0.0,y:0.0,z:0.0},focal_px:90.0}
+    let lens = rakt.spatial.projection(camera,180,180)
+    lens.shift_x = 0.75
+    let inside = GroupTarget {center:.{x:-2.0,y:0.0,z:2.0},radius_m:0.2}
+    let near = GroupTarget {center:.{x:-2.0,y:0.0,z:1.0},radius_m:0.2}
+    let unchanged = frame_group(lens,[inside],0.25,0.0) ?? { assert false; return }
+    let fits = frame_group(lens,[inside,near],0.25,6.0) ?? { assert false; return }
+    assert unchanged.pullback_m == 0.0 && fits.pullback_m > 0.856 && fits.pullback_m < 0.857
+
+    let tight = inside
+    tight.center.x = -0.75
+    assert frame_group(lens,[tight],0.25,6.0) is .Some(_)
+    assert frame_group(lens,[tight,near],0.25,6.0) is .None
+
+    lens.shift_x = 0.5
+    tight.center.x = -0.5
+    assert frame_group(lens,[tight],0.25,0.0) is .Some(_)
+    tight.center.x = 0.1
+    assert frame_group(lens,[tight],0.25,6.0) is .None
+}
+
+
+test "group camera validates the represented eye at a large origin" {
+    for z in [0.0f64,16777216.0] {
+        let eye = rakt.spatial.v(0.0,0.0,z)
+        let lens = rakt.spatial.projection(.{eye:eye,focal_px:90.0,near_m:0.5},180,180)
+        let target = GroupTarget {center:eye,radius_m:0.5}
+        let fit = frame_group(lens,[target],0.0,1.0) ?? { assert false; return }
+        assert fit.pullback_m == 1.0 && fit.camera.eye.z == z-1.0
+    }
+    let eye = rakt.spatial.v(0.0,0.0,1.0e16)
+    let lens = rakt.spatial.projection(.{eye:eye,focal_px:90.0,near_m:0.5},180,180)
+    let target = GroupTarget {center:eye,radius_m:0.5}
+    assert frame_group(lens,[target],0.0,1.0) is .None
+    lens.camera.near_m = 1.0
+    assert frame_group(lens,[target],0.0,1.5) is .None
+    let fit = frame_group(lens,[target],0.0,2.0) ?? { assert false; return }
+    assert fit.pullback_m == 2.0 && fit.camera.eye.z == eye.z-2.0
+    lens.far_m = .Some(2.2)
+    assert frame_group(lens,[target],0.0,2.0) is .None
+    lens.far_m = .None
+    lens.shift_x = 1.5
+    target.center.x = -1.4
+    assert frame_group(lens,[target],0.0,2.0) is .None
+}
+
+test "group camera repairs a rounded side-plane shortfall within the lens and movement bounds" {
+    for z in [4096.0f64,16777216.0] {
+        let lens = rakt.spatial.projection(.{eye:.{x:0.0,y:0.0,z:z},focal_px:90.0,near_m:0.5},180,180)
+        let targets:[GroupTarget;2] = [.{center:.{x:-1.575,y:0.0,z:z+2.0},radius_m:0.6},
+            .{center:.{x:1.575,y:0.0,z:z+2.0},radius_m:0.6}]
+        let fit = frame_group(lens,targets[0..2],0.125,2.0) ?? { assert false; return }
+        assert fit.pullback_m == z-fit.camera.eye.z
+        assert fit.pullback_m > 1.1 && fit.pullback_m < 1.10000001
+        assert frame_group(lens,targets[0..2],0.125,1.1) is .None
+        lens.far_m = .Some(3.7)
+        assert frame_group(lens,targets[0..2],0.125,2.0) is .None
+    }
+}
+
+test "group camera advances rounded coordinates with either sign and heading" {
+    let inner_step = 1.0/2199023255552.0
+    let outer_step = 2.0*inner_step
+    assert group_next_retreat(4096.0,4095.0,1.0) == 1.0+inner_step
+    assert group_next_retreat(-4096.0,-4095.0,-1.0) == 1.0+inner_step
+    assert group_next_retreat(-4096.0,-4097.0,1.0) == 1.0+outer_step
+    assert group_next_retreat(4096.0,4097.0,-1.0) == 1.0+outer_step
+}

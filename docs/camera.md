@@ -195,3 +195,73 @@ The same `prism.camera_priority` command also starts a linear blend toward a rai
 | Destination at tick 14 | −1,000 mm | −1,000 mm |
 
 To reproduce the first column, copy only `examples/consumer/prism/camera_priority.blood` from this revision into an SDK export of its parent and run `blood run prism.camera_priority --release`. The old run reports `ok: false` because it uses the outgoing rig's previous offer. The current run reports `ok: true`. These are deterministic CPU poses. This check does not measure live switching or wall clearance.
+
+## Frame a moving group
+
+Give [`rakt.camera.frame_group`](../engine/camera_group.blood) the authored projection and 1–32 world-space spheres covering the actors. The camera moves backward only as far as needed to fit every sphere within the inset at each edge. It keeps the authored orientation and focal length. The inset is a fraction of the full viewport on each side, below one half. Supply the maximum pullback in metres.
+
+```blood
+let lens = rakt.spatial.projection(camera,320,180)
+let group = rakt.camera.frame_group(lens,targets,0.1,6.0) ?? return .None
+lens.camera = group.camera
+```
+
+The fit checks four side planes, near clearance and any supplied far plane. The edges of a shifted lens can limit how far the camera pulls back. The fit rejects malformed targets or a group that cannot fit within the valid distance range. It checks the actual eye after world-coordinate rounding. If a rounded eye fails the fit, the solver tries up to three further retreats within the solved bounds, based on the next representable coordinate along each axis. Every candidate has to pass all lens planes and the movement budget. The solver returns the smallest passing candidate it tried, and `pullback_m` reports the distance the eye actually moved. The solve uses no physics queries. Treat the result as the desired view and use the [shoulder boom](#keep-the-camera-clear-of-walls) when walls constrain the camera. Combined group framing and wall clearance still require a route check for [#295](https://github.com/notakshayp/rakt/issues/295).
+
+From the [standalone Prism workspace](metal-consumer.md), render the same 120-tick spread and reunion with the fixed lead camera and with group framing.
+
+```sh
+blood run prism.camera_group --release -- --captures
+```
+
+The two matched tick-60 PNGs come from the native CPU renderer. The orange block represents the second actor. The command writes the images to `prism-results/camera-group/`. The **Group camera framing** row runs the same fixture without saving the PNGs.
+
+| Fixed lead camera | Group framing |
+| --- | --- |
+| ![Lead actor visible at the widest part of the route](evidence/camera-group-fixed-60.png) | ![Both separated actors inside the camera at the same tick](evidence/camera-group-fit-60.png) |
+
+| Native Linux x86-64 with Blood 0.0.19 | Fixed | Group |
+| --- | ---: | ---: |
+| Ticks that lose an actor | 35 | 0 |
+| Ticks with both actors inside the 10% inset | 45 | 120 |
+| Second-actor pixels at the widest spread | 0 | 440 |
+| Maximum pullback in metres | 0 | 4.934 |
+
+The group camera returned to the authored eye as the actors reunited. The second run reproduced all 120 poses and actor ID counts. The reported route time covers CPU drawing and ID checks. Foreground Metal timing, player-controlled changes and a route with walls remain pending.
+
+
+### Check large world origins
+
+Run `blood run prism.camera_group --release | jq '.origins'` in the exported SDK. Each row uses a half-metre sphere at the authored eye, a 180 × 180 projection with focal length 90 px, and zero yaw and pitch. To repeat the baseline, copy only the revised `prism/camera_group.blood` into an SDK exported from [921cc11](https://github.com/notakshayp/rakt/commit/921cc11fedbc4f9615f94b37935153284a2ead04).
+
+| Eye Z in metres | Near plane / budget in metres | Baseline | Revised |
+| ---: | ---: | --- | --- |
+| 0 | 0.5 / 1 | Moves 1 m, nearest depth 0.5 m | Moves 1 m, nearest depth 0.5 m |
+| 16,777,216 | 0.5 / 1 | Moves 1 m, nearest depth 0.5 m | Moves 1 m, nearest depth 0.5 m |
+| 10¹⁶ | 0.5 / 1 | Reports 1 m, moves 0 m, nearest depth −0.5 m | No fit |
+| 10¹⁶ | 1 / 1.5 | Reports 1.5 m, moves 2 m | No fit |
+| 10¹⁶ | 1 / 2 | Reports 1.5 m, moves 2 m | Reports and moves 2 m, nearest depth 1.5 m |
+
+The baseline route exits 1 with the added checks. The revised route exits 0. The original 120-tick route counts and both PNGs match the earlier export. The focused native tests also reject a rounded pose that crosses a far plane or shifted side plane. [Issue #295](https://github.com/notakshayp/rakt/issues/295)
+
+### Keep a side-plane fit after translating the shot
+
+Run `blood run prism.camera_group --release | jq '.translations'` with Blood 0.0.19 in the standalone SDK. In a 180 × 180 projection with 90 px focal length and a one-eighth inset, put two 0.6 m spheres at X ±1.575 m, 2 m ahead of the eye. Translate the camera and actors along Z together. The budget is 2 m. For the control, copy only the updated `prism/camera_group.blood` into an SDK exported from [c3c2055](https://github.com/notakshayp/rakt/commit/c3c2055b636bc15ef7b6b155406b126bebab660e).
+
+| Eye Z in metres | Control pullback | Revised pullback |
+| ---: | ---: | ---: |
+| 0 | 1.1 m | 1.1 m |
+| 4,096 | No fit | 1.1000000000003638 m |
+| 16,777,216 | No fit | 1.1000000014901161 m |
+
+Both translated poses still refuse a 1.1 m budget or a 3.7 m far plane because the next representable retreat would cross the bound. The control fixture exits 1 and the revised fixture exits 0. All 120 earlier CPU replay poses match, and both tick-60 PNGs still match the committed captures byte for byte. [Issue #295](https://github.com/notakshayp/rakt/issues/295)
+
+### Check the translation report
+
+From the repository root with Blood 0.0.19, run the same report validation used by the shared **Group camera framing** benchmark.
+
+```sh
+blood test --engine native --release --show-output -k 'group camera benchmark rejects stale translation evidence'
+```
+
+The complete report passes. Reports with an absent or empty translation list, three zero origins, a missing refusal flag, or a pullback outside the tolerance must fail. Each control retains the successful route and rounded-eye measurements. The shared benchmark at [3641c98](https://github.com/notakshayp/rakt/commit/3641c9836e4a3e13983a0cc65558d481250fb9d4) accepted these controls because it never inspected the translations. In an exported SDK, `blood test --engine native --release -k 'group camera demo requires all translated poses and refusal controls'` checks the same guards on the demo's typed measurements.
