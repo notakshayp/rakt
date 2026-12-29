@@ -39,12 +39,12 @@ priv fn stage_hot(rev:str,dir:str) -> Option<str> needs { std.sys.Process,std.sy
 }
 
 @derive(std.Json)
-priv struct HotMeasure { name:str, frames:u64, p10_ns:u64, allocations:u64 }
+priv struct HotMeasure { name:str, work:u64, frames:u64, p10_ns:u64, allocations:u64 }
 
 @derive(std.Json)
 priv struct HotReply { ok:bool, rows:Vec<HotMeasure> }
 
-priv enum HotStart { Invalid, End, Pair, New }
+priv enum HotStart { Invalid, End, Pair, New, ChangedWork(u64,u64) }
 priv struct HotList { names:Vec<str> = [], base_ended:bool = false }
 
 /// Only a successful, empty array marks the end of the list. A failed
@@ -53,7 +53,7 @@ priv fn hot_reply(raw:Option<str>) -> Option<HotReply> {
     let reply = std.json.decode<HotReply>(raw ?? return .None) ?? return .None
     if !reply.ok || reply.rows.len() > 1 { return .None }
     for row in reply.rows {
-        if row.name.trim().is_empty() || row.frames != 240 || row.p10_ns == 0 { return .None }
+        if row.name.trim().is_empty() || row.work == 0 || row.frames != 240 || row.p10_ns == 0 { return .None }
     }
     .Some(move reply)
 }
@@ -72,7 +72,10 @@ priv fn hot_start(mut list:HotList,first:Option<HotReply>,second:Option<HotReply
     if new.rows.is_empty() { return if old.rows.is_empty() { .End } else { .Invalid } }
     let name = new.rows[0].name
     if list.names.contains(name) { return .Invalid }
-    if !old.rows.is_empty() && (list.base_ended || old.rows[0].name != name) { return .Invalid }
+    if !old.rows.is_empty() {
+        if list.base_ended || old.rows[0].name != name { return .Invalid }
+        if old.rows[0].work != new.rows[0].work { return .ChangedWork(old.rows[0].work,new.rows[0].work) }
+    }
     list.names.push(name.clone())
     list.base_ended = old.rows.is_empty()
     if list.base_ended { .New } else { .Pair }
@@ -132,6 +135,9 @@ pub fn versus(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.St
         let head = first ?? return 1
         let sample = head.rows[0]
         let name = sample.name
+        if start is .ChangedWork(was,now) {
+            return hot_failure(dir,md,"Different workload for $name at system $s: $was and $now")
+        }
         if start is .New {
             md.push("| $name | new | | | ${sample.p10_ns} | ${sample.allocations} |\n")
             std.sys.Stdio.eprintln("$name is new")
@@ -161,6 +167,9 @@ pub fn versus(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.St
             }
             let head_row = hot_measure(q,name) ?? {
                 return hot_failure(dir,md,"Missing or invalid new result for $name in pair ${i+1}")
+            }
+            if base.work != sample.work || head_row.work != sample.work {
+                return hot_failure(dir,md,"Different workload for $name in pair ${i+1}: ${base.work} and ${head_row.work}, expected ${sample.work}")
             }
             ratios.push(head_row.p10_ns.to_f64()/base.p10_ns.to_f64())
             x.push(base.p10_ns)
@@ -203,16 +212,16 @@ test "the speed verdict needs a large and repeated slowdown" {
 
 test "the speed comparison distinguishes a missing sample from an empty list" {
     assert hot_reply(.None) is .None
-    let sample = "{\"name\":\"Spheres\",\"p10_ns\":73,\"allocations\":0,\"frames\":240}"
+    let sample = "{\"name\":\"Spheres\",\"work\":400,\"p10_ns\":73,\"allocations\":0,\"frames\":240}"
     for raw in ["", "{", "null", "{}", "{\"ok\":true}", "{\"ok\":true,\"rows\":{}}",
         "{\"ok\":false,\"rows\":[]}", "{\"ok\":false,\"rows\":[$sample]}",
         "{\"ok\":true,\"rows\":[$sample,$sample]}"] {
         assert hot_reply(.Some(raw.clone())) is .None
     }
-    for row in ["null", "{}", "{\"name\":\"\",\"p10_ns\":73,\"allocations\":0,\"frames\":240}",
-        "{\"name\":\"Spheres\",\"p10_ns\":0,\"allocations\":0,\"frames\":240}",
-        "{\"name\":\"Spheres\",\"p10_ns\":1,\"frames\":240}",
-        "{\"name\":\"Spheres\",\"p10_ns\":1,\"allocations\":-1,\"frames\":240}"] {
+    for row in ["null", "{}", "{\"name\":\"\",\"work\":400,\"p10_ns\":73,\"allocations\":0,\"frames\":240}",
+        "{\"name\":\"Spheres\",\"work\":400,\"p10_ns\":0,\"allocations\":0,\"frames\":240}",
+        "{\"name\":\"Spheres\",\"work\":400,\"p10_ns\":1,\"frames\":240}",
+        "{\"name\":\"Spheres\",\"work\":400,\"p10_ns\":1,\"allocations\":-1,\"frames\":240}"] {
         assert hot_reply(.Some("{\"ok\":true,\"rows\":[$row]}")) is .None
     }
     let empty = hot_reply(.Some("{\"ok\":true,\"rows\":[]}"))
@@ -222,7 +231,7 @@ test "the speed comparison distinguishes a missing sample from an empty list" {
     assert hot_start(mut list,.None,measured) is .Invalid
     assert hot_start(mut list,measured,.None) is .Invalid
     assert hot_start(mut list,.None,.None) is .Invalid
-    let other = hot_reply(.Some("{\"ok\":true,\"rows\":[{\"name\":\"Fog\",\"p10_ns\":1,\"allocations\":0,\"frames\":240}]}"))
+    let other = hot_reply(.Some("{\"ok\":true,\"rows\":[{\"name\":\"Fog\",\"work\":13824,\"p10_ns\":1,\"allocations\":0,\"frames\":240}]}"))
     assert hot_start(mut list,measured,other) is .Invalid
     assert hot_start(mut list,measured,measured) is .Pair
     assert hot_start(mut list,empty,other) is .New
@@ -235,8 +244,8 @@ test "the speed comparison distinguishes a missing sample from an empty list" {
 
 test "the speed comparison refuses a gap inside the base list" {
     let none = hot_reply(.Some(r#"{"ok":true,"rows":[]}"#))
-    let crate = hot_reply(.Some(r#"{"ok":true,"rows":[{"name":"Crates","p10_ns":70,"allocations":0,"frames":240}]}"#))
-    let animation = hot_reply(.Some(r#"{"ok":true,"rows":[{"name":"Animation","p10_ns":42,"allocations":0,"frames":240}]}"#))
+    let crate = hot_reply(.Some(r#"{"ok":true,"rows":[{"name":"Crates","work":100,"p10_ns":70,"allocations":0,"frames":240}]}"#))
+    let animation = hot_reply(.Some(r#"{"ok":true,"rows":[{"name":"Animation","work":256,"p10_ns":42,"allocations":0,"frames":240}]}"#))
     // Crates can be a new system only if the base list really ended.
     let list = HotList {}
     assert hot_start(mut list,none,crate) is .New
@@ -247,7 +256,7 @@ test "the speed comparison refuses a gap inside the base list" {
 }
 
 test "the speed comparison refuses a repeated system at the next index" {
-    let row = hot_reply(.Some(r#"{"ok":true,"rows":[{"name":"Spheres","p10_ns":70,"allocations":0,"frames":240}]}"#))
+    let row = hot_reply(.Some(r#"{"ok":true,"rows":[{"name":"Spheres","work":400,"p10_ns":70,"allocations":0,"frames":240}]}"#))
     let list = HotList {}
     assert hot_start(mut list,row,row) is .Pair
     assert hot_start(mut list,row,row) is .Invalid
@@ -255,16 +264,29 @@ test "the speed comparison refuses a repeated system at the next index" {
     assert list.names.len() == 1
 }
 
-test "the speed comparison requires whole timing and allocation counts" {
-    let sample = r#"{"ok":true,"rows":[{"name":"Crates","p10_ns":73,"allocations":42,"frames":240}]}"#
+test "the speed comparison requires whole work, timing and allocation counts" {
+    let sample = r#"{"ok":true,"rows":[{"name":"Crates","work":100,"p10_ns":73,"allocations":42,"frames":240}]}"#
     for n in ["null","true","\"1\"","1.5","-1","18446744073709551616"] {
+        assert hot_reply(.Some(sample.replace("100",n))) is .None
         assert hot_reply(.Some(sample.replace("73",n))) is .None
         assert hot_reply(.Some(sample.replace("42",n))) is .None
     }
+    assert hot_reply(.Some(sample.replace("100","0"))) is .None
+    assert hot_reply(.Some(sample.replace("\"work\":100,",""))) is .None
+}
+
+test "the speed comparison refuses changed workload before pairing" {
+    let raw = r#"{"ok":true,"rows":[{"name":"Spheres","work":400,"p10_ns":73,"allocations":0,"frames":240}]}"#
+    let measured = hot_reply(.Some(raw.clone()))
+    let changed = hot_reply(.Some(raw.replace("400","600")))
+    let list = HotList {}
+    assert hot_start(mut list,measured,changed) is .ChangedWork(400,600)
+    assert list.names.is_empty()
+    assert hot_start(mut list,measured,measured) is .Pair
 }
 
 test "the speed comparison rejects short frame runs even with a positive fastest tenth" {
-    let sample = r#"{"ok":true,"rows":[{"name":"Crates","p10_ns":73,"allocations":0,"frames":240}]}"#
+    let sample = r#"{"ok":true,"rows":[{"name":"Crates","work":100,"p10_ns":73,"allocations":0,"frames":240}]}"#
     assert hot_reply(.Some(sample.clone())) is .Some(_)
     for n in ["0","1","239","241","240.5","null"] {
         assert hot_reply(.Some(sample.replace("240",n))) is .None
