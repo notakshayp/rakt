@@ -467,9 +467,51 @@ The supported reach-8 mask matched byte for byte between builds. Scalar used 1,3
 
 The two masks are actual software Vulkan readbacks. Foreground Metal capture and timing remain open for [#209](https://github.com/notakshayp/rakt/issues/209).
 
+### Fog from a simulation grid
+
+The existing `fog` pass keeps its bindings. A consumer with a `Medium.cells`
+volume can opt into `rakt.kernels.fog_cells`. Use `rakt.haze.fog_cells_from`
+with the same origin as the puff, lamp and sun rows. Bind the returned
+`density` after the fog output buffer. It has a seven-float header followed
+by the grid in x-fastest order. Reuse `numbers` as-is with `fog_sum`. The grid
+upload refuses invalid dimensions, a nonfinite or unusable spacing, missing or
+nonfinite densities and grids above 4,000,000 cells.
+
+Export the [standalone SDK](metal-consumer.md#check-assets-before-opening-metal)
+with Blood 0.0.19 and the [Linux Vulkan tools](linux-vulkan.md#what-you-need).
+Run these commands in the export. The first deliberately exits 1 and the
+second exits 0.
+
+```sh
+blood run shadecheck.main --release -- fog-cells legacy
+blood run shadecheck.main --release -- fog-cells
+```
+
+The `legacy` command uses the same fixture and the unchanged layout that
+[555ff6e](https://github.com/notakshayp/rakt/commit/555ff6e95f24064094131f520579baa92fbcf4e4)
+refuses. Its CPU path still finds four fogged view boxes. The second command
+binds a 2 × 2 × 2 simulation grid and then clears its density. The same setup
+runs at zero and both ±16,777,216 m origins with Vulkan validation enabled.
+
+| Observed on Linux x86-64 with llvmpipe (LLVM 19.1.7) | Legacy | With the density buffer |
+| --- | ---: | ---: |
+| Fogged boxes on CPU, per smoke frame | 4 | 4 |
+| Fogged boxes on device, per smoke frame | No dispatch | 4 |
+| Glow and ray-sum fields outside 0.00001 | No readback | 0 across six frames |
+| Largest field difference, rounded up | No readback | 0.000000106 |
+| Density buffer / total resident fixture bytes | No upload | 60 / 40,000 B |
+| Dispatches per frame | 0 | 2 |
+
+The check compares all four fields in each of 512 boxes and all 64 cumulative
+rays at every depth in each frame.
+Clear controls matched exactly and validation produced no stderr. The
+**Simulation fog on Vulkan** benchmark checks the same case. These are
+software Vulkan results. Metal and physical GPU timing remain open in
+[#209](https://github.com/notakshayp/rakt/issues/209).
+
 ## Limits
 
-- Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling, lamps with their shadows and decals are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
+- Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling, lamps with their shadows and decals are written this way so far. The original `fog` pass refuses simulation grids. Use `fog_cells` to supply one. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
 - The Vulkan device was a software one. No time on graphics hardware is known.
 - The HLSL text compiles with `glslangValidator`. Microsoft's compiler has not seen it, and it has not run.
 - Lists only. Pictures, samplers, counters and shared memory within a group are missing.
