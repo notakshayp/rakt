@@ -1,0 +1,139 @@
+namespace rakt.resample
+
+/// Changes the rate of a whole sound. It filters with a Kaiser-windowed sinc
+/// split into one row of weights per output phase (J. F. Kaiser, 1974;
+/// R. E. Crochiere and L. R. Rabiner, Multirate Digital Signal Processing, 1983).
+///
+/// Promises, as parts of the lower rate's Nyquist limit: up to 0.91 passes
+/// within 0.01 dB, and from 1.0 on everything is at least 100 dB down.
+const PASS:f64 = 0.91
+/// Half the filter's length, in frames of the lower rate.
+const REACH:u64 = 80
+/// Kaiser's formula gives 111 dB for this length and transition. That leaves
+/// room above the 100 dB promise for rounded weights.
+const BETA:f64 = 11.27
+/// Weights are whole numbers with 30 bits after the point, so sums are exact
+/// and do not depend on the order or the machine.
+const ONE:i64 = 1073741824
+const RATES:[u64;14] = [8000,11025,12000,16000,22050,24000,32000,44100,48000,64000,88200,96000,176400,192000]
+const MOST_FRAMES:u64 = 268435456
+
+/// The work of a conversion, known before any memory is taken. The filter
+/// holds `rows*taps` weights of eight bytes, at most 3.4 MB.
+@derive(Copy)
+pub struct Plan { pub up:u64, pub down:u64, pub taps:u64, pub rows:u64, pub frames:u64 }
+
+/// Interleaved signed 16-bit steps. `clipped` counts steps that were too loud
+/// for 16 bits after filtering.
+pub struct Sound { pub pcm:Vec<i64>, pub channels:u64, pub rate:u64, pub frames:u64, pub clipped:u64 }
+
+priv fn shared(a:u64,b:u64) -> u64 { let x = a; let y = b; while y != 0 { let t = x%y; x = y; y = t }; x }
+priv fn known(rate:u64) -> bool { for r in RATES { if r == rate { return true } }; false }
+
+/// Sizes for a sound, or why it is refused: `rate`, `channels`, `length` or
+/// `limit`. `most` is the largest number of output steps in all channels.
+pub fn plan(frames:u64,channels:u64,from:u64,to:u64,most:u64) -> Result<Plan,str> {
+    if !known(from) || !known(to) { return .Err("rate") }
+    if channels != 1 && channels != 2 { return .Err("channels") }
+    if frames == 0 || frames > MOST_FRAMES { return .Err("length") }
+    let g = shared(from,to)
+    let up = to/g
+    let down = from/g
+    let size = (frames*up+down-1)/down
+    if size > most/channels { return .Err("limit") }
+    if up == down { return .Ok(.{up:1,down:1,taps:0,rows:0,frames:size}) }
+    let taps = (REACH*std.num.max<u64>(up,down)+up-1)/up*2
+    .Ok(.{up:up,down:down,taps:taps,rows:std.num.min<u64>(up,size),frames:size})
+}
+
+/// The modified Bessel function I0, summed until terms no longer matter.
+priv fn bessel(x:f64) -> f64 {
+    let sum:f64 = 1.0
+    let term:f64 = 1.0
+    let k:f64 = 1.0
+    while sum+term > sum { term *= x*x/(4.0*k*k); sum += term; k += 1.0 }
+    sum
+}
+
+/// Row r holds the weights of output frames r, r+up, r+2*up and so on.
+priv fn weights(p:Plan) -> Vec<i64> {
+    let table:Vec<i64> = Vec.with_capacity(p.rows*p.taps)
+    let row = Vec.filled<f64>(p.taps,0.0)
+    let wide = std.num.max<u64>(p.up,p.down).to_f64()
+    let cut = 3.141592653589793*(PASS+1.0)/2.0
+    let top = bessel(BETA)
+    for r in 0..p.rows {
+        let phase = (r*p.down%p.up).to_i64()
+        let sum = 0.0
+        for t in 0..p.taps {
+            // Distance from the output frame, in frames of the lower rate.
+            let x = (((t+1).to_i64()-(p.taps/2).to_i64())*p.up.to_i64()-phase).to_f64()/wide
+            let edge = x/REACH.to_f64()
+            let v = if std.f64.abs(edge) >= 1.0 { 0.0 } else { (if x == 0.0 { 1.0 } else { std.f64.sin(cut*x)/(cut*x) })*bessel(BETA*std.f64.sqrt(1.0-edge*edge))/top }
+            row[t] = v
+            sum += v
+        }
+        let left = ONE
+        for v in row { let w = std.f64.round(v/sum*ONE.to_f64()).to_i64(); table.push(w); left -= w }
+        // Each row adds up to exactly one. The weight nearest the output frame
+        // takes the rounding, a few parts in a billion.
+        let near = r*p.taps+p.taps/2-1+(if phase*2 > p.up.to_i64() { 1u64 } else { 0u64 })
+        table[near] += left
+    }
+    table
+}
+
+/// To the nearest step, halves away from zero, then clipped to 16 bits.
+@inline
+priv fn settle(sum:i64,mut clipped:u64) -> i64 {
+    let v = if sum < 0 { -((ONE/2-sum)>>30) } else { (sum+ONE/2)>>30 }
+    if v > 32767 { clipped += 1; return 32767 }
+    if v < -32768 { clipped += 1; return -32768 }
+    v
+}
+
+/// Convert mono or stereo between two known rates. Output frame j sits at the
+/// time of input frame j*from/to, so there is no delay to remove. Frames before
+/// the start and after the end count as silence. The result has
+/// frames*to/from frames, rounded up. An equal rate returns the same steps.
+/// Refuses with `rate`, `channels`, `length`, `limit` or `sample`.
+pub fn convert(pcm:[i64],channels:u64,from:u64,to:u64,most:u64) -> Result<Sound,str> {
+    if channels != 1 && channels != 2 { return .Err(if known(from) && known(to) { "channels" } else { "rate" }) }
+    let size = pcm.len()/channels
+    let p = plan(size,channels,from,to,most)?
+    if pcm.len()%channels != 0 { return .Err("length") }
+    for v in pcm { if v < -32768 || v > 32767 { return .Err("sample") } }
+    let out:Vec<i64> = Vec.with_capacity(p.frames*channels)
+    if p.up == p.down { for v in pcm { out.push(v) }; return .Ok(.{pcm:move out,channels:channels,rate:to,frames:size,clipped:0}) }
+    let table = weights(p)
+    let half = p.taps/2-1
+    let clipped = 0u64
+    let row = 0u64
+    let at = 0u64
+    let phase = 0u64
+    for _ in 0..p.frames {
+        // Weight t belongs to input frame at+t-half. Skip those outside.
+        let lo = if half > at { half-at } else { 0 }
+        let hi = std.num.min<u64>(p.taps,size+half-at)
+        let w = table.view_of()[row*p.taps+lo..row*p.taps+hi]
+        let first = at+lo-half
+        if channels == 1 {
+            let part = pcm[first..first+w.len()]
+            let sum = 0i64
+            for i in 0..w.len() { sum += w[i]*part[i] }
+            out.push(settle(sum,mut clipped))
+        } else {
+            let part = pcm[first*2..(first+w.len())*2]
+            let l = 0i64
+            let r = 0i64
+            for i in 0..w.len() { l += w[i]*part[i*2]; r += w[i]*part[i*2+1] }
+            out.push(settle(l,mut clipped))
+            out.push(settle(r,mut clipped))
+        }
+        row = if row+1 == p.rows { 0 } else { row+1 }
+        phase += p.down
+        at += phase/p.up
+        phase %= p.up
+    }
+    .Ok(.{pcm:move out,channels:channels,rate:to,frames:p.frames,clipped:clipped})
+}
