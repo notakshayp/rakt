@@ -64,3 +64,16 @@ blood run prism.evidence_windows --release | jq '.motion_receipt'
 ```
 
 Expect both invalid components to serialize as zero with `motion_valid=false`, a successful typed JSON round trip, and a clean window. Use the validity flag to interpret the numeric fields. A second control uses finite components with missing previous depth. Their recorded values are preserved and the motion remains unusable. The valid control and all six existing fault windows still pass.
+
+## Measure CPU window inspection
+
+Export the standalone SDK as above and run with Blood 0.0.19.
+
+```sh
+blood run prism.evidence_window_cost --release
+blood run prism.evidence_windows --release > windows.json
+```
+
+The timing command pre-renders the same three 64 × 48 fence views at ticks 24 and 25. It reports the median of seven 1,000-window batches, excluding rendering, report serialization and file writes. For the control copy only the revised `prism/evidence_windows.blood` into the SDK exported from [555ff6e](https://github.com/notakshayp/rakt/commit/555ff6e95f24064094131f520579baa92fbcf4e4).
+
+Three runs per build, interleaved on a shared Linux x86-64 host, gave batch medians of 349–429 ms before and 175–283 ms after. The median of those three was 400 ms before and 251 ms after. Each batch compared 2,424,000 stable pixels and the receipt digest matched. The original fence command and all seven existing files under `prism-results/replays` also matched byte for byte. The window now validates the three image buffers once, then reuses that validation when reading probes and comparing matched surfaces. This measures CPU inspection only. [Issue #67](https://github.com/notakshayp/rakt/issues/67)
