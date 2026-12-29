@@ -81,7 +81,7 @@ The body is exactly symmetric, so some lines run along an edge and rounding deci
 
 Time is the median of five runs on a shared Linux x86-64 virtual machine. The run may hold up to 39 MB besides its input. With 900 joints in place of the nine bones it took 2.4 s.
 
-A separate program with SciPy 1.18.1 worked the weights out again from the rules above. It tests every line against every triangle, decides what is inside by winding number and runs a full search for each joint. On a closed body, the same body turned, and one with arms, all weights agree to within 2 × 10⁻⁵, which is the rounding to 1/65536.
+A separate program with SciPy 1.18.1 worked the weights out again from the rules above. It tests every line against every triangle, decides what is inside by winding number and runs a full search for each joint. On a closed body, the same body turned, and one with arms, all weights agree to within 2.1 × 10⁻⁵. Rounding to 1/65536 explains that.
 
 ### Other shapes
 
