@@ -282,13 +282,15 @@ Run `blood run rakt.bench` or `blood run prism.presented` in the [exported SDK](
 
 Pass consecutive, positive frame IDs to [`rakt.timing.presented_route`](../engine/presentation.blood). Include a row for every attempt. Use actual presentation times and the corresponding input sampling times in microseconds on the same monotonic clock. Mark the first frame after a cut. Use `.None` for a skipped presentation or unknown input. Input delay measures sample to display, excluding any delay before sampling.
 
-The report preserves frame IDs and simulation ticks, including resets. A cut suppresses the incoming interval. A skip suppresses both adjacent intervals and has no input delay. Check skipped counts alongside misses. Each interval strictly over one period counts once. Nearest-rank percentiles use only known values. The first longest interval wins ties. Unknown delays remain null, including the entire input summary when no sample is known.
+The report preserves frame IDs and simulation ticks. Mark a playback restart or backwards seek with a cut, including when its drawable was skipped. A cut suppresses the incoming interval. A skip suppresses both adjacent intervals and has no input delay. Two presentations can share a simulation tick. Check skipped counts alongside misses. Each interval strictly over one period counts once. Nearest-rank percentiles use only known values. The first longest interval wins ties. Unknown delays remain null, including the entire input summary when no sample is known.
 
 The query rejects missing frame IDs, non-increasing presentation times, backwards input samples, input after the corresponding presentation, rates outside 1–1,000,000 Hz and routes without a usable interval. Known input samples may tie at microsecond precision. Queued input can precede the previous frame’s presentation. A cut or skip keeps the same clock. The query runs offline and does not collect device timestamps.
 
 The same fixture reports `input_clock` for a three-frame recording. The control has equal input timestamps, increasing presentation times and `clean_complete: true`. Changing only the second input from 10,000 to 9,500 µs must report `rejected` in both `reversed` and `reversed_warmup`. The warmed trial drops the first frame from its statistics while still checking the input clock across that boundary. On the previous revision both malformed trials reported `complete`.
 
 The early-presentation control changes only the first display timestamp, from 15,000 to 9,999 µs, while leaving its input at 10,000 µs. Both timestamp streams still satisfy the ordering rules across frames. The full trial already rejected this receipt. The warmed trial previously reported `complete` after discarding it. Both `early_presentation` and `early_presentation_warmup` now report `rejected` in the portable fixture. This does not measure a device clock.
+
+The `tick_segments` control uses ticks 18, 19, 3 and 4. The previous analyzer counted the unmarked reset as a 64,000 µs hitch at frame 3. It now refuses that route, including when the reset frame has no presentation. Marking the reset as a cut gives two 16,000 µs intervals with zero misses. The repeated-tick control gives three 16,000 µs intervals. These are supplied timestamps.
 
 ## Check stable surfaces
 
