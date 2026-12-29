@@ -1,6 +1,6 @@
 # Replay a two-tick defect
 
-Run `blood run rakt.bench` at a committed checkout using Blood 0.0.19. The **Reproduction windows** row writes `replay-probes.json` plus one file per fault to the run directory. In an [exported consumer](../examples/consumer) run `blood run prism.evidence_windows`. It writes the same payloads to `prism-results/replays` and prints the combined record.
+Run `blood run rakt.bench` at a committed checkout using Blood 0.0.19. The **Reproduction windows** row writes `replay-probes.json` plus one file per fault to the run directory. In an [exported consumer](../examples/consumer) run `blood run prism.evidence_windows --release`. It writes the same payloads to `prism-results/replays` and prints the combined record.
 
 The [fence game](../examples/consumer/prism/evidence_windows.blood) generates a 56-tick reference pan with a moving fence, an opaque wall and glass. It evaluates 55 pairs with no injected change. The first tick is a cut. Each planted fault is reproduced twice from tick 24 and tick 25 alone. All six serialized windows must agree exactly with their own second run.
 
@@ -54,3 +54,13 @@ blood test --engine native --release --show-output -k 'route diagnostics agree'
 The fixture uses a 16,000 µs next-frame interval. Both verdicts accept the clean pair. Adding a 500 µs incoming interval to the prior cut makes `malformed_route`, `malformed_window` and `malformed_probe` all false. With the earlier route validator, the same fixture printed `malformed_route=true` and failed. Clearing the cut accepts the 500 µs interval in the continuous control. These are supplied timestamps, with no device measurement.
 
 A held image can also fail lighting checks. Invalid views, a skip, a cut across the pair, unusable thresholds or insufficient stable samples return no evidence. The offline CPU-rendered fence and injected offset test diagnostics. A device run must supply independent presentation and resource measurements.
+
+### Read a receipt with unavailable motion
+
+For [#67](https://github.com/notakshayp/rakt/issues/67), the same rendered fence window carries nonfinite motion on the candidate probe with its input validity bit still set. Earlier exports wrote null components and advertised valid motion. The typed replay-window reader could not load those numeric fields.
+
+```sh
+blood run prism.evidence_windows --release | jq '.motion_receipt'
+```
+
+Expect both invalid components to serialize as zero with `motion_valid=false`, a successful typed JSON round trip, and a clean window. Use the validity flag to interpret the numeric fields. A second control uses finite components with missing previous depth. Their recorded values are preserved and the motion remains unusable. The valid control and all six existing fault windows still pass.
