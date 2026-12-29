@@ -13,3 +13,5 @@ Metal and QuartzCore are supplied by macOS. The original shaders in platform/pro
 The image in docs/reference/monsoon.jpg is original AI-generated concept art for discussion. No game loads it. Last Light uses procedural shading and original Blood-synthesized audio.
 
 The optional [Alpine Scans demo](docs/alpine-scans.md) uses [Poly Haven assets](https://polyhaven.com/license) under CC0 1.0. The repository includes the [download manifest](docs/evidence/alpine-scans-assets.json) and rendered sample images. The source textures and models are downloaded separately.
+
+The star places, drifts and magnitudes in examples/consumer/heavencheck/reference.json are facts from [Wikidata](https://www.wikidata.org/wiki/Wikidata:Copyright), published under CC0 1.0. The directions beside them were computed with Skyfield 1.55 (MIT) and the JPL ephemeris DE440s. Neither is shipped or linked.

@@ -1,0 +1,77 @@
+# Sun, moon and stars
+
+[Sky](../engine/heavens.blood) · [Tests](../engine/heavens_tests.blood) · [Example](../examples/consumer/heavencheck/main.blood) · [Check](../bench/heavens.blood)
+
+`rakt.heavens` tells where the sun, the moon and the stars stand for a date, a time and a place on the earth. It covers the years 1900 to 2100.
+
+![Orion, Sirius and a nearly half moon above dark hills](evidence/night-sky.png)
+
+Seville on 23 February 2026 at 20:30 UTC, looking south-west with north behind you. The example draws the moon eight times as wide as it really is, so that its lit side shows.
+
+## Use it
+
+```blood
+let sky = rakt.heavens.sky(.{year:2026,month:2,day:23,hour:20,minute:30},.{latitude:37.3891,longitude:-5.9845}) ?? return .None
+let sirius = rakt.heavens.star(.{right_ascension:101.287155,declination:-16.716116,drift_east:-546.0,drift_north:-1223.1},sky.years) ?? return .None
+let direction = rakt.heavens.turn(sky.stars,sirius)
+```
+
+1. **+X is east, +Y is up and +Z is north**, like the wind of [rakt.atmosphere](atmosphere.md). All directions are unit vectors from the eye toward the body. A `rakt.lighting.Light` needs the opposite direction.
+2. `moon_lit` is the lit share of the disc from 0 to 1. `moon_side` points across the sky from the middle of the moon to its lit side. When the moon is exactly in line with the sun, any direction across the sky is returned.
+3. `sky.stars` turns fixed star directions into the local sky. Compute it once and use it for every star. `star` makes a direction from a catalogue place for 2000.0 and its drift in thousandths of an arcsecond per year.
+4. Times are UTC and longitude is positive to the east. At a pole, +Z follows the longitude you give.
+
+`sky` returns nothing for dates and times that do not exist, places off the globe, years out of range and numbers that are not finite. It also refuses the 60th second of a leap second. `star` refuses numbers out of range.
+
+## What is included
+
+| Included | Left out |
+| --- | --- |
+| The moon's shift for a place on the ground, almost one degree | Bending of light by the air (refraction), about 0.5° at the horizon |
+| Flattened earth (WGS84) at sea level | Height above the sea |
+| Slow turning and nodding of the earth's axis | The yearly 0.006° swing of the stars (aberration) |
+| Drift of the stars | Distance of the stars |
+
+The formulas come from Jean Meeus, *Astronomical Algorithms*, second edition, chapters 7, 11, 12, 21, 22, 25, 47 and 48. The moon uses the 34 largest terms in longitude, 19 in latitude and the largest corrections. The clock correction uses the polynomials by Espenak and Meeus, NASA/TP-2006-214141.
+
+## Check it
+
+The **Sun, moon and stars** row in the [shared suite](benchmarks.md) compares 26 dates and places with values from Skyfield 1.55 and the JPL ephemeris DE440s. They include both hemispheres, both poles, new, half and full moons, leap days, the date line and both ends of the range. In an exported SDK:
+
+```sh
+blood run heavencheck.main --release
+```
+
+The targets were set before the first measurement.
+
+| Difference from Skyfield | Target | Worst | Mean |
+| --- | ---: | ---: | ---: |
+| Sun | 0.02° | 0.0064° | 0.0029° |
+| Moon | 0.05° | 0.0199° | 0.0058° |
+| 47 stars | 0.02° | 0.0078° | 0.0046° |
+| Lit share of the moon | 0.002 | 0.0002 | |
+| Lit side, for moons 1% to 99% lit | 1° | 0.024° | |
+
+| Cost | Time |
+| --- | ---: |
+| A whole sky | 2.3 µs |
+| One star, with its drift | 0.12 µs |
+
+Times are medians from one core of a shared Linux x86-64 virtual machine. The moon is about 0.5° wide.
+
+A separate run outside the repository compared 3,000 random times and places over the whole range, with three stars each. The worst errors were 0.0114° for the sun, 0.0266° for the moon and 0.0085° for the stars.
+
+The unit tests also repeat worked examples from the book for the calendar, sidereal time, sun, moon and precession.
+
+### Where the numbers come from
+
+- `reference.json` was made by a script outside the repository. It calls Skyfield's `wgs84.latlon`, `observe`, `apparent` and `altaz` without pressure, so there is no refraction.
+- Star places, drifts and visual magnitudes come from [Wikidata](https://www.wikidata.org), read by Hipparcos number on 29 December 2026. Wikidata publishes its data under [CC0](https://creativecommons.org/publicdomain/zero/1.0/).
+- Skyfield reads dates from 1972 to 2026 as UTC. For other years the reference uses UT1, the time of the turning earth, because UTC did not exist in its present form or its leap seconds are unknown.
+
+## Limits
+
+- The clock is taken as UT1. While leap seconds are kept, UTC stays within 0.9 s of it, which is 0.004°.
+- Nobody knows how the earth will slow down until 2100. The two forecasts used here differ by about 106 s then, which moves the moon by about 0.016°.
+- Planets, eclipses, sky colors, and a link to the lights and the clock of `rakt.atmosphere` are not part of this module.
+- Repeated calls give identical results on one machine. Other systems may differ in the last digits, because they bring their own sine and cosine.
