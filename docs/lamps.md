@@ -62,7 +62,19 @@ git show HEAD:engine/lamps_atlas.blood > "$consumer/kit/engine/lamps_atlas.blood
 test "$status" -eq 1
 ```
 
-These are CPU reference results on Linux x86-64. The test measures work and exact agreement in one scene. It gives no GPU timings. If several faces need drawing and exceed the budget, an existing shadow can stay stale until its turn. This change leaves the sun rings and the fixed atlas size unchanged.
+These are CPU reference results on Linux x86-64. The test measures work and exact agreement in one scene. It gives no GPU timings. When only a caster moves, an existing shadow may stay stale until its turn. The sun rings and fixed atlas size are unchanged.
+
+### Moving a lamp while the atlas is busy
+
+A depth map drawn from another lamp position cannot be read from the new position. The wheel check also moves the lamp 1.6 m to the right while keeping the wheel and camera fixed. It stops drawing for one frame and checks the shadow at the point on the floor directly behind the wheel hub. Repeat the control above with `029745f` as the atlas revision to isolate this case.
+
+| CPU reference | 029745f | Current |
+| --- | --- | --- |
+| Old tile indices exposed at zero budget | 6 | 0 |
+| Fraction of light at the blocked point | 1.0 | 0.0 |
+| New shadow correct after drawing six tiles | Yes | Yes |
+
+Until each new projection is drawn, `lit` returns zero and `lamp_tiles` reports −1 for that face. This prevents light shining through a blocker. The trade-off is a dark face while waiting, which can persist if the lamp moves every frame and the budget stays too low. A moved tile retains its place in the redraw queue, behind never-drawn tiles. No device timing or coarse shadow fallback is included.
 
 ## Check it
 
