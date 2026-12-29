@@ -86,4 +86,4 @@ About 80% of the lights were far enough to count as points. Times are from one c
 - `rakt.lamps.sort` does not know these lights yet.
 - Switching between the shape and a point can step by up to the error above. Where the light meets the surface or its own face at a flat angle, that was up to 5.6% of the little light that is there.
 - The fading is measured from the middle. A long light with a short reach is therefore dim near its ends, even close to its face.
-- `incoming` loses digits for tiny lights very far away. A square of 1 mm was off by up to 0.004% at 1 km and 0.4% at 9 km. `swift` uses a point there.
+- `incoming` loses digits for tiny lights very far away. A square of 1 mm was off by about 0.01% at 1 km and 0.5% at 9 km. `swift` uses a point there.
