@@ -155,7 +155,26 @@ The fixture queues one PCM16 voice in a one-wall space. The reflected path has a
 
 To exercise the previous mixer, copy only `prism/mixer_storage.blood` into an SDK export from [8a1e7ec](https://github.com/notakshayp/rakt/commit/8a1e7ecbf08b34477621904b816aaddc1803f53c). The previous fixture exits 1 because it sees eight allocations. The revised fixture exits 0. Both report the same reflected WAV BLAKE3 digest `60938ec482758e42da996b9e1609d8e5214641b6e348b2bcfbb67269c59d4c13`. Removing the wall changes the PCM.
 
-The stock 68,400-frame cave walk also produces a byte-identical WAV. The allocation count covers a preallocated, warmed producer block. Queueing a voice, growing the event log and growing the output buffer can allocate. For a device callback use the separate [speaker line](live-sound.md).
+The stock 68,400-frame cave walk also produces a byte-identical WAV. The allocation count covers a preallocated, warmed producer block. Queueing a voice, draining an owned event snapshot and growing the output buffer can allocate. For a device callback use the separate [speaker line](live-sound.md).
+
+## Check event storage after a drain
+
+The mixer reserves space for 256 event records upfront when it opens. The `peak_buffer_bytes` meter still counts the audio buffers listed above and excludes event storage. Draining events returns an owned snapshot and keeps the log's capacity. A native test fills the log, drops the next event, drains it and verifies that a later event is admitted without changing that snapshot or resetting the drop counter.
+
+Run the following in a standalone export with Blood 0.0.19. Copy only the new `prism/mixer_event_storage.blood` into an SDK export from [0ca7c79](https://github.com/notakshayp/rakt/commit/0ca7c7929f8f57979d0a79ea4fa99cfb38db25d2) to exercise the previous path.
+
+```sh
+blood run prism.mixer_event_storage --release
+```
+
+The fixture queues two PCM16 cues with preallocated output, renders the first START at sample 0 and drains the log. It measures the next block, where the second cue starts at sample 32.
+
+| Native Linux observation | Previous | Revised |
+| --- | ---: | ---: |
+| Allocations in the block after draining | 1 | 0 |
+| Dropped events and underruns | 0 / 0 | 0 / 0 |
+
+The previous check exits 1 and the revised check exits 0. Both produce START events at the same samples and the same WAV BLAKE3 `efee2c652c783de14aff0e8a61f4f0f31cb19379289d0d311216a20fd49741e6`. The stock 68,400-frame cave WAV also matches byte for byte. This measures rendering after draining. Creating the owned snapshot can still allocate, and device playback remains open in [#303](https://github.com/notakshayp/rakt/issues/303).
 
 ## Check simultaneous cue arrivals
 
