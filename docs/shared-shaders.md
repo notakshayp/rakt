@@ -414,6 +414,37 @@ into that coordinate system. The two frame buffers still store only light
 and thickness. The existing functions without `_from` keep absolute
 coordinates.
 
+### Stationary fog error cleanup
+
+In the exported SDK, with Blood 0.0.19 and the Vulkan validation layer, run:
+
+```sh
+VK_LAYER_DUPLICATE_MESSAGE_LIMIT=100 blood run shadecheck.main --release -- fog-still-cleanup
+```
+
+The native fixture refuses the last allocation of the frame list after
+allocating the retained and partial frame buffers. It then runs the puff
+pass and asks the ray-sum pass to dispatch zero rays. The report must contain
+`"allocation_refused":true` and `"dispatch_refused":true`. Check both stdout
+and stderr for Vulkan validation messages. The shared **Stationary fog error
+cleanup on Vulkan** row checks both the JSON and the messages.
+
+For the control on
+[`6ef8f30`](https://github.com/notakshayp/rakt/commit/6ef8f30f3ef6ed391bf78a670bb1b4eaf23baeb0),
+copy the revised `shadecheck/main.blood` and `shadecheck/fog_still.blood`
+into a disposable export. In `still_fog`, move the deferred list release
+back to the end of each frame and the deferred retained-buffer release
+back to the success exit. Keep both refusal controls and rerun the command.
+
+| Linux x86-64, llvmpipe (LLVM 19.1.7) | Success-only release | Release on exit |
+| --- | ---: | ---: |
+| Live buffers reported at shutdown | 23 | 0 |
+| Live device memory allocations reported at shutdown | 23 | 0 |
+
+Both runs reported the expected errors. The normal `fog-origin` report
+matched byte for byte across all six frames. The controls measure resource
+ownership on software Vulkan for [#209](https://github.com/notakshayp/rakt/issues/209).
+
 ### Disable contact shadows
 
 Use Blood 0.0.19, the [standalone SDK export](metal-consumer.md#check-assets-before-opening-metal) and the [Linux Vulkan tools](linux-vulkan.md#what-you-need). From the exported consumer run:
