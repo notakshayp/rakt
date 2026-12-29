@@ -31,7 +31,7 @@ All of this is checked before any memory is taken.
 
 ## Rules
 
-- **Length.** `frames * to / from`, rounded up. Every output frame lies inside the sound. Going to another rate and back can add one frame.
+- **Length.** `frames * to / from`, rounded up. Every output frame lies inside the sound. Going to another rate and back can add frames, at most 23, from 192,000 to 8,000 Hz and back. Keep the original length and cut to it.
 - **Place.** Output frame `j` belongs to the time of input frame `j * from / to`. The filter is symmetric, so there is no delay to remove.
 - **Edges.** Silence surrounds the sound. The filter reaches 80 frames of the lower rate to each side, 3.3 ms at 24,000 Hz. A sound that starts or ends abruptly changes within that distance.
 - **Rounding.** To the nearest step, halves away from zero. No dither.
@@ -63,10 +63,10 @@ blood run ratecheck.main --release
 | Measured on the 16-bit result | Required | Result |
 | --- | ---: | ---: |
 | Level of 60 tones | within 0.01 dB | 0.0001 dB |
-| Shift of 60 tones | within 10 ns | 0.02 ns |
+| Shift of 60 tones | within 10 ns | 0.04 ns |
 | Noise below a tone at 0.9 of full scale | 90 dB | 93.6 dB |
 | Full-scale tones above the limit | 1 step | 1 step |
-| The same tones with frames dropped | over 30,000 steps | 32,767 steps |
+| Each of those tones with frames dropped | over 30,000 steps | 32,767 steps |
 | Sweep against the exact sweep, 16,200 frames | 1 step | 1 step |
 | Stereo steps that differ from mono | 0 of 204,300 | 0 |
 | Impulses on their exact frame and symmetric | 10 of 10 | 10 |
@@ -93,7 +93,7 @@ The filter never needs more than 3.4 MB. The result takes eight bytes a step.
 ## Limits
 
 - It converts whole sounds while loading. For a live device use `rakt.speaker.rate`, which works block by block.
-- A loop's end does not see its start. For an exact seam, repeat at least 80 frames of the lower rate around the loop, convert, and cut them off again.
+- A loop's end does not see its start. A loop can only keep an exact seam when its length is a multiple of `from / gcd(from, to)` frames, because other lengths end between two output frames. From 44,100 to 24,000 Hz that is 147. Repeat a multiple of it that covers 80 frames of the lower rate on both sides, convert, and cut the added part off. For example 1,470 frames with 147 more on each side become 960, and frames 80 to 879 are the loop.
 - Other rates, more than two channels and floating-point samples are refused or need another path.
 - The mixer still works at 24,000 Hz, so nothing above 12,000 Hz is heard there.
-- Times on a Mac are not measured.
+- Times on a MacBook Air are not measured.
