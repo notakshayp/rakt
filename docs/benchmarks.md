@@ -310,6 +310,14 @@ The `tick_segments` control uses ticks 18, 19, 3 and 4. The previous analyzer co
 
 The `cadence` control uses six intervals per rate. On [31dec785](https://github.com/notakshayp/rakt/commit/31dec7859b52fd7c34a8e89ec6c754187b8aad9b), nominal 30 and 60 Hz stamps reported two and four misses. Both rates now report zero misses and pass their corresponding sustained-trial p95 budgets. Moving the last presentation to 33,335 µs or 16,668 µs after its predecessor produces one miss. The 50 Hz control passes at 20,000 µs and misses at 20,001 µs. The fixture supplies quantized timestamps and does not measure display hardware. The [archived Metal warmup summary](evidence/program-recheck-warm.json) has a 33,334 µs p99 interval at 30 Hz. Individual stamps and a new foreground M5 trial are separate evidence.
 
+The `display_endpoints` control reports startup delay to the first observed display and the span between the first and last observed displays. Run it from the exported SDK with Blood 0.0.19.
+
+```sh
+blood run prism.presented --release | jq '.display_endpoints'
+```
+
+Copy only the revised `prism/presented.blood` into an SDK exported from [3ddcdc6](https://github.com/notakshayp/rakt/commit/3ddcdc60fab9ec6b2ad376737e2f5971dfe5611d) to reproduce the earlier behavior. The whole trial has a 4,000 µs startup delay, a 64,000 µs span and four intervals in both revisions. Skipping the outer attempts leaves three observed displays and two intervals. The earlier summary returned null for both endpoints. The revised summary reports a 20,000 µs first observed display delay and a 32,000 µs observed span. Adding a cut leaves that span and removes one interval. The trial and both budget verdicts remain false with skipped presentations. A route with only isolated presentations is still refused. These are supplied clock samples for [#67](https://github.com/notakshayp/rakt/issues/67).
+
 ## Check stable surfaces
 
 Run `blood run prism.surface_route` in the [standalone export](visibility.md) or `blood run rakt.bench` at the repository root. The [Prism fixture](../examples/consumer/prism/surface_route.blood) checks 55 adjacent pairs of the 64 × 48 fence sequence for [#67](https://github.com/notakshayp/rakt/issues/67). The clean run compares 141,281 eligible pixels with zero defects. For a minimal replay use frames 24 and 25, fast motion at rate 1 and 16-phase jitter. On frame 25 the fixture changes the surface ID, doubles depth and raises green at x = 54, 55 and 56 respectively on row 20. Expect 2,424 eligible pixels, one defect of each kind and first index 1,334. Coordinates and frame IDs start at zero.
