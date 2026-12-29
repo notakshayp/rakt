@@ -97,6 +97,28 @@ The fix reports `{"pending":false,"key":36,"started":true}`.
 The idle control reports `{"pending":true,"key":49,"started":true}`
 on both revisions.
 
+### Cancel a Select key change in one controller poll
+
+Hold A on Select key, then release A and press B between two controller
+polls. A completed release can commit a Select key change. Back cancels
+the pending change when the poll reports both transitions together.
+
+Run `blood run beacon.audit --release` from the SDK export and inspect
+`pad_rebind`. The native Blood 0.0.19 test on Linux x86-64 used
+[main 49ee331](https://github.com/notakshayp/rakt/commit/49ee331bbc0c534c9b06e129c58a59df77df9efe)
+with the updated audit and the original controller sampler. It exited 1.
+The revised sampler exited 0.
+
+| Controller samples | Previous key / start | Revised key / start |
+| --- | --- | --- |
+| Release A and press B in one poll, then try Return | 49 / false | 36 / true |
+| Press B one poll before releasing A, then try Return | 36 / true | 36 / true |
+| Release A without B, then try Space | 49 / true | 49 / true |
+
+Key 36 is Return and key 49 is Space. The game reports success after the
+specified key starts the crossing and leaves no action held. The audit uses
+synthetic controller samples. Physical hot-plug and haptics need a device.
+
 ### Resume controller input after regaining focus
 
 In the SDK export, run `blood run beacon.audit --release` and inspect
