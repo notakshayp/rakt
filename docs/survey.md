@@ -7,11 +7,13 @@ The [survey API](../engine/survey.blood) inspects a bounded series of observatio
 Run `blood run rakt.bench` at the repository root with Blood 0.0.19. The **Headless bank survey** and **Bank replay** rows include the coverage, elapsed nanoseconds and a replay check. For raw JSON, use the [export instructions](visibility.md) through the change to the standalone directory, then run
 
 ```sh
-blood run prism.survey_bank
-blood run prism.survey_case -- 45 2 37 6 2 7 3
+blood run prism.survey_bank --release
+blood run prism.survey_case --release -- 45 2 37 6 2 7 3
 ```
 
 The second command takes a seed, route, final tick and the reduced list of inputs. It reproduces a missing reflection on the lower plane. Look for state 6273 at x = −1759 mm, pass 1, object 2, `expected_visible=true`, `selected=false` and `introduced=16`. Change the first input to 8 to check rejection with exit code 2.
+
+Run `blood run prism.survey_case --release -- 45 2 37 3` to try the correctly scheduled last input on its own. On [c2918a8](https://github.com/notakshayp/rakt/commit/c2918a87f52c200f0e263662cef9b9675edd9679), this exited 0 at state 3 and x = −1765 mm with the same failure bit. It now exits 2 and prints `Replay inputs do not reproduce the recorded observation.` to stderr. The reduced window above and the full 38-input history both reproduce the same observation. The CLI accepts any scheduled suffix that produces that observation.
 
 For a replaced game rule, run `blood run prism.survey_rule_change --release`. Both asset sets reach the same pose at seed 47, route 2, tick 37. The before asset set lacks the outward marker (rule 701). The after set restores it and omits the return marker (rule 702).
 
