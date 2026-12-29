@@ -10,6 +10,21 @@ Distance to a bone is measured through the inside of the mesh, so a hand that ha
 | --- | --- | --- |
 | ![Webs of skin stretch between the legs](evidence/weights-straight.png) | ![Both legs keep their shape](evidence/weights-inside.png) | ![Both legs keep their shape with an open crown, open feet and a hole in each leg](evidence/weights-holes.png) |
 
+## Which one to use
+
+[`rakt.sight`](skin-weights-sight.md) is a second way that takes the same bones and gives the same layout. It measures along lines of sight instead of through cells. Nothing uses it unless you call it.
+
+| For | Use |
+| --- | --- |
+| Bodies with limbs closer than two and a half cells, or at any angle | `rakt.sight` |
+| Loose trousers without a lining, whose legs touch | `rakt.sight` |
+| Close trousers or a shirt without a lining | Either. Cells stay a little closer to the skin |
+| Shirts and sleeves with a lining | `rakt.weights`. With sight they follow one bone |
+| Trousers with a lining | Neither. Cells tear them, and with sight a leg walks out of them |
+| A dress or a cape that hangs well clear of the body | `rakt.weights` |
+| Open feet or other holes, with a root on the ground in the bone list | `rakt.weights`, or leave the root out |
+| Speed | `rakt.weights`, about six times faster |
+
 ## Use it
 
 ```blood
