@@ -69,6 +69,21 @@ A failed selection means the draw cannot use this route. A game can submit the f
 
 The model first gives part of the available energy to clear coat, then sheen and flakes. It divides what remains among metallic reflection, dielectric reflection, diffuse color and transmission. Each reflected term uses the smaller share at the two ends of the path to preserve reciprocity. Diffuse integrates a normalized cosine. Each GGX reflection integrates at most one because it corresponds to drawing a visible facet, rejecting underside rays and applying a masking factor between zero and one. Absorption, tint and coverage can only decrease a contribution. The layers form a weighted average. Emission is a separate source.
 
+### Grazing rays through a pane
+
+For an index of refraction `n` and an eye cosine `v`, the distance
+inside the slab is its thickness times `n / sqrt((n−1)(n+1) + v²)`.
+The factored form keeps the small normal component when a ray skims a
+pane whose index almost matches the surrounding medium.
+
+Run `blood test --engine native --release -k 'material finish keeps nearly'`
+at the repository root. The test uses a 2.5 mm pane with index
+1.000000000001 and the eye direction (1, 0, 0.0000011). This is a
+numerical stress case. On Linux x86-64 the old exit point missed the
+independent path reference by 65.419 mm. The updated calculation
+agreed within one micrometre and the attenuated red weight matched
+within a relative error of 0.00000001.
+
 ## Reproduce the comparison
 
 From the root run `blood run rakt.bench` on a committed revision. In an [exported consumer](visibility.md), run the following with Blood 0.0.19.
