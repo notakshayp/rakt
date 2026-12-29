@@ -55,6 +55,23 @@ The scale was tested with modelled graphics times, 1,800 frames each. No graphic
 
 Times are from one core of a shared Linux x86-64 virtual machine.
 
+## CPU history filter
+
+The CPU checks depth before filtering old colors. An exact pixel centre needs one weighted sample. A point on a row or column needs four. General motion still uses all sixteen. The four nearest colors set the clipping bounds even when some have zero weight. Four vector lanes accumulate the three color channels and age in the same order as the scalar reader.
+
+Run `blood test --engine native --release -k rakt.upscale` at the root. The scalar comparison checks 2,475 positions including edges and adjacent representable coordinates. Another test checks all nine history fields across worker bands, scale changes and a cut.
+
+For the [Lookout replay](../examples/consumer/prism/lookout.blood), build `blood build lookoutcheck.main --release -o lookout-check` in standalone exports of `ab75144` and the revised filter. Run each binary in a separate directory with one CPU, reversing order on alternate pairs. Compare `prism-results/lookout` and every JSON field except `add_p95_ns`.
+
+| Input | Original p95 (ms) | Revised p95 (ms) | Faster in |
+| --- | ---: | ---: | ---: |
+| 320 × 180 | 11.269 | 8.609 | 2 of 4 pairs |
+| 240 × 135 | 11.329 | 9.365 | 3 of 4 pairs |
+| 213 × 120 | 11.092 | 7.543 | 4 of 4 pairs |
+| 160 × 90 | 9.793 | 7.805 | 3 of 4 pairs |
+
+Each entry is the median of four runs on the same logical CPU of a Linux x86-64 VM with Blood 0.0.19. Each run times adding 41 moving frames at each input size to a 320 × 180 picture. Times varied. The last pair at 160 × 90 slowed from 8.565 to 15.708 ms. All 14 PNGs per pair and all non-timing fields matched, including the 5,557,600-byte reservation. Four-core throughput and physical GPU performance remain separate measurements.
+
 ## Limits
 
 - The Metal renderer does not use this yet, and no real graphics time drives the scale. [`rakt.kernels.rebuild`](shared-shaders.md) does the same work on a graphics device, tried on a software one.

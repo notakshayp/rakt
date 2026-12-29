@@ -40,8 +40,12 @@ pub struct RouteCheck {
     pub replay_from:Option<u64> = .None
 }
 
+priv fn valid_interval(v:RouteView) -> bool {
+    v.interval_us != .Some(0) && (!(v.skipped || v.image.cut) || v.interval_us is .None)
+}
+
 priv fn valid_view(v:RouteView,control:bool) -> bool {
-    if v.skipped || v.interval_us == .Some(0) || !checkable(v.image) { return false }
+    if v.skipped || !valid_interval(v) || !checkable(v.image) { return false }
     if !std.f64.is_finite(v.pose.yaw) || !std.f64.is_finite(v.pose.pitch) ||
         !rakt.spatial.projection_valid(rakt.spatial.projection(v.pose,v.image.width,v.image.height)) { return false }
     for i in 0..v.probes.len() {
@@ -91,8 +95,9 @@ priv fn matching_samples(a:RouteView,b:RouteView) -> bool {
 }
 
 /// Compare two clean controls with the actual output at the second tick.
-/// Missing evidence is distinct from a clean result. Compare mip decisions
-/// only at matched sample positions. Check comparable before claiming mip parity.
+/// Missing evidence is distinct from a clean result.
+/// Compare mip decisions and infer held images only at matched current sample
+/// positions. Check comparable before claiming mip parity.
 pub fn check_route_pair(prior:RouteView,control:RouteView,actual:RouteView,tolerance_px:f64) -> Option<RouteCheck> {
     if !usable(tolerance_px) || control.frame == 0 || control.frame-1 != prior.frame ||
         control.frame != actual.frame || control.tick != actual.tick ||
@@ -110,11 +115,13 @@ pub fn check_route_pair(prior:RouteView,control:RouteView,actual:RouteView,toler
         r.drift_px = std.f64.max(std.f64.abs(control.image.offset.x-actual.image.offset.x),
             std.f64.abs(control.image.offset.y-actual.image.offset.y))
     }
+    let same_positions = matching_samples(control,actual)
     let changed = false
-    let held = true
+    // A newly rendered image at a different sample phase can match the prior RGB.
+    let held = same_positions
     for i in 0..control.image.samples.len() {
         let old = prior.image.samples[i]
-        if !same_rgb(old,actual.image.samples[i]) { held = false }
+        if held && !same_rgb(old,actual.image.samples[i]) { held = false }
         if !stable_sample(prior.image,control.image,i) { continue }
         r.stable += 1
         if !same_rgb(old,control.image.samples[i]) { changed = true }
@@ -127,7 +134,7 @@ pub fn check_route_pair(prior:RouteView,control:RouteView,actual:RouteView,toler
     r.repeated = held && changed
     r.jitter = r.drift_px > tolerance_px
     // A stable surface ID alone cannot match independently sampled texture decisions.
-    if matching_samples(control,actual) {
+    if same_positions {
         if control.probes.len() != actual.probes.len() { return .None }
         for i in 0..control.probes.len() {
             let expected = control.probes[i]
@@ -168,6 +175,10 @@ test "a still image is legal until the control actually changes" {
     b.image.samples[2].color.b = 0.75
     let .Some(repeat) = check_route_pair(a,b,c,0.0) else { assert false; return }
     assert repeat.repeated && repeat.replay_from == .Some(0)
+    c.image.offset.x = 0.0625
+    let .Some(independent) = check_route_pair(a,b,c,0.1) else { assert false; return }
+    assert !independent.repeated && !independent.jitter && independent.replay_from is .None
+    c.image.offset.x = 0.0
     c.image.samples[2].color.b = 0.75
     c.pose.eye.x = 0.5
     let .Some(at) = check_route_pair(a,b,c,0.25) else { assert false; return }
@@ -211,6 +222,30 @@ test "a skip or cut cannot manufacture a route verdict" {
     c.probes[0].pixel = 0
     c.probes.push(.{pixel:0,asset:7,projected_px:16,tier:1,levels:4,resident_first:1,sampled:2})
     assert check_route_pair(a,c,c,0.01) is .None
+}
+
+test "route diagnostics agree on a cut without an incoming interval" {
+    provide { std.sys.SystemStdio } {
+        let a = route_test(24)
+        let b = route_test(25)
+        let c = route_test(25)
+        a.image.cut = true
+        b.interval_us = .Some(16000)
+        c.interval_us = .Some(16000)
+        let clean = check_route_pair(a,b,c,0.1) is .Some(r) &&
+            r.interval_us == .Some(16000) && r.comparable == 1 && r.replay_from is .None
+        let clean_window = replay_window(a,b,c,0,0.1,0.01,0.1) is .Some(w) &&
+            !w.failed && w.prior.cut && w.prior.interval_us is .None && w.actual.interval_us == .Some(16000)
+        a.interval_us = .Some(500)
+        let bad_route = check_route_pair(a,b,c,0.1) is .Some(_)
+        let bad_window = replay_window(a,b,c,0,0.1,0.01,0.1) is .Some(_)
+        let bad_probe = inspect_probe(a,0) is .Some(_)
+        a.image.cut = false
+        let continuous = replay_window(a,b,c,0,0.1,0.01,0.1) is .Some(w) &&
+            !w.failed && w.prior.interval_us == .Some(500)
+        std.sys.Stdio.eprintln("{\"valid_route\":$clean,\"valid_window\":$clean_window,\"continuous\":$continuous,\"malformed_route\":$bad_route,\"malformed_window\":$bad_window,\"malformed_probe\":$bad_probe}")
+        assert clean && clean_window && continuous && !bad_route && !bad_window && !bad_probe
+    }
 }
 
 test "mip comparisons require matched current sample positions" {

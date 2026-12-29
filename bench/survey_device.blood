@@ -1,6 +1,27 @@
 namespace rakt.checks
 
 priv const SURVEY_PNG_LIMIT:u64 = 4194304
+priv const AIR_PROFILE_TITLE:str = "M5 sustained presentation"
+
+priv fn presentation_lock_path(folder:str) -> Option<str> {
+    if !folder.starts_with("/") || folder == "/" { return .None }
+    let separator = if folder.ends_with("/") { "" } else { "/" }
+    .Some("$folder${separator}rakt-sustained-presentation.lock")
+}
+
+priv fn air_profile_lock(cwd:str) -> Option<str> needs { std.sys.Process,std.sys.Stdio } {
+    // The OS supplies one temp directory for this macOS user in every worktree.
+    let folder = output(cwd,"/usr/bin/getconf",["DARWIN_USER_TEMP_DIR"]) ?? return .None
+    presentation_lock_path(folder)
+}
+
+priv fn acquire_presentation_lock(cwd:str,lock:str) -> bool needs { std.sys.Process,std.sys.Stdio } {
+    output(cwd,"mkdir",[lock.clone()]) is .Some(_)
+}
+
+priv fn release_presentation_lock(cwd:str,lock:str) -> bool needs { std.sys.Process,std.sys.Stdio } {
+    output(cwd,"rmdir",[lock.clone()]) is .Some(_)
+}
 
 priv fn power_source(consumer:str) -> str needs { std.sys.Process,std.sys.Stdio } {
     let raw = output(consumer,"/usr/bin/pmset",["-g","batt"]) ?? ""
@@ -140,6 +161,8 @@ priv fn device_attempts_path(dir:str,runs:std.json.Value) -> bool needs { std.sy
     for i in 0u64..6 {
         let raw = std.sys.Fs.read_text("$dir/pass-$i.json") ?? return false
         let row = runs.at(i) ?? return false
+        let digest = rakt.host.string(row,"pass_digest")
+        if digest.len() != 64 || std.enc.hex_32(std.hash.blake3(raw)) != digest { return false }
         if !device_saved_pass_match(parse(raw),row) { return false }
     }
     true
@@ -157,8 +180,16 @@ priv fn device_archive_matches(dir:str,profile:std.json.Value) -> bool needs { s
     device_attempts_path(dir,obj(profile,"runs"))
 }
 
+priv fn presentation_finished(result:std.json.Value) -> bool {
+    // Journey emits a completed profile or an explicit error after closing its window.
+    let ok = obj(result,"ok").as_bool() ?? return false
+    let error = rakt.host.string(result,"error")
+    if error == "in_progress" { return false }
+    obj(result,"complete").as_bool() is .Some(_) || (!ok && !error.is_empty())
+}
+
 priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Fs } {
-    let title = "M5 sustained presentation"
+    let title = AIR_PROFILE_TITLE
     if !r.sustained {
         report(mut r,title,"skip","Opt in with --sustain on a 16 GB M5 MacBook Air","null")
         return
@@ -181,13 +212,17 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
         report(mut r,title,"fail","Could not verify the operating system","null")
         return
     }
-    if !package_app(consumer,"Journey","prism","prism.main","prism/Info.plist","prism/prism.metal") {
-        report(mut r,title,"fail","Could not build the survey","null")
+    let lock = air_profile_lock(".") ?? {
+        report(mut r,title,"fail","Could not locate the shared presentation lock","null")
         return
     }
-    let lock = "out/benchmarks/presentation.lock"
-    if output(".","mkdir",[lock.clone()]) is .None {
-        report(mut r,title,"fail","Another presentation trial holds the lock","null")
+    if !acquire_presentation_lock(".",lock) {
+        report(mut r,title,"fail","Could not acquire the shared presentation lock","null")
+        return
+    }
+    if !package_app(consumer,"Journey","prism","prism.main","prism/Info.plist","prism/prism.metal") {
+        let released = release_presentation_lock(".",lock)
+        report(mut r,title,"fail",if released { "Could not build the survey" } else { "Could not build the survey or release its lock" },"null")
         return
     }
     let manifest = TrialManifest {revision:r.revision.clone(),compiler:r.compiler.clone(),
@@ -196,7 +231,17 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
     let result = launch(r.desktop,consumer,"Journey","sustained","run","prism-results/survey.json")
     manifest.power_end = power_source(consumer)
     manifest.thermal_end = output(consumer,"/usr/bin/pmset",["-g","therm"])
-    let released = output(".","rmdir",[lock.clone()]) is .Some(_)
+    finish_air_profile(mut r,consumer,lock,manifest,result)
+}
+
+priv fn finish_air_profile(mut r:Run,consumer:str,lock:str,manifest:TrialManifest,result:std.json.Value)
+    needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let title = AIR_PROFILE_TITLE
+    if !presentation_finished(result) {
+        report(mut r,title,"fail","No terminal Journey receipt. After Journey and the runner exit, remove the retained lock manually.","null")
+        return
+    }
+    let released = release_presentation_lock(".",lock)
     let meta = std.json.encode(manifest)
     std.sys.Fs.write_atomic("${r.dir}/manifest.json",meta) ?? {
         report(mut r,title,"fail","Cannot preserve the device manifest",meta)
@@ -208,7 +253,7 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
         manifest.power_start != "unknown" && manifest.power_start == manifest.power_end
     let data = "{\"manifest\":$meta,\"profile\":${result.encode()}}"
     if !ok {
-        report(mut r,title,"fail","Incomplete profile, inconsistent frame or collision records, changed power source or parity evidence mismatch",data)
+        report(mut r,title,"fail","Incomplete profile, changed power source or inconsistent pass or parity evidence",data)
         return
     }
     let final_row = obj(obj(result,"runs").at(5) ?? .Null,"result")
@@ -218,6 +263,69 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
         "Queued warm and sustained 30 Hz gate · sustained p95 $p95 us · $misses late intervals",data)
     report(mut r,"M5 60 Hz stretch",if yes(result,"stretch_60") { "pass" } else { "fail" },
         "Queued warm and sustained 60 Hz gate",result.encode())
+}
+
+test "sustained profile shares its lock between checkouts" {
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.SystemStdio } {
+        let dir = output(".","mktemp",["-d"]) ?? { assert false; return }
+        defer { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+        let first = "$dir/checkout-a"
+        let second = "$dir/checkout-b"
+        std.sys.Fs.make_dir_all("$first/out/benchmarks") ?? { assert false; return }
+        std.sys.Fs.make_dir_all("$second/out/benchmarks") ?? { assert false; return }
+        let lock = presentation_lock_path(dir) ?? { assert false; return }
+        assert presentation_lock_path("$dir/") == .Some(lock.clone())
+        assert presentation_lock_path("out/benchmarks") is .None
+        let platform = output(first,"uname",["-s"]) ?? { assert false; return }
+        if platform == "Darwin" {
+            let found = air_profile_lock(first)
+            assert found is .Some(_)
+            assert found == air_profile_lock(second)
+        }
+        let acquired = acquire_presentation_lock(first,lock)
+        let competing = acquire_presentation_lock(second,lock)
+        let released = release_presentation_lock(first,lock)
+        let retried = acquire_presentation_lock(second,lock)
+        assert "$acquired,$competing,$released,$retried" == "true,false,true,true"
+        assert release_presentation_lock(second,lock)
+    }
+}
+
+test "sustained profile retains its lock without terminal receipt" {
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.SystemStdio } {
+        let dir = output(".","mktemp",["-d"]) ?? { assert false; return }
+        defer { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+        let first = "$dir/checkout-a"
+        let second = "$dir/checkout-b"
+        let retained = "$first/prism-results/survey"
+        let published = "$dir/published"
+        std.sys.Fs.make_dir_all(retained) ?? { assert false; return }
+        std.sys.Fs.make_dir_all(second) ?? { assert false; return }
+        std.sys.Fs.make_dir_all(published) ?? { assert false; return }
+        std.sys.Fs.write_atomic("$retained/partial.json","{}") ?? { assert false; return }
+        let lock = presentation_lock_path(dir) ?? { assert false; return }
+        let r = Run {dir:published.clone(),src:first.clone(),revision:"fixture",platform:"portable",compiler:"0.0.19",
+            metal:false,desktop:false,sustained:true}
+        let manifest = TrialManifest {revision:"fixture",compiler:"0.0.19",power_start:"ac",power_end:"ac",
+            model:"fixture",processor:"fixture",ram_bytes:"0",os:"portable",thermal_start:.None}
+        let acquired = acquire_presentation_lock(first,lock)
+        for result in [parse("null"),parse("{}"),parse(r#"{"ok":false}"#),parse(r#"{"ok":false,"error":"in_progress"}"#)] {
+            finish_air_profile(mut r,first,lock,manifest,result)
+        }
+        let competing = acquire_presentation_lock(second,lock)
+        let wrote_manifest = std.sys.Fs.exists("$published/manifest.json") ?? true
+        let wrote_survey = std.sys.Fs.exists("$published/survey") ?? true
+        std.sys.Stdio.eprintln("acquired=$acquired competing=$competing manifest=$wrote_manifest survey=$wrote_survey")
+        assert acquired && !competing && !wrote_manifest && !wrote_survey
+        assert r.failed == 4 && r.passed == 0
+        assert r.records.contains("No terminal Journey receipt")
+
+        finish_air_profile(mut r,first,lock,manifest,parse(r#"{"ok":false,"error":"closed"}"#))
+        let terminal_retry = acquire_presentation_lock(second,lock)
+        std.sys.Stdio.eprintln("terminal_failure_retry=$terminal_retry")
+        assert terminal_retry && r.failed == 5 && r.passed == 0
+        assert release_presentation_lock(second,lock)
+    }
 }
 
 test "a smoke test cannot substitute for measured paired trials" {
@@ -330,7 +438,7 @@ test "sustained profile refuses a skipped tick at the lap boundary" {
     assert saved_tick_fixture(landmarks,count,gameplay,0,1) == .Some(false)
 }
 
-test "sustained profile requires every archived parity PNG to match the accepted capture" {
+test "sustained profile requires archived passes and parity PNGs to match the capture" {
     provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.SystemStdio } {
         std.sys.Fs.make_dir_all("out") ?? { assert false; return }
         let dir = output(".","mktemp",["-d","out/survey-poses.XXXXXX"]) ?? { assert false; return }
@@ -345,13 +453,15 @@ test "sustained profile requires every archived parity PNG to match the accepted
                 let time = 1000+i*16667
                 attempts.push(.{stamp:.{frame:i+1,tick:i,input_us:.Some(time-500),presented_us:.Some(time),cut:i == 0},
                     focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
-                collision.push(landmarks[i%600].clone())
+                let point = landmarks[i%600]
+                collision.push(if pass == 5 && i == 602 { point.replace("}",",\"depth_m\":17.5}") } else { point.clone() })
             }
             let trial = rakt.trials.analyze(attempts.view_of(),100,.Some(1024)) ?? { assert false; return }
             let queued = pass == 2 || pass == 3 || pass == 5
-            rows.push("{\"order\":$pass,\"queued\":$queued,\"hits\":$count,\"gameplay\":\"$gameplay\",\"result\":${std.json.encode(trial.summary)}}")
             let flags = std.text.join(collision,",")
             let raw = "{\"observations\":${std.json.encode(attempts)},\"display\":${std.json.encode(trial.timeline)},\"landmarks\":[$flags],\"begin_us\":100}"
+            let receipt = std.enc.hex_32(std.hash.blake3(raw))
+            rows.push("{\"order\":$pass,\"queued\":$queued,\"hits\":$count,\"gameplay\":\"$gameplay\",\"pass_digest\":\"$receipt\",\"result\":${std.json.encode(trial.summary)}}")
             std.sys.Fs.write_atomic("$dir/pass-$pass.json",raw) ?? { assert false; return }
         }
         let names = ["cells-autumn","cells-winter","contact-and-reflections","courier-delayed","decals","digging",
@@ -365,6 +475,16 @@ test "sustained profile requires every archived parity PNG to match the accepted
         let profile = parse("{\"ok\":true,\"parity\":true,\"complete\":true,\"target_30\":true,\"stretch_60\":false,\"runs\":[${std.text.join(rows,",")}],\"pose_pngs\":${std.json.encode(hashes)}}")
         assert device_rows(profile)
         let good = device_archive_matches(dir,profile)
+        let pass = "$dir/pass-5.json"
+        let authored = std.sys.Fs.read_text(pass) ?? { assert false; return }
+        let changed = authored.replace("\"depth_m\":17.5","\"depth_m\":18.5")
+        assert changed != authored
+        std.sys.Fs.write_atomic(pass,changed) ?? { assert false; return }
+        let changed_pass = device_archive_matches(dir,profile)
+        std.sys.Fs.write_atomic(pass,authored) ?? { assert false; return }
+        let incomplete = parse(profile.encode().replace("\"pass_digest\":","\"unused_digest\":"))
+        let missing_receipt = device_archive_matches(dir,incomplete)
+        assert "$good,$changed_pass,$missing_receipt" == "true,false,false"
         let last = "$dir/pose-11.png"
         let captured = std.sys.Fs.read_regular_bounded_nofollow(last,SURVEY_PNG_LIMIT) ?? { assert false; return }
         std.sys.Fs.remove(last) ?? { assert false; return }

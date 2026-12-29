@@ -1,6 +1,6 @@
 # Contributing to Rakt Engine
 
-Use [one benchmark report](docs/benchmarks.md) for engine and game changes. CI adds the portable report to the run summary. Record graphical results on a Mac using the same suite. A new benchmark belongs in the shared runner with its fixture, units, sampling method and pass criteria so anyone can reproduce it from the repository.
+Use [one benchmark report](docs/benchmarks.md) for engine and game changes. CI runs quick checks on a pull request, so run the full suite yourself and post its result. The [nightly run](docs/benchmarks.md#when-each-suite-runs) repeats it on main. Record graphical results on a Mac using the same suite. A new benchmark belongs in the shared runner with its fixture, units, sampling method and pass criteria so anyone can reproduce it from the repository.
 
 Pick a reproducible problem from [Issues](https://github.com/notakshayp/rakt/issues) or propose one. For new APIs and package boundaries, describe the player or agent workflow, alternatives and how a test will prove the result. A small failing recording makes an excellent first contribution.
 
