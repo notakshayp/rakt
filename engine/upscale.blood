@@ -66,29 +66,56 @@ priv fn free(c:[f64;3]) -> [f64;3] { let k = 1.0/std.f64.max(1.0-std.f64.max(c[0
 priv fn split(c:[f64;3]) -> [f64;3] { [c[0]*0.25+c[1]*0.5+c[2]*0.25,c[0]*0.5-c[2]*0.5,-c[0]*0.25+c[1]*0.5-c[2]*0.25] }
 priv fn join(c:[f64;3]) -> [f64;3] { [c[0]+c[1]-c[2],c[0]+c[2],c[0]-c[1]-c[2]] }
 
+/// Four source indices, repeating the outermost sample at each edge.
+/// The floor may be -1 for positions in the first half of the first pixel.
+priv fn footprint(base:f64,size:u64) -> [u64;4] {
+    if base < 0.0 { return [0,0,0,1] }
+    let i = base.to_u64()
+    if i == 0 { return [0,0,1,2] }
+    if i+2 < size { return [i-1,i,i+1,i+2] }
+    [i-1,i,size-1,size-1]
+}
+
 /// Smooth but sharp reading between pixels, from a 4 by 4 neighbourhood.
 priv fn recall(b:Build,x:f64,y:f64) -> [f64;4] {
     let i = std.f64.floor(x-0.5)
     let j = std.f64.floor(y-0.5)
-    let wx = cubic(x-0.5-i)
-    let wy = cubic(y-0.5-j)
-    let us = [0u64;4]
-    let right = (b.wide-1).to_f64()
-    let last = (b.tall-1).to_f64()
-    for p in 0u64..4 { us[p] = std.num.clamp<f64>(i+p.to_f64()-1.0,0.0,right).to_u64() }
-    let sum = [0.0f64;4]
-    let low = [1.0e9f64;3]
-    let high = [-1.0e9f64;3]
-    for q in 0u64..4 {
-        let row = std.num.clamp<f64>(j+q.to_f64()-1.0,0.0,last).to_u64()*b.wide
-        for p in 0u64..4 {
+    let dx = x-0.5-i
+    let dy = y-0.5-j
+    // At a pixel centre the cubic is [0,1,0,0] on both axes. Its
+    // value already lies inside the four-neighbour color bounds.
+    if dx == 0.0 && dy == 0.0 {
+        let k = b.old[j.to_u64()*b.wide+i.to_u64()].now
+        return [0.0+k[0].to_f64(),0.0+k[1].to_f64(),0.0+k[2].to_f64(),0.0+k[3].to_f64()]
+    }
+    let wx = cubic(dx)
+    let wy = cubic(dy)
+    let us = footprint(i,b.wide)
+    let vs = footprint(j,b.tall)
+    let acc = std.simd.f64x4.splat(0.0)
+    // A zero fraction needs only the centre tap on that axis. Each
+    // lane accumulates one channel in the original row-major order.
+    let left = if dx == 0.0 { 1u64 } else { 0u64 }
+    let right = if dx == 0.0 { 2u64 } else { 4u64 }
+    let top = if dy == 0.0 { 1u64 } else { 0u64 }
+    let bottom = if dy == 0.0 { 2u64 } else { 4u64 }
+    for q in top..bottom {
+        let row = vs[q]*b.wide
+        for p in left..right {
             let k = b.old[row+us[p]].now
-            let w = wx[p]*wy[q]
-            for t in 0u64..4 { sum[t] += k[t].to_f64()*w }
-            if (p == 1 || p == 2) && (q == 1 || q == 2) { for t in 0u64..3 { low[t] = std.f64.min(low[t],k[t].to_f64()); high[t] = std.f64.max(high[t],k[t].to_f64()) } }
+            let v = std.simd.f64x4.from_array([k[0].to_f64(),k[1].to_f64(),k[2].to_f64(),k[3].to_f64()])
+            let w = std.simd.f64x4.splat(wx[p]*wy[q])
+            acc = std.simd.f64x4.add(acc,std.simd.f64x4.mul(v,w))
         }
     }
-    // Never brighter or darker than the four nearest.
+    let sum = [std.simd.f64x4.lane(acc,0),std.simd.f64x4.lane(acc,1),std.simd.f64x4.lane(acc,2),std.simd.f64x4.lane(acc,3)]
+    // Even a tap with zero weight can extend these bounds.
+    let low = [1.0e9f64;3]
+    let high = [-1.0e9f64;3]
+    for q in 1u64..3 { for p in 1u64..3 {
+        let k = b.old[vs[q]*b.wide+us[p]].now
+        for t in 0u64..3 { low[t] = std.f64.min(low[t],k[t].to_f64()); high[t] = std.f64.max(high[t],k[t].to_f64()) }
+    } }
     for t in 0u64..3 { sum[t] = std.num.clamp<f64>(sum[t],low[t],high[t]) }
     sum
 }
@@ -149,6 +176,26 @@ pub fn add_shared(mut b:Build,f:Frame,most:f64) -> bool needs { std.tasks.Tasks 
 /// Rows that one core takes at a time.
 priv const ROWS:u64 = 4
 
+/// A nearer independent mover rejects history. Otherwise all nine
+/// samples must be in front to hide this point. Check the centre first
+/// so a surviving surface need not read the other eight depths.
+priv fn hidden(b:Build,ox:f64,oy:f64,at:u64,own:Dot) -> bool {
+    let limit = (if own.depth > 0.0 { own.depth } else { 1.0e9 })*0.92
+    let z = b.old[at].depth.to_f64()
+    if z <= 0.0 || z > limit { return false }
+    let u = b.old[at].usual
+    let mx = (u[2].to_f64()-own.move_x)*b.wide.to_f64()
+    let my = (u[3].to_f64()-own.move_y)*b.tall.to_f64()
+    if z < limit && mx*mx+my*my > 0.64 { return true }
+    let i0 = std.f64.max(ox-1.0,0.0).to_u64()
+    let j0 = std.f64.max(oy-1.0,0.0).to_u64()
+    for q in j0..std.num.min<u64>(j0+3,b.tall) { for p in i0..std.num.min<u64>(i0+3,b.wide) {
+        let d = b.old[q*b.wide+p].depth.to_f64()
+        if d <= 0.0 || d > limit { return false }
+    } }
+    true
+}
+
 /// Work out whole rows from `first` on. Returns how many pixels kept a past.
 priv fn band(b:Build,f:Frame,most:f64,first:u64,mut out:[Spot]) -> u64 {
     let kept = 0u64
@@ -192,24 +239,12 @@ priv fn band(b:Build,f:Frame,most:f64,first:u64,mut out:[Spot]) -> u64 {
         let ox = (x.to_f64()+0.5)-lead.move_x*b.wide.to_f64()
         let oy = (y.to_f64()+0.5)-lead.move_y*b.tall.to_f64()
         if !b.fresh && ox >= 0.0 && oy >= 0.0 && ox < b.wide.to_f64() && oy < b.tall.to_f64() {
-            let k = recall(b,ox,oy)
-            // Negative cubic weights can undershoot across a new edge.
-            // A rejected past contributes nothing to the new sample.
-            age = std.f64.max(k[3],0.0)
-            // Has this place just come into view? Then everything around it was
-            // nearer before, or something that moved by itself stood here. A
-            // still post in front of far ground is neither.
-            let at = std.num.min<u64>(oy.to_u64(),b.tall-1)*b.wide+std.num.min<u64>(ox.to_u64(),b.wide-1)
+            let at = oy.to_u64()*b.wide+ox.to_u64()
             let u = b.old[at].usual
-            let far_now = if own.depth > 0.0 { own.depth } else { 1.0e9 }
-            let covered = true
-            let i0 = std.f64.max(ox-1.0,0.0).to_u64()
-            let j0 = std.f64.max(oy-1.0,0.0).to_u64()
-            for q in j0..std.num.min<u64>(j0+3,b.tall) { for p in i0..std.num.min<u64>(i0+3,b.wide) { let z = b.old[q*b.wide+p].depth.to_f64(); if z <= 0.0 || z > far_now*0.92 { covered = false } } }
-            let z = b.old[at].depth.to_f64()
-            let mx = (u[2].to_f64()-own.move_x)*b.wide.to_f64()
-            let my = (u[3].to_f64()-own.move_y)*b.tall.to_f64()
-            if covered || z > 0.0 && z < far_now*0.92 && mx*mx+my*my > 0.64 { age = 0.0 }
+            // Do not filter sixteen colors when depth rejects the past.
+            let k = if hidden(b,ox,oy,at,own) { [0.0f64;4] } else { recall(b,ox,oy) }
+            // Negative cubic weights can undershoot across a new edge.
+            age = std.f64.max(k[3],0.0)
             if age > 0.01 {
                 let d = fresh[0]-u[0].to_f64()
                 usual = [u[0].to_f64()+d*0.12,u[1].to_f64()+(d*d*0.88-u[1].to_f64())*0.12]
