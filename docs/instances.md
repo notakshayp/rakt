@@ -15,7 +15,7 @@ Call [`prepare`](../engine/instance_selection.blood) with a `rakt.spatial.ChunkV
 
 For each selected row, `raster` checks the slot, tier and matching nonzero 64-bit ID before drawing. Invalid membership returns `instance_identity`. An out-of-range center or radius, a non-finite transform or a scale inconsistent with the culling radius returns `instance_transform`. For example, writing a float32 NaN at byte 16 of a selected row now fails even with an intact ID. Unselected rows are not inspected. Run `blood test -k 'packed instance raster'` in the repository for malformed rows and valid boundary cases.
 
-The [scene view contract](../engine/scene_passes.blood) supplies the three lenses. Visibility conservatively tests the axis-aligned cube of each instance against the [chunk frustum](visibility.md#resident-chunks). Normals are quantized to 1,024 steps and the plane offset expands outwards by a bound on the rounding error. The fixed-point representation makes CPU and compute decisions reproducible. Plane origins share the position limit. Projected diameter uses rounded focal pixels over axial depth. Near crossings use the finest tier. Grove sets thresholds of 4 and 20 pixels. Each view starts independently, without hysteresis.
+The [scene view contract](../engine/scene_passes.blood) supplies the three lenses. Visibility conservatively tests the axis-aligned cube of each instance against the [chunk frustum](visibility.md#resident-chunks). Normals are quantized to 1,024 steps and the plane offset expands outwards by a bound on the rounding error. The fixed-point representation makes CPU and compute decisions reproducible. The eye after any reflection must fit the local ±512 m range. A clipping plane may originate outside the cell. The packed 32-bit offset saturates at ±536,870,912 after outward rounding. The largest possible box contribution is 3 × 1,024 × (512 + 64) × 256 = 452,984,832, so saturation preserves the sign even at the corners. Projected diameter uses rounded focal pixels over axial depth. Near crossings use the finest tier. Grove sets thresholds of 4 and 20 pixels. Each view starts independently, without hysteresis.
 
 ## Execute on Metal
 
@@ -46,6 +46,23 @@ for n in 1 1000 100000; do ./grove-cpu "$n"; done
 ```
 
 Each run uses a fresh process and 36 frames. The game checks every selected stable ID and tier against independent floating-point box intersections for all three views before and after edits. Frame 18 changes slots 0, 1 and the last slot where present. It compares the patched buffer against a full rebuild. A camera move alone must leave every row clean. CPU p95 uses nearest rank and includes view preparation, visibility, membership packing, rasterization and the edit frame. The verification walk, rebuild and PNG writes are outside that timer. The draw counts describe direct and unbatched submission lists. CPU upload sizes are the actual packed payload lengths.
+
+## View across a streamed cell
+
+The 100,000-instance CPU run also looks down from (0, 410, −500) m
+with an 8 km far distance. That distance describes the camera. All trees
+still occupy a single local cell. The former plane-origin check rejected
+the entire view. The new check keeps all 100,000 IDs, slots and detail
+tiers. Grove compares the list with independent floating-point boxes and
+the same camera with no far limit. Changing only the limit to 100 m
+must leave zero IDs. A separate oblique-plane regression keeps one of
+three boxes, even though the plane starts outside the cell.
+
+The command above writes `grove-ridge.png` and reports
+`ridge_visible`. This extra check runs outside the 36 timed frames.
+Selection means a box passed the view tests. Trees can overlap or cover
+less than a pixel. GPU submission below 1 ms on the target Mac remains
+unmeasured for this view.
 
 ## Portable results
 
