@@ -1,0 +1,287 @@
+namespace scorecheck
+
+/// A short song made here from sines and noise: a calm section and a battle,
+/// two bars each, with four layers. Nothing is sampled from other music.
+const BPM:f64 = 133.0
+const RATE:u64 = 24000
+const TURN:f64 = 6.283185307179586
+const DRUMS:u64 = 1
+const ALL:u64 = 15
+/// Bass and chords, where a cut stands out most.
+const HELD:u64 = 6
+const CALM:u64 = 0
+const BATTLE:u64 = 1
+
+/// Targets, set before anything was measured.
+const COST_PCT:f64 = 5.0
+
+/// Beat positions over an hour or a day of music, from exact fractions in
+/// Python: tempo, rate, beats, the last position, and FNV-1a of all of them
+/// written as decimal lines.
+const EXACT:[(f64,u64,u64,u64,u64);4] = [
+    (133.0,24000,7981,86400000,0x4c1b8e478118c98e),
+    (97.3,44100,5838,158732806,0x7dc9bdfca8681dc9),
+    (174.6,48000,10476,172783505,0x0a3a4470844e3f1f),
+    (133.0,48000,191521,4147200000,0xe8332cf776025b3b)
+]
+
+/// The largest difference between two frames, left or right. `change` covers
+/// the fade, `calm` and `battle` the sections alone, `cut` a change without a fade.
+@derive(std.Json)
+priv struct Step { layers:u64, change:f64, calm:f64, battle:f64, cut:f64 }
+/// Two songs of eight layers at 48,000 Hz, in blocks of 10 ms on one core.
+@derive(std.Json)
+priv struct Cost { layers:u64, seconds:f64, changes:u64, share_pct:f64, p50_ns:u64, p95_ns:u64, most_ns:u64, block_ns:u64, allocations:u64 }
+@derive(std.Json)
+priv struct Report { ok:bool, reason:str, target_missed:str, bpm:f64, rate:u64, request_frame:u64, request_s:f64, change_frame:u64, change_s:f64, bar_frame:u64, error_frames:u64, peak:f64, steps:Vec<Step>, block_sizes:Vec<u64>, same:u64, state:str, positions:u64, positions_wrong:u64, played_s:f64, played_beats:u64, played_wrong:u64, off_exact_frames:f64, refused:u64, refusals:u64, cost:Cost }
+
+priv fn sine(x:f64) -> f64 { std.f64.sin(x*TURN) }
+
+/// Every pitch makes whole turns in a section, so held notes have no seam.
+priv fn held(hz:f64,i:u64,frames:u64,rate:u64) -> f64 { let turns = std.f64.round(hz*frames.to_f64()/rate.to_f64()); ((i.to_f64()*turns)%frames.to_f64())/frames.to_f64() }
+
+/// Two bars of one layer: drums, bass, chords or melody, and four quieter
+/// ones for the songs with eight.
+priv fn compose(battle:bool,layer:u64,beats:u64,rate:u64,bpm:f64) -> Option<rakt.music.Song> {
+    let frames = rakt.score.beat_at(bpm,rate,beats) ?? return .None
+    let chords:[f64;4] = if battle { [146.83,174.61,220.0,293.66] } else { [146.83,220.0,293.66,349.23] }
+    let tune:[f64;8] = if battle { [587.33,698.46,880.0,698.46,932.33,880.0,698.46,659.26] } else { [440.0,0.0,587.33,0.0,523.25,0.0,349.23,0.0] }
+    let noise = 991u64+layer*17
+    let pcm:Vec<i64> = Vec.with_capacity(frames*2)
+    for i in 0..frames {
+        // Halves of a beat, and the time since the last one began.
+        let place = i.to_f64()*(beats*2).to_f64()/frames.to_f64()
+        let half = place.to_u64()
+        let age = (place-half.to_f64())*frames.to_f64()/(beats*2).to_f64()/rate.to_f64()
+        let beat_age = age+(half%2).to_f64()*30.0/bpm
+        let l = 0.0
+        let r = 0.0
+        if layer%4 == 0 {
+            // The calm section keeps a soft tick, the battle a kick and a snare.
+            noise = (noise*1103515245+12345)%2147483648
+            let hiss = ((noise>>9)%2000).to_f64()/1000.0-1.0
+            if battle {
+                l = 0.42*std.f64.exp(-beat_age*14.0)*sine(48.0*beat_age+4.0*(1.0-std.f64.exp(-beat_age*30.0)))
+                if half/2%2 == 1 { l += 0.14*std.f64.exp(-beat_age*18.0)*hiss }
+                r = l
+            } else { r = 0.02*std.f64.exp(-beat_age*60.0)*hiss; l = r*0.5 }
+        } else if layer%4 == 1 {
+            let w = held(if battle && half%8 > 5 { 87.31 } else { 73.42 },i,frames,rate)
+            let e = if battle { std.f64.min(age*300.0,1.0)*std.f64.exp(-age*5.0) } else { 0.6 }
+            l = 0.24*e*(sine(w)+0.4*sine(2.0*w)+(if battle { 0.25*sine(3.0*w) } else { 0.0 }))
+            r = l
+        } else if layer%4 == 2 {
+            // Held through the bar line, so that a cut would be heard.
+            for k in 0u64..4 {
+                let w = held(chords[k]*(if layer > 3 { 2.0 } else { 1.0 }),i,frames,rate)
+                let v = (if battle { 0.05 } else { 0.07 })*(sine(w+0.25)+(if battle { 0.5*sine(2.0*w)+0.3*sine(3.0*w) } else { 0.1*sine(2.0*w) }))
+                let side = 0.3+0.4*(k%2).to_f64()
+                l += v*(1.0-side)
+                r += v*side
+            }
+        } else {
+            let hz = tune[half%8]*(if layer > 3 { 0.5 } else { 1.0 })
+            let v = 0.15*std.f64.min(age*200.0,1.0)*std.f64.exp(-age*(if battle { 7.0 } else { 3.0 }))*std.f64.min(1.0,(30.0/bpm-age)*200.0)
+            l = v*(sine(hz*age)+0.3*sine(2.0*hz*age))
+            r = l*0.7
+        }
+        let quiet = if layer > 3 { 0.4 } else { 1.0 }
+        pcm.push((l*quiet*32767.0).to_i64())
+        pcm.push((r*quiet*32767.0).to_i64())
+    }
+    rakt.music.song(rakt.music.pack(pcm.view_of(),rate,0,frames) ?? return .None)
+}
+priv fn song(layers:u64,rate:u64,bpm:f64) -> Option<rakt.score.Player> {
+    let list:Vec<rakt.score.Section> = []
+    for battle in [false,true] {
+        let s = rakt.score.Section {bars:2,stems:[]}
+        for k in 0..layers { s.stems.push(compose(battle,k,8,rate,bpm) ?? return .None) }
+        list.push(move s)
+    }
+    rakt.score.player(bpm,4,rate,move list)
+}
+
+/// Play `frames` in blocks of `size`. At `ask` the game wants the battle.
+priv fn play(on:u64,start:u64,ask:u64,frames:u64,size:u64,mut beats:Vec<rakt.score.Beat>) -> Option<Vec<rakt.acoustics.Stereo>> {
+    let p = song(4,RATE,BPM) ?? return .None
+    if !rakt.score.section(mut p,start,.Beat) || !rakt.score.layers(mut p,on,0,.Beat) { return .None }
+    let all:Vec<rakt.acoustics.Stereo> = Vec.with_capacity(frames)
+    let block:Vec<rakt.acoustics.Stereo> = []
+    while all.len() < frames {
+        if all.len() == ask { if !rakt.score.section(mut p,BATTLE,.Bar) { return .None } }
+        let n = std.num.min<u64>(size,(if all.len() < ask { std.num.min<u64>(ask,frames) } else { frames })-all.len())
+        if !rakt.score.render_into(mut p,n,mut block) { return .None }
+        for f in block { all.push(f) }
+    }
+    if rakt.score.take_beats(mut p,mut beats) != 0 { return .None }
+    .Some(move all)
+}
+priv fn step(a:rakt.acoustics.Stereo,b:rakt.acoustics.Stereo) -> f64 { std.f64.max(std.f64.abs(a.left-b.left),std.f64.abs(a.right-b.right)) }
+priv fn steepest(v:[rakt.acoustics.Stereo]) -> f64 { let most = 0.0; for i in 1..v.len() { most = std.f64.max(most,step(v[i],v[i-1])) }; most }
+priv fn state(v:[rakt.acoustics.Stereo]) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.len()*16)
+    for f in v { b.push_u64_le(std.f64.to_bits(f.left)); b.push_u64_le(std.f64.to_bits(f.right)) }
+    std.enc.hex_32(std.hash.blake3(b.view_of()))
+}
+
+/// How the change sounds next to the music around it.
+priv fn click(on:u64,ask:u64,at:u64) -> Option<Step> {
+    let none:Vec<rakt.score.Beat> = []
+    let pass = rakt.score.beat_at(BPM,RATE,8) ?? return .None
+    let fade = RATE/250
+    let heard = play(on,CALM,ask,at+pass,1024,mut none) ?? return .None
+    let calm = play(on,CALM,std.u64.MAX,pass*2,1024,mut none) ?? return .None
+    let battle = play(on,BATTLE,std.u64.MAX,pass*2,1024,mut none) ?? return .None
+    // The second pass of the battle begins at full level.
+    .Some(.{layers:on,change:steepest(heard.view_of()[at-1..at+fade+1]),calm:steepest(calm.view_of()[fade..]),battle:steepest(battle.view_of()[fade..]),cut:step(calm[at-1],battle[pass])})
+}
+
+/// An hour from the player itself, one bar over and over in uneven blocks.
+priv fn hour(mut r:Report) -> bool {
+    let bars = rakt.score.Section {bars:1,stems:[]}
+    bars.stems.push(compose(false,1,4,RATE,BPM) ?? return false)
+    let p = rakt.score.player(BPM,4,RATE,[move bars]) ?? return false
+    let block = Vec.with_capacity<rakt.acoustics.Stereo>(4801)
+    let beats:Vec<rakt.score.Beat> = []
+    let done = 0u64
+    let h = std.hash.Fnv64.new()
+    let whole = BPM.to_u64()
+    while done <= RATE*3600 {
+        let n = 4001+done%800
+        if !rakt.score.render_into(mut p,n,mut block) || rakt.score.take_beats(mut p,mut beats) != 0 { return false }
+        for b in beats {
+            if b.number != r.played_beats { return false }
+            if b.at <= RATE*3600 { h.update(std.bytes.of_str("${b.at}\n").view_of()) }
+            // Whole numbers give the distance from the exact time.
+            let a = b.at*whole
+            let e = b.number*60*RATE
+            r.off_exact_frames = std.f64.max(r.off_exact_frames,(if a > e { a-e } else { e-a }).to_f64()/whole.to_f64())
+            if b.number%4 != b.beat || b.bar != 0 { r.played_wrong += 1 }
+            r.played_beats += 1
+        }
+        done += n
+    }
+    r.played_s = done.to_f64()/RATE.to_f64()
+    if h.finish() != EXACT[0].4 { r.played_wrong += 1 }
+    true
+}
+
+/// Two songs at once. Both change section and layers about once a second.
+priv fn cost() -> Option<Cost> needs { std.sys.Clock } {
+    let rate = 48000u64
+    let a = song(8,rate,BPM) ?? return .None
+    let b = song(8,rate,97.3) ?? return .None
+    let block = rate/100
+    let x = Vec.with_capacity<rakt.acoustics.Stereo>(block)
+    let y = Vec.with_capacity<rakt.acoustics.Stereo>(block)
+    let beats = Vec.with_capacity<rakt.score.Beat>(rakt.score.NOTES)
+    let count = 3000u64
+    let took = Vec.with_capacity<u64>(count)
+    let r = Cost {layers:16,seconds:count.to_f64()/100.0,changes:0,share_pct:0.0,p50_ns:0,p95_ns:0,most_ns:0,block_ns:10000000,allocations:0}
+    let sink = 0.0
+    let before = std.perf.heap_allocs()
+    let sum = 0u64
+    for i in 0..count {
+        let start = std.sys.Clock.now()
+        if i%100 == 7 {
+            let s = i/100%2
+            if !rakt.score.section(mut a,1-s,.Beat) || !rakt.score.section(mut b,1-s,.Bar) || !rakt.score.layers(mut a,255u64>>s.to_u8(),1,.Beat) || !rakt.score.layers(mut b,255u64>>(1-s).to_u8(),0,.Bar) { return .None }
+        }
+        if !rakt.score.render_into(mut a,block,mut x) || !rakt.score.render_into(mut b,block,mut y) { return .None }
+        let _ = rakt.score.take_beats(mut a,mut beats)
+        for n in beats { if n.started { r.changes += 1 } }
+        let _ = rakt.score.take_beats(mut b,mut beats)
+        for n in beats { if n.started { r.changes += 1 } }
+        let t = std.sys.Clock.now()-start
+        took.push(t)
+        sum += t
+        sink += x[i%block].left+y[i%block].left
+    }
+    r.allocations = std.perf.heap_allocs()-before
+    if !std.f64.is_finite(sink.black_box()) { return .None }
+    took.sort()
+    r.share_pct = sum.to_f64()/(count*r.block_ns).to_f64()*100.0
+    r.p50_ns = took[count/2]
+    r.p95_ns = took[count*95/100]
+    r.most_ns = took[count-1]
+    .Some(r)
+}
+
+/// Requests and songs that must be refused.
+priv fn refusals() -> Option<(u64,u64)> {
+    let all = 0u64
+    let no = 0u64
+    let zero:f64 = 0.0
+    for bpm in [zero,-133.0,19.0,401.0,zero/zero,1.0/zero] { all += 1; if rakt.score.beat_at(bpm,RATE,1) is .None { no += 1 } }
+    // No bars, too many, too few for the stems, stems of another tempo or rate,
+    // of other lengths, no layers and a missing layer.
+    for k in 0u64..8 {
+        let bpm = if k == 3 { 120.0 } else { BPM }
+        let rate = if k == 4 { 48000u64 } else { RATE }
+        let s = rakt.score.Section {bars:[0u64,std.u64.MAX,1,2,2,2,2,2][k],stems:[]}
+        if k != 6 { s.stems.push(compose(false,1,8,RATE,BPM) ?? return .None); s.stems.push(compose(false,2,if k == 5 { 4 } else { 8 },RATE,BPM) ?? return .None) }
+        let list:Vec<rakt.score.Section> = [move s]
+        if k == 7 { list.push(.{bars:2,stems:[compose(true,1,8,RATE,BPM) ?? return .None]}) }
+        all += 1
+        if rakt.score.player(bpm,4,rate,move list) is .None { no += 1 }
+    }
+    let p = song(4,RATE,BPM) ?? return .None
+    for bad in [rakt.score.section(mut p,2,.Bar),rakt.score.layers(mut p,16,0,.Bar),rakt.score.layers(mut p,1,65,.Beat)] { all += 1; if !bad { no += 1 } }
+    .Some((all,no))
+}
+
+/// The first claim that does not hold, or nothing.
+priv fn check(mut r:Report) -> str needs { std.sys.Fs,std.sys.Clock } {
+    let _ = std.sys.Fs.make_dir_all("score-results") ?? return "folder"
+    let ask = r.request_frame
+    r.bar_frame = rakt.score.beat_at(BPM,RATE,4) ?? return "tempo"
+    // Two and a half bars, as a clip to listen to.
+    let frames = r.bar_frame*5/2
+    let beats:Vec<rakt.score.Beat> = []
+    let heard = play(ALL,CALM,ask,frames,512,mut beats) ?? return "play"
+    let quiet = play(ALL,CALM,std.u64.MAX,frames,512,mut beats) ?? return "play"
+    // The first frame that differs from the same music without the request.
+    let at = 0u64
+    while at < frames && heard[at].left == quiet[at].left && heard[at].right == quiet[at].right { at += 1 }
+    r.change_frame = at
+    r.change_s = at.to_f64()/RATE.to_f64()
+    r.error_frames = if at > r.bar_frame { at-r.bar_frame } else { r.bar_frame-at }
+    for f in heard { r.peak = std.f64.max(r.peak,std.f64.max(std.f64.abs(f.left),std.f64.abs(f.right))) }
+    std.sys.Fs.write_atomic("score-results/change.wav",(rakt.acoustics.stereo_wav(heard.view_of()) ?? return "clip").view_of()) ?? return "clip"
+    for on in [ALL,ALL-DRUMS,HELD] { r.steps.push(click(on,ask,at) ?? return "click") }
+    r.state = state(heard.view_of())
+    for size in r.block_sizes { if state((play(ALL,CALM,ask,frames,size,mut beats) ?? return "blocks").view_of()) == r.state { r.same += 1 } }
+    for (bpm,rate,count,last,sum) in EXACT {
+        let h = std.hash.Fnv64.new()
+        for n in 0..count { let at = rakt.score.beat_at(bpm,rate,n) ?? return "tempo"; h.update(std.bytes.of_str("$at\n").view_of()) }
+        r.positions += count
+        if h.finish() != sum || (rakt.score.beat_at(bpm,rate,count-1) ?? 0) != last { r.positions_wrong += 1 }
+    }
+    if !hour(mut r) { return "hour" }
+    let (all,no) = refusals() ?? return "refusals"
+    r.refusals = all
+    r.refused = no
+    r.cost = cost() ?? return "cost"
+    if r.error_frames != 0 { return "late" }
+    if r.peak >= 1.0 { return "clipped" }
+    for s in r.steps { if s.change > std.f64.max(s.calm,s.battle) { return "step" } }
+    if r.same != r.block_sizes.len() { return "blocks" }
+    if r.positions_wrong != 0 || r.played_wrong != 0 || r.played_beats < 7981 || r.off_exact_frames > 0.5 { return "drift" }
+    if r.refused != r.refusals { return "refusals" }
+    if r.cost.allocations != 0 { return "allocations" }
+    // A slow machine is reported and is not a wrong result.
+    if r.cost.share_pct > COST_PCT || r.cost.p95_ns.to_f64() > r.cost.block_ns.to_f64()*COST_PCT/100.0 { r.target_missed = "cost" }
+    ""
+}
+
+pub fn main() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    // Past the second beat of the first bar.
+    let ask = 26400u64
+    let r = Report {ok:false,reason:"",target_missed:"",bpm:BPM,rate:RATE,request_frame:ask,request_s:ask.to_f64()/RATE.to_f64(),change_frame:0,change_s:0.0,bar_frame:0,error_frames:0,peak:0.0,steps:[],block_sizes:[1,64,441,1000,4096,1000000],same:0,state:"",positions:0,positions_wrong:0,
+        played_s:0.0,played_beats:0,played_wrong:0,off_exact_frames:0.0,refused:0,refusals:0,cost:.{layers:0,seconds:0.0,changes:0,share_pct:0.0,p50_ns:0,p95_ns:0,most_ns:0,block_ns:0,allocations:0}}
+    let why = check(mut r)
+    r.ok = why == ""
+    r.reason = move why
+    std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+    if r.ok { 0 } else { 1 }
+}

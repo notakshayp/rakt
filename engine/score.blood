@@ -1,0 +1,174 @@
+namespace rakt.score
+
+/// Music by musical time. A score has one tempo and sections of whole bars.
+/// Each section has the same layers, which play together from the same frame.
+/// A change waits for the next beat or bar and happens on its exact frame.
+pub const LAYERS:u64 = 16
+pub const SECTIONS:u64 = 64
+pub const BARS:u64 = 256
+/// Beats that wait for the game. Later ones are counted instead of kept.
+pub const NOTES:u64 = 64
+
+/// One stem for each layer. A stem lasts as long as the section, see `beat_at`,
+/// and loops from its first to its last frame.
+pub struct Section { pub bars:u64, pub stems:Vec<rakt.music.Song> }
+
+@derive(Copy)
+pub enum When { Beat, Bar }
+
+/// `at` is a frame since the start and `number` counts beats since then. `bar`
+/// and `beat` count from zero at the start of the section and go back to zero
+/// when it loops. `started` marks the first beat after a change of section.
+@derive(Copy)
+pub struct Beat { pub at:u64 = 0, pub number:u64 = 0, pub section:u64 = 0, pub bar:u64 = 0, pub beat:u64 = 0, pub started:bool = false }
+
+@derive(Copy)
+priv struct Level { now:f64 = 0.0, from:f64 = 0.0, to:f64 = 0.0, step:u64 = 0, steps:u64 = 0 }
+
+@derive(Copy)
+priv struct Move { section:u64, when:When }
+@derive(Copy)
+priv struct Blend { layers:u64, beats:u64, when:When }
+
+pub struct Player {
+    bpm:f64
+    beats:u64
+    rate:u64
+    fade:u64
+    lengths:Vec<u64>
+    decks:Vec<rakt.music.Deck>
+    levels:Vec<Level>
+    at:u64 = 0
+    // The next beat, its frame, and the beat where this pass of the section began.
+    number:u64 = 0
+    next_at:u64 = 0
+    first:u64 = 0
+    section:u64 = 0
+    turn:Option<Move>
+    blend:Option<Blend>
+    notes:Vec<Beat>
+    kept:u64 = 0
+    lost:u64 = 0
+}
+
+/// Beat positions come from the beat's number, never from the beat before, so
+/// they stay within half a frame of the exact time however long the music is.
+priv fn place(bpm:f64,rate:u64,number:u64) -> u64 { std.f64.round(number.to_f64()*(60*rate).to_f64()/bpm).to_u64() }
+
+/// The frame of a beat, counted from zero. A stem for some bars has exactly
+/// `beat_at(bpm,rate,bars*beats)` frames. Tempos go from 20 to 400.
+pub fn beat_at(bpm:f64,rate:u64,number:u64) -> Option<u64> {
+    if !(bpm >= 20.0 && bpm <= 400.0) || rate < 8000 || rate > 192000 || number > 4294967296 { return .None }
+    .Some(place(bpm,rate,number))
+}
+
+/// `beats` in a bar, 1 to 16. The music starts with the first section and all
+/// layers, unless other requests come before the first frame.
+pub fn player(bpm:f64,beats:u64,rate:u64,move sections:Vec<Section>) -> Option<Player> {
+    if beat_at(bpm,rate,0) is .None || beats == 0 || beats > 16 || sections.is_empty() || sections.len() > SECTIONS { return .None }
+    let count = sections[0].stems.len()
+    if count == 0 || count > LAYERS { return .None }
+    let lengths:Vec<u64> = []
+    for s in sections {
+        if s.bars == 0 || s.bars > BARS || s.stems.len() != count { return .None }
+        let frames = place(bpm,rate,s.bars*beats)
+        for m in s.stems { if m.rate != rate || m.frames != frames || m.loop_from != 0 || m.loop_to != frames { return .None } }
+        lengths.push(s.bars*beats)
+    }
+    let songs:Vec<Vec<rakt.music.Song>> = []
+    for _ in 0..count { songs.push([]) }
+    for s in move sections { let i = 0u64; for m in move s.stems { songs[i].push(m); i += 1 } }
+    let decks:Vec<rakt.music.Deck> = []
+    for list in move songs { decks.push(rakt.music.deck(list,rate) ?? return .None) }
+    .Some(.{bpm:bpm,beats:beats,rate:rate,fade:rate/250,lengths:move lengths,decks:move decks,levels:Vec.filled<Level>(count,.{}),
+        turn:.Some(.{section:0,when:.Beat}),blend:.Some(.{layers:(1u64<<count.to_u8())-1,beats:0,when:.Beat}),notes:Vec.filled<Beat>(NOTES,.{})})
+}
+
+/// Ask for a section. It starts from its first frame on the next beat or bar,
+/// counting a beat whose frame was not played yet. The newest request replaces
+/// one that still waits, and asking for the section that plays only takes the
+/// waiting one back. Requests for layers wait on their own.
+pub fn section(mut p:Player,section:u64,when:When) -> bool {
+    if section >= p.lengths.len() { return false }
+    p.turn = if p.at > 0 && section == p.section { .None } else { .Some(.{section:section,when:when}) }
+    true
+}
+
+/// Ask for a set of layers, bit 0 for the first. From the next beat or bar they
+/// move to full or to silence over some beats, or over 4 ms for zero beats. A
+/// new request replaces a waiting one and goes on from the levels it finds.
+pub fn layers(mut p:Player,on:u64,beats:u64,when:When) -> bool {
+    if on>>p.decks.len().to_u8() != 0 || beats > 64 { return false }
+    p.blend = .Some(.{layers:on,beats:beats,when:when})
+    true
+}
+
+priv fn due(when:When,bar:bool) -> bool { match when { When.Beat => true, When.Bar => bar } }
+
+/// Play a stem from its first frame at full level. `play` alone would leave a
+/// song that is already on.
+priv fn restart(mut d:rakt.music.Deck,song:u64) {
+    rakt.music.stop(mut d,0)
+    let _ = rakt.music.next(mut d,0.0)
+    let _ = rakt.music.play(mut d,song,0)
+}
+
+priv fn on_beat(mut p:Player) {
+    let since = p.number-p.first
+    let again = since == p.lengths[p.section]
+    let started = false
+    if p.turn is .Some(t) { if due(t.when,again || since%p.beats == 0) { p.section = t.section; p.turn = .None; started = true } }
+    if again || started {
+        p.first = p.number
+        since = 0
+        for i in 0..p.decks.len() {
+            // The next pass of a loop follows on without a fade. So does a
+            // silent layer, or it would let the old section through as it rises.
+            if started && p.levels[i].now > 0.0 { let _ = rakt.music.play(mut p.decks[i],p.section,p.fade) } else { restart(mut p.decks[i],p.section) }
+        }
+    }
+    if p.blend is .Some(b) { if due(b.when,since%p.beats == 0) {
+        p.blend = .None
+        let steps = if b.beats == 0 { p.fade } else { place(p.bpm,p.rate,p.number+b.beats)-p.at }
+        for i in 0..p.levels.len() { p.levels[i] = .{now:p.levels[i].now,from:p.levels[i].now,to:if (b.layers>>i.to_u8())&1 == 1 { 1.0 } else { 0.0 },step:0,steps:steps} }
+    } }
+    if p.kept < NOTES { p.notes[p.kept] = .{at:p.at,number:p.number,section:p.section,bar:since/p.beats,beat:since%p.beats,started:started}; p.kept += 1 } else { p.lost += 1 }
+    p.number += 1
+    p.next_at = place(p.bpm,p.rate,p.number)
+}
+
+/// One frame of music.
+pub fn next(mut p:Player) -> rakt.acoustics.Stereo {
+    if p.at == p.next_at { on_beat(mut p) }
+    let sum = rakt.acoustics.Stereo {}
+    for i in 0..p.decks.len() {
+        if p.levels[i].step < p.levels[i].steps {
+            p.levels[i].step += 1
+            let v = p.levels[i]
+            p.levels[i].now = if v.step == v.steps { v.to } else { v.from+(v.to-v.from)*v.step.to_f64()/v.steps.to_f64() }
+        }
+        // Silent layers play on, so they are in step when they come back.
+        let f = rakt.music.next(mut p.decks[i],0.0)
+        sum.left += f.left*p.levels[i].now
+        sum.right += f.right*p.levels[i].now
+    }
+    p.at += 1
+    sum
+}
+
+/// Replace `out` with the next frames. It takes no memory when `out` has room.
+pub fn render_into(mut p:Player,frames:u64,mut out:Vec<rakt.acoustics.Stereo>) -> bool {
+    out.truncate(0)
+    if frames > 1048576 { return false }
+    for _ in 0..frames { out.push(next(mut p)) }
+    true
+}
+
+/// Replace `out` with the beats played since the last call, oldest first. The
+/// result is how many later ones did not fit among the `NOTES` kept.
+pub fn take_beats(mut p:Player,mut out:Vec<Beat>) -> u64 {
+    out.truncate(0)
+    for i in 0..p.kept { out.push(p.notes[i]) }
+    p.kept = 0
+    std.mem.replace(mut p.lost,0)
+}
