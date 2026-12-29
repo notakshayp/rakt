@@ -77,8 +77,8 @@ Light from circuit 3 is stored apart from the rest. The clip can then dim the la
 | `rakt.panels` has no shadows | Asks `rakt.rays` for nine points on each light |
 | `rakt.bounce.trace` takes no `rakt.panels` light and finds a glowing surface only by chance rays. It gives one sum, so circuit 3 cannot stay apart | Follows its own rays for one bounce |
 | `rakt.heavens` gives directions and no brightness of a cloudy night | Uses its own small formula, tuned by eye |
-| No call writes a `rakt.ui.Picture` as PNG | Packs the rows itself |
-| `rakt.pixels.label` draws only on a canvas of 320 × 180 | Draws the names there and reads them back for each plate |
+
+Two more gaps are closed. [Labels and PNG files](picture-labels.md) now work with pictures of any size, and the room uses both.
 
 ## Limits
 
