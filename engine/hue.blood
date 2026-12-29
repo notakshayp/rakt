@@ -1,0 +1,190 @@
+namespace rakt.hue
+
+/// Preview three kinds of color blindness on the CPU, and find signal colors
+/// that become hard to tell apart. A passing palette does not prove that a
+/// game never relies on color alone. Give each signal a shape or a word too.
+@derive(Copy,Eq,std.Json)
+pub enum Kind { Protanopia, Deuteranopia, Tritanopia }
+pub const KINDS:[Kind;3] = [.Protanopia,.Deuteranopia,.Tritanopia]
+
+/// Least CIEDE2000 distance between two signals. This is a design choice for
+/// small markers seen at a glance. It is not a medical threshold.
+pub const LIMIT:f64 = 15.0
+const MOST_SIGNALS:u64 = 32
+const MOST_NAME:u64 = 64
+const MOST_SIDE:u64 = 4096
+
+/// A name of 1 to 64 bytes and a 0xRRGGBB color.
+@derive(std.Json)
+pub struct Signal { pub name:str, pub color:u32 }
+/// Two signals closer than LIMIT. Without a kind they are already too close in
+/// normal vision, and `seen` repeats that distance.
+@derive(std.Json)
+pub struct Clash { pub first:str, pub second:str, pub kind:Option<Kind>, pub normal:f64, pub seen:f64 }
+
+priv fn at(x:f64,y:f64,z:f64) -> rakt.spatial.Point { rakt.spatial.v(x,y,z) }
+priv fn dot(a:rakt.spatial.Point,b:rakt.spatial.Point) -> f64 { rakt.spatial.dot(a,b) }
+
+// Linear light, from the sRGB curve in IEC 61966-2-1.
+priv fn linear(byte:u32) -> f64 {
+    let v = byte.to_f64()/255.0
+    if v <= 0.04045 { v/12.92 } else { std.f64.pow((v+0.055)/1.055,2.4) }
+}
+priv fn stored(light:f64) -> u32 {
+    let v = std.num.clamp<f64>(light,0.0,1.0)
+    ((if v <= 0.0031308 { v*12.92 } else { 1.055*std.f64.pow(v,1.0/2.4)-0.055 })*255.0+0.5).to_u32()
+}
+priv fn light(color:u32) -> rakt.spatial.Point { at(linear(color>>16),linear((color>>8)&255),linear(color&255)) }
+
+// Linear sRGB to CIE XYZ with a D65 white.
+priv fn xyz(c:rakt.spatial.Point) -> rakt.spatial.Point {
+    at(dot(at(0.4124564,0.3575761,0.1804375),c),dot(at(0.2126729,0.7151522,0.0721750),c),dot(at(0.0193339,0.1191920,0.9503041),c))
+}
+// CIE XYZ to long, medium and short cones, from Smith and Pokorny 1975.
+priv fn cones(c:rakt.spatial.Point) -> rakt.spatial.Point {
+    at(dot(at(0.15514,0.54312,-0.03286),c),dot(at(-0.15514,0.45684,0.03286),c),0.01608*c.z)
+}
+
+/// Every step is a plane through black, so a color moves along `axis` by an
+/// amount that is linear in its own red, green and blue light.
+priv struct Lens { split:rakt.spatial.Point, near:rakt.spatial.Point, far:rakt.spatial.Point, axis:rakt.spatial.Point }
+
+// What red, green and blue light do to the three cones.
+priv fn primaries() -> [rakt.spatial.Point;3] { [cones(xyz(at(1.0,0.0,0.0))),cones(xyz(at(0.0,1.0,0.0))),cones(xyz(at(0.0,0.0,1.0)))] }
+/// A plane in cone space, as weights for red, green and blue light.
+priv fn weigh(n:rakt.spatial.Point,by:f64) -> rakt.spatial.Point {
+    let c = primaries()
+    at(dot(n,c[0])/by,dot(n,c[1])/by,dot(n,c[2])/by)
+}
+
+/// Brettel, Vienot and Mollon 1997, "Computerized simulation of color
+/// appearance for dichromats". The missing cone's value comes from one of two
+/// half planes. Both hold white, and each holds one wavelength that looks the
+/// same with and without that cone: 475 and 575 nm, or 485 and 660 nm.
+priv fn lens(kind:Kind) -> Lens {
+    // CIE 1931 color matching values at those wavelengths.
+    let wings = if kind is .Tritanopia { (at(0.05795,0.1693,0.6162),at(0.1649,0.061,0.0)) } else { (at(0.1421,0.1126,1.0419),at(0.8425,0.9154,0.0018)) }
+    let missing = match kind { .Protanopia => at(1.0,0.0,0.0), .Deuteranopia => at(0.0,1.0,0.0), .Tritanopia => at(0.0,0.0,1.0) }
+    let white = cones(xyz(at(1.0,1.0,1.0)))
+    let near = rakt.spatial.cross(white,cones(wings.0))
+    let far = rakt.spatial.cross(white,cones(wings.1))
+    let across = rakt.spatial.cross(white,missing)
+    let side = if dot(across,cones(wings.0)) < 0.0 { -1.0 } else { 1.0 }
+    // The light that changes only the missing cone.
+    let c = primaries()
+    let volume = dot(c[0],rakt.spatial.cross(c[1],c[2]))
+    let axis = at(dot(missing,rakt.spatial.cross(c[1],c[2]))/volume,dot(missing,rakt.spatial.cross(c[2],c[0]))/volume,dot(missing,rakt.spatial.cross(c[0],c[1]))/volume)
+    .{split:weigh(across,side),near:weigh(near,dot(near,missing)),far:weigh(far,dot(far,missing)),axis:axis}
+}
+
+priv fn through(l:Lens,c:rakt.spatial.Point) -> u32 {
+    let k = dot(if dot(l.split,c) < 0.0 { l.far } else { l.near },c)
+    (stored(c.x-k*l.axis.x)<<16)|(stored(c.y-k*l.axis.y)<<8)|stored(c.z-k*l.axis.z)
+}
+
+/// One 0xRRGGBB color as seen without one kind of cone. None above 0xffffff.
+pub fn see(color:u32,kind:Kind) -> Option<u32> {
+    if color > 0xffffff { return .None }
+    .Some(through(lens(kind),light(color)))
+}
+
+/// A whole picture of the same size. None if a side is zero or above 4096, the
+/// pixel count is wrong or a pixel is above 0xffffff.
+pub fn view(p:rakt.ui.Picture,kind:Kind) -> Option<rakt.ui.Picture> {
+    if p.width == 0 || p.height == 0 || p.width > MOST_SIDE || p.height > MOST_SIDE || p.width*p.height != p.rgb.len() { return .None }
+    for c in p.rgb { if c > 0xffffff { return .None } }
+    let l = lens(kind)
+    let table:Vec<f64> = []
+    for i in 0u32..256 { table.push(linear(i)) }
+    let out:Vec<u32> = Vec.with_capacity(p.rgb.len())
+    for c in p.rgb { out.push(through(l,at(table[(c>>16).to_u64()],table[((c>>8)&255).to_u64()],table[(c&255).to_u64()]))) }
+    .Some(.{width:p.width,height:p.height,rgb:out})
+}
+
+priv fn curve(t:f64) -> f64 { if t > 216.0/24389.0 { std.f64.pow(t,1.0/3.0) } else { (t*24389.0/27.0+16.0)/116.0 } }
+/// CIELAB with sRGB white.
+priv fn lab(color:u32) -> rakt.spatial.Point {
+    let c = xyz(light(color))
+    let w = xyz(at(1.0,1.0,1.0))
+    let x = curve(c.x/w.x)
+    let y = curve(c.y/w.y)
+    at(116.0*y-16.0,500.0*(x-y),200.0*(y-curve(c.z/w.z)))
+}
+
+const TURN:f64 = 6.283185307179586
+
+priv fn bend(c:f64) -> f64 { let c7 = std.f64.pow(c,7.0); std.f64.sqrt(c7/(c7+6103515625.0)) }
+priv fn size(x:f64,y:f64) -> f64 { std.f64.sqrt(x*x+y*y) }
+priv fn angle(b:f64,a:f64) -> f64 { if a == 0.0 && b == 0.0 { return 0.0 }; let h = std.f64.atan2(b,a); if h < 0.0 { h+TURN } else { h } }
+
+/// CIEDE2000 with unit weights, as written by Sharma, Wu and Dalal in 2005,
+/// "The CIEDE2000 color-difference formula".
+priv fn delta(p:rakt.spatial.Point,q:rakt.spatial.Point) -> f64 {
+    let g = 1.5-0.5*bend((size(p.y,p.z)+size(q.y,q.z))*0.5)
+    let c1 = size(p.y*g,p.z)
+    let c2 = size(q.y*g,q.z)
+    let h1 = angle(p.z,p.y*g)
+    let h2 = angle(q.z,q.y*g)
+    let gray = c1*c2 == 0.0
+    let turn = if gray { 0.0 } else if h2-h1 > TURN*0.5 { h2-h1-TURN } else if h2-h1 < -TURN*0.5 { h2-h1+TURN } else { h2-h1 }
+    let hue = if gray { h1+h2 } else if std.f64.abs(h1-h2) <= TURN*0.5 { (h1+h2)*0.5 } else if h1+h2 < TURN { (h1+h2+TURN)*0.5 } else { (h1+h2-TURN)*0.5 }
+    let chroma = (c1+c2)*0.5
+    let degree = TURN/360.0
+    let t = 1.0-0.17*std.f64.cos(hue-30.0*degree)+0.24*std.f64.cos(2.0*hue)+0.32*std.f64.cos(3.0*hue+6.0*degree)-0.2*std.f64.cos(4.0*hue-63.0*degree)
+    let middle = ((p.x+q.x)*0.5-50.0)*((p.x+q.x)*0.5-50.0)
+    let dl = (q.x-p.x)/(1.0+0.015*middle/std.f64.sqrt(20.0+middle))
+    let dc = (c2-c1)/(1.0+0.045*chroma)
+    let dh = 2.0*std.f64.sqrt(c1*c2)*std.f64.sin(turn*0.5)/(1.0+0.015*chroma*t)
+    let off = (hue/degree-275.0)/25.0
+    let twist = -2.0*bend(chroma)*std.f64.sin(60.0*degree*std.f64.exp(-off*off))
+    std.f64.sqrt(std.f64.max(dl*dl+dc*dc+dh*dh+twist*dc*dh,0.0))
+}
+
+/// CIEDE2000 distance between two 0xRRGGBB colors. None above 0xffffff.
+pub fn distance(a:u32,b:u32) -> Option<f64> {
+    if a > 0xffffff || b > 0xffffff { return .None }
+    .Some(delta(lab(a),lab(b)))
+}
+
+/// Every pair closer than LIMIT, in list order. Add the usual background as a
+/// signal to check against it too. Takes 2 to 32 signals. The error is
+/// "count", "name" for an empty, long or repeated name, or "color".
+pub fn check(signals:[Signal]) -> Result<Vec<Clash>,str> {
+    if signals.len() < 2 || signals.len() > MOST_SIGNALS { return .Err("count") }
+    for i in 0..signals.len() {
+        let s = signals[i]
+        if s.name.is_empty() || s.name.len() > MOST_NAME { return .Err("name") }
+        for k in 0..i { if signals[k].name == s.name { return .Err("name") } }
+        if s.color > 0xffffff { return .Err("color") }
+    }
+    let normal:Vec<rakt.spatial.Point> = []
+    for s in signals { normal.push(lab(s.color)) }
+    let seen:Vec<Vec<rakt.spatial.Point>> = []
+    for kind in KINDS {
+        let l = lens(kind)
+        let row:Vec<rakt.spatial.Point> = []
+        for s in signals { row.push(lab(through(l,light(s.color)))) }
+        seen.push(move row)
+    }
+    let out:Vec<Clash> = []
+    for i in 0..signals.len() { for k in i+1..signals.len() {
+        let plain = delta(normal[i],normal[k])
+        if plain < LIMIT { out.push(.{first:signals[i].name.clone(),second:signals[k].name.clone(),kind:.None,normal:plain,seen:plain}); continue }
+        for n in 0u64..3 {
+            let d = delta(seen[n][i],seen[n][k])
+            if d < LIMIT { out.push(.{first:signals[i].name.clone(),second:signals[k].name.clone(),kind:.Some(KINDS[n]),normal:plain,seen:d}) }
+        }
+    } }
+    .Ok(out)
+}
+
+/// Four signals chosen to be far apart for one kind. Each set also passes
+/// the whole check, and stands clear of a dark background.
+pub fn suggest(kind:Kind) -> Vec<Signal> {
+    let c:[u32;4] = match kind {
+        .Protanopia => [0xc4581a,0xf0dc3c,0x1f80cc,0xe4eefa]
+        .Deuteranopia => [0xa8180c,0xf5bc2c,0x0a6ce0,0xc8deea]
+        .Tritanopia => [0x9c0a20,0xefd945,0x37dbae,0x8d6fc3]
+    }
+    [.{name:"danger",color:c[0]},.{name:"caution",color:c[1]},.{name:"safe",color:c[2]},.{name:"hint",color:c[3]}]
+}
