@@ -21,7 +21,7 @@ part.weights = skin.weights.clone()
 
 The result has the layout of `rakt.gltf.Part`, so `rakt.faces.mesh` takes it unchanged. Bones and points must be in the same space.
 
-- **Joints.** `joint` is the number in the skin. Several segments may share one, such as hips with a branch to each leg. A segment without length works as a point. Leave out bones that should not move skin, such as a root that runs from the ground into the hips. Give the last joint of a chain a segment to its tip: as a point, a head joint loses most of the head to the neck.
+- **Joints.** `joint` is the number in the skin. Several segments may share one, such as hips with a branch to each leg. A segment without length works as a point. **Leave out every bone that should not move skin**, wherever it lies, also a root on the ground. Give the last joint of a chain a segment to its tip: as a point, a head joint loses most of the head to the neck.
 - **`reach`.** The only setting. A joint has no weight on a point from this many times the distance of the nearest joint. More spreads a bend, less keeps limbs apart.
 
 Each point has at most four joints, strongest first. Weights are multiples of 1/65536, so they add up to exactly one as f32, in any order. Shares under 1/1024 are removed. Equal distances go to the joint that comes first in the bone list. The result depends only on the arguments. There is no grid to line up with, so turning the mesh changes nothing but rounding.
@@ -111,10 +111,10 @@ These garments were cut from the body and moved out, on the same poses. The firs
 | Shirt, 5 mm thick | 1.0 | **500 mm** | 2.0 | 25 mm |
 | Sleeves, 3 mm thick | 1.0 | **199 mm** | 1.6 | 13 mm |
 | Shoes, 5 mm thick | 1.0 | 9 mm | 15.2 | 130 mm |
-| Open dress | 5.8 | | 3.6 | |
+| Open dress, well clear of the legs | 5.8 | | 3.6 | |
 | Open cape | 3.6 | | 1.0 | |
 
-So open clothes that follow the limbs do better with lines of sight. Shirts and sleeves with a lining did better with cells, and so did a dress or a cape that hangs free. Trousers with a lining tear with cells too: paint those by hand.
+So open clothes that follow the limbs do better with lines of sight. Shirts and sleeves with a lining did better with cells, and so did a dress or a cape that hangs well clear of the body. Trousers with a lining tear with cells too: paint those by hand.
 
 ### A real character
 
@@ -136,7 +136,7 @@ No setting tried met the gap and stretch targets together.
 
 - **Arms that hang close to the body.** Skin in the armpit is near both. With an arm raised by 90 degrees from hanging, an edge there grew 6.7 times as long, against 12.9 with the first version. Where a hand touches the hip as one surface, they stick together. A pose with the arms out works best.
 - **Clothes over limbs.** A dress or a cape sees the bones and bends with them, but tears where the legs part: up to 5.8 and 3.6 times. None of them change the weights of the body.
-- **Holes at a sharp edge.** Points on the rim can look through the opening at a limb right next to it.
+- **Bones outside, seen through an opening.** Skin sees any bone through a hole. On a body with open feet, a root point on the ground stretched the skin 14 times. The first version ignored it. Leave such bones out. Points on the rim at a sharp edge can also see a limb right next to it.
 - **Clothes with a lining** mostly follow one bone. `loose_pieces` counts the ones that see no bone at all, but trousers can see one along the hem and are not counted.
 - **Folds and slivers.** At a corner folded back on itself the side that a line starts on can be wrong.
 - **Winding.** Triangles must agree on which way they wind. Parts that do not may take weight from bones outside them, or none.
