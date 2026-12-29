@@ -57,7 +57,7 @@ The blur is a CPU reference and too slow for play. The Metal version, its GPU ti
 
 Use [`rakt.camera.boom`](../engine/camera_boom.blood) after the physics update. Give it the shoulder pivot, the desired eye, the lens clearance radius in metres and an outward travel limit per simulation tick. The sphere sweeps the line from the pivot to the desired eye. A wall pulls the eye in immediately and leaves one millimetre of backoff. When room opens up the eye moves outward at the requested rate. The result includes the resolved eye, distance and first blocker on the desired line. Pass the returned distance on the next tick, or pass `.None` after a deliberate camera cut.
 
-Use the physics filter and ignored body ID to pass through the player's collider. Choose a radius that covers the camera's near plane. Invalid coordinates or settings and an obstructed pivot return `.None`. Choose a different pivot or viewing mode in that case. Aim and project from the returned eye with the game's own camera. This query uses the supplied world snapshot and the physics shape rules, including one-sided meshes. Orientation, interpolation across moving pivots, and blending between camera rigs are separate.
+Use the physics filter and ignored body ID to pass through the player's collider. Choose a radius that covers the camera's near plane. Invalid coordinates or settings and a penetrating pivot return `.None`. Choose a different pivot or viewing mode in that case. A pivot touching a surface can stay still, move along it or move away. A sweep into the surface holds the eye at the pivot and reports the blocker. Aim and project from the returned eye with the game's own camera. This query uses the supplied world snapshot and the physics shape rules, including one-sided meshes. Orientation, interpolation across moving pivots, and blending between camera rigs are separate.
 
 After [exporting the SDK](physics.md#run-the-independent-lab), run:
 
@@ -77,6 +77,22 @@ The fixture moves a shoulder alongside a wall for 18,000 fixed ticks, the equiva
 | Identical replay poses | 18,000 |
 
 The **Shoulder camera** row in the [shared suite](benchmarks.md) reports the same checks. Route time includes preparing the test world, comparing collision against the wall and saving the pose trace. Live frame time and rig blending require separate checks.
+
+### Start the boom in contact
+
+The same command checks a 0.25 m lens starting tangent to a wall at a pivot 0.25 m from its face. For [#295](https://github.com/notakshayp/rakt/issues/295), copy the updated `prism/shoulder_boom.blood` into an SDK exported from [c6b264c](https://github.com/notakshayp/rakt/commit/c6b264c42c7f898f48c92f3fdd7ca419f4461ee8) and compare it with a complete export of the updated revision. Both runs use Blood 0.0.19.
+
+| Native Linux x86-64 result | Earlier camera | Updated camera |
+| --- | --- | --- |
+| Overlap contact depth | 0 mm | 0 mm |
+| Arm when moving away | No pose | 2,000 mm |
+| Motion parallel to the wall, stationary pivot, projected lens | No pose | Valid pose |
+| Sweep into the wall | No pose | 0 mm arm with blocker |
+| Additional body penetrating the pivot | Refused | Refused |
+| Existing route replay | 18,000 exact poses | 18,000 exact poses |
+| Fixture exit | 1 | 0 |
+
+The additional body has the higher stable ID, so ordinary overlap still reports the tangent wall first. The penetration check considers the second body and accepts the motion when the caller explicitly ignores that body. The projected lens uses the same pivot check. These are CPU fixture results.
 
 ### Clear the projected near plane
 
