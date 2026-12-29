@@ -1,0 +1,107 @@
+namespace shadecheck
+
+@derive(std.Json)
+priv struct MirrorHistoryRow {
+    origin:f64
+    calls:u64 = 0
+    bytes:u64 = 0
+    cpu_kept:u64 = 0
+    device_kept:u64 = 0
+    different:u64 = 0
+    color_error:f64 = 0.0
+    edge_age:f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct MirrorHistory { ok:bool, device:str, software:bool, pixels:u64, rows:Vec<MirrorHistoryRow> }
+
+/// Move half a metre across a plane eight metres away. The same move reveals
+/// the rightmost column at either origin. Both paths remember their own frame.
+priv fn mirror_history_take(mut d:vulkan.Device,mut p:vulkan.Pen,origin:f64) -> Result<MirrorHistoryRow,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+    let wide = 32u64
+    let tall = 8u64
+    let n = wide*tall
+    let row = MirrorHistoryRow {origin:origin}
+    let allocated = d.allocated
+    let lists:Vec<vulkan.Buffer> = []
+    // Depth is eight metres on both frames. Share it in the two read bindings.
+    for size in [n*4,n*12,n*16,n*16,n*16] {
+        match vulkan.buffer(mut d,mut p,size) { .Ok(b) => { lists.push(move b) }, .Err(e) => { return .Err(move e) } }
+    }
+    let resident = d.allocated-allocated
+    let depth = Vec.filled<f64>(n,8.0)
+    let normal = rakt.spatial.v(0.0,0.0,-1.0)
+    let outs = Vec.filled<rakt.spatial.Point>(n,normal)
+    for i in 0..n {
+        let _ = vulkan.putf(lists[0],i,8.0)
+        let _ = vulkan.putf(lists[1],i*3,normal.x)
+        let _ = vulkan.putf(lists[1],i*3+1,normal.y)
+        let _ = vulkan.putf(lists[1],i*3+2,normal.z)
+    }
+    let past = rakt.nearby.past()
+    for frame in 0u64..2 {
+        let eye = rakt.lamps.Eye {eye:rakt.spatial.v(origin+0.5*frame.to_f64(),0.0,0.0),
+            forward:rakt.spatial.v(0.0,0.0,1.0),side:rakt.spatial.v(1.0,0.0,0.0),up:rakt.spatial.v(0.0,1.0,0.0),
+            wide:1.0,tall:1.0,near:0.1,far:32.0}
+        let shot = rakt.nearby.Shot {wide:wide,tall:tall,eye:eye,depth:depth.clone(),out:outs.clone(),light:outs.clone()}
+        let raw:Vec<rakt.spatial.Point> = Vec.with_capacity(n)
+        for i in 0..n {
+            let gray = 0.125+(i%wide).to_f64()/64.0+frame.to_f64()/128.0
+            raw.push(rakt.spatial.v(gray,gray*0.5,gray*0.25))
+            let _ = vulkan.putf(lists[2],i*4,gray)
+            let _ = vulkan.putf(lists[2],i*4+1,gray*0.5)
+            let _ = vulkan.putf(lists[2],i*4+2,gray*0.25)
+            let _ = vulkan.putf(lists[2],i*4+3,0.0)
+        }
+        let args = rakt.kernels.lens(shot)
+        for v in rakt.nearby.steady_numbers(past,shot,12.0) { args.push(v) }
+        rakt.nearby.settle(mut past,shot,raw,12.0)
+        let previous = lists[4-frame]
+        let output = lists[3+frame]
+        let current = d.allocated
+        match once(mut d,mut p,rakt.kernels.steady(),[lists[0].address,lists[1].address,lists[2].address,
+            lists[0].address,previous.address,output.address],args.view_of(),n) {
+            .Ok(_) => { row.calls += 1 }, .Err(e) => { return .Err(move e) }
+        }
+        row.bytes = std.num.max(row.bytes,resident+d.allocated-current)
+        for i in 0..n {
+            let reference = rakt.nearby.value_at(past,i)
+            let rgb = [reference.x,reference.y,reference.z]
+            let mismatch = false
+            for c in 0u64..3 {
+                let gap = std.f64.abs(vulkan.getf(output,i*4+c)-rgb[c])
+                if !(gap <= 0.00001) { mismatch = true }
+                row.color_error = std.f64.max(row.color_error,gap)
+            }
+            let age = vulkan.getf(output,i*4+3)
+            let expected = if frame == 1 && i%wide != wide-1 { 2.0 } else { 1.0 }
+            if !(std.f64.abs(age-expected) <= 0.00001) { mismatch = true }
+            if mismatch { row.different += 1 }
+            if age > 1.5 { row.device_kept += 1 }
+        }
+        row.cpu_kept += past.kept
+        row.edge_age = vulkan.getf(output,(wide-1)*4+3)
+    }
+    for b in move lists { vulkan.drop_buffer(d,move b) }
+    .Ok(move row)
+}
+
+priv fn mirror_history(mut p:vulkan.Pen) -> Result<MirrorHistory,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+    let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let q = MirrorHistory {ok:true,device:d.name.clone(),software:d.kind == 4,pixels:256,rows:[]}
+    for origin in [0.0f64,16777216.0] {
+        let row = match mirror_history_take(mut d,mut p,origin) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+        if row.different != 0 || row.cpu_kept != 248 || row.device_kept != 248 || row.edge_age != 1.0 { q.ok = false }
+        q.rows.push(move row)
+    }
+    vulkan.shut(move d)
+    .Ok(move q)
+}
+
+priv fn mirror_history_demo(mut p:vulkan.Pen) -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let q = match mirror_history(mut p) {
+        .Ok(x) => x, .Err(e) => { std.sys.Stdio.write_out("${e.call} ${e.code}\n") ?? return 3; return 1 }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(q)}\n") ?? return 3
+    if q.ok { 0 } else { 1 }
+}
