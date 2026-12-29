@@ -24,6 +24,7 @@ When a device goes away, keep mixing and let `push` drop what does not fit. The 
 - A song loops from one exact frame to another.
 - `play` fades to another song with even loudness. Going back during a fade picks the old song up where it is.
 - `next` takes the loudness of speech. Music steps back within 40 ms and returns after about a second.
+- A game can set `depth` and `gain` on a deck and read the fields of a song. The compiler refuses other changes, so a song or deck always comes from `song` or `deck`.
 
 ## Headphones
 
