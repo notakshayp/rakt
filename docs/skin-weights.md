@@ -28,7 +28,7 @@ Each point has at most four joints, strongest first. Weights are multiples of 1/
 
 ## How it works
 
-1. Points in the same place count as one, so seams between materials do not matter. The same place means closer than a millionth of the longest side of the mesh.
+1. Points in the same place count as one, so seams between materials do not matter. The same place means closer than a millionth of the longest side of the mesh, measured point to point. A row of such points is one place too.
 2. For each point and joint, take the nearest place on the joint's segments. The point sees it if the line to it starts under the surface and no other triangle of the same connected piece is in the way. The distance is then straight. A line that only touches an edge counts as blocked.
 3. Distances spread from there along the edges of the mesh with Dijkstra's search. That gives the shortest way for joints that a point does not see.
 4. The five nearest joints share the weight by the square of a line that falls from one at the nearest distance to zero at `reach` times that. The share of the fifth is taken from all, so that joints can trade places without a jump.
@@ -121,6 +121,6 @@ No setting tried met the gap and stretch targets together.
 - **Winding.** Triangles must agree on which way they wind. Parts that do not may take weight from bones outside them, or none.
 - **Many joints at one place.** Four weights cannot stand for five joints that are equally near. The weights change fast around such a place.
 - **Large triangles.** Distance along the surface follows edges, so it is longer than the true way on a coarse mesh.
-- **Slow shapes.** Many thousands of triangles around one point make every line slow. The work limit stops such a run.
+- **Slow shapes.** Many thousands of triangles around one point, or long thin ones on top of each other, make every line slow. The work limit stops such a run.
 - Four weights only. Painting, mirroring, copying and showing weights are not part of this.
 - Not tried on a scanned character or timed on a Mac.
