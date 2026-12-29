@@ -1,0 +1,245 @@
+namespace rakt.resample
+
+const TURN:f64 = 6.283185307179586
+
+priv fn tone(rate:u64,hz:f64,peak:f64,frames:u64) -> Vec<i64> {
+    let out:Vec<i64> = Vec.with_capacity(frames)
+    for i in 0..frames { out.push(std.f64.round(peak*std.f64.sin(TURN*hz*i.to_f64()/rate.to_f64())).to_i64()) }
+    out
+}
+
+/// How strongly the whole filter passes a frequency, given as a part of the
+/// lower rate's Nyquist limit.
+priv fn response(p:Plan,w:[i64],part:f64) -> f64 {
+    let most = std.num.max<u64>(p.up,p.down).to_f64()
+    let turn = 0.5*TURN*part/most
+    let c = std.f64.cos(turn*p.up.to_f64())
+    let s = std.f64.sin(turn*p.up.to_f64())
+    let sum = 0.0
+    for r in 0..p.rows {
+        let phase = r*p.down%p.up
+        let first = turn*(-((p.taps/2-1)*p.up).to_f64()-phase.to_f64())
+        let x = std.f64.cos(first)
+        let y = std.f64.sin(first)
+        for t in 0..p.taps {
+            sum += w[r*p.taps+t].to_f64()*x
+            let next = x*c-y*s
+            y = x*s+y*c
+            x = next
+        }
+    }
+    sum/(1u64<<30).to_f64()/p.up.to_f64()
+}
+
+test "the filter keeps its passband and stopband promises" {
+    for (from,to) in [(44100u64,48000u64),(48000,44100),(48000,24000),(24000,48000),(44100,24000),(96000,16000)] {
+        let .Ok(p) = plan(200000,1,from,to,2000000) else { assert false; return }
+        let w = weights(p)
+        assert p.rows == p.up && w.len() == p.rows*p.taps
+        for i in 0u64..32 { assert std.f64.abs(response(p,w.view_of(),0.91*i.to_f64()/31.0)-1.0) < 0.00115 }
+        for i in 0u64..60 { assert std.f64.abs(response(p,w.view_of(),1.0+0.00417*i.to_f64())) < 0.00001 }
+        // The strongest images of an upsampled sound lie around twice the limit.
+        for i in 0u64..12 { assert std.f64.abs(response(p,w.view_of(),1.3+0.0637*i.to_f64())) < 0.00001 }
+    }
+}
+
+test "every phase adds up to one, so a steady level stays exact" {
+    let flat = Vec.filled<i64>(1200,32767)
+    for (from,to) in [(44100u64,48000u64),(48000,11025),(11025,48000)] {
+        let .Ok(s) = convert(flat.view_of(),1,from,to,20000) else { assert false; return }
+        let edge = 81*std.num.max<u64>(to,1)/std.num.min<u64>(from,to)+1
+        assert s.frames > edge*2
+        for i in edge..s.frames-edge { assert s.pcm[i] == 32767 }
+    }
+}
+
+test "tones keep level and place, and tones above the limit vanish" {
+    let .Ok(s) = convert(tone(44100,1000.0,30000.0,2205).view_of(),1,44100,48000,4000) else { assert false; return }
+    let want = tone(48000,1000.0,30000.0,2400)
+    assert s.frames == 2400 && s.rate == 48000 && s.channels == 1 && s.clipped == 0
+    for i in 100u64..2300 { assert std.num.max<i64>(s.pcm[i]-want[i],want[i]-s.pcm[i]) <= 1 }
+    let .Ok(q) = convert(tone(48000,13000.0,32767.0,2400).view_of(),1,48000,24000,4000) else { assert false; return }
+    assert q.frames == 1200
+    for i in 90u64..1110 { assert q.pcm[i] >= -1 && q.pcm[i] <= 1 }
+}
+
+test "an impulse stays on its frame and is symmetric" {
+    let pcm = Vec.filled<i64>(441,0)
+    pcm[147] = 32767
+    let .Ok(s) = convert(pcm.view_of(),1,44100,48000,1000) else { assert false; return }
+    assert s.frames == 480 && s.pcm[160] > 31000
+    for k in 1u64..160 { assert s.pcm[160-k] == s.pcm[160+k] && s.pcm[160+k] < s.pcm[160] }
+}
+
+test "length rounds up and never reads past the last frame" {
+    for (n,want) in [(1u64,2u64),(147,160),(148,162),(44100,48000)] {
+        let .Ok(p) = plan(n,2,44100,48000,100000) else { assert false; return }
+        assert p.frames == want
+    }
+    let .Ok(half) = plan(3,1,48000,24000,2) else { assert false; return }
+    assert half.frames == 2
+    let .Ok(one) = convert([1000],1,192000,8000,1) else { assert false; return }
+    assert one.frames == 1 && one.pcm.len() == 1
+}
+
+test "stereo channels never mix and match mono" {
+    let left = tone(48000,700.0,20000.0,480)
+    let right = tone(48000,3100.0,9000.0,480)
+    let both:Vec<i64> = []
+    for i in 0u64..480 { both.push(left[i]); both.push(right[i]) }
+    for to in [44100u64,24000] {
+        let .Ok(s) = convert(both.view_of(),2,48000,to,2000) else { assert false; return }
+        let .Ok(l) = convert(left.view_of(),1,48000,to,2000) else { assert false; return }
+        let .Ok(r) = convert(right.view_of(),1,48000,to,2000) else { assert false; return }
+        assert s.frames == l.frames && s.pcm.len() == s.frames*2
+        for i in 0..s.frames { assert s.pcm[i*2] == l.pcm[i] && s.pcm[i*2+1] == r.pcm[i] }
+    }
+}
+
+test "loud corners clip at both limits and are counted" {
+    let square:Vec<i64> = []
+    let mirror:Vec<i64> = []
+    for i in 0u64..960 { let v:i64 = if i/40%2 == 0 { 32767 } else { -32767 }; square.push(v); mirror.push(-v) }
+    let .Ok(a) = convert(square.view_of(),1,48000,44100,2000) else { assert false; return }
+    let .Ok(b) = convert(mirror.view_of(),1,48000,44100,2000) else { assert false; return }
+    // Counted separately with NumPy: 210 high and 221 low, then mirrored. The
+    // low limit lies one step further out.
+    let ends = [0u64,0,0,0]
+    for i in 0..a.frames { if a.pcm[i] == 32767 { ends[0] += 1 }; if a.pcm[i] == -32768 { ends[1] += 1 }; if b.pcm[i] == 32767 { ends[2] += 1 }; if b.pcm[i] == -32768 { ends[3] += 1 } }
+    assert a.clipped == 431 && b.clipped == 432
+    assert ends[0] >= 210 && ends[1] >= 221 && ends[2] >= 222 && ends[3] >= 210
+    for i in 0..a.frames {
+        assert a.pcm[i] >= -32768 && a.pcm[i] <= 32767
+        if a.pcm[i] > -32768 && a.pcm[i] < 32767 && b.pcm[i] > -32768 && b.pcm[i] < 32767 { assert a.pcm[i] == -b.pcm[i] }
+    }
+}
+
+test "the same rate returns the same sound" {
+    let pcm:Vec<i64> = [-32768,32767,5,-6]
+    let .Ok(s) = convert(pcm.view_of(),2,44100,44100,4) else { assert false; return }
+    assert s.frames == 2 && s.pcm.len() == 4 && s.clipped == 0
+    for i in 0u64..4 { assert s.pcm[i] == pcm[i] }
+}
+
+priv fn refused(r:Result<Sound,str>,why:str) -> bool { match r { .Ok(_) => false, .Err(e) => e == why } }
+
+test "bad sounds are refused with a reason" {
+    let pcm = Vec.filled<i64>(480,0)
+    for bad in [0u64,1,7999,24001,192001,std.u64.MAX] {
+        assert refused(convert(pcm.view_of(),1,bad,48000,9999),"rate") && refused(convert(pcm.view_of(),1,48000,bad,9999),"rate")
+    }
+    for c in [0u64,3,std.u64.MAX] { assert refused(convert(pcm.view_of(),c,48000,24000,9999),"channels") }
+    assert refused(convert([],1,48000,24000,9999),"length") && refused(convert([1,2,3],2,48000,24000,9999),"length")
+    for v in [-32769i64,32768,std.i64.MIN,std.i64.MAX] {
+        assert refused(convert([0,v],1,48000,24000,9999),"sample") && refused(convert([v,0],2,48000,48000,9999),"sample")
+    }
+    assert refused(convert(pcm.view_of(),1,48000,24000,239),"limit") && refused(convert(pcm.view_of(),2,48000,24000,239),"limit")
+    assert refused(convert(pcm.view_of(),1,48000,48000,0),"limit")
+    assert convert(pcm.view_of(),1,48000,24000,240) is .Ok(_)
+    for n in [std.u64.MAX,268435457] { assert plan(n,1,8000,192000,std.u64.MAX) is .Err(_) }
+}
+
+test "the filter never needs more than 3.4 MB" {
+    let rates = [8000u64,11025,12000,16000,22050,24000,32000,44100,48000,64000,88200,96000,176400,192000]
+    for from in rates { for to in rates {
+        let .Ok(p) = plan(268435456,2,from,to,std.u64.MAX) else { assert false; return }
+        assert p.rows*p.taps*8 <= 3400000 && p.rows <= p.up
+    } }
+    // A short sound only builds the rows it uses.
+    let .Ok(p) = plan(10,1,11025,192000,1000) else { assert false; return }
+    assert p.rows == p.frames && p.frames == 175
+}
+
+/// The Bessel function as a mean over a half turn, and the plain sum over every
+/// input frame. Shares nothing with the converter but the published design.
+priv fn window(x:f64) -> f64 { let sum = 0.0; for i in 0u64..48 { sum += std.f64.exp(x*std.f64.cos(3.141592653589793*(i.to_f64()+0.5)/48.0)) }; sum/48.0 }
+priv fn plain(pcm:[i64],from:u64,to:u64,frame:u64) -> f64 {
+    let low = std.num.min<u64>(from,to).to_f64()
+    let time = frame.to_f64()*from.to_f64()/to.to_f64()
+    let reach = (80.0*from.to_f64()/low).to_i64()+1
+    let sum = 0.0
+    let all = 0.0
+    for k in time.to_i64()-reach..time.to_i64()+reach+2 {
+        let x = (k.to_f64()-time)*low/from.to_f64()
+        if std.f64.abs(x) >= 80.0 { continue }
+        let turn = 3.141592653589793*0.955*x
+        let w = (if std.f64.abs(turn) < 0.000000001 { 1.0 } else { std.f64.sin(turn)/turn })*window(11.27*std.f64.sqrt(1.0-x*x/6400.0))
+        all += w
+        if k >= 0 && k < pcm.len().to_i64() { sum += w*pcm[k.to_u64()].to_f64() }
+    }
+    sum/all
+}
+
+test "every frame is right, also where a loud sound starts and ends" {
+    for (from,to,frames) in [(24000u64,48000u64,200u64),(48000,24000,400),(44100,48000,190),(48000,44100,180)] {
+        let pcm:Vec<i64> = []
+        for i in 0..frames { pcm.push(if i%7 < 4 { 20000 } else { 9000 }) }
+        let .Ok(s) = convert(pcm.view_of(),1,from,to,1000) else { assert false; return }
+        for i in 0..s.frames { assert std.f64.abs(s.pcm[i].to_f64()-plain(pcm.view_of(),from,to,i)) < 0.5001 }
+    }
+    // The last frames of a steady sound, from NumPy.
+    let .Ok(s) = convert(Vec.filled<i64>(400,20000).view_of(),1,48000,24000,1000) else { assert false; return }
+    assert s.pcm[197] == 20247 && s.pcm[198] == 19501 && s.pcm[199] == 21124
+}
+
+test "sounds of one to three frames match NumPy" {
+    let loud = [30000i64,-20000,25000]
+    let want:Vec<Vec<i64>> = [[28650,19047],[14325],[28650,3902],[27754,6349,-17756,-18910],[7976],[27754,-15009,-8078],[26647,1172,-16635,-3037,21651,23578],[8536,6261],[26647,-15761,14862,14276]]
+    for n in 1u64..4 { for (k,from,to) in [(0u64,24000u64,48000u64),(1,48000,24000),(2,44100,48000)] {
+        let .Ok(s) = convert(loud[0..n],1,from,to,10) else { assert false; return }
+        assert s.pcm == want[(n-1)*3+k]
+    } }
+}
+
+test "exact halves round away from zero on both sides" {
+    let .Ok(p) = plan(400,1,48000,24000,1000) else { assert false; return }
+    let w = weights(p)
+    let half = p.taps/2-1
+    let found = 0u64
+    for k in 2..half+1 {
+        let sum = 274*w[half]+40*w[half+1]-29636*w[half+k]
+        if sum != -520*ONE-ONE/2 { continue }
+        found += 1
+        let pcm = Vec.filled<i64>(400,0)
+        pcm[0] = 274
+        pcm[1] = 40
+        pcm[k] = -29636
+        let .Ok(a) = convert(pcm.view_of(),1,48000,24000,1000) else { assert false; return }
+        for i in 0u64..400 { pcm[i] = -pcm[i] }
+        let .Ok(b) = convert(pcm.view_of(),1,48000,24000,1000) else { assert false; return }
+        assert a.pcm[0] == -521 && b.pcm[0] == 521
+    }
+    assert found > 0
+}
+
+test "mirrored phases have mirrored weights" {
+    for (from,to) in [(8000u64,96000u64),(176400,8000),(44100,48000),(48000,24000)] {
+        let .Ok(p) = plan(100000,1,from,to,2000000) else { assert false; return }
+        let w = weights(p)
+        let rows = Vec.filled<u64>(p.up,0)
+        for r in 0..p.rows { rows[r*p.down%p.up] = r }
+        for phase in 1..p.up { for t in 0..p.taps { assert w[rows[phase]*p.taps+t] == w[rows[p.up-phase]*p.taps+p.taps-1-t] } }
+    }
+}
+
+test "a loop of whole output frames keeps an exact seam" {
+    // 1,470 frames hold ten turns of 300 Hz, are ten times 147 and become 800. 147 more on each side
+    // become the 80 frames to cut off.
+    let pcm:Vec<i64> = []
+    for i in 0u64..1764 { pcm.push(std.f64.round(30000.0*std.f64.sin(TURN*((i+1323)%1470*300%44100).to_f64()/44100.0)).to_i64()) }
+    let .Ok(s) = convert(pcm.view_of(),1,44100,24000,2000) else { assert false; return }
+    assert s.frames == 960
+    for i in 0u64..1600 { let hz = std.f64.sin(TURN*(i*300%24000).to_f64()/24000.0)*30000.0; assert std.f64.abs(s.pcm[80+i%800].to_f64()-hz) <= 1.0 }
+}
+
+test "a trip to another rate and back adds at most 23 frames" {
+    let rates = [8000u64,11025,12000,16000,22050,24000,32000,44100,48000,64000,88200,96000,176400,192000]
+    let most = 0u64
+    for from in rates { for to in rates { for n in 1u64..60 {
+        let .Ok(a) = plan(n,1,from,to,100000) else { assert false; return }
+        let .Ok(b) = plan(a.frames,1,to,from,100000) else { assert false; return }
+        assert b.frames >= n
+        most = std.num.max<u64>(most,b.frames-n)
+    } } }
+    assert most == 23
+}
