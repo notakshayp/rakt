@@ -440,6 +440,33 @@ The enabled row counts differences above 0.01. Both disabled rows require exact 
 
 These are actual software Vulkan diagnostic masks saved under `prism-results/shade`. White means fully open. The shared **Contact shadow budgets on Vulkan** row verifies the three budgets without writing pictures. [#209](https://github.com/notakshayp/rakt/issues/209) tracks the remaining shader checks. Foreground Metal capture and timing remain open.
 
+### Bound contact smoothing
+
+From the same exported SDK with Blood 0.0.19 and Vulkan validation enabled, run:
+
+```sh
+blood run shadecheck.main --release -- smooth-bounds --pictures
+```
+
+The native probe sends the same 320 × 180 gallery pose through scalar and color smoothing. Supported reach is 1 through 8 pixels with an alignment threshold below 1. Both shaders copy the input at reach 0, above reach 8, or at an alignment threshold of 1 or higher, matching the CPU behavior.
+
+To reproduce the baseline, copy only `shadecheck/main.blood` and `shadecheck/smooth_bounds.blood` into an SDK export of [694487f](https://github.com/notakshayp/rakt/commit/694487f2178bab92f914ca64e43bb573e6124530). Use that revision’s engine and run the same command. On Linux x86-64 with llvmpipe (LLVM 19.1.7), the baseline exited 1 and the fixed run exited 0. Both validation stderr logs were empty.
+
+| Setting | Scalar before → after | Color before → after |
+| --- | ---: | ---: |
+| Reach 8, pixels outside 0.01 | 0 → 0 | 0 → 0 |
+| Reach 9, pixels outside 0.000001 | 50,782 → 0 | 50,791 → 0 |
+| Reach 0, pixels outside 0.000001 | 0 → 0 | 0 → 0 |
+| Alignment 1, nonfinite channels | 97 → 0 | 388 → 0 |
+
+The supported reach-8 mask matched byte for byte between builds. Scalar used 1,382,452 bytes and color used 2,764,852 bytes, including bindings and parameters. Each result took one dispatch. The **Contact smoothing bounds on Vulkan** benchmark checks these settings without writing images.
+
+| Reach 9 before | Reach 9 after |
+| --- | --- |
+| ![Software Vulkan smoothing outside the supported reach](evidence/smooth-bound-before.png) | ![Software Vulkan matches the CPU pass-through mask](evidence/smooth-bound-after.png) |
+
+The two masks are actual software Vulkan readbacks. Foreground Metal capture and timing remain open for [#209](https://github.com/notakshayp/rakt/issues/209).
+
 ## Limits
 
 - Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling, lamps with their shadows and decals are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
