@@ -38,16 +38,16 @@ blood run platecheck.main --release
 | Check | Result |
 | --- | --- |
 | Labels against the same crop of the fixed canvas, on plates of 37 × 19, 23 × 9, 7 × 31 and 1 × 1 | 19,476 the same, 0 different |
-| Of those, cut by an edge or wholly outside | 15,438 and 3,648 |
+| Of those, cut by an edge or wholly outside | 13,798 and 3,488 |
 | Files read back and compared pixel by pixel, 1 × 1 to 640 × 360 | 6 of 6 |
-| Wrong sizes and scales refused | 19 of 19 |
+| Wrong sizes and scales refused | 21 of 21 |
 
 | Middle time | 320 × 180 | 640 × 360 | 1280 × 720 |
 | --- | ---: | ---: | ---: |
 | Six labels that grow with the picture | 5.9 µs | 16 µs | 54 µs |
-| Memory taken to draw them | 0 | 0 | 0 |
+| Memory allocated to draw them | 0 | 0 | 0 |
 | PNG of a flat picture with those labels | 0.74 ms | 2.6 ms | 9.1 ms |
-| Memory taken for one PNG | 1.1 MB | 2.0 MB | 5.1 MB |
+| Memory allocated in total for one PNG | 1.1 MB | 2.0 MB | 5.1 MB |
 
 Times are from one core of a shared Linux x86-64 virtual machine. A detailed picture takes longer to pack than a flat one.
 
