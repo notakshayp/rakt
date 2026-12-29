@@ -92,7 +92,7 @@ The edit recalculated two of four segments and the first nine of the road's 41 p
 
 The reference lengths, positions and frames come from SciPy 1.18.1, and mpmath 1.4.1 confirmed the lengths to 30 digits. The script that made them is not in the repository, which holds only Blood code.
 
-On one core of a shared Linux x86-64 virtual machine, a curve of 256 segments takes 2.5 ms to build and 0.03 ms to edit. One lookup takes 0.35 µs. Bending a road of 71,100 points along it takes 4.8 ms.
+On one core of a shared Linux x86-64 virtual machine, a curve of 256 segments takes 2.5 ms to build and 0.03 ms to edit. One lookup takes 0.35 µs. Bending a road of 71,100 points along it takes 6 ms.
 
 ## Limits
 
