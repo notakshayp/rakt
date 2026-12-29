@@ -15,18 +15,25 @@ priv struct MirrorHistoryRow {
 @derive(std.Json)
 priv struct MirrorHistory { ok:bool, device:str, software:bool, pixels:u64, rows:Vec<MirrorHistoryRow> }
 
+priv enum MirrorHistoryFault { Clean, Allocation, Dispatch }
+
 /// Move half a metre across a plane eight metres away. The same move reveals
 /// the rightmost column at either origin. Both paths remember their own frame.
-priv fn mirror_history_take(mut d:vulkan.Device,mut p:vulkan.Pen,origin:f64) -> Result<MirrorHistoryRow,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+priv fn mirror_history_take(mut d:vulkan.Device,mut p:vulkan.Pen,origin:f64,fault:MirrorHistoryFault) -> Result<MirrorHistoryRow,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
     let wide = 32u64
     let tall = 8u64
     let n = wide*tall
     let row = MirrorHistoryRow {origin:origin}
     let allocated = d.allocated
     let lists:Vec<vulkan.Buffer> = []
+    defer {
+        for b in move lists { vulkan.drop_buffer(d,move b) }
+    }
     // Depth is eight metres on both frames. Share it in the two read bindings.
-    for size in [n*4,n*12,n*16,n*16,n*16] {
-        match vulkan.buffer(mut d,mut p,size) { .Ok(b) => { lists.push(move b) }, .Err(e) => { return .Err(move e) } }
+    let sizes = [n*4,n*12,n*16,n*16,n*16]
+    for i in 0..sizes.len() {
+        if i == sizes.len()-1 && fault is .Allocation { return .Err(.{call:"forced history output allocation",code:-1}) }
+        match vulkan.buffer(mut d,mut p,sizes[i]) { .Ok(b) => { lists.push(move b) }, .Err(e) => { return .Err(move e) } }
     }
     let resident = d.allocated-allocated
     let depth = Vec.filled<f64>(n,8.0)
@@ -59,8 +66,9 @@ priv fn mirror_history_take(mut d:vulkan.Device,mut p:vulkan.Pen,origin:f64) -> 
         let previous = lists[4-frame]
         let output = lists[3+frame]
         let current = d.allocated
+        let count = if frame == 1 && fault is .Dispatch { 0 } else { n }
         match once(mut d,mut p,rakt.kernels.steady(),[lists[0].address,lists[1].address,lists[2].address,
-            lists[0].address,previous.address,output.address],args.view_of(),n) {
+            lists[0].address,previous.address,output.address],args.view_of(),count) {
             .Ok(_) => { row.calls += 1 }, .Err(e) => { return .Err(move e) }
         }
         row.bytes = std.num.max(row.bytes,resident+d.allocated-current)
@@ -82,26 +90,46 @@ priv fn mirror_history_take(mut d:vulkan.Device,mut p:vulkan.Pen,origin:f64) -> 
         row.cpu_kept += past.kept
         row.edge_age = vulkan.getf(output,(wide-1)*4+3)
     }
-    for b in move lists { vulkan.drop_buffer(d,move b) }
     .Ok(move row)
 }
 
-priv fn mirror_history(mut p:vulkan.Pen) -> Result<MirrorHistory,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+priv fn mirror_history(mut p:vulkan.Pen,mut q:MirrorHistory,fault:MirrorHistoryFault) -> Result<bool,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
     let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
-    let q = MirrorHistory {ok:true,device:d.name.clone(),software:d.kind == 4,pixels:256,rows:[]}
+    defer vulkan.shut(move d)
+    q.device = d.name.clone()
+    q.software = d.kind == 4
     for origin in [0.0f64,16777216.0] {
-        let row = match mirror_history_take(mut d,mut p,origin) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+        let row = match mirror_history_take(mut d,mut p,origin,fault) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
         if row.different != 0 || row.cpu_kept != 248 || row.device_kept != 248 || row.edge_age != 1.0 { q.ok = false }
         q.rows.push(move row)
     }
-    vulkan.shut(move d)
-    .Ok(move q)
+    .Ok(true)
 }
 
 priv fn mirror_history_demo(mut p:vulkan.Pen) -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
-    let q = match mirror_history(mut p) {
-        .Ok(x) => x, .Err(e) => { std.sys.Stdio.write_out("${e.call} ${e.code}\n") ?? return 3; return 1 }
+    let q = MirrorHistory {ok:true,device:"",software:false,pixels:256,rows:[]}
+    if mirror_history(mut p,mut q,.Clean) is .Err(e) {
+        std.sys.Stdio.write_out("${e.call} ${e.code}\n") ?? return 3
+        return 1
     }
     std.sys.Stdio.write_out("${std.json.encode(q)}\n") ?? return 3
     if q.ok { 0 } else { 1 }
+}
+
+@derive(std.Json)
+priv struct MirrorHistoryCleanup { ok:bool, software:bool, allocation_refused:bool, dispatch_refused:bool }
+
+priv fn mirror_history_cleanup_demo(mut p:vulkan.Pen) -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let q = MirrorHistory {ok:true,device:"",software:false,pixels:256,rows:[]}
+    let allocation = match mirror_history(mut p,mut q,.Allocation) {
+        .Ok(_) => false, .Err(e) => e.call == "forced history output allocation" && e.code == -1
+    }
+    let software = q.software
+    let dispatch = match mirror_history(mut p,mut q,.Dispatch) {
+        .Ok(_) => false, .Err(e) => e.call == "spread" && e.code == -1
+    }
+    let ok = allocation && dispatch && software == q.software
+    let result = MirrorHistoryCleanup {ok:ok,software:software,allocation_refused:allocation,dispatch_refused:dispatch}
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? return 3
+    if ok { 0 } else { 1 }
 }

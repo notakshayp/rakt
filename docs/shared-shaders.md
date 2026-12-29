@@ -185,6 +185,38 @@ precision before filling the existing single-precision fields. The kernel
 still computes in the same coordinate system and uses the same parameter
 layout. The result measures software Vulkan parity for [#209](https://github.com/notakshayp/rakt/issues/209).
 
+### Check reflection history cleanup
+
+In the exported SDK with Blood 0.0.19 and Vulkan validation enabled, run
+the refusal fixture followed by the normal parity check.
+
+```sh
+VK_LAYER_DUPLICATE_MESSAGE_LIMIT=100 blood run shadecheck.main --release -- mirror-history-cleanup
+blood run shadecheck.main --release -- mirror-history
+```
+
+The fixture refuses the fifth buffer in one run and supplies a zero-count
+dispatch for the second history frame in another. The shared benchmark
+requires both refusal flags and checks both streams for validation messages.
+For the buffer leak control on [a100993](https://github.com/notakshayp/rakt/commit/a100993df311c15b6c0ba2ee6a14ca5a1259cc30),
+copy the revised `shadecheck/main.blood` and `shadecheck/mirror_history.blood`
+into the exported SDK. Move the deferred buffer releases back to the success
+exit of `mirror_history_take`. Keep the device shutdown in scope so the
+validation layer can report each live child.
+
+| Validation-enabled llvmpipe | Cleanup on success | Cleanup on every exit |
+| --- | ---: | ---: |
+| Live buffers and allocations after allocation refusal | 8 | 0 |
+| Live buffers and allocations after second-frame dispatch refusal | 10 | 0 |
+
+In separate native Vulkan calls with the fifth memory allocation and the
+second command begin refused, the original error messages and exit status 1
+were preserved. At the original revision each run also left one device and
+one instance open. The revised implementation releases both. The normal
+two-origin parity report is byte-identical, including 248 retained pixels
+and edge age 1 at each origin. Physical GPU timing remains open in
+[#209](https://github.com/notakshayp/rakt/issues/209).
+
 `rakt.kernels.bend` does the work of [`rakt.faces.change`](talking-faces.md) for a crowd that shares one mesh. `rakt.faces.mesh_rows` sorts the shapes by vertex for it, and `rakt.kernels.at_once` says how many members fit into one call.
 
 | Three frames of talking heads, 21,441 vertices each | 1 | 32 | 256 |
