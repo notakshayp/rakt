@@ -23,4 +23,14 @@ A valid window with unmatched current views preserves the route and probe eviden
 
 Inserting a probe for pixel 1333 before the selected pixel in the prior and candidate lists leaves both `named_prior_pixel` and `named_actual_pixel` at 1334. The earlier implementation substituted pixel 1333 in both records. Removing the candidate record for pixel 1334 now yields `missing_probe_window=false` and `missing_probe_route=true`. Call `check_route_pair` for the route verdict when a named probe is unavailable.
 
+### Check timing at a segment start
+
+A cut frame starts a new segment and has no incoming `interval_us`. It can be the prior view for the next pair. The next frame can carry a measured interval within that segment. The route verdict and replay window both reject a cut view with a recorded incoming interval.
+
+```sh
+blood test --engine native --release --show-output -k 'route diagnostics agree'
+```
+
+The fixture uses a 16,000 µs next-frame interval. Both verdicts accept the clean pair. Adding a 500 µs incoming interval to the prior cut makes `malformed_route`, `malformed_window` and `malformed_probe` all false. With the earlier route validator, the same fixture printed `malformed_route=true` and failed. Clearing the cut accepts the 500 µs interval in the continuous control. These are supplied timestamps, with no device measurement.
+
 A held image can also fail lighting checks. Invalid views, a skip, a cut across the pair, unusable thresholds or insufficient stable samples return no evidence. The offline CPU-rendered fence and injected offset test diagnostics. A device run must supply independent presentation and resource measurements.

@@ -1,0 +1,163 @@
+namespace graphcheck
+
+priv const FOLDER:str = "prism-results/graph"
+
+@derive(std.Json)
+priv struct Row {
+    tick:u64, width:u64, height:u64, pixels:u64, signature:u64
+    passes:Vec<u64>, groups:Vec<u64>, draws:u64, triangles:u64
+    split_bytes:u64, fused_bytes:u64, upload_bytes:u64, payload_bytes:u64, allocation_bytes:u64
+    cpu_split_ns:u64, cpu_fused_ns:u64, device_split_ns:u64, device_fused_ns:u64
+    wrong_cpu:u64, wrong_split:u64, wrong_fused:u64, wrong_device:u64
+}
+
+@derive(std.Json)
+priv struct Report {
+    ok:bool, device:str, software:bool, validation:bool, capabilities:rakt.graph.Capabilities
+    control_pixels:u64, frames:u64, pixels:u64, wrong:u64, rows:Vec<Row>
+}
+
+priv fn valid_trace(f:rakt.graph.Frame,b:rakt.graph.Backend,groups:u64) -> bool {
+    let s = f.trace.schedule
+    let ids = [13u64,47,82]
+    if s.backend != b || s.steps.len() != 3 || s.groups != groups || f.trace.timestamps.len() != 3 ||
+       s.attachment_bytes != f.width*f.height*(if groups == 3 { 36u64 } else { 4u64 }) ||
+       s.peak_live_bytes != f.width*f.height*8 || s.peak_tile_bytes != 0 { return false }
+    for i in 0u64..3 {
+        let step = s.steps[i]
+        let t = f.trace.timestamps[i]
+        if step.id != ids[i] || step.source != 2-i || t.id != ids[i] ||
+           step.group != (if groups == 1 { 0 } else { i }) ||
+           t.end_ns < t.start_ns || (i > 0 && t.start_ns < f.trace.timestamps[i-1].end_ns) { return false }
+    }
+    true
+}
+
+priv fn wrong(a:rakt.graph.Frame,b:rakt.graph.Frame) -> u64 {
+    let .Ok(d) = rakt.graph.compare(a,b,0.0) else { return a.width*a.height }
+    if d.pixels != a.width*a.height { return a.width*a.height }
+    d.outside
+}
+
+priv fn trial(mut d:vulkan.Device,mut p:vulkan.Pen,q:vulkan.GraphPipeline,
+        tick:u64,k:u64,film:bool) -> Result<Row,vulkan.Fault>
+        needs { vulkan.Heap,vulkan.Vk,std.sys.Clock,std.sys.Fs,std.sys.Stdio } {
+    let scene = aerostat.morning(tick,k) ?? return .Err(.{call:"scene",code:-1})
+    let layers = scene.layers.view_of()
+    let t0 = std.sys.Clock.now()
+    let .Ok(a) = rakt.graph.capture_cpu(scene.graph,layers,scene.eye,false) else { return .Err(.{call:"CPU split",code:-1}) }
+    let t1 = std.sys.Clock.now()
+    let .Ok(b) = rakt.graph.capture_cpu(scene.graph,layers,scene.eye,true) else { return .Err(.{call:"CPU fused",code:-1}) }
+    let t2 = std.sys.Clock.now()
+    let c = match vulkan.capture_graph(mut d,mut p,q,scene.graph,layers,scene.eye,false) {
+        .Ok(x) => x, .Err(e) => { return .Err(move e) }
+    }
+    let h = match vulkan.capture_graph(mut d,mut p,q,scene.graph,layers,scene.eye,true) {
+        .Ok(x) => x, .Err(e) => { return .Err(move e) }
+    }
+    if !valid_trace(a,.Cpu,3) || !valid_trace(b,.Cpu,1) || !valid_trace(c.frame,.Vulkan,3) ||
+       !valid_trace(h.frame,.Vulkan,1) || c.groups != 3 || h.groups != 1 ||
+       c.draws != 3 || h.draws != 3 || c.triangles != h.triangles || c.triangles == 0 ||
+       c.upload_bytes != h.upload_bytes || c.payload_bytes != h.payload_bytes ||
+       c.allocation_bytes < c.payload_bytes || h.allocation_bytes < h.payload_bytes ||
+       c.payload_bytes != c.upload_bytes+a.width*a.height*12 {
+        return .Err(.{call:"graph accounting",code:-1})
+    }
+    let passes:Vec<u64> = []
+    for s in c.frame.trace.schedule.steps { passes.push(s.id) }
+    // A route witness for repeated or empty pictures. All pair checks
+    // themselves read every pixel directly, without hashing or sampling.
+    let sig = 0u64
+    for i in 0..a.pixels.len() { sig += (1+i%257)*a.pixels[i].to_u64() }
+    let row = Row {tick:tick,width:a.width,height:a.height,pixels:a.pixels.len(),signature:sig,
+        passes:move passes,groups:[c.groups,h.groups],draws:c.draws,triangles:c.triangles,
+        split_bytes:c.frame.trace.schedule.attachment_bytes,fused_bytes:h.frame.trace.schedule.attachment_bytes,
+        upload_bytes:c.upload_bytes,payload_bytes:c.payload_bytes,
+        allocation_bytes:std.num.max<u64>(c.allocation_bytes,h.allocation_bytes),
+        cpu_split_ns:t1-t0,cpu_fused_ns:t2-t1,device_split_ns:c.device_ns,device_fused_ns:h.device_ns,
+        wrong_cpu:wrong(a,b),wrong_split:wrong(a,c.frame),wrong_fused:wrong(b,h.frame),wrong_device:wrong(c.frame,h.frame)}
+    let errors = row.wrong_cpu+row.wrong_split+row.wrong_fused+row.wrong_device
+    if errors != 0 || sig == 0 {
+        for i in 0..a.pixels.len() {
+            if a.pixels[i] == b.pixels[i] && a.pixels[i] == c.frame.pixels[i] && a.pixels[i] == h.frame.pixels[i] { continue }
+            std.sys.Stdio.eprintln("frame $tick scale $k at ${i%a.width},${i/a.width} CPU ${a.pixels[i]} ${b.pixels[i]} device ${c.frame.pixels[i]} ${h.frame.pixels[i]}")
+            break
+        }
+        return .Err(.{call:"graph pixels",code:errors.to_i32()})
+    }
+    if film {
+        std.sys.Fs.write_atomic("$FOLDER/frame-$tick.png",rakt.graph.png(h.frame)) ?? return .Err(.{call:"film",code:-1})
+    } else if tick == 144 && k == 4 {
+        std.sys.Fs.write_atomic("$FOLDER/cpu.png",rakt.graph.png(a)) ?? return .Err(.{call:"CPU image",code:-1})
+        std.sys.Fs.write_atomic("$FOLDER/vulkan.png",rakt.graph.png(h.frame)) ?? return .Err(.{call:"Vulkan image",code:-1})
+    }
+    .Ok(move row)
+}
+
+priv fn check(film:bool,first:u64,end:u64) -> Result<bool,vulkan.Fault>
+        needs { vulkan.Heap,vulkan.Vk,std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    std.sys.Fs.make_dir_all(FOLDER) ?? return .Err(.{call:"folder",code:-1})
+    let p = vulkan.pen(262144) ?? return .Err(.{call:"pen",code:-1})
+    defer vulkan.drop_pen(move p)
+    let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.shut(move d)
+    let q = match vulkan.graph_pipeline(d,mut p,FOLDER) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_graph(d,move q)
+    let changed = match control(mut d,mut p,q) { .Ok(n) => n, .Err(e) => { return .Err(move e) } }
+    let report = Report {ok:false,device:d.name.clone(),software:d.kind == 4,validation:true,
+        capabilities:vulkan.graph_capabilities(d),control_pixels:changed,frames:0,pixels:0,wrong:0,rows:[]}
+    let previous = 0u64
+    for tick in first..end {
+        if !film && tick%72 != 0 && tick != 287 { continue }
+        for k in [1u64,4] {
+            if film && k == 1 { continue }
+            let row = match trial(mut d,mut p,q,tick,k,film) { .Ok(v) => v, .Err(e) => { return .Err(move e) } }
+            if row.signature == previous { return .Err(.{call:"repeated picture",code:-1}) }
+            previous = row.signature
+            report.frames += 1
+            report.pixels += row.pixels
+            report.wrong += row.wrong_cpu+row.wrong_split+row.wrong_fused+row.wrong_device
+            report.rows.push(move row)
+            if film && (tick%24 == 0 || tick+1 == end) {
+                std.sys.Stdio.write_out("frame $tick  checked ${report.pixels} pixels per pair  wrong ${report.wrong}\n") ?? return .Err(.{call:"progress",code:-1})
+            }
+        }
+    }
+    report.ok = report.wrong == 0 && report.frames == (if film { end-first } else { 10 })
+    let line = std.json.encode(report)
+    if film {
+        std.sys.Fs.write_atomic("$FOLDER/film-$first-$end.json",std.bytes.of_str(line)) ?? return .Err(.{call:"film report",code:-1})
+    } else {
+        std.sys.Stdio.write_out("$line\n") ?? return .Err(.{call:"stdout",code:-1})
+    }
+    .Ok(report.ok)
+}
+
+priv fn interval(args:[str]) -> Option<(bool,u64,u64)> {
+    if args.len() == 0 { return .Some((false,0,288)) }
+    if args[0] != "film" { return .None }
+    if args.len() == 1 { return .Some((true,0,288)) }
+    if args.len() != 3 { return .None }
+    let first = std.json.decode<u64>(args[1]) ?? return .None
+    let end = std.json.decode<u64>(args[2]) ?? return .None
+    if first >= end || end > 288 { return .None }
+    .Some((true,first,end))
+}
+
+pub fn main() -> u8 needs { std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Env } {
+    let args = std.os.args()
+    let (film,first,end) = interval(args.view_of()) ?? return 2
+    provide { vulkan.Heap,vulkan.Vk } {
+        match check(film,first,end) {
+            .Ok(ok) => if ok { 0 } else { 1 },
+            .Err(e) => { std.sys.Stdio.eprintln("graph: ${e.call} ${e.code}"); 1 }
+        }
+    }
+}
+
+test "graph film refuses reversed, incomplete and oversized frame ranges" {
+    assert interval(["film","0","288"]) is .Some(_)
+    assert interval(["film","2","2"]) is .None && interval(["film","16","15"]) is .None
+    assert interval(["film","2"]) is .None && interval(["film","0","4294967584"]) is .None
+    assert interval(["film","a","1"]) is .None && interval(["verify"]) is .None
+}
