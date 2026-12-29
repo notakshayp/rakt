@@ -46,6 +46,8 @@ The idea is geodesic voxel binding: O. Dionne and M. de Lasa, *Geodesic Voxel Bi
 
 `plan` checks the input and returns the grid size, bytes and work before anything runs. `Limits` caps points, triangles, bone segments, cells and work. `bind` refuses with a `Refusal` instead of trapping: empty input, an index count that is not a multiple of three, indices out of range, coordinates that are not finite or beyond 10⁹ m, a mesh with no size, joint numbers over 65,534, bad settings, and anything over a limit.
 
+`volume`, `distances` and `reach` give the steps on their own, for checks and tools. Other packages can read a `Volume` but cannot build or change one, so a broken one never reaches the search.
+
 ## Targets
 
 These were chosen before the first measurement.
