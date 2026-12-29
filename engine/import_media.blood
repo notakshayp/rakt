@@ -51,6 +51,7 @@ priv fn predict(mode:u8,a:u64,b:u64,c:u64) -> u64 {
 
 /// Read a non-interlaced PNG with 8 bits per channel, with CRC and bounded zlib
 /// checks. Gray, gray with alpha, RGB, RGBA and palette pictures are accepted.
+/// Gray and palette pictures may also use 1, 2 or 4 bits per pixel.
 /// The glTF usage selects the encoding. PNG display metadata cannot retag a
 /// normal or roughness map as color.
 pub fn png(data:[u8],role:rakt.spatial.AtlasRole) -> Option<rakt.spatial.TextureAtlas> {
@@ -87,7 +88,8 @@ priv fn png_atlas(data:[u8],role:rakt.spatial.AtlasRole,wrap:rakt.spatial.AtlasW
 }
 
 /// The same checks for a rectangle of any size up to `most`, at most 16,384.
-/// Gray fills all three colors. A palette index outside its table is refused.
+/// Gray fills all three colors, and few bits are spread over 0 to 255. A palette
+/// index outside its table is refused.
 /// Compress the result with `rakt.squash.cook`.
 pub fn png_pixels(data:[u8],most:u64) -> Option<rakt.squash.Image> {
     if data.len() < 57 || data.len() > 536870912 || most > 16384 || std.bytes.load_u32_be(data,0) != 0x89504e47 ||
@@ -95,6 +97,7 @@ pub fn png_pixels(data:[u8],most:u64) -> Option<rakt.squash.Image> {
     let side = 0u64
     let tall = 0u64
     let channels = 0u64
+    let bits = 0u64
     let kind = 0u8
     let table:Vec<u8> = []
     let clear:Vec<u8> = []
@@ -116,13 +119,15 @@ pub fn png_pixels(data:[u8],most:u64) -> Option<rakt.squash.Image> {
         if begun && tag != b"IDAT" { ended = true }
         at += n+12
         if tag == b"IHDR" {
-            if side != 0 || n != 13 || part[8] != 8 ||
+            if side != 0 || n != 13 ||
                part[10] != 0 || part[11] != 0 || part[12] != 0 { return .None }
             side = std.bytes.load_u32_be(part,0).to_u64()
             tall = std.bytes.load_u32_be(part,4).to_u64()
             if side == 0 || side > most || tall == 0 || tall > most { return .None }
             kind = part[9]
             channels = if kind == 0 || kind == 3 { 1 } else if kind == 4 { 2 } else if kind == 2 { 3 } else if kind == 6 { 4 } else { return .None }
+            bits = part[8].to_u64()
+            if bits != 8 && !((bits == 1 || bits == 2 || bits == 4) && (kind == 0 || kind == 3)) { return .None }
         } else if side == 0 { return .None }
         else if tag == b"PLTE" && kind == 3 {
             if !table.is_empty() || !clear.is_empty() || begun || n == 0 || n > 768 || n%3 != 0 { return .None }
@@ -138,14 +143,16 @@ pub fn png_pixels(data:[u8],most:u64) -> Option<rakt.squash.Image> {
         } else if (tag[0]&32) == 0 || tag == b"tRNS" { return .None }
     }
     if !complete || payload.len() == 0 || (kind == 3 && table.is_empty()) { return .None }
-    let row = side*channels+1
+    // Pixels below 8 bits share bytes. Each row starts on a new one.
+    let wide = if bits == 8 { side*channels } else { (side*bits+7)/8 }
+    let row = wide+1
     let raw = std.compress.deflate.inflate_zlib(payload.view_of(),.{max_out:row*tall}) ?? return .None
     if raw.len() != row*tall { return .None }
     let rgba:Vec<u8> = Vec.with_capacity(side*tall*4)
     for y in 0..tall {
         let filter = raw[y*row]
         if filter > 4 { return .None }
-        for x in 0..side*channels {
+        for x in 0..wide {
             let i = y*row+x+1
             let a = if x >= channels { raw[i-channels].to_u64() } else { 0u64 }
             let b = if y > 0 { raw[i-row].to_u64() } else { 0u64 }
@@ -153,7 +160,21 @@ pub fn png_pixels(data:[u8],most:u64) -> Option<rakt.squash.Image> {
             raw[i] = ((raw[i].to_u64()+predict(filter,a,b,c))%256).to_u8()
         }
         let line = raw.view_of()[y*row+1..y*row+row]
-        if kind == 6 { for v in line { rgba.push(v) } }
+        if bits < 8 {
+            // The first pixel sits in the highest bits.
+            let top = (1u64<<bits)-1
+            for x in 0..side {
+                let v = (line[x*bits/8].to_u64()>>(8-bits-x*bits%8))&top
+                if kind == 3 {
+                    if v*3 >= table.len() { return .None }
+                    for c in 0u64..3 { rgba.push(table[v*3+c]) }
+                    rgba.push(if v < clear.len() { clear[v] } else { 255 })
+                } else {
+                    for _ in 0u64..3 { rgba.push((v*255/top).to_u8()) }
+                    rgba.push(255)
+                }
+            }
+        } else if kind == 6 { for v in line { rgba.push(v) } }
         else if kind == 2 {
             for x in 0..side { rgba.push(line[x*3]); rgba.push(line[x*3+1]); rgba.push(line[x*3+2]); rgba.push(255) }
         } else if kind == 3 {
@@ -279,7 +300,56 @@ test "palette PNGs look up colors and refuse damaged tables" {
         [("PLTE",table.clone()),("tRNS",[0,1,2,3])]
     ]
     for parts in bad { assert png_pixels(png_made(3,2,8,3,parts.clone(),rows.view_of()).view_of(),16) is .None }
+    // Four bits need two bytes for three pixels, so these rows are too long.
     assert png_pixels(png_made(3,2,4,3,[("PLTE",table.clone())],rows.view_of()).view_of(),16) is .None
+}
+
+test "PNG pixels of 1, 2 and 4 bits unpack from the high end of each byte" {
+    // Nine pixels, so that every row ends inside a byte. Row two uses filter 2.
+    let packs:Vec<(u64,Vec<u8>)> = [(1,[0,0b10110001,0b10000000, 2,0,0]),
+        (2,[0,0b00011011,0b11100100,0b10000000, 2,0,0,0]),
+        (4,[0,0x01,0x23,0xfe,0x9a,0x50, 2,0,0,0,0,0])]
+    let wants:Vec<Vec<u64>> = [[1,0,1,1,0,0,0,1,1],[0,1,2,3,3,2,1,0,2],[0,1,2,3,15,14,9,10,5]]
+    for k in 0..packs.len() {
+        let bits = packs[k].0
+        let rows = packs[k].1.clone()
+        let top = (1u64<<bits)-1
+        let gray = png_pixels(png_made(9,2,bits.to_u8(),0,[],rows.view_of()).view_of(),16) ?? { assert false; return }
+        let table:Vec<u8> = []
+        for i in 0..top+1 { table.push((i*3).to_u8()); table.push((200-i).to_u8()); table.push(i.to_u8()) }
+        let color = png_pixels(png_made(9,2,bits.to_u8(),3,[("PLTE",table.clone()),("tRNS",[7])],rows.view_of()).view_of(),16) ?? { assert false; return }
+        assert gray.rgba.len() == 72 && color.rgba.len() == 72
+        for y in 0u64..2 { for x in 0u64..9 {
+            let v = wants[k][x]
+            let i = (y*9+x)*4
+            let g = (v*255/top).to_u8()
+            assert gray.rgba[i..i+4] == [g,g,g,255]
+            assert color.rgba[i..i+4] == [(v*3).to_u8(),(200-v).to_u8(),v.to_u8(),if v == 0 { 7 } else { 255 }]
+        } }
+        let long = table.clone()
+        // The highest index is used, so a table one color short must fail.
+        table = table.view_of()[0..top*3].to_vec()
+        assert png_pixels(png_made(9,2,bits.to_u8(),3,[("PLTE",table)],rows.view_of()).view_of(),16) is .None
+        // Colors past what the bits can reach change nothing.
+        for _ in 0u64..9 { long.push(99) }
+        let more = png_pixels(png_made(9,2,bits.to_u8(),3,[("PLTE",long),("tRNS",[7])],rows.view_of()).view_of(),16) ?? { assert false; return }
+        assert more.rgba == color.rgba
+        // Leftover bits at the end of a row are not pixels.
+        let last = rows.len()/2-1
+        rows[last] = (rows[last].to_u64()|1).to_u8()
+        let spare = png_pixels(png_made(9,2,bits.to_u8(),0,[],rows.view_of()).view_of(),16) ?? { assert false; return }
+        assert spare.rgba == gray.rgba
+    }
+}
+
+test "PNG refuses bit depths its color type does not have" {
+    for kind in [0u8,2,3,4,6] { for bits in 0u64..18 {
+        let channels = if kind == 2 { 3u64 } else if kind == 4 { 2 } else if kind == 6 { 4 } else { 1 }
+        let parts:Vec<(str,Vec<u8>)> = if kind == 3 { [("PLTE",[1,2,3])] } else { [] }
+        let rows = Vec.filled<u8>((channels*bits+7)/8+1,0)
+        let good = bits == 8 || ((kind == 0 || kind == 3) && (bits == 1 || bits == 2 || bits == 4))
+        assert (png_pixels(png_made(1,1,bits.to_u8(),kind,parts,rows.view_of()).view_of(),16) is .Some(_)) == good
+    } }
 }
 
 test "an empty PNG data chunk still ends the place for palette chunks" {

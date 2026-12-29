@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-* The [PNG reader](docs/models.md#png-pictures) accepts 8-bit gray, gray with alpha and palette pictures.
+* The [PNG reader](docs/models.md#png-pictures) accepts gray, gray with alpha and palette pictures, with 1, 2 or 4 bits per pixel for gray and palette.
 
 * Added [one benchmark report](docs/benchmarks.md) for the engine, game fixtures, agent transcripts and Mac rendering checks. The standalone Alpine Pass scene uses framebuffer-free projection, per-view mesh detail and index-only Metal uploads. Agents can inspect the fixed detail flight with `detail_inspect`.
 
