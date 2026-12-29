@@ -64,7 +64,7 @@ It writes its own song of two sections and four layers at 133 beats a minute, an
 | Block sizes with the same output, from 1 to 81,870 frames | 6 of 6 | 6 of 6 |
 | Wrong songs and requests refused | 17 of 17 | 17 of 17 |
 | Heap allocations while playing | 0 | 0 |
-| Two songs with eight layers at 48,000 Hz, share of one core | 5% | 2.4 to 2.8% |
+| Two songs with eight layers at 48,000 Hz, share of one core | 5% | 2.4 to 4.0% |
 | The same, p95 of a 10 ms block | 0.5 ms | 0.27 to 0.48 ms |
 
 The largest step between two frames at the change must not exceed the largest step inside the two sections:
@@ -82,7 +82,7 @@ The largest step between two frames at the change must not exceed the largest st
 
 The held notes prove that the fade is needed: a cut there makes a larger step than anything inside the music. The way to calm with drums does better with a cut, because the fade lets the start of the battle's kick through.
 
-Times are from several runs on a shared Linux x86-64 virtual machine. The slowest block took between 0.4 and 3.1 ms in different runs. Nothing was measured on a Mac.
+Times are from several runs on a shared Linux x86-64 virtual machine. The highest share came from the full suite, on a noisier run. The slowest block took between 0.4 and 3.1 ms in different runs. Nothing was measured on a Mac.
 
 ## Limits
 
