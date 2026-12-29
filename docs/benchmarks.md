@@ -177,7 +177,7 @@ GitHub cancels a macOS job when no runner is free, with the message "The job was
 | [Mesh detail](detail.md) | A 300-pose warmup and four measured laps over 10,000 bounds. Timing in ns covers one entire selection call. All 12 million classifications must be accounted for with zero selection allocations. History setup is separate. The approach and retreat must match the published sweep. |
 | [Vegetation](vegetation.md) | Walk from grass to the summit and reverse tile arrivals. Verify 32 placement hashes, 27 paired CPU poses, ground contacts, hand placements, collisions, bend and wind. Measure silhouette loss, draw batches, memory and p95 draw time. |
 | [Visible indices](detail.md#submit-visible-triangles) | Run `blood run rakt.measure_visibility` on the same 10,000 bounds. Look forward from (0, 12, 270) and turn 180° at 1920 × 1080. Each coarse, medium or fine marker has 1, 2 or 4 triangles. Resident, culled and adaptive byte counts must match the selector totals in both views, with zero allocations for pre-sized appends. The reversed view must submit fewer markers. Counts measure CPU submission work, not frame time. |
-| [Presentation clock](#presentation-clock) | Synthetic timestamps in an independent consumer. A cut and a skipped presentation break the timeline. Only the injected hitch exceeds one 60 Hz period. A backwards input sample disqualifies both the full and warmed trial. |
+| [Presentation clock](#presentation-clock) | Synthetic timestamps in an independent consumer. A cut and a skipped presentation break the timeline. Only the injected hitch exceeds one 60 Hz period. A backwards input sample disqualifies both the full and warmed trial. Zero and absent GPU counters give identical incomplete reports. |
 | [Look graph](looks.md) | Three presets over seven frames. Require 561,600 identical off pixels, twelve independent node disables, editor persistence, HDR, cuts, resize and distinct captures. Record passes, targets, bytes and elapsed ns. On Metal compare display channels against the portable reference and report available GPU µs. |
 | [Frame attribution](frame-attribution.md) | Compare traced and untraced frames in 100 matched rounds. Recompute p50, p95, p99 and raw and wait-adjusted rankings from two saved Metal runs. Check the timeline, CLI and MCP. With `--metal`, repeat with a large upload, full-resolution reflection and 600 GPU intervals. |
 | [Shot export](film.md) | Resume a ten-frame range spanning a burst and a cut at 24 and 30 fps. Require all 80 PNGs and 20 clock files to match uninterrupted exports byte for byte. Report render and output time in ns and process peak RSS in bytes. Repeat on Metal with `--metal`. |
@@ -319,6 +319,14 @@ blood run prism.presented --release | jq '.display_endpoints'
 ```
 
 Copy only the revised `prism/presented.blood` into an SDK exported from [3ddcdc6](https://github.com/notakshayp/rakt/commit/3ddcdc60fab9ec6b2ad376737e2f5971dfe5611d) to reproduce the earlier behavior. The whole trial has a 4,000 µs startup delay, a 64,000 µs span and four intervals in both revisions. Skipping the outer attempts leaves three observed displays and two intervals. The earlier summary returned null for both endpoints. The revised summary reports a 20,000 µs first observed display delay and a 32,000 µs observed span. Adding a cut leaves that span and removes one interval. The trial and both budget verdicts remain false with skipped presentations. A route with only isolated presentations is still refused. These are supplied clock samples for [#67](https://github.com/notakshayp/rakt/issues/67).
+
+The `gpu_evidence` control keeps the display and input clocks unchanged and sets one GPU duration to zero. With Blood 0.0.19, run this in the exported SDK.
+
+```sh
+blood run prism.presented --release | jq '.gpu_evidence | map_values({complete, target_30, stretch_60, missing_gpu, gpu_count: .gpu.count, intervals: .interval.count})'
+```
+
+Copy only the revised `prism/presented.blood` into an SDK exported from [27a3c49](https://github.com/notakshayp/rakt/commit/27a3c49ffd703affcb024bf8ba4f1d99a56ffe8a) to reproduce the older result. The previous report claimed four GPU measurements and passed both budgets with a zero duration. The revised report matches the absent-counter control exactly, keeps three measured GPU durations and three 16,000 µs display intervals, and leaves both budget verdicts false. The four-positive-duration control still passes. The fixture uses supplied timestamps for [#67](https://github.com/notakshayp/rakt/issues/67).
 
 ## Check stable surfaces
 
