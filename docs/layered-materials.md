@@ -84,6 +84,21 @@ independent path reference by 65.419 mm. The updated calculation
 agreed within one micrometre and the attenuated red weight matched
 within a relative error of 0.00000001.
 
+### Clear boundaries
+
+A weak boundary should transmit most of the light even when the ray is nearly parallel to it. The fifth-power approximation alone can darken a clear pane. For normal reflectance up to 1%, the CPU model averages the two Fresnel reflectances for unpolarized light. The independent path calculation uses transmitted power. From 1% to 2% normal reflectance a smooth blend returns both to the existing approximation. Ordinary glass at index 1.5 has 4% normal reflectance and stays on the fast path.
+
+Run `blood test --engine native --release -k 'material finish preserves light'`. For white, uncoated panes without absorption, the expected fraction through two parallel faces is the square of the single-face transmission. These values exclude internal bounces.
+
+| Index | View cosine | Previous | Expected and measured |
+| ---: | ---: | ---: | ---: |
+| 1.0001 | 0.10 | 16.770% | 99.995% |
+| 1.02 | 0.25 | 58.159% | 97.388% |
+| 1.10 | 0.10 | 16.694% | 37.913% |
+| 1.20 | 0.60 | 96.350% | 96.127% |
+
+The tests check both a sheet and a 2.5 mm pane within 0.000000001 absolute error, plus continuity at the blend boundaries. This is a CPU optical check. Device support and cost remain open.
+
 ## Reproduce the comparison
 
 From the root run `blood run rakt.bench` on a committed revision. In an [exported consumer](visibility.md), run the following with Blood 0.0.19.
