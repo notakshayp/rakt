@@ -135,6 +135,47 @@ room, and it measures replacement order and mixed output. Playback on a
 device and the broader mixing features in [#303](https://github.com/notakshayp/rakt/issues/303)
 remain separate.
 
+## Check reflection storage across blocks
+
+Part of [#303](https://github.com/notakshayp/rakt/issues/303). The mixer reuses the path storage reserved when it queues a voice. The query still returns the earliest eight reflections in the same order. It can insert one candidate before trimming the list.
+
+Export the standalone SDK with Blood 0.0.19 and run
+
+```sh
+blood run prism.mixer_storage --release
+```
+
+The fixture queues one PCM16 voice in a one-wall space. The reflected path has a delay of 210 samples. It allocates the output buffers and warms one block before counting heap allocations across eight subsequent blocks. It runs the same control without a wall.
+
+| Native Linux observation | Previous | Revised |
+| --- | ---: | ---: |
+| Allocations across eight warmed blocks with a wall | 8 | 0 |
+| Allocations across eight warmed blocks without a wall | 0 | 0 |
+| Underruns with the wall | 0 | 0 |
+
+To exercise the previous mixer, copy only `prism/mixer_storage.blood` into an SDK export from [8a1e7ec](https://github.com/notakshayp/rakt/commit/8a1e7ecbf08b34477621904b816aaddc1803f53c). The previous fixture exits 1 because it sees eight allocations. The revised fixture exits 0. Both report the same reflected WAV BLAKE3 digest `60938ec482758e42da996b9e1609d8e5214641b6e348b2bcfbb67269c59d4c13`. Removing the wall changes the PCM.
+
+The stock 68,400-frame cave walk also produces a byte-identical WAV. The allocation count covers a preallocated, warmed producer block. Queueing a voice, draining an owned event snapshot and growing the output buffer can allocate. For a device callback use the separate [speaker line](live-sound.md).
+
+## Check event storage after a drain
+
+The mixer reserves space for 256 event records upfront when it opens. The `peak_buffer_bytes` meter still counts the audio buffers listed above and excludes event storage. Draining events returns an owned snapshot and keeps the log's capacity. A native test fills the log, drops the next event, drains it and verifies that a later event is admitted without changing that snapshot or resetting the drop counter.
+
+Run the following in a standalone export with Blood 0.0.19. Copy only the new `prism/mixer_event_storage.blood` into an SDK export from [0ca7c79](https://github.com/notakshayp/rakt/commit/0ca7c7929f8f57979d0a79ea4fa99cfb38db25d2) to exercise the previous path.
+
+```sh
+blood run prism.mixer_event_storage --release
+```
+
+The fixture queues two PCM16 cues with preallocated output, renders the first START at sample 0 and drains the log. It measures the next block, where the second cue starts at sample 32.
+
+| Native Linux observation | Previous | Revised |
+| --- | ---: | ---: |
+| Allocations in the block after draining | 1 | 0 |
+| Dropped events and underruns | 0 / 0 | 0 / 0 |
+
+The previous check exits 1 and the revised check exits 0. Both produce START events at the same samples and the same WAV BLAKE3 `efee2c652c783de14aff0e8a61f4f0f31cb19379289d0d311216a20fd49741e6`. The stock 68,400-frame cave WAV also matches byte for byte. This measures rendering after draining. Creating the owned snapshot can still allocate, and device playback remains open in [#303](https://github.com/notakshayp/rakt/issues/303).
+
 ## Check simultaneous cue arrivals
 
 Use the same standalone command and copy just the current
@@ -179,8 +220,9 @@ on Linux x86-64.
    mono PCM16 frames to `feed`, or give `feed_file` a seekable descriptor
    and validated PCM offset. A late producer skips elapsed source frames.
    Do file I/O outside the audio callback.
-4. Move emitters with `move_source`. Update `bus` levels and pass a listener
-   with a unit right axis to `render`. The same pull API serves queued
+4. Move emitters with `move_source`. Use `bus` for an immediate change or
+   `blend_buses` for a transition. Pass a listener with a unit right axis
+   to `render`. The same pull API serves queued
    playback and `stereo_wav`. The host owns device submission. Drain
    `events` regularly and inspect `metrics` for dropped notices, active
    buffer cost, clipped frames and missing voice samples.
@@ -195,6 +237,54 @@ on Linux x86-64.
 The model keeps up to eight earliest unobstructed single reflections.
 Delays saturate at 4,095 samples, about 58.5 metres. The strongest
 listener room supplies a cross-channel feedback delay with a boundary
-fade. The simulation updates paths at block boundaries. This CPU
-reference allocates output and path storage per pull. A low-latency
-host can pre-render blocks on a worker before device submission.
+fade. The simulation updates paths at block boundaries. The convenience
+`render` function allocates its returned block. A low-latency host can
+supply preallocated output to `render_into` on a worker before device
+submission.
+
+## Blend between bus settings
+
+Part of [#303](https://github.com/notakshayp/rakt/issues/303).
+`bus_snapshot` returns an owned list of the last completed gains in bus
+order. Save that list or pass it to `blend_buses` with a duration in
+mixer samples. The mixer moves each gain linearly toward its target.
+A 960-sample blend takes 40 ms at 24 kHz. The last sample of the blend
+uses the target exactly, whether the host renders a single block or
+splits it. Retargeting starts from the current gains. An immediate
+`bus` change cancels the blend for that bus alone. A zero duration
+applies all target gains immediately.
+
+The list must contain one gain per bus, each finite and between zero and
+one. The maximum duration is 1,440,000 samples (60 seconds). An invalid
+target leaves the current mix intact. Call these functions on the
+same producer that renders the mixer. Previously stored room feedback
+continues to decay after a bus gain changes.
+
+Run the standalone [pickup comparison](../examples/consumer/prism/mixer_bus_blend.blood)
+with Blood 0.0.19. Use the SDK export above, including its copy of
+`docs/evidence/ember.wav` as `source.wav`.
+
+```sh
+blood run prism.mixer_bus_blend --release -- source.wav bus-cut.wav bus-blend.wav
+```
+
+Both clips reproduce the same 5,500 Ember pickup frames through the
+CPU mixer. At sample 896, the first clip mutes the bus immediately
+and the second starts a 960-sample blend.
+
+| Native Linux observation | Immediate mute | Blend |
+| --- | ---: | ---: |
+| One-sample jump at the transition, PCM16 steps | 7,578 | 186 |
+| Underruns | 0 | 0 |
+
+[Immediate mute](evidence/mixer-bus-cut.wav) · [40 ms blend](evidence/mixer-bus-blend.wav)
+
+The immediate mute clip matches a separate render on
+[b84f21c](https://github.com/notakshayp/rakt/commit/b84f21c5b63844bdc90aab096a9d58d0120d96dd)
+byte for byte. The existing 68,400-frame cave walk also matches across
+the two builds.
+
+The **Mixer bus blend** row in the shared benchmark checks the expected
+gain on every sample, exact output across different block splits, and
+zero heap allocations in the preallocated render blocks. These are
+offline CPU captures. Device playback and loudness remain open.

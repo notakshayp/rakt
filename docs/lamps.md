@@ -28,6 +28,54 @@ Each ring keeps its size when the view turns and moves in whole texels. Shadows 
 
 A lamp that waits for its first tile stays dark, so light never shines through walls. `Work` reports what was kept, drawn, waiting and refused.
 
+## Point shadow faces
+
+Give `refresh` the current triangles and a `Moved` sphere enclosing **both** the previous and current positions of every changed caster. Include the old position for removal and the new one for insertion. A stationary point lamp keeps the faces that no sphere can touch. The test allows for the near plane and the 4% overlap between faces. A caster crossing a seam may need two faces or more. Moving the lamp can invalidate all six.
+
+The [wheel example](../examples/consumer/prism/shadow_faces.blood) moves a caster under a fixed lamp. Both frames below have the same camera, wheel position and one-tile redraw budget. Previously the update could spend that tile on a different face. The wheel moved right while its shadow stayed left.
+
+| Previous atlas, `ab75144` | Face selection |
+| --- | --- |
+| ![Wheel on the right with its shadow still on the left](evidence/wheel-before.png) | ![Shadow beneath the moved wheel on the right](evidence/wheel-after.png) |
+| 1 drawn, 0 kept, 5 waiting | 1 drawn, 5 kept, 0 waiting |
+| 15,123 pixels differ from a fresh draw | All 230,400 pixels and all 4,194,304 depth values match |
+
+Reproduce the **Point shadow faces** row from the repository root with Blood 0.0.19. The export uses the committed revision.
+
+```sh
+set -e
+stage=$(mktemp -d)
+git archive HEAD examples/consumer | tar -xf - -C "$stage"
+consumer="$stage/examples/consumer"
+git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$consumer/kit"
+(cd "$consumer" && blood run prism.shadow_faces --release)
+cmp "$consumer/prism-results/shadows/one.png" "$consumer/prism-results/shadows/full.png"
+```
+
+For the control run, change only the atlas in that temporary SDK. The check exits with code 1 and still writes both captures. Restore the current atlas afterwards.
+
+```sh
+git show ab75144:engine/lamps_atlas.blood > "$consumer/kit/engine/lamps_atlas.blood"
+status=0
+(cd "$consumer" && blood run prism.shadow_faces --release) || status=$?
+git show HEAD:engine/lamps_atlas.blood > "$consumer/kit/engine/lamps_atlas.blood"
+test "$status" -eq 1
+```
+
+These are CPU reference results on Linux x86-64. The test measures work and exact agreement in one scene. It gives no GPU timings. When only a caster moves, an existing shadow may stay stale until its turn. The sun rings and fixed atlas size are unchanged.
+
+### Moving a lamp while the atlas is busy
+
+A depth map drawn from another lamp position cannot be read from the new position. The wheel check also moves the lamp 1.6 m to the right while keeping the wheel and camera fixed. It stops drawing for one frame and checks the shadow at the point on the floor directly behind the wheel hub. Repeat the control above with `029745f` as the atlas revision to isolate this case.
+
+| CPU reference | 029745f | Current |
+| --- | --- | --- |
+| Old tile indices exposed at zero budget | 6 | 0 |
+| Fraction of light at the blocked point | 1.0 | 0.0 |
+| New shadow correct after drawing six tiles | Yes | Yes |
+
+Until each new projection is drawn, `lit` returns zero and `lamp_tiles` reports −1 for that face. This prevents light shining through a blocker. The trade-off is a dark face while waiting, which can persist if the lamp moves every frame and the budget stays too low. A moved tile retains its place in the redraw queue, behind never-drawn tiles. No device timing or coarse shadow fallback is included.
+
 ## Check it
 
 The **Many lamps and shadows** row in the [shared suite](benchmarks.md) walks through the market for 180 frames. In an exported SDK:

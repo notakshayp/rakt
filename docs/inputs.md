@@ -97,6 +97,57 @@ The fix reports `{"pending":false,"key":36,"started":true}`.
 The idle control reports `{"pending":true,"key":49,"started":true}`
 on both revisions.
 
+### Cancel a Select key change in one controller poll
+
+Hold A on Select key, then release A and press B between two controller
+polls. A completed release can commit a Select key change. Back cancels
+the pending change when the poll reports both transitions together.
+
+Run `blood run beacon.audit --release` from the SDK export and inspect
+`pad_rebind`. The native Blood 0.0.19 test on Linux x86-64 used
+[main 49ee331](https://github.com/notakshayp/rakt/commit/49ee331bbc0c534c9b06e129c58a59df77df9efe)
+with the updated audit and the original controller sampler. It exited 1.
+The revised sampler exited 0.
+
+| Controller samples | Previous key / start | Revised key / start |
+| --- | --- | --- |
+| Release A and press B in one poll, then try Return | 49 / false | 36 / true |
+| Press B one poll before releasing A, then try Return | 36 / true | 36 / true |
+| Release A without B, then try Space | 49 / true | 49 / true |
+
+Key 36 is Return and key 49 is Space. The game reports success after the
+specified key starts the crossing and leaves no action held. The audit uses
+synthetic controller samples. Physical hot-plug and haptics need a device.
+
+### Pause when both controls are pressed in one poll
+
+Start the crossing and move focus to **Pause**. A press selects this control.
+B presses Back, which also pauses during the crossing. If both buttons first
+appear pressed in one poll, an accepted Back takes precedence over Confirm.
+Release A and press it again to resume. A Back press already held by the
+keyboard does not suppress Confirm.
+
+Use the standalone SDK export above with Blood 0.0.19 and run
+`blood run beacon.audit --release`. To reproduce the before result, copy
+only the updated `beacon/audit.blood` into an export at
+[e84e7a0](https://github.com/notakshayp/rakt/commit/e84e7a0211c19bb0cbb85577d606c6bd163d05cc)
+and run the same command. The native Linux x86-64 baseline exits 1 with
+the `pad_pause` diagnostic. The revised audit exits 0 and includes
+`pad_pause` in its JSON. It feeds synthetic controller polls to the same
+handler used by the Mac host.
+
+| Poll while focused on Pause | Before, phase / focus | After, phase / focus |
+| --- | --- | --- |
+| A pressed | 2 / 21 | 2 / 21 |
+| B pressed | 2 / 21 | 2 / 21 |
+| A and B pressed together | 1 / 11 | 2 / 21 |
+
+Phase 2 is paused, with focus 21 on Resume. In each revised route all
+actions clear on release and a later A press resumes. The shared
+**Action map and UI** check includes these results and the existing
+release-and-rebind controls. Physical input evidence stays open in
+[#46](https://github.com/notakshayp/rakt/issues/46).
+
 ### Resume controller input after regaining focus
 
 In the SDK export, run `blood run beacon.audit --release` and inspect
