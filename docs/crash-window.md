@@ -164,4 +164,26 @@ supervisor exit=134
 {"ok":true,"generation":1,"recovery":null,"checkpoint_tick":20,"verified_inputs":120,"state":{"tick":140,"x":72,"opened_at":30}}
 ```
 
-The `--terminate` control sends SIGTERM after the same route. It returns exit 3 with `gate_worker_io` and leaves the store empty. The shared Gate trap capture check runs the bounds trap, abort and termination cases. Live games, other exit causes, general event logs and physical disk failures still need verification. A trap or abort before the first completed step has no replay to save.
+### Capture a Gate worker segmentation signal
+
+For [#219](https://github.com/notakshayp/rakt/issues/219), the same native fixture can raise SIGSEGV after the 140th receipt. This exercises the worker's actual process status without causing an invalid memory access. Core files are disabled for the fixture. Use the builds from the runtime trap example.
+
+```sh
+dir=$(mktemp -d out/gate-segv.XXXXXX)
+status=0
+./out/gate-trap-probe "$dir/store" --segv || status=$?
+printf 'supervised exit=%s\n' "$status"
+./rakt crash-window recover "$dir/store"
+```
+
+With the same fixture built against [c6b264c](https://github.com/notakshayp/rakt/commit/c6b264c42c7f898f48c92f3fdd7ca419f4461ee8), the supervisor returned exit 3 and `gate_worker_io`. Recovery returned `empty`. The current build produced the following on Linux x86-64 with Blood 0.0.19.
+
+```text
+{"ok":false,"error":"worker_segfault","worker_signal":11,"tick":140,"crash_capture":{"ok":true,"generation":1}}
+supervised exit=139
+{"ok":true,"generation":1,"recovery":null,"checkpoint_tick":20,"verified_inputs":120,"state":{"tick":140,"x":72,"opened_at":30}}
+```
+
+The supervisor recognizes the operating-system signal. A normal child exit with code 139 cannot publish a capture. As with the abort case, the save contains the typed replay window, with no worker stderr or stack addresses.
+
+The `--terminate` control sends SIGTERM after the same route. It returns exit 3 with `gate_worker_io` and leaves the store empty. The shared Gate trap capture check runs the bounds trap, abort, segmentation signal and termination cases. Live games, other exit causes, general event logs and physical disk failures still need verification. A trap or fatal signal before the first completed step has no replay to save.
