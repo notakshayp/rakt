@@ -1,0 +1,297 @@
+namespace rakt.words
+
+/// `Fixed` marks a text that does not depend on a count.
+@derive(Copy,Eq,std.Json)
+pub enum Form { Fixed, Zero, One, Two, Few, Many, Other }
+
+@derive(std.Json)
+pub struct Row { pub key:str, pub language:str, pub form:Form = .Fixed, pub text:str }
+
+@derive(std.Json)
+pub struct Value { pub name:str, pub text:str }
+
+@derive(Copy,Eq,std.Json)
+pub enum Why { Rows, Key, Language, Length, Brace, Name, Inserts, Repeated, Missing, Unknown, NoText }
+
+/// `at` is a byte in the text for Brace, Name, Inserts, Missing and a text's
+/// own Length. Otherwise it is the index of the row, value, language or key.
+@derive(Copy,Eq,std.Json)
+pub struct Refusal { pub why:Why, pub at:u64 }
+
+pub const ROWS:u64 = 32768
+/// Bytes in one key, one text, one value and all rows together.
+pub const KEY:u64 = 128
+pub const TEXT:u64 = 4096
+pub const VALUE:u64 = 1024
+pub const TOTAL:u64 = 8388608
+/// Named places in one text, and values given to it.
+pub const INSERTS:u64 = 16
+pub const NAME:u64 = 32
+/// Keys that the game says it uses.
+pub const USED:u64 = 8192
+
+priv struct Entry { key:str, rows:Vec<u64> }
+/// Rows with a text, found by key. Make one when a table loads.
+pub struct Book { rows:Vec<Row>, entries:Vec<Entry>, places:Map<str,u64> }
+
+@derive(Copy,Eq,std.Json)
+pub enum Kind { Missing, MissingForm, Unused, Duplicate, Differs, Malformed }
+
+/// `row` is the index in the table, when one row is at fault.
+@derive(std.Json,Eq)
+pub struct Finding { pub kind:Kind, pub key:str, pub language:str = "", pub form:Form = .Fixed, pub row:Option<u64> = .None }
+
+/// Languages by their two letter code. A region such as en-US is not one of
+/// them, because a region can have rules of its own.
+pub fn languages() -> Vec<str> { ["en","de","fr","ru","pl","ar","hi","ja"] }
+priv fn place(language:str) -> Option<u64> {
+    let known = languages()
+    for i in 0..known.len() { if known[i] == language { return .Some(i) } }
+    .None
+}
+
+/// The form for a whole number, from the cardinal plural rules of Unicode
+/// CLDR 49.1.0. See THIRD_PARTY_NOTICES.md for its license.
+pub fn form(language:str,count:u64) -> Option<Form> {
+    let ten = count%10
+    let hundred = count%100
+    let teen = hundred >= 11 && hundred <= 14
+    if language == "en" || language == "de" { return .Some(if count == 1 { .One } else { .Other }) }
+    if language == "fr" { return .Some(if count < 2 { .One } else if count%1000000 == 0 { .Many } else { .Other }) }
+    if language == "ru" { return .Some(if ten == 1 && !teen { .One } else if ten >= 2 && ten <= 4 && !teen { .Few } else { .Many }) }
+    if language == "pl" { return .Some(if count == 1 { .One } else if ten >= 2 && ten <= 4 && !teen { .Few } else { .Many }) }
+    if language == "ar" { return .Some(if count == 0 { .Zero } else if count == 1 { .One } else if count == 2 { .Two } else if hundred >= 3 && hundred <= 10 { .Few } else if hundred >= 11 { .Many } else { .Other }) }
+    if language == "hi" { return .Some(if count < 2 { .One } else { .Other }) }
+    if language == "ja" { return .Some(.Other) }
+    .None
+}
+
+/// Every form that whole numbers need. Empty for an unknown language.
+pub fn forms(language:str) -> Vec<Form> {
+    if language == "en" || language == "de" || language == "hi" { return [.One,.Other] }
+    if language == "fr" { return [.One,.Many,.Other] }
+    if language == "ru" || language == "pl" { return [.One,.Few,.Many] }
+    if language == "ar" { return [.Zero,.One,.Two,.Few,.Many,.Other] }
+    if language == "ja" { return [.Other] }
+    []
+}
+/// Forms that stand for one number only, so a sentence may leave it out.
+priv fn single(language:str,f:Form) -> bool {
+    if language == "ar" { return f == .Zero || f == .One || f == .Two }
+    f == .One && (language == "en" || language == "de" || language == "pl")
+}
+
+/// Bytes of the text: plain, or the name between two braces.
+@derive(Copy)
+priv struct Piece { first:u64, end:u64, named:bool }
+
+priv fn named(text:[u8]) -> bool {
+    if text.len() == 0 || text.len() > NAME || text[0] < 97 || text[0] > 122 { return false }
+    for c in text { if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95) { return false } }
+    true
+}
+
+priv fn pieces(text:str) -> Vec<Piece> fails { Refusal } {
+    if text.len() > TEXT { fail Refusal {why:.Length,at:TEXT} }
+    let list:Vec<Piece> = []
+    let bytes:[u8] = text
+    let first = 0u64
+    let at = 0u64
+    let inserts = 0u64
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c != 123 && c != 125 { at += 1; continue }
+        // Two equal braces are one literal brace. Keep the first of them.
+        if at+1 < bytes.len() && bytes[at+1] == c {
+            list.push(.{first:first,end:at+1,named:false})
+            at += 2
+            first = at
+            continue
+        }
+        if c == 125 { fail Refusal {why:.Brace,at:at} }
+        let end = at+1
+        while end < bytes.len() && bytes[end] != 125 { end += 1 }
+        if end == bytes.len() { fail Refusal {why:.Brace,at:at} }
+        if !named(bytes[at+1..end]) { fail Refusal {why:.Name,at:at} }
+        if inserts == INSERTS { fail Refusal {why:.Inserts,at:at} }
+        inserts += 1
+        if at > first { list.push(.{first:first,end:at,named:false}) }
+        list.push(.{first:at+1,end:end,named:true})
+        at = end+1
+        first = at
+    }
+    if at > first { list.push(.{first:first,end:at,named:false}) }
+    list
+}
+
+priv fn insert(text:str,values:[Value],count:Option<u64>) -> str fails { Refusal } {
+    let list = pieces(text)?
+    if values.len() > INSERTS { fail Refusal {why:.Inserts,at:INSERTS} }
+    for i in 0..values.len() {
+        if !named(values[i].name) { fail Refusal {why:.Name,at:i} }
+        if values[i].text.len() > VALUE { fail Refusal {why:.Length,at:i} }
+        if count is .Some(_) && values[i].name == "count" { fail Refusal {why:.Repeated,at:i} }
+        for j in 0..i { if values[j].name == values[i].name { fail Refusal {why:.Repeated,at:i} } }
+    }
+    let met = Vec.filled<bool>(values.len(),false)
+    let out = ""
+    for p in list {
+        let part = text[p.first..p.end]
+        if !p.named { out.push(part); continue }
+        if count is .Some(n) && part == "count" { out.push("$n"); continue }
+        let found = false
+        for i in 0..values.len() { if values[i].name == part { out.push(values[i].text); met[i] = true; found = true; break } }
+        if !found { fail Refusal {why:.Missing,at:p.first-1} }
+    }
+    for i in 0..met.len() { if !met[i] { fail Refusal {why:.Unknown,at:i} } }
+    out
+}
+
+/// Put values into `{name}`. Write `{{` and `}}` for literal braces. Every
+/// name needs one value and every value must be used.
+pub fn fill(text:str,values:[Value]) -> str fails { Refusal } { insert(text,values,.None)? }
+
+pub fn book(move rows:Vec<Row>) -> Book fails { Refusal } {
+    if rows.len() > ROWS { fail Refusal {why:.Rows,at:ROWS} }
+    let entries:Vec<Entry> = []
+    let places:Map<str,u64> = Map.new()
+    let total = 0u64
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.key.is_empty() || r.key.len() > KEY { fail Refusal {why:.Key,at:i} }
+        if place(r.language) is .None { fail Refusal {why:.Language,at:i} }
+        if r.text.len() > TEXT { fail Refusal {why:.Length,at:i} }
+        total += r.key.len()+r.text.len()
+        if total > TOTAL { fail Refusal {why:.Rows,at:i} }
+        // Exports leave a blank where a translator has not been yet.
+        if r.text.trim().is_empty() { continue }
+        if places.lookup(r.key) is .Some(e) { entries[e].rows.push(i) }
+        else { places.insert(r.key.clone(),entries.len()); entries.push(.{key:r.key.clone(),rows:[i]}) }
+    }
+    .{rows:move rows,entries:move entries,places:move places}
+}
+
+/// The first row for a key in one language, or in the fallback. Each language
+/// chooses the form by its own rule.
+priv fn choose(b:Book,key:str,language:str,fallback:str,count:Option<u64>) -> u64 fails { Refusal } {
+    let ask:Vec<str> = [language.clone(),fallback.clone()]
+    for i in 0u64..2 { if place(ask[i]) is .None { fail Refusal {why:.Language,at:i} } }
+    let e = b.places.lookup(key) ?? fail Refusal {why:.NoText,at:0}
+    for code in ask {
+        let want:Form = if count is .Some(n) { form(code,n) ?? .Other } else { .Fixed }
+        for i in b.entries[e].rows { if b.rows[i].language == code && b.rows[i].form == want { return i } }
+    }
+    fail Refusal {why:.NoText,at:0}
+}
+
+/// A sentence without a count.
+pub fn plain(b:Book,key:str,language:str,fallback:str,values:[Value]) -> str fails { Refusal } {
+    let i = choose(b,key,language,fallback,.None)?
+    insert(b.rows[i].text,values,.None)?
+}
+
+/// A sentence in the form for `count`, which also fills `{count}`.
+pub fn counted(b:Book,key:str,language:str,fallback:str,count:u64,values:[Value]) -> str fails { Refusal } {
+    let i = choose(b,key,language,fallback,.Some(count))?
+    insert(b.rows[i].text,values,.Some(count))?
+}
+
+priv fn names(text:str) -> Vec<str> fails { Refusal } {
+    let list:Vec<str> = []
+    for p in pieces(text)? {
+        if !p.named { continue }
+        let part = text[p.first..p.end]
+        if !list.contains(part) { list.push(part.clone()) }
+    }
+    list
+}
+
+priv fn holds(list:[str],x:str) -> bool { for y in list { if y == x { return true } }; false }
+
+priv fn has(have:Vec<(str,Form)>,language:str,want:Option<Form>) -> bool {
+    for (l,f) in have { if l == language && (want is .None || want == .Some(f)) { return true } }
+    false
+}
+
+/// Whether a text has the names of the source sentence. Only a form that
+/// stands for a single number may leave the count out.
+priv fn agrees(own:[str],source:[str],optional:bool) -> bool {
+    for x in own { if !holds(source,x) { return false } }
+    for x in source { if !holds(own,x) && !(optional && x == "count") { return false } }
+    true
+}
+
+/// Everything wrong with a table for the languages that ship and the keys the
+/// game uses. An unused key is reported once and not looked into. Order
+/// follows the table, then keys that have no row at all.
+pub fn check(b:Book,source:str,wanted:[str],used:[str]) -> Vec<Finding> fails { Refusal } {
+    let from = wanted.len()
+    for i in 0..wanted.len() {
+        if place(wanted[i]) is .None { fail Refusal {why:.Language,at:i} }
+        for j in 0..i { if wanted[j] == wanted[i] { fail Refusal {why:.Repeated,at:i} } }
+        if wanted[i] == source { from = i }
+    }
+    if from == wanted.len() { fail Refusal {why:.Language,at:wanted.len()} }
+    if used.len() > USED { fail Refusal {why:.Rows,at:USED} }
+    let uses:Set<str> = Set.new()
+    let absent:Vec<str> = []
+    for i in 0..used.len() {
+        if used[i].is_empty() || used[i].len() > KEY { fail Refusal {why:.Key,at:i} }
+        if uses.insert(used[i].clone()) && !b.places.contains(used[i]) { absent.push(used[i].clone()) }
+    }
+    let found:Vec<Finding> = []
+    for e in b.entries {
+        if !uses.contains(e.key) { found.push(.{kind:.Unused,key:e.key.clone()}); continue }
+        // The source language decides whether a sentence depends on a count.
+        let plural = false
+        let sourced = false
+        for i in e.rows {
+            let own = b.rows[i].language == source
+            if own && !sourced { sourced = true; plural = false }
+            if (own || !sourced) && b.rows[i].form != .Fixed { plural = true }
+        }
+        let have:Vec<(str,Form)> = []
+        let kept:Vec<u64> = []
+        let expected:Vec<str> = []
+        let sound = sourced
+        for i in e.rows {
+            let r = b.rows[i]
+            let need:Vec<Form> = if plural { forms(r.language) } else { [.Fixed] }
+            // Russian and Polish have `other` for decimals only. Tables that
+            // follow CLDR include it.
+            let shown = holds(wanted,r.language) && (need.contains(r.form) || plural && r.form == .Other)
+            let kind:Kind = .Unused
+            if shown {
+                let twice = has(have,r.language,.Some(r.form))
+                if !twice {
+                    have.push((r.language.clone(),r.form))
+                    let own = try names(r.text)
+                    if own is .Ok(list) {
+                        kept.push(i)
+                        if r.language == source { for x in list { if !expected.contains(x) { expected.push(x.clone()) } } }
+                        continue
+                    }
+                    if r.language == source { sound = false }
+                }
+                kind = if twice { .Duplicate } else { .Malformed }
+            }
+            found.push(.{kind:kind,key:r.key.clone(),language:r.language.clone(),form:r.form,row:.Some(i)})
+        }
+        if sound {
+            for i in kept {
+                let r = b.rows[i]
+                let own = names(r.text)?
+                if !agrees(own,expected,single(r.language,r.form)) { found.push(.{kind:.Differs,key:r.key.clone(),language:r.language.clone(),form:r.form,row:.Some(i)}) }
+            }
+        }
+        for language in wanted {
+            if !has(have,language,.None) { found.push(.{kind:.Missing,key:e.key.clone(),language:language.clone()}); continue }
+            if !plural { continue }
+            for f in forms(language) {
+                if !has(have,language,.Some(f)) { found.push(.{kind:.MissingForm,key:e.key.clone(),language:language.clone(),form:f}) }
+            }
+        }
+    }
+    for key in absent { for language in wanted { found.push(.{kind:.Missing,key:key.clone(),language:language.clone()}) } }
+    found
+}
