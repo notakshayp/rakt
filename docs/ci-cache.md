@@ -1,8 +1,10 @@
 # Blood compiler objects in CI
 
-A successful Nightly platform job on main can seed one native object cache
-per runner image and compiler archive. A new image, toolchain or platform
-gets a cold start. Only main saves. Release runs and same-repository pull
+Each successful part of the suite on main saves its own native object cache
+per runner image and compiler archive. The newest one is restored, so it
+follows the code. A new image, toolchain or platform gets a cold start.
+Pull requests restore the cache of part 1, which runs the engine tests.
+Only main saves. Release runs and same-repository pull
 requests can restore. Fork PRs never use this step.
 
 The path is a dedicated `BLOOD_OBJ_CACHE` outside the checkout. It includes
@@ -12,7 +14,8 @@ verdict, benchmark report or application is restored. All commands in the
 [verification matrix](benchmarks.md#when-each-suite-runs) still run.
 A missing image identifier or cache entry leaves the build cold.
 The runner sets aside any partially restored directory before compilation.
-To retire a cache generation, bump the key prefix in both workflows.
+To retire a cache generation, bump the key prefix in the
+[shared action](../.github/actions/blood/action.yml).
 
 ## Reproduce the consumer measurement
 

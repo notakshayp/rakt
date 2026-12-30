@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Split the [full suite](docs/benchmarks.md#split-the-suite) over several machines, kept `release/verify-` branches off the macOS runners and published a [release](docs/benchmarks.md#releases) for every passing build of main.
+
 * Added [labels and PNG files for pictures of any size](docs/picture-labels.md) and moved the service room to them.
 
 * Drew the [service room](docs/service-room.md) of The Last Crossing before and after the repair, on the CPU, with a check that the failed breaker can be found without color.
