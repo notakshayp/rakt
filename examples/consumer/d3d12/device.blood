@@ -69,6 +69,10 @@ pub linear struct Device {
     priv model:u32 = 0,
     /// Whether the debug layer watches. It is an optional part of Windows.
     priv validated:bool = false,
+    /// What Windows answered when it was asked for the debug layer, 0 when it gave
+    /// it or was never asked. `deaf` is what it answered when a layer that watches
+    /// has no log to read.
+    priv unwatched:u32 = 0, priv deaf:u32 = 0,
     priv lost:bool = false, priv reason:u32 = 0,
     priv ticket:u64 = 0, priv recording:bool = false,
     /// How long the device took for the last frame that was waited for.
@@ -183,10 +187,16 @@ priv fn build(mut d:Device,wish:Wish) -> Result<bool,Fault> needs { Direct } {
     d.adapter = .{index:all[chosen].index,name:all[chosen].name.clone(),vendor:all[chosen].vendor,device:all[chosen].device,revision:all[chosen].revision,luid:all[chosen].luid,dedicated:all[chosen].dedicated,shared:all[chosen].shared,software:all[chosen].software,driver:all[chosen].driver.clone(),level:all[chosen].level}
     check(mut d,"IDXGIFactory1.EnumAdapters1",Direct.adapter(d.factory,d.adapter.index,mut out))?
     d.card = out[0]
-    if wish.validate && !failed(Direct.debug(id_debug(),mut out)) { Direct.debug_on(out[0]); let_go(out[0]); d.validated = true }
+    if wish.validate {
+        let code = Direct.debug(id_debug(),mut out)
+        if failed(code) { d.unwatched = code } else { Direct.debug_on(out[0]); let_go(out[0]); d.validated = true }
+    }
     check(mut d,"D3D12CreateDevice",Direct.device(d.card,0xB000,id_device(),mut out))?
     d.handle = out[0]
-    if d.validated { if !failed(Direct.ask(d.handle,id_messages(),mut out)) { d.notes = out[0] } else { d.validated = false } }
+    if d.validated {
+        let code = Direct.ask(d.handle,id_messages(),mut out)
+        if failed(code) { d.validated = false; d.deaf = code } else { d.notes = out[0] }
+    }
     // Windows refuses to answer for a shader model that is newer than itself.
     for m in [0x69u32,0x68,0x67,0x66,0x65,0x64,0x63,0x62,0x61,0x60] { let data = [m;1]; if !failed(Direct.feature(d.handle,7,mut data)) { d.model = data[0]; break } }
     check(mut d,"CreateCommandQueue",Direct.make_queue(d.handle,.{kind:0,priority:0,flags:0,node:0},id_queue(),mut out))?
@@ -225,7 +235,8 @@ priv fn build(mut d:Device,wish:Wish) -> Result<bool,Fault> needs { Direct } {
 /// references to the device are left: 0 when nothing was forgotten and no
 /// second device is open on this card. When the device does not come to rest in
 /// time, its objects stay as they are, since it may still use them. A frame that
-/// is being recorded is given up.
+/// is being recorded is given up. A device that goes during this last wait is
+/// closed like any other, and the answer does not tell. `shut_strict` does.
 pub fn shut(move d:Device) -> Result<u32,Fault> needs { Direct } {
     let _ = abandon(mut d)
     let rest:Result<bool,Fault> = if d.queue != 0 && d.fence != 0 && d.event != 0 && !d.lost { idle(mut d) } else { .Ok(true) }
@@ -233,7 +244,9 @@ pub fn shut(move d:Device) -> Result<u32,Fault> needs { Direct } {
     let Device {..} = move d
     move end
 }
-priv fn close(mut d:Device) -> Result<u32,Fault> needs { Direct } {
+priv fn close(mut d:Device) -> Result<u32,Fault> needs { Direct } { empty(mut d); .Ok(leave(mut d)) }
+/// Let go of all that the device made. The device and what it says stay.
+priv fn empty(mut d:Device) needs { Direct } {
     for g in d.gone { let_go(g.object) }
     for f in d.frames { let_go(f.block) }
     let_go(d.stamps)
@@ -246,11 +259,13 @@ priv fn close(mut d:Device) -> Result<u32,Fault> needs { Direct } {
     let_go(d.fence)
     if d.event != 0 { Direct.close(d.event) }
     let_go(d.queue)
+}
+priv fn leave(mut d:Device) -> u32 needs { Direct } {
     let_go(d.notes)
     let left = if d.handle != 0 { Direct.release(d.handle) } else { 0 }
     let_go(d.card)
     let_go(d.factory)
-    .Ok(left)
+    left
 }
 
 /// Start a frame. Waits, within the limit, until the device is done with the
@@ -426,24 +441,13 @@ pub fn memory(d:Device) -> Option<(u64,u64)> needs { Direct } {
     let_go(out[0])
     if failed(code) { .None } else { .Some((info[0].used,info[0].budget)) }
 }
-/// What the debug layer has said since the last call, 64 lines at most.
+/// What the debug layer has said since the last call, 64 lines at most. It leaves
+/// out what it cannot read. A check asks `shut_strict` or `listen` instead.
 pub fn notes(mut d:Device) -> Vec<str> needs { Direct } {
     let said:Vec<str> = []
     if d.notes == 0 { return move said }
     for i in 0..std.num.min<u64>(Direct.messages(d.notes),64) {
-        let size = [0u64;1]
-        if failed(Direct.message(d.notes,i,0,mut size)) || size[0] < 32 { continue }
-        let room = Direct.take(size[0])
-        if room == 0 { break }
-        if !failed(Direct.message(d.notes,i,room,mut size)) {
-            // Kind and weight, then number, then where the text is and how long.
-            let w = [0u64;4]
-            Direct.get64(room,mut w)
-            let letters = Vec.filled<u8>(if w[3] > 0 { std.num.min<u64>(w[3],4096)-1 } else { 0 },0)
-            Direct.get(w[2],mut letters)
-            said.push("${["corruption","error","warning","info","message"][std.num.min<u64>(w[0]>>32,4)]} ${w[1]&4294967295}: ${letters.to_str() ?? "?"}")
-        }
-        Direct.give(room)
+        if message_at(d.notes,i) is .Ok(line) { said.push(line) }
     }
     Direct.forget_messages(d.notes)
     move said
