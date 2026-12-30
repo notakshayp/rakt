@@ -79,7 +79,7 @@ What is left is mostly noise in the reference.
 | Disc | 3.3 µs | 70 µs | 557 µs |
 | Ball | 3.2 µs | 108 µs | 877 µs |
 
-Times are from one core of a shared Linux x86-64 virtual machine with other work running, over all five roughness values. Take them as a rough guide. A light with a size took 17 to 34 times as long as a point lamp. Times on a Mac are still open.
+Times are from one core of a shared Linux x86-64 virtual machine with other work running, over all five roughness values. Take them as a rough guide. Here a light with a size took 17 to 34 times as long as a point lamp. In other runs of the same code it was up to 71 times. Times on a Mac are still open.
 
 ## Limits
 
