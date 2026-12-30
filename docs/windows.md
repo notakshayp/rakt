@@ -178,10 +178,13 @@ $last = Get-Content out\replies.jsonl | Select-Object -Last 1 | ConvertFrom-Json
 (Get-FileHash out\mcp.png).Hash -eq (Get-FileHash docs\evidence\gate-40.png).Hash
 ```
 
-The window closes when the input ends. The last reply shows the open gate at tick 40, so the comparison should print `True`.
+The last reply shows the open gate at tick 40, so the comparison should print `True`.
 
-- The session lasts as long as the client keeps standard input open. Closing the window, **Esc** and **Q** end it too.
-- Standard output carries only MCP replies. Use a pipe or a file. A socket is refused with exit code 4 before a window opens.
+- Give each session its own input and output. Use pipes or files. Only one process should read the input. Do not change a pipe's mode or write to the server's output while it runs.
+- The server needs permission to read and change the output pipe's mode. A socket or a pipe that refuses the initial mode check gives exit code 4 before a window opens.
+- Send one UTF-8 request per line. At most 65,536 bytes may precede LF, including any CR.
+- Read replies while you send requests. The server finishes each reply before reading again. Closing input ends the session once all replies have gone out. A full output pipe can keep the window open until you read or close it.
+- Closing the window, **Esc** and **Q** end the session too. The server stops trying to send the last reply after 250 ms without progress or two seconds in total. An unfinished reply may be cut short. Windows still has to complete any outstanding I/O cancellation.
 - Losing the focus does not pause a game that the agent controls. While you drag the window or hold its menu open, replies wait.
 
 ## Build the CPU games as programs

@@ -5,24 +5,97 @@ namespace rakt.win
 @repr(transparent)
 pub struct StdinAddress { priv at:u64 }
 
-/// The kernel32 calls that read and answer an agent without waiting for it.
-/// The shape of each one matches the declaration in std or in its pty package.
+/// Windows calls for the visible agent. The pipe state comes from ntdll.
+/// All the other calls come from kernel32.
 @target(os: "windows")
 pub extern service Stdin {
     fn handle(which:i32) -> Option<StdinAddress> = "GetStdHandle"
     fn kind(h:u64) -> u32 = "GetFileType"
     fn peek(h:u64,into:Option<StdinAddress>,size:u32,read:Option<StdinAddress>,mut total:u32,left:Option<StdinAddress>) -> i32 = "PeekNamedPipe"
+    fn info(h:u64,@ptr mut status:[u64],@ptr mut data:[u32],size:u32,kind:u32) -> u32 = "NtQueryInformationFile"
     fn console(h:u64,mut mode:u32) -> i32 = "GetConsoleMode"
     fn mode(h:u64,mut mode:u32,ends:Option<StdinAddress>,most:Option<StdinAddress>,time:Option<StdinAddress>,user:Option<StdinAddress>,room:u32) -> i32 = "GetNamedPipeHandleStateW"
     fn set_mode(h:u64,mut mode:u32,most:Option<StdinAddress>,time:Option<StdinAddress>) -> i32 = "SetNamedPipeHandleState"
-    fn write(h:Option<StdinAddress>,@ptr bytes:[u8],size:u32,mut written:u32,later:Option<StdinAddress>) -> i32 = "WriteFile"
+    fn read(h:Option<StdinAddress>,@ptr mut bytes:[u8],size:u32,mut got:u32,@ptr mut later:[u64]) -> i32 = "ReadFile"
+    fn write(h:Option<StdinAddress>,@ptr bytes:[u8],size:u32,mut written:u32,@ptr mut later:[u64]) -> i32 = "WriteFile"
+    fn cancel(h:u64,@ptr mut later:[u64]) -> i32 = "CancelIoEx"
+    fn result(h:u64,@ptr mut later:[u64],mut written:u32,wait:i32) -> i32 = "GetOverlappedResult"
+    fn error() -> u32 = "GetLastError"
+}
+
+/// What an answer asks of its pipe. A test puts its own in place.
+priv service Pipe {
+    fn mode(to:StdinAddress) -> Option<u32>
+    /// False while it cannot change, nothing when it never will.
+    fn set_mode(to:StdinAddress,mode:u32) -> Option<bool>
+    /// How many bytes it took now, or nothing when it takes no more.
+    fn put(to:StdinAddress,bytes:[u8]) -> Option<u64>
+}
+priv layer OnPipe: Pipe needs { Stdin,std.sys.Clock } {
+    fn mode(to:StdinAddress) -> Option<u32> {
+        if std.os.target_os() == 2u8 {
+            let mode = 0u32
+            if Stdin.mode(to.at,mut mode,.None,.None,.None,.None,0) != 0 { return .Some(mode) }
+        }
+        .None
+    }
+    fn set_mode(to:StdinAddress,mode:u32) -> Option<bool> {
+        if std.os.target_os() == 2u8 {
+            let new = mode
+            if Stdin.set_mode(to.at,mut new,.None,.None) != 0 { return .Some(true) }
+            if Stdin.error() == BUSY { return .Some(false) }
+        }
+        .None
+    }
+    // Git Bash and some others hand out an end that was opened for overlapped
+    // use. Windows asks for an OVERLAPPED there and ignores it anywhere else.
+    fn put(to:StdinAddress,bytes:[u8]) -> Option<u64> {
+        if std.os.target_os() == 2u8 {
+            let later = [0u64,0,0,0]
+            let written = 0u32
+            if Stdin.write(.Some(to),bytes,bytes.len().to_u32(),mut written,mut later) != 0 { return .Some(written.to_u64()) }
+            if Stdin.error() != PENDING { return .None }
+            // The pipe was made to wait a moment ago. Windows owns the bytes
+            // until it lets go of them, and a write that was broken off does
+            // not say how many of them the client has already read.
+            return complete_io(to,mut later,false,true)
+        }
+        .None
+    }
+}
+priv const BUSY:u32 = 231
+priv const PENDING:u32 = 997
+priv const INCOMPLETE:u32 = 996
+priv const MORE_DATA:u32 = 234
+
+/// A read that fills the buffer can still have more of the same message.
+priv fn partial_read(reading:bool,code:u32,count:u32) -> bool {
+    reading && code == MORE_DATA && count > 0 && count <= 4096
+}
+
+/// An operation can complete while cancellation is on its way. In either case
+/// the buffer and OVERLAPPED must stay alive until the kernel is through.
+priv fn complete_io(h:StdinAddress,mut later:[u64],reading:bool,pending:bool) -> Option<u64> needs { Stdin,std.sys.Clock } {
+    if std.os.target_os() == 2u8 {
+        if pending { let _ = Stdin.cancel(h.at,mut later) }
+        let count = 0u32
+        while Stdin.result(h.at,mut later,mut count,0) == 0 {
+            let code = Stdin.error()
+            if partial_read(reading,code,count) { return .Some(count.to_u64()) }
+            if code != INCOMPLETE { return .None }
+            std.sys.Clock.sleep(.{ns:1000000})
+        }
+        return .Some(count.to_u64())
+    }
+    .None
 }
 
 /// What standard input holds for this frame.
 priv enum Waiting { Idle, Pipe, File, Closed }
-/// Where answers go. A pipe is set not to wait and gets its old `mode` back.
+/// Where answers go. A pipe is kept from waiting. `waits` when it has to wait
+/// again for others once we are done.
 @derive(Copy)
-priv enum Outlet { Plain, Pipe {to:StdinAddress,mode:u32} }
+priv enum Outlet { Plain, Pipe {to:StdinAddress,waits:bool} }
 /// How far an answer came.
 priv enum Sent { All, Later, Gone }
 
@@ -40,7 +113,6 @@ priv const LONGEST:u64 = 2000000000
 /// input and one answer. No request runs before the last answer is out, so a
 /// client that stops reading stops its own requests and nothing else.
 pub struct StdinFeed {
-    pub cr:bool = false
     // Input that was read, and how much of it was answered.
     priv lines:std.bytes.Bytes
     priv at:u64 = 0
@@ -52,20 +124,18 @@ pub struct StdinFeed {
 pub fn stdin_feed() -> StdinFeed { StdinFeed {lines:std.bytes.Bytes.new()} }
 
 /// Call it once before the first `pump_stdin`, and `farewell` at the end. False
-/// for an output that could hold the window up, such as a socket. A missing
-/// output is found with the first answer.
+/// for an output that could hold the window up: a socket, or a pipe that does
+/// not tell its mode, because nobody could give it back. A missing output is
+/// found with the first answer.
 /// A full pipe in this mode takes nothing and says so at once. The mode is that
 /// of our end: the client does not notice.
-pub fn listen(mut feed:StdinFeed) -> bool needs { Stdin } {
+pub fn listen(mut feed:StdinFeed) -> bool needs { Stdin,std.sys.Clock } {
     if std.os.target_os() == 2u8 {
         let .Some(to) = Stdin.handle(-11) else { return true }
         if to.at == std.u64.MAX || Stdin.kind(to.at) != 3 { return true }
-        let mode = 0u32
-        // A handle that may only write cannot always be asked. Then it waited.
-        if Stdin.mode(to.at,mut mode,.None,.None,.None,.None,0) == 0 { mode = 0 }
-        let quick = mode|1
-        if Stdin.set_mode(to.at,mut quick,.None,.None) == 0 { return false }
-        feed.outlet = .Pipe {to:to,mode:mode}
+        let outlet:Outlet = .Pipe {to:to,waits:false}
+        if provide { OnPipe } { hold(mut outlet) } is .None { return false }
+        feed.outlet = outlet
     }
     true
 }
@@ -74,39 +144,67 @@ pub fn listen(mut feed:StdinFeed) -> bool needs { Stdin } {
 /// for whoever shares it. Ends in time whatever the client does.
 pub fn farewell(mut feed:StdinFeed) needs { Stdin,std.sys.Clock,std.sys.Stdio } {
     let outlet = feed.outlet
-    finish(mut feed,{ bytes => offer(outlet,bytes) })
-    if std.os.target_os() == 2u8 {
-        if outlet is .Pipe {to,mode} { let old = mode; let _ = Stdin.set_mode(to.at,mut old,.None,.None) }
+    provide { OnPipe } {
+        finish(mut feed,{ bytes => offer(mut outlet,bytes) })
+        release(outlet)
     }
     feed.outlet = .Plain
 }
+
+/// Keep the pipe from waiting. The mode belongs to the end and not to a
+/// process: another one that shares it can make it wait again, for example when
+/// it leaves. That is then the mode to leave behind. False while the pipe would
+/// wait: Windows changes that only once the client has read all there is.
+/// Nothing when the pipe does not answer.
+priv fn hold(mut outlet:Outlet) -> Option<bool> needs { Pipe } {
+    if outlet is .Pipe {to,..} {
+        let mode = Pipe.mode(to) ?? return .None
+        if mode&1 == 0 {
+            let changed = Pipe.set_mode(to,mode|1) ?? return .None
+            // Another writer may acquire a busy pipe before our next try.
+            outlet = .Pipe {to:to,waits:changed}
+            return .Some(changed)
+        }
+    }
+    .Some(true)
+}
+/// Only the one bit is ours. A pipe that never waited stays that way.
+priv fn release(outlet:Outlet) needs { Pipe } {
+    if outlet is .Pipe {to,waits} {
+        if !waits { return }
+        let mode = Pipe.mode(to) ?? return
+        if mode&1 == 1 { let _ = Pipe.set_mode(to,mode-1) }
+    }
+}
+
+/// A client that reads gets the rest without a pause. Only one that takes
+/// nothing is left alone for a moment.
 priv fn finish(mut feed:StdinFeed,offer:([u8]) -> Option<u64>) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     let last = now+LONGEST
     let quiet = now+SILENT
     while now < last && now < quiet {
         let before = feed.sent
-        if !(send(mut feed,now,offer) is .Later) { return }
-        std.sys.Clock.sleep(.{ns:4000000})
+        if !(send(mut feed,std.num.min<u64>(now+TALK,last),offer) is .Later) { return }
+        let moved = feed.sent != before
+        if !moved { std.sys.Clock.sleep(.{ns:4000000}) }
         now = std.sys.Clock.now()
-        if feed.sent != before { quiet = now+SILENT }
+        if moved { quiet = now+SILENT }
     }
 }
 
 /// How many bytes went out now, or nothing when nobody reads any more. A pipe
 /// that has less room than it is offered may take none, so ask for less.
-priv fn offer(outlet:Outlet,bytes:[u8]) -> Option<u64> needs { Stdin,std.sys.Stdio } {
-    if std.os.target_os() == 2u8 {
-        if outlet is .Pipe {to,..} {
-            let size = std.num.min<u64>(bytes.len(),OFFER)
-            while size > 0 {
-                let written = 0u32
-                if Stdin.write(.Some(to),bytes[0..size],size.to_u32(),mut written,.None) == 0 { return .None }
-                if written > 0 { return .Some(written.to_u64()) }
-                size /= 2
-            }
-            return .Some(0)
+priv fn offer(mut outlet:Outlet,bytes:[u8]) -> Option<u64> needs { Pipe,std.sys.Stdio } {
+    if outlet is .Pipe {to,..} {
+        let size = std.num.min<u64>(bytes.len(),OFFER)
+        while size > 0 {
+            if !(hold(mut outlet) ?? return .None) { return .Some(0) }
+            let n = Pipe.put(to,bytes[0..size]) ?? return .None
+            if n > 0 { return .Some(n) }
+            size /= 2
         }
+        return .Some(0)
     }
     std.sys.Stdio.write_out(bytes) ?? return .None
     .Some(bytes.len())
@@ -118,7 +216,13 @@ priv fn send(mut feed:StdinFeed,end:u64,offer:([u8]) -> Option<u64>) -> Sent nee
     let moved = false
     while feed.sent < feed.answer.len() {
         let all:[u8] = feed.answer
-        let n = offer(all[feed.sent..]) ?? return .Gone
+        let n = offer(all[feed.sent..]) ?? {
+            // A cancelled write may already have delivered a prefix. Do not
+            // send any of that answer a second time during farewell.
+            feed.answer = ""
+            feed.sent = 0
+            return .Gone
+        }
         feed.sent += n
         if feed.sent == feed.answer.len() { break }
         if (n == 0 && !moved) || std.sys.Clock.now() >= end { return .Later }
@@ -130,7 +234,31 @@ priv fn send(mut feed:StdinFeed,end:u64,offer:([u8]) -> Option<u64>) -> Sent nee
     .All
 }
 
-/// Never waits and never takes a byte. A console is left alone, so keys typed
+/// PeekNamedPipe reports an idle writer and a last, empty message the
+/// same way. A closing pipe has no writer. Count any bytes that arrived
+/// between the peek and the state check before accepting the end.
+priv fn pipe_ended(status:u64,length:u64,data:[u32]) -> bool {
+    // FILE_PIPE_LOCAL_INFORMATION has ten ULONGs. ReadDataAvailable is the
+    // sixth, NamedPipeState the ninth. FILE_PIPE_CLOSING_STATE is four.
+    status == 0 && length == 40 && data.len() == 10 && data[5] == 0 && data[8] == 4
+}
+priv fn writer_closed(h:u64) -> bool needs { Stdin } {
+    if std.os.target_os() == 2u8 {
+        let data = [0u32;10]
+        // On x64 the IO_STATUS_BLOCK is the first two words of OVERLAPPED.
+        let status = [0x103u64,0,0,0]
+        let code = Stdin.info(h,mut status,mut data,40,24) // FilePipeLocalInformation
+        if code == 0x103 {
+            // STATUS_PENDING: keep both buffers alive through completion.
+            let count = 0u32
+            if Stdin.result(h,mut status,mut count,1) == 0 { return false }
+        } else if code != 0 { return false }
+        return pipe_ended(status[0],status[1],data)
+    }
+    false
+}
+
+/// Never takes a byte. A console is left alone, so keys typed
 /// there stay with its owner. NUL, a missing handle and a pipe without a
 /// writer count as closed, the pipe only once it is empty.
 /// The compiler needs the plain number: 2 is Windows.
@@ -148,38 +276,59 @@ priv fn waiting() -> Waiting needs { Stdin } {
         if kind != 3 { return .Closed }
         let total = 0u32
         if Stdin.peek(h,.None,0,.None,mut total,.None) == 0 { return .Closed }
-        if total == 0 { .Idle } else { .Pipe }
+        if total != 0 { .Pipe } else if writer_closed(h) { .Closed } else { .Idle }
     } else { .Closed }
 }
 
-/// End lines the way the protocol expects. A carriage return directly before a
-/// newline is dropped, also when the two come in separate reads, so it does
-/// not count toward the line limit. Every other byte passes unchanged.
-priv fn unix_lines(mut feed:StdinFeed,bytes:[u8]) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
-    for b in bytes {
-        if feed.cr && b != 10 { out.push_byte(13) }
-        feed.cr = b == 13
-        if !feed.cr { out.push_byte(b) }
+/// Like the output, the pipe can be an overlapped handle. Read only after
+/// PeekNamedPipe found data. The server must be the only reader.
+priv fn read_pipe(mut chunk:std.bytes.Bytes) -> Option<u64> needs { Stdin,std.sys.Clock } {
+    if std.os.target_os() == 2u8 {
+        let from = Stdin.handle(-10) ?? return .None
+        let later = [0u64,0,0,0]
+        let got = 0u32
+        chunk.resize(4096,0u8)
+        let bytes = chunk.slice_mut(0,4096)
+        let ok = Stdin.read(.Some(from),mut bytes,4096,mut got,mut later)
+        let count = got.to_u64()
+        if ok == 0 {
+            let error = Stdin.error()
+            if error != PENDING && error != MORE_DATA { return .None }
+            // Even for a completed read, ReadFile can return MORE_DATA with
+            // zero bytes. GetOverlappedResult gives the actual prefix length.
+            count = complete_io(from,mut later,true,error == PENDING) ?? return .None
+        }
+        if count > 4096 { return .None }
+        chunk.truncate(count)
+        return .Some(count)
     }
-    out
+    .None
 }
 
-/// Read once. False when input is over.
-priv fn take(mut feed:StdinFeed,now:Waiting) -> bool needs { std.sys.Stdio } {
+/// Read once. False when input is over. The bytes stay as they are, so a carriage
+/// return counts toward the line limit exactly as it does without a window.
+priv fn take(mut feed:StdinFeed,now:Waiting,read:(mut std.bytes.Bytes) -> Option<u64>) -> bool {
     if now is .Closed { return false }
     if now is .Idle { return true }
     let chunk = std.bytes.Bytes.new()
-    let n = std.sys.Stdio.read_in_max(mut chunk,4096) ?? return false
+    let n = read(mut chunk) ?? return false
     // A message pipe can carry an empty message. Reading it gives no bytes
     // while the pipe is still open, so only `waiting` decides when one ends.
     if n == 0 { return now is .Pipe }
-    feed.lines = unix_lines(mut feed,chunk)
+    feed.lines = move chunk
     feed.at = 0
     true
 }
 
-priv fn talk(mut feed:StdinFeed,mut session:rakt.host.Session,mut proto:rakt.host.Protocol,look:() -> Waiting,offer:([u8]) -> Option<u64>) -> bool needs { std.sys.Clock,std.sys.Stdio } {
+priv fn input(mut feed:StdinFeed) -> bool needs { Stdin,std.sys.Clock,std.sys.Stdio } {
+    let now = waiting()
+    take(mut feed,now,{ mut chunk =>
+        if now is .Pipe { read_pipe(mut chunk) }
+        else { .Some(std.sys.Stdio.read_in_max(mut chunk,4096) ?? return .None) }
+    })
+}
+
+priv fn talk(mut feed:StdinFeed,mut session:rakt.host.Session,mut proto:rakt.host.Protocol,read:(mut StdinFeed) -> bool,offer:([u8]) -> Option<u64>) -> bool needs { std.sys.Clock } {
     let end = std.sys.Clock.now()+TALK
     let fresh = true
     loop {
@@ -189,7 +338,7 @@ priv fn talk(mut feed:StdinFeed,mut session:rakt.host.Session,mut proto:rakt.hos
             feed.answer = rakt.host.next_answer(mut proto,mut session,feed.lines,mut feed.at,false)
         } else if fresh {
             fresh = false
-            if !take(mut feed,look()) { return false }
+            if !read(mut feed) { return false }
         } else { return true }
     }
 }
@@ -200,5 +349,7 @@ priv fn talk(mut feed:StdinFeed,mut session:rakt.host.Session,mut proto:rakt.hos
 /// is over and every answer is out, or the client no longer takes answers.
 pub fn pump_stdin(mut feed:StdinFeed,mut session:rakt.host.Session,mut proto:rakt.host.Protocol) -> bool needs { Stdin,std.sys.Clock,std.sys.Stdio } {
     let outlet = feed.outlet
-    talk(mut feed,mut session,mut proto,{ => waiting() },{ bytes => offer(outlet,bytes) })
+    let more = provide { OnPipe } { talk(mut feed,mut session,mut proto,{ mut f => input(mut f) },{ bytes => offer(mut outlet,bytes) }) }
+    feed.outlet = outlet
+    more
 }

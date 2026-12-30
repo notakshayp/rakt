@@ -219,7 +219,7 @@ For a focused still, send the same pixel to `photo_capture`, for example `{"pixe
 
 Pass `--visible` after the project path to open the same host’s native window on macOS or Windows. The `rakt.headless` build has no window. Issue session_start, then hold and step. Use frame_capture for the game-only PNG at the reported tick. MCP returns an image block and a metadata object. The JSON session returns png_base64. The window adds an ownership strip. T takes human control, clears held actions and pauses. P resumes, N steps once and T returns control. Other writers receive human_control. Re-read project_describe after a handoff.
 
-Only the launching client can address a host. No attach socket, persistence or cross-process reconnect is implemented. The protocol is a bounded tools-only subset, without deferred jobs, MCP resources or subscriptions. Keep stdout draining while the window is open. The window closes when the client closes standard input. [Windows](windows.md#let-an-agent-play-in-a-window) has a complete PowerShell example and the limits there. The local inspector has no reach into arbitrary user files.
+Only the launching client can address a host. No attach socket, persistence or cross-process reconnect is implemented. The protocol is a bounded tools-only subset, without deferred jobs, MCP resources or subscriptions. Keep stdout draining while the window is open. On Windows, the host finishes the pending reply before checking for the end of input. [Windows](windows.md#let-an-agent-play-in-a-window) has a complete PowerShell example and the limits there. The local inspector has no reach into arbitrary user files.
 
 ## Replay and ask about a frame
 
