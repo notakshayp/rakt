@@ -104,8 +104,8 @@ and then cancel that draft. For the baseline, copy only
 | Cancel a draft between indicators | 1 / leaves the second indicator | 2 / clears the flag |
 
 The caret counts Unicode scalars. A committed edit places it on the next
-grapheme boundary if the edit joins text on both sides. IME draft cursors
-still use the offset supplied by the input method. The shared menu row
+grapheme boundary if the edit joins text on both sides. IME draft cursors map
+the input method's scalar offset into the retained draft. The shared menu row
 includes all three routes in its `text_boundaries` result. Physical input and
 the host input method remain outside this portable check. [Issue #46](https://github.com/notakshayp/rakt/issues/46)
 
@@ -131,6 +131,28 @@ explicit empty draft update still cancels composition. The shared
 `menucheck.main` run includes the receipt alongside all eight menu routes.
 Host clipboard, IME and physical device behavior require a device run.
 [Issue #46](https://github.com/notakshayp/rakt/issues/46)
+
+### Cursor in a filtered IME draft
+
+Run `blood run prism.menu_text_boundaries --release` in the exported SDK
+with Blood 0.0.19. The `draft_cursor` receipt starts with a caret between
+`a` and `z`. For the baseline, copy only the revised `prism/menu_text.blood`
+into an SDK exported from
+[988306b](https://github.com/notakshayp/rakt/commit/988306be8788ed1994222d2f758fa31e54d7b57a).
+
+| Native Linux x86-64 check | Before caret | After caret |
+| --- | ---: | ---: |
+| Draft `Q`, U+2028, `R` with input cursor 2 | 3 | 2 |
+| Both separators after input cursor 1 | 2 | 2 |
+| Draft with a trailing accent cluster too large to fit, input cursor 2 | 3 | 2 |
+| Same clipped draft with input cursor past the end | 3 | 3 |
+
+Both runs display `aQRz`, with the corrected caret between `Q` and `R`
+in the first and third rows. The baseline exits 1 and the revised run
+exits 0. The prior paste, ignored update and explicit cancellation receipts
+match in both runs. This checks the engine's scalar offsets in a portable
+Prism consumer. The host input method remains open in
+[#46](https://github.com/notakshayp/rakt/issues/46).
 
 ### Pointer hits during animated scrolling
 
