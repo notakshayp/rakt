@@ -181,6 +181,14 @@ Drop the window, buffers and images, then call [`d3d12.shut_strict(move d)`](../
 
 Last Light retries once when device loss interrupts live play. A loss discovered only at shutdown fails the run without opening another window. A successful restart preserves any diagnostic failure from the first device.
 
+## Hear the rescue
+
+Play [the Windows rescue call](evidence/windows-rescue.wav). The sea is audible first. At **1.00 s** the radio sounds twice, followed by its echo. To try it in the shipped player, run `& $release.player` without options, steer with WASD and press Space within six metres. Keep the window in front for two seconds after the light turns green.
+
+The clip comes from ordinary play on Windows 11 at `2bbb1fd`. A test build used a Blood layer around [the WinMM output](../examples/consumer/waveout) to copy the game's own PCM on successful `waveOutWrite` calls. It recorded no microphone or desktop audio. The player presented 456 frames and confirmed the rescue at tick 343. The device returned all 182,880 stereo frames without a reset, rejected write or shortage. All 365,760 sample values matched [the sea and radio mix](../games/signal/windows/sea.blood), including the full 28,800-frame call in 120 blocks.
+
+The WAV contains 2.7 seconds of those samples unchanged, at 24 kHz and 16 bits per channel. This checks what WinMM accepted and finished. Speaker volume and sound quality depend on the listening setup. The release has no capture layer.
+
 ## What works elsewhere only
 
 The root command builds on Windows without its desktop part:
@@ -206,7 +214,7 @@ These need macOS:
 - Hardware runs so far used one Windows 11 PC with two AMD adapters. NVIDIA, Intel and Windows 10 are untested.
 - The debug layer was not installed there, so Windows validated no Direct3D 12 call. Install the optional Windows feature **Graphics Tools** to include it. The suite reports it as skipped otherwise.
 - No controller was connected. The suite always skips the sticks and buttons, which need a person.
-- Automated sound runs are silent. They check that the device took and played the samples, not what a speaker sounds like.
+- The shared benchmark uses silent audio. The [rescue call](#hear-the-rescue) comes from a separate play session.
 - The device-loss check removes the device of its own process. A driver reset or an unplugged card was not tried.
 - Pictures are compared with the Metal references within [fixed tolerances](../bench/windows_images.blood). They are not identical.
 - `--bench` waits for the GPU after each frame and presents nothing. It does not measure the frame rate on screen.
