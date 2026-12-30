@@ -167,9 +167,29 @@ priv fn device_projection_value(point:std.json.Value,key:str,expected:f64) -> bo
     std.f64.abs(value-expected) <= 0.000001
 }
 
+/// Match the authored Prism orbit in examples/consumer/prism/art.blood.
+priv fn device_route_camera(tick:u64) -> rakt.spatial.Camera {
+    let angle = (tick%600).to_f64()/600.0*6.28318530718
+    let yaw = -0.74+angle
+    let pitch = -0.48+0.18*std.f64.sin(angle)
+    let d = 13.0*std.f64.cos(pitch)
+    .{eye:rakt.spatial.v(-d*std.f64.sin(yaw),0.12-13.0*std.f64.sin(pitch),-d*std.f64.cos(yaw)),
+        yaw:yaw,pitch:pitch,focal_px:255.0}
+}
+
+priv fn device_camera_match(camera:rakt.spatial.Camera,tick:u64) -> bool {
+    let expected = device_route_camera(tick)
+    let differences:[f64;5] = [camera.eye.x-expected.eye.x,camera.eye.y-expected.eye.y,
+        camera.eye.z-expected.eye.z,camera.yaw-expected.yaw,camera.pitch-expected.pitch]
+    for delta in differences {
+        if !(std.f64.abs(delta) <= 0.000001) { return false }
+    }
+    camera.near_m == expected.near_m
+}
+
 /// Reproject the fixed Prism crystal from the archived 720p camera at each attempt.
 /// These projection coordinates apply to clipped, offscreen and occluded points.
-priv fn device_landmarks_match(points:std.json.Value,frames:u64) -> bool {
+priv fn device_landmarks_match(points:std.json.Value,frames:u64,authored_orbit:bool) -> bool {
     if points.len() != frames { return false }
     let previous_x = 0.0
     let previous_y = 0.0
@@ -179,6 +199,7 @@ priv fn device_landmarks_match(points:std.json.Value,frames:u64) -> bool {
         if obj(point,"object").as_u64() != .Some(4) || obj(point,"tier").as_u64() != .Some(0) ||
            !texture.is_null() || obj(point,"motion_valid").as_bool() != .Some(i != 0) { return false }
         let camera = std.json.decode<rakt.spatial.Camera>(obj(point,"pose").encode()) ?? return false
+        if authored_orbit && !device_camera_match(camera,i) { return false }
         let projection = rakt.spatial.projection(camera,1280,720)
         if camera.focal_px != 255.0 || !rakt.spatial.projection_valid(projection) { return false }
         let center = rakt.spatial.projected_space(projection,rakt.spatial.v(0.0,2.75,0.0))
@@ -209,7 +230,7 @@ priv fn device_saved_pass_match(raw:std.json.Value,row:std.json.Value) -> bool {
     let summary = obj(row,"result")
     let points = obj(raw,"landmarks")
     let frames = num(summary,"frames")
-    device_gameplay_match(points,frames,row) && device_landmarks_match(points,frames) &&
+    device_gameplay_match(points,frames,row) && device_landmarks_match(points,frames,true) &&
         device_attempts_match(raw,summary)
 }
 
@@ -495,20 +516,27 @@ test "sustained profile ties its summary to recorded frame attempts" {
     assert !device_attempts_match(parse("{\"observations\":$before,\"display\":[],\"begin_us\":100,\"peak_rss_bytes\":1024}"),parse(summary))
 }
 
-priv fn saved_landmark(i:u64,hit:bool) -> str {
-    // A fixed-depth lateral camera sweep, including offscreen projections.
-    let x = (i%600).to_f64()*0.02
-    let camera = rakt.spatial.Camera {eye:.{x:x,y:2.75,z:-12.0},focal_px:255.0}
-    let prev = if i == 0 { x } else { ((i-1)%600).to_f64()*0.02 }
-    let motion = if i == 0 { "0.0" } else { std.json.encode(-x*85.0-(-prev*85.0)) }
-    "{\"pose\":${std.json.encode(camera)},\"object\":4,\"depth_m\":12.0,\"projected_px\":200.6,\"tier\":0,\"texture_first\":null,\"motion_x\":$motion,\"motion_y\":0.0,\"motion_valid\":${i != 0},\"collision\":$hit}"
+priv fn saved_projection(tick:u64) -> rakt.spatial.Point {
+    let projection = rakt.spatial.projection(device_route_camera(tick),1280,720)
+    let point = rakt.spatial.projected_space(projection,rakt.spatial.v(0.0,2.75,0.0))
+    let scale = 255.0*rakt.spatial.pixel_scale(projection)/point.z
+    rakt.spatial.v(point.x*scale,point.y*scale,point.z)
+}
+
+priv fn saved_landmark(i:u64,hit:bool,camera_offset:u64) -> str {
+    let tick = i+camera_offset
+    let camera = device_route_camera(tick)
+    let now = saved_projection(tick)
+    let previous = if i == 0 { now } else { saved_projection(tick-1) }
+    let size = 2.36*1020.0/now.z
+    "{\"pose\":${std.json.encode(camera)},\"object\":4,\"depth_m\":${std.json.encode(now.z)},\"projected_px\":${std.json.encode(size)},\"tier\":0,\"texture_first\":null,\"motion_x\":${std.json.encode(now.x-previous.x)},\"motion_y\":${std.json.encode(now.y-previous.y)},\"motion_valid\":${i != 0},\"collision\":$hit}"
 }
 
 priv fn saved_gameplay_fixture() -> Option<(Vec<str>,u64,str)> {
-    saved_gameplay_fixture_with_half_width(0.72)
+    saved_gameplay_fixture_for_route(0.72,0)
 }
 
-priv fn saved_gameplay_fixture_with_half_width(half_width:f64) -> Option<(Vec<str>,u64,str)> {
+priv fn saved_gameplay_fixture_for_route(half_width:f64,camera_offset:u64) -> Option<(Vec<str>,u64,str)> {
     // Match the crystal and ray of the standalone Prism trial.
     let world = rakt.physics.World {}
     if !rakt.physics.insert(mut world,[.{id:4,center:.{x:0.0,y:2.75,z:0.0},half:.{x:half_width,y:1.18,z:0.72}}]) { return .None }
@@ -523,7 +551,7 @@ priv fn saved_gameplay_fixture_with_half_width(half_width:f64) -> Option<(Vec<st
             if hit { count += 1 }
             digest.update(if hit { "1" } else { "0" })
         }
-        landmarks.push(saved_landmark(i,hit))
+        landmarks.push(saved_landmark(i,hit,camera_offset))
     }
     .Some((move landmarks,count,std.enc.hex_32(digest.finish())))
 }
@@ -570,12 +598,29 @@ test "sustained gameplay matches the saved collision sequence" {
 test "sustained profile refuses a self-consistent wrong crystal route" {
     provide { std.sys.SystemStdio } {
         let .Some((authored,authored_hits,authored_hash)) = saved_gameplay_fixture() else { assert false; return }
-        let .Some((wrong,wrong_hits,wrong_hash)) = saved_gameplay_fixture_with_half_width(0.60) else { assert false; return }
+        let .Some((wrong,wrong_hits,wrong_hash)) = saved_gameplay_fixture_for_route(0.60,0) else { assert false; return }
         let authored_ok = saved_tick_fixture(authored,authored_hits,authored_hash,0,0) ?? { assert false; return }
         let wrong_ok = saved_tick_fixture(wrong,wrong_hits,wrong_hash,0,0) ?? { assert false; return }
         std.sys.Stdio.eprintln("{\"authored_hits\":$authored_hits,\"authored_accepted\":$authored_ok,\"wrong_hits\":$wrong_hits,\"wrong_accepted\":$wrong_ok}")
         assert authored_hits == 190 && wrong_hits == 158 && authored_hash != wrong_hash
         assert authored_ok && !wrong_ok
+    }
+}
+
+test "sustained profile refuses a phase-shifted camera orbit" {
+    provide { std.sys.SystemStdio } {
+        let .Some((authored,count,gameplay)) = saved_gameplay_fixture() else { assert false; return }
+        let .Some((shifted,shifted_count,shifted_gameplay)) = saved_gameplay_fixture_for_route(0.72,1) else {
+            assert false
+            return
+        }
+        let shifted_points = parse("[${std.text.join(shifted,",")}]")
+        let projection_agrees = device_landmarks_match(shifted_points,601,false)
+        let authored_ok = saved_tick_fixture(authored,count,gameplay,0,0) ?? { assert false; return }
+        let shifted_ok = saved_tick_fixture(shifted,shifted_count,shifted_gameplay,0,0) ?? { assert false; return }
+        std.sys.Stdio.eprintln("{\"attempts\":601,\"authored_accepted\":$authored_ok,\"shifted_projection_agrees\":$projection_agrees,\"shifted_accepted\":$shifted_ok,\"collision_hits\":$count}")
+        assert count == shifted_count && gameplay == shifted_gameplay
+        assert authored_ok && projection_agrees && !shifted_ok
     }
 }
 
@@ -593,9 +638,9 @@ test "sustained profile accepts a near-clipped projection" {
     let camera = rakt.spatial.Camera {eye:.{x:0.0,y:2.75,z:-0.04},focal_px:255.0}
     let pose = std.json.encode(camera)
     let point = "{\"pose\":$pose,\"object\":4,\"depth_m\":0.04,\"projected_px\":60180.0,\"tier\":0,\"texture_first\":null,\"motion_x\":0.0,\"motion_y\":0.0,\"motion_valid\":false}"
-    assert device_landmarks_match(parse("[$point]"),1)
+    assert device_landmarks_match(parse("[$point]"),1,false)
     let wrong = point.replace("\"object\":4","\"object\":5")
-    assert !device_landmarks_match(parse("[$wrong]"),1)
+    assert !device_landmarks_match(parse("[$wrong]"),1,false)
 }
 
 test "sustained profile requires archived passes and parity PNGs to match the capture" {
@@ -670,7 +715,8 @@ test "sustained profile requires archived passes and parity PNGs to match the ca
         let restored_pass_accepted = device_attempts_path(dir,obj(profile,"runs"))
         std.sys.Stdio.eprintln("{\"linked_pass_accepted\":$linked_pass_accepted,\"restored_pass_accepted\":$restored_pass_accepted,\"largest_fixture_pass_bytes\":${authored.len()}}")
         assert !linked_pass_accepted && restored_pass_accepted
-        let changed = authored.replace("\"depth_m\":12.0","\"depth_m\":18.5")
+        let first_depth = obj(parse(landmarks[0]),"depth_m").as_f64() ?? { assert false; return }
+        let changed = authored.replace("\"depth_m\":${std.json.encode(first_depth)}","\"depth_m\":18.5")
         assert changed != authored
         std.sys.Fs.write_atomic(pass,changed) ?? { assert false; return }
         let changed_pass = device_attempts_path(dir,obj(profile,"runs"))
