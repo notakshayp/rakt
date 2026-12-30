@@ -57,7 +57,7 @@ priv fn win_probe_fault(q:WinRun,gpu:str) -> str {
 priv fn win_probe_absent(q:WinRun,gpu:str) -> bool {
     let d = win_data(q)
     gpu == "no_d3d12_device" && win_left(q,1) && win_alone(q) && win_flags(d,["ok"],false) && win_is(d,"probe","d3d12") &&
-        rakt.host.string(d,"error").starts_with("no such adapter")
+        win_is(d,"renderer","cpu") && win_is(d,"error","no such adapter: 0x887A0002 not found")
 }
 
 /// A command that has to be refused: its exit code and all that it says.
@@ -147,12 +147,10 @@ priv fn win_root_smoke(mut r:Run,root:str,name:str,args:Vec<str>,least:u64,most:
 /// * After the last answer the program has `WIN_IDLE` to show that it stays, and
 ///   after its input was closed `goodbye` to leave.
 /// * An answer, the rest of the output and the error output are at most `most`
-///   bytes each. They are counted at least once per `WIN_SLICE`, so memory can
-///   exceed that by what a pipe carries in one slice.
-/// What only `talk` limits: a request that the program does not read and that
-/// is larger than the pipe, and output held open by a child of a program that
-/// has left. The process tree is then ended, and how long Windows needs for
-/// that is the one wait without a limit here.
+///   bytes each. The pipe reader can buffer more during a write or a read
+///   slice. Count bytes through EOF before accepting the exit status.
+/// Only `talk` limits a blocking write of more than a pipeful. The fixed
+/// requests here are small. Aborting a process tree depends on the OS.
 priv struct WinLimits { answer:u64, goodbye:u64, talk:u64 = 60000000000, most:u64 = 1048576 }
 priv const WIN_ANSWER:u64 = 10000000000
 priv const WIN_GOODBYE:u64 = 5000000000
@@ -165,8 +163,8 @@ priv fn win_io_failure(kind:std.sys.IoKind) -> CommandFailure { .{kind:if kind i
 
 /// What was heard and is not an answer yet. The first `searched` bytes of
 /// `out` hold no line feed, so nobody looks at them again.
-priv struct WinHeard { out:std.bytes.Bytes, err:std.bytes.Bytes, searched:u64 = 0 }
-priv enum WinNext { Answer(str), More, Gone, Late, Long }
+priv struct WinHeard { out:std.bytes.Bytes, err:std.bytes.Bytes, searched:u64 = 0, out_done:bool = false, err_done:bool = false }
+priv enum WinNext { Answer(str), More, Gone, Late, Long, Bad }
 /// The next whole line. An empty one is an answer too, and a wrong one.
 priv fn win_next(mut h:WinHeard,most:u64,now:u64,end:u64) -> WinNext {
     if now >= end { return .Late }
@@ -174,6 +172,7 @@ priv fn win_next(mut h:WinHeard,most:u64,now:u64,end:u64) -> WinNext {
     while h.searched < h.out.len() && h.searched <= most {
         let at = h.searched
         if h.out.byte(at) == 10 {
+            if h.out.len()-at-1 > most { return .Long }
             let text = h.out.to_str_range(0,at) ?? "not UTF-8"
             let later = std.bytes.Bytes.new()
             later.push_bytes(h.out.view_of()[at+1..h.out.len()])
@@ -185,37 +184,60 @@ priv fn win_next(mut h:WinHeard,most:u64,now:u64,end:u64) -> WinNext {
     }
     if h.searched > most { .Long } else { .More }
 }
-/// Hear one slice of both outputs. False at the end of standard output.
-priv fn win_hear(mut c:std.sys.IoChild,mut h:WinHeard,wait:u64) -> bool fails { std.sys.IoError } {
-    let open = try { c.read_stdout_within(mut h.out,std.num.min(wait,WIN_SLICE))? > 0 } catch {
-        std.sys.IoError {kind,path} => if kind is .TimedOut { true } else { fail std.sys.io(kind,path) }
-    }
-    try { let _ = c.read_stderr_within(mut h.err,0)? } catch {
+/// A zero-byte read means EOF, a timeout leaves the pipe open.
+priv fn win_stdout(mut c:std.sys.IoChild,mut h:WinHeard,wait:u64) fails { std.sys.IoError } {
+    if h.out_done { return }
+    try { h.out_done = c.read_stdout_within(mut h.out,wait)? == 0 } catch {
         std.sys.IoError {kind,path} => if !(kind is .TimedOut) { fail std.sys.io(kind,path) }
     }
-    open
+}
+/// Wait on the error pipe only when stdout was already closed.
+priv fn win_hear(mut c:std.sys.IoChild,mut h:WinHeard,wait:u64) fails { std.sys.IoError } {
+    let slice = std.num.min(wait,WIN_SLICE)
+    let err_wait = if h.out_done { slice } else { 0u64 }
+    win_stdout(mut c,mut h,slice)?
+    if !h.err_done {
+        try { h.err_done = c.read_stderr_within(mut h.err,err_wait)? == 0 } catch {
+            std.sys.IoError {kind,path} => if !(kind is .TimedOut) { fail std.sys.io(kind,path) }
+        }
+    }
 }
 /// Send one line and wait for its answer. A notification, which has no id,
 /// gets none. If a program answers it all the same, the next id is wrong.
 priv fn win_ask(mut c:std.sys.IoChild,mut h:WinHeard,line:str,limits:WinLimits,over:u64) -> WinNext needs { std.sys.Clock } fails { std.sys.IoError } {
     let end = std.num.min(std.sys.Clock.now()+limits.answer,over)
-    c.write_all("$line\n")?
+    // A read of stderr can buffer stdout. Poll stdout last before each write.
+    win_stdout(mut c,mut h,0)?
+    if h.out.len() > limits.most || h.err.len() > limits.most { return .Long }
+    if !h.out.is_empty() { return .Bad }
+    if h.out_done { return .Gone }
+    if std.sys.Clock.now() >= end { return .Late }
+    try { c.write_all("$line\n")? } catch {
+        std.sys.IoError {kind,path} => if kind is .BrokenPipe { return .Gone } else { fail std.sys.io(kind,path) }
+    }
     if obj(parse(line),"id").is_null() { return .More }
     loop {
         let now = std.sys.Clock.now()
         let next = win_next(mut h,limits.most,now,end)
         if !(next is .More) { return next }
-        if !win_hear(mut c,mut h,end-now)? { return .Gone }
+        if h.out_done { return .Gone }
+        win_hear(mut c,mut h,end-now)?
     }
 }
-/// Watch the program until it is gone or `end` has come.
-priv fn win_leave(mut c:std.sys.IoChild,mut h:WinHeard,most:u64,end:u64) -> WinNext needs { std.sys.Clock } fails { std.sys.IoError } {
+/// During observation both the process and stdout must stay open. After
+/// closing stdin, finish reading both pipes even if the process has exited.
+/// Waiting for exit first would hide the last burst in IoChild's buffers.
+priv fn win_leave(mut c:std.sys.IoChild,mut h:WinHeard,most:u64,end:u64,observe:bool) -> WinNext needs { std.sys.Clock } fails { std.sys.IoError } {
     loop {
         if h.out.len() > most || h.err.len() > most { return .Long }
+        if observe && (h.out_done || c.try_wait()? is .Some(_)) { return .Gone }
         let now = std.sys.Clock.now()
-        if now >= end { return .Late }
-        if c.wait_within(std.num.min(end-now,WIN_SLICE))? is .Some(_) { return .Gone }
-        let _ = win_hear(mut c,mut h,0)?
+        if now >= end { return if observe { .More } else { .Late } }
+        if h.out_done && h.err_done {
+            if c.wait_within(end-now)? is .Some(_) && std.sys.Clock.now() < end { return .Gone }
+            return .Late
+        }
+        win_hear(mut c,mut h,end-now)?
     }
 }
 /// The live caption is installed only after presenting a game picture. Match
@@ -229,7 +251,11 @@ priv fn win_agent_window(pid:u32) -> bool needs { winhost.Win32 } {
     winhost.showing(pid,title)
 }
 /// The start of what a stopped program said, enough to recognise it.
-priv fn win_start(b:std.bytes.Bytes) -> str { std.text.from_utf8_lossy(b.view_of()[0..std.num.min(b.len(),4096)]) }
+priv fn win_start(b:std.bytes.Bytes) -> str {
+    let part = b.view_of()[0..std.num.min(b.len(),4096)]
+    let text = std.text.from_utf8_lossy(part)
+    if text.len() <= 4096 { text } else { std.text.from_utf8_lossy(part[0..std.num.min(part.len(),1365)]) }
+}
 
 /// Talk to a program through pipes, one request at a time, then close its input
 /// and see it leave. Both of its outputs are read while a request is written,
@@ -241,35 +267,44 @@ priv fn win_talk(cwd:str,program:str,args:Vec<str>,requests:Vec<str>,limits:WinL
     let c = try { std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())? } catch { std.sys.IoError {kind,..} => { return .{rest:.{failure:.Some(win_io_failure(kind))}} } }
     let v = WinVisit {rest:.{}}
     let h = WinHeard {out:std.bytes.Bytes.new(),err:std.bytes.Bytes.new()}
-    // A program that broke a pipe counts as gone. It is asked for its exit.
     let last = try {
         let next = WinNext.More
         for line in requests {
             next = win_ask(mut c,mut h,line,limits,over)?
-            if next is .Answer(text) { v.replies.push(text.clone()) }
+            if next is .Answer(text) {
+                v.replies.push(text.clone())
+                if !h.out.is_empty() { next = .Bad; break }
+            }
             else if !(next is .More) { break }
         }
         if next is .More || next is .Answer(_) {
-            next = win_leave(mut c,mut h,limits.most,std.num.min(std.sys.Clock.now()+WIN_IDLE,over))?
-            v.waited = next is .Late
-            if v.waited && args.contains("--visible") { v.presented = win_agent_window(c.pid()) }
-            if v.waited { next = .Gone }
+            let until = std.sys.Clock.now()+WIN_IDLE
+            next = win_leave(mut c,mut h,limits.most,std.num.min(until,over),true)?
+            if next is .More && std.sys.Clock.now() >= over { next = .Late }
+            if next is .More {
+                if args.contains("--visible") { v.presented = win_agent_window(c.pid()) }
+                // Looking up the window takes time. Recheck the process and
+                // the response pipe immediately before we close its input.
+                let alive = c.try_wait()? is .None
+                win_stdout(mut c,mut h,0)?
+                v.waited = alive && !h.out_done
+            }
+        }
+        if next is .Gone || next is .More {
+            c.close_stdin()
+            next = win_leave(mut c,mut h,limits.most,std.num.min(std.sys.Clock.now()+limits.goodbye,over),false)?
         }
         next
-    } catch { std.sys.IoError {kind,..} => if kind is .TimedOut { WinNext.Late } else { WinNext.Gone } }
-    if last is .Gone {
-        c.close_stdin()
-        last = try { win_leave(mut c,mut h,limits.most,std.num.min(std.sys.Clock.now()+limits.goodbye,over))? }
-            catch { std.sys.IoError {kind,..} => if kind is .TimedOut { WinNext.Late } else { WinNext.Gone } }
-    }
-    if last is .Late || last is .Long {
+    } catch { std.sys.IoError {kind,..} => if kind is .TimedOut { WinNext.Late } else { WinNext.Bad } }
+    if !(last is .Gone) {
         c.abort()
-        v.rest = .{out:win_start(h.out),err:win_start(h.err),failure:.Some(.{kind:if last is .Long { "output_limit" } else { "timeout" }})}
+        let why = if last is .Long { "output_limit" } else if last is .Late { "timeout" } else { "process_io" }
+        v.rest = .{out:win_start(h.out),err:win_start(h.err),failure:.Some(.{kind:why.clone()})}
         return v
     }
     v.rest = try {
-        let end = c.close()?
-        WinRun {out:"${std.text.from_utf8_lossy(h.out.view_of())}${end.stdout}",err:"${std.text.from_utf8_lossy(h.err.view_of())}${end.stderr}",failure:win_exit(end.status,0)}
+        let status = c.close_exit()?
+        WinRun {out:std.text.from_utf8_lossy(h.out.view_of()),err:std.text.from_utf8_lossy(h.err.view_of()),failure:win_exit(status,0)}
     } catch {
         std.sys.IoError {kind,..} => WinRun {out:win_start(h.out),err:win_start(h.err),failure:.Some(win_io_failure(kind))}
     }

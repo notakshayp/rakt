@@ -43,7 +43,7 @@ Run one desktop benchmark at a time. Keep the desktop unlocked and the test wind
 | Last Light window and device loss | Resize and restore the window and verify that removing the device and rebuilding resources preserves the simulation. |
 | Last Light D3D12 capture, pictures and timing | Check six [reference images](windows.md#check-the-rescue), report per-frame timing and memory, and inspect the measured percentiles and misses. |
 
-The MCP check gives each session 60 seconds and each reply ten seconds from the start of its request. A partial line does not restart the clock. The runner rejects replies over 1 MiB and applies the same limit separately to trailing output and diagnostics. These checks run while reading the pipes. The operating system and the process library can buffer additional data between reads.
+The MCP check gives each session 60 seconds and each reply ten seconds from the start of its request. A partial line does not restart the clock. The runner rejects output already waiting before the next request. After the last reply it checks that the process and its response pipe stay open for 200 ms. It then closes the input and reads both streams through EOF. Each reply, all trailing output and all diagnostics have separate 1 MiB limits. The operating system and the process library can buffer additional data between reads.
 
 The root rows use the `rakt.exe` from **Build and policy** and are skipped without it. They run before the release, so a broken release does not hide them. To repeat one, build the [root command](windows.md#the-root-command) and run it with the same arguments.
 

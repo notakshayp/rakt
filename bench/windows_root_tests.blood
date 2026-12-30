@@ -25,7 +25,7 @@ test "doctor names every field and a Windows graphics status" {
 }
 
 priv const WIN_PROBE:str = r#"{"ok":true,"probe":"d3d12","adapter":"Card, Pro","software":false,"validated":false,"triangle_draws":3,"sizes":[[64,64],[256,144],[64,64]],"center_rgb":[255,0,0],"corner_rgb":[0,0,0],"references_left":0,"renderer":"cpu"}"#
-priv const WIN_NO_CARD:str = r#"{"ok":false,"probe":"d3d12","error":"no such adapter: 0x887A0002 DXGI_ERROR_NOT_FOUND","renderer":"cpu"}"#
+priv const WIN_NO_CARD:str = r#"{"ok":false,"probe":"d3d12","error":"no such adapter: 0x887A0002 not found","renderer":"cpu"}"#
 test "the probe needs three right triangles on the adapter that doctor named" {
     let card = "d3d12_device_available"
     let soft = WIN_PROBE.replace("\"software\":false","\"software\":true")
@@ -49,6 +49,12 @@ test "only a computer without any adapter skips the probe" {
     for code in [0u8,2,3] { assert !win_probe_absent(win_said_line(WIN_NO_CARD,code),none) }
     assert !win_probe_absent(.{out:"$WIN_NO_CARD\n",failure:.Some(.{kind:"timeout"})},none)
     for (from,to) in [("no such adapter","D3D12CreateDevice"),("\"ok\":false","\"ok\":true"),("\"probe\":\"d3d12\"","\"probe\":\"metal\"")] {
+        assert !win_probe_absent(win_said_line(win_changed(WIN_NO_CARD,from,to).encode(),1),none)
+    }
+    // The whole reason has to be the known one, on the renderer that is always there.
+    assert !win_probe_absent(win_said_line(win_without(WIN_NO_CARD,"renderer").encode(),1),none)
+    assert !win_probe_absent(win_said_line(win_changed(WIN_NO_CARD,"\"cpu\"","\"d3d12\"").encode(),1),none)
+    for (from,to) in [("not found","not found, reason 0x887A0005 device removed"),("not found","not found "),(": 0x887A0002 not found",""),("0x887A0002 not found","0x887A0004 not supported"),("adapter:","adapters:"),("no such","open: no such")] {
         assert !win_probe_absent(win_said_line(win_changed(WIN_NO_CARD,from,to).encode(),1),none)
     }
     assert !win_probe_absent(win_said_line(WIN_PROBE,0),none) && !win_probe_absent(win_said("","",1),none)
@@ -211,104 +217,255 @@ test "an answer has a size, a deadline and is searched once" {
     assert win_next(mut odd,8,0,1) is .Answer(got) && got == "not UTF-8"
 }
 
-/// Real programs that every system has. None of them opens a window.
-test "a conversation through pipes always ends" {
-    let windows = std.os.target() is .Windows
-    if !windows && !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
-    provide { std.sys.SystemProcess,std.sys.Clock.Live,winhost.Win32 } {
-        // Quiet until its input ends, then it says it all and leaves.
-        let program = if windows { "findstr.exe" } else { "/bin/sh" }
-        let echo:Vec<str> = if windows { ["note"] } else { ["-c","x=$$(cat); printf '%s\\n' \"$$x\""] }
-        let note = "{\"method\":\"note\"}"
-        let v = win_visit(".",program,echo,[note.clone(),note.clone()],1000000000,5000000000)
-        assert v.waited && v.replies.is_empty() && win_ok(v.rest) && win_lines(v.rest.out).len() == 2 && v.rest.out.contains(note)
-        // No answer comes. The wait ends and the program with it.
-        let v = win_visit(".",program,echo,["{\"id\":1}"],300000000,5000000000)
-        assert v.replies.is_empty() && !v.waited && v.rest.failure is .Some(f) && f.kind == "timeout"
-        // It does not care that its input is closed.
-        let deaf = if windows { win_visit(".","ping.exe",["-n","30","127.0.0.1"],[],300000000,300000000) } else { win_visit(".","/bin/sleep",["30"],[],300000000,300000000) }
-        assert deaf.waited && deaf.rest.failure is .Some(f) && f.kind == "timeout"
-        // Gone before the first request, with a reason and an exit code.
-        let gone = if windows { win_visit(".","findstr.exe",[],["{\"id\":1}"],5000000000,5000000000) } else { win_visit(".","/bin/sh",["-c","echo no window >&2; exit 2"],["{\"id\":1}"],5000000000,5000000000) }
-        assert gone.replies.is_empty() && !gone.waited && win_left(gone.rest,2) && !gone.rest.err.is_empty()
-        let none = win_visit(".","./no-such-program",[],["{\"id\":1}"],300000000,300000000)
-        assert none.replies.is_empty() && none.rest.failure is .Some(f) && f.kind == "process_io"
+/// The other side of a conversation is this test program itself. It runs the
+/// same test again in a folder with one file in it, which names the part to
+/// play. No other program, no compiler and no window is needed.
+priv const WIN_PEER:str = "rakt-peer"
+priv const WIN_PEER_HALF:str = "{\"id\":1"
+/// The parts that never end by themselves end after about a minute, in case
+/// nobody is left to stop them.
+priv const WIN_PEER_TURNS:u64 = 1500
+/// One line without its line feed, or nothing at the end of the input.
+priv fn win_peer_line(mut b:std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } {
+    let at = 0u64
+    loop {
+        while at < b.len() {
+            if b.byte(at) == 10 {
+                let line = b.to_str_range(0,at) ?? return .None
+                let later = std.bytes.Bytes.new()
+                later.push_bytes(b.view_of()[at+1..b.len()])
+                b = move later
+                return .Some(line)
+            }
+            at += 1
+        }
+        if (std.sys.Stdio.read_in(mut b) ?? 0) == 0 { return .None }
     }
 }
-
-/// A program that misbehaves on purpose. Every system has its own words for it.
-priv fn win_test_peer(windows:str,posix:str,requests:Vec<str>,limits:WinLimits) -> WinVisit needs { std.sys.Process,std.sys.Clock,winhost.Win32 } {
-    if std.os.target() is .Windows { win_talk(".","powershell.exe",["-NoProfile","-NonInteractive","-Command",windows.clone()],requests,limits) }
-    else { win_talk(".","/bin/sh",["-c",posix.clone()],requests,limits) }
+/// All that is left of the input.
+priv fn win_peer_rest(mut b:std.bytes.Bytes) needs { std.sys.Stdio } { loop { if (std.sys.Stdio.read_in(mut b) ?? 0) == 0 { return } } }
+/// Say it on standard output or on the error output. False when nobody listens.
+priv fn win_peer_say(text:[u8],loud:bool) -> bool needs { std.sys.Stdio } {
+    try { if loud { std.sys.Stdio.write_err_bytes(text)? } else { std.sys.Stdio.write_out(text)? }; true } catch { std.sys.IoError {..} => false }
+}
+/// Play a part and give the exit code.
+priv fn win_peer_play(part:str) -> u8 needs { std.sys.Stdio,std.sys.Fs,std.sys.Clock } {
+    let b = std.bytes.Bytes.new()
+    let words:Vec<str> = []
+    for w in std.text.split(part," ") { words.push(w.clone()) }
+    let loud = words.len() > 1 && words[1] == "err"
+    match words[0] {
+        // Every byte back at once, while the rest is still being written.
+        "echo" => loop {
+            b.clear()
+            if (std.sys.Stdio.read_in(mut b) ?? 0) == 0 { return 0 }
+            if !win_peer_say(b.view_of(),false) { return 9 }
+        },
+        // Quiet until the input ends, then it says it all.
+        "after" => { win_peer_rest(mut b); if !win_peer_say(b.view_of(),false) { return 9 } },
+        // It does not care that its input is closed.
+        "deaf" => std.sys.Clock.sleep(std.time.seconds(30)),
+        "gone" => { let _ = win_peer_say("no window\n",true); return 2 },
+        // The length of every line with an id.
+        "count" => while win_peer_line(mut b) is .Some(line) { if line.contains("id") && !win_peer_say("${line.len()}\n",false) { return 9 } },
+        // Half an answer and an exit code that says all is well.
+        "cut" => { let _ = win_peer_line(mut b); let _ = win_peer_say(WIN_PEER_HALF,false) },
+        "half" => { let _ = win_peer_line(mut b); let _ = win_peer_say("\n",false); win_peer_rest(mut b); let _ = win_peer_say("half",false) },
+        // A byte now and then, never a line.
+        "drip" => {
+            let _ = win_peer_line(mut b) ?? return 9
+            for _i in 0u64..WIN_PEER_TURNS { if !win_peer_say("x",false) { return 9 }; std.sys.Clock.sleep(std.time.millis(40)) }
+        },
+        "slow" => while win_peer_line(mut b) is .Some(line) { std.sys.Clock.sleep(std.time.millis(200)); if !win_peer_say("$line\n",false) { return 9 } },
+        // As much as the pipe takes.
+        "flood" => {
+            if words.len() == 2 { let _ = win_peer_line(mut b) ?? return 9 }
+            let much = std.text.repeat("x",8192)
+            for _i in 0u64..WIN_PEER_TURNS*100 { if !win_peer_say(much,loud) { return 9 } }
+        },
+        // One right answer. After the end of the input so many bytes at once.
+        "burst" => {
+            let line = win_peer_line(mut b) ?? return 9
+            let _ = win_peer_say("$line\n",false)
+            win_peer_rest(mut b)
+            if !win_peer_say(std.text.repeat("x",std.text.parse_u64(words[2]) ?? 0),loud) { return 9 }
+        },
+        // Both answers after the first request, in one write.
+        "ahead" => { let _ = win_peer_line(mut b); let _ = win_peer_say("{\"id\":1}\n{\"id\":2}\n",false); win_peer_rest(mut b) },
+        // One right answer and then no standard output any more. It stays.
+        "mute" => {
+            let line = win_peer_line(mut b) ?? return 9
+            let _ = win_peer_say("$line\n",false)
+            std.sys.Fs.close(std.os.from_raw(1)) ?? return 9
+            win_peer_rest(mut b)
+        },
+        _ => return 8
+    }
+    0
+}
+/// Every test with a peer asks this first. In the peer it does not come back.
+priv fn win_test_acts() -> bool needs { std.sys.Process,std.sys.Stdio,std.sys.Fs,std.sys.Clock } {
+    // A file in the checkout must never turn the test runner into a peer.
+    let here = std.sys.Fs.resolve(".") ?? return false
+    let leaf = std.path.file_name_in(std.path.host_flavor(),here) ?? return false
+    if !leaf.starts_with(".rakt-peer.blood-tmp-") { return false }
+    let part = std.sys.Fs.read_text(WIN_PEER) ?? "missing"
+    std.sys.Process.exit(win_peer_play(part))
+    true
+}
+/// Talk to a peer that plays this part.
+priv fn win_test_peer(part:str,requests:Vec<str>,limits:WinLimits) -> WinVisit needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Clock,winhost.Win32 } {
+    let none = WinVisit {rest:.{failure:.Some(.{kind:"no peer"})}}
+    let program = std.sys.Process.self_path() ?? return none
+    let made = std.test.TempDir.with_prefix(WIN_PEER) ?? return none
+    let folder = std.test.TempDir.path(made)
+    let stored:Result<(),std.sys.IoError> = try std.sys.Fs.write("$folder/$WIN_PEER",std.bytes.of_str(part))
+    let answer = if stored is .Ok(_) { win_talk(folder,program,std.os.args(),requests,limits) } else { none }
+    std.test.TempDir.close(move made) ?? return .{rest:.{failure:.Some(.{kind:"peer cleanup"})}}
+    answer
 }
 priv fn win_test_pipes() -> bool { std.os.target() is .Windows || std.os.target() is .Linux || std.os.target() is .MacOs }
 priv fn win_test_failed(v:WinVisit,kind:str) -> bool { if v.rest.failure is .Some(f) { f.kind == kind } else { false } }
 priv const WIN_TEST_LIMITS:WinLimits = .{answer:20000000000,goodbye:20000000000}
 
+test "a conversation through pipes always ends" {
+    if !win_test_pipes() { return }
+    provide { std.sys.SystemProcess,std.sys.SystemStdio,std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Live,winhost.Win32 } {
+        if win_test_acts() { return }
+        // Quiet until its input ends, then it says it all and leaves.
+        let note = "{\"method\":\"note\"}"
+        let v = win_test_peer("after",[note.clone(),note.clone()],WIN_TEST_LIMITS)
+        assert v.waited && v.replies.is_empty() && win_ok(v.rest) && v.rest.out == "$note\n$note\n" && v.rest.err.is_empty()
+        // No answer comes. The wait ends and the program with it.
+        let v = win_test_peer("after",["{\"id\":1}"],.{answer:300000000,goodbye:5000000000})
+        assert v.replies.is_empty() && !v.waited && win_test_failed(v,"timeout")
+        // It does not care that its input is closed.
+        let deaf = win_test_peer("deaf",[],.{answer:300000000,goodbye:300000000})
+        assert deaf.waited && win_test_failed(deaf,"timeout")
+        // Gone before the first answer, with a reason and an exit code.
+        let gone = win_test_peer("gone",["{\"id\":1}"],WIN_TEST_LIMITS)
+        assert gone.replies.is_empty() && !gone.waited && win_left(gone.rest,2) && gone.rest.out.is_empty() && gone.rest.err == "no window\n"
+        let none = win_visit(".","./no-such-program",[],["{\"id\":1}"],300000000,300000000)
+        assert none.replies.is_empty() && win_test_failed(none,"process_io")
+    }
+}
 test "answers far larger than a pipe arrive whole and leave nothing behind" {
     if !win_test_pipes() { return }
-    let first = "{\"id\":1,\"text\":\"${std.text.repeat("x",300000)}\"}"
-    let second = "{\"id\":2,\"text\":\"${std.text.repeat("y",200000)}\"}"
-    let note = "{\"method\":\"note\"}"
-    provide { std.sys.SystemProcess,std.sys.Clock.Live,winhost.Win32 } {
+    provide { std.sys.SystemProcess,std.sys.SystemStdio,std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Live,winhost.Win32 } {
+        if win_test_acts() { return }
+        let first = "{\"id\":1,\"text\":\"${std.text.repeat("x",300000)}\"}"
+        let second = "{\"id\":2,\"text\":\"${std.text.repeat("y",200000)}\"}"
+        let note = "{\"method\":\"note\"}"
         // It says every byte back while the rest is still being written.
-        let v = win_test_peer("[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())","exec cat",[first.clone(),second.clone()],WIN_TEST_LIMITS)
+        let v = win_test_peer("echo",[first.clone(),second.clone()],WIN_TEST_LIMITS)
         assert v.replies == [first.clone(),second.clone()] && v.waited && v.rest.failure is .None && v.rest.out.is_empty() && v.rest.err.is_empty()
         // It answers only what has an id, as the protocol asks.
-        let v = win_test_peer("while($$null -ne ($$l=[Console]::In.ReadLine())){if($$l.Contains('id')){[Console]::Out.WriteLine($$l.Length);[Console]::Out.Flush()}}",
-            "while IFS= read -r x; do case $$x in *id*) echo $${#x};; esac; done",[first.clone(),note.clone(),second.clone()],WIN_TEST_LIMITS)
-        assert v.replies.len() == 2 && v.replies[0].trim() == "${first.len()}" && v.replies[1].trim() == "${second.len()}"
+        let v = win_test_peer("count",[first.clone(),note.clone(),second.clone()],WIN_TEST_LIMITS)
+        assert v.replies == ["${first.len()}","${second.len()}"]
         assert v.waited && v.rest.failure is .None && v.rest.out.is_empty() && v.rest.err.is_empty()
-        // One that answers a notification puts every later answer out of step.
-        let v = win_test_peer("[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())","exec cat",["{\"id\":1}",note.clone(),"{\"id\":2}"],WIN_TEST_LIMITS)
-        assert v.replies == ["{\"id\":1}",note.clone()] && v.rest.out == "{\"id\":2}\n"
+    }
+}
+test "an answer that nobody asked for spoils the conversation" {
+    if !win_test_pipes() { return }
+    provide { std.sys.SystemProcess,std.sys.SystemStdio,std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Live,winhost.Win32 } {
+        if win_test_acts() { return }
+        let first = "{\"id\":1}"
+        let second = "{\"id\":2}"
+        let note = "{\"method\":\"note\"}"
+        // The answer to a notification is there before the next request, or it
+        // takes the place of the next answer.
+        let v = win_test_peer("echo",[first.clone(),note.clone(),second.clone()],WIN_TEST_LIMITS)
+        assert v.replies.len() > 0 && v.replies[0] == first
+        assert win_test_failed(v,"process_io") || (v.replies == [first.clone(),note.clone()] && v.rest.out == "$second\n")
+        // The second answer came with the first, before it was asked for.
+        let v = win_test_peer("ahead",[first.clone(),second.clone()],WIN_TEST_LIMITS)
+        assert v.replies == [first.clone()] && !v.waited && win_test_failed(v,"process_io")
     }
 }
 test "a line that never ends is no answer" {
     if !win_test_pipes() { return }
-    provide { std.sys.SystemProcess,std.sys.Clock.Live,winhost.Win32 } {
+    provide { std.sys.SystemProcess,std.sys.SystemStdio,std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Live,winhost.Win32 } {
+        if win_test_acts() { return }
         let ask:Vec<str> = ["{\"id\":1}"]
         // Cut off by its exit, with an exit code that says all is well.
-        let v = win_test_peer("$$null=[Console]::In.ReadLine();[Console]::Out.Write('{\"id\":1'.Replace([string][char]92,''))","read -r x; printf '{\"id\":1'",ask,WIN_TEST_LIMITS)
-        assert v.replies.is_empty() && !v.waited && v.rest.failure is .None && v.rest.out.contains("id") && !v.rest.out.contains("\n")
+        let v = win_test_peer("cut",ask,WIN_TEST_LIMITS)
+        assert v.replies.is_empty() && !v.waited && v.rest.failure is .None && v.rest.out == WIN_PEER_HALF
         // An empty answer, and half a line after the input was closed.
-        let v = win_test_peer("$$null=[Console]::In.ReadLine();[Console]::Out.Write([char]10);$$null=[Console]::In.ReadToEnd();[Console]::Out.Write('half')","read -r x; echo; cat >/dev/null; printf half",ask,WIN_TEST_LIMITS)
+        let v = win_test_peer("half",ask,WIN_TEST_LIMITS)
         assert v.replies == [""] && v.waited && v.rest.failure is .None && v.rest.out == "half"
     }
 }
 test "a program that talks forever is stopped in time" {
     if !win_test_pipes() { return }
-    provide { std.sys.SystemProcess,std.sys.Clock.Live,winhost.Win32 } {
-        let ask:Vec<str> = ["{\"id\":1}"]
+    provide { std.sys.SystemProcess,std.sys.SystemStdio,std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Live,winhost.Win32 } {
+        if win_test_acts() { return }
         // A byte now and then, never a line. Each used to buy a fresh wait.
         let start = std.sys.Clock.now()
-        let v = win_test_peer("while(1){[Console]::Out.Write('x');Start-Sleep -m 40}","while :; do printf x; sleep 0.04; done",ask,.{answer:2000000000,goodbye:1000000000,talk:12000000000})
+        let v = win_test_peer("drip",["{\"id\":1}"],.{answer:2000000000,goodbye:1000000000,talk:12000000000})
         assert v.replies.is_empty() && win_test_failed(v,"timeout") && std.sys.Clock.now()-start < 8000000000
+        // It did talk.
+        assert v.rest.out.len() > 0 && v.rest.out == std.text.repeat("x",v.rest.out.len())
     }
 }
 test "answers that never stop end with the conversation" {
     if !win_test_pipes() { return }
-    provide { std.sys.SystemProcess,std.sys.Clock.Live,winhost.Win32 } {
+    provide { std.sys.SystemProcess,std.sys.SystemStdio,std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Live,winhost.Win32 } {
+        if win_test_acts() { return }
         // Every answer is quick enough, and there are too many of them.
         let many:Vec<str> = []
         for i in 0u64..60 { many.push("{\"id\":$i}") }
         let start = std.sys.Clock.now()
-        let v = win_test_peer("while($$null -ne ($$l=[Console]::In.ReadLine())){Start-Sleep -m 200;[Console]::Out.WriteLine($$l)}","while read -r x; do sleep 0.2; echo x; done",many,.{answer:6000000000,goodbye:1000000000,talk:6000000000})
+        let v = win_test_peer("slow",many,.{answer:6000000000,goodbye:1000000000,talk:6000000000})
         assert v.replies.len() > 0 && v.replies.len() < 60 && win_test_failed(v,"timeout") && std.sys.Clock.now()-start < 11000000000
+        for i in 0..v.replies.len() { assert v.replies[i] == many[i] }
     }
 }
 test "a program that floods either output is stopped by its size" {
     if !win_test_pipes() { return }
-    provide { std.sys.SystemProcess,std.sys.Clock.Live,winhost.Win32 } {
+    provide { std.sys.SystemProcess,std.sys.SystemStdio,std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Live,winhost.Win32 } {
+        if win_test_acts() { return }
         let ask:Vec<str> = ["{\"id\":1}"]
-        // As much as the pipe takes, during an answer.
-        for (windows,posix) in [("$$b='x'*8192;while(1){[Console]::Out.Write($$b)}","exec tr '\\\\0' x </dev/zero"),("$$b='x'*8192;while(1){[Console]::Error.Write($$b)}","exec tr '\\\\0' x </dev/zero >&2")] {
-            let v = win_test_peer(windows,posix,ask,.{answer:20000000000,goodbye:1000000000,most:65536})
+        for part in ["flood out","flood err"] {
+            // As much as the pipe takes, during an answer.
+            let v = win_test_peer(part,ask,.{answer:20000000000,goodbye:1000000000,most:65536})
             assert v.replies.is_empty() && win_test_failed(v,"output_limit") && v.rest.out.len() <= 4096 && v.rest.err.len() <= 4096
             // The same after the last answer.
-            let v = win_test_peer(windows,posix,[],.{answer:20000000000,goodbye:20000000000,most:65536})
-            assert win_test_failed(v,"output_limit")
+            let v = win_test_peer("$part idle",[],.{answer:20000000000,goodbye:20000000000,most:65536})
+            assert win_test_failed(v,"output_limit") && v.rest.out.len() <= 4096 && v.rest.err.len() <= 4096
         }
+    }
+}
+test "a burst after closed input counts even if the program has left" {
+    if !win_test_pipes() { return }
+    provide { std.sys.SystemProcess,std.sys.SystemStdio,std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Live,winhost.Win32 } {
+        if win_test_acts() { return }
+        let ask:Vec<str> = ["{\"id\":1}"]
+        let most = 65536u64
+        let limits = WinLimits {answer:20000000000,goodbye:20000000000,most:most}
+        for stream in ["out","err"] {
+            // All that is allowed is kept, to the last byte.
+            let v = win_test_peer("burst $stream $most",ask,limits)
+            let (said,other) = if stream == "out" { (v.rest.out.clone(),v.rest.err.clone()) } else { (v.rest.err.clone(),v.rest.out.clone()) }
+            assert v.replies == ask && v.waited && win_ok(v.rest) && said.len() == most && other.is_empty()
+            // One byte more is too much, and so is far more than a pipe holds.
+            // The start of it stays, enough to recognise it.
+            for size in [most+1,most*4] {
+                let v = win_test_peer("burst $stream $size",ask,limits)
+                let (said,other) = if stream == "out" { (v.rest.out.clone(),v.rest.err.clone()) } else { (v.rest.err.clone(),v.rest.out.clone()) }
+                assert v.replies == ask && v.waited && win_test_failed(v,"output_limit")
+                assert said.len() > 0 && said.len() <= 4096 && other.is_empty()
+            }
+        }
+    }
+}
+test "a program that gives up its output does not count as waiting" {
+    if !win_test_pipes() { return }
+    provide { std.sys.SystemProcess,std.sys.SystemStdio,std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Live,winhost.Win32 } {
+        if win_test_acts() { return }
+        let ask:Vec<str> = ["{\"id\":1}"]
+        // It is still there, but no later answer could ever arrive.
+        let v = win_test_peer("mute",ask,WIN_TEST_LIMITS)
+        assert v.replies == ask && !v.waited && win_ok(v.rest) && v.rest.out.is_empty() && v.rest.err.is_empty()
     }
 }
 
