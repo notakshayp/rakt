@@ -99,6 +99,40 @@ the button because its 400% label wraps beyond the viewport height.
 The measurements use the native CPU path. Host input, physical devices and
 complete label readability at 400% remain open. [Issue #46](https://github.com/notakshayp/rakt/issues/46)
 
+### Settings reports the active text scale
+
+Run the [Prism Settings probe](../examples/consumer/prism/menu_settings.blood)
+from an exported SDK with Blood 0.0.19.
+
+```sh
+blood run prism.menu_settings --release -- --captures
+```
+
+For the baseline, export [main 494406a](https://github.com/notakshayp/rakt/commit/494406a68e3d95c4604f35880297b84f948c56fe)
+and copy only `prism/menu_settings.blood` from this branch into that export.
+The probe opens Settings using keyboard navigation, then paints the status
+row in the destination screen with the shipped fonts. It records the text,
+focus, writing direction and nonbackground pixels in that row at 100%, 200%
+and 400% in English, German, Arabic and Hindi. The existing
+`menucheck.main` run verifies all twelve results alongside the menu routes.
+
+| Native Linux x86-64 check | Baseline | Revised |
+| --- | --- | --- |
+| English Settings at 100% | `Text size: 200%`, 694 painted status pixels | `Text size: 100%`, 682 painted status pixels |
+| English Settings at 200% | `Text size: 200%`, 2,103 painted status pixels | Same receipt and byte-identical PNG |
+| English Settings at 400% | `Text size: 200%`, 7,068 painted status pixels | `Text size: 400%`, 7,124 painted status pixels |
+| Correct locale and scale | 4 of 12 | 12 of 12 |
+| Exit status | 1 | 0 |
+
+| Baseline at 100% | Revised at 100% |
+| --- | --- |
+| ![Settings incorrectly shows 200 percent at 100 percent text scale](evidence/menu-settings-scale-before.png) | ![Settings correctly shows 100 percent at 100 percent text scale](evidence/menu-settings-scale-after.png) |
+
+The optional captures save the three English Settings screens under
+`prism-results/menu`. These are 960 × 540 CPU views. Focus stays on the
+subtitles toggle and no glyphs are lost in either run. Narrow-window label
+readability and physical input are separate parts of [#46](https://github.com/notakshayp/rakt/issues/46).
+
 ### Text field capacity
 
 Run from the repository root with Blood 0.0.19.
