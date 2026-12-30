@@ -341,11 +341,13 @@ supervised exit=3
 
 The supervisor reads the receipt pipe during the run. Reads and reaping share the original deadline. The supervisor stops the worker before it publishes a capture from the validated prefix. The protocol still rejects truncated, malformed and oversized receipt data. The local store contains only the typed Gate replay window.
 
-The `--terminate` control sends SIGTERM after the same route. It returns exit 3 with `gate_worker_io` and leaves the store empty. The shared Gate trap capture check covers the bounds trap, abort, arithmetic, bus and segmentation signals, watchdog and ordinary exits. Live games, other exit causes, general event logs and physical disk failures still need verification. A worker that stops before the first completed step has no replay to save.
+The `--terminate` control sends SIGTERM after the same route. It returns exit 3 with `gate_worker_io` and leaves the store empty. The shared Gate trap capture check covers the bounds trap, abort, arithmetic, bus, illegal-instruction and segmentation signals, watchdog and ordinary exits. Live games, other exit causes, general event logs and physical disk failures still need verification. A worker that stops before the first completed step has no replay to save.
 
 ### Capture a Gate worker illegal-instruction signal
 
 For [#219](https://github.com/notakshayp/rakt/issues/219), the native probe sends itself SIGILL after 140 completed Gate steps. It does this without executing an illegal instruction and disables core files. The companion worker returns the same number through ordinary process exit.
+
+Both workers use the scenario supervisor's bounded pipe and ten-second deadline. Before classifying the result, the probe requires the operating system to report signal 4 for `--illegal` and ordinary exit 132 for `--exit-illegal`. Each must send exactly the 12-byte header `rakt-gate-1\n` and 140 input bytes in order (40 right, 20 left, 80 idle). An early worker error or a short route fails the probe even if the supervisor would have returned exit 3 with no store.
 
 On macOS, [the release check](https://github.com/notakshayp/rakt/actions/runs/52739237324/job/163228076652) printed a SIGILL backtrace, returned `gate_worker_io` and left no replay. Darwin can re-enter [Blood's signal handler](https://github.com/anomalyco/blood/blob/v0.0.19/compiler/llvm/llvm_crash_unwind.blood#L401-L459) and produce an ordinary exit 132. Gate cannot infer a crash from that exit code.
 
