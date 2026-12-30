@@ -1,0 +1,255 @@
+namespace rakt.surface_graph
+
+/// This format is deliberately closed. Only numeric references and these
+/// typed operations reach the compiler, never snippets or arbitrary names.
+@derive(Copy,Eq,std.Json)
+pub enum Type { Missing, Scalar, Color, UV }
+
+@derive(Copy,Eq,std.Json)
+pub enum Op {
+    Scalar, Color, UV, Time, Parameter, Sample, Add, Multiply, Scale, Mix,
+    Channel, Sine, Invert, Clamp, Slide, Switch, Call, Argument
+}
+
+@derive(Copy,std.Json)
+priv struct Node {
+    id:u64
+    op:Op
+    kind:Type = .Missing
+    a:u64 = 0
+    b:u64 = 0
+    c:u64 = 0
+    slot:u64 = 0
+    value:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}
+}
+
+@derive(Copy)
+pub struct Parameter { pub low:f64, pub high:f64, pub initial:f64 }
+
+@derive(std.Json)
+priv struct Function { input:Type, result:Type, nodes:Vec<Node>, output:u64 }
+
+priv struct Graph {
+    material:u64
+    switches:u64
+    maps:u64
+    params:Vec<Parameter>
+    functions:Vec<Function>
+    nodes:Vec<Node>
+    outputs:[u64;7]
+}
+
+priv fn operation(word:str) -> Option<Op> {
+    if word=="scalar" { return .Some(.Scalar) }
+    if word=="color" { return .Some(.Color) }
+    if word=="uv" { return .Some(.UV) }
+    if word=="time" { return .Some(.Time) }
+    if word=="parameter" { return .Some(.Parameter) }
+    if word=="sample" { return .Some(.Sample) }
+    if word=="add" { return .Some(.Add) }
+    if word=="multiply" { return .Some(.Multiply) }
+    if word=="scale" { return .Some(.Scale) }
+    if word=="mix" { return .Some(.Mix) }
+    if word=="channel" { return .Some(.Channel) }
+    if word=="sine" { return .Some(.Sine) }
+    if word=="invert" { return .Some(.Invert) }
+    if word=="clamp" { return .Some(.Clamp) }
+    if word=="slide" { return .Some(.Slide) }
+    if word=="switch" { return .Some(.Switch) }
+    if word=="call" { return .Some(.Call) }
+    if word=="argument" { return .Some(.Argument) }
+    .None
+}
+
+priv fn arity(op:Op) -> u64 {
+    match op {
+        .Sample => 1, .Channel => 1, .Sine => 1, .Invert => 1, .Clamp => 1, .Call => 1
+        .Add => 2, .Multiply => 2, .Scale => 2, .Switch => 2
+        .Mix => 3, .Slide => 3
+        _ => 0
+    }
+}
+
+priv fn index(v:std.json.Value,key:str) -> u64 {
+    (v.get(key) ?? .Null).as_u64() ?? std.u64.MAX
+}
+
+priv fn real(v:std.json.Value,key:str) -> Option<f64> {
+    let x = (v.get(key) ?? .Null).as_f64() ?? return .None
+    if !(x >= -4096.0 && x <= 4096.0) { return .None }
+    .Some(x)
+}
+
+priv fn edge(v:std.json.Value,key:str) -> Option<u64> {
+    let n = index(v,key)
+    if n==0 || n>64 { return .None }
+    .Some(n)
+}
+
+priv fn row(v:std.json.Value) -> Option<Node> {
+    let op = operation((v.get("op") ?? .Null).as_str() ?? return .None) ?? return .None
+    let n = Node {id:edge(v,"id") ?? return .None,op:op}
+    let count = arity(op)
+    if count>=1 { n.a = edge(v,"a") ?? return .None }
+    if count>=2 { n.b = edge(v,"b") ?? return .None }
+    if count>=3 { n.c = edge(v,"c") ?? return .None }
+    let fields = 2+count
+    if op==.Sample || op==.Parameter || op==.Channel || op==.Switch || op==.Call {
+        n.slot = edge(v,"slot") ?? return .None
+        fields += 1
+    }
+    if op==.Scalar || op==.Color {
+        let x = real(v,"x") ?? return .None
+        n.value = rakt.spatial.v(x,x,x)
+        fields += 1
+    }
+    if op==.Color {
+        n.value.y = real(v,"y") ?? return .None
+        n.value.z = real(v,"z") ?? return .None
+        for x in [n.value.x,n.value.y,n.value.z] { if x<0.0 || x>1.0 { return .None } }
+        fields += 2
+    }
+    if !v.is_object() || v.len()!=fields { return .None }
+    .Some(n)
+}
+
+/// Pure single-argument functions cannot close over a resource, another
+/// function or a static choice. The output type follows from the wiring.
+priv fn infer(n:Node,a:Type,b:Type,c:Type,g:Graph,arg:Type) -> Type {
+    if arg!=.Missing && (n.op==.Sample || n.op==.Parameter || n.op==.Time || n.op==.UV ||
+        n.op==.Call || n.op==.Switch) { return .Missing }
+    match n.op {
+        .Scalar => .Scalar, .Time => .Scalar
+        .UV => .UV
+        .Color => .Color
+        .Parameter => if n.slot<=g.params.len() { .Scalar } else { .Missing }
+        .Sample => if n.slot<=g.maps && a==.UV { .Color } else { .Missing }
+        .Add => if a==b { a } else { .Missing }, .Multiply => if a==b { a } else { .Missing }
+        .Scale => if b==.Scalar { a } else { .Missing }
+        .Mix => if a==b && c==.Scalar { a } else { .Missing }
+        .Channel => if a==.Color && n.slot<=3 || a==.UV && n.slot<=2 { .Scalar } else { .Missing }
+        .Sine => if a==.Scalar { .Scalar } else { .Missing }
+        .Invert => a, .Clamp => a
+        .Slide => if a==.UV && b==.Scalar && c==.Scalar { .UV } else { .Missing }
+        .Switch => if n.slot<=g.switches && a==b { a } else { .Missing }
+        .Argument => arg
+        .Call => if n.slot<=g.functions.len() && g.functions[n.slot-1].input==a { g.functions[n.slot-1].result } else { .Missing }
+    }
+}
+
+/// Sort every edge before pruning, including disconnected cycles and
+/// inactive switch arms. Iterate at most 64 times, without recursion.
+priv fn rows(v:std.json.Value,g:Graph,arg:Type,mut fields:u64) -> Result<Vec<Node>,str> {
+    if !v.is_array() || v.len()==0 || v.len()>(if arg==.Missing { 64u64 } else { 8u64 }) { return .Err("count") }
+    let ids = [false;65]
+    let list:Vec<Node> = []
+    let args = 0u64
+    let expanded = 0u64
+    let used = 0u64
+    for i in 0..v.len() {
+        let item = v.at(i) ?? return .Err("node")
+        let n = row(item) ?? return .Err("node")
+        if ids[n.id] { return .Err("duplicate") }
+        ids[n.id] = true
+        fields += item.len()
+        if n.op==.Argument { args += 1 }
+        if n.op==.Switch && n.slot<=4 { used |= 1u64<<(n.slot-1).to_u8() }
+        if n.op==.Call && n.slot<=g.functions.len() { expanded += g.functions[n.slot-1].nodes.len()-1 }
+        else { expanded += 1 }
+        if expanded>96 { return .Err("expanded") }
+        list.push(n)
+    }
+    if arg!=.Missing && args!=1 { return .Err("argument") }
+    if arg==.Missing && used!=(1u64<<g.switches.to_u8())-1 { return .Err("switches") }
+    let order:Vec<Node> = []
+    let types = [Type.Missing;65]
+    while order.len()<list.len() {
+        let before = order.len()
+        for node in list {
+            if types[node.id]!=.Missing { continue }
+            if (node.a!=0 && types[node.a]==.Missing) || (node.b!=0 && types[node.b]==.Missing) ||
+                (node.c!=0 && types[node.c]==.Missing) { continue }
+            let n = node
+            n.kind = infer(n,types[n.a],types[n.b],types[n.c],g,arg)
+            if n.kind==.Missing { return .Err("type") }
+            types[n.id] = n.kind
+            order.push(n)
+        }
+        if order.len()==before { return .Err("edge_or_cycle") }
+    }
+    .Ok(move order)
+}
+
+priv fn type_of(nodes:[Node],id:u64) -> Type {
+    for n in nodes { if n.id==id { return n.kind } }
+    .Missing
+}
+
+/// Bound input size, nesting and token length *before* the JSON parser.
+/// The format requires ASCII names and has no escaped strings. Counting
+/// keys also detects duplicates in readers that collapse repeated keys.
+priv fn envelope(text:str) -> Option<u64> {
+    if text.is_empty() || text.len()>65536 { return .None }
+    let quoted = false
+    let depth = 0u64
+    let fields = 0u64
+    let length = 0u64
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c>126 || c==92 { return .None }
+        if c==34 { quoted = !quoted; length = 0; continue }
+        if !quoted && (c==123 || c==91) { depth += 1; if depth>10 { return .None } }
+        if !quoted && (c==125 || c==93) { if depth==0 { return .None }; depth -= 1 }
+        if !quoted && c==58 { fields += 1 }
+        if !quoted && (c<=32 || c==44 || c==58 || c==123 || c==125 || c==91 || c==93) { length = 0 }
+        else { length += 1; if length>48 { return .None } }
+    }
+    if depth!=0 || quoted || fields>1024 { return .None }
+    .Some(fields)
+}
+
+priv fn parse(text:str) -> Result<Graph,str> {
+    let count = envelope(text) ?? return .Err("envelope")
+    let v = std.json.Value.parse(text) ?? return .Err("json")
+    if !v.is_object() || v.len()!=8 || index(v,"version")!=1 { return .Err("version") }
+    let g = Graph {material:index(v,"material"),switches:index(v,"switches"),maps:index(v,"maps"),
+        params:[],functions:[],nodes:[],outputs:[0u64;7]}
+    if g.material==0 || g.material>4294967295 || g.maps>8 || g.switches>4 { return .Err("limits") }
+    let params = v.get("parameters") ?? return .Err("parameters")
+    let funcs = v.get("functions") ?? return .Err("functions")
+    if !params.is_array() || params.len()>16 || !funcs.is_array() || funcs.len()>4 { return .Err("limits") }
+    let fields = 8u64
+    for i in 0..params.len() {
+        let p = params.at(i) ?? return .Err("parameter")
+        if !p.is_object() || p.len()!=3 { return .Err("parameter") }
+        let x = Parameter {low:real(p,"min") ?? return .Err("min"),high:real(p,"max") ?? return .Err("max"),
+            initial:real(p,"value") ?? return .Err("value")}
+        if x.initial<x.low || x.initial>x.high { return .Err("range") }
+        g.params.push(x)
+        fields += 3
+    }
+    for i in 0..funcs.len() {
+        let f = funcs.at(i) ?? return .Err("function")
+        if !f.is_object() || f.len()!=3 { return .Err("function") }
+        let name = (f.get("input") ?? .Null).as_str() ?? return .Err("input")
+        let input:Type = if name=="scalar" { .Scalar } else if name=="color" { .Color } else if name=="uv" { .UV } else { return .Err("input") }
+        let list = rows(f.get("nodes") ?? .Null,g,input,mut fields)?
+        let output = edge(f,"output") ?? return .Err("output")
+        let result = type_of(list.view_of(),output)
+        if result==.Missing { return .Err("function_output") }
+        g.functions.push(.{input:input,result:result,nodes:move list,output:output})
+        fields += 3
+    }
+    g.nodes = rows(v.get("nodes") ?? .Null,g,.Missing,mut fields)?
+    let outputs = v.get("outputs") ?? return .Err("outputs")
+    if !outputs.is_object() || outputs.len()!=7 { return .Err("outputs") }
+    let names = ["base","normal","roughness","metal","offset","opacity","coat"]
+    for i in 0u64..7 {
+        let id = edge(outputs,names[i]) ?? return .Err("output")
+        let kind = if i<2 { Type.Color } else { Type.Scalar }
+        if type_of(g.nodes.view_of(),id)!=kind { return .Err("output_type") }
+        g.outputs[i] = id
+    }
+    if fields+7!=count { return .Err("fields") }
+    .Ok(move g)
+}

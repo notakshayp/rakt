@@ -1,0 +1,105 @@
+namespace rakt.graph
+
+// The same indexed world stream on all three devices. Only argument
+// binding, the uint-to-float bit cast and the stage outputs are specific.
+// Metal's command encoder indexes the vertices. The other shaders index
+// the same stream themselves, so neither needs an expanded vertex buffer.
+priv const PROJECT:str = "float4 worldClip(float3 positionIn, float4 eye, float4 side,
+                 float4 up, float4 forward, float halfWidth) {
+    float3 q = positionIn - eye.xyz;
+    float2 xy = float2(dot(q,side.xyz),dot(q,up.xyz));
+    return float4(xy*side.w/float2(halfWidth,90.0f),forward.w,dot(q,forward.xyz));
+}
+"
+priv const SURFACE:str = "float4 worldColor(uint bits) {
+    return float4(float3(float((bits>>16u)&255u),float((bits>>8u)&255u),
+                         float(bits&255u))/255.0f,1.0f);
+}
+"
+
+pub struct Stages { pub vertex:str, pub fragment:str }
+
+/// Concatenate the Metal pair for one library with drawWorld and
+/// recordSurface. Compile GLSL and HLSL as two modules, both named main.
+pub fn draw_stages(language:rakt.shade.Tongue) -> Stages {
+    match language {
+        .Metal => .{vertex:"#include <metal_stdlib>
+using namespace metal;
+struct Camera { float4 eye, side, up, forward, lens, water; };
+struct Vertex { float4 clip [[position]]; uint color [[flat]]; };
+$PROJECT
+vertex Vertex drawWorld(uint id [[vertex_id]], device const uint4 *vertices [[buffer(0)]],
+                        constant Camera &c [[buffer(1)]]) {
+    uint4 raw = vertices[id];
+    return {worldClip(as_type<float3>(raw.xyz),c.eye,c.side,c.up,c.forward,c.lens.z),raw.w};
+}
+",fragment:"$SURFACE
+fragment float4 recordSurface(Vertex v [[stage_in]]) { return worldColor(v.color); }
+"},
+        .Glsl => .{vertex:"#version 460
+#extension GL_EXT_buffer_reference : require
+#define float2 vec2
+#define float3 vec3
+#define float4 vec4
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Points { uvec4 at[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer Corners { uint at[]; };
+layout(push_constant,std430) uniform Camera {
+    vec4 eye, side, up, forward, lens;
+    Points vertices;
+    Corners indices;
+} c;
+layout(location=0) flat out uint color;
+$PROJECT
+void main() {
+    uvec4 raw = c.vertices.at[c.indices.at[gl_VertexIndex]];
+    gl_Position = worldClip(uintBitsToFloat(raw.xyz),c.eye,c.side,c.up,c.forward,c.lens.z);
+    color = raw.w;
+}
+",fragment:"#version 460
+#define float3 vec3
+#define float4 vec4
+layout(location=0) flat in uint color;
+layout(location=0) out vec4 pixel;
+$SURFACE
+void main() { pixel = worldColor(color); }
+"},
+        .Hlsl => .{vertex:"cbuffer Camera : register(b0) { float4 eye, side, up, forward, lens; };
+StructuredBuffer<uint4> vertices : register(t0);
+StructuredBuffer<uint> indices : register(t1);
+struct Vertex { float4 clip : SV_Position; nointerpolation uint color : COLOR0; };
+$PROJECT
+Vertex main(uint id : SV_VertexID) {
+    uint4 raw = vertices[indices[id]];
+    Vertex v;
+    v.clip = worldClip(asfloat(raw.xyz),eye,side,up,forward,lens.z);
+    v.color = raw.w;
+    return v;
+}
+",fragment:"$SURFACE
+float4 main(nointerpolation uint color : COLOR0) : SV_Target0 { return worldColor(color); }
+"}
+    }
+}
+
+pub fn draw_library() -> str {
+    let s = draw_stages(.Metal)
+    "${s.vertex}${s.fragment}"
+}
+
+/// Portable export for clients that build their own application bundles.
+pub fn draw_sources() -> Vec<(str,str)> {
+    let a = draw_stages(.Glsl)
+    let b = draw_stages(.Hlsl)
+    [("metal",draw_library()),("vert",move a.vertex),("frag",move a.fragment),
+     ("vert.hlsl",move b.vertex),("frag.hlsl",move b.fragment)]
+}
+
+test "shared raster writes the same two calculations in every stage pair" {
+    for lang in [rakt.shade.Tongue.Metal,.Glsl,.Hlsl] {
+        let s = draw_stages(lang)
+        assert s.vertex.contains(PROJECT) && s.fragment.contains(SURFACE)
+        assert !s.vertex.contains(SURFACE) && !s.fragment.contains(PROJECT)
+    }
+    let lib = draw_library()
+    assert lib.contains("vertex Vertex drawWorld") && lib.contains("fragment float4 recordSurface")
+}

@@ -1,0 +1,252 @@
+namespace ratecheck
+
+/// Converts made-up sounds between many rates and measures level, place, noise
+/// and leaks on the 16-bit result. The converter's promises are fixed in
+/// engine/resample.blood; nothing here adjusts them.
+const TURN:f64 = 6.283185307179586
+const PEAK:f64 = 29491.0
+const PAIRS:[(u64,u64);10] = [(44100,48000),(48000,44100),(48000,24000),(24000,48000),(44100,24000),(96000,48000),(22050,24000),(11025,48000),(192000,44100),(8000,192000)]
+
+@derive(std.Json)
+priv struct Pair { from:u64, to:u64, frames:u64, tones:u64, level_db:f64, late_ns:f64, noise_db:f64, blocked:u64, leak_steps:u64, dropped_steps:u64, filter_bytes:u64 }
+@derive(std.Json)
+priv struct Match { tool:str, from:u64, to:u64, compared:u64, error_steps:f64, allowed_steps:f64 }
+@derive(std.Json)
+priv struct Cost { from:u64, to:u64, seconds:u64, runs:u64, median_ns:u64, slowest_ns:u64, times_real:u64 }
+@derive(std.Json)
+priv struct Report { ok:bool, repeat:bool, pairs:Vec<Pair>, stereo_steps:u64, stereo_wrong:u64, sweep_compared:u64, sweep_error_steps:u64, sweep_silent:u64, sweep_leak_steps:u64, sweep_dropped_steps:u64, impulses:u64, impulses_right:u64, references:Vec<Match>, refused:u64, costs:Vec<Cost>, state:str }
+
+priv fn gap(a:i64,b:i64) -> u64 { if a > b { (a-b).to_u64() } else { (b-a).to_u64() } }
+priv fn size(v:i64) -> u64 { gap(v,0) }
+
+/// `turn` is where the tone starts, 0.25 for its peak.
+priv fn tone(rate:u64,hz:u64,peak:f64,turn:f64,frames:u64) -> Vec<i64> {
+    let out:Vec<i64> = Vec.with_capacity(frames)
+    // Whole numbers inside the turn keep long tones exact.
+    for i in 0..frames { out.push(std.f64.round(peak*std.f64.sin(TURN*(turn+(i*hz%rate).to_f64()/rate.to_f64()))).to_i64()) }
+    out
+}
+
+/// Level in dB against the original tone, delay in ns and noise in dB below
+/// the tone, from a least-squares fit over a whole number of turns.
+priv fn fit(pcm:[i64],rate:u64,hz:u64,first:u64,count:u64) -> (f64,f64,f64) {
+    let a = 0.0
+    let b = 0.0
+    for i in first..first+count { let w = TURN*(i*hz%rate).to_f64()/rate.to_f64(); a += pcm[i].to_f64()*std.f64.sin(w); b += pcm[i].to_f64()*std.f64.cos(w) }
+    a = a*2.0/count.to_f64()
+    b = b*2.0/count.to_f64()
+    let rest = 0.0
+    for i in first..first+count { let w = TURN*(i*hz%rate).to_f64()/rate.to_f64(); let d = pcm[i].to_f64()-a*std.f64.sin(w)-b*std.f64.cos(w); rest += d*d }
+    let power = a*a+b*b
+    (10.0*std.f64.log10(power/(PEAK*PEAK)),-std.f64.atan2(b,a)/(TURN*hz.to_f64())*1.0e9,10.0*std.f64.log10(power*0.5*count.to_f64()/rest))
+}
+
+priv fn note(mut h:std.hash.Blake3,s:rakt.resample.Sound) {
+    let raw = std.bytes.Bytes.with_capacity(s.pcm.len()*2)
+    for v in s.pcm { raw.push_u16_le((v+32768).to_u16()) }
+    h.update(raw.view_of())
+}
+
+priv fn pair(from:u64,to:u64,mut h:std.hash.Blake3) -> Option<Pair> {
+    let low = std.num.min<u64>(from,to)/2
+    let frames = from*3/10
+    // The filter reaches 80 frames of the lower rate. Measure past both ends.
+    let first = to/20
+    let p = Pair {from:from,to:to,frames:0,tones:0,level_db:0.0,late_ns:0.0,noise_db:1000.0,blocked:0,leak_steps:0,dropped_steps:0,filter_bytes:0}
+    let .Ok(plan) = rakt.resample.plan(frames,1,from,to,1000000) else { return .None }
+    p.filter_bytes = plan.rows*plan.taps*8
+    for part in [1u64,10,25,50,75,91] {
+        let hz = low*part/500*5
+        let .Ok(s) = rakt.resample.convert(tone(from,hz,PEAK,0.0,frames).view_of(),1,from,to,1000000) else { return .None }
+        if s.clipped != 0 || s.rate != to || s.channels != 1 { return .None }
+        p.frames = s.frames
+        let (level,late,noise) = fit(s.pcm.view_of(),to,hz,first,to/5)
+        if std.f64.abs(level) > std.f64.abs(p.level_db) { p.level_db = level }
+        if std.f64.abs(late) > std.f64.abs(p.late_ns) { p.late_ns = late }
+        p.noise_db = std.f64.min(p.noise_db,noise)
+        p.tones += 1
+        note(mut h,s)
+    }
+    if from > to {
+        // Each of these would come back as a wrong, lower tone. They start at
+        // their peak, since a tone exactly at the limit could otherwise fall
+        // on its zeros. `dropped_steps` keeps the quietest of the wrong tones.
+        p.dropped_steps = 32768
+        for hz in [low,low+5,low*21/20,low*6/5,low*3/2,from/2-from/50] {
+            if hz < low || hz*2 >= from { continue }
+            let pcm = tone(from,hz,32767.0,0.25,frames)
+            let wrong = 0u64
+            let .Ok(s) = rakt.resample.convert(pcm.view_of(),1,from,to,1000000) else { return .None }
+            for i in first..s.frames-first {
+                p.leak_steps = std.num.max<u64>(p.leak_steps,size(s.pcm[i]))
+                wrong = std.num.max<u64>(wrong,size(pcm[i*from/to]))
+            }
+            p.dropped_steps = std.num.min<u64>(p.dropped_steps,wrong)
+            p.blocked += 1
+            note(mut h,s)
+        }
+    }
+    .Some(move p)
+}
+
+/// A rising sweep from 0 to 24,000 Hz over 1.5 s, at any rate and time.
+const SWEEP:f64 = 1.5
+priv fn sweep(t:f64) -> f64 {
+    let edge = std.f64.min(t,SWEEP-t)/0.02
+    let fade = if edge >= 1.0 { 1.0 } else if edge <= 0.0 { 0.0 } else { 0.5-0.5*std.f64.cos(TURN*0.5*edge) }
+    16000.0*fade*std.f64.sin(TURN*8000.0*t*t)
+}
+
+priv struct Seen { stereo:u64 = 0, wrong:u64 = 0, compared:u64 = 0, error:u64 = 0, silent:u64 = 0, leak:u64 = 0, dropped:u64 = 0, impulses:u64 = 0, right:u64 = 0 }
+
+priv fn sweeps(mut r:Seen,mut h:std.hash.Blake3) -> Option<Vec<i64>> {
+    let both:Vec<i64> = []
+    let one:Vec<i64> = []
+    let two:Vec<i64> = []
+    for i in 0u64..72000 {
+        let t = i.to_f64()/48000.0
+        let l = std.f64.round(sweep(t)).to_i64()
+        let q = std.f64.round(sweep(SWEEP-t)).to_i64()
+        both.push(l)
+        both.push(q)
+        one.push(l)
+        two.push(q)
+    }
+    for to in [24000u64,44100] {
+        let .Ok(s) = rakt.resample.convert(both.view_of(),2,48000,to,1000000) else { return .None }
+        let .Ok(l) = rakt.resample.convert(one.view_of(),1,48000,to,1000000) else { return .None }
+        let .Ok(q) = rakt.resample.convert(two.view_of(),1,48000,to,1000000) else { return .None }
+        if s.pcm.len() != l.pcm.len()+q.pcm.len() { return .None }
+        for i in 0..l.frames { r.stereo += 2; if s.pcm[i*2] != l.pcm[i] { r.wrong += 1 }; if s.pcm[i*2+1] != q.pcm[i] { r.wrong += 1 } }
+        note(mut h,s)
+    }
+    let .Ok(s) = rakt.resample.convert(one.view_of(),1,48000,24000,1000000) else { return .None }
+    // The sweep passes 10,800 Hz at 0.675 s and 12,200 Hz at 0.7625 s.
+    for i in 0u64..16200 { r.compared += 1; r.error = std.num.max<u64>(r.error,gap(s.pcm[i],std.f64.round(sweep(i.to_f64()/24000.0)).to_i64())) }
+    for i in 18300u64..36000 { r.silent += 1; r.leak = std.num.max<u64>(r.leak,size(s.pcm[i])); r.dropped = std.num.max<u64>(r.dropped,size(one[i*2])) }
+    // The clip: every second frame dropped, a pause, then the converter.
+    let clip:Vec<i64> = []
+    for i in 0u64..36000 { clip.push(one[i*2]) }
+    for _ in 0u64..12000 { clip.push(0) }
+    for v in s.pcm { clip.push(v) }
+    .Some(move clip)
+}
+
+priv fn impulses(mut r:Seen,mut h:std.hash.Blake3) -> bool {
+    for (from,to) in PAIRS {
+        // Frame `at` falls exactly on an output frame.
+        let at = from/25
+        let pcm = Vec.filled<i64>(at*2+1,0)
+        pcm[at] = 32767
+        let .Ok(s) = rakt.resample.convert(pcm.view_of(),1,from,to,100000) else { return false }
+        let mid = to/25
+        let good = s.frames > mid*2 && s.pcm[mid] > 0
+        for k in 1..mid+1 { if s.pcm[mid-k] != s.pcm[mid+k] || s.pcm[mid+k] >= s.pcm[mid] { good = false } }
+        r.impulses += 1
+        if good { r.right += 1 }
+        note(mut h,s)
+    }
+    true
+}
+
+/// Frames 1,000 to 1,023 in thousandths of a step from two other converters
+/// that worked in 64-bit floats. SciPy 1.18.1's scipy.signal.resample is exact
+/// for these repeating sounds. python-soxr 1.2.0 ran at quality VHQ.
+const SCIPY_UP:[i64;24] = [-7794810,8436799,-6363922,-14540043,-4499637,-18973254,-2329288,7967373,230,16655631,2329487,-5779535,4499810,-9953602,6364200,16444771,7794404,23699518,8693013,-461920,8999437,-6412478,8693585,17779633]
+const SCIPY_DOWN:[i64;24] = [-21294218,5426947,-7841124,-1797954,-19209241,-12374149,-486777,2590825,10496993,-11098944,4621850,-3540064,24193766,8403736,11757228,-3383978,4189487,14187134,8614838,9571028,-16037767,-304123,-10619705,10901015]
+const SOXR_UP:[i64;24] = [-8921836,5568826,-8317865,-18818153,-7149782,-20576520,-5495566,6579141,-3468715,11776237,-1209878,-11220457,1131340,-11786560,3398278,15716066,5435250,20328231,7101693,-3582458,8286628,-5267199,8911942,20423158]
+const SOXR_DOWN:[i64;24] = [-8693359,12093187,-7890678,-9530703,-18652287,-11326042,2982123,-6792773,-1310139,-22202445,2366681,-2879647,18212326,-385971,1619993,101038,9646974,22242884,6379075,9851175,-10864697,13059798,2221987,13916099]
+/// Our rounding alone may differ by half a step, so one step is allowed. soxr
+/// loses 0.0013 dB at 17,989 Hz from 44,100 to 48,000, which is 1.4 steps of
+/// that tone, so that row allows two.
+priv fn against(tool:str,from:u64,to:u64,frames:u64,tones:[u64;3],want:[i64;24],allowed:f64) -> Match {
+    let r = Match {tool:tool.clone(),from:from,to:to,compared:0,error_steps:0.0,allowed_steps:allowed}
+    let pcm:Vec<i64> = []
+    for i in 0..frames { let v = 0.0; for hz in tones { v += 9000.0*std.f64.sin(TURN*(i*hz%from).to_f64()/from.to_f64()) }; pcm.push(std.f64.round(v).to_i64()) }
+    let .Ok(s) = rakt.resample.convert(pcm.view_of(),1,from,to,10000) else { return r }
+    for i in 0u64..24 { r.compared += 1; r.error_steps = std.f64.max(r.error_steps,std.f64.abs(s.pcm[1000+i].to_f64()-want[i].to_f64()/1000.0)) }
+    r
+}
+
+priv fn refusals() -> u64 {
+    let pcm = Vec.filled<i64>(480,0)
+    let loud:Vec<i64> = [0,40000]
+    let n = 0u64
+    let tries:Vec<Result<rakt.resample.Sound,str>> = [
+        rakt.resample.convert(pcm.view_of(),1,0,48000,9999),
+        rakt.resample.convert(pcm.view_of(),1,48000,0,9999),
+        rakt.resample.convert(pcm.view_of(),1,48000,47999,9999),
+        rakt.resample.convert(pcm.view_of(),6,48000,24000,9999),
+        rakt.resample.convert(pcm.view_of()[0..479],2,48000,24000,9999),
+        rakt.resample.convert(pcm.view_of()[0..0],1,48000,24000,9999),
+        rakt.resample.convert(loud.view_of(),1,48000,24000,9999),
+        rakt.resample.convert(pcm.view_of(),1,48000,24000,239)]
+    let why:Vec<str> = ["rate","rate","rate","channels","length","length","sample","limit"]
+    for i in 0..tries.len() { match tries[i] { .Ok(_) => {}, .Err(e) => { if e == why[i] { n += 1 } } } }
+    n
+}
+
+priv fn cost(from:u64,to:u64) -> Option<Cost> needs { std.sys.Clock } {
+    let pcm:Vec<i64> = Vec.with_capacity(from*20)
+    let noise = 77u64
+    for _ in 0..from*20 { noise = (noise*1103515245+12345)%2147483648; pcm.push(((noise>>8)%40000).to_i64()-20000) }
+    let spans:Vec<u64> = []
+    for _ in 0u64..5 {
+        let start = std.sys.Clock.now()
+        let .Ok(s) = rakt.resample.convert(pcm.view_of(),2,from,to,10000000) else { return .None }
+        spans.push(std.sys.Clock.now()-start)
+        if s.frames != to*10 { return .None }
+    }
+    spans.sort()
+    .Some(.{from:from,to:to,seconds:10,runs:5,median_ns:spans[2],slowest_ns:spans[4],times_real:10000000000/std.num.max<u64>(spans[2],1)})
+}
+
+priv struct Take { pairs:Vec<Pair>, seen:Seen, clip:Vec<i64>, state:str }
+priv fn take() -> Option<Take> {
+    let h = std.hash.Blake3.new()
+    let r = Take {pairs:[],seen:.{},clip:[],state:""}
+    for (from,to) in PAIRS { r.pairs.push(pair(from,to,mut h) ?? return .None) }
+    r.clip = sweeps(mut r.seen,mut h) ?? return .None
+    if !impulses(mut r.seen,mut h) { return .None }
+    r.state = std.enc.hex_32(h.finish())
+    .Some(move r)
+}
+
+priv fn route() -> Option<Report> needs { std.sys.Fs,std.sys.Clock } {
+    let t = take() ?? return .None
+    let again = take() ?? return .None
+    let references:Vec<Match> = [
+        against("SciPy 1.18.1",44100,48000,4410,[1000,6010,17990],SCIPY_UP,1.0),
+        against("SciPy 1.18.1",48000,24000,4800,[1000,4510,10890],SCIPY_DOWN,1.0),
+        against("python-soxr 1.2.0",44100,48000,4000,[997,6011,17989],SOXR_UP,2.0),
+        against("python-soxr 1.2.0",48000,24000,4000,[997,4513,10889],SOXR_DOWN,1.0)]
+    let costs:Vec<Cost> = []
+    for (from,to) in [(44100u64,48000u64),(48000,24000),(48000,44100)] { costs.push(cost(from,to) ?? return .None) }
+    let s = t.seen
+    let r = Report {ok:false,repeat:t.state == again.state,pairs:t.pairs.clone(),stereo_steps:s.stereo,stereo_wrong:s.wrong,sweep_compared:s.compared,sweep_error_steps:s.error,sweep_silent:s.silent,sweep_leak_steps:s.leak,sweep_dropped_steps:s.dropped,impulses:s.impulses,impulses_right:s.right,references:move references,refused:refusals(),costs:move costs,state:t.state.clone()}
+    let ok = r.repeat && s.wrong == 0 && s.error <= 1 && s.leak <= 1 && s.dropped > 15000 && s.right == s.impulses && r.refused == 8
+    for m in r.references { if m.compared != 24 || !(m.error_steps <= m.allowed_steps) { ok = false } }
+    for p in r.pairs {
+        if p.frames != (p.from*3/10*p.to+p.from-1)/p.from || !(std.f64.abs(p.level_db) <= 0.01) || !(std.f64.abs(p.late_ns) <= 10.0) || !(p.noise_db >= 90.0) || p.leak_steps > 1 || (p.from > p.to && (p.blocked < 3 || p.dropped_steps < 30000)) { ok = false }
+    }
+    r.ok = ok
+    // Mono clip as 16-bit WAV.
+    let wav = std.bytes.Bytes.new()
+    let bytes = (t.clip.len()*2).to_u32()
+    wav.push_str("RIFF")
+    wav.push_u32_le(36+bytes)
+    wav.push_str("WAVEfmt ")
+    for v in [16u32,65537,24000,48000,1048578] { wav.push_u32_le(v) }
+    wav.push_str("data")
+    wav.push_u32_le(bytes)
+    for v in t.clip { wav.push_u16_le(((v+65536)%65536).to_u16()) }
+    std.sys.Fs.make_dir_all("prism-results/rate") ?? return .None
+    std.sys.Fs.write_atomic("prism-results/rate/sweep.wav",wav.view_of().to_vec()) ?? return .None
+    .Some(move r)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    let r = route() ?? { std.sys.Stdio.write_out("{\"ok\":false,\"reason\":\"run\"}\n") ?? return 3; return 1 }
+    std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+    if r.ok { 0 } else { 1 }
+}

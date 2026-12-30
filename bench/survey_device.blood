@@ -1,6 +1,30 @@
 namespace rakt.checks
 
 priv const SURVEY_PNG_LIMIT:u64 = 4194304
+// Allow the full 18,001-attempt pass, including its three parallel arrays.
+priv const SURVEY_PASS_LIMIT:u64 = 33554432
+priv const AIR_PROFILE_TITLE:str = "M5 sustained presentation"
+priv const SURVEY_CACHE:[str;6] = ["first_process","warm","warm","warm","warm","sustained"]
+
+priv fn presentation_lock_path(folder:str) -> Option<str> {
+    if !folder.starts_with("/") || folder == "/" { return .None }
+    let separator = if folder.ends_with("/") { "" } else { "/" }
+    .Some("$folder${separator}rakt-sustained-presentation.lock")
+}
+
+priv fn air_profile_lock(cwd:str) -> Option<str> needs { std.sys.Process,std.sys.Stdio } {
+    // The OS supplies one temp directory for this macOS user in every worktree.
+    let folder = output(cwd,"/usr/bin/getconf",["DARWIN_USER_TEMP_DIR"]) ?? return .None
+    presentation_lock_path(folder)
+}
+
+priv fn acquire_presentation_lock(cwd:str,lock:str) -> bool needs { std.sys.Process,std.sys.Stdio } {
+    output(cwd,"mkdir",[lock.clone()]) is .Some(_)
+}
+
+priv fn release_presentation_lock(cwd:str,lock:str) -> bool needs { std.sys.Process,std.sys.Stdio } {
+    output(cwd,"rmdir",[lock.clone()]) is .Some(_)
+}
 
 priv fn power_source(consumer:str) -> str needs { std.sys.Process,std.sys.Stdio } {
     let raw = output(consumer,"/usr/bin/pmset",["-g","batt"]) ?? ""
@@ -69,6 +93,8 @@ priv fn device_rows(v:std.json.Value) -> bool {
     if !yes(v,"ok") || !yes(v,"parity") || !yes(v,"complete") || rows.len() != 6 { return false }
     let game = rakt.host.string(rows.at(0) ?? .Null,"gameplay")
     if game.len() != 64 { return false }
+    let period_30 = rakt.timing.display_period_us(30) ?? return false
+    let period_60 = rakt.timing.display_period_us(60) ?? return false
     let pass30 = true
     let pass60 = true
     for i in 0u64..6 {
@@ -82,7 +108,8 @@ priv fn device_rows(v:std.json.Value) -> bool {
         let missed_60 = obj(r,"missed_60").as_u64() ?? return false
         if missed_30 > missed_60 || missed_60 >= n ||
            obj(r,"skipped").as_u64() != .Some(0) || obj(r,"missing_gpu").as_u64() != .Some(0) { return false }
-        if rakt.host.number(row,"order") != i || yes(row,"queued") != queued ||
+        if rakt.host.number(row,"order") != i || obj(row,"queued").as_bool() != .Some(queued) ||
+           obj(row,"cache").as_str() != .Some(SURVEY_CACHE[i]) ||
            rakt.host.string(row,"gameplay") != game || num(row,"hits") == 0 ||
            !yes(r,"complete") || num(r,"frames") != n || num(r,"focused") != n ||
            num(r,"peak_rss_bytes") == 0 || num(r,"first_display_us") == 0 ||
@@ -90,28 +117,29 @@ priv fn device_rows(v:std.json.Value) -> bool {
            num(timing,"count") != n-1 || p == 0 || num(timing,"p50_us") > p ||
            num(timing,"p99_us") < p || num(timing,"peak_us") < num(timing,"p99_us") ||
            (i == 5 && num(r,"span_us") < 299000000) { return false }
-        if queued && p > 33333 { pass30 = false }
-        if queued && p > 16666 { pass60 = false }
+        if queued && p > period_30 { pass30 = false }
+        if queued && p > period_60 { pass60 = false }
     }
-    yes(v,"target_30") == pass30 && yes(v,"stretch_60") == pass60
+    obj(v,"target_30").as_bool() == .Some(pass30) && obj(v,"stretch_60").as_bool() == .Some(pass60)
 }
 
 /// Verify the recorded attempts after the trial has finished. Recompute the
 /// verdict with the same clock origin the standalone app used.
 priv fn device_attempts_match(raw:std.json.Value,summary:std.json.Value) -> bool {
     let begin = obj(raw,"begin_us").as_u64() ?? return false
+    let rss = obj(raw,"peak_rss_bytes").as_u64() ?? return false
     let expected = std.json.decode<rakt.trials.ResultSet>(summary.encode()) ?? return false
     let attempts = obj(raw,"observations")
     if attempts.len() != expected.frames { return false }
     let rows = std.json.decode<Vec<rakt.trials.Observation>>(attempts.encode()) ?? return false
     // The Prism camera, collision ray and landmark use this zero-based tick.
     for i in 0..rows.len() { if rows[i].stamp.tick != i { return false } }
-    let actual = rakt.trials.analyze(rows.view_of(),begin,expected.peak_rss_bytes) ?? return false
+    let actual = rakt.trials.analyze(rows.view_of(),begin,.Some(rss)) ?? return false
     actual.summary.complete && std.json.encode(actual.summary) == std.json.encode(expected) &&
         std.json.encode(actual.timeline) == obj(raw,"display").encode()
 }
 
-/// Verify the collision sequence archived with the timing of this pass.
+/// Verify the authored crystal collision sequence archived with this pass.
 priv fn device_gameplay_match(points:std.json.Value,frames:u64,row:std.json.Value) -> bool {
     if frames < 600 || points.len() != frames { return false }
     let lap = Vec.with_capacity<bool>(600)
@@ -121,6 +149,10 @@ priv fn device_gameplay_match(points:std.json.Value,frames:u64,row:std.json.Valu
         let point = points.at(i) ?? return false
         let hit = obj(point,"collision").as_bool() ?? return false
         if i < 600 {
+            // The fixed ray crosses the crystal along Z at its center height.
+            // Its X coordinate alone determines whether it hits the box.
+            let x = 1.5*std.f64.sin(i.to_f64()*0.010471975512)
+            if hit != (std.f64.abs(x) <= 0.72) { return false }
             lap.push(hit)
             if hit { hits += 1 }
             digest.update(if hit { "1" } else { "0" })
@@ -130,19 +162,86 @@ priv fn device_gameplay_match(points:std.json.Value,frames:u64,row:std.json.Valu
         rakt.host.string(row,"gameplay") == std.enc.hex_32(digest.finish())
 }
 
+priv fn device_projection_value(point:std.json.Value,key:str,expected:f64) -> bool {
+    let value = obj(point,key).as_f64() ?? return false
+    std.f64.abs(value-expected) <= 0.000001
+}
+
+/// Match the authored Prism orbit in examples/consumer/prism/art.blood.
+priv fn device_route_camera(tick:u64) -> rakt.spatial.Camera {
+    let angle = (tick%600).to_f64()/600.0*6.28318530718
+    let yaw = -0.74+angle
+    let pitch = -0.48+0.18*std.f64.sin(angle)
+    let d = 13.0*std.f64.cos(pitch)
+    .{eye:rakt.spatial.v(-d*std.f64.sin(yaw),0.12-13.0*std.f64.sin(pitch),-d*std.f64.cos(yaw)),
+        yaw:yaw,pitch:pitch,focal_px:255.0}
+}
+
+priv fn device_camera_match(camera:rakt.spatial.Camera,tick:u64) -> bool {
+    let expected = device_route_camera(tick)
+    let differences:[f64;5] = [camera.eye.x-expected.eye.x,camera.eye.y-expected.eye.y,
+        camera.eye.z-expected.eye.z,camera.yaw-expected.yaw,camera.pitch-expected.pitch]
+    for delta in differences {
+        if !(std.f64.abs(delta) <= 0.000001) { return false }
+    }
+    camera.near_m == expected.near_m
+}
+
+/// Reproject the fixed Prism crystal from the archived 720p camera at each attempt.
+/// These projection coordinates apply to clipped, offscreen and occluded points.
+priv fn device_landmarks_match(points:std.json.Value,frames:u64,authored_orbit:bool) -> bool {
+    if points.len() != frames { return false }
+    let previous_x = 0.0
+    let previous_y = 0.0
+    for i in 0..frames {
+        let point = points.at(i) ?? return false
+        let texture = point.get("texture_first") ?? return false
+        if obj(point,"object").as_u64() != .Some(4) || obj(point,"tier").as_u64() != .Some(0) ||
+           !texture.is_null() || obj(point,"motion_valid").as_bool() != .Some(i != 0) { return false }
+        let camera = std.json.decode<rakt.spatial.Camera>(obj(point,"pose").encode()) ?? return false
+        if authored_orbit && !device_camera_match(camera,i) { return false }
+        let projection = rakt.spatial.projection(camera,1280,720)
+        if camera.focal_px != 255.0 || !rakt.spatial.projection_valid(projection) { return false }
+        let center = rakt.spatial.projected_space(projection,rakt.spatial.v(0.0,2.75,0.0))
+        if !(center.z > 0.0) { return false }
+        let focal = camera.focal_px*rakt.spatial.pixel_scale(projection)
+        let scale = focal/center.z
+        let x = center.x*scale
+        let y = center.y*scale
+        let dx = if i == 0 { 0.0 } else { x-previous_x }
+        let dy = if i == 0 { 0.0 } else { y-previous_y }
+        if !device_projection_value(point,"depth_m",center.z) ||
+           !device_projection_value(point,"projected_px",2.36*focal/center.z) ||
+           !device_projection_value(point,"motion_x",dx) ||
+           !device_projection_value(point,"motion_y",dy) { return false }
+        previous_x = x
+        previous_y = y
+    }
+    true
+}
+
 priv fn device_saved_pass_match(raw:std.json.Value,row:std.json.Value) -> bool {
+    let order = obj(row,"order").as_u64() ?? return false
+    let queued = obj(row,"queued").as_bool() ?? return false
+    let cache = obj(row,"cache").as_str() ?? return false
+    if obj(raw,"order").as_u64() != .Some(order) ||
+       obj(raw,"queued").as_bool() != .Some(queued) ||
+       obj(raw,"cache").as_str() != .Some(cache) { return false }
     let summary = obj(row,"result")
-    device_gameplay_match(obj(raw,"landmarks"),num(summary,"frames"),row) &&
+    let points = obj(raw,"landmarks")
+    let frames = num(summary,"frames")
+    device_gameplay_match(points,frames,row) && device_landmarks_match(points,frames,true) &&
         device_attempts_match(raw,summary)
 }
 
 priv fn device_attempts_path(dir:str,runs:std.json.Value) -> bool needs { std.sys.Fs } {
     for i in 0u64..6 {
-        let raw = std.sys.Fs.read_text("$dir/pass-$i.json") ?? return false
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("$dir/pass-$i.json",SURVEY_PASS_LIMIT) ?? return false
         let row = runs.at(i) ?? return false
         let digest = rakt.host.string(row,"pass_digest")
-        if digest.len() != 64 || std.enc.hex_32(std.hash.blake3(raw)) != digest { return false }
-        if !device_saved_pass_match(parse(raw),row) { return false }
+        if digest.len() != 64 || std.enc.hex_32(std.hash.blake3(raw.view_of())) != digest { return false }
+        let record = std.bytes.to_str(raw.view_of()) ?? return false
+        if !device_saved_pass_match(parse(record),row) { return false }
     }
     true
 }
@@ -150,17 +249,31 @@ priv fn device_attempts_path(dir:str,runs:std.json.Value) -> bool needs { std.sy
 priv fn device_archive_matches(dir:str,profile:std.json.Value) -> bool needs { std.sys.Fs } {
     let poses = obj(profile,"pose_pngs")
     if poses.len() != 12 { return false }
+    let seen:Vec<str> = []
     for i in 0u64..12 {
         let hash = (poses.at(i) ?? .Null).as_str() ?? return false
         if hash.len() != 64 { return false }
-        let image = std.sys.Fs.read_regular_bounded_nofollow("$dir/pose-$i.png",SURVEY_PNG_LIMIT) ?? return false
-        if std.enc.hex_32(std.hash.blake3(image.view_of())) != hash { return false }
+        let png = std.sys.Fs.read_regular_bounded_nofollow("$dir/pose-$i.png",SURVEY_PNG_LIMIT) ?? return false
+        if std.enc.hex_32(std.hash.blake3(png.view_of())) != hash { return false }
+        let image = rakt.assets.png_pixels(png.view_of(),1280) ?? return false
+        if image.width != 1280 || image.height != 720 { return false }
+        let view = std.enc.hex_32(std.hash.blake3(image.rgba.view_of()))
+        if seen.contains(view) { return false }
+        seen.push(move view)
     }
     device_attempts_path(dir,obj(profile,"runs"))
 }
 
+priv fn presentation_finished(result:std.json.Value) -> bool {
+    // Journey emits a completed profile or an explicit error after closing its window.
+    let ok = obj(result,"ok").as_bool() ?? return false
+    let error = rakt.host.string(result,"error")
+    if error == "in_progress" { return false }
+    obj(result,"complete").as_bool() is .Some(_) || (!ok && !error.is_empty())
+}
+
 priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Fs } {
-    let title = "M5 sustained presentation"
+    let title = AIR_PROFILE_TITLE
     if !r.sustained {
         report(mut r,title,"skip","Opt in with --sustain on a 16 GB M5 MacBook Air","null")
         return
@@ -183,13 +296,17 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
         report(mut r,title,"fail","Could not verify the operating system","null")
         return
     }
-    if !package_app(consumer,"Journey","prism","prism.main","prism/Info.plist","prism/prism.metal") {
-        report(mut r,title,"fail","Could not build the survey","null")
+    let lock = air_profile_lock(".") ?? {
+        report(mut r,title,"fail","Could not locate the shared presentation lock","null")
         return
     }
-    let lock = "out/benchmarks/presentation.lock"
-    if output(".","mkdir",[lock.clone()]) is .None {
-        report(mut r,title,"fail","Another presentation trial holds the lock","null")
+    if !acquire_presentation_lock(".",lock) {
+        report(mut r,title,"fail","Could not acquire the shared presentation lock","null")
+        return
+    }
+    if !package_app(consumer,"Journey","prism","prism.main","prism/Info.plist","prism/prism.metal") {
+        let released = release_presentation_lock(".",lock)
+        report(mut r,title,"fail",if released { "Could not build the survey" } else { "Could not build the survey or release its lock" },"null")
         return
     }
     let manifest = TrialManifest {revision:r.revision.clone(),compiler:r.compiler.clone(),
@@ -198,7 +315,17 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
     let result = launch(r.desktop,consumer,"Journey","sustained","run","prism-results/survey.json")
     manifest.power_end = power_source(consumer)
     manifest.thermal_end = output(consumer,"/usr/bin/pmset",["-g","therm"])
-    let released = output(".","rmdir",[lock.clone()]) is .Some(_)
+    finish_air_profile(mut r,consumer,lock,manifest,result)
+}
+
+priv fn finish_air_profile(mut r:Run,consumer:str,lock:str,manifest:TrialManifest,result:std.json.Value)
+    needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let title = AIR_PROFILE_TITLE
+    if !presentation_finished(result) {
+        report(mut r,title,"fail","No terminal Journey receipt. After Journey and the runner exit, remove the retained lock manually.","null")
+        return
+    }
+    let released = release_presentation_lock(".",lock)
     let meta = std.json.encode(manifest)
     std.sys.Fs.write_atomic("${r.dir}/manifest.json",meta) ?? {
         report(mut r,title,"fail","Cannot preserve the device manifest",meta)
@@ -222,6 +349,69 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
         "Queued warm and sustained 60 Hz gate",result.encode())
 }
 
+test "sustained profile shares its lock between checkouts" {
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.SystemStdio } {
+        let dir = output(".","mktemp",["-d"]) ?? { assert false; return }
+        defer { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+        let first = "$dir/checkout-a"
+        let second = "$dir/checkout-b"
+        std.sys.Fs.make_dir_all("$first/out/benchmarks") ?? { assert false; return }
+        std.sys.Fs.make_dir_all("$second/out/benchmarks") ?? { assert false; return }
+        let lock = presentation_lock_path(dir) ?? { assert false; return }
+        assert presentation_lock_path("$dir/") == .Some(lock.clone())
+        assert presentation_lock_path("out/benchmarks") is .None
+        let platform = output(first,"uname",["-s"]) ?? { assert false; return }
+        if platform == "Darwin" {
+            let found = air_profile_lock(first)
+            assert found is .Some(_)
+            assert found == air_profile_lock(second)
+        }
+        let acquired = acquire_presentation_lock(first,lock)
+        let competing = acquire_presentation_lock(second,lock)
+        let released = release_presentation_lock(first,lock)
+        let retried = acquire_presentation_lock(second,lock)
+        assert "$acquired,$competing,$released,$retried" == "true,false,true,true"
+        assert release_presentation_lock(second,lock)
+    }
+}
+
+test "sustained profile retains its lock without terminal receipt" {
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.SystemStdio } {
+        let dir = output(".","mktemp",["-d"]) ?? { assert false; return }
+        defer { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+        let first = "$dir/checkout-a"
+        let second = "$dir/checkout-b"
+        let retained = "$first/prism-results/survey"
+        let published = "$dir/published"
+        std.sys.Fs.make_dir_all(retained) ?? { assert false; return }
+        std.sys.Fs.make_dir_all(second) ?? { assert false; return }
+        std.sys.Fs.make_dir_all(published) ?? { assert false; return }
+        std.sys.Fs.write_atomic("$retained/partial.json","{}") ?? { assert false; return }
+        let lock = presentation_lock_path(dir) ?? { assert false; return }
+        let r = Run {dir:published.clone(),src:first.clone(),revision:"fixture",platform:"portable",compiler:"0.0.19",
+            metal:false,desktop:false,sustained:true}
+        let manifest = TrialManifest {revision:"fixture",compiler:"0.0.19",power_start:"ac",power_end:"ac",
+            model:"fixture",processor:"fixture",ram_bytes:"0",os:"portable",thermal_start:.None}
+        let acquired = acquire_presentation_lock(first,lock)
+        for result in [parse("null"),parse("{}"),parse(r#"{"ok":false}"#),parse(r#"{"ok":false,"error":"in_progress"}"#)] {
+            finish_air_profile(mut r,first,lock,manifest,result)
+        }
+        let competing = acquire_presentation_lock(second,lock)
+        let wrote_manifest = std.sys.Fs.exists("$published/manifest.json") ?? true
+        let wrote_survey = std.sys.Fs.exists("$published/survey") ?? true
+        std.sys.Stdio.eprintln("acquired=$acquired competing=$competing manifest=$wrote_manifest survey=$wrote_survey")
+        assert acquired && !competing && !wrote_manifest && !wrote_survey
+        assert r.failed == 4 && r.passed == 0
+        assert r.records.contains("No terminal Journey receipt")
+
+        finish_air_profile(mut r,first,lock,manifest,parse(r#"{"ok":false,"error":"closed"}"#))
+        let terminal_retry = acquire_presentation_lock(second,lock)
+        std.sys.Stdio.eprintln("terminal_failure_retry=$terminal_retry")
+        assert terminal_retry && r.failed == 5 && r.passed == 0
+        assert release_presentation_lock(second,lock)
+    }
+}
+
 test "a smoke test cannot substitute for measured paired trials" {
     assert !device_rows(parse(r#"{"ok":true,"parity":true,"complete":true,"target_30":true,"runs":[]}"#))
 }
@@ -232,12 +422,72 @@ test "sustained profile refuses missing deadline counters" {
         let n:u64 = if i == 5 { 18001 } else { 600 }
         let queued = i == 2 || i == 3 || i == 5
         if i > 0 { rows.push(",") }
-        rows.push("{\"order\":$i,\"queued\":$queued,\"gameplay\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"hits\":320,\"result\":{\"complete\":true,\"frames\":$n,\"focused\":$n,\"peak_rss_bytes\":1024,\"first_display_us\":50,\"missed_30\":0,\"missed_60\":0,\"skipped\":0,\"missing_gpu\":0,\"input\":{\"count\":$n},\"gpu\":{\"count\":$n},\"interval\":{\"count\":${n-1},\"p50_us\":16600,\"p95_us\":16600,\"p99_us\":16600,\"peak_us\":16600},\"span_us\":300000000}}")
+        rows.push("{\"order\":$i,\"queued\":$queued,\"cache\":\"${SURVEY_CACHE[i]}\",\"gameplay\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"hits\":320,\"result\":{\"complete\":true,\"frames\":$n,\"focused\":$n,\"peak_rss_bytes\":1024,\"first_display_us\":50,\"missed_30\":0,\"missed_60\":0,\"skipped\":0,\"missing_gpu\":0,\"input\":{\"count\":$n},\"gpu\":{\"count\":$n},\"interval\":{\"count\":${n-1},\"p50_us\":16600,\"p95_us\":16600,\"p99_us\":16600,\"peak_us\":16600},\"span_us\":300000000}}")
     }
     let raw = "{\"ok\":true,\"parity\":true,\"complete\":true,\"target_30\":true,\"stretch_60\":true,\"runs\":[$rows]}"
     assert device_rows(parse(raw)) == true
     assert device_rows(parse(raw.replace("\"missed_30\":0,",""))) == false
     assert device_rows(parse(raw.replace("\"missed_60\":0,",""))) == false
+}
+
+priv fn exact_cadence_fixture(period:u64) -> Option<(str,rakt.trials.ResultSet)> {
+    let visits:Vec<str> = []
+    let sustained:Option<rakt.trials.ResultSet> = .None
+    for i in 0u64..6 {
+        let count:u64 = if i == 5 { 18001 } else { 600 }
+        let queued = i == 2 || i == 3 || i == 5
+        let attempts = Vec.with_capacity<rakt.trials.Observation>(count)
+        for n in 0..count {
+            let now = 1000+n*period
+            attempts.push(.{stamp:.{frame:n+1,tick:n,input_us:.Some(now-500),presented_us:.Some(now),cut:n == 0},
+                focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
+        }
+        let run = rakt.trials.analyze(attempts.view_of(),100,.Some(1024)) ?? return .None
+        if i == 5 { sustained = .Some(run.summary) }
+        let summary = std.json.encode(run.summary)
+        visits.push("{\"order\":$i,\"queued\":$queued,\"cache\":\"${SURVEY_CACHE[i]}\",\"gameplay\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"hits\":1,\"result\":$summary}")
+    }
+    let summary = sustained ?? return .None
+    let rows = std.text.join(visits,",")
+    let profile = "{\"ok\":true,\"parity\":true,\"complete\":true,\"target_30\":${summary.target_30},\"stretch_60\":${summary.stretch_60},\"runs\":[$rows]}"
+    .Some((profile,summary))
+}
+
+test "sustained profile requires recorded cache and scheduling modes" {
+    provide { std.sys.SystemStdio } {
+        let .Some((profile,_)) = exact_cadence_fixture(16667) else { assert false; return }
+        let good = device_rows(parse(profile))
+        let stale = device_rows(parse(profile.replace("\"cache\":\"first_process\"","\"cache\":\"warm\"")))
+        let missing = device_rows(parse(profile.replace("\"cache\":\"sustained\",","")))
+        let implicit_sync = device_rows(parse(profile.replace("\"queued\":false,","")))
+        let null_mode = device_rows(parse(profile.replace("\"queued\":false","\"queued\":null")))
+        std.sys.Stdio.eprintln("{\"complete\":$good,\"warm_instead_of_first\":$stale,\"missing_sustained_cache\":$missing,\"missing_sync_mode\":$implicit_sync,\"null_sync_mode\":$null_mode}")
+        assert good && !stale && !missing && !implicit_sync && !null_mode
+    }
+}
+
+test "sustained profile checks rounded presentation deadlines consistently" {
+    provide { std.sys.SystemStdio } {
+        let valid = true
+        for fixture in [(16667u64,true,true),(16668,true,false),(33334,true,false),(33335,false,false)] {
+            let (period,target,stretch) = fixture
+            let .Some((profile,summary)) = exact_cadence_fixture(period) else { assert false; return }
+            let verdict = device_rows(parse(profile))
+            let flags = "\"target_30\":$target,\"stretch_60\":$stretch,\"runs\":"
+            let wrong_target = "\"target_30\":${!target},\"stretch_60\":$stretch,\"runs\":"
+            let wrong_stretch = "\"target_30\":$target,\"stretch_60\":${!stretch},\"runs\":"
+            let missing_target = "\"stretch_60\":$stretch,\"runs\":"
+            let null_stretch = "\"target_30\":$target,\"stretch_60\":null,\"runs\":"
+            let stale30 = device_rows(parse(profile.replace(flags,wrong_target)))
+            let stale60 = device_rows(parse(profile.replace(flags,wrong_stretch)))
+            let missing30 = device_rows(parse(profile.replace(flags,missing_target)))
+            let null60 = device_rows(parse(profile.replace(flags,null_stretch)))
+            std.sys.Stdio.eprintln("{\"p95_us\":${summary.interval.p95_us},\"producer_30\":${summary.target_30},\"producer_60\":${summary.stretch_60},\"accepted\":$verdict,\"stale_target_accepted\":$stale30,\"stale_stretch_accepted\":$stale60,\"missing_target_accepted\":$missing30,\"null_stretch_accepted\":$null60}")
+            valid = valid && summary.interval.p95_us == period && summary.target_30 == target &&
+                summary.stretch_60 == stretch && verdict && !stale30 && !stale60 && !missing30 && !null60
+        }
+        assert valid
+    }
 }
 
 test "sustained profile ties its summary to recorded frame attempts" {
@@ -252,21 +502,44 @@ test "sustained profile ties its summary to recorded frame attempts" {
     let summary = std.json.encode(trial.summary)
     let timeline = std.json.encode(trial.timeline)
     let before = std.json.encode(rows)
-    let log = "{\"observations\":$before,\"display\":$timeline,\"begin_us\":100}"
+    let log = "{\"observations\":$before,\"display\":$timeline,\"begin_us\":100,\"peak_rss_bytes\":1024}"
     assert device_attempts_match(parse(log),parse(summary))
+    assert !device_attempts_match(parse(log.replace(",\"peak_rss_bytes\":1024","")),parse(summary))
+    assert !device_attempts_match(parse(log.replace("\"peak_rss_bytes\":1024","\"peak_rss_bytes\":null")),parse(summary))
+    assert !device_attempts_match(parse(log.replace("\"peak_rss_bytes\":1024","\"peak_rss_bytes\":0")),parse(summary))
     let wrong_count = summary.replace("\"missed_30\":1,","\"missed_30\":0,")
     assert !device_attempts_match(parse(log),parse(wrong_count))
     assert !device_attempts_match(parse(log.replace("\"begin_us\":100","\"begin_us\":101")),parse(summary))
     rows[2].stamp.presented_us = .None
     let lost = std.json.encode(rows)
-    assert !device_attempts_match(parse("{\"observations\":$lost,\"display\":$timeline,\"begin_us\":100}"),parse(summary))
-    assert !device_attempts_match(parse("{\"observations\":$before,\"display\":[],\"begin_us\":100}"),parse(summary))
+    assert !device_attempts_match(parse("{\"observations\":$lost,\"display\":$timeline,\"begin_us\":100,\"peak_rss_bytes\":1024}"),parse(summary))
+    assert !device_attempts_match(parse("{\"observations\":$before,\"display\":[],\"begin_us\":100,\"peak_rss_bytes\":1024}"),parse(summary))
+}
+
+priv fn saved_projection(tick:u64) -> rakt.spatial.Point {
+    let projection = rakt.spatial.projection(device_route_camera(tick),1280,720)
+    let point = rakt.spatial.projected_space(projection,rakt.spatial.v(0.0,2.75,0.0))
+    let scale = 255.0*rakt.spatial.pixel_scale(projection)/point.z
+    rakt.spatial.v(point.x*scale,point.y*scale,point.z)
+}
+
+priv fn saved_landmark(i:u64,hit:bool,camera_offset:u64) -> str {
+    let tick = i+camera_offset
+    let camera = device_route_camera(tick)
+    let now = saved_projection(tick)
+    let previous = if i == 0 { now } else { saved_projection(tick-1) }
+    let size = 2.36*1020.0/now.z
+    "{\"pose\":${std.json.encode(camera)},\"object\":4,\"depth_m\":${std.json.encode(now.z)},\"projected_px\":${std.json.encode(size)},\"tier\":0,\"texture_first\":null,\"motion_x\":${std.json.encode(now.x-previous.x)},\"motion_y\":${std.json.encode(now.y-previous.y)},\"motion_valid\":${i != 0},\"collision\":$hit}"
 }
 
 priv fn saved_gameplay_fixture() -> Option<(Vec<str>,u64,str)> {
+    saved_gameplay_fixture_for_route(0.72,0)
+}
+
+priv fn saved_gameplay_fixture_for_route(half_width:f64,camera_offset:u64) -> Option<(Vec<str>,u64,str)> {
     // Match the crystal and ray of the standalone Prism trial.
     let world = rakt.physics.World {}
-    if !rakt.physics.insert(mut world,[.{id:4,center:.{x:0.0,y:2.75,z:0.0},half:.{x:0.72,y:1.18,z:0.72}}]) { return .None }
+    if !rakt.physics.insert(mut world,[.{id:4,center:.{x:0.0,y:2.75,z:0.0},half:.{x:half_width,y:1.18,z:0.72}}]) { return .None }
     let landmarks:Vec<str> = []
     let digest = std.hash.Blake3.new()
     let count:u64 = 0
@@ -278,7 +551,7 @@ priv fn saved_gameplay_fixture() -> Option<(Vec<str>,u64,str)> {
             if hit { count += 1 }
             digest.update(if hit { "1" } else { "0" })
         }
-        landmarks.push("{\"collision\":$hit}")
+        landmarks.push(saved_landmark(i,hit,camera_offset))
     }
     .Some((move landmarks,count,std.enc.hex_32(digest.finish())))
 }
@@ -299,11 +572,11 @@ priv fn saved_tick_fixture(landmarks:Vec<str>,count:u64,gameplay:str,first_lap_o
     let trial = rakt.trials.analyze(attempts.view_of(),100,.Some(1024)) ?? return .None
     let summary = std.json.encode(authored.summary)
     if std.json.encode(trial.summary) != summary { return .None }
-    let published = parse("{\"hits\":$count,\"gameplay\":\"$gameplay\",\"result\":$summary}")
+    let published = parse("{\"order\":0,\"queued\":false,\"cache\":\"first_process\",\"hits\":$count,\"gameplay\":\"$gameplay\",\"result\":$summary}")
     let flags = std.text.join(landmarks,",")
     let display = std.json.encode(trial.timeline)
     let observations = std.json.encode(attempts)
-    let raw = parse("{\"observations\":$observations,\"display\":$display,\"landmarks\":[$flags],\"begin_us\":100}")
+    let raw = parse("{\"order\":0,\"queued\":false,\"cache\":\"first_process\",\"observations\":$observations,\"display\":$display,\"landmarks\":[$flags],\"begin_us\":100,\"peak_rss_bytes\":1024}")
     .Some(device_saved_pass_match(raw,published))
 }
 
@@ -322,6 +595,35 @@ test "sustained gameplay matches the saved collision sequence" {
     assert !device_gameplay_match(parse("[${std.text.join(landmarks,",")}]"),601,row)
 }
 
+test "sustained profile refuses a self-consistent wrong crystal route" {
+    provide { std.sys.SystemStdio } {
+        let .Some((authored,authored_hits,authored_hash)) = saved_gameplay_fixture() else { assert false; return }
+        let .Some((wrong,wrong_hits,wrong_hash)) = saved_gameplay_fixture_for_route(0.60,0) else { assert false; return }
+        let authored_ok = saved_tick_fixture(authored,authored_hits,authored_hash,0,0) ?? { assert false; return }
+        let wrong_ok = saved_tick_fixture(wrong,wrong_hits,wrong_hash,0,0) ?? { assert false; return }
+        std.sys.Stdio.eprintln("{\"authored_hits\":$authored_hits,\"authored_accepted\":$authored_ok,\"wrong_hits\":$wrong_hits,\"wrong_accepted\":$wrong_ok}")
+        assert authored_hits == 190 && wrong_hits == 158 && authored_hash != wrong_hash
+        assert authored_ok && !wrong_ok
+    }
+}
+
+test "sustained profile refuses a phase-shifted camera orbit" {
+    provide { std.sys.SystemStdio } {
+        let .Some((authored,count,gameplay)) = saved_gameplay_fixture() else { assert false; return }
+        let .Some((shifted,shifted_count,shifted_gameplay)) = saved_gameplay_fixture_for_route(0.72,1) else {
+            assert false
+            return
+        }
+        let shifted_points = parse("[${std.text.join(shifted,",")}]")
+        let projection_agrees = device_landmarks_match(shifted_points,601,false)
+        let authored_ok = saved_tick_fixture(authored,count,gameplay,0,0) ?? { assert false; return }
+        let shifted_ok = saved_tick_fixture(shifted,shifted_count,shifted_gameplay,0,0) ?? { assert false; return }
+        std.sys.Stdio.eprintln("{\"attempts\":601,\"authored_accepted\":$authored_ok,\"shifted_projection_agrees\":$projection_agrees,\"shifted_accepted\":$shifted_ok,\"collision_hits\":$count}")
+        assert count == shifted_count && gameplay == shifted_gameplay
+        assert authored_ok && projection_agrees && !shifted_ok
+    }
+}
+
 test "sustained profile refuses attempt ticks shifted by a lap" {
     let .Some((landmarks,count,gameplay)) = saved_gameplay_fixture() else { assert false; return }
     assert saved_tick_fixture(landmarks,count,gameplay,600,600) == .Some(false)
@@ -330,6 +632,15 @@ test "sustained profile refuses attempt ticks shifted by a lap" {
 test "sustained profile refuses a skipped tick at the lap boundary" {
     let .Some((landmarks,count,gameplay)) = saved_gameplay_fixture() else { assert false; return }
     assert saved_tick_fixture(landmarks,count,gameplay,0,1) == .Some(false)
+}
+
+test "sustained profile accepts a near-clipped projection" {
+    let camera = rakt.spatial.Camera {eye:.{x:0.0,y:2.75,z:-0.04},focal_px:255.0}
+    let pose = std.json.encode(camera)
+    let point = "{\"pose\":$pose,\"object\":4,\"depth_m\":0.04,\"projected_px\":60180.0,\"tier\":0,\"texture_first\":null,\"motion_x\":0.0,\"motion_y\":0.0,\"motion_valid\":false}"
+    assert device_landmarks_match(parse("[$point]"),1,false)
+    let wrong = point.replace("\"object\":4","\"object\":5")
+    assert !device_landmarks_match(parse("[$wrong]"),1,false)
 }
 
 test "sustained profile requires archived passes and parity PNGs to match the capture" {
@@ -347,15 +658,15 @@ test "sustained profile requires archived passes and parity PNGs to match the ca
                 let time = 1000+i*16667
                 attempts.push(.{stamp:.{frame:i+1,tick:i,input_us:.Some(time-500),presented_us:.Some(time),cut:i == 0},
                     focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
-                let point = landmarks[i%600]
-                collision.push(if pass == 5 && i == 602 { point.replace("}",",\"depth_m\":17.5}") } else { point.clone() })
+                let pose = if i > 0 && i%600 == 0 { 600u64 } else { i%600 }
+                collision.push(landmarks[pose].clone())
             }
             let trial = rakt.trials.analyze(attempts.view_of(),100,.Some(1024)) ?? { assert false; return }
             let queued = pass == 2 || pass == 3 || pass == 5
             let flags = std.text.join(collision,",")
-            let raw = "{\"observations\":${std.json.encode(attempts)},\"display\":${std.json.encode(trial.timeline)},\"landmarks\":[$flags],\"begin_us\":100}"
+            let raw = "{\"order\":$pass,\"queued\":$queued,\"cache\":\"${SURVEY_CACHE[pass]}\",\"observations\":${std.json.encode(attempts)},\"display\":${std.json.encode(trial.timeline)},\"landmarks\":[$flags],\"begin_us\":100,\"peak_rss_bytes\":1024}"
             let receipt = std.enc.hex_32(std.hash.blake3(raw))
-            rows.push("{\"order\":$pass,\"queued\":$queued,\"hits\":$count,\"gameplay\":\"$gameplay\",\"pass_digest\":\"$receipt\",\"result\":${std.json.encode(trial.summary)}}")
+            rows.push("{\"order\":$pass,\"queued\":$queued,\"cache\":\"${SURVEY_CACHE[pass]}\",\"hits\":$count,\"gameplay\":\"$gameplay\",\"pass_digest\":\"$receipt\",\"result\":${std.json.encode(trial.summary)}}")
             std.sys.Fs.write_atomic("$dir/pass-$pass.json",raw) ?? { assert false; return }
         }
         let names = ["cells-autumn","cells-winter","contact-and-reflections","courier-delayed","decals","digging",
@@ -366,31 +677,117 @@ test "sustained profile requires archived passes and parity PNGs to match the ca
             hashes.push(std.enc.hex_32(std.hash.blake3(image.view_of())))
             std.sys.Fs.write_atomic("$dir/pose-$i.png",image.view_of()) ?? { assert false; return }
         }
-        let profile = parse("{\"ok\":true,\"parity\":true,\"complete\":true,\"target_30\":true,\"stretch_60\":false,\"runs\":[${std.text.join(rows,",")}],\"pose_pngs\":${std.json.encode(hashes)}}")
+        let profile = parse("{\"ok\":true,\"parity\":true,\"complete\":true,\"target_30\":true,\"stretch_60\":true,\"runs\":[${std.text.join(rows,",")}],\"pose_pngs\":${std.json.encode(hashes)}}")
         assert device_rows(profile)
         let good = device_archive_matches(dir,profile)
+        let original_profile = profile.encode()
+        let altered_profile = original_profile.replace("\"peak_rss_bytes\":1024","\"peak_rss_bytes\":2048")
+        assert altered_profile != original_profile
+        let changed_rss = parse(altered_profile)
+        let altered_rss_accepted = device_rows(changed_rss) && device_attempts_path(dir,obj(changed_rss,"runs"))
+        std.sys.Stdio.eprintln("{\"intact\":$good,\"changed_summary_rss_accepted\":$altered_rss_accepted}")
+        assert !altered_rss_accepted
+        let sync_path = "$dir/pass-1.json"
+        let queued_path = "$dir/pass-2.json"
+        let sync = std.sys.Fs.read_text(sync_path) ?? { assert false; return }
+        let queued = std.sys.Fs.read_text(queued_path) ?? { assert false; return }
+        let sync_hash = std.enc.hex_32(std.hash.blake3(sync))
+        let queued_hash = std.enc.hex_32(std.hash.blake3(queued))
+        let swapped = parse(profile.encode().replace(sync_hash,"replace-sync-hash").replace(queued_hash,sync_hash).replace("replace-sync-hash",queued_hash))
+        std.sys.Fs.write_atomic(sync_path,queued) ?? { assert false; return }
+        std.sys.Fs.write_atomic(queued_path,sync) ?? { assert false; return }
+        let swapped_accepted = device_rows(swapped) && device_attempts_path(dir,obj(swapped,"runs"))
+        std.sys.Fs.write_atomic(sync_path,sync) ?? { assert false; return }
+        std.sys.Fs.write_atomic(queued_path,queued) ?? { assert false; return }
+        std.sys.Stdio.eprintln("{\"intact\":$good,\"swapped_modes_accepted\":$swapped_accepted}")
+        assert good && !swapped_accepted
         let pass = "$dir/pass-5.json"
         let authored = std.sys.Fs.read_text(pass) ?? { assert false; return }
-        let changed = authored.replace("\"depth_m\":17.5","\"depth_m\":18.5")
+        let copy_dir = output(".", "mktemp", ["-d","out/survey-pass-copy.XXXXXX"]) ?? { assert false; return }
+        defer { let _ = std.sys.Fs.remove_tree(copy_dir) ?? () }
+        std.sys.Fs.write_atomic("$copy_dir/pass-5.json",authored) ?? { assert false; return }
+        std.sys.Fs.remove(pass) ?? { assert false; return }
+        let absolute_copy = output(copy_dir,"pwd",[]) ?? { assert false; return }
+        let _ = output(".","ln",["-s","$absolute_copy/pass-5.json",pass.clone()]) ?? { assert false; return }
+        let linked_pass_accepted = device_attempts_path(dir,obj(profile,"runs"))
+        std.sys.Fs.remove(pass) ?? { assert false; return }
+        std.sys.Fs.write_atomic(pass,authored) ?? { assert false; return }
+        let restored_pass_accepted = device_attempts_path(dir,obj(profile,"runs"))
+        std.sys.Stdio.eprintln("{\"linked_pass_accepted\":$linked_pass_accepted,\"restored_pass_accepted\":$restored_pass_accepted,\"largest_fixture_pass_bytes\":${authored.len()}}")
+        assert !linked_pass_accepted && restored_pass_accepted
+        let first_depth = obj(parse(landmarks[0]),"depth_m").as_f64() ?? { assert false; return }
+        let changed = authored.replace("\"depth_m\":${std.json.encode(first_depth)}","\"depth_m\":18.5")
         assert changed != authored
         std.sys.Fs.write_atomic(pass,changed) ?? { assert false; return }
-        let changed_pass = device_archive_matches(dir,profile)
+        let changed_pass = device_attempts_path(dir,obj(profile,"runs"))
         std.sys.Fs.write_atomic(pass,authored) ?? { assert false; return }
         let incomplete = parse(profile.encode().replace("\"pass_digest\":","\"unused_digest\":"))
-        let missing_receipt = device_archive_matches(dir,incomplete)
+        let missing_receipt = device_attempts_path(dir,obj(incomplete,"runs"))
         assert "$good,$changed_pass,$missing_receipt" == "true,false,false"
-        let last = "$dir/pose-11.png"
-        let captured = std.sys.Fs.read_regular_bounded_nofollow(last,SURVEY_PNG_LIMIT) ?? { assert false; return }
-        std.sys.Fs.remove(last) ?? { assert false; return }
+        let original_digest = std.enc.hex_32(std.hash.blake3(authored))
+        assert original_profile.contains(original_digest)
+        let changed_digest = std.enc.hex_32(std.hash.blake3(changed))
+        let wrong_depth = parse(original_profile.replace(original_digest,changed_digest))
+        std.sys.Fs.write_atomic(pass,changed) ?? { assert false; return }
+        let depth_accepted = device_attempts_path(dir,obj(wrong_depth,"runs"))
+        let changed_motion = authored.replace("\"motion_x\":0.0,\"motion_y\":0.0,\"motion_valid\":false",
+            "\"motion_x\":1.0,\"motion_y\":0.0,\"motion_valid\":false")
+        assert changed_motion != authored
+        let motion_digest = std.enc.hex_32(std.hash.blake3(changed_motion))
+        let wrong_motion = parse(original_profile.replace(original_digest,motion_digest))
+        std.sys.Fs.write_atomic(pass,changed_motion) ?? { assert false; return }
+        let motion_accepted = device_attempts_path(dir,obj(wrong_motion,"runs"))
+        std.sys.Fs.write_atomic(pass,authored) ?? { assert false; return }
+        let restored = device_attempts_path(dir,obj(profile,"runs"))
+        std.sys.Stdio.eprintln("{\"intact\":$good,\"redigested_depth_accepted\":$depth_accepted,\"redigested_motion_accepted\":$motion_accepted,\"restored\":$restored}")
+        assert good && !depth_accepted && !motion_accepted && restored
+        let first = "$dir/pose-0.png"
+        let captured = std.sys.Fs.read_regular_bounded_nofollow(first,SURVEY_PNG_LIMIT) ?? { assert false; return }
+        std.sys.Fs.remove(first) ?? { assert false; return }
         let missing = device_archive_matches(dir,profile)
-        let _ = output(".","ln",["-s","../../docs/evidence/signal-night-0.png",last.clone()]) ?? { assert false; return }
+        let _ = output(".","ln",["-s","../../docs/evidence/signal-night-0.png",first.clone()]) ?? { assert false; return }
         let linked = device_archive_matches(dir,profile)
-        std.sys.Fs.remove(last) ?? { assert false; return }
-        std.sys.Fs.write_atomic(last,captured.view_of()[0..captured.len()-1]) ?? { assert false; return }
+        std.sys.Fs.remove(first) ?? { assert false; return }
+        std.sys.Fs.write_atomic(first,captured.view_of()[0..captured.len()-1]) ?? { assert false; return }
         let truncated = device_archive_matches(dir,profile)
-        let other = std.sys.Fs.read_regular_bounded_nofollow("$dir/pose-0.png",SURVEY_PNG_LIMIT) ?? { assert false; return }
-        std.sys.Fs.write_atomic(last,other.view_of()) ?? { assert false; return }
+        let other = std.sys.Fs.read_regular_bounded_nofollow("$dir/pose-1.png",SURVEY_PNG_LIMIT) ?? { assert false; return }
+        std.sys.Fs.write_atomic(first,other.view_of()) ?? { assert false; return }
         let substituted = device_archive_matches(dir,profile)
         assert "$good,$missing,$linked,$truncated,$substituted" == "true,false,false,false,false"
+        let small = std.sys.Fs.read_regular_bounded_nofollow("docs/evidence/gate-40.png",SURVEY_PNG_LIMIT) ?? { assert false; return }
+        std.sys.Fs.write_atomic(first,small.view_of()) ?? { assert false; return }
+        let small_hash = std.enc.hex_32(std.hash.blake3(small.view_of()))
+        let small_profile = parse(original_profile.replace(hashes[0],small_hash))
+        let small_accepted = device_rows(small_profile) && device_archive_matches(dir,small_profile)
+        let bad = b"not a parity image"
+        std.sys.Fs.write_atomic(first,bad) ?? { assert false; return }
+        let bad_hash = std.enc.hex_32(std.hash.blake3(bad))
+        let bad_profile = parse(original_profile.replace(hashes[0],bad_hash))
+        let bad_accepted = device_rows(bad_profile) && device_archive_matches(dir,bad_profile)
+        std.sys.Stdio.eprintln("{\"intact\":$good,\"320x180_accepted\":$small_accepted,\"non_png_accepted\":$bad_accepted}")
+        assert !small_accepted && !bad_accepted
+
+        // Re-encode the third view with RGB filter zero to make different PNG bytes.
+        std.sys.Fs.write_atomic(first,captured.view_of()) ?? { assert false; return }
+        let source = std.sys.Fs.read_regular_bounded_nofollow("$dir/pose-2.png",SURVEY_PNG_LIMIT) ?? { assert false; return }
+        let picture = rakt.assets.png_pixels(source.view_of(),1280) ?? { assert false; return }
+        let scans = std.bytes.Bytes.with_capacity(picture.height*(1+picture.width*3))
+        for y in 0..picture.height {
+            scans.push_byte(0)
+            for x in 0..picture.width {
+                let i = (y*picture.width+x)*4
+                scans.push_bytes(picture.rgba.view_of()[i..i+3])
+            }
+        }
+        let encoded = rakt.pixels.png_rgb(picture.width.to_u32(),picture.height.to_u32(),scans.view_of())
+        let decoded = rakt.assets.png_pixels(encoded.view_of(),1280) ?? { assert false; return }
+        assert decoded.rgba == picture.rgba && encoded.view_of() != source.view_of()
+        let encoded_hash = std.enc.hex_32(std.hash.blake3(encoded.view_of()))
+        assert !hashes.contains(encoded_hash)
+        std.sys.Fs.write_atomic("$dir/pose-1.png",encoded.view_of()) ?? { assert false; return }
+        let duplicate_profile = parse(original_profile.replace(hashes[1],encoded_hash))
+        let duplicate_accepted = device_rows(duplicate_profile) && device_archive_matches(dir,duplicate_profile)
+        std.sys.Stdio.eprintln("{\"intact\":$good,\"reencoded_pose_accepted\":$duplicate_accepted}")
+        assert !duplicate_accepted
     }
 }

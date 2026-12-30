@@ -81,11 +81,19 @@ pub struct Store { limits:Limits, items:Vec<Item>, order:Vec<u64> = [], lanes:Ve
 
 priv fn on_gpu(k:Kind) -> bool { k == .Mesh || k == .Texture }
 priv fn sound(p:rakt.spatial.Point) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z) && rakt.spatial.dot(p,p) < 1.0e14 }
+/// Keep projection inputs within the positive range of a renderer float.
+priv fn valid_projection(n:f64) -> bool { n > 0.0 && n <= 3.4028234663852886e38 }
+/// Positioned reads use a signed file offset. Validate before adding a span.
+priv fn valid_span(offset:u64,packed:u64,bytes:u64) -> bool {
+    packed > 0 && bytes > 0 && packed <= 1073741824 && bytes <= 1073741824 &&
+        offset <= 9223372036854775807-packed
+}
 
 /// Assets are kept by ascending ID. Every fallback must fit in the budgets
 /// together, because fallbacks are never evicted while wanted.
 pub fn open(l:Limits,move assets:Vec<Asset>) -> Result<Store,str> {
-    if l.staging_bytes > l.cpu_bytes || l.reads == 0 || l.reads > 64 || l.upload_bytes == 0 || !(l.error_px > 0.0) || l.tries == 0 || l.tries > 16 || l.retry_ticks > 100000 { return .Err("limits") }
+    if l.staging_bytes > l.cpu_bytes || l.reads == 0 || l.reads > 64 || l.upload_bytes == 0 ||
+       !valid_projection(l.error_px) || l.tries == 0 || l.tries > 16 || l.retry_ticks > 100000 { return .Err("limits") }
     let items:Vec<Item> = []
     let last = 0u64
     for a in move assets {
@@ -95,14 +103,15 @@ pub fn open(l:Limits,move assets:Vec<Asset>) -> Result<Store,str> {
         let cells:Vec<Cell> = []
         for i in 0..a.levels.len() {
             let v = a.levels[i]
-            if v.bytes == 0 || v.packed == 0 || v.bytes > 1073741824 || v.packed > 1073741824 || !(v.error_m >= 0.0) || !(v.error_m < 1.0e7) ||
+            if !valid_span(v.offset,v.packed,v.bytes) || !(v.error_m >= 0.0) || !(v.error_m < 1.0e7) ||
                (i > 0 && v.error_m >= a.levels[i-1].error_m) { return .Err("level") }
             if if on_gpu(a.kind) { v.bytes > l.gpu_bytes || v.bytes > l.staging_bytes } else { v.bytes > l.cpu_bytes-l.staging_bytes } { return .Err("level_over_budget") }
             cells.push(.{})
         }
         items.push(.{asset:move a,cells:move cells})
     }
-    .Ok(.{limits:l,items:move items,lanes:Vec.filled<bool>(l.reads,false)})
+    let order:Vec<u64> = Vec.with_capacity(items.len())
+    .Ok(.{limits:l,items:move items,order:move order,lanes:Vec.filled<bool>(l.reads,false)})
 }
 
 pub fn stats(s:Store) -> Stats { s.totals }
@@ -111,7 +120,14 @@ pub fn events(s:Store) -> [Event] { s.events.view_of() }
 /// Whether a worker should stop reading this errand.
 pub fn revoked(s:Store,e:Errand) -> bool {
     let i = find(s,e.asset) ?? return true
-    e.level >= s.items[i].cells.len() || s.items[i].cells[e.level].ticket != e.ticket || s.items[i].cells[e.level].stage != .Reading
+    !matches(s.items[i],e) || s.items[i].cells[e.level].stage != .Reading
+}
+priv fn matches(item:Item,e:Errand) -> bool {
+    if e.level >= item.cells.len() { return false }
+    let level = item.asset.levels[e.level]
+    let cell = item.cells[e.level]
+    e.ticket == cell.ticket && e.lane == cell.lane && e.file == level.file &&
+        e.offset == level.offset && e.packed == level.packed && e.bytes == level.bytes && e.check == level.check
 }
 
 priv fn find(s:Store,id:u64) -> Option<u64> {
@@ -199,8 +215,17 @@ priv fn look(s:Store,i:u64,viewers:[Viewer]) -> (f64,f64) {
 /// Choose levels, cancel reads that no longer help and return new reads.
 /// Call once per tick. A teleport needs nothing special.
 pub fn update(mut s:Store,tick:u64,viewers:[Viewer]) -> Option<Vec<Errand>> {
-    if tick <= s.tick || viewers.len() > 16 { return .None }
-    for v in viewers { if !sound(v.eye) || !sound(v.velocity) || !(v.focal_px > 0.0) || !(v.lead_s >= 0.0) || !(v.lead_s <= 60.0) || !(v.reach_m > 0.0) { return .None } }
+    let out:Vec<Errand> = []
+    if !update_into(mut s,tick,viewers,mut out) { return .None }
+    .Some(move out)
+}
+
+/// Reuse an empty dispatch list. Refuse an unconsumed list before advancing
+/// the store, so no outstanding read can disappear during a retry.
+pub fn update_into(mut s:Store,tick:u64,viewers:[Viewer],mut out:Vec<Errand>) -> bool {
+    if !out.is_empty() || tick <= s.tick || viewers.len() > 16 { return false }
+    for v in viewers { if !sound(v.eye) || !sound(v.velocity) || !valid_projection(v.focal_px) ||
+        !(v.lead_s >= 0.0) || !(v.lead_s <= 60.0) || !valid_projection(v.reach_m) { return false } }
     s.tick = tick
     s.events.truncate(0)
     let order = std.mem.take(mut s.order)
@@ -225,7 +250,6 @@ pub fn update(mut s:Store,tick:u64,viewers:[Viewer]) -> Option<Vec<Errand>> {
         } else { s.items[i].reason = .Unwanted }
     }
     order.sort_by(|x,y| if s.items[x].score > s.items[y].score { .Less } else if s.items[x].score < s.items[y].score { .Greater } else if x < y { .Less } else { .Greater })
-    let out:Vec<Errand> = []
     // Every fallback comes before any detail.
     for pass in 0u64..2 {
         for i in order {
@@ -240,7 +264,7 @@ pub fn update(mut s:Store,tick:u64,viewers:[Viewer]) -> Option<Vec<Errand>> {
         }
     }
     s.order = move order
-    .Some(move out)
+    true
 }
 
 priv fn settle(mut s:Store,i:u64) {
@@ -328,7 +352,7 @@ pub struct Parcel { pub errand:Errand, pub data:Vec<u8> }
 pub fn accept(mut s:Store,move p:Parcel) -> bool {
     let e = p.errand
     let i = find(s,e.asset) ?? return false
-    if e.level >= s.items[i].cells.len() || s.items[i].cells[e.level].ticket != e.ticket { return false }
+    if !matches(s.items[i],e) { return false }
     let stage = s.items[i].cells[e.level].stage
     if stage != .Reading && stage != .Dropping { return false }
     let n = s.items[i].asset.levels[e.level].bytes
@@ -350,7 +374,8 @@ pub fn accept(mut s:Store,move p:Parcel) -> bool {
         s.items[i].cells[e.level].tries += 1
         s.totals.failed += 1
         let tries = s.items[i].cells[e.level].tries
-        s.items[i].cells[e.level].again = s.tick+(s.limits.retry_ticks<<(tries-1).to_u8())
+        let delay = s.limits.retry_ticks<<(tries-1).to_u8()
+        s.items[i].cells[e.level].again = s.tick+std.num.min<u64>(delay,u64.MAX-s.tick)
         if tries >= s.limits.tries { s.items[i].cells[e.level].broken = true }
         s.events.push(.{tick:s.tick,asset:e.asset,level:e.level,what:if tries >= s.limits.tries { .GaveUp } else { .ReadFailed }})
         return true
@@ -371,6 +396,14 @@ pub struct Upload { pub asset:u64, pub level:u64, pub data:Vec<u8> }
 /// One upload larger than the limit may go alone.
 pub fn uploads(mut s:Store) -> Vec<Upload> {
     let out:Vec<Upload> = []
+    let _ = uploads_into(mut s,mut out)
+    move out
+}
+
+/// The caller owns each returned payload. Consume them before clearing the
+/// list and reusing its capacity. Never overwrite an outstanding upload.
+pub fn uploads_into(mut s:Store,mut out:Vec<Upload>) -> bool {
+    if !out.is_empty() { return false }
     let left = s.limits.upload_bytes
     let sent = 0u64
     for pass in 0u64..2 {
@@ -392,7 +425,7 @@ pub fn uploads(mut s:Store) -> Vec<Upload> {
     }
     s.totals.upload_bytes += sent
     s.totals.upload_peak = std.num.max<u64>(s.totals.upload_peak,sent)
-    out
+    true
 }
 
 /// Forget past failures, for example after the player repairs an install.

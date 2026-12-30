@@ -1,0 +1,244 @@
+namespace sightcheck
+
+// Both ways to skin weights on the same bodies, clothes and poses: through
+// cells with `rakt.weights` and by line of sight with `rakt.sight`. The body,
+// its bones and its poses are those of weightcheck.
+
+/// The cells that weightcheck uses.
+priv const CELL:f64 = 0.012
+/// The legs are the full 30 mm apart up to here and join at 0.82.
+priv const CROTCH:f64 = 0.78
+/// Well below the crotch, for comparison.
+priv const LOW:f64 = 0.7
+priv const TARGET_NS:u64 = 5000000000
+priv const TARGET_STRETCH:f64 = 3.0
+priv const TARGET_GAP:f64 = 0.01
+priv const FOLDER:str = "prism-results/sight"
+
+/// A body, maybe with a garment on it. The first points belong to the body.
+/// `skin` has the body point under each point of the garment.
+priv struct Figure { name:str, mesh:weightcheck.Body, body:u64, skin:Vec<u32> = [], turn:rakt.motion.Q = .{}, root:bool = false }
+priv struct Weights { joints:Vec<[u32;4]> = [], weights:Vec<[f64;4]> = [], ns:u64 = 0, loose:u64 = 0 }
+
+/// `gap` is the most weight that a leg point below the crotch has from the
+/// other leg, and `gap_low` the same well below. `drift` is how far a point of
+/// the garment gets from the skin under it.
+@derive(std.Json)
+priv struct Figures { sums_ok:bool, repeat:bool, gap:f64, gap_low:f64, stretch:f64, stretch_pose:u64, cloth_stretch:f64, drift_mm:f64, loose_points:u64, ns:u64 }
+@derive(std.Json)
+priv struct Row { name:str, points:u64, cloth_points:u64, cells:Figures, sight:Figures }
+@derive(std.Json)
+priv struct Met { time:bool = false, gap:bool = false, stretch:bool = false }
+/// `ok` says that the weights are sound. `met` says which targets line of
+/// sight holds on every body with a skeleton of its own.
+@derive(std.Json)
+priv struct Report { ok:bool = false, reason:str = "", met:Met = .{}, poses:u64 = 20, reach:f64 = 0.0, cell_m:f64 = CELL, target_ns:u64 = TARGET_NS, target_stretch:f64 = TARGET_STRETCH, target_gap:f64 = TARGET_GAP, rows:Vec<Row> = [], times_ns:Vec<u64> = [], median_ns:u64 = 0, refused:u64 = 0 }
+
+/// The part of the body between two heights, moved out by `off`. With `thick`
+/// it gets an outer layer and a hem, and the inner one is turned over.
+priv fn dressed(name:str,b:weightcheck.Body,low:f64,high:f64,off:f64,thick:f64) -> Figure {
+    let f = Figure {name:name.clone(),mesh:.{p:b.p.clone(),i:b.i.clone()},body:b.p.len()}
+    let out = Vec.filled<rakt.spatial.Point>(b.p.len(),rakt.spatial.v(0.0,0.0,0.0))
+    for t in 0..b.i.len()/3 {
+        let q = b.p[b.i[t*3].to_u64()]
+        let n = rakt.spatial.cross(rakt.spatial.minus(b.p[b.i[t*3+1].to_u64()],q),rakt.spatial.minus(b.p[b.i[t*3+2].to_u64()],q))
+        for k in 0u64..3 { let i = b.i[t*3+k].to_u64(); out[i] = rakt.motion.plus(out[i],n) }
+    }
+    let part:Vec<u32> = []
+    for t in 0..b.i.len()/3 {
+        let within = true
+        for k in 0u64..3 { let y = b.p[b.i[t*3+k].to_u64()].y; if y < low || y > high { within = false } }
+        if within { for k in 0u64..3 { part.push(b.i[t*3+k]) } }
+    }
+    let edges = Map.new<u64,u64>()
+    for t in 0..part.len()/3 { for k in 0u64..3 { edges.insert(part[t*3+k].to_u64()*4294967296+part[t*3+(k+1)%3].to_u64(),1) } }
+    let layers = if thick > 0.0 { 2u64 } else { 1u64 }
+    let name_of = Vec.filled<u32>(b.p.len()*2,4294967295)
+    for l in 0..layers {
+        for i in part {
+            let at = i.to_u64()+l*b.p.len()
+            if name_of[at] != 4294967295 { continue }
+            name_of[at] = f.mesh.p.len().to_u32()
+            let n = out[i.to_u64()]
+            f.mesh.p.push(rakt.motion.plus(b.p[i.to_u64()],rakt.motion.scale(n,(off+l.to_f64()*thick)/std.f64.sqrt(rakt.spatial.dot(n,n)))))
+            f.skin.push(i)
+        }
+        for t in 0..part.len()/3 {
+            let order:[u64;3] = if thick > 0.0 && l == 0 { [0,2,1] } else { [0,1,2] }
+            for k in order { f.mesh.i.push(name_of[part[t*3+k].to_u64()+l*b.p.len()]) }
+        }
+    }
+    if thick > 0.0 { for t in 0..part.len()/3 { for k in 0u64..3 {
+        let x = part[t*3+k].to_u64()
+        let y = part[t*3+(k+1)%3].to_u64()
+        if (edges.lookup(y*4294967296+x) ?? 0) == 1 { continue }
+        let q:[u32;4] = [name_of[x],name_of[y],name_of[x+b.p.len()],name_of[y+b.p.len()]]
+        for i in [q[3],q[2],q[0],q[3],q[0],q[1]] { f.mesh.i.push(i) }
+    } } }
+    f
+}
+
+/// The skeleton as either way takes it, turned with the mesh. A root on the
+/// ground is one more joint that never moves.
+priv fn skeleton(f:Figure,rest:[rakt.motion.Transform]) -> Vec<rakt.weights.Bone> {
+    let list = weightcheck.bones(rest)
+    if f.root { list.push(.{joint:7,from:rakt.spatial.v(0.0,0.0,0.0),to:rakt.spatial.v(0.0,0.0,0.0)}) }
+    for b in mut list { b.from = rakt.motion.rotate(f.turn,b.from); b.to = rakt.motion.rotate(f.turn,b.to) }
+    list
+}
+priv fn by_cells(p:[rakt.spatial.Point],i:[u32],bones:[rakt.weights.Bone]) -> Option<Weights> needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let r = rakt.weights.bind(p,i,bones,.{cell:CELL},.{}) ?? return .None
+    .Some(.{joints:r.joints.clone(),weights:r.weights.clone(),ns:std.sys.Clock.now()-from,loose:r.report.loose_points})
+}
+priv fn by_sight(p:[rakt.spatial.Point],i:[u32],bones:[rakt.weights.Bone]) -> Option<Weights> needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let r = rakt.sight.bind(p,i,bones,.{},.{}) ?? return .None
+    .Some(.{joints:r.joints.clone(),weights:r.weights.clone(),ns:std.sys.Clock.now()-from,loose:r.report.loose_points})
+}
+
+priv fn sums(w:Weights) -> bool {
+    for q in w.weights { let sum:f32 = 0.0; for k in q { if !(k >= 0.0) { return false }; sum += k.to_f32() }; if sum != 1.0f32 { return false } }
+    true
+}
+priv fn across(f:Figure,w:Weights,below:f64) -> f64 {
+    let most = 0.0
+    for i in 0..f.body {
+        if f.mesh.p[i].y >= below { continue }
+        let sum = 0.0
+        for k in 0u64..4 {
+            let j = w.joints[i][k]
+            let other = if f.mesh.p[i].x < 0.0 { j == weightcheck.THIGH_R || j == weightcheck.SHIN_R } else { j == weightcheck.THIGH_L || j == weightcheck.SHIN_L }
+            if other { sum += w.weights[i][k] }
+        }
+        most = std.f64.max(most,sum)
+    }
+    most
+}
+priv fn point(p:[f32;4]) -> rakt.spatial.Point { rakt.spatial.v(p[0].to_f64(),p[1].to_f64(),p[2].to_f64()) }
+priv fn posed(f:Figure,w:Weights,rest:[rakt.motion.Transform],now:[rakt.motion.Transform]) -> Option<Vec<[f32;4]>> {
+    let n = f.mesh.p.len()
+    let part = rakt.gltf.Part {positions:f.mesh.p.clone(),normals:Vec.filled<rakt.spatial.Point>(n,rakt.spatial.v(0.0,1.0,0.0)),joints:w.joints.clone(),weights:w.weights.clone(),indices:f.mesh.i.clone()}
+    let turned:Vec<[f32;16]> = []
+    for i in 0..rest.len() { turned.push(rakt.faces.bone(rest[i],now[i])) }
+    if f.root { turned.push(rakt.faces.bone(rest[0],rest[0])) }
+    let m = rakt.faces.mesh(part,turned.len(),0.0) ?? return .None
+    let s = rakt.faces.stand(m)
+    if !rakt.faces.change(m,turned.view_of(),[],mut s,true) { return .None }
+    .Some(s.now.clone())
+}
+
+priv fn judge(f:Figure,w:Weights,repeat:bool,rig:[rakt.motion.Joint],rest:[rakt.motion.Transform]) -> Option<Figures> {
+    let r = Figures {sums_ok:sums(w),repeat:repeat,gap:across(f,w,CROTCH),gap_low:across(f,w,LOW),stretch:0.0,stretch_pose:0,cloth_stretch:0.0,drift_mm:0.0,loose_points:w.loose,ns:w.ns}
+    for n in 0..weightcheck.POSES.len() {
+        let p = posed(f,w,rest,(weightcheck.pose(rig,n) ?? return .None).view_of()) ?? return .None
+        for t in 0..f.mesh.i.len()/3 { for k in 0u64..3 {
+            let i = f.mesh.i[t*3+k].to_u64()
+            let j = f.mesh.i[t*3+(k+1)%3].to_u64()
+            let long = rakt.motion.distance(f.mesh.p[i],f.mesh.p[j])
+            if long < 0.000000001 { continue }
+            let q = rakt.motion.distance(point(p[i]),point(p[j]))/long
+            if i < f.body { if q > r.stretch { r.stretch = q; r.stretch_pose = n } } else { r.cloth_stretch = std.f64.max(r.cloth_stretch,q) }
+        } }
+        for i in 0..f.skin.len() { r.drift_mm = std.f64.max(r.drift_mm,1000.0*rakt.motion.distance(point(p[f.body+i]),point(p[f.skin[i].to_u64()]))) }
+    }
+    .Some(r)
+}
+
+/// The mesh and its bones are turned before the weights are worked out. All
+/// figures use the mesh as it was.
+priv fn measure(f:Figure,rig:[rakt.motion.Joint],rest:[rakt.motion.Transform]) -> Option<Row> needs { std.sys.Clock } {
+    let bones = skeleton(f,rest)
+    let p = f.mesh.p.clone()
+    for x in mut p { x = rakt.motion.rotate(f.turn,x) }
+    let a = by_cells(p.view_of(),f.mesh.i.view_of(),bones.view_of()) ?? return .None
+    let a2 = by_cells(p.view_of(),f.mesh.i.view_of(),bones.view_of()) ?? return .None
+    let b = by_sight(p.view_of(),f.mesh.i.view_of(),bones.view_of()) ?? return .None
+    let b2 = by_sight(p.view_of(),f.mesh.i.view_of(),bones.view_of()) ?? return .None
+    .Some(.{name:f.name.clone(),points:p.len(),cloth_points:f.skin.len(),
+        cells:judge(f,a,a.joints == a2.joints && a.weights == a2.weights,rig,rest) ?? return .None,
+        sight:judge(f,b,b.joints == b2.joints && b.weights == b2.weights,rig,rest) ?? return .None})
+}
+
+/// One pose from the front and a little to the side. A garment is blue.
+priv fn picture(f:Figure,w:Weights,rig:[rakt.motion.Joint],rest:[rakt.motion.Transform],n:u64) -> Option<std.bytes.Bytes> {
+    let p = posed(f,w,rest,(weightcheck.pose(rig,n) ?? return .None).view_of()) ?? return .None
+    let v = rakt.spatial.scaled(.{eye:rakt.spatial.v(0.0,0.8,-2.4),focal_px:210.0},2)
+    for i in 0..v.canvas.rgb.len() { v.canvas.rgb[i] = 0x1c222b }
+    for t in 0..f.mesh.i.len()/3 {
+        let x = point(p[f.mesh.i[t*3].to_u64()])
+        let y = point(p[f.mesh.i[t*3+1].to_u64()])
+        let z = point(p[f.mesh.i[t*3+2].to_u64()])
+        let c = rakt.spatial.cross(rakt.spatial.minus(y,x),rakt.spatial.minus(z,x))
+        let long = std.f64.sqrt(rakt.spatial.dot(c,c))
+        let lit = if long > 0.0 { rakt.spatial.dot(c,rakt.spatial.v(-0.45,0.55,-0.7))/long } else { 0.0 }
+        let k = std.num.clamp<f64>(0.28+0.72*lit,0.18,1.0)
+        let (red,green,blue):(f64,f64,f64) = if f.mesh.i[t*3].to_u64() < f.body { (226.0,178.0,132.0) } else { (96.0,140.0,214.0) }
+        rakt.spatial.triangle(mut v,x,y,z,((red*k).to_u32()<<16)|((green*k).to_u32()<<8)|(blue*k).to_u32(),1)
+    }
+    .Some(rakt.spatial.png(v))
+}
+
+priv fn route(mut r:Report) -> Option<str> needs { std.sys.Fs,std.sys.Clock } {
+    r.reach = (rakt.sight.Settings {}).reach
+    let frame = weightcheck.rig()
+    let rest = rakt.motion.world(frame.view_of(),rakt.motion.rest(frame.view_of())) ?? return .Some("rig")
+    let _ = std.sys.Fs.make_dir_all(FOLDER) ?? return .Some("folder")
+    let whole = weightcheck.body(0.012)
+    let holed = weightcheck.torn(whole)
+    let fine = weightcheck.body(0.0042)
+    // 70.8 degrees about this axis is the tilt at which cells miss the stretch
+    // target.
+    let half = 70.8*0.00872664625997164788
+    let long = std.f64.sqrt(0.067*0.067+0.668*0.668+0.741*0.741)
+    let k = std.f64.sin(half)/long
+    let tilt = rakt.motion.Q {x:0.067*k,y:-0.668*k,z:-0.741*k,w:std.f64.cos(half)}
+    let list:Vec<Figure> = [
+        .{name:"closed",mesh:.{p:whole.p.clone(),i:whole.i.clone()},body:whole.p.len()},
+        .{name:"holes",mesh:.{p:holed.p.clone(),i:holed.i.clone()},body:holed.p.len()},
+        .{name:"fine",mesh:.{p:fine.p.clone(),i:fine.i.clone()},body:fine.p.len()},
+        .{name:"tilted",mesh:.{p:whole.p.clone(),i:whole.i.clone()},body:whole.p.len(),turn:tilt},
+        .{name:"holes and a root on the ground",mesh:.{p:holed.p.clone(),i:holed.i.clone()},body:holed.p.len(),root:true},
+        dressed("open trousers",whole,0.15,0.95,0.004,0.0),
+        dressed("lined trousers",whole,0.15,0.95,0.004,0.003),
+        dressed("open shirt",whole,0.9,1.5,0.01,0.0),
+        dressed("lined shirt",whole,0.9,1.5,0.01,0.005)]
+    for f in list { r.rows.push(measure(f,frame.view_of(),rest.view_of()) ?? return .Some(f.name.clone())) }
+    let bones = weightcheck.bones(rest.view_of())
+    for _ in 0u64..5 { r.times_ns.push((by_sight(fine.p.view_of(),fine.i.view_of(),bones.view_of()) ?? return .Some("time")).ns) }
+    let order = r.times_ns.clone()
+    order.sort()
+    r.median_ns = order[2]
+    // One leg out to the side for the bodies, one lifted for the trousers.
+    for (n,pose,name) in [(1u64,13u64,"holes"),(6,3,"lined")] {
+        let f = list[n]
+        let a = by_cells(f.mesh.p.view_of(),f.mesh.i.view_of(),bones.view_of()) ?? return .Some("picture")
+        let b = by_sight(f.mesh.p.view_of(),f.mesh.i.view_of(),bones.view_of()) ?? return .Some("picture")
+        std.sys.Fs.write_atomic("$FOLDER/$name-cells.png",picture(f,a,frame.view_of(),rest.view_of(),pose) ?? return .Some("picture")) ?? return .Some("write")
+        std.sys.Fs.write_atomic("$FOLDER/$name-sight.png",picture(f,b,frame.view_of(),rest.view_of(),pose) ?? return .Some("picture")) ?? return .Some("write")
+    }
+    // Each of these must come back as a refusal.
+    let bad = whole.p.clone()
+    bad[0].x = std.f64.NAN
+    if (try rakt.sight.bind(bad.view_of(),whole.i.view_of(),bones.view_of(),.{},.{})).is_err() { r.refused += 1 }
+    if (try rakt.sight.bind([],[],bones.view_of(),.{},.{})).is_err() { r.refused += 1 }
+    if (try rakt.sight.bind(whole.p.view_of(),[0u32,1,4000000000],bones.view_of(),.{},.{})).is_err() { r.refused += 1 }
+    if (try rakt.sight.bind(whole.p.view_of(),whole.i.view_of(),bones.view_of(),.{reach:0.5},.{})).is_err() { r.refused += 1 }
+    if r.refused != 4 { return .Some("refusals") }
+    r.met = .{time:r.median_ns <= TARGET_NS,gap:true,stretch:true}
+    for i in 0..r.rows.len() {
+        let q = r.rows[i]
+        if !q.cells.sums_ok || !q.cells.repeat || !q.sight.sums_ok || !q.sight.repeat { return .Some("weights") }
+        if list[i].root { continue }
+        if q.sight.gap > TARGET_GAP { r.met.gap = false }
+        if q.sight.stretch > TARGET_STRETCH { r.met.stretch = false }
+    }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    let r = Report {}
+    match route(mut r) { .None => { r.ok = true }, .Some(why) => { r.reason = why } }
+    std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+    if r.ok { 0 } else { 1 }
+}

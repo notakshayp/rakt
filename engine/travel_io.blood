@@ -1,0 +1,66 @@
+namespace rakt.travel
+
+/// One desk per queue. A lane has at most one job, including replies in
+/// transit, so neither channel can contain more than 64 items.
+pub struct Desk {
+    priv jobs:std.sync.Channel<Work>
+    priv done:std.sync.Channel<Answer>
+    priv stop:std.sync.Atomic<u64>
+}
+pub struct Answer {
+    priv work:Work
+    priv result:Status
+    priv data:Vec<u8>
+    priv read:u64
+    priv worker:u64
+}
+pub fn desk() -> Desk {
+    .{jobs:std.sync.Channel.new<Work>(64),done:std.sync.Channel.new<Answer>(64),stop:std.sync.Atomic.new<u64>(0)}
+}
+pub fn take(io:Desk) -> Option<Work> { .Some(io.jobs.recv() ?? return .None) }
+pub fn stopped(io:Desk,w:Work) -> bool { io.stop.load(.Acquire)&(1u64<<w.e.lane.to_u8()) != 0 }
+pub fn send(io:Desk,move answer:Answer) { let _ = io.done.send(move answer) }
+
+/// Workers use positional reads against the descriptor they validated, so a
+/// file change between a path lookup and open cannot invalidate that check.
+priv fn fetch(io:Desk,w:Work,path:str,mut count:u64) -> Result<Vec<u8>,Status> needs { std.sys.Fs } {
+    if stopped(io,w) { return .Err(.Cancelled) }
+    let file = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return .Err(.Io)
+    defer std.sys.Fs.close_quiet(move file)
+    let meta = std.sys.Fs.stat_fd(file) ?? return .Err(.Io)
+    if !(meta.kind is .File) || meta.len != w.size { return .Err(.Damaged) }
+    let buf = std.bytes.Bytes.with_capacity(w.b.packed)
+    while count < w.b.packed {
+        if stopped(io,w) { return .Err(.Cancelled) }
+        let need = std.num.min<u64>(65536,w.b.packed-count)
+        let got = std.sys.Fs.read_at(file,w.b.offset+count,need,mut buf) ?? return .Err(.Io)
+        if got == 0 || got > need || buf.len() != count+got || buf.cap() > w.b.packed { return .Err(.Io) }
+        count += got
+    }
+    if stopped(io,w) { return .Err(.Cancelled) }
+    let data = decode(w.b,std.bytes.Bytes.into_vec(move buf)) ?? return .Err(.Damaged)
+    if stopped(io,w) { return .Err(.Cancelled) }
+    .Ok(move data)
+}
+
+pub fn read(io:Desk,w:Work,paths:[str]) -> Answer needs { std.sys.Fs } {
+    let worker = std.perf.thread_id()
+    let count = 0u64
+    if w.b.file >= paths.len() { return .{work:w,result:.Io,data:[],read:0,worker:worker} }
+    match fetch(io,w,paths[w.b.file],mut count) {
+        .Ok(data) => .{work:w,result:.Ready,data:move data,read:count,worker:worker},
+        .Err(why) => .{work:w,result:why,data:[],read:count,worker:worker}
+    }
+}
+pub fn worker(io:Desk,paths:[str]) needs { std.sys.Fs } {
+    while take(io) is .Some(w) { send(io,read(io,w,paths)) }
+}
+
+/// Close the desk, join the workers, then release its channels.
+pub fn close(io:Desk) { io.stop.store(u64.MAX,.Release); std.sync.Channel.close(io.jobs) }
+pub fn release(move io:Desk) {
+    let Desk {jobs,done,stop} = move io
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+    let _ = std.sync.Atomic.into_inner(move stop)
+}

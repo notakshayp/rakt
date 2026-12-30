@@ -83,6 +83,90 @@ All results are finite. What passes through the fog differs by at most 0.000003.
 
 Each frame asks for 24 calls at most. The device holds 4.1 MiB for the house and 8.1 MiB for the tunnel. The check allows 24 calls and 16 MiB.
 
+### Bounced light at large world origins
+
+Use `rakt.bounce.device_frame` to prepare the three dispatches. It rebases bounding boxes, triangle origins, lamps and probe positions in Blood before they are packed as single precision. The origin shifts by whole ring widths, so stored light keeps its probe slots as the grid moves. The CPU reference still uses world coordinates.
+
+With Blood 0.0.19 and [Vulkan validation](linux-vulkan.md#what-you-need), run these in the exported consumer.
+
+```sh
+blood run shadecheck.main --release -- glow-origin absolute    # Exit 1
+blood run shadecheck.main --release -- glow-origin             # Exit 0
+blood run shadecheck.main --release -- glow-origin nonaligned  # Exit 0
+```
+
+Both ring widths compare 500 surfaces after ten frames at each origin. The 16-wide ring preserves its slots and ray seeds across a translation of 20,971,520 cells. The 13-wide ring changes them. Each CPU reference uses the world and probes at its corresponding origin.
+
+A probe that only appears to face a surface because of rounding can get a tiny positive weight and override the fallback to other probes. The CPU sampler and the shared shader now use the same angular margin around tangent probes. The shader also projects a reconstructed ray hit back onto the selected triangle plane before sampling the lighting.
+
+| Grid width | House origin (m) | Relative light error on [df9530a](https://github.com/notakshayp/rakt/commit/df9530a3cb5fd561cda834996c878e5081680b79) | Relative light error after |
+| ---: | ---: | ---: | ---: |
+| 16 | 0 | 0.03322761% | 0.00000976% |
+| 16 | 16,777,216 | 0.02267990% | 0.00001007% |
+| 16 | −16,777,216 | 0.02251978% | 0.00001005% |
+| 13 | 0 | 0.00001624% | 0.00001584% |
+| 13 | 16,777,216 | 0.03993311% | 0.00001875% |
+| 13 | −16,777,216 | 0.06343200% | 0.00001085% |
+
+On validation-enabled llvmpipe, the 13-wide check changed from exit 1 to exit 0. Every origin still used 24 dispatches and 256 probe rows, with 5,015,340 buffer bytes for width 16 and 4,283,532 for width 13. Validation stderr was empty. The shared suite checks both widths against the same 0.05% light and stored-probe limits.
+
+### Opening the door at a large origin
+
+In the same export, run `blood run shadecheck.main --release -- glow-origin moving`. The house opens its sliding door on frames 21–30. At frames 10 and 20, the ray across the closed position must hit and the ray across the open position must clear. At frames 30 and 40, the results must swap. The two short CPU ray queries stop before the wall. The Vulkan run independently compares light at 500 surfaces and the stored probes at each reported frame.
+
+On [423bfef](https://github.com/notakshayp/rakt/commit/423bfefb346bc445d48df9cdc464e6252c7b8f2d), opening the door in a translated house rebuilt the door at world zero and notified both probe grids there. That left both door positions clear at frames 30 and 40 for both distant houses, even though the device agreed closely with the CPU. The updated Blood consumer uses the house origin for the animated door and for both probe invalidations. To reproduce the original result while keeping the measurements, set the two origins in the door update block of `shade_glow_step` to `0.0` and rerun the same command.
+
+On llvmpipe (LLVM 19.1.7) with Vulkan validation, the moving run changed from exit 1 to exit 0. The obstruction results below are the same at frames 30 and 40. Mean light is the CPU reference at frame 30.
+
+| House origin (m) | Open position blocked before | Open position blocked after | Mean light before → after |
+| ---: | --- | --- | ---: |
+| 0 | Yes | Yes | 0.131209 → 0.131209 |
+| 16,777,216 | No | Yes | 0.146260 → 0.131022 |
+| −16,777,216 | No | Yes | 0.147947 → 0.131244 |
+
+The corrected run checked 6,000 surface samples across 12 reports. The maximum relative surface and stored-probe errors were 0.00001007% and 0.00001261%, with at most 24 dispatches and 5,015,340 buffer bytes per reported frame. Validation stderr was empty in both runs.
+
+The stationary 13-wide and 16-wide houses and the moving tunnel remain separate controls. Arbitrary offsets, physical GPU execution and live Metal timing remain open. [Issue #209](https://github.com/notakshayp/rakt/issues/209)
+
+### Bounced-light error cleanup
+
+Use the [exported SDK](metal-consumer.md#check-assets-before-opening-metal),
+Blood 0.0.19 and [Vulkan validation](linux-vulkan.md#what-you-need).
+
+```sh
+export VK_LAYER_DUPLICATE_MESSAGE_LIMIT=100
+blood run shadecheck.main --release -- glow-cleanup allocation
+blood run shadecheck.main --release -- glow-cleanup dispatch
+blood run shadecheck.main --release -- glow-origin moving
+```
+
+The allocation fixture refuses the 13th buffer before it is created. The
+dispatch fixture records one compute dispatch, then requests 65,536 groups.
+The command recorder refuses the oversized count before it calls Vulkan.
+Both fixtures preserve the original error and report zero output rows.
+The shared suite requires both output streams to be free of validation
+messages. The normal route checks 12 reports across the three house origins.
+
+For the success-only control, use the revised test commands and move the
+retained-buffer, frame-buffer and pipeline releases in `glow_on` back to the
+ends of their successful paths. Keep device shutdown in its scope so Vulkan
+can report surviving resources.
+
+The [native software run](https://github.com/notakshayp/rakt/actions/runs/52776275919/job/163353486662)
+used Blood 0.0.19, llvmpipe with LLVM 20.1.2 and Khronos validation 1.3.275.
+
+| Live objects reported at device shutdown | Success-only release | Release on exit |
+| --- | ---: | ---: |
+| Allocation refusal | 30 (12 buffers, 12 allocations, 3 pipelines, 3 shader modules) | 0 |
+| Oversized dispatch refusal | 48 (21 buffers, 21 allocations, 3 pipelines, 3 shader modules) | 0 |
+
+Both versions returned code `-1` with zero frame rows for each refusal. All
+non-timing fields matched across the normal route's 12 reports and 6,000
+surface samples. These fixtures exercise setup and command recording on
+software Vulkan for [#209](https://github.com/notakshayp/rakt/issues/209).
+
+### Screen-space reflections
+
 `rakt.kernels.mirror`, `smooth_colors` and `steady` do the work of [`rakt.nearby.reflect`, `smooth` and `settle`](contact-and-reflections.md). `rakt.nearby.mirror_numbers`, `probe_rows` and `steady_numbers` prepare what they read. The device blends its own frames.
 
 | Measured in eight frames of 57,600 pixels with a moving eye, about 15,000 of them reflect | Result |
@@ -95,6 +179,127 @@ Each frame asks for 24 calls at most. The device holds 4.1 MiB for the house and
 | Calls and memory of a frame, and the limits of the check | 3 calls, 6.5 MiB. At most 3 and 16 MiB |
 
 Times are from three runs one after the other on an idle host, without the first frame. That one has no past to read, and takes 12 to 13 ms on the CPU. Single precision sends a few rays past an edge that the CPU still meets.
+
+### Boxed reflection probes at a large origin
+
+In the exported consumer, run this probe-only check with Blood 0.0.19.
+
+```sh
+blood run shadecheck.main --release -- probe-origin
+```
+
+For the baseline, copy the current `shadecheck/main.blood` and
+`shadecheck/probe_origin.blood` into a standalone consumer exported from
+[c6b264c](https://github.com/notakshayp/rakt/commit/c6b264c42c7f898f48c92f3fdd7ca419f4461ee8).
+
+The view looks at a plane four metres away. It takes colour from a boxed
+probe with a directional gradient and zero screen-space hits. Translate the
+camera, plane and probe together to move the comparison to each world
+origin. On llvmpipe (LLVM 19.1.7), the 128 pixels at each origin gave these
+counts against the CPU reference at a linear RGB channel tolerance of 0.00001.
+
+| Origin | Different pixels before | Different pixels after | Maximum channel error before | Maximum channel error after |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 m | 0 | 0 | 1.19 × 10⁻⁷ | 1.19 × 10⁻⁷ |
+| 16,777,216 m | 128 | 0 | 0.702439 | 1.19 × 10⁻⁷ |
+| −16,777,216 m | 128 | 0 | 0.572079 | 1.19 × 10⁻⁷ |
+
+Both runs had one dispatch and used 16,624 bytes of buffers per origin,
+with empty validation stderr. The baseline returns 1 and the corrected
+run returns 0. The host now subtracts the camera from the probe centre and
+box before converting to single precision. The screen rays, shader and binding
+layout are unchanged. The check covers software Vulkan correctness for
+[#209](https://github.com/notakshayp/rakt/issues/209). Physical GPU timing is
+outside this test.
+
+### Check boxed reflection cleanup on a failed pass
+
+In the exported SDK, enable Vulkan validation and run with Blood 0.0.19.
+
+```sh
+VK_LAYER_DUPLICATE_MESSAGE_LIMIT=100 blood run shadecheck.main --release -- probe-origin-cleanup
+```
+
+The fixture refuses the sixth buffer, then tries a zero-count dispatch after
+all six buffers are present. Require both refusal flags and no Vulkan
+validation messages on either stream. The shared benchmark checks both
+streams even when the fixture exits zero.
+
+For the control on [27a3c49](https://github.com/notakshayp/rakt/commit/27a3c49ffd703affcb024bf8ba4f1d99a56ffe8a),
+copy the revised `shadecheck/main.blood` and `shadecheck/probe_origin.blood`
+into an exported SDK. Move only the deferred buffer release back to the
+successful end of `probe_origin_row`. On validation-enabled llvmpipe
+(LLVM 19.1.7), five buffers and their memory allocations survived the
+allocation refusal. Six more buffers and allocations survived the dispatch
+refusal. There were 22 live-object reports before the fix and zero after it.
+The normal `probe-origin` report is byte-identical across all three origins.
+This is a software Vulkan check for [#209](https://github.com/notakshayp/rakt/issues/209).
+
+### Reflection history at a large origin
+
+Run the focused check in the exported consumer with Blood 0.0.19.
+
+```sh
+blood run shadecheck.main --release -- mirror-history
+```
+
+For the baseline, copy the current `shadecheck/main.blood` and
+`shadecheck/mirror_history.blood` files into a consumer exported from
+[8a8539c](https://github.com/notakshayp/rakt/commit/8a8539cc824f953c60ddccb7ae80f0430ea100ec).
+
+The camera moves half a metre across a flat surface eight metres away.
+The CPU releases the rightmost column because it is newly visible.
+Both paths reproject their own prior frame. The check compares all
+256 pixels in both frames and requires a maximum linear RGB channel
+error of 0.00001.
+
+| Camera origin on llvmpipe | History pixels, CPU | History pixels, earlier shader inputs | History pixels, current shader inputs |
+| --- | ---: | ---: | ---: |
+| 0 m | 248 | 248 | 248 |
+| 16,777,216 m | 248 | 256 | 248 |
+
+At the far origin the earlier run returned 1 with 256 different pixels,
+a maximum channel error of 0.0078125 and history age 2 at the right edge.
+The current run returned 0 with zero differences at either origin and
+age 1 at the edge. Both used two dispatches and at most 16,500 bytes of
+Vulkan buffers per origin. Both had empty validation stderr.
+
+`rakt.nearby.steady_numbers` subtracts the earlier eye position in double
+precision before filling the existing single-precision fields. The kernel
+still computes in the same coordinate system and uses the same parameter
+layout. The result measures software Vulkan parity for [#209](https://github.com/notakshayp/rakt/issues/209).
+
+### Check reflection history cleanup
+
+In the exported SDK with Blood 0.0.19 and Vulkan validation enabled, run
+the refusal fixture followed by the normal parity check.
+
+```sh
+VK_LAYER_DUPLICATE_MESSAGE_LIMIT=100 blood run shadecheck.main --release -- mirror-history-cleanup
+blood run shadecheck.main --release -- mirror-history
+```
+
+The fixture refuses the fifth buffer in one run and supplies a zero-count
+dispatch for the second history frame in another. The shared benchmark
+requires both refusal flags and checks both streams for validation messages.
+For the buffer leak control on [a100993](https://github.com/notakshayp/rakt/commit/a100993df311c15b6c0ba2ee6a14ca5a1259cc30),
+copy the revised `shadecheck/main.blood` and `shadecheck/mirror_history.blood`
+into the exported SDK. Move the deferred buffer releases back to the success
+exit of `mirror_history_take`. Keep the device shutdown in scope so the
+validation layer can report each live child.
+
+| Validation-enabled llvmpipe | Cleanup on success | Cleanup on every exit |
+| --- | ---: | ---: |
+| Live buffers and allocations after allocation refusal | 8 | 0 |
+| Live buffers and allocations after second-frame dispatch refusal | 10 | 0 |
+
+In separate native Vulkan calls with the fifth memory allocation and the
+second command begin refused, the original error messages and exit status 1
+were preserved. At the original revision each run also left one device and
+one instance open. The revised implementation releases both. The normal
+two-origin parity report is byte-identical, including 248 retained pixels
+and edge age 1 at each origin. Physical GPU timing remains open in
+[#209](https://github.com/notakshayp/rakt/issues/209).
 
 `rakt.kernels.bend` does the work of [`rakt.faces.change`](talking-faces.md) for a crowd that shares one mesh. `rakt.faces.mesh_rows` sorts the shapes by vertex for it, and `rakt.kernels.at_once` says how many members fit into one call.
 
@@ -235,6 +440,25 @@ These nearest-rank percentiles include first frames. In each large pair, the sec
 
 The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the four rings of the sun.
 
+#### Local lamps at a large origin
+
+Export the consumer as described in [Linux Vulkan](linux-vulkan.md#what-you-need) and use Blood 0.0.19. The control runs the earlier absolute packing on the same scene. Each run uses the existing `shine` kernel with Vulkan validation enabled.
+
+```sh
+blood run shadecheck.main --release -- lamp-origin absolute
+blood run shadecheck.main --release -- lamp-origin
+```
+
+The CPU lit all 64 receiver pixels at each origin. At large origins, absolute single-precision data rounded away the small lamp-to-surface separation. The updated packing uses `rakt.lamps.lamp_rows_from` and `sun_rows_from` with the same origin as the receiver positions. It subtracts the origin in Blood before converting to device floats. Depth, directions, tile indices, shadow maps and the shader stay the same. The world-space packers remain available for consumers that use world-space positions throughout.
+
+| Camera origin on llvmpipe | Absolute-packed pixels lit | Camera-relative pixels lit | Pixels outside the 0.00001 RGB tolerance, before → after |
+| --- | ---: | ---: | ---: |
+| 0 m | 64 | 64 | 0 → 0 |
+| +16,777,216 m | 0 | 64 | 64 → 0 |
+| −16,777,216 m | 0 | 64 | 64 → 0 |
+
+The absolute control exited 1 with a maximum linear RGB channel error of 1.312264. The camera-relative run exited 0 with a maximum of 0.000000198. Each origin uses one dispatch and 18,756 bytes of buffers in both runs. Validation stderr was empty. This is a deterministic software-device lighting check for [#209](https://github.com/notakshayp/rakt/issues/209).
+
 `rakt.kernels.lay_marks` does the work of [`rakt.decals.lay`](decals.md) for a list of surface points. `rakt.decals.rows` prepares the pool. Its pictures never change, so ask for them once.
 
 | 10,000 marks in the yard, every pixel at 640 × 360 | From afar | Close, two moments |
@@ -292,9 +516,204 @@ The first command uses the earlier packing path and exits 1. The second exits 0.
 
 Frame 2 was clear on both sides with centred packing. The check used two dispatches and at most 39,972 bytes of buffer payload per frame. Both commands ran with Vulkan validation on llvmpipe (Mesa 25.0.7, LLVM 19.1.7) with empty stderr. This verifies software Vulkan parity for part of [#209](https://github.com/notakshayp/rakt/issues/209).
 
+### Fog puffs at large world origins
+
+In the exported consumer, keep the same camera-relative puff and clear frame
+at world X = 0 and ±16,777,216 metres.
+
+```sh
+status=0
+blood run shadecheck.main --release -- fog-origin absolute || status=$?
+test "$status" -eq 1
+blood run shadecheck.main --release -- fog-origin
+```
+
+The first command uses the absolute coordinates packed by
+[31dec785](https://github.com/notakshayp/rakt/commit/31dec7859b52fd7c34a8e89ec6c754187b8aad9b).
+The second subtracts the camera position in Blood before packing single
+precision inputs. Both run the same shader and compare all 512 cells and
+their ray sums with the CPU reference. On llvmpipe (LLVM 19.1.7), Vulkan
+validation produced no stderr in either run.
+
+| Puff frame | CPU fogged cells | Device cells before → after | Fields off by more than 0.00001 before → after | Largest ray-sum error before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 0 m | 1 | 1 → 1 | 0 → 0 | 6.09 × 10⁻⁹ → 6.09 × 10⁻⁹ |
+| +16,777,216 m | 1 | 4 → 1 | 12 → 0 | 0.612749 → 6.09 × 10⁻⁹ |
+| −16,777,216 m | 1 | 4 → 1 | 12 → 0 | 0.612749 → 6.09 × 10⁻⁹ |
+
+The clear frames had zero fogged cells and exact ray sums in both runs.
+Each frame used two dispatches and at most 39,972 buffer bytes. This is a
+software Vulkan correctness check for
+[#209](https://github.com/notakshayp/rakt/issues/209).
+
+For a new upload, use `fog_frame_numbers_from`, `puff_rows_from`,
+`lamp_rows_from` and `sun_rows_from` with the same origin, typically the
+current eye. The frame numbers move the previous eye and the ground height
+into that coordinate system. The two frame buffers still store only light
+and thickness. The existing functions without `_from` keep absolute
+coordinates.
+
+### Stationary fog error cleanup
+
+In the exported SDK, with Blood 0.0.19 and the Vulkan validation layer, run:
+
+```sh
+VK_LAYER_DUPLICATE_MESSAGE_LIMIT=100 blood run shadecheck.main --release -- fog-still-cleanup
+```
+
+The native fixture refuses the last allocation of the frame list after
+allocating the retained and partial frame buffers. It then runs the puff
+pass and asks the ray-sum pass to dispatch zero rays. The report must contain
+`"allocation_refused":true` and `"dispatch_refused":true`. Check both stdout
+and stderr for Vulkan validation messages. The shared **Stationary fog error
+cleanup on Vulkan** row checks both the JSON and the messages.
+
+For the control on
+[`6ef8f30`](https://github.com/notakshayp/rakt/commit/6ef8f30f3ef6ed391bf78a670bb1b4eaf23baeb0),
+copy the revised `shadecheck/main.blood` and `shadecheck/fog_still.blood`
+into a disposable export. In `still_fog`, move the deferred list release
+back to the end of each frame and the deferred retained-buffer release
+back to the success exit. Keep both refusal controls and rerun the command.
+
+| Linux x86-64, llvmpipe (LLVM 19.1.7) | Success-only release | Release on exit |
+| --- | ---: | ---: |
+| Live buffers reported at shutdown | 23 | 0 |
+| Live device memory allocations reported at shutdown | 23 | 0 |
+
+Both runs reported the expected errors. The normal `fog-origin` report
+matched byte for byte across all six frames. The controls measure resource
+ownership on software Vulkan for [#209](https://github.com/notakshayp/rakt/issues/209).
+
+### Disable contact shadows
+
+Use Blood 0.0.19, the [standalone SDK export](metal-consumer.md#check-assets-before-opening-metal) and the [Linux Vulkan tools](linux-vulkan.md#what-you-need). From the exported consumer run:
+
+```sh
+blood run shadecheck.main --release -- contact-budget --pictures
+```
+
+The probe renders one gallery pose and sends its 320 × 180 depth and normals to the shared contact-shadow calculation. The CPU reference considers every pixel fully open when either budget is zero. The probe fills the result buffer with a sentinel before each dispatch so stale output cannot count as a pass.
+
+For the baseline, copy only `shadecheck/main.blood` and `shadecheck/contact_budget.blood` into an export of [2a977e1](https://github.com/notakshayp/rakt/commit/2a977e18e24b57068b761bcf03a4ba90fcf9bd6e). Leave its engine sources in place and run the same command. On Linux x86-64 with llvmpipe (LLVM 19.1.7), the old run exited 1 and the updated run exited 0. Both validation streams were clean.
+
+| Budget | CPU/GPU differences before | After | Worst absolute error before | After |
+| --- | ---: | ---: | ---: | ---: |
+| 2 cuts, 6 steps | 0 | 0 | 0.00252641 | 0.00252641 |
+| 0 cuts, 6 steps | 57,600 | 0 | 1.0 | 0 |
+| 2 cuts, 0 steps | 24,209 | 0 | 0.0000396967 | 0 |
+
+The enabled row counts differences above 0.01. Both disabled rows require exact agreement. Each budget took one dispatch and 1,152,064 buffer bytes before and after the change. The enabled mask was byte-identical.
+
+| Enabled control | Zero cuts before | Zero cuts after |
+| --- | --- | --- |
+| ![Contact shadow mask with two cuts and six steps](evidence/contact-budget-enabled.png) | ![Black mask with zero cuts before the fix](evidence/contact-budget-before.png) | ![Fully open white mask with zero cuts after the fix](evidence/contact-budget-after.png) |
+
+These are actual software Vulkan diagnostic masks saved under `prism-results/shade`. White means fully open. The shared **Contact shadow budgets on Vulkan** row verifies the three budgets without writing pictures. [#209](https://github.com/notakshayp/rakt/issues/209) tracks the remaining shader checks. Foreground Metal capture and timing remain open.
+
+### Bound contact smoothing
+
+From the same exported SDK with Blood 0.0.19 and Vulkan validation enabled, run:
+
+```sh
+blood run shadecheck.main --release -- smooth-bounds --pictures
+```
+
+The native probe sends the same 320 × 180 gallery pose through scalar and color smoothing. Supported reach is 1 through 8 pixels with an alignment threshold below 1. Both shaders copy the input at reach 0, above reach 8, or at an alignment threshold of 1 or higher, matching the CPU behavior.
+
+To reproduce the baseline, copy only `shadecheck/main.blood` and `shadecheck/smooth_bounds.blood` into an SDK export of [694487f](https://github.com/notakshayp/rakt/commit/694487f2178bab92f914ca64e43bb573e6124530). Use that revision’s engine and run the same command. On Linux x86-64 with llvmpipe (LLVM 19.1.7), the baseline exited 1 and the fixed run exited 0. Both validation stderr logs were empty.
+
+| Setting | Scalar before → after | Color before → after |
+| --- | ---: | ---: |
+| Reach 8, pixels outside 0.01 | 0 → 0 | 0 → 0 |
+| Reach 9, pixels outside 0.000001 | 50,782 → 0 | 50,791 → 0 |
+| Reach 0, pixels outside 0.000001 | 0 → 0 | 0 → 0 |
+| Alignment 1, nonfinite channels | 97 → 0 | 388 → 0 |
+
+The supported reach-8 mask matched byte for byte between builds. Scalar used 1,382,452 bytes and color used 2,764,852 bytes, including bindings and parameters. Each result took one dispatch. The **Contact smoothing bounds on Vulkan** benchmark checks these settings without writing images.
+
+| Reach 9 before | Reach 9 after |
+| --- | --- |
+| ![Software Vulkan smoothing outside the supported reach](evidence/smooth-bound-before.png) | ![Software Vulkan matches the CPU pass-through mask](evidence/smooth-bound-after.png) |
+
+The two masks are actual software Vulkan readbacks. Foreground Metal capture and timing remain open for [#209](https://github.com/notakshayp/rakt/issues/209).
+
+### Fog from a simulation grid
+
+The existing `fog` pass keeps its bindings. A consumer with a `Medium.cells`
+volume can opt into `rakt.kernels.fog_cells`. Use `rakt.haze.fog_cells_from`
+with the same origin as the puff, lamp and sun rows. Bind the returned
+`density` after the fog output buffer. It has a seven-float header followed
+by the grid in x-fastest order. Reuse `numbers` as-is with `fog_sum`. The grid
+upload refuses invalid dimensions, a nonfinite or unusable spacing, missing or
+nonfinite densities and grids above 4,000,000 cells.
+
+Export the [standalone SDK](metal-consumer.md#check-assets-before-opening-metal)
+with Blood 0.0.19 and the [Linux Vulkan tools](linux-vulkan.md#what-you-need).
+Run these commands in the export. The first deliberately exits 1 and the
+second exits 0.
+
+```sh
+blood run shadecheck.main --release -- fog-cells legacy
+blood run shadecheck.main --release -- fog-cells
+```
+
+The `legacy` command uses the same fixture and the unchanged layout that
+[555ff6e](https://github.com/notakshayp/rakt/commit/555ff6e95f24064094131f520579baa92fbcf4e4)
+refuses. Its CPU path still finds four fogged view boxes. The second command
+binds a 2 × 2 × 2 simulation grid and then clears its density. The same setup
+runs at zero and both ±16,777,216 m origins with Vulkan validation enabled.
+
+| Observed on Linux x86-64 with llvmpipe (LLVM 19.1.7) | Legacy | With the density buffer |
+| --- | ---: | ---: |
+| Fogged boxes on CPU, per smoke frame | 4 | 4 |
+| Fogged boxes on device, per smoke frame | No dispatch | 4 |
+| Glow and ray-sum fields outside 0.00001 | No readback | 0 across six frames |
+| Largest field difference, rounded up | No readback | 0.000000106 |
+| Density buffer / total resident fixture bytes | No upload | 60 / 40,000 B |
+| Dispatches per frame | 0 | 2 |
+
+The check compares all four fields in each of 512 boxes and all 64 cumulative
+rays at every depth in each frame.
+Clear controls matched exactly and validation produced no stderr. The
+**Simulation fog on Vulkan** benchmark checks the same case. These are
+software Vulkan results. Metal and physical GPU timing remain open in
+[#209](https://github.com/notakshayp/rakt/issues/209).
+
+### Check fog cleanup on a failed pass
+
+From the same exported SDK with Blood 0.0.19 and Vulkan validation, run
+
+```sh
+VK_LAYER_DUPLICATE_MESSAGE_LIMIT=100 blood run shadecheck.main --release -- fog-cells-cleanup
+```
+
+The first control refuses the last allocation after creating 12 mapped
+buffers. The second completes the fog dispatch, then passes zero rays to
+the ray-sum dispatch. Both must refuse for the expected reason and shut down
+the software device without Vulkan validation messages. Check stdout and
+stderr. The JSON summary reports both expected refusals separately.
+
+For the control on [3ddcdc6](https://github.com/notakshayp/rakt/commit/3ddcdc60fab9ec6b2ad376737e2f5971dfe5611d),
+copy the revised shadecheck files into a disposable export. Restore the
+original body of `once` and move the deferred buffer-release loop in
+`fog_cells_case` back to the success exit. Keep the new refusal controls.
+
+| Validation reports on llvmpipe | Success-only cleanup | Cleanup on exit |
+| --- | ---: | ---: |
+| Last allocation refused | 24 | 0 |
+| Ray-sum dispatch refused | 30 | 0 |
+
+The first case left 12 buffers and their device allocations live. The second
+left 14 buffers, 14 device allocations, one pipeline and one shader module
+live. The regular six-frame `fog-cells` receipt is byte-identical after
+the fix. The shared **Simulation fog error cleanup on Vulkan** row checks
+both failure responses and refuses validation messages on either stream.
+The failure controls exercise resource ownership on software Vulkan.
+[Issue #209](https://github.com/notakshayp/rakt/issues/209)
+
 ## Limits
 
-- Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling, lamps with their shadows and decals are written this way so far. Fog from a simulation, with `cells`, is refused. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
+- Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling, lamps with their shadows and decals are written this way so far. The original `fog` pass refuses simulation grids. Use `fog_cells` to supply one. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
 - The Vulkan device was a software one. No time on graphics hardware is known.
 - The HLSL text compiles with `glslangValidator`. Microsoft's compiler has not seen it, and it has not run.
 - Lists only. Pictures, samplers, counters and shared memory within a group are missing.

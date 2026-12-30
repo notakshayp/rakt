@@ -65,6 +65,55 @@ priv fn shoulder_ok(run:ShoulderRun,laps:u64) -> bool {
         run.blocked == run.ray_clipped && run.clear_after == laps && run.grazing_mm == 1349 && run.max_extend_mm == 80
 }
 
+@derive(std.Json)
+priv struct ShoulderContact {
+    contact_body:u64
+    contact_depth_m:f64
+    clear_arm_mm:Option<u64>
+    parallel_clear:bool
+    still_clear:bool
+    projection_clear:bool
+    inward_clamped:bool
+    hidden_penetration_rejected:bool
+    ignored_penetration_clear:bool
+}
+
+priv fn shoulder_contact() -> Option<ShoulderContact> {
+    let world = rakt.physics.World {}
+    let wall = rakt.physics.Body {id:1,center:.{},half:.{x:1.0,y:1.0,z:1.0}}
+    if !rakt.physics.insert(mut world,[wall]) { return .None }
+    let pivot = rakt.physics.V {x:1.25}
+    let desired = rakt.physics.V {x:3.25}
+    let lens = rakt.spatial.projection(.{eye:.{x:desired.x,y:0.0,z:0.0}},320,180)
+    let contact = rakt.physics.overlap(world,.{center:pivot,radius:0.25},.{},0).hit ?? return .None
+    let away = rakt.camera.boom(world,pivot,desired,.{},.None)
+    let parallel = rakt.camera.boom(world,pivot,.{x:pivot.x,z:2.0},.{},.None)
+    let still = rakt.camera.boom(world,pivot,pivot,.{},.None)
+    let projected = rakt.camera.boom_projection(world,pivot,lens,.{},.None)
+    let inward = rakt.camera.boom(world,pivot,.{x:0.25},.{},.None)
+
+    // A second body penetrates the lens. The legacy overlap still orders the
+    // touching wall first because its stable body ID is smaller.
+    if !rakt.physics.insert(mut world,[.{id:2,center:.{x:1.4},radius:0.2}]) { return .None }
+    let hidden = rakt.physics.overlap(world,.{center:pivot,radius:0.25},.{},0).hit ?? return .None
+    .Some(.{contact_body:contact.id,contact_depth_m:contact.penetration,
+        clear_arm_mm:if away is .Some(pose) { .Some((pose.distance_m*1000.0).to_u64()) } else { .None },
+        parallel_clear:if parallel is .Some(pose) { pose.eye.z == 2.0 && pose.blocker is .None } else { false },
+        still_clear:if still is .Some(pose) { pose.distance_m == 0.0 && pose.blocker is .None } else { false },
+        projection_clear:if projected is .Some(pose) { pose.eye.x == desired.x && pose.blocker is .None } else { false },
+        inward_clamped:if inward is .Some(pose) { pose.eye.x == pivot.x &&
+            pose.distance_m == 0.0 && pose.blocker == .Some(1) } else { false },
+        hidden_penetration_rejected:hidden.id == contact.id &&
+            rakt.camera.boom(world,pivot,desired,.{},.None) is .None,
+        ignored_penetration_clear:rakt.camera.boom(world,pivot,desired,.{ignore:2},.None) is .Some(_)})
+}
+
+priv fn shoulder_contact_ok(result:ShoulderContact) -> bool {
+    result.contact_body == 1 && result.contact_depth_m == 0.0 && result.clear_arm_mm == .Some(2000) &&
+        result.parallel_clear && result.still_clear && result.projection_clear && result.inward_clamped &&
+        result.hidden_penetration_rejected && result.ignored_penetration_clear
+}
+
 pub fn shoulder_boom() -> u8 needs { std.sys.Clock,std.sys.Stdio } {
     provide { std.sys.Clock.Live,std.sys.SystemStdio } {
         let laps = 60u64
@@ -77,14 +126,127 @@ pub fn shoulder_boom() -> u8 needs { std.sys.Clock,std.sys.Stdio } {
         let data = std.json.encode(run)
         let matched = if std.json.encode(again) == data && reference.len() == 40*run.ticks &&
             reference.view_of() == replay.view_of() { run.ticks } else { 0 }
-        let ok = shoulder_ok(run,laps) && matched == run.ticks
-        std.sys.Stdio.write_out("{\"ok\":$ok,\"route\":$data,\"matched_ticks\":$matched,\"route_ns\":$elapsed}\n") ?? return 3
+        let contact = shoulder_contact() ?? return 1
+        let ok = shoulder_ok(run,laps) && matched == run.ticks && shoulder_contact_ok(contact)
+        std.sys.Stdio.write_out("{\"ok\":$ok,\"route\":$data,\"matched_ticks\":$matched,\"contact\":${std.json.encode(contact)},\"route_ns\":$elapsed}\n") ?? return 3
         if ok { 0 } else { 1 }
     }
+}
+
+test "shoulder pivot contact accepts tangency and rejects hidden penetration" {
+    let .Some(result) = shoulder_contact() else { assert false; return }
+    assert shoulder_contact_ok(result)
 }
 
 test "shoulder boom keeps the lens outside the wall on each walk" {
     let trace = std.bytes.Bytes.new()
     let .Some(run) = shoulder_route(1,mut trace) else { assert false; return }
     assert shoulder_ok(run,1) && trace.len() == 12000
+}
+
+priv const LENS_WALL_X:f64 = 0.33
+priv const LENS_SHIFT:f64 = -0.12
+
+@derive(std.Json)
+priv struct NearPlaneRun {
+    ticks:u64 = 0
+    clipped:u64 = 0
+    penetration_mm:u64 = 0
+    blocked:u64 = 0
+    clear_after:u64 = 0
+    max_extend_mm:u64 = 0
+    capture:rakt.spatial.Camera = .{eye:.{x:0.0,y:0.0,z:0.0}}
+}
+
+priv fn shoulder_near_plane(laps:u64,fitted:bool,mut trace:std.bytes.Bytes) -> Option<NearPlaneRun> {
+    let world = rakt.physics.World {}
+    if !rakt.physics.insert(mut world,[.{id:20,center:.{x:0.53,y:1.5,z:-1.0},
+        half:.{x:0.2,y:1.0,z:1.0}}]) { return .None }
+    let pivot = rakt.physics.V {x:-0.8,y:1.5,z:1.2}
+    let settings = rakt.camera.Boom {}
+    let run = NearPlaneRun {}
+    let previous:Option<f64> = .None
+    for tick in 0..laps*300 {
+        let phase = tick%300
+        let shoulder = std.f64.abs(phase.to_f64()-149.5)
+        let x = -0.8*std.num.clamp((shoulder-29.5)/60.0,0.0,1.0)
+        let camera = rakt.spatial.Camera {eye:.{x:x,y:1.5,z:-1.8},focal_px:90.0,near_m:0.25}
+        let lens = rakt.spatial.projection(camera,320,180)
+        lens.shift_x = LENS_SHIFT
+        let pose = (if fitted { rakt.camera.boom_projection(world,pivot,lens,settings,previous) }
+            else { rakt.camera.boom(world,pivot,camera_vec(camera.eye),settings,previous) }) ?? return .None
+        // At zero yaw and pitch the two right corners are the farthest into the
+        // wall. Both are within its vertical extent. Test the actual projection
+        // coordinates against the box, separately from the physics sweep.
+        let corner_x = pose.eye.x+(160.0/90.0-LENS_SHIFT)*0.25
+        let corner_z = pose.eye.z+0.25
+        if corner_x > LENS_WALL_X && corner_x <= 0.73 && corner_z >= -2.0 && corner_z <= 0.0 {
+            run.clipped += 1
+            let depth = std.f64.round((corner_x-LENS_WALL_X)*1000.0).to_u64()
+            run.penetration_mm = std.num.max(run.penetration_mm,depth)
+        }
+        if pose.blocker == .Some(20) { run.blocked += 1 }
+        if previous is .Some(before) && pose.distance_m > before {
+            let step = pose.distance_m-before
+            if step > settings.extend_m+0.000000001 { return .None }
+            run.max_extend_mm = std.num.max(run.max_extend_mm,std.f64.round(step*1000.0).to_u64())
+        }
+        if phase == 299 && pose.eye.x == x && pose.eye.z == -1.8 { run.clear_after += 1 }
+        if tick == 150 {
+            camera.eye = rakt.spatial.v(pose.eye.x,pose.eye.y,pose.eye.z)
+            run.capture = camera
+        }
+        trace.push_u64_le(std.f64.to_bits(pose.eye.x))
+        trace.push_u64_le(std.f64.to_bits(pose.eye.y))
+        trace.push_u64_le(std.f64.to_bits(pose.eye.z))
+        trace.push_u64_le(std.f64.to_bits(pose.distance_m))
+        trace.push_u64_le(pose.blocker ?? 0)
+        previous = .Some(pose.distance_m)
+        run.ticks += 1
+    }
+    .Some(run)
+}
+
+priv fn near_plane_image(camera:rakt.spatial.Camera) -> std.bytes.Bytes {
+    let view = rakt.spatial.begin(camera)
+    view.shift_x = LENS_SHIFT
+    for i in 0..view.canvas.rgb.len() { view.canvas.rgb[i] = 0x233148 }
+    trip_box(mut view,.{y:-0.1,z:1.0},.{},.{x:4.0,y:0.1,z:4.0},.{x:0.37,y:0.43,z:0.48},1)
+    trip_box(mut view,.{x:0.53,y:1.5,z:-1.0},.{},.{x:0.2,y:1.0,z:1.0},.{x:0.58,y:0.34,z:0.22},20)
+    trip_box(mut view,.{x:-0.8,y:1.1,z:1.2},.{},.{x:0.3,y:0.8,z:0.3},.{x:0.18,y:0.56,z:0.65},21)
+    trip_box(mut view,.{y:1.5,z:4.0},.{},.{x:3.0,y:1.5,z:0.12},.{x:0.27,y:0.35,z:0.40},22)
+    rakt.spatial.png(view)
+}
+
+pub fn camera_near_plane() -> u8 needs { std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.sys.Env } {
+    provide { std.sys.Clock.Live,std.sys.SystemStdio,std.sys.SystemFs,std.sys.SystemEnv } {
+        let args = std.os.args()
+        let capture = args.len() == 1 && args[0] == "--captures"
+        if !args.is_empty() && !capture { return 2 }
+        let laps = 60u64
+        let baseline_trace = std.bytes.Bytes.new()
+        let fixed = shoulder_near_plane(laps,false,mut baseline_trace) ?? return 1
+        let trace = std.bytes.Bytes.new()
+        let start = std.sys.Clock.now()
+        let fitted = shoulder_near_plane(laps,true,mut trace) ?? return 1
+        let elapsed = std.sys.Clock.now()-start
+        let replay = std.bytes.Bytes.new()
+        let repeated = shoulder_near_plane(laps,true,mut replay) ?? return 1
+        let fixed_data = std.json.encode(fixed)
+        let fitted_data = std.json.encode(fitted)
+        let matched = if trace.len() == 40*fitted.ticks && trace.view_of() == replay.view_of() &&
+            fitted_data == std.json.encode(repeated) { fitted.ticks } else { 0 }
+        let ok = fixed.ticks == laps*300 && fitted.ticks == fixed.ticks && fixed.clipped == laps*80 &&
+            fixed.penetration_mm == 144 && fixed.blocked == 0 && fitted.clipped == 0 &&
+            fitted.blocked > 0 && fitted.max_extend_mm > 0 && fitted.max_extend_mm <= 80 &&
+            fixed.clear_after == laps && fitted.clear_after == laps && matched == fitted.ticks
+        if capture && ok {
+            let dir = "prism-results/camera-near-plane"
+            std.sys.Fs.make_dir_all(dir) ?? return 3
+            std.sys.Fs.write_atomic("$dir/fixed-150.png",near_plane_image(fixed.capture)) ?? return 3
+            std.sys.Fs.write_atomic("$dir/fitted-150.png",near_plane_image(fitted.capture)) ?? return 3
+        }
+        std.sys.Stdio.write_out("{\"ok\":$ok,\"fixed\":$fixed_data,\"projection\":$fitted_data,\"matched_ticks\":$matched,\"route_ns\":$elapsed}\n") ?? return 3
+        if ok { 0 } else { 1 }
+    }
 }

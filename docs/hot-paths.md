@@ -43,23 +43,25 @@ Physics reuses its own storage and needs no change. A world still allocates whil
 
 ## Catch a regression
 
-Two checks run on every pull request.
+Two checks run every night on main and before a release. Pull request authors run both on their own machine and post the results. See [when each suite runs](benchmarks.md#when-each-suite-runs).
 
 1. **Reviewed baselines** runs in the shared suite on Linux and macOS. [The file](../bench/baselines.json) lists counters such as draws, triangles, uploaded bytes and allocations with the most each may reach. They depend on the work and not on the machine, so one unit over the ceiling fails and names the counter. A missing counter also fails. Lower a ceiling when a change improves it. Raise one only in a reviewed change that explains why.
-2. **Speed against the base revision** runs on Linux in the same job, so both versions share one machine. Reproduce it from a committed checkout with `blood run rakt.compare -- HEAD^1`, or name any revision.
+2. **Speed against the base revision** runs on Linux in its own **speed** job, so both versions share one machine. The nightly base is the last main revision that passed. Reproduce it from a committed checkout with `blood run rakt.compare -- HEAD^1`, or name any revision.
 
 The speed check builds the hot path benchmark from both revisions. It runs one system at a time, old and new back to back, in twelve pairs of alternating order. Each run contributes its fastest tenth of frames, because other work on the host can only add time.
 
 | Result | Rule | Fails |
 | --- | --- | --- |
 | Slower | At least 10% slower in the middle pair, and at least 5% slower in all but the two best pairs | Yes |
-| Allocates | More allocations than the base in any run | Yes |
+| Allocates | The largest measured allocation count or allocated byte total exceeds its base counterpart | Yes |
 | Unclear | A middle slowdown that does not repeat, or pairs that disagree by more than 25% | No. It makes no claim |
 | Steady, Faster | Everything else | No |
 
 Both sides build with `--lto full`. A plain `--release` build splits the program into units, and adding an unrelated file can move the split. Importing models did that: contacts between 400 spheres ran 1.17 times slower with no change to the physics source, and 1.02 times with `--lto full`. Build games with `--lto full` for steadier speed.
 
 A change below 10% can pass unnoticed, so several small slowdowns can add up. Compare with an older revision to check for that.
+
+The allocation columns show the maximum count and total allocated bytes observed in one 240-frame sample on each revision. Each maximum is calculated separately. Allocated bytes measure heap traffic during the timed work.
 
 Prove the alarm works with `blood run rakt.compare -- HEAD --plant slow`, which gives skinning about 20% more work, and `--plant alloc`, which allocates once in 240 frames. Both must exit 1. Comparing `HEAD` with itself must exit 0.
 
@@ -72,6 +74,20 @@ One trial on a shared four-core Linux virtual machine compared this revision wit
 | 1 | One allocation in 240 frames | 1 | 1.000 |
 
 Clean runs reported between zero and five of the first seven systems as unclear, depending on how busy the host was. An unclear system is not checked for speed in that run. A system that the base revision does not have is listed as new.
+
+### Run the comparison with an archive size limit
+
+Use a disposable Linux checkout and Blood 0.0.19. Build the comparator before applying a 128 MiB per-file limit in Bash, then compare the same committed revision on both sides.
+
+```sh
+mkdir -p out
+blood build rakt.compare --release -o out/compare-probe
+(ulimit -f 131072; ./out/compare-probe HEAD)
+```
+
+The [native check](https://github.com/notakshayp/rakt/actions/runs/52785996807/job/163386752912) ran the previous comparator on [4f4126b](https://github.com/notakshayp/rakt/commit/4f4126bec5d33bac6f8dc36fc8bfcef0cfa259c7) and the revised comparator on the same SDK inputs. The full Git archive was 180,756,480 bytes. The 128 MiB limit stopped the archive, giving exit 2 and leaving a 134,217,728-byte partial file.
+
+The revised comparator exports the 11,253,760-byte SDK archive and discards it after extraction. It completes all 11 native comparisons with exit 0. Every timing verdict was steady and every workload recorded zero heap allocations. The selected files match the previous export byte for byte. A 4 MiB limit still exits 2, a missing last Spheres sample still exits 1, and the historical Metal courtyard revision still skips. The comparator keeps the report and clears its run directory in each case. These are Linux comparison results for [#327](https://github.com/notakshayp/rakt/issues/327).
 
 ## Incomplete comparisons
 
@@ -87,7 +103,7 @@ Expect exit 1 and the following message. The report under `out/compare/report.md
 Missing or invalid new result for Spheres in pair 12
 ```
 
-Each sample must have one named row, 240 measured frames, a positive integer `p10_ns` and a nonnegative integer allocation count. The runner rejects a failed process, a malformed reply, a missing system or a changed name before computing a median. Both builds must send a successful empty array to finish. The [shared check](benchmarks.md) also verifies that the fastest tenth is no higher than the median.
+Each sample must have one named row, 240 measured frames, a positive integer `work` and `p10_ns`, and nonnegative integer `allocations` and `bytes` counters. The runner rejects a failed process, a malformed reply, a missing system or a changed name before computing a median. Both builds must send a successful empty array to finish. The [shared check](benchmarks.md) also verifies that the fastest tenth is no higher than the median.
 
 New systems may follow the last base system. For example, if the base stops after Spheres and the new revision also has Crates and Animation, the report marks both additions as new. If the base skips Crates and then reports Animation, the earlier empty reply hid a missing sample. The run fails at index 2. Returning the same system at two indices also fails.
 
@@ -103,4 +119,16 @@ A control based on `6c8b7b2` made the second system return exit 1. The earlier c
 
 ## Limits of the comparison
 
-The comparison checks the frame count and the timing and allocation fields it uses. The shared suite checks the full workload and expected list of systems. Older revisions without a comparable hot-path program still produce an explicit skip. An unclear ratio is inconclusive even when the sample is complete.
+The two builds must report the same workload count for each shared system. Every measured run must match that count. A changed count produces an incomplete comparison before reporting a ratio for that system. This catches changes in sample size, while the benchmark author still has to keep the workload definition comparable. The shared suite checks minimum workload counts and the expected list of systems. Older revisions without a comparable hot-path program still produce an explicit skip. An unclear ratio is inconclusive even when the sample is complete.
+
+For [#327](https://github.com/notakshayp/rakt/issues/327), start from a disposable checkout with Blood 0.0.19. Change the spheres count in `examples/consumer/prism/hotpaths.blood` from 400 to 600, leave the engine unchanged and commit the control. Run `blood run rakt.compare -- HEAD^1` from the repository root. On Linux x86-64 with [5f92f8c](https://github.com/notakshayp/rakt/commit/5f92f8cb21d9b7bd59ad8ac99469b3201a04ac65), the actual CPU runs produced a 1.609× ratio and a slower verdict. With the workload check, the command exits 1 with `Different workload for Spheres at system 0: 400 and 600`, and the report carries no Spheres ratio. This control checks which sampled measurements the comparison accepts. It measures no device or display timing.
+
+### Detect a larger allocation
+
+In a disposable checkout with Blood 0.0.19, call only `hot_skinning` at system index zero in `prism.hotpaths`. Keep the usual empty response at higher indices. In `hot_skinning`, remove `plant == "alloc" &&` from the allocation condition so frame 100 always allocates. Commit the fixture with the existing `Vec.filled<u64>(4,t)`. Change only `4` to `256` and commit again. Then compare the two fixture revisions.
+
+```sh
+blood run rakt.compare -- HEAD^1
+```
+
+The native Linux x86-64 samples both ran 21,504 skinned vertices for 240 measured frames with identical result checks. Both allocated once. Changing the size increased the measured total from 40 to 2,056 bytes. The comparator from [41aef92](https://github.com/notakshayp/rakt/commit/41aef926744a0ccc3f0304c9e7c97c8add2f1b55) reported a steady timing ratio and exited 0. The revised report shows `1 → 1` allocations and `40 → 2056` allocated bytes, and exits 1 with an `allocates` verdict. Comparing the second fixture revision with itself reports `2056 → 2056` bytes and exits 0. This checks allocation evidence and uses CPU measurements. [Issue #327](https://github.com/notakshayp/rakt/issues/327)

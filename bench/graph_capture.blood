@@ -1,0 +1,119 @@
+namespace rakt.checks
+
+priv fn raster_row(v:std.json.Value,tick:u64,k:u64) -> bool {
+    let n = 57600*k*k
+    let upload = num(v,"upload_bytes")
+    let payload = num(v,"payload_bytes")
+    let triangles = num(v,"triangles")
+    // Even if all its indices repeat, a draw needs at least one vertex.
+    if obj(v,"tick").as_u64() != .Some(tick) || num(v,"width") != 320*k || num(v,"height") != 180*k ||
+       num(v,"pixels") != n || num(v,"signature") == 0 || num(v,"draws") != 3 ||
+       obj(v,"passes").encode() != "[13,47,82]" || obj(v,"groups").encode() != "[3,1]" ||
+       num(v,"signature") > n*257*0xffffff || triangles < (if k == 1 { 100000u64 } else { 1000000u64 }) ||
+       num(v,"split_bytes") != 36*n || num(v,"fused_bytes") != 4*n ||
+       upload < 48 || upload > rakt.graph.MAX_RASTER_BYTES || upload%4 != 0 ||
+       triangles > (upload-48)/12 || payload != upload+12*n ||
+       num(v,"allocation_bytes") < payload { return false }
+    for part in ["cpu","split","fused","device"] {
+        if obj(v,"wrong_$part").as_u64() != .Some(0) { return false }
+    }
+    for part in ["cpu_split","cpu_fused","device_split","device_fused"] {
+        if num(v,"${part}_ns") == 0 { return false }
+    }
+    true
+}
+
+priv fn raster_valid(v:std.json.Value) -> bool {
+    let rows = obj(v,"rows")
+    let caps = obj(v,"capabilities")
+    if !yes(v,"ok") || !yes(v,"validation") || obj(v,"software").as_bool() is .None ||
+       rakt.host.string(v,"device").is_empty() || rakt.host.string(caps,"backend") != "Vulkan" ||
+       !yes(caps,"fusion") || num(v,"control_pixels") != 1296 ||
+       num(v,"frames") != 10 || rows.len() != 10 || num(v,"pixels") != 4896000 ||
+       obj(v,"wrong").as_u64() != .Some(0) { return false }
+    for flag in ["tile","hdr","msaa4","fetch","indirect","arrays"] {
+        if obj(caps,flag).as_bool() != .Some(false) { return false }
+    }
+    let ticks = [0u64,72,144,216,287]
+    for i in 0u64..10 {
+        let row = rows.at(i) ?? return false
+        if !raster_row(row,ticks[i/2],if i%2 == 0 { 1 } else { 4 }) { return false }
+        for j in 0..i {
+            if num(row,"signature") == num(rows.at(j) ?? .Null,"signature") { return false }
+        }
+    }
+    true
+}
+
+priv fn raster_picture(cpu:[u8],gpu:[u8],frame:std.json.Value) -> bool {
+    if cpu != gpu { return false }
+    let p = rakt.assets.png_pixels(cpu,1280) ?? return false
+    if p.width != num(frame,"width") || p.height != num(frame,"height") ||
+       p.width*p.height != num(frame,"pixels") || p.rgba.len() != p.width*p.height*4 { return false }
+    // The two files agree byte for byte. Decode once and recover the
+    // bottom-up frame order from the top-down PNG before checking the row.
+    let sig = 0u64
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let k = 4*(y*p.width+x)
+            if p.rgba[k+3] != 255 { return false }
+            let rgb = p.rgba[k].to_u64()*65536+p.rgba[k+1].to_u64()*256+p.rgba[k+2].to_u64()
+            let i = (p.height-1-y)*p.width+x
+            sig += (1+i%257)*rgb
+        }
+    }
+    sig > 0 && sig == num(frame,"signature")
+}
+
+priv fn raster_images(consumer:str,dir:str,frame:std.json.Value) -> bool needs { std.sys.Fs } {
+    let cpu = std.sys.Fs.read("$consumer/prism-results/graph/cpu.png") ?? return false
+    let gpu = std.sys.Fs.read("$consumer/prism-results/graph/vulkan.png") ?? return false
+    if !raster_picture(cpu.view_of(),gpu.view_of(),frame) { return false }
+    std.sys.Fs.write_atomic("$dir/aerostat-cpu.png",cpu) ?? return false
+    std.sys.Fs.write_atomic("$dir/aerostat-vulkan.png",gpu) ?? return false
+    true
+}
+
+priv fn raster_device_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let name = "Indexed graph on Vulkan"
+    let missing = vulkan_require(false)
+    if !missing.is_empty() { vulkan_skip(mut r,name,missing); return }
+    let run = hear(consumer,"env",["VK_LAYER_VALIDATE_SYNC=1",
+        "blood","run","graphcheck.main","--release"])
+    let v = parse(run.line)
+    let frame = obj(v,"rows").at(5) ?? .Null
+    let ok = run.there && run.clean && raster_valid(v) && raster_images(consumer,r.dir,frame)
+    let device = rakt.host.string(v,"device")
+    vulkan_rows(mut r,name,ok,"$device · 5 camera positions at two sizes · 4,896,000 pixels per pair · zero RGB differences across split and fused draws · 1,296 in the one-code control · ${num(frame,"triangles")} triangles at 720p",v)
+}
+
+test "shared raster benchmark rejects missing counts and changed evidence" {
+    let prefix = r#"{"tick":0,"width":320,"height":180,"pixels":57600,"signature":728,"draws":3,"triangles":192606,"passes":[13,47,82],"groups":[3,1],"split_bytes":2073600,"fused_bytes":230400,"upload_bytes":5443720,"payload_bytes":6134920,"allocation_bytes":6152000,"cpu_split_ns":125,"cpu_fused_ns":73,"device_split_ns":92,"device_fused_ns":31,"wrong_cpu":0,"wrong_split":0,"wrong_fused":0"#
+    let valid = parse("$prefix,\"wrong_device\":0}")
+    assert raster_row(valid,0,1)
+    assert !raster_row(valid,72,1) && !raster_row(valid,0,4)
+    assert !raster_row(parse("$prefix}"),0,1)
+    assert !raster_row(parse("$prefix,\"wrong_device\":1}"),0,1)
+    let changed = valid.encode()
+    assert !raster_row(parse(changed.replace("192606","500000")),0,1)
+    assert !raster_row(parse(changed.replace("5443720","5443719").replace("6134920","6134919")),0,1)
+    assert !raster_row(parse(changed.replace("728","18446744073709551615")),0,1)
+    assert !raster_valid(.Null) && !raster_valid(parse(r#"{"ok":true,"frames":10,"rows":[]}"#))
+}
+
+test "shared raster benchmark ties both pictures to the recorded pixels" {
+    let frame = parse(r#"{"width":2,"height":2,"pixels":4,"signature":197637}"#)
+    let bad = Vec.filled<u8>(1024,12)
+    assert !raster_picture(bad.view_of(),bad.view_of(),frame)
+    // PNG rows begin at the top. In the frame these colors are 1, 2,
+    // 65536, 256 in that order, weighted by 1, 2, 3, 4.
+    let a = rakt.pixels.png_rgb(2,2,[0u8,1,0,0,0,1,0, 0,0,0,1,0,0,2])
+    let b = rakt.pixels.png_rgb(2,2,[0u8,1,0,0,0,1,0, 0,0,0,1,0,0,3])
+    assert raster_picture(a.view_of(),a.view_of(),frame)
+    assert !raster_picture(a.view_of(),b.view_of(),frame)
+    assert !raster_picture(b.view_of(),b.view_of(),frame)
+    assert !raster_picture(a.view_of(),a.view_of(),parse(frame.encode().replace("\"width\":2","\"width\":1")))
+    assert !raster_picture(a.view_of(),a.view_of(),parse(frame.encode().replace("197637","197638")))
+    a.set(15,1)
+    assert !raster_picture(a.view_of(),a.view_of(),frame)
+}

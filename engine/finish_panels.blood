@@ -1,0 +1,157 @@
+namespace rakt.finish
+
+// Matte and shiny light from a light with a size: a rectangle, a disc or a
+// ball of `rakt.panels`. See docs/shiny-lights.md.
+//
+// A surface throws light from the way l to the eye v where one of its tiny
+// facets lies square to v + l. Squash all heights by the square of the
+// roughness, and the facets that the eye can see fill an even half ball
+// (Dupuy and Benyoub, Sampling visible GGX normals with spherical caps, 2023).
+// Even means as the eye sees it: flat, as a round picture. The light covers a
+// patch of the ball. The shine is that patch, with what each spot passes on.
+
+/// The rim of the patch is halved until each piece is at most this far from
+/// straight. The radius of the ball is one, so a piece is at most 0.29 long.
+const PANEL_BENT:f64 = 0.01
+/// Steps from the middle of the patch to its rim, and how many more for a rim
+/// at a distance of one.
+const PANEL_STEPS:f64 = 4.0
+const PANEL_MORE:f64 = 8.0
+/// A point stands for a light when half its size over its distance is at most
+/// both of these, the second times the roughness squared and the cosine of the view.
+const PANEL_FAR:f64 = 1.0/96.0
+const PANEL_FAR_SHINE:f64 = 0.2
+
+/// Light from a light with a size on a prepared finish, towards the eye, for
+/// a lamp of this power: the matte and the shiny part together. `None` for
+/// what `rakt.panels.incoming` and `light` refuse, for a tube, and for a finish with a coat,
+/// sheen, flakes, brushed metal or transmission. No shadow and no emission.
+pub fn panel(h:Hit,l:rakt.panels.Panel,p:rakt.spatial.Point,power:rakt.spatial.Point) -> Option<rakt.spatial.Point> {
+    let m = h.m
+    if !bounded(power,65504.0) || m.coat != 0.0 || m.sheen != 0.0 || m.flakes != 0.0 || m.anisotropy != 0.0 || m.transmission != 0.0 { return .None }
+    let none = rakt.spatial.v(0.0,0.0,0.0)
+    let sides = [rakt.panels.Side {from:none,bend:none,to:none};9]
+    let count = rakt.panels.outline(l,p,h.n,mut sides) ?? return .None
+    let (to,bright) = rakt.panels.seen(l,p) ?? return .None
+    if count == 0 || bright == 0.0 { return .Some(none) }
+    let k = if panel_far(h,l,to) {
+        rakt.motion.scale(light(h,to,rakt.spatial.v(1.0,1.0,1.0)) ?? return .None,rakt.panels.as_point(l,p,to) ?? return .None)
+    } else {
+        let shine = panel_sum(h,sides[0..count],false)
+        let all = if h.share.diffuse == 0.0 { shine } else { rakt.motion.plus(shine,panel_sum(h,sides[0..count],true)) }
+        rakt.motion.scale(all,bright*h.fraction*m.sample.alpha)
+    }
+    .Some(.{x:panel_lit(k.x)*power.x,y:panel_lit(k.y)*power.y,z:panel_lit(k.z)*power.z})
+}
+/// Next to nothing, rounding can end up below it.
+priv fn panel_lit(k:f64) -> f64 { if k < 0.0 { 0.0 } else { k } }
+priv fn panel_far(h:Hit,l:rakt.panels.Panel,to:rakt.spatial.Point) -> bool {
+    let size = rakt.panels.half(l)
+    let least = std.f64.min(PANEL_FAR,PANEL_FAR_SHINE*h.base.ax*h.nv)
+    size*size <= least*least*rakt.spatial.dot(to,to) && rakt.spatial.dot(to,h.n) >= size
+}
+
+/// The half ball, which the eye sees along `top`. Matte light uses the ways to
+/// the light themselves in place of the facets: `v` is zero and `a` is one.
+@derive(Copy)
+priv struct PanelView { n:rakt.spatial.Point, v:rakt.spatial.Point, a:f64, long:f64, top:rakt.spatial.Point }
+priv fn panel_view(h:Hit,matte:bool) -> PanelView {
+    let a = if matte { 1.0 } else { h.base.ax }
+    // The eye among the squashed facets.
+    let eye = if matte { h.n } else { rakt.motion.plus(rakt.motion.scale(h.v,a),rakt.motion.scale(h.n,(1.0-a)*h.nv)) }
+    let long = std.f64.sqrt(rakt.spatial.dot(eye,eye))
+    .{n:h.n,v:if matte { rakt.spatial.v(0.0,0.0,0.0) } else { h.v },a:a,long:long,top:rakt.motion.scale(eye,1.0/long)}
+}
+
+/// The rim of the patch in pieces: the middle of each, and twice the area of
+/// the slice from the middle of the ball, as the direction it faces. All slices
+/// together are `area`. It points to the middle of the patch, and its part
+/// along `top` is the patch as the eye sees it.
+const PANEL_MOST:u64 = 160
+priv struct PanelRim { count:u64, area:rakt.spatial.Point, middle:[rakt.spatial.Point;160], slice:[rakt.spatial.Point;160] }
+priv fn panel_rim(w:PanelView,sides:[rakt.panels.Side]) -> PanelRim {
+    let none = rakt.spatial.v(0.0,0.0,0.0)
+    let rim = PanelRim {count:0,area:none,middle:[none;160],slice:[none;160]}
+    for s in sides {
+        let from = panel_spot(w,s,0.0)
+        let to = panel_spot(w,s,1.0)
+        // A round rim has eight sides or more. The few of a rectangle start in halves.
+        if sides.len() < 8 {
+            let m = panel_spot(w,s,0.5)
+            panel_halve(w,s,0.0,0.5,from,m,mut rim)
+            panel_halve(w,s,0.5,1.0,m,to,mut rim)
+        } else { panel_halve(w,s,0.0,1.0,from,to,mut rim) }
+    }
+    rim
+}
+
+/// What the eye gets for a brightness of one, shiny or matte.
+priv fn panel_sum(h:Hit,sides:[rakt.panels.Side],matte:bool) -> rakt.spatial.Point {
+    let w = panel_view(h,matte)
+    let rim = panel_rim(w,sides)
+    let sum = rakt.spatial.v(0.0,0.0,0.0)
+    let size = std.f64.sqrt(rakt.spatial.dot(rim.area,rim.area))
+    if size == 0.0 { return sum }
+    let middle = rakt.motion.scale(rim.area,1.0/size)
+    let all = 0.0
+    for i in 0..rim.count {
+        let way = rakt.spatial.minus(rim.middle[i],middle)
+        let steps = std.f64.floor(PANEL_STEPS+PANEL_MORE*std.f64.sqrt(rakt.spatial.dot(way,way)))
+        let slice = rakt.spatial.dot(rim.slice[i],middle)/steps
+        for k in 0..steps.to_u64() {
+            // Even steps in s, with 1 - s*s of the way out: they crowd at the rim.
+            let s = (k.to_f64()+0.5)/steps
+            let t = 1.0-s*s
+            let p = rakt.motion.plus(middle,rakt.motion.scale(way,t))
+            let near = 1.0/rakt.spatial.dot(p,p)
+            let k = std.f64.sqrt(near)
+            let height = std.f64.max(0.0,rakt.spatial.dot(p,w.top)*k)
+            let up = rakt.spatial.dot(p,w.n)*k
+            // How much of the picture this spot stands for.
+            let part = slice*s*t*height*near*k
+            all += part
+            // The height of the light above the surface, there.
+            let z = std.f64.min(1.0,if matte { up } else { 2.0*height*w.long*up/(w.a*w.a*(1.0-up*up)+up*up)-h.nv })
+            if z <= 0.0 { continue }
+            let b = divide(h.m,z)
+            if matte { sum.x += part*std.f64.min(h.share.diffuse,b.diffuse); continue }
+            // The facets that hide the light.
+            let left = part*2.0*z/(z+std.f64.sqrt(w.a*w.a+(1.0-w.a*w.a)*z*z))
+            sum.x += left*std.f64.min(h.share.spec.x,b.spec.x)
+            sum.y += left*std.f64.min(h.share.spec.y,b.spec.y)
+            sum.z += left*std.f64.min(h.share.spec.z,b.spec.z)
+        }
+    }
+    if all == 0.0 { return rakt.spatial.v(0.0,0.0,0.0) }
+    let seen = rakt.spatial.dot(rim.area,w.top)/(3.141592653589793*all)
+    if matte { return rakt.motion.scale(h.m.sample.albedo,0.5*seen*sum.x) }
+    // The whole picture stands for all facets that the eye sees.
+    rakt.motion.scale(sum,seen*w.long/(w.long+h.nv))
+}
+
+/// Where the place at t on a side of the light lies on the ball.
+priv fn panel_spot(w:PanelView,s:rakt.panels.Side,t:f64) -> rakt.spatial.Point {
+    let l = rakt.motion.plus(rakt.motion.scale(s.from,(1.0-t)*(1.0-t)),rakt.motion.plus(rakt.motion.scale(s.bend,2.0*t*(1.0-t)),rakt.motion.scale(s.to,t*t)))
+    let q = rakt.motion.plus(rakt.motion.scale(w.v,std.f64.sqrt(rakt.spatial.dot(l,l))),l)
+    let r = rakt.motion.plus(q,rakt.motion.scale(w.n,(w.a-1.0)*rakt.spatial.dot(q,w.n)))
+    rakt.motion.scale(r,1.0/std.f64.sqrt(rakt.spatial.dot(r,r)))
+}
+priv fn panel_halve(w:PanelView,s:rakt.panels.Side,t0:f64,t1:f64,from:rakt.spatial.Point,to:rakt.spatial.Point,mut rim:PanelRim) {
+    let t = 0.5*(t0+t1)
+    let m = panel_spot(w,s,t)
+    let bent = rakt.spatial.minus(m,rakt.motion.scale(rakt.motion.plus(from,to),0.5))
+    let done = rakt.spatial.dot(bent,bent) <= PANEL_BENT*PANEL_BENT
+    // The rest of the room is kept for the halves that still wait.
+    if done || t1-t0 < 0.000000001 || rim.count >= PANEL_MOST-40 {
+        // The piece counts as a parabola. An outline runs clockwise.
+        let curve = rakt.motion.plus(rakt.spatial.cross(m,from),rakt.spatial.cross(to,m))
+        let slice = rakt.motion.scale(rakt.spatial.minus(rakt.motion.scale(curve,4.0),rakt.spatial.cross(to,from)),1.0/3.0)
+        rim.middle[rim.count] = m
+        rim.slice[rim.count] = slice
+        rim.area = rakt.motion.plus(rim.area,slice)
+        rim.count += 1
+        return
+    }
+    panel_halve(w,s,t0,t,from,m,mut rim)
+    panel_halve(w,s,t,t1,m,to,mut rim)
+}
