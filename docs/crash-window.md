@@ -61,6 +61,44 @@ printf '%s' '{"crc32":' > "$dir/store/slot-1-0.json"
 
 Each replay confirms position 110 and the gate opening at tick 3,530. With Blood 0.0.19 on Linux, [a0eabb8](https://github.com/notakshayp/rakt/commit/a0eabb84327e9ce5e80db1ab79ef571b3d8f7989) reported `"recovery":"interrupted"` for the already committed bytes, while the revised reader reports `"recovery":null` and replays the same 120 inputs. The recovery command leaves the pending file intact. The writer probe exercises a separate interruption before publication. Truncation is injected into the disposable test store. Power loss and a physical full disk still need verification.
 
+### Publish when a second payload write is refused
+
+The **Gate crash recovery** row checks that the published file has the same filesystem identity as the validated pending file. The writer renames it within the store directory. A failed rename leaves the previous committed generation available.
+
+On Linux with Blood 0.0.19, use the headless and staged-writer builds above. For the before result, copy only the updated `bench/crash_store.blood` into [4d06510](https://github.com/notakshayp/rakt/commit/4d065107c133e3bdb11963ca51ce2e245c0deae4) before building. This probe saves generation 1, pauses generation 2 after staging, sets a zero-byte file-size limit on the paused writer and then resumes it. The limit is applied only to the writer process.
+
+```sh
+python3 - <<'PY'
+import pathlib, resource, signal, subprocess, tempfile
+
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+with tempfile.TemporaryDirectory(dir="out") as scratch:
+    directory = pathlib.Path(scratch)
+    first = directory / "first.json"
+    store = directory / "store"
+    subprocess.run(["./rakt", "crash-window", "demo", first], check=True)
+    subprocess.run(["./rakt", "crash-window", "checkpoint", first, store], check=True)
+    with subprocess.Popen(
+        ["./out/gate-crash-stage", store, directory / "next.json", "--publish-after-input"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, restore_signals=False,
+    ) as writer:
+        assert writer.stderr.readline().strip() == "staged"
+        resource.prlimit(writer.pid, resource.RLIMIT_FSIZE, (0, 0))
+        report, _ = writer.communicate("p", timeout=10)
+        print(writer.returncode, report.strip())
+    subprocess.run(["./rakt", "crash-window", "recover", store], check=True)
+PY
+```
+
+| Result under the limit | Previous writer | Current writer |
+| --- | --- | --- |
+| Publish exit | 3, `publish` error | 0, `same_file: true` |
+| Fresh process recovers | Generation 1, tick 3,601, `interrupted` | Generation 2, tick 3,602 |
+| Inputs verified | 120 | 121 |
+
+Generation 1 stayed byte-identical in both runs. The process limit exercises a real rejected payload write. Disk exhaustion, directory metadata exhaustion and power-loss durability remain open.
+
 ## Capture a Gate goal timeout
 
 Opt in with `scenario run gate --crash-store DIR` to save the final inputs when the Gate scenario finishes without meeting its goal. The command keeps exit status 1 and the ordinary `goal_timeout` diagnostic. Its `crash_capture` field gives the committed generation or the storage error. Successful scenarios, invalid fixtures and runs without the flag do not write a crash capture.
@@ -273,3 +311,31 @@ supervised exit=3
 The supervisor reads the receipt pipe during the run. Reads and reaping share the original deadline. The supervisor stops the worker before it publishes a capture from the validated prefix. The protocol still rejects truncated, malformed and oversized receipt data. The local store contains only the typed Gate replay window.
 
 The `--terminate` control sends SIGTERM after the same route. It returns exit 3 with `gate_worker_io` and leaves the store empty. The shared Gate trap capture check covers the bounds trap, abort, arithmetic, bus and segmentation signals, watchdog and ordinary exits. Live games, other exit causes, general event logs and physical disk failures still need verification. A worker that stops before the first completed step has no replay to save.
+
+### Capture a Gate worker illegal-instruction signal
+
+For [#219](https://github.com/notakshayp/rakt/issues/219), the native probe sends itself SIGILL after 140 completed Gate steps. It does this without executing an illegal instruction and disables core files. The companion worker returns the same number through ordinary process exit.
+
+```sh
+mkdir -p out
+dir=$(mktemp -d out/gate-illegal.XXXXXX)
+blood build rakt.headless --release -o rakt
+blood build rakt.checks.gate_trap_probe --release -o out/gate-trap-probe
+status=0
+./out/gate-trap-probe "$dir/store" --illegal || status=$?
+printf 'supervisor exit=%s\n' "$status"
+./rakt crash-window recover "$dir/store"
+status=0
+./out/gate-trap-probe "$dir/ordinary" --exit-illegal || status=$?
+printf 'ordinary supervisor exit=%s\n' "$status"
+test ! -e "$dir/ordinary"
+```
+
+Copy just the updated fixture `bench/crash_store.blood` into [19edc4b](https://github.com/notakshayp/rakt/commit/19edc4b968a34e0df3023bdf848f5ae5d762c48c) and build it for the before result. The old Linux supervisor returned `gate_worker_io` and exit 3. A fresh recovery process reported `empty`. The revised supervisor returned exit 132 and preserved the validated prefix:
+
+```text
+{"ok":false,"error":"worker_illegal_instruction","worker_signal":4,"tick":140,"crash_capture":{"ok":true,"generation":1}}
+{"ok":true,"generation":1,"recovery":null,"checkpoint_tick":20,"verified_inputs":120,"state":{"tick":140,"x":72,"opened_at":30}}
+```
+
+An ordinary worker exit 132 still returns `gate_worker_io` with supervisor exit 3 and leaves no store. This is the Gate fixture. General live-game capture and physical storage failures remain open.

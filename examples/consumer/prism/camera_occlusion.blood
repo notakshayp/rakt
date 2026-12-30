@@ -1,0 +1,112 @@
+namespace prism
+
+priv const OCCLUSION_TICKS:u64 = 120
+priv const OCCLUSION_PILLAR:rakt.physics.V = .{x:0.95,y:1.4,z:-2.5}
+priv const OCCLUSION_HALF:rakt.physics.V = .{x:0.32,y:1.4,z:0.18}
+priv const OCCLUSION_FILTER:rakt.physics.Filter = .{layer:1,mask:2}
+
+@derive(std.Json)
+priv struct OcclusionRoute {
+    ticks:u64 = 0
+    hidden_partner_ticks:u64 = 0
+    alternate_ticks:u64 = 0
+    partner_pixels_at_60:u64 = 0
+    back_to_primary:bool = false
+}
+
+priv fn occlusion_targets(tick:u64) -> [rakt.camera.GroupTarget;2] {
+    let progress = 60.0-std.f64.abs(tick.to_f64()-60.0)
+    [.{center:rakt.spatial.v(-1.2,1.4,0.0),radius_m:0.9},
+     .{center:rakt.spatial.v(0.55+0.022*progress,1.4,0.0),radius_m:0.9}]
+}
+
+priv fn occlusion_camera(world:rakt.physics.World,targets:[rakt.camera.GroupTarget],
+                         choose_clear:bool) -> Option<rakt.spatial.Camera> {
+    let camera = rakt.spatial.Camera {eye:rakt.spatial.v(0.0,1.4,-5.0),focal_px:100.0}
+    let lens = rakt.spatial.projection(camera,320,180)
+    if !choose_clear {
+        let frame = rakt.camera.frame_group(lens,targets,0.1,0.0) ?? return .None
+        return .Some(frame.camera)
+    }
+    if rakt.camera.group_centers_visible(world,lens,targets,0.1,OCCLUSION_FILTER) { return .Some(camera) }
+    lens.camera.eye.x = -2.2
+    if rakt.camera.group_centers_visible(world,lens,targets,0.1,OCCLUSION_FILTER) { .Some(lens.camera) }
+    else { .None }
+}
+
+priv fn occlusion_picture(camera:rakt.spatial.Camera,targets:[rakt.camera.GroupTarget;2]) -> rakt.spatial.View {
+    let view = group_view(camera,targets)
+    trip_box(mut view,OCCLUSION_PILLAR,.{},OCCLUSION_HALF,.{x:0.35,y:0.41,z:0.47},22)
+    view
+}
+
+priv fn occlusion_route(world:rakt.physics.World,choose_clear:bool,
+                        mut trace:std.bytes.Bytes) -> Option<OcclusionRoute> {
+    let report = OcclusionRoute {}
+    for tick in 0u64..OCCLUSION_TICKS {
+        let targets = occlusion_targets(tick)
+        let camera = occlusion_camera(world,targets,choose_clear) ?? return .None
+        let view = occlusion_picture(camera,targets)
+        let lead = 0u64
+        let partner = 0u64
+        for id in view.objects {
+            if id == 1 { lead += 1 }
+            if id == 2 { partner += 1 }
+        }
+        if lead == 0 { return .None }
+        if partner == 0 { report.hidden_partner_ticks += 1 }
+        if camera.eye.x != 0.0 { report.alternate_ticks += 1 }
+        if tick == 60 { report.partner_pixels_at_60 = partner }
+        if tick == OCCLUSION_TICKS-1 { report.back_to_primary = camera.eye.x == 0.0 }
+        report.ticks += 1
+        trace.push_u64_le(std.f64.to_bits(camera.eye.x))
+        trace.push_u64_le(lead)
+        trace.push_u64_le(partner)
+    }
+    .Some(report)
+}
+
+pub fn camera_occlusion() -> u8 needs { std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.sys.Env } {
+    provide { std.sys.Clock.Live,std.sys.SystemStdio,std.sys.SystemFs,std.sys.SystemEnv } {
+        let args = std.os.args()
+        let capture = args.len() == 1 && args[0] == "--captures"
+        if !args.is_empty() && !capture { return 2 }
+        let world = rakt.physics.World {}
+        if !rakt.physics.insert(mut world,[.{id:22,center:OCCLUSION_PILLAR,
+            half:OCCLUSION_HALF,filter:.{layer:2}}]) { return 1 }
+        let trace = std.bytes.Bytes.new()
+        let baseline = occlusion_route(world,false,mut trace) ?? return 1
+        trace.clear()
+        let started = std.sys.Clock.now()
+        let clear = occlusion_route(world,true,mut trace) ?? return 1
+        let elapsed = std.sys.Clock.now()-started
+        let replay = std.bytes.Bytes.new()
+        let repeated = occlusion_route(world,true,mut replay) ?? return 1
+        let matched = if trace.len() == 24*clear.ticks && trace.view_of() == replay.view_of() &&
+            std.json.encode(repeated) == std.json.encode(clear) { clear.ticks } else { 0 }
+        let ok = baseline.hidden_partner_ticks > 0 && baseline.partner_pixels_at_60 == 0 &&
+            clear.hidden_partner_ticks == 0 && clear.partner_pixels_at_60 > 0 &&
+            clear.alternate_ticks > 0 && clear.alternate_ticks < clear.ticks &&
+            clear.back_to_primary && matched == OCCLUSION_TICKS
+        if capture && ok {
+            let dir = "prism-results/camera-occlusion"
+            let _ = std.sys.Fs.make_dir_all(dir) ?? return 3
+            let targets = occlusion_targets(60)
+            let a = occlusion_camera(world,targets,false) ?? return 1
+            let b = occlusion_camera(world,targets,true) ?? return 1
+            std.sys.Fs.write_atomic("$dir/frustum-60.png",rakt.spatial.png(occlusion_picture(a,targets))) ?? return 3
+            std.sys.Fs.write_atomic("$dir/clear-60.png",rakt.spatial.png(occlusion_picture(b,targets))) ?? return 3
+        }
+        std.sys.Stdio.write_out("{\"ok\":$ok,\"frustum\":${std.json.encode(baseline)},\"clear\":${std.json.encode(clear)},\"matched_ticks\":$matched,\"route_ns\":$elapsed}\n") ?? return 3
+        if ok { 0 } else { 1 }
+    }
+}
+
+test "group camera selection can refuse both authored views behind a wall" {
+    let world = rakt.physics.World {}
+    let targets = occlusion_targets(60)
+    assert rakt.physics.insert(mut world,[.{id:22,center:.{y:1.4,z:-2.5},
+        half:.{x:4.0,y:1.4,z:0.18},filter:.{layer:2}}])
+    assert occlusion_camera(world,targets,false) is .Some(_)
+    assert occlusion_camera(world,targets,true) is .None
+}
