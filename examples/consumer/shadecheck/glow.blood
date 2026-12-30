@@ -6,11 +6,15 @@ namespace shadecheck
 @derive(std.Json)
 priv struct GlowRow { calls:u64, bytes:u64, scene:u64, frame:u64, rows:u64, groups:u64, places:u64, mean:f64, light:f64, worst:f64, stored:f64, wrong_seen:f64, device_ns:u64, cpu_ns:u64, door_blocks_home:bool, door_blocks_parked:bool }
 priv struct Ready { module:u64, pipeline:u64 }
+priv enum GlowFailure { Clean, Allocation, Dispatch }
 priv fn ready(mut d:vulkan.Device,mut p:vulkan.Pen,k:rakt.shade.Kernel) -> Result<Ready,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs } {
     let .Ok(s) = rakt.shade.write(k,.Glsl) else { return .Err(.{call:"write",code:-1}) }
     let words = vulkan.compile(s,"comp","prism-results/shade/run-${k.name}") ?? return .Err(.{call:"glslang",code:-1})
     let m = match vulkan.shader(d,mut p,words.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
-    match vulkan.compute(d,mut p,m) { .Ok(q) => .Ok(.{module:m,pipeline:q}), .Err(e) => .Err(move e) }
+    match vulkan.compute(d,mut p,m) {
+        .Ok(q) => .Ok(.{module:m,pipeline:q}),
+        .Err(e) => { vulkan.drop_shader(d,m); .Err(move e) }
+    }
 }
 priv fn whole(mut d:vulkan.Device,mut p:vulkan.Pen,v:[u32]) -> Result<vulkan.Buffer,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap } {
     let b = match vulkan.buffer(mut d,mut p,std.num.max<u64>(v.len()*4,4)) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
@@ -19,20 +23,28 @@ priv fn whole(mut d:vulkan.Device,mut p:vulkan.Pen,v:[u32]) -> Result<vulkan.Buf
 }
 /// Bounced light in both scenes. The device keeps the light of its own grid
 /// from frame to frame. `bent` makes the device believe in another sky.
-priv fn glow(mut p:vulkan.Pen,mut out:Vec<GlowRow>,scene:u64,frames:u64,bent:bool,origin:Option<(f64,u64)>,absolute:bool) -> Result<bool,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+priv fn glow_on(mut d:vulkan.Device,mut p:vulkan.Pen,mut out:Vec<GlowRow>,scene:u64,frames:u64,bent:bool,origin:Option<(f64,u64)>,absolute:bool,failure:GlowFailure) -> Result<bool,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let kernels = [rakt.kernels.glow_rays(),rakt.kernels.glow_mix(),rakt.kernels.glow_store()]
     let made:Vec<Ready> = []
+    defer {
+        for m in made { vulkan.drop_pipeline(d,m.pipeline); vulkan.drop_shader(d,m.module) }
+    }
     for k in kernels { match ready(mut d,mut p,k) { .Ok(x) => { made.push(move x) }, .Err(e) => { return .Err(move e) } } }
     let q = (if origin is .Some((at,wide)) { prism.shade_glow_origin(at,wide) } else { prism.shade_glow(scene) }) ?? return .Err(.{call:"glow scene",code:-1})
     let light = match vulkan.buffer(mut d,mut p,rakt.bounce.stored(q.b).len()*4) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_buffer(d,move light)
     for i in 0..rakt.bounce.stored(q.b).len() { let _ = vulkan.putf(light,i,0.0) }
     let even = match room(mut d,mut p,rakt.bounce.even_rows().view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_buffer(d,move even)
     for t in 0..frames {
         let s = prism.shade_glow_step(mut q,absolute) ?? return .Err(.{call:"glow step",code:-1})
         let n = s.step.rows.len()/16
         let lists:Vec<vulkan.Buffer> = []
+        defer {
+            for b in move lists { vulkan.drop_buffer(d,move b) }
+        }
         for i in 0u64..11 {
+            if i == 10 && failure is .Allocation { return .Err(.{call:"forced glow list allocation",code:-1}) }
             let made_one = match i {
                 0 => room(mut d,mut p,s.world.boxes.view_of()), 1 => whole(mut d,mut p,s.world.kids.view_of()), 2 => room(mut d,mut p,s.world.tris.view_of()), 3 => whole(mut d,mut p,s.world.kinds.view_of()),
                 4 => whole(mut d,mut p,s.world.parts.view_of()), 5 => room(mut d,mut p,s.world.stuff.view_of()), 6 => room(mut d,mut p,s.lamps.view_of()), 7 => vulkan.buffer(mut d,mut p,s.step.stands.len()*4),
@@ -42,6 +54,9 @@ priv fn glow(mut p:vulkan.Pen,mut out:Vec<GlowRow>,scene:u64,frames:u64,bent:boo
         }
         for i in 0..s.step.stands.len() { let _ = vulkan.putf(lists[7],i,s.step.stands[i].to_f64()) }
         let numbers:Vec<vulkan.Buffer> = []
+        defer {
+            for b in move numbers { vulkan.drop_buffer(d,move b) }
+        }
         for c in s.calls {
             let v = c.clone()
             // Light from above and from the lamps grows by a tenth.
@@ -60,10 +75,18 @@ priv fn glow(mut p:vulkan.Pen,mut out:Vec<GlowRow>,scene:u64,frames:u64,bent:boo
             let w = vulkan.words()
             for v in calls[k] { vulkan.add_address(mut w,v) }
             vulkan.add_address(mut w,numbers[i].address)
-            if !vulkan.run(d,mut p,made[k].pipeline,w,(s.counts[i]*each[k]+63)/64) { return .Err(.{call:"dispatch",code:-1}) }
+            let groups = if k == 1 && failure is .Dispatch { 65536u64 } else { (s.counts[i]*each[k]+63)/64 }
+            if !vulkan.run(d,mut p,made[k].pipeline,w,groups) { return .Err(.{call:"dispatch",code:-1}) }
             vulkan.settle(d,mut p)
         } }
-        let ns = match vulkan.finish(mut d,mut p) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+        let ns = match vulkan.finish(mut d,mut p) {
+            .Ok(x) => x,
+            .Err(e) => {
+                // A failed fence wait can leave this submission using its buffers.
+                let _ = vulkan.Vk.wait_idle(d.handle)
+                return .Err(move e)
+            }
+        }
         let back:Vec<f32> = Vec.with_capacity(n*rakt.bounce.returned())
         for i in 0..n*rakt.bounce.returned() { back.push(vulkan.getf(lists[10],i).to_f32()) }
         let groups = s.counts.len()
@@ -76,14 +99,36 @@ priv fn glow(mut p:vulkan.Pen,mut out:Vec<GlowRow>,scene:u64,frames:u64,bent:boo
             for b in numbers { bytes += b.size }
             out.push(.{calls:groups*3,bytes:bytes,scene:scene,frame:t+1,rows:n,groups:groups,places:o.places,mean:o.mean,light:o.light,worst:o.worst,stored:o.stored,wrong_seen:0.0,device_ns:ns,cpu_ns:q.cpu_ns,door_blocks_home:o.door[0],door_blocks_parked:o.door[1]})
         }
-        for x in move lists { vulkan.drop_buffer(d,move x) }
-        for x in move numbers { vulkan.drop_buffer(d,move x) }
     }
-    vulkan.drop_buffer(d,move light)
-    vulkan.drop_buffer(d,move even)
-    for m in made { vulkan.drop_pipeline(d,m.pipeline); vulkan.drop_shader(d,m.module) }
-    vulkan.shut(move d)
     .Ok(true)
+}
+
+priv fn glow(mut p:vulkan.Pen,mut out:Vec<GlowRow>,scene:u64,frames:u64,bent:bool,origin:Option<(f64,u64)>,absolute:bool) -> Result<bool,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.shut(move d)
+    glow_on(mut d,mut p,mut out,scene,frames,bent,origin,absolute,.Clean)
+}
+
+@derive(std.Json)
+priv struct GlowCleanup { ok:bool, software:bool, fault:str, code:i32, rows:u64 }
+
+priv fn glow_cleanup_demo(mut p:vulkan.Pen,allocation:bool) -> u8 needs {
+    vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio
+} {
+    let d = match vulkan.open(mut p,"",true,[]) {
+        .Ok(x) => x, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 }
+    }
+    defer vulkan.shut(move d)
+    let rows:Vec<GlowRow> = []
+    let failure:GlowFailure = if allocation { .Allocation } else { .Dispatch }
+    let expected = if allocation { "forced glow list allocation" } else { "dispatch" }
+    let (call,code) = match glow_on(mut d,mut p,mut rows,0,40,false,.Some((0.0,16)),false,failure) {
+        .Ok(_) => ("",0i32), .Err(e) => (e.call.clone(),e.code)
+    }
+    let ok = call == expected && code == -1 && rows.is_empty()
+    let report = GlowCleanup {ok:ok,software:d.kind == 4,fault:call,code:code,rows:rows.len()}
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 3
+    if ok { 0 } else { 1 }
 }
 priv fn glow_all(mut p:vulkan.Pen,mut r:Report) -> Result<bool,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     for scene in 0u64..2 {
