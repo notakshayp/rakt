@@ -1,0 +1,181 @@
+namespace rakt.win
+
+/// What Windows refuses. `locked` is open in another program that shares no
+/// deletion, so no name can move to or from it. `stuck` cannot leave its place,
+/// no file with `full` in its name can be created, and `closed` takes no new
+/// file, neither made there nor moved there. It still takes folders and removals.
+priv struct Trouble { locked:str = "", stuck:str = "", full:str = "", closed:str = "" }
+priv fn Trouble.adds(t:Trouble,path:str) -> bool needs { std.sys.Fs } {
+    let name = path.strip_prefix("${t.closed}/") ?? return true
+    // The standard library joins its temporary names with a backslash here.
+    t.closed.is_empty() || name.contains("/") || name.contains("\\") || (std.sys.Fs.exists(path) ?? false)
+}
+priv fn Trouble.moves(t:Trouble,from:str,to:str) -> bool { !(from == t.locked || to == t.locked || (!t.stuck.is_empty() && from.ends_with(t.stuck))) }
+priv layer Troubled(t:Trouble): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from:str,to:str) fails { std.sys.IoError } {
+        if !t.moves(from,to) || !t.adds(to) { fail std.sys.io(std.sys.IoKind.Denied,from) }
+        std.sys.Fs.rename(from,to)?
+    }
+    fn rename_os(from:std.path.OsPath,to:std.path.OsPath) fails { std.sys.IoError } {
+        if !t.moves(from.display_safe(),to.display_safe()) || !t.adds(to.display_safe()) { fail std.sys.io(std.sys.IoKind.Denied,from.display_safe()) }
+        std.sys.Fs.rename_os(from,to)?
+    }
+    fn open(path:str,how:std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !t.adds(path) { fail std.sys.io(std.sys.IoKind.Denied,path) }
+        std.sys.Fs.open(path,how)?
+    }
+    fn open_mode_os(path:std.path.OsPath,how:std.sys.OpenHow,mode:u32) -> std.os.Fd fails { std.sys.IoError } {
+        if !t.full.is_empty() && path.display_safe().contains(t.full) { fail std.sys.io(std.sys.IoKind.Other {code:std.os.ENOSPC},path.display_safe()) }
+        if !t.adds(path.display_safe()) { fail std.sys.io(std.sys.IoKind.Denied,path.display_safe()) }
+        std.sys.Fs.open_mode_os(path,how,mode)?
+    }
+    ..
+}
+
+/// A game some ticks in. Another count gives another tape and another picture.
+priv fn walked(ticks:u64,server:bool) -> Desk {
+    let d = desk("gate",server,false,blank_tape(),true,.{})
+    d.s.human = true
+    d.s.live = true
+    rakt.host.human_step(mut d.s,.{right:true},ticks)
+    d
+}
+priv fn holds(folder:str,d:Desk) -> bool needs { std.sys.Fs } {
+    let picture = std.sys.Fs.read("$folder/live.png") ?? return false
+    (std.sys.Fs.read_text("$folder/live.rkt") ?? "") == std.json.encode(d.s.tape) && picture == rakt.pixels.png(rakt.host.draw(d.s.world))
+}
+/// Everything in a folder, except the empty lock file.
+priv fn inside(folder:str) -> str needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(folder) ?? return "none"
+    let names:Vec<str> = [e.name.clone() for e in all if e.name != ".capture.lock"]
+    names.sort()
+    std.text.join(names," ")
+}
+
+test "a capture that cannot replace either file keeps the pair before it" {
+    let first = walked(4,false)
+    let next = walked(30,false)
+    for t in [Trouble {locked:"out/live.png"},Trouble {locked:"out/live.rkt"},Trouble {full:"live.png"},Trouble {full:"live.rkt"}] {
+        provide { std.sys.MemFs,std.sys.Stdio.Capture } {
+            assert capture(first) && holds("out",first)
+            provide { Troubled(t) } { assert !capture(next) }
+            assert holds("out",first) && inside("out") == "live.png live.rkt"
+            // It names the file that is in the way, never one of ours.
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Cannot write to out: ${if t.locked.is_empty() { "out/.capture-0/" } else { t.locked }}")
+            // The trouble is over.
+            assert capture(next) && holds("out",next) && inside("out") == "live.png live.rkt"
+        }
+    }
+}
+
+test "a capture into a folder that takes no new files keeps the pair before it" {
+    let first = walked(4,false)
+    let next = walked(30,false)
+    provide { std.sys.MemFs,std.sys.Stdio.Capture } {
+        // The first capture leaves the lock file, so the lock is no obstacle.
+        assert capture(first)
+        provide { Troubled(Trouble {closed:"out"}) } { assert !capture(next) }
+        assert holds("out",first) && inside("out") == "live.png live.rkt"
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Cannot write to out: out/live.png")
+        assert capture(next) && holds("out",next) && inside("out") == "live.png live.rkt"
+    }
+}
+
+test "a first capture that fails leaves neither file" {
+    let d = walked(4,false)
+    for t in [Trouble {locked:"out/live.png"},Trouble {locked:"out/live.rkt"},Trouble {full:"live.png"},Trouble {full:"live.rkt"}] {
+        provide { std.sys.MemFs,std.sys.Stdio.Capture } {
+            provide { Troubled(t) } { assert !capture(d) }
+            assert inside("out") == ""
+        }
+    }
+}
+
+test "a capture never replaces a folder or a link, nor the file beside it" {
+    let first = walked(4,false)
+    let next = walked(30,false)
+    for (taken,other) in [("live.png","live.rkt"),("live.rkt","live.png")] {
+        for link in [false,true] {
+            provide { std.sys.MemFs,std.sys.Stdio.Capture } {
+                assert capture(first)
+                let before = std.sys.Fs.read("out/$other") ?? { assert false; return }
+                std.sys.Fs.remove("out/$taken")?
+                if link {
+                    std.sys.Fs.write("elsewhere",b"mine")?
+                    std.sys.Fs.symlink("../elsewhere","out/$taken")?
+                } else {
+                    std.sys.Fs.make_dir_all("out/$taken")?
+                    std.sys.Fs.write("out/$taken/note",b"mine")?
+                }
+                assert !capture(next)
+                let after = std.sys.Fs.read("out/$other") ?? { assert false; return }
+                assert after == before && inside("out") == "live.png live.rkt"
+                let kind = std.sys.Fs.stat("out/$taken")?.kind
+                assert if link { kind is .Symlink } else { kind is .Dir }
+                assert (std.sys.Fs.read_text(if link { "elsewhere" } else { "out/$taken/note" }) ?? "") == "mine"
+            }
+        }
+    }
+}
+
+test "a failed capture that cannot put the picture back keeps it and says where" {
+    let first = walked(4,false)
+    let next = walked(30,false)
+    provide { std.sys.MemFs,std.sys.Stdio.Capture } {
+        assert capture(first)
+        let picture = std.sys.Fs.read("out/live.png") ?? { assert false; return }
+        provide { Troubled(Trouble {locked:"out/live.rkt",stuck:"/.capture-0.png"}) } { assert !capture(next) }
+        assert (std.sys.Fs.read_text("out/live.rkt") ?? "") == std.json.encode(first.s.tape)
+        let kept = std.sys.Fs.read("out/.capture-0.png") ?? { assert false; return }
+        assert kept == picture && inside("out") == ".capture-0.png live.png live.rkt"
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("The picture before is in out/.capture-0.png")
+        // Later captures work and leave it alone.
+        assert capture(next) && holds("out",next) && inside("out") == ".capture-0.png live.png live.rkt"
+        assert (std.sys.Fs.read("out/.capture-0.png") ?? { assert false; return }) == picture
+    }
+}
+
+test "two programs never mix their captures" {
+    let first = walked(4,false)
+    let next = walked(30,false)
+    provide { std.sys.MemFs,std.sys.Stdio.Capture } {
+        assert capture(first)
+        // The other program has the lock for as long as this one tries.
+        assert std.sys.Fs.with_lock("out/.capture.lock",.ExclusiveNonBlocking,{ => !capture(next) })?
+        assert holds("out",first) && inside("out") == "live.png live.rkt"
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("another capture")
+        assert capture(next) && holds("out",next)
+    }
+}
+
+test "a capture touches nothing else in its folder" {
+    let d = walked(4,false)
+    provide { std.sys.MemFs,std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("out/.capture-0")?
+        for name in [".capture-0/live.rkt",".capture-0/other",".capture-0.png","ember.wav"] { std.sys.Fs.write("out/$name",b"mine")? }
+        // The second one has a picture to move aside.
+        assert capture(d) && capture(d) && holds("out",d)
+        assert inside("out") == ".capture-0 .capture-0.png ember.wav live.png live.rkt" && inside("out/.capture-0") == "live.rkt other"
+        for name in [".capture-0/live.rkt",".capture-0/other",".capture-0.png","ember.wav"] { assert (std.sys.Fs.read_text("out/$name") ?? "") == "mine" }
+    }
+}
+
+test "a failed capture beside a watched recording leaves no folder" {
+    let first = walked(4,false)
+    let next = walked(30,false)
+    provide { std.sys.MemFs,std.sys.Stdio.Capture } {
+        assert capture(first)
+        next.watched_file = "out/live.rkt"
+        provide { Troubled(Trouble {full:"live.png"}) } { assert !capture(next) }
+        assert holds("out",first) && inside("out") == "live.png live.rkt"
+        assert capture(next) && holds("out/watch-0",next) && inside("out/watch-0") == "live.png live.rkt" && holds("out",first)
+    }
+}
+
+test "a visible server says nothing about a capture that failed" {
+    let d = walked(4,true)
+    provide { std.sys.MemFs,std.sys.Stdio.Capture } {
+        provide { Troubled(Trouble {locked:"out/live.png"}) } { assert !capture(d) }
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "malformed") == "" && (std.sys.Stdio.Capture.stdout_text() ?? "malformed") == ""
+    }
+}

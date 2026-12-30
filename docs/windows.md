@@ -151,6 +151,8 @@ To reproduce the [Ember reference](evidence/watch-44.png), step right to tick 45
 .\rakt.exe watch out/live.rkt
 ```
 
+Rakt writes both files in a temporary folder beside the capture. It keeps an empty `out/.capture.lock` so two windows cannot replace the pair at once. A busy lock or a folder in place of either file ends the save with exit code 3. If the recording cannot be replaced, Rakt puts the old picture back. If that also fails, look for the `.capture-N.png` file that the message names. A crash or power loss can interrupt the swap.
+
 You can also export recordings without opening a window.
 
 ```powershell
