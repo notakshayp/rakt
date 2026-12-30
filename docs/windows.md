@@ -140,6 +140,10 @@ These games use the keyboard only. Switching to another window, minimizing or ho
 
 Press **Space** or **P** to play, **Left** and **Right** to move one tick and **R** to return to the start. **T** takes over at the current tick. Then **P** starts your own branch. The recording that you opened stays unchanged.
 
+To reproduce the [Ember reference](evidence/watch-44.png), step right to tick 45. Press **B**, type `WHY UP` and press **Enter**. Step left once. The note stays at tick 45 and the replay reads **PAUSED 44**. At 960 × 540, every pixel of the Windows client area below matched the reference enlarged three times with nearest-neighbor sampling.
+
+![Ember in the Windows replay viewer at tick 44 with a note from tick 45](evidence/windows-watch-44.png)
+
 **C** saves the inputs through the current tick in `out/live.rkt` and the picture without the status strip in `out/live.png`. It needs at least one tick. If you are watching one of those two files, the pair goes to a new folder such as `out/watch-0` instead. Use these commands to verify and reopen a capture.
 
 ```powershell

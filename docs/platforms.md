@@ -36,7 +36,7 @@ Blood 0.0.19 has no Windows archive. The compiler was built from the tagged sour
 | Root command | tested | `rakt.main` with `policy`, `doctor` and `d3d12`. The probe read back three triangles on the Radeon RX 9060 XT and left no device reference |
 | Replay and capture | tested | Three recordings verified. Three captured pictures equal the references byte for byte |
 | `play ember`, `gate`, `broken`, `bell`, `silent` | tested | CPU drawing. Each muted `--smoke` run presented 60 pictures and resized twice |
-| `watch` | tested | The same window check with the Ember, Gate and Fourth Bell recordings |
+| `watch` | tested | The same window check with the Ember, Gate and Fourth Bell recordings. The [live Ember window](windows.md#replay-and-capture) matched all 518,400 reference pixels after a note and rewind |
 | Keys, notes, takeover and captures in these windows | tested | Automated key events on a muted test build. Recording protection included alternate paths and hard links |
 | `mcp --visible` | tested | Gate through pipes and a file, takeover, notes and replies, minimize, restore, a stalled reader and exit on closed input |
 | `play signal` from the checkout | tested | The Direct3D 12 window switched to night and presented 21 of 21 frames. No device references remained after close |
