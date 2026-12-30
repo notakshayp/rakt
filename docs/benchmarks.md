@@ -17,6 +17,43 @@ Use Git and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.
 
 The latest report is `out/benchmarks/report.md` with data in `out/benchmarks/report.json`. Use the printed `out/benchmarks/<commit>-<run>/` directory to compare two runs. It retains both reports, the Mac app when built, and the Alpine image pairs after a hardware run. Successful runs discard their temporary source and build tree. Failed runs retain it for debugging. The runner returns 0 on success, 1 for failed checks, 2 for usage or setup errors and 3 for file or report errors.
 
+### Reproduce a compiler process failure
+
+The Engine and SDK rows record the failed phase (`check` or `test`) and the observed process result. The report uses an exit code for a normal exit and a signal number for signal termination. Deadlines and process I/O errors get their own kinds. Command arguments, paths and child output stay in the local console instead of the report.
+
+On Linux or macOS with Blood 0.0.19, build the row probe once and use a fixture compiler that runs without printing anything. The signal case stops only the fixture process.
+
+```sh
+mkdir -p out
+blood build rakt.checks.benchmark_process_probe --release -o out/benchmark-process-probe
+fixture=$(mktemp -d out/bench-command.XXXXXX)
+cat > "$fixture/blood" <<'SH'
+#!/bin/sh
+case "$1:${RAKT_CHECK_PROBE:-}" in
+    check:check-exit) exit 7 ;;
+    check:*) exit 0 ;;
+    test:signal) kill -KILL "$$" ;;
+    test:exit) exit 137 ;;
+    test:*) exit 0 ;;
+    *) exit 2 ;;
+esac
+SH
+chmod +x "$fixture/blood"
+for mode in ok check-exit exit signal; do
+    PATH="$PWD/$fixture:$PATH" RAKT_CHECK_PROBE="$mode" ./out/benchmark-process-probe
+done
+```
+
+Copy only `bench/command_probe.blood` to [f850faa](https://github.com/notakshayp/rakt/commit/f850faa94afe6d95674f062e87113f22441c0320) and repeat the commands for the baseline. Both versions pass the `ok` control and refuse the three failures.
+
+| Fixture | Previous report data | Current report data |
+| --- | --- | --- |
+| Check exits 7 | `null` | `phase: check, kind: exit, exit_code: 7` |
+| Test exits 137 | `null` | `phase: test, kind: exit, exit_code: 137` |
+| Test receives SIGKILL | `null` | `phase: test, kind: signal, signal: 9` |
+
+The native `benchmark command reports a deadline` test also checks that an expired deadline is recorded as `timeout`. A signal number by itself gives no cause for the termination.
+
 Hardware checks are **skipped** in portable mode. An explicit Metal request fails if Metal is unavailable. In a restricted terminal that cannot launch apps, use `blood run rakt.bench -- --desktop` and open each local bundle as its path appears. This runs the same measurements and waits up to five minutes per launch. Keep the machine awake, do one hardware run at a time and avoid competing workloads. The normal `--metal` path opens and closes the apps automatically.
 
 ## When each suite runs

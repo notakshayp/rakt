@@ -17,24 +17,81 @@ priv struct Run {
     passed:u64 = 0
 }
 
-priv fn expect(cwd:str,program:str,args:Vec<str>,code:u8) -> Option<str> needs { std.sys.Process,std.sys.Stdio } {
-    let cmd = std.sys.Command {program:program.clone(),args:args.clone(),cwd:cwd.clone(),
-        stdout:.Capture,stderr:.Capture,timeout_ns:240000000000}
-    let result = std.sys.Process.run_status(cmd) ?? {
-        std.sys.Stdio.eprintln("Could not run $program in $cwd")
-        return .None
+@derive(std.Json)
+priv struct CommandFailure {
+    kind:str
+    exit_code:Option<u8> = .None
+    signal:Option<u8> = .None
+}
+
+priv fn benchmark_command(cwd:str,program:str,args:Vec<str>) -> std.sys.Command {
+    .{program:program.clone(),args:args.clone(),cwd:cwd.clone(),stdout:.Capture,
+        stderr:.Capture,timeout_ns:240000000000}
+}
+
+priv fn failure_summary(f:CommandFailure) -> str {
+    if f.exit_code is .Some(code) { return "exited $code" }
+    if f.signal is .Some(signal) { return "killed by signal $signal" }
+    if f.kind == "timeout" { return "timed out" }
+    if f.kind == "process_io" { return "could not run or collect the process" }
+    "ended with an unknown status"
+}
+
+priv fn run_expected(cmd:std.sys.Command,code:u8) -> Result<str,CommandFailure> needs { std.sys.Process,std.sys.Stdio } {
+    let result = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError {kind} => {
+            let failure:CommandFailure = .{kind:if kind is .TimedOut { "timeout" } else { "process_io" }}
+            let note = failure_summary(failure)
+            std.sys.Stdio.eprintln("${cmd.program} ${std.json.encode(cmd.args)} $note in ${cmd.cwd}")
+            return .Err(failure)
+        }
     }
     let clean = std.sys.Exit.Code {code:code}
-    if result.status != clean {
-        std.sys.Stdio.eprintln("$program ${std.json.encode(args)} failed in $cwd\n${result.stderr}\n${result.stdout}")
-        return .None
+    if result.timed_out || result.status != clean {
+        let failure:CommandFailure = if result.timed_out { .{kind:"timeout"} } else {
+            match result.status {
+                .Code(value) => .{kind:"exit",exit_code:.Some(value)}
+                .Signal(value) => .{kind:"signal",signal:.Some(value)}
+                .Unknown => .{kind:"unknown"}
+            }
+        }
+        let note = failure_summary(failure)
+        std.sys.Stdio.eprintln("${cmd.program} ${std.json.encode(cmd.args)} $note in ${cmd.cwd}\n${result.stderr}\n${result.stdout}")
+        return .Err(failure)
     }
-    .Some(result.stdout.clone())
+    .Ok(result.stdout.clone())
+}
+
+priv fn expect(cwd:str,program:str,args:Vec<str>,code:u8) -> Option<str> needs { std.sys.Process,std.sys.Stdio } {
+    if run_expected(benchmark_command(cwd,program,args),code) is .Ok(value) { .Some(value.clone()) } else { .None }
 }
 
 priv fn output(cwd:str,program:str,args:Vec<str>) -> Option<str> needs { std.sys.Process,std.sys.Stdio } {
     let raw = expect(cwd,program,args,0) ?? return .None
     .Some(raw.trim().clone())
+}
+
+test "benchmark command reports a deadline before the reap signal" {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    provide { std.sys.SystemProcess,std.sys.SystemStdio } {
+        let cmd = benchmark_command(".","/bin/sleep",["5"])
+        cmd.timeout_ns = 250000000
+        let .Err(failure) = run_expected(cmd,0) else { assert false; return }
+        assert failure.kind == "timeout"
+        assert failure.exit_code is .None && failure.signal is .None
+    }
+}
+
+test "benchmark command distinguishes exit 137 from signal 9" {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    provide { std.sys.SystemProcess,std.sys.SystemStdio } {
+        let .Err(exited) = run_expected(benchmark_command(".","/bin/sh",["-c","exit 137"]),0)
+            else { assert false; return }
+        let .Err(killed) = run_expected(benchmark_command(".","/bin/sh",["-c",r#"kill -KILL "$$""#]),0)
+            else { assert false; return }
+        assert exited.kind == "exit" && exited.exit_code == .Some(137) && exited.signal is .None
+        assert killed.kind == "signal" && killed.exit_code is .None && killed.signal == .Some(9)
+    }
 }
 
 priv fn report(mut r:Run,name:str,status:str,summary:str,data:str) needs { std.sys.Stdio } {
