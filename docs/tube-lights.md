@@ -77,9 +77,9 @@ About 70% of the tubes were far enough to count as points. Times are from one co
 
 ## Limits
 
-- `incoming` and `swift` shine through things. Shadows of a tube are open, see [#251](https://github.com/notakshayp/rakt/issues/251).
+- `incoming` and `swift` shine through things. `lit` and `spot` give `None` for every tube, also where its light is 0. Shadows of a tube are open, see [#251](https://github.com/notakshayp/rakt/issues/251).
 - The ends are flat and dark, and the side is equally bright all over. Round or glowing ends are not covered.
-- No shiny reflection, light profiles or units such as lumen.
+- No shiny reflection or light profiles. For lumen, see [Light units](light-units.md).
 - A point is a poor stand-in close to the axis, where there is little light. At 5 degrees from it `swift` starts up to 12% too bright, and closer to it more. For 1.2 m by 26 mm it is 2%. Straight beyond an end it still gives a little light where only the dark end shows. Use `incoming` there.
 - Light fades towards the reach from the middle, so a long tube with a short reach is dim near its ends.
 - The Metal and Vulkan renderers do not use this. Nothing was measured on a Mac.

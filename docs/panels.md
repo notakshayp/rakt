@@ -2,7 +2,7 @@
 
 [Lights](../engine/panels.blood) · [Example](../examples/consumer/panelcheck/main.blood) · [Check](../bench/panels.blood)
 
-`rakt.panels` works out the diffuse light that reaches a surface from a rectangle, a disc or a ball. Each is equally bright all over. This is a CPU module. **These lights cast no shadow yet**, so they shine through things.
+`rakt.panels` works out the diffuse light that reaches a surface from a rectangle, a disc or a ball. Each is equally bright all over. This is a CPU module. Here the lights shine through things. `lit` gives them [soft shadows](soft-shadows.md).
 
 Each row shows the same light as a point, with its real shape, and by many samples.
 
@@ -81,7 +81,7 @@ About 80% of the lights were far enough to count as points. Times are from one c
 
 ## Limits
 
-- No shadows, shiny reflection, light profiles, textured lights or units such as lumen. [Tubes](tube-lights.md) have their own guide.
+- `incoming`, `swift` and `sampled` shine through things; `lit` does not. Open parts are listed in [#251](https://github.com/notakshayp/rakt/issues/251). [Tubes](tube-lights.md) have their own guide.
 - The Metal and Vulkan renderers do not use this. Nothing was measured on a graphics device or a Mac.
 - `rakt.lamps.sort` does not know these lights yet.
 - Switching between the shape and a point can step by up to the error above. Where the light meets the surface or its own face at a flat angle, that was up to about 6% of the little light that is there.
