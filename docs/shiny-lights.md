@@ -68,18 +68,18 @@ What is left is mostly noise in the reference.
 | Ball of 0.2 m, 2 m above, seen straight down, 5 roughness values against a formula | 0.5% | 0.2% | Roughness not squared: 44% or more |
 | Light that fills the sky, against a white sky, 100 views | 1% | 0.6% | Share taken as whole: up to 226% |
 | Smooth metal, eye within 3 degrees of the floor, of a white sky: mean and worst of 600 | 0.3%, 2% | 0.06%, 0.31% | 16 even steps along each side: up to 1,174% |
-| Far light as a point, of the most that it can give, 23,976 places | 2% | 1.4% | The rule for matte light: up to 366,567% |
+| Far light as a point, of the most that it can give, 23,976 places | 2% | 1.4% | The rule for matte light: up to 59,466% |
 | Small light with its shape, 5 half sizes away and more, the same | 3% | 2.4%, with 1.1% noise | |
 | Random paths against points on the light, in standard errors | 3 | 2.8 | A mistake put into one: 92 or more |
 
 | Time to light one place | 1 light | 32 lights | 256 lights |
 | --- | ---: | ---: | ---: |
-| Point lamp with `rakt.finish.light` | 160 ns | 3.5 µs | 28 µs |
-| Rectangle | 6.1 µs | 130 µs | 1.0 ms |
-| Disc | 7.0 µs | 149 µs | 1.2 ms |
-| Ball | 7.0 µs | 226 µs | 1.8 ms |
+| Point lamp with `rakt.finish.light` | 140 ns | 3.2 µs | 27 µs |
+| Rectangle | 2.5 µs | 56 µs | 461 µs |
+| Disc | 3.3 µs | 70 µs | 557 µs |
+| Ball | 3.2 µs | 108 µs | 877 µs |
 
-Times are from one core of a shared Linux x86-64 virtual machine with other work running, over all five roughness values. Take them as a rough guide. A light with a size took 37 to 66 times as long as a point lamp. Times on a Mac are still open.
+Times are from one core of a shared Linux x86-64 virtual machine with other work running, over all five roughness values. Take them as a rough guide. A light with a size took 17 to 34 times as long as a point lamp. Times on a Mac are still open.
 
 ## Limits
 
