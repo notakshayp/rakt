@@ -1,0 +1,315 @@
+namespace headland
+
+/// What to do besides the checks. Nothing is written without a directory.
+pub struct Options {
+    pub fixtures:Option<str> = .None
+    pub shaders:Option<str> = .None
+    pub scale_check:bool = false
+}
+
+@derive(std.Json)
+pub struct FrameReport {
+    pub name:str
+    pub tick:u64
+    pub width:u64
+    pub height:u64
+    pub rescued:bool
+    pub night:bool
+    pub triangles:u64
+    pub upload_bytes:u64
+    pub digest:str
+    pub split_groups:u64
+    pub fused_groups:u64
+    pub split_attachment_bytes:u64
+    pub fused_attachment_bytes:u64
+    pub peak_live_bytes:u64
+    pub difference:rakt.graph.Difference
+    pub hidden_ridge_pixels:u64
+    pub coverage:CoverageAudit
+    pub probes:Vec<Probe>
+}
+
+@derive(std.Json)
+pub struct InstanceReport {
+    pub view:str
+    pub count:u64
+    pub capacity:u64
+    pub visible:u64
+    pub tiers:Vec<u64>
+    pub index_counts:Vec<u64>
+    pub output_bytes:u64
+    pub groups:u64
+    pub overflow:u64
+    pub rows_digest:str
+    pub constants_digest:str
+    pub output_digest:str
+    /// Empty when the audit accepts the output.
+    pub audit:str
+    pub audit_reordered:str
+    pub audit_tampered:str
+}
+
+@derive(std.Json)
+pub struct FrustumReport { pub name:str, pub groups_x:u64, pub groups_y:u64, pub planes:u64, pub audit:FrustumAudit, pub mask_digest:str }
+
+@derive(std.Json)
+pub struct RasterReport { pub digest:str, pub visible:u64, pub tiers:Vec<u64>, pub coverage:CoverageAudit }
+
+@derive(std.Json)
+pub struct ShaderReport { pub file:str, pub bytes:u64, pub digest:str }
+
+/// A request that has to be refused, and the answer it got.
+@derive(std.Json)
+pub struct Refusal { pub name:str, pub want:str, pub got:str }
+
+/// Every field here is the same on each machine. Times stay outside.
+@derive(std.Json)
+pub struct Reference {
+    pub replay:Vec<Replay>
+    pub frames:Vec<FrameReport> = []
+    pub profile:Option<ProfileReport> = .None
+    pub preflight:Option<ScenePreflight> = .None
+    pub instances:Vec<InstanceReport> = []
+    pub instance_raster:Option<RasterReport> = .None
+    pub frustum:Vec<FrustumReport> = []
+    pub refusals:Vec<Refusal> = []
+    pub shaders:Vec<ShaderReport> = []
+    pub workloads:Vec<WorkloadSpec>
+}
+
+@derive(Copy,std.Json)
+pub struct Timing {
+    pub replay_ns:u64 = 0
+    pub graph_ns:u64 = 0
+    pub instances_ns:u64 = 0
+    pub frustum_ns:u64 = 0
+    pub total_ns:u64 = 0
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub ok:bool
+    pub executed:bool = false
+    pub device_status:str = "skipped_cpu_reference_only"
+    pub faults:Vec<str>
+    pub deterministic_digest:str
+    pub deterministic:Reference
+    pub timing:Timing
+}
+
+priv fn save(dir:Option<str>,file:str,data:std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    if dir is .Some(at) {
+        if data.len() == 0 { return false }
+        std.sys.Fs.write_atomic(std.path.join(at,file),data.view_of()) ?? return false
+    }
+    true
+}
+
+/// Draw one picture split and fused, then check it in every way a device
+/// picture will be checked.
+pub fn frame_report(name:str,f:SceneFrame,png:Option<str>) -> Result<FrameReport,str> needs { std.sys.Clock,std.sys.Fs } {
+    let r = f.graph.resources[0]
+    let area = r.width*r.height
+    let plan = match rakt.graph.raster_plan(f.graph,f.layers.view_of(),f.camera,d3d12_capabilities(),true) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let split = match rakt.graph.capture_cpu(f.graph,f.layers.view_of(),f.camera,false) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let fused = match rakt.graph.capture_cpu(f.graph,f.layers.view_of(),f.camera,true) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let delta = match verify_graph_readback(split,fused) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let a = split.trace.schedule
+    let b = fused.trace.schedule
+    let order = [13u64,47,82]
+    for i in 0u64..3 { if a.steps[i].id != order[i] || b.steps[i].id != order[i] || a.steps[i].source != 2-i { return .Err("pass_order") } }
+    if a.groups != 3 || b.groups != 1 || a.attachment_bytes != area*36 || b.attachment_bytes != area*4 ||
+       a.peak_live_bytes != area*8 || b.peak_live_bytes != area*8 || a.peak_tile_bytes+b.peak_tile_bytes != 0 { return .Err("accounting") }
+    let count = scene_triangles(f)
+    if count > MOST_TRIANGLES || plan.bytes > MOST_UPLOAD { return .Err("scene_budget") }
+    let hidden = match hidden_ridge(f) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    if hidden < area/1000 { return .Err("depth_overlap") }
+    let coverage = audit_graph(f,fused.pixels.view_of())
+    if !coverage_sound(coverage) || coverage.bare != 0 { return .Err("coverage ${std.json.encode(coverage)}") }
+    let probes = match landmark_probes(f,fused.pixels.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    // The small pictures are named by their width, the large one by its lines.
+    let size = if r.width == 320 { 320u64 } else { r.height }
+    if png is .Some(_) { if !save(png,"$name-$size.png",rakt.graph.png(fused)) { return .Err("fixture_write") } }
+    .Ok(.{name:name.clone(),tick:f.tick,width:r.width,height:r.height,rescued:f.rescued,night:f.night,triangles:count,
+        upload_bytes:plan.bytes,digest:pixel_digest(fused.pixels.view_of()),split_groups:a.groups,fused_groups:b.groups,
+        split_attachment_bytes:a.attachment_bytes,fused_attachment_bytes:b.attachment_bytes,peak_live_bytes:a.peak_live_bytes,
+        difference:delta,hidden_ridge_pixels:hidden,coverage:coverage,probes:move probes})
+}
+
+pub fn instance_report(w:InstanceWorkload) -> Result<InstanceReport,str> {
+    let output = match instance_cpu_buffer(w,false) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let other = match instance_cpu_buffer(w,true) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let good = verify_instances_readback(w,output.view_of())
+    let reordered = verify_instances_readback(w,other.view_of())
+    let digest = byte_digest(output.view_of())
+    let tiers:Vec<u64> = []
+    let filled = 3u64
+    for k in 0u64..3 { let n = w.selection.groups[2-k].len(); if n > 0 { filled = 2-k } }
+    for g in w.selection.groups { tiers.push(g.len()) }
+    if filled == 3 { return .Err("nothing_visible") }
+    let at = 96+filled*w.capacity*16
+    output.set(at,output.view_of()[at]^1)
+    let tampered = verify_instances_readback(w,output.view_of())
+    if !good.is_empty() || !reordered.is_empty() || tampered != "instance_identity" { return .Err("instance_audit_$good$reordered") }
+    let constants = std.bytes.Bytes.new()
+    constants.push_bytes(w.view_cbv_bytes.view_of())
+    constants.push_bytes(w.camera_cbv_bytes.view_of())
+    .Ok(.{view:["camera","mirror","light"][w.view_index].clone(),count:w.count,capacity:w.capacity,visible:w.selection.visible,
+        tiers:move tiers,index_counts:[w.index_counts[0],w.index_counts[1],w.index_counts[2]],output_bytes:output.len(),
+        groups:w.groups,overflow:rakt.instances.stats(w.pool).overflow,rows_digest:byte_digest(w.rows_bytes.view_of()),
+        constants_digest:byte_digest(constants.view_of()),output_digest:move digest,audit:move good,
+        audit_reordered:move reordered,audit_tampered:move tampered})
+}
+
+priv fn frustum_report(name:str,w:FrustumWorkload) -> FrustumReport {
+    let mask = simulate_frustum_gpu_mask(w,false)
+    let all = simulate_frustum_gpu_mask(w,true)
+    .{name:name.clone(),groups_x:w.groups_x,groups_y:w.groups_y,planes:w.packet.plane_count,
+      audit:verify_frustum_readback(w,mask.view_of(),all.view_of()),mask_digest:byte_digest(mask.view_of())}
+}
+
+priv fn refuse(mut out:Vec<Refusal>,name:str,want:str,got:str) { out.push(.{name:name.clone(),want:want.clone(),got:got.clone()}) }
+
+priv fn raster_error(g:rakt.graph.Graph,layers:[rakt.graph.Layer],eye:rakt.spatial.Camera) -> str {
+    match rakt.graph.raster_plan(g,layers,eye,d3d12_capabilities(),true) { .Ok(_) => "accepted", .Err(e) => move e }
+}
+
+/// Requests that the contracts refuse, each with the reason they must give.
+/// The untouched scene goes first through the same plan and has to pass.
+pub fn refusals(f:SceneFrame) -> Vec<Refusal> needs { std.sys.Clock } {
+    let out:Vec<Refusal> = []
+    if profile_inspection(f) is .Ok(p) {
+        refuse(mut out,"required fetch","unsupported_fetch",p.required)
+        refuse(mut out,"fetch on a cleared target","fetch_source",p.cleared)
+        refuse(mut out,"three resources in a raster plan","raster_resources",p.extra_resource)
+        refuse(mut out,"feature in a raster plan","raster_operation",p.raster)
+    } else { refuse(mut out,"profile","a plan","none") }
+    if scene_preflight(f) is .Ok(p) { refuse(mut out,"target budget less one byte","target_budget",p.refused) }
+    else { refuse(mut out,"preflight","a plan","none") }
+
+    let scale = f.graph.resources[0].height/180
+    let g = render_graph(scale) ?? { return out }
+    refuse(mut out,"scene plan","accepted",raster_error(g,f.layers.view_of(),f.camera))
+    g.resources[0].width += 1
+    g.resources[1].width += 1
+    refuse(mut out,"odd extent","raster_extent",raster_error(g,f.layers.view_of(),f.camera))
+    let eye = f.camera
+    eye.yaw = std.f64.NAN
+    refuse(mut out,"camera not finite","raster_camera",raster_error(f.graph,f.layers.view_of(),eye))
+    let list:Vec<rakt.graph.Layer> = []
+    for l in f.layers { list.push(.{id:l.id,data:copy_mesh(l.data)}) }
+    list[1].id = 48
+    refuse(mut out,"layer of another pass","layer_id",raster_error(f.graph,list.view_of(),f.camera))
+    list[1].id = 47
+    put_word(mut list[1].data.indices,0,4294967295)
+    refuse(mut out,"index out of range","layer_mesh",raster_error(f.graph,list.view_of(),f.camera))
+
+    if rakt.graph.capture_cpu(f.graph,f.layers.view_of(),f.camera,true) is .Ok(a) {
+        let .Ok(b) = rakt.graph.capture_cpu(f.graph,f.layers.view_of(),f.camera,false) else { return out }
+        b.pixels[0] = b.pixels[0]^1
+        refuse(mut out,"one color code","pixel_mismatch",match verify_graph_readback(a,b) { .Ok(_) => "accepted", .Err(e) => move e })
+        b.pixels[0] = b.pixels[0]^1
+        b.trace.schedule.steps[1].id = 48
+        refuse(mut out,"another pass ID","pass_order",match verify_graph_readback(a,b) { .Ok(_) => "accepted", .Err(e) => move e })
+    }
+    let (full,overflow) = overflow_control(8)
+    refuse(mut out,"instance beyond the capacity","instance_overflow",if overflow == 1 { full } else { "overflow $overflow" })
+    let k = rakt.drawlist.frustum_kernel()
+    refuse(mut out,"shader number not finite","none",if rakt.shade.pack(k,[std.f64.NAN,1.0]) is .None { "none" } else { "packed" })
+    refuse(mut out,"dispatch of nothing","none",if rakt.shade.spread(k,0) is .None { "none" } else { "groups" })
+    out
+}
+
+/// Run the whole CPU reference. Faults name what failed, and an empty list
+/// means that everything held.
+pub fn reference(o:Options) -> Report needs { std.sys.Clock,std.sys.Fs } {
+    let faults:Vec<str> = []
+    let time = Timing {}
+    let begun = std.sys.Clock.now()
+    let r = Reference {replay:[replay_course(.Signal),replay_course(.Unanswered),replay_course(.Unsteered)],workloads:workload_specs()}
+    if r.replay[0].points != signal_route() || r.replay[0].rescue_tick != 390 || r.replay[0].cues != 1 ||
+       r.replay[1].rescue_tick != 0 || r.replay[2].rescue_tick != 0 || r.replay[0].digest == r.replay[1].digest ||
+       r.replay[0].digest == r.replay[2].digest { faults.push("replay") }
+    time.replay_ns = std.sys.Clock.now()-begun
+
+    if o.fixtures is .Some(dir) { if !made(dir) { faults.push("fixture_directory") } }
+    let mark = std.sys.Clock.now()
+    for scale in [1u64,4] { for q in [("departure",0u64,false),("pre-rescue",389,false),("rescued",390,false),("night",390,true)] {
+        let name = q.0
+        let f = scene_frame(route_state(q.1,q.2),scale,0.0,0.0) ?? { faults.push("scene_$name"); continue }
+        let png:Option<str> = if scale == 1 || name == "rescued" { o.fixtures.clone() } else { .None }
+        match frame_report(name,f,png) {
+            .Ok(x) => { r.frames.push(move x) }
+            .Err(e) => { faults.push("$name x$scale: $e") }
+        }
+        if scale == 1 && name == "rescued" {
+            r.refusals = refusals(f)
+            match profile_inspection(f) { .Ok(x) => { r.profile = .Some(move x) }, .Err(e) => { faults.push("profile: $e") } }
+            match scene_preflight(f) { .Ok(x) => { r.preflight = .Some(move x) }, .Err(e) => { faults.push("preflight: $e") } }
+        }
+    } }
+    if r.refusals.len() != 15 { faults.push("refusal_count") }
+    for q in r.refusals { if q.want != q.got { faults.push("${q.name}: ${q.got}") } }
+    if r.profile is .Some(p) {
+        if p.fetch != .Snapshot || p.indirect != .Direct || p.arrays != .SplitSlices || p.snapshot_bytes != 230400 { faults.push("profile") }
+    }
+    if r.preflight is .Some(p) {
+        let ids:Vec<u64> = []
+        for g in p.gaps { ids.push(g.asset_id) }
+        if ids != [47,13,14] { faults.push("scene_gaps") }
+    }
+    // A picture that ignores the rescue or the light would pass every pair.
+    for i in 0..r.frames.len() { for j in 0..i { if r.frames[i].digest == r.frames[j].digest { faults.push("equal_frames") } } }
+    time.graph_ns = std.sys.Clock.now()-mark
+
+    let mark = std.sys.Clock.now()
+    let sizes:Vec<(u64,u64)> = [(4096,4096),(1000,4096)]
+    if o.scale_check { sizes.push((MOST_INSTANCES,MOST_INSTANCES)) }
+    for n in sizes { for k in 0u64..3 {
+        let made = instance_workload(n.0,n.1,k)
+        if made is .Err(e) { faults.push("instances ${n.0}: $e"); continue }
+        let .Ok(w) = made else { continue }
+        match instance_report(w) { .Ok(x) => { r.instances.push(move x) }, .Err(e) => { faults.push("instances ${n.0} view $k: $e") } }
+    } }
+    if rakt.instances.indirect_bytes(4096) != 200704 || rakt.instances.indirect_bytes(100000) != 4800512 { faults.push("indirect_bytes") }
+    match instance_raster_reference() {
+        .Ok(x) => {
+            let pixels = x.picture.canvas.rgb.view_of()
+            let output = match instance_cpu_buffer(x.workload,true) { .Ok(b) => b, .Err(_) => std.bytes.Bytes.new() }
+            let coverage = audit_instances(x.workload,output.view_of(),pixels)
+            if !coverage_sound(coverage) { faults.push("instance_raster ${std.json.encode(coverage)}") }
+            let tiers:Vec<u64> = []
+            for g in x.workload.selection.groups { tiers.push(g.len()) }
+            if o.fixtures is .Some(_) { if !save(o.fixtures,"instances-320.png",rakt.spatial.png(x.picture)) { faults.push("fixture_write") } }
+            r.instance_raster = .Some(.{digest:pixel_digest(pixels),visible:x.workload.selection.visible,tiers:move tiers,coverage:coverage})
+        }
+        .Err(e) => { faults.push("instance_raster: $e") }
+    }
+    time.instances_ns = std.sys.Clock.now()-mark
+
+    let mark = std.sys.Clock.now()
+    for k in 0u64..4 {
+        let made = if k < 3 { frustum_standard_workload(1000,k) } else { frustum_edge_workload() }
+        if made is .Err(e) { faults.push("frustum $k: $e"); continue }
+        let .Ok(w) = made else { continue }
+        let q = frustum_report(["camera","mirror","light","edge"][k],w)
+        if !q.audit.ok || q.audit.cpu_visible == 0 { faults.push("frustum_${q.name}") }
+        r.frustum.push(move q)
+    }
+    time.frustum_ns = std.sys.Clock.now()-mark
+
+    match hlsl_sources() {
+        .Ok(list) => { for q in list {
+            let e = shader_fault(q)
+            if !e.is_empty() { faults.push("${q.file}: $e") }
+            r.shaders.push(.{file:q.file.clone(),bytes:q.text.len(),digest:std.enc.hex_32(std.hash.blake3(q.text))})
+        } }
+        .Err(e) => { faults.push("shaders: $e") }
+    }
+    if o.shaders is .Some(dir) { if write_shaders(dir) is .Err(e) { faults.push(e.clone()) } }
+    let digest = std.enc.hex_32(std.hash.blake3(std.json.encode(r)))
+    time.total_ns = std.sys.Clock.now()-begun
+    .{ok:faults.is_empty(),faults:move faults,deterministic_digest:move digest,deterministic:move r,timing:time}
+}
+
+priv fn made(dir:str) -> bool needs { std.sys.Fs } { std.sys.Fs.make_dir_all(dir) ?? return false; true }

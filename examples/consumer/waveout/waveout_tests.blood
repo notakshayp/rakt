@@ -1,0 +1,667 @@
+namespace waveout
+
+/// A device made of numbers. It plays while somebody waits, and counts every
+/// use of memory that is not allowed at that moment.
+priv const BASE:u64 = 4096
+@derive(Copy)
+priv struct Head { at:u64 = 0, queued:bool = false, data:u64 = 0, frames:u64 = 0, left:u64 = 0 }
+priv struct Fake {
+    memory:Vec<u8>, heads:Vec<Head>, heard:Vec<u16> = [], live:bool = false, handle:bool = false, event:bool = false, clock:u64 = 0, wrong:u64 = 0,
+    takes:u64 = 0, gives:u64 = 0, opens:u64 = 0, closes:u64 = 0, events:u64 = 0, dropped:u64 = 0, writes:u64 = 0, resets:u64 = 0,
+    // What breaks.
+    no_memory:bool = false, no_event:bool = false, open_code:u32 = 0, prepare_code:u32 = 0, write_code:u32 = 0, write_ok:u64 = 1000000, unprepare_code:u32 = 0, reset_code:u32 = 0, close_code:u32 = 0, wait_code:u32 = 0, busy_closes:u64 = 0, frozen:bool = false, kind:u32 = 2, played:u64 = 0,
+    away:bool = false, unprepare_ok:u64 = 0, unprepare_busy:u64 = 0, instant:bool = false, coarse:u64 = 1
+}
+priv fn fake() -> Fake { .{memory:[],heads:[]} }
+priv fn word(f:Fake,at:u64) -> u64 { std.bytes.load_u32_le(f.memory.view_of(),at-BASE).to_u64() }
+priv fn mark(mut f:Fake,at:u64,v:u32) { for i in 0u64..4 { f.memory[at-BASE+i] = ((v>>(i*8).to_u32())&255).to_u8() } }
+priv fn find(f:Fake,at:u64) -> Option<u64> { for i in 0..f.heads.len() { if f.heads[i].at == at { return .Some(i) } }; .None }
+priv fn finish_at(mut f:Fake,i:u64) { f.heads[i].queued = false; let at = f.heads[i].at; mark(mut f,at+24,3); let h = f.heads.remove(i) ?? Head {}; f.heads.push(move h) }
+priv fn finish_first(mut f:Fake) { finish_at(mut f,0) }
+/// One millisecond at 48,000 frames a second. True when a block ended.
+priv fn tick(mut f:Fake) -> bool {
+    f.clock += 1
+    if f.frozen || !f.handle || f.heads.is_empty() || !f.heads[0].queued { return false }
+    let n = std.num.min<u64>(f.heads[0].left,48)
+    f.played += n
+    f.heads[0].left -= n
+    if f.heads[0].left > 0 { return false }
+    finish_first(mut f)
+    true
+}
+priv layer Pretend(m:view std.sync.Mutex<Fake>): Wave {
+    fn here() -> bool { m.with { mut f => !f.away } }
+    fn count() -> u32 { 1 }
+    fn open(mut handle:u64,device:u32,format:u64,event:u64) -> u32 {
+        let code = m.with { mut f =>
+            f.opens += 1
+            if device != DEFAULT && device > 0 { return 2 }
+            if f.handle || !f.event || event != 7 || word(f,format) != 0x20001 || word(f,format+8) != 192000 || word(f,format+12) != 0x100004 { f.wrong += 1 }
+            if f.open_code == 0 { f.handle = true; f.played = 0 }
+            f.open_code
+        }
+        if code == 0 { handle = 9 }
+        code
+    }
+    fn close(handle:u64) -> u32 { m.with { mut f =>
+        if !f.handle || handle != 9 { f.wrong += 1 }
+        for h in f.heads { if h.queued { return 33 } }
+        if f.busy_closes > 0 { f.busy_closes -= 1; return 33 }
+        if f.close_code != 0 { return f.close_code }
+        f.handle = false; f.closes += 1; f.heads.clear(); 0
+    } }
+    fn prepare(_handle:u64,header:u64) -> u32 { m.with { mut f =>
+        if !f.handle || find(f,header) is .Some(_) || word(f,header+24) != 0 { f.wrong += 1 }
+        if f.prepare_code != 0 { return f.prepare_code }
+        let data = word(f,header)
+        f.heads.push(.{at:header,data:data,frames:word(f,header+8)/4})
+        mark(mut f,header+24,2); 0
+    } }
+    fn unprepare(_handle:u64,header:u64) -> u32 { m.with { mut f =>
+        if !f.handle { f.wrong += 1 }
+        let .Some(i) = find(f,header) else { f.wrong += 1; return 11 }
+        if f.heads[i].queued { return 33 }
+        if f.unprepare_busy > 0 { f.unprepare_busy -= 1; return 33 }
+        if f.unprepare_code != 0 { if f.unprepare_ok == 0 { return f.unprepare_code }; f.unprepare_ok -= 1 }
+        let _ = f.heads.remove(i) ?? Head {}
+        mark(mut f,header+24,1); 0
+    } }
+    fn write(_handle:u64,header:u64) -> u32 { m.with { mut f =>
+        f.writes += 1
+        if !f.handle { f.wrong += 1 }
+        if f.writes > f.write_ok { return f.write_code }
+        let .Some(i) = find(f,header) else { f.wrong += 1; return 34 }
+        let h = f.heads.remove(i) ?? Head {}
+        h.queued = true
+        h.left = h.frames
+        for k in 0..h.frames*2 { let v = std.bytes.load_u16_le(f.memory.view_of(),h.data-BASE+k*2); f.heard.push(v) }
+        // Behind the ones that wait.
+        let at = 0u64
+        for o in f.heads { if o.queued { at += 1 } }
+        f.heads.insert(at,h) ?? { f.wrong += 1 }
+        mark(mut f,header+24,18)
+        if f.instant { finish_at(mut f,at) }
+        0
+    } }
+    fn reset(_handle:u64) -> u32 { m.with { mut f =>
+        f.resets += 1
+        if !f.handle { f.wrong += 1 }
+        if f.reset_code != 0 { return f.reset_code }
+        while !f.heads.is_empty() && f.heads[0].queued { finish_first(mut f) }
+        f.played = 0; 0
+    } }
+    fn position(_handle:u64,at:u64) -> u32 { m.with { mut f => let k = f.kind; let n = (f.played/f.coarse*f.coarse).to_u32(); mark(mut f,at,k); mark(mut f,at+4,if k == 4 { n*4 } else { n }); 0 } }
+    fn event() -> u64 { m.with { mut f => if f.no_event { return 0 }; f.event = true; f.events += 1; 7 } }
+    fn drop_event(_event:u64) { m.with { mut f => if f.handle || !f.event { f.wrong += 1 }; f.event = false; f.dropped += 1 } }
+    fn wait(_event:u64,ms:u32) -> u32 { m.with { mut f => if f.wait_code != 0 { return f.wait_code }; for _ in 0..ms { if tick(mut f) { return 0 } }; 258 } }
+    fn now() -> u64 { m.with { mut f => f.clock } }
+    fn take(bytes:u64) -> u64 { m.with { mut f => if f.no_memory { return 0 }; f.takes += 1; f.live = true; f.memory = Vec.filled<u8>(bytes,0); BASE } }
+    fn give(_at:u64) { m.with { mut f => if f.handle || !f.live { f.wrong += 1 }; f.live = false; f.gives += 1 } }
+    fn put(at:u64,data:[u8]) { m.with { mut f =>
+        if !f.live || at < BASE || at+data.len() > BASE+f.memory.len() { f.wrong += 1; return }
+        // Neither a header nor frames that the device still holds.
+        for h in f.heads { if (at < h.at+48 && h.at < at+data.len()) || (h.data < at+data.len() && at < h.data+h.frames*4) { f.wrong += 1; return } }
+        for i in 0..data.len() { f.memory[at-BASE+i] = data[i] }
+    } }
+    fn peek(at:u64) -> u32 { m.with { mut f => if !f.live { f.wrong += 1; return 0 }; word(f,at).to_u32() } }
+}
+priv fn pass(m:view std.sync.Mutex<Fake>,ms:u64) { m.with { mut f => for _ in 0..ms { let _ = tick(mut f) } } }
+/// Everything taken was given back, and nothing was used at a wrong time.
+priv fn tidy(f:Fake) -> bool { f.wrong == 0 && !f.live && !f.handle && !f.event && f.takes == f.gives && f.events == f.dropped }
+
+test "the queue takes six blocks, refuses more without waiting and takes one again after each that ends" {
+    let m = std.sync.Mutex.new(fake())
+    let block = Vec.filled<f32>(960,0.0)
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{}) else { assert false; return }
+        assert space(mut d) == 2880 && behind(mut d) == 0
+        for _ in 0u64..6 { assert send(mut d,block.view_of()) == 480 }
+        assert space(mut d) == 0 && send(mut d,block.view_of()) == 0
+        assert Wave.now() == 0 && d.fault is .None && !d.lost
+        assert !wait(mut d,5) && wait(mut d,100) && Wave.now() == 10
+        assert space(mut d) == 480 && behind(mut d) == 2400 && d.done == 480
+        // More than fits is taken in part.
+        let long = Vec.filled<f32>(1920,0.0)
+        assert send(mut d,long.view_of()) == 480
+        assert drain(mut d,1000) && d.done == 3360 && d.sent == 3360 && d.breaks == 0
+        assert position(d) is .Some(3360)
+        let c = shut(move d,0)
+        assert c.unheard == 0 && !c.kept && c.fault is .None
+    }
+    assert tidy(m.into_inner())
+}
+test "hundreds of blocks go round in order and arrive as 16 bit numbers" {
+    let m = std.sync.Mutex.new(fake())
+    let sent = 0u64
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{block:64,blocks:3}) else { assert false; return }
+        for i in 0u64..300 {
+            let v = i.to_f64().to_f32()/32767.0
+            let block = Vec.filled<f32>(if i%7 == 0 { 34 } else { 128 },v)
+            while space(mut d) == 0 { assert wait(mut d,50) }
+            sent += send(mut d,block.view_of())
+        }
+        assert drain(mut d,1000) && d.done == sent
+        let _ = shut(move d,0)
+    }
+    let f = m.into_inner()
+    assert tidy(f) && f.heard.len() == sent*2
+    let at = 0u64
+    for i in 0u64..300 { for _ in 0u64..(if i%7 == 0 { 34 } else { 128 }) { if f.heard[at].to_u64() != i { assert false; return }; at += 1 } }
+}
+test "numbers are rounded, kept between the ends, and broken ones are silent" {
+    let m = std.sync.Mutex.new(fake())
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{}) else { assert false; return }
+        let v:Vec<f32> = [0.0,-0.0,1.0,-1.0,7.0,-7.0,0.5,-0.5,std.f32.NAN,1.0/0.0,0.00001,-0.00002]
+        assert send(mut d,v.view_of()) == 6
+        let _ = shut(move d,0)
+    }
+    let f = m.into_inner()
+    let want:Vec<u16> = [0,0,32767,32769,32767,32769,16384,49153,0,0,0,65535]
+    assert f.heard == want && tidy(f)
+}
+test "an odd count is refused and an empty one does nothing" {
+    let m = std.sync.Mutex.new(fake())
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{}) else { assert false; return }
+        let none:Vec<f32> = []
+        assert send(mut d,none.view_of()) == 0 && d.fault is .None
+        let odd = Vec.filled<f32>(3,0.0)
+        assert send(mut d,odd.view_of()) == 0 && !d.lost
+        assert d.fault == .Some(Fault {step:.Frames,code:0})
+        let _ = shut(move d,0)
+    }
+    let f = m.into_inner()
+    assert f.writes == 0 && tidy(f)
+}
+test "running dry counts once, but not after a drain or a stop" {
+    let m = std.sync.Mutex.new(fake())
+    let block = Vec.filled<f32>(960,0.0)
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{}) else { assert false; return }
+        let _ = send(mut d,block.view_of())
+        pass(m,30)
+        let _ = send(mut d,block.view_of())
+        assert d.breaks == 1 && drain(mut d,100)
+        let _ = send(mut d,block.view_of())
+        assert stop(mut d)
+        let _ = send(mut d,block.view_of())
+        assert d.breaks == 1
+        let _ = shut(move d,0)
+    }
+    assert tidy(m.into_inner())
+}
+test "stop throws away what waits and the device goes on" {
+    let m = std.sync.Mutex.new(fake())
+    let block = Vec.filled<f32>(960,0.0)
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{}) else { assert false; return }
+        for _ in 0u64..6 { let _ = send(mut d,block.view_of()) }
+        pass(m,10)
+        assert stop(mut d) && space(mut d) == 2880 && d.done == 480 && d.sent == 480 && position(d) is .Some(0)
+        assert send(mut d,block.view_of()) == 480 && drain(mut d,100) && d.done == 960
+        let _ = shut(move d,0)
+    }
+    assert tidy(m.into_inner())
+}
+test "a drain ends on time and closing throws away the rest" {
+    let m = std.sync.Mutex.new(fake())
+    let block = Vec.filled<f32>(960,0.0)
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{}) else { assert false; return }
+        for _ in 0u64..6 { let _ = send(mut d,block.view_of()) }
+        assert !drain(mut d,25) && Wave.now() == 25
+        let c = shut(move d,10)
+        assert Wave.now() == 35 && c.unheard == 1440 && !c.kept
+    }
+    assert tidy(m.into_inner())
+}
+test "opening tells what failed and leaves nothing behind" {
+    for i in 0u64..4 {
+        let f = fake()
+        if i == 1 { f.no_memory = true } else if i == 2 { f.no_event = true } else if i == 3 { f.open_code = 6 }
+        let m = std.sync.Mutex.new(move f)
+        let want = if i == 0 { Fault {step:.Settings,code:11} } else if i == 1 { Fault {step:.Memory,code:7} } else if i == 2 { Fault {step:.Event,code:7} } else { Fault {step:.Open,code:6} }
+        provide { Pretend(m) } { match open(if i == 0 { .{blocks:1} } else { .{} }) { .Ok(d) => { let _ = shut(move d,0); assert false }, .Err(e) => { assert e == want } } }
+        let g = m.into_inner()
+        assert tidy(g) && g.closes == 0
+    }
+    assert Fault {step:.Open,code:6}.text() == "waveOutOpen: no driver or no device (code 6)"
+}
+test "settings outside the limits are refused" {
+    assert Settings {}.fits() && Settings {rate:8000,block:32,blocks:2}.fits() && Settings {rate:192000,block:8192,blocks:11}.fits()
+    for s in [Settings {rate:7999},Settings {rate:192001},Settings {block:31},Settings {block:8193},Settings {blocks:1},Settings {blocks:17},Settings {block:8192,blocks:3},Settings {block:4294967295},Settings {blocks:4294967295}] { assert !s.fits() }
+}
+test "a device that goes away is lost, takes nothing more and still closes well" {
+    let f = fake()
+    f.write_ok = 2
+    f.write_code = 6
+    let m = std.sync.Mutex.new(move f)
+    let long = Vec.filled<f32>(2880,0.0)
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{}) else { assert false; return }
+        assert send(mut d,long.view_of()) == 960 && d.lost && d.fault == .Some(Fault {step:.Write,code:6})
+        assert send(mut d,long.view_of()) == 0 && space(mut d) == 0 && behind(mut d) == 0 && !wait(mut d,50) && !drain(mut d,50) && !stop(mut d) && position(d) is .None
+        let c = shut(move d,50)
+        assert c.unheard == 960 && !c.kept && c.fault == .Some(Fault {step:.Write,code:6})
+    }
+    let g = m.into_inner()
+    assert tidy(g) && g.writes == 3
+}
+test "missing memory passes, but not eight times in a row" {
+    let f = fake()
+    f.write_ok = 0
+    f.write_code = 7
+    let m = std.sync.Mutex.new(move f)
+    let block = Vec.filled<f32>(960,0.0)
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{}) else { assert false; return }
+        assert send(mut d,block.view_of()) == 0 && !d.lost && d.fault == .Some(Fault {step:.Write,code:7})
+        m.with { mut x => x.write_ok = 2 }
+        assert send(mut d,block.view_of()) == 480
+        for _ in 0u64..7 { assert send(mut d,block.view_of()) == 0 && !d.lost }
+        assert send(mut d,block.view_of()) == 0 && d.lost
+        let _ = shut(move d,0)
+    }
+    assert tidy(m.into_inner())
+}
+test "failing to prepare, to take back, to reset or to wait is a loss with its name" {
+    let block = Vec.filled<f32>(960,0.0)
+    for i in 0u64..4 {
+        let m = std.sync.Mutex.new(fake())
+        provide { Pretend(m) } {
+            let .Ok(d) = open(.{}) else { assert false; return }
+            if i > 0 { let _ = send(mut d,block.view_of()) }
+            m.with { mut x => if i == 0 { x.prepare_code = 5 } else if i == 1 { x.unprepare_code = 5 } else if i == 2 { x.reset_code = 5 } else { x.wait_code = 5 } }
+            if i == 0 { let _ = send(mut d,block.view_of()) } else if i == 1 { pass(m,10); let _ = space(mut d) } else if i == 2 { let _ = stop(mut d) } else { let _ = wait(mut d,0); let _ = drain(mut d,100) }
+            let want = if i == 0 { Step.Prepare } else if i == 1 { Step.Unprepare } else if i == 2 { Step.Reset } else { Step.Event }
+            assert d.lost && d.fault == .Some(Fault {step:want,code:5})
+            m.with { mut x => x.reset_code = 0; x.wait_code = 0 }
+            let c = shut(move d,0)
+            assert !c.kept
+        }
+        assert tidy(m.into_inner())
+    }
+}
+test "a device that stops playing is noticed, one that nobody asked for a while is not" {
+    let m = std.sync.Mutex.new(fake())
+    let block = Vec.filled<f32>(960,0.0)
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{}) else { assert false; return }
+        let _ = send(mut d,block.view_of())
+        pass(m,60000)
+        assert space(mut d) == 2880 && !d.lost
+        // Nor one that had nothing to play for a while.
+        pass(m,60000)
+        let _ = send(mut d,block.view_of())
+        assert behind(mut d) == 480 && !d.lost
+        m.with { mut x => x.frozen = true }
+        assert !drain(mut d,2900) && !d.lost
+        assert !drain(mut d,2900) && d.lost && d.fault == .Some(Fault {step:.Stalled,code:0})
+        let c = shut(move d,0)
+        assert !c.kept && c.unheard == 480
+    }
+    assert tidy(m.into_inner())
+}
+test "memory is given back only after the device let go of it" {
+    let block = Vec.filled<f32>(960,0.0)
+    // Busy for a while, then for good, then a close that fails.
+    for i in 0u64..3 {
+        let f = fake()
+        if i == 0 { f.busy_closes = 3 } else if i == 1 { f.reset_code = 1; f.frozen = true } else { f.close_code = 6 }
+        let m = std.sync.Mutex.new(move f)
+        provide { Pretend(m) } {
+            let .Ok(d) = open(.{}) else { assert false; return }
+            let _ = send(mut d,block.view_of())
+            let c = shut(move d,0)
+            assert c.kept == (i > 0) && Wave.now() <= 200
+            // The first cause leads, and what closing said is there as well.
+            if i == 0 { assert c.fault is .None && c.reset == 0 && c.unprepare == 0 && c.close == 0 }
+            if i == 1 { assert c.fault == .Some(Fault {step:.Reset,code:1}) && c.reset == 1 && c.unprepare == 33 && c.close == 33 }
+            if i == 2 { assert c.fault == .Some(Fault {step:.Close,code:6}) && c.reset == 0 && c.unprepare == 0 && c.close == 6 }
+        }
+        let g = m.into_inner()
+        if i == 0 { assert tidy(g) } else { assert g.wrong == 0 && g.gives == 0 && g.dropped == 0 && g.live && g.event }
+    }
+}
+test "position understands bytes and refuses another answer" {
+    let m = std.sync.Mutex.new(fake())
+    let block = Vec.filled<f32>(960,0.0)
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{}) else { assert false; return }
+        let _ = send(mut d,block.view_of())
+        assert drain(mut d,100)
+        m.with { mut x => x.kind = 4 }
+        assert position(d) is .Some(480)
+        m.with { mut x => x.kind = 1 }
+        assert position(d) is .None
+        let _ = shut(move d,0)
+    }
+    assert tidy(m.into_inner())
+}
+test "an output opens late, waits longer each time and comes back after a loss" {
+    let f = fake()
+    f.open_code = 2
+    let m = std.sync.Mutex.new(move f)
+    let block = Vec.filled<f32>(960,0.0)
+    provide { Pretend(m) } {
+        let .Ok(o) = output(.{}) else { assert false; return }
+        // Ten seconds without a device: at 0, 250, 750, 1750, 3750 and 7750 ms.
+        for _ in 0u64..1000 { assert !refresh(mut o) && room(mut o) == 0 && play(mut o,block.view_of()) == 0; pass(m,10) }
+        assert m.with { mut x => x.opens } == 6 && o.fault == .Some(Fault {step:.Open,code:2})
+        m.with { mut x => x.open_code = 0 }
+        pass(m,4000)
+        assert refresh(mut o) && o.opens == 1 && room(mut o) == 2880 && play(mut o,block.view_of()) == 480
+        pass(m,20)
+        assert refresh(mut o) && play(mut o,block.view_of()) == 480 && o.breaks == 1
+        m.with { mut x => x.write_ok = 1; x.write_code = 6 }
+        assert play(mut o,block.view_of()) == 0 && !refresh(mut o) && o.fault == .Some(Fault {step:.Write,code:6})
+        m.with { mut x => x.write_ok = 1000000 }
+        // It played, so it comes back quickly.
+        pass(m,249)
+        assert !refresh(mut o)
+        pass(m,1)
+        assert refresh(mut o) && o.opens == 2 && play(mut o,block.view_of()) == 480
+        pass(m,20)
+        assert play(mut o,block.view_of()) == 480 && o.breaks == 2
+        // 480 frames waited in the first device when it went away.
+        assert o.past.unheard == 480
+        let c = finish(move o,100)
+        assert c.sent == 1920 && c.done == 1440 && c.unheard == 480 && !c.kept && c.fault == .Some(Fault {step:.Write,code:6})
+    }
+    assert tidy(m.into_inner())
+}
+test "an output stops collecting memory that Windows keeps" {
+    let f = fake()
+    f.write_ok = 0
+    f.write_code = 6
+    f.close_code = 6
+    let m = std.sync.Mutex.new(move f)
+    let block = Vec.filled<f32>(960,0.0)
+    provide { Pretend(m) } {
+        let .Ok(o) = output(.{}) else { assert false; return }
+        for _ in 0u64..30 {
+            if refresh(mut o) { let _ = play(mut o,block.view_of()) }
+            // The next one is another device.
+            if !refresh(mut o) { m.with { mut x => x.handle = false; x.heads.clear() } }
+            pass(m,5000)
+        }
+        assert o.kept == 8 && o.opens == 8
+        let c = finish(move o,0)
+        assert c.kept && c.close == 6 && c.fault == .Some(Fault {step:.Write,code:6})
+    }
+    assert m.into_inner().gives == 0
+}
+test "wrong settings make no output" {
+    match output(.{rate:1}) { .Ok(o) => { let m = std.sync.Mutex.new(fake()); provide { Pretend(m) } { let _ = finish(move o,0) }; let _ = m.into_inner(); assert false }, .Err(e) => { assert e == Fault {step:.Settings,code:11} } }
+}
+test "space and wait only count blocks that send fills, also when a later one ends first" {
+    let m = std.sync.Mutex.new(fake())
+    let long = Vec.filled<f32>(5760,0.0)
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{}) else { assert false; return }
+        assert send(mut d,long.view_of()) == 2880
+        m.with { mut x => x.frozen = true; finish_at(mut x,1) }
+        assert space(mut d) == 0 && !wait(mut d,5) && send(mut d,long.view_of()) == 0 && behind(mut d) == 2400
+        // Now the first and the third: blocks 0 to 2 are free in a row.
+        m.with { mut x => finish_first(mut x); finish_first(mut x) }
+        assert wait(mut d,0) && space(mut d) == 1440 && send(mut d,long.view_of()) == 1440
+        // The end of the ring is free, but not what comes next.
+        m.with { mut x => finish_at(mut x,2) }
+        assert space(mut d) == 0 && send(mut d,long.view_of()) == 0 && !drain(mut d,5)
+        m.with { mut x => x.frozen = false }
+        assert drain(mut d,1000) && space(mut d) == 2880 && d.done == 4320 && d.sent == 4320
+        let _ = shut(move d,0)
+    }
+    assert tidy(m.into_inner())
+}
+test "closing tells what failed even when it worked in the end" {
+    let block = Vec.filled<f32>(960,0.0)
+    // Reset, giving back, both, giving back for a while, giving back never,
+    // and all of it after a loss with a cause of its own.
+    for i in 0u64..6 {
+        let m = std.sync.Mutex.new(fake())
+        provide { Pretend(m) } {
+            let .Ok(d) = open(.{}) else { assert false; return }
+            // A reset that fails gives nothing back, so nothing may wait then.
+            if i != 0 && i != 2 { assert send(mut d,block.view_of()) == 480 }
+            if i == 2 { assert send(mut d,block.view_of()) == 480; pass(m,10) }
+            if i == 5 { m.with { mut x => x.write_ok = 0; x.write_code = 6 }; assert send(mut d,block.view_of()) == 0 && d.lost; pass(m,10) }
+            m.with { mut x =>
+                if i == 0 || i == 2 || i == 5 { x.reset_code = 5 }
+                if i == 1 || i == 2 || i == 5 { x.unprepare_code = 11 }
+                if i == 3 { x.unprepare_busy = 1; x.busy_closes = 1 }
+                if i == 4 { x.unprepare_code = 33 }
+            }
+            let c = shut(move d,0)
+            let want:Option<Fault> = if i == 0 { .Some(.{step:.Reset,code:5}) } else if i == 1 || i == 2 { .Some(.{step:.Unprepare,code:11}) } else if i == 3 { .None } else if i == 4 { .Some(.{step:.Unprepare,code:33}) } else { .Some(.{step:.Write,code:6}) }
+            assert !c.kept && c.close == 0 && c.fault == want
+            assert c.reset == (if i == 0 || i == 2 || i == 5 { 5 } else { 0 })
+            assert c.unprepare == (if i == 1 || i == 2 || i == 5 { 11 } else if i == 4 { 33 } else { 0 })
+            assert c.sent == (if i == 0 { 0 } else { 480 }) && c.done == 0 && c.unheard == c.sent
+        }
+        assert tidy(m.into_inner())
+    }
+}
+test "a refused block that is not given back tells both codes" {
+    let f = fake()
+    f.write_ok = 0
+    f.write_code = 7
+    f.unprepare_code = 5
+    let m = std.sync.Mutex.new(move f)
+    let block = Vec.filled<f32>(960,0.0)
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{}) else { assert false; return }
+        assert send(mut d,block.view_of()) == 0 && d.lost
+        // Closing gets it back. The code from before stays.
+        m.with { mut x => x.unprepare_code = 0 }
+        let c = shut(move d,0)
+        assert c.fault == .Some(Fault {step:.Write,code:7}) && c.unprepare == 5 && c.sent == 0 && c.unheard == 0 && !c.kept
+    }
+    assert tidy(m.into_inner())
+}
+test "a stop that fails half way does not call its frames heard" {
+    let m = std.sync.Mutex.new(fake())
+    let long = Vec.filled<f32>(5760,0.0)
+    provide { Pretend(m) } {
+        let .Ok(d) = open(.{}) else { assert false; return }
+        let _ = send(mut d,long.view_of())
+        pass(m,10)
+        assert space(mut d) == 480
+        m.with { mut x => x.unprepare_code = 5; x.unprepare_ok = 2 }
+        assert !stop(mut d) && d.lost && d.done == 480 && d.sent == 2880
+        let c = shut(move d,0)
+        assert c.sent == 2880 && c.done == 480 && c.unheard == 2400 && c.fault == .Some(Fault {step:.Unprepare,code:5})
+    }
+    assert tidy(m.into_inner())
+}
+test "an output shows a refusal that passes, and still knows it at the end" {
+    let f = fake()
+    f.write_ok = 1
+    f.write_code = 7
+    let m = std.sync.Mutex.new(move f)
+    let block = Vec.filled<f32>(960,0.0)
+    provide { Pretend(m) } {
+        let .Ok(o) = output(.{}) else { assert false; return }
+        assert refresh(mut o) && play(mut o,block.view_of()) == 480 && o.fault is .None
+        assert play(mut o,block.view_of()) == 0 && o.fault == .Some(Fault {step:.Write,code:7})
+        m.with { mut x => x.write_ok = 1000 }
+        assert refresh(mut o) && play(mut o,block.view_of()) == 480 && o.opens == 1
+        let c = finish(move o,100)
+        assert c.fault == .Some(Fault {step:.Write,code:7}) && c.sent == 960 && c.done == 960 && c.unheard == 0 && !c.kept
+    }
+    assert tidy(m.into_inner())
+}
+test "an output adds up what each lost device threw away or kept" {
+    let m = std.sync.Mutex.new(fake())
+    let block = Vec.filled<f32>(960,0.0)
+    provide { Pretend(m) } {
+        let .Ok(o) = output(.{}) else { assert false; return }
+        // Two losses with one and two blocks waiting. Windows keeps the first.
+        for i in 0u64..2 {
+            assert refresh(mut o)
+            for _ in 0..i+1 { assert play(mut o,block.view_of()) == 480 }
+            m.with { mut x => x.write_ok = 0; x.write_code = 6; x.close_code = if i == 0 { 1 } else { 0 } }
+            assert play(mut o,block.view_of()) == 0 && !refresh(mut o)
+            m.with { mut x => x.write_ok = 1000; if i == 0 { x.handle = false; x.heads.clear() } }
+            pass(m,5000)
+        }
+        assert o.past.unheard == 1440 && o.kept == 1 && o.past.kept
+        // The last one is well and is closed with three.
+        assert refresh(mut o) && o.opens == 3
+        for _ in 0u64..3 { assert play(mut o,block.view_of()) == 480 }
+        let c = finish(move o,0)
+        assert c.sent == 2880 && c.done == 0 && c.unheard == 2880 && c.kept && c.close == 1
+    }
+    let f = m.into_inner()
+    assert f.takes == 3 && f.gives == 2
+}
+/// Sound where each frame carries its number.
+priv fn numbered(from:u64,n:u64) -> Vec<f32> { let v:Vec<f32> = Vec.with_capacity(n*2); for i in from..from+n { let x = (i%30000).to_f64().to_f32()/32767.0; v.push(x); v.push(x) }; v }
+test "offering again what was not taken loses no frame, and a loss is counted to the frame" {
+    let total = 48123u64
+    // All well, refusals, two losses, a device that comes late.
+    for i in 0u64..4 {
+        let f = fake()
+        if i == 3 { f.open_code = 2 }
+        let m = std.sync.Mutex.new(move f)
+        let took = 0u64
+        provide { Pretend(m) } {
+            let .Ok(o) = output(.{}) else { assert false; return }
+            for t in 0u64..2000 {
+                if took == total { break }
+                m.with { mut x =>
+                    if i == 1 { x.write_code = 7; x.write_ok = if t%40 > 36 { 0 } else { 1000000 } }
+                    if i == 2 { x.write_code = 6; x.write_ok = if t == 100 || t == 150 { 0 } else { 1000000 } }
+                    if i == 3 && t == 200 { x.open_code = 0 }
+                }
+                if refresh(mut o) {
+                    while took < total {
+                        let part = numbered(took,std.num.min<u64>(total-took,480))
+                        let n = play(mut o,part.view_of())
+                        took += n
+                        if n == 0 { break }
+                    }
+                }
+                pass(m,7)
+            }
+            let opens = o.opens
+            let c = finish(move o,1000)
+            assert took == total && c.sent == total && c.done+c.unheard == total
+            assert opens == (if i == 2 { 3 } else { 1 }) && (c.unheard > 0) == (i == 2) && (c.fault is .None) == (i == 0)
+        }
+        let g = m.into_inner()
+        // Each frame reached the device once and in its turn.
+        assert tidy(g) && g.heard.len() == total*2
+        for k in 0..total { if g.heard[k*2].to_u64() != k%30000 || g.heard[k*2+1].to_u64() != k%30000 { assert false; return } }
+    }
+}
+test "a system without waveOut is refused before anything is asked of it" {
+    let f = fake()
+    f.away = true
+    let m = std.sync.Mutex.new(move f)
+    provide { Pretend(m) } {
+        let .Ok(o) = output(.{}) else { assert false; return }
+        assert !refresh(mut o) && o.fault == .Some(Fault {step:.System,code:0}) && o.opens == 0
+        let c = finish(move o,100)
+        assert c.fault == .Some(Fault {step:.System,code:0}) && c.sent == 0
+    }
+    let g = m.into_inner()
+    assert g.takes == 0 && g.events == 0 && g.opens == 0
+    assert Fault {step:.System,code:0}.text() == "waveOut is on Windows only"
+}
+test "the real calls are left out on another system" {
+    provide { Winmm,System } {
+        // That this builds at all is half of the test. On Windows it opens
+        // nothing: `main` is there for that.
+        let no = Fault {step:.System,code:0}
+        let got = if Wave.here() { no } else { match open(.{}) { .Ok(d) => { let _ = shut(move d,0); Fault {step:.Open,code:0} }, .Err(e) => e } }
+        assert got == no && (Wave.here() || devices() == 0)
+    }
+}
+test "the self test needs no exact position and always ends" {
+    // Exact, rounded, no position, plays at once, refuses for good, freezes.
+    for i in 0u64..6 {
+        let f = fake()
+        if i == 1 { f.coarse = 7000 } else if i == 2 { f.kind = 1 } else if i == 3 { f.instant = true } else if i == 4 { f.write_ok = 0; f.write_code = 7 } else if i == 5 { f.frozen = true }
+        let m = std.sync.Mutex.new(move f)
+        let r = Report {}
+        provide { Pretend(m) } { check(mut r) }
+        let g = m.into_inner()
+        assert tidy(g) && g.clock < 20000 && r.opened && r.ok == (i < 3)
+        assert r.position == (if i == 0 { .Some(24000u32) } else if i == 1 { .Some(21000u32) } else if i == 3 { .Some(0u32) } else { .None }) && r.again_sent == r.again_done+r.again_unheard
+    }
+}
+test "a loss is counted once, on every way to the end" {
+    let block = Vec.filled<f32>(960,0.0)
+    // Nothing breaks. Closed at once, looked at again and again, replaced
+    // first, and noticed only by closing.
+    for i in 0u64..5 {
+        let m = std.sync.Mutex.new(fake())
+        provide { Pretend(m) } {
+            let .Ok(o) = output(.{}) else { assert false; return }
+            assert refresh(mut o) && play(mut o,block.view_of()) == 480 && o.losses == 0
+            if i > 0 && i < 4 {
+                m.with { mut x => x.write_ok = 1; x.write_code = 6 }
+                // Known at once, before anything closes.
+                assert play(mut o,block.view_of()) == 0 && o.losses == 1 && o.past.losses == 0
+            }
+            if i == 2 || i == 3 { for _ in 0u64..3 { assert room(mut o) == 0 && play(mut o,block.view_of()) == 0 && o.losses == 1 } }
+            if i == 3 {
+                for _ in 0u64..3 { assert !refresh(mut o) && o.losses == 1 }
+                m.with { mut x => x.write_ok = 1000 }
+                pass(m,250)
+                assert refresh(mut o) && play(mut o,block.view_of()) == 480 && o.losses == 1 && o.opens == 2
+            }
+            if i == 4 { m.with { mut x => x.frozen = true }; pass(m,3011); assert o.losses == 0 }
+            let c = finish(move o,0)
+            assert c.losses == (if i == 0 { 0 } else { 1 }) && c.keeps == 0 && !c.kept
+            assert (c.fault == .Some(Fault {step:.Stalled,code:0})) == (i == 4)
+        }
+        assert tidy(m.into_inner())
+    }
+}
+test "the limit of an output holds and the answer counts each kept device" {
+    let block = Vec.filled<f32>(960,0.0)
+    for limit in [0u64,1,3,100] {
+        let f = fake()
+        f.write_ok = 0
+        f.write_code = 6
+        f.close_code = 6
+        let m = std.sync.Mutex.new(move f)
+        let most = std.num.min<u64>(limit,8)
+        provide { Pretend(m) } {
+            let .Ok(o) = output(.{}) else { assert false; return }
+            assert o.limit == 8
+            o.limit = limit
+            for _ in 0u64..12 {
+                if refresh(mut o) { let _ = play(mut o,block.view_of()) }
+                if !refresh(mut o) { m.with { mut x => x.handle = false; x.heads.clear() } }
+                pass(m,5000)
+            }
+            assert o.kept == most && o.opens == most && o.losses == most
+            let c = finish(move o,0)
+            assert c.keeps.to_u64() == most && c.losses.to_u64() == most && c.kept == (most > 0)
+        }
+        assert m.into_inner().opens == most
+    }
+}
+test "a device kept only at the end is counted with those before" {
+    let m = std.sync.Mutex.new(fake())
+    let block = Vec.filled<f32>(960,0.0)
+    provide { Pretend(m) } {
+        let .Ok(o) = output(.{}) else { assert false; return }
+        assert refresh(mut o) && play(mut o,block.view_of()) == 480
+        m.with { mut x => x.write_ok = 1; x.write_code = 6; x.close_code = 6 }
+        assert play(mut o,block.view_of()) == 0 && !refresh(mut o) && o.kept == 1
+        m.with { mut x => x.write_ok = 1000; x.handle = false; x.heads.clear() }
+        pass(m,250)
+        assert refresh(mut o) && play(mut o,block.view_of()) == 480
+        let c = finish(move o,0)
+        // The second was well until it closed, so it is kept but not lost.
+        assert c.keeps == 2 && c.losses == 1 && c.kept
+    }
+    let f = m.into_inner()
+    assert f.takes == 2 && f.gives == 0
+}

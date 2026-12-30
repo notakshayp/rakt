@@ -1,0 +1,358 @@
+namespace headland
+
+/// One picture of the course: a graph, its layers in declaration order and
+/// the camera that all three executors take.
+pub struct SceneFrame {
+    pub graph:rakt.graph.Graph
+    pub layers:Vec<rakt.graph.Layer>
+    pub camera:rakt.spatial.Camera
+    pub tick:u64
+    pub rescued:bool
+    pub night:bool
+}
+
+/// Passes in reverse declaration order. The far ridge draws last, behind the
+/// buoy and the lighthouse that earlier passes left in the depth buffer.
+pub fn render_graph(scale:u64) -> Option<rakt.graph.Graph> {
+    if scale < 1 || scale > 6 { return .None }
+    .Some(.{resources:[
+        .{id:1,format:.Bgra8,width:320*scale,height:180*scale,exported:true},
+        .{id:2,format:.Depth32,width:320*scale,height:180*scale,transient:true}],
+      passes:[
+        .{id:82,after:[47],color:.{id:1,begin:.Load},depth:.Some(.{id:2,begin:.Load,end:.Discard})},
+        .{id:47,after:[13],color:.{id:1,begin:.Load},depth:.Some(.{id:2,begin:.Load})},
+        .{id:13,color:.{id:1},depth:.Some(.{id:2})}]})
+}
+
+/// The profile of a baseline device. Optional features stay off until a
+/// probe reports them.
+pub fn d3d12_capabilities() -> rakt.graph.Capabilities { .{backend:.D3D12,fusion:true} }
+
+pub fn scene_frame(s:State,scale:u64,look_yaw:f64,look_pitch:f64) -> Option<SceneFrame> {
+    let graph = render_graph(scale) ?? return .None
+    let eye = camera(s,look_yaw,look_pitch)
+    if !std.f64.is_finite(eye.yaw+eye.pitch) { return .None }
+    let view = shot(eye,scale,s.tick.to_f64()/60.0,s.night)
+    .Some(.{graph:move graph,camera:eye,tick:s.tick,rescued:rescued(s),night:s.night,layers:[
+        .{id:82,data:sealed(view,ridge(view))},
+        .{id:47,data:sealed(view,beacons(view,rescued(s)))},
+        .{id:13,data:sealed(view,sky_sea(view))}]})
+}
+
+pub fn scene_triangles(f:SceneFrame) -> u64 {
+    let n = 0u64
+    for l in f.layers { n += l.data.indices.len()/12 }
+    n
+}
+
+pub const LAMP_RED:u32 = 0xe5392f
+pub const LAMP_GREEN:u32 = 0x22d668
+priv const LANTERN:u32 = 0xffdd78
+priv const TOWER_X:f64 = -9.0
+priv const TOWER_Z:f64 = 72.0
+
+/// Direction from the eye by compass bearing and height, both in radians.
+priv fn toward(bearing:f64,height:f64) -> rakt.spatial.Point {
+    let k = std.f64.cos(height)
+    v(std.f64.sin(bearing)*k,std.f64.sin(height),std.f64.cos(bearing)*k)
+}
+priv fn lamp_way(night:bool) -> rakt.spatial.Point { if night { toward(-0.42,0.27) } else { toward(0.30,0.105) } }
+
+priv fn gradient(stops:[(f64,u32)],t:f64) -> rakt.spatial.Point {
+    for i in 1..stops.len() {
+        if t < stops[i].0 {
+            let k = (t-stops[i-1].0)/(stops[i].0-stops[i-1].0)
+            return fade(rgb(stops[i-1].1),rgb(stops[i].1),std.f64.clamp(k,0.0,1.0))
+        }
+    }
+    rgb(stops[stops.len()-1].1)
+}
+
+priv fn heaven(night:bool,way:rakt.spatial.Point) -> rakt.spatial.Point {
+    let height = std.f64.asin(std.f64.clamp(way.y,-1.0,1.0))
+    let base = if night { gradient([(0.0,0x2c4c74),(0.08,0x1b3763),(0.24,0x0f2249),(0.5,0x08142f),(1.5,0x040a1c)],height) }
+        else { gradient([(0.0,0xffc482),(0.06,0xf79a63),(0.14,0xc56c7c),(0.25,0x6a5290),(0.40,0x31437f),(1.5,0x16224f)],height) }
+    let near = std.f64.max(rakt.spatial.dot(way,lamp_way(night)),0.0)
+    let glow = std.f64.pow(near,if night { 60.0 } else { 34.0 })
+    plus(base,times(if night { v(38.0,48.0,58.0) } else { v(74.0,56.0,20.0) },glow))
+}
+
+priv fn mist(night:bool) -> rakt.spatial.Point { rgb(if night { 0x213d62 } else { 0xc98877 }) }
+
+/// Light one flat face, then let distance fade it into the haze.
+priv fn lit(s:Shot,base:u32,normal:rakt.spatial.Point,at:rakt.spatial.Point) -> u32 {
+    let c = rgb(base)
+    // The lamp stands low ahead of the boat. Skylight fills the near sides.
+    let side = std.f64.max(rakt.spatial.dot(normal,lamp_way(s.night)),0.0)
+    let port = std.f64.max(rakt.spatial.dot(normal,unit(v(0.75,0.45,-0.48))),0.0)
+    let sum = if s.night { plus(v(0.20,0.27,0.42),plus(times(v(0.16,0.20,0.27),side),times(v(0.16,0.20,0.28),port))) }
+        else { plus(v(0.42,0.40,0.52),plus(times(v(0.50,0.34,0.18),side),times(v(0.64,0.54,0.44),port))) }
+    let away = rakt.spatial.minus(at,s.lens.camera.eye)
+    let fog = 1.0-std.f64.exp(-std.f64.sqrt(rakt.spatial.dot(away,away))/520.0)
+    ink(fade(v(c.x*sum.x,c.y*sum.y,c.z*sum.z),mist(s.night),fog))
+}
+
+/// Height of the swell in metres. It never exceeds 0.055.
+priv fn swell(x:f64,z:f64,t:f64) -> f64 {
+    0.035*std.f64.sin(0.9*x+0.5*z+1.3*t)+0.020*std.f64.sin(-1.3*x+1.1*z-1.7*t)
+}
+
+priv fn water(s:Shot,at:rakt.spatial.Point) -> u32 {
+    let q = rakt.spatial.minus(at,s.lens.camera.eye)
+    let far = std.f64.sqrt(q.x*q.x+q.z*q.z)
+    let t = s.seconds
+    let slope = std.f64.cos(0.9*at.x+0.5*at.z+1.3*t)+0.7*std.f64.cos(-1.3*at.x+1.1*at.z-1.7*t)
+    let chop = std.f64.sin(2.3*at.x+1.1*at.z+1.9*t)*std.f64.sin(-1.4*at.x+2.6*at.z-2.3*t)
+    let deep = rgb(if s.night { 0x0b2443 } else { 0x164a7a })
+    let crest = rgb(if s.night { 0x1c4468 } else { 0x3f7f9f })
+    let c = fade(deep,crest,std.f64.clamp(0.30+0.20*slope+0.16*chop,0.0,1.0))
+    // Flat light on the horizon, and a broken path under the sun or moon.
+    c = fade(c,if s.night { rgb(0x21446b) } else { rgb(0xa9788a) },0.62*std.f64.smoothstep(14.0,260.0,far))
+    let lamp = lamp_way(s.night)
+    let turn = (q.x*lamp.z-q.z*lamp.x)/std.f64.max(far,0.001)
+    let width = 0.055+0.5/std.f64.max(far,4.0)
+    let path = std.f64.exp(-(turn/width)*(turn/width))*(if q.x*lamp.x+q.z*lamp.z > 0.0 { 1.0 } else { 0.0 })
+    let spark = std.f64.smoothstep(-0.25,0.75,chop+0.25*slope)
+    ink(fade(c,if s.night { rgb(0xa9c4dc) } else { rgb(0xffcf86) },0.82*path*spark))
+}
+
+/// The sea as a mesh that follows the view. Rows lie at fixed picture heights
+/// and take their depth from the water plane, so triangles stay small near
+/// the boat and the surface always reaches the horizon.
+priv fn sea(mut m:rakt.spatial.Indexed,s:Shot) {
+    let eye = s.lens.camera.eye
+    let focal = s.lens.camera.focal_px
+    let horizon = 90.0-focal*s.lens.forward.y/s.lens.up.y
+    let top = std.f64.min(horizon-1.5,206.0)
+    let span = top+26.0
+    if span < 3.0 { return }
+    let rows = std.f64.clamp(span/1.6,1.0,32.0).to_u64()
+    let columns = 46u64
+    let near:Vec<Spot> = []
+    let near_at:Vec<rakt.spatial.Point> = []
+    for j in 0..rows+1 {
+        let t = (rows-j).to_f64()/rows.to_f64()
+        let y = top-span*(0.4*t+0.6*t*t)
+        let drop = s.lens.forward.y+(y-90.0)/focal*s.lens.up.y
+        let depth = eye.y/std.f64.max(-drop,0.000001)
+        let here:Vec<Spot> = Vec.with_capacity(columns+1)
+        let here_at:Vec<rakt.spatial.Point> = Vec.with_capacity(columns+1)
+        for i in 0..columns+1 {
+            let x = -12.0+344.0*i.to_f64()/columns.to_f64()
+            let ray = plus(s.lens.forward,plus(times(s.lens.side,(x-160.0)/focal),times(s.lens.up,(y-90.0)/focal)))
+            let p = plus(eye,times(ray,depth))
+            // A flat far sea keeps crests from hiding one another.
+            p.y = swell(p.x,p.z,s.seconds)*std.f64.min(1.0,8.0/depth)
+            here.push(corner(s,p,grid(i,j)))
+            here_at.push(p)
+            if i == 0 || j == 0 { continue }
+            let middle = times(plus(plus(near_at[i-1],near_at[i]),plus(here_at[i-1],p)),0.25)
+            quad(mut m,s,near[i-1],near[i],here[i],here[i-1],water(s,middle))
+        }
+        near = move here
+        near_at = move here_at
+    }
+}
+
+/// A flat patch around a direction, `wide` and `tall` in radians.
+priv fn patch(mut m:rakt.spatial.Indexed,s:Shot,bearing:f64,height:f64,wide:f64,tall:f64,far:f64,color:u32) {
+    let eye = s.lens.camera.eye
+    let p = [plus(eye,times(toward(bearing-wide,height-tall),far)),plus(eye,times(toward(bearing+wide,height-tall),far)),
+        plus(eye,times(toward(bearing+wide,height+tall),far)),plus(eye,times(toward(bearing-wide,height+tall),far))]
+    quad(mut m,s,corner(s,p[0],0),corner(s,p[1],1),corner(s,p[2],3),corner(s,p[3],2),color)
+}
+
+priv fn sky(mut m:rakt.spatial.Indexed,s:Shot) {
+    let focal = s.lens.camera.focal_px
+    let scale = s.lens.height.to_f64()/180.0
+    let horizon = 90.0-focal*s.lens.forward.y/s.lens.up.y
+    let low = std.f64.max(horizon-5.0,-4.0)
+    let eye = s.lens.camera.eye
+    if low < 182.0 {
+        let rows = std.f64.clamp((184.0-low)/2.6,1.0,40.0).to_u64()
+        let columns = 32u64
+        for j in 0..rows { for i in 0..columns {
+            let spots:Vec<Spot> = Vec.with_capacity(4)
+            for k in [(0u64,0u64),(1,0),(1,1),(0,1)] {
+                let x = -4.0+328.0*(i+k.0).to_f64()/columns.to_f64()
+                let y = low+(184.0-low)*(j+k.1).to_f64()/rows.to_f64()
+                spots.push(corner(s,lift(s,x*scale,y*scale,1000.0),grid(i+k.0,j+k.1)))
+            }
+            let x = -4.0+328.0*(i.to_f64()+0.5)/columns.to_f64()
+            let y = low+(184.0-low)*(j.to_f64()+0.5)/rows.to_f64()
+            let way = unit(rakt.spatial.minus(lift(s,x*scale,y*scale,1000.0),eye))
+            quad(mut m,s,spots[0],spots[1],spots[2],spots[3],ink(heaven(s.night,way)))
+        } }
+    }
+    // The sun or the moon: a disc of 24 sides that faces the eye.
+    let way = lamp_way(s.night)
+    let middle = plus(eye,times(way,800.0))
+    let right = unit(rakt.spatial.cross(v(0.0,1.0,0.0),way))
+    let up = rakt.spatial.cross(way,right)
+    let size = if s.night { 21.0 } else { 34.0 }
+    let disc = if s.night { 0xe4ecf2u32 } else { 0xfff0bd }
+    for i in 0u64..24 {
+        let a = std.f64.TAU*i.to_f64()/24.0
+        let b = std.f64.TAU*((i+1)%24).to_f64()/24.0
+        let p = plus(middle,plus(times(right,size*std.f64.cos(a)),times(up,size*std.f64.sin(a))))
+        let q = plus(middle,plus(times(right,size*std.f64.cos(b)),times(up,size*std.f64.sin(b))))
+        face(mut m,s,corner(s,middle,2),corner(s,p,i&1),corner(s,q,(i+1)&1),disc)
+    }
+    if s.night {
+        for i in 0u64..70 {
+            let bearing = (chance(i*3+11)-0.5)*std.f64.TAU*0.5
+            let r = 0.0016+0.0014*chance(i*3+13)
+            patch(mut m,s,bearing,0.10+0.9*chance(i*3+12),r,r,900.0-i.to_f64(),if i%5 == 0 { 0xf4e6c8 } else { 0xb7cbe4 })
+        }
+        return
+    }
+    // Long bars of cloud, each at its own distance.
+    for i in 0u64..12 {
+        let bearing = -0.85+1.9*chance(i*5+3)
+        let height = 0.075+0.026*i.to_f64()
+        let wide = 0.07+0.12*chance(i*5+4)
+        let tone = fade(rgb(0xffb07a),rgb(0x7a5a8c),std.f64.clamp(i.to_f64()/9.0,0.0,1.0))
+        patch(mut m,s,bearing,height,wide,0.0036,740.0-9.0*i.to_f64(),ink(tone))
+        patch(mut m,s,bearing+0.03,height+0.0085,wide*0.55,0.0032,736.0-9.0*i.to_f64(),ink(plus(tone,v(10.0,8.0,4.0))))
+    }
+}
+
+priv fn sky_sea(s:Shot) -> rakt.spatial.Indexed {
+    let m = mesh(2400)
+    sky(mut m,s)
+    sea(mut m,s)
+    m
+}
+
+/// One level of a turned solid. `color` paints the band above it.
+@derive(Copy)
+priv struct Ring { r:f64, y:f64, color:u32, glow:bool = false }
+
+/// Turn a profile about a vertical axis. `sides` is even, so that the classes
+/// of neighbouring corners differ all the way around.
+priv fn turned(mut m:rakt.spatial.Indexed,s:Shot,base:rakt.spatial.Point,rings:[Ring],sides:u64,spin:f64,squash:f64) {
+    let last:Vec<Spot> = []
+    let last_at:Vec<rakt.spatial.Point> = []
+    for j in 0..rings.len() {
+        let here:Vec<Spot> = Vec.with_capacity(sides)
+        let here_at:Vec<rakt.spatial.Point> = Vec.with_capacity(sides)
+        for i in 0..sides {
+            let a = spin+std.f64.TAU*i.to_f64()/sides.to_f64()
+            let p = v(base.x+rings[j].r*std.f64.sin(a),base.y+rings[j].y,base.z-rings[j].r*squash*std.f64.cos(a))
+            here.push(corner(s,p,grid(i,j)))
+            here_at.push(p)
+        }
+        if j > 0 {
+            let band = rings[j-1]
+            for i in 0..sides {
+                let k = (i+1)%sides
+                let n = rakt.spatial.cross(rakt.spatial.minus(here_at[k],last_at[i]),rakt.spatial.minus(last_at[k],here_at[i]))
+                let color = if band.glow { band.color } else { lit(s,band.color,unit(n),last_at[i]) }
+                quad(mut m,s,last[i],last[k],here[k],here[i],color)
+            }
+        }
+        last = move here
+        last_at = move here_at
+    }
+}
+
+/// Every solid ends above the highest swell. Its lower edge then hides the
+/// water behind it and never cuts through the surface.
+priv fn buoy_base(t:f64) -> rakt.spatial.Point { v(BUOY_X,0.16+swell(BUOY_X,BUOY_Z,t),BUOY_Z) }
+
+/// The middle of the lamp, where a picture shows whether the rescue is done.
+pub fn lamp_point(tick:u64) -> rakt.spatial.Point { plus(buoy_base(tick.to_f64()/60.0),v(0.0,2.47,0.0)) }
+/// A red band of the lighthouse, and its lantern.
+pub fn stripe_point() -> rakt.spatial.Point { v(TOWER_X,9.65,TOWER_Z) }
+pub fn lantern_point() -> rakt.spatial.Point { v(TOWER_X,15.4,TOWER_Z) }
+
+priv fn beacons(s:Shot,safe:bool) -> rakt.spatial.Indexed {
+    let m = mesh(700)
+    let red = 0xd8412fu32
+    let cream = 0xf6e7c8u32
+    let lamp = if safe { LAMP_GREEN } else { LAMP_RED }
+    turned(mut m,s,buoy_base(s.seconds),[
+        .{r:1.38,y:-0.02,color:0xd9e8ea},.{r:0.94,y:0.0,color:red},.{r:1.02,y:0.30,color:red},
+        .{r:0.96,y:0.56,color:0x3a4650},.{r:0.44,y:0.60,color:red},.{r:0.38,y:1.02,color:cream},
+        .{r:0.32,y:1.42,color:red},.{r:0.26,y:1.82,color:cream},.{r:0.24,y:2.06,color:0x35414c},
+        .{r:0.42,y:2.12,color:0x35414c},.{r:0.42,y:2.20,color:0x4c5963},.{r:0.25,y:2.24,color:lamp,glow:true},
+        .{r:0.25,y:2.70,color:0x35414c},.{r:0.33,y:2.73,color:0x4a2b30},.{r:0.0,y:2.98,color:0}],16,0.11,1.0)
+
+    let rock = 0x6d6470u32
+    turned(mut m,s,v(TOWER_X,0.0,TOWER_Z),[
+        .{r:9.6,y:0.25,color:0x564e5e},.{r:8.7,y:1.5,color:rock},.{r:6.6,y:2.9,color:0x7c8a5e},.{r:0.0,y:3.0,color:0}],10,0.2,0.8)
+    let tower:Vec<Ring> = []
+    for i in 0u64..6 {
+        tower.push(.{r:1.95-0.12*i.to_f64(),y:3.05+1.8*i.to_f64(),color:if i%2 == 1 { 0xce4938 } else { 0xffe3ba }})
+    }
+    for r in [Ring {r:1.23,y:13.85,color:0x3b3f4c},.{r:1.85,y:14.05,color:0x3b3f4c},.{r:1.85,y:14.5,color:0x565b68},
+              .{r:1.05,y:14.6,color:LANTERN,glow:true},.{r:1.05,y:16.2,color:0x3b3f4c},.{r:1.45,y:16.3,color:0x8f3030},
+              .{r:0.0,y:17.7,color:0}] { tower.push(r) }
+    turned(mut m,s,v(TOWER_X,0.0,TOWER_Z),tower.view_of(),16,0.07,1.0)
+    // The keeper's house, a square solid turned a little from the boat.
+    turned(mut m,s,v(TOWER_X+3.9,0.0,TOWER_Z-0.4),[
+        .{r:1.75,y:3.05,color:0xe9dcc4},.{r:1.75,y:5.1,color:0x5d3b3f},.{r:2.0,y:5.15,color:0x8a4640},.{r:0.0,y:6.7,color:0}],4,0.62,0.9)
+    for i in 0u64..7 {
+        let q = [(-24.0f64,63.0f64,2.7f64),(-30.0,70.0,3.4),(17.5,43.0,1.5),(21.5,46.5,2.4),(27.0,51.0,3.1),(4.5,79.0,2.2),(-17.5,52.0,1.3)][i]
+        let r = q.2
+        turned(mut m,s,v(q.0,0.0,q.1),[
+            .{r:r,y:0.25,color:0x4d4656},.{r:r*0.9,y:0.25+r*0.32,color:rock},.{r:r*0.52,y:0.25+r*0.62,color:0x85797c},
+            .{r:0.0,y:0.25+r*0.74,color:0}],8,chance(i+40)*3.0,0.75+0.25*chance(i+50))
+    }
+    m
+}
+
+/// Height of the cliff top in metres. It dips under the evening sun.
+priv fn crest(x:f64) -> f64 {
+    let h = 15.0+6.0*std.f64.sin(0.031*x+1.0)+3.6*std.f64.sin(0.083*x)+2.2*std.f64.sin(0.21*x+0.5)
+    let gap = (x-64.0)/40.0
+    let side = if x < 40.0 { 1.25 } else { 0.8 }
+    h*side*(1.0-0.84*std.f64.exp(-gap*gap))
+}
+
+/// The coast, 190 metres out. It draws last and lies behind the buoy and the
+/// lighthouse, so only the kept depth buffer puts them in front.
+priv fn ridge(s:Shot) -> rakt.spatial.Indexed {
+    let m = mesh(600)
+    let columns = 64u64
+    let last:Vec<Spot> = []
+    let last_at:Vec<rakt.spatial.Point> = []
+    for i in 0..columns+1 {
+        let x = -240.0+9.0*i.to_f64()
+        let h = crest(x)
+        let here:Vec<Spot> = []
+        let here_at:Vec<rakt.spatial.Point> = []
+        for j in 0u64..4 {
+            let rough = chance(i*4+j+900)-0.5
+            let p = v(x,[0.4f64,0.4+0.42*h,0.4+0.76*h,0.4+h][j],[194.0f64,199.0,205.0,213.0][j]+rough*3.6)
+            here.push(corner(s,p,grid(i,j)))
+            here_at.push(p)
+        }
+        if i > 0 { for j in 0u64..3 {
+            let n = unit(rakt.spatial.cross(rakt.spatial.minus(last_at[j+1],here_at[j]),rakt.spatial.minus(here_at[j+1],last_at[j])))
+            let base = [0x5b5266u32,0x7a6468,0x4f6350][j]
+            let c = lit(s,base,if n.z > 0.0 { times(n,-1.0) } else { n },here_at[j])
+            quad(mut m,s,last[j],here[j],here[j+1],last[j+1],c)
+        } }
+        last = move here
+        last_at = move here_at
+    }
+    for i in 0u64..46 {
+        let x = -228.0+12.0*i.to_f64()+7.0*chance(i+300)
+        if x > 40.0 && x < 92.0 { continue }
+        let tall = 5.0+4.5*chance(i+400)
+        let root = crest(x)-1.2
+        for k in 0u64..3 {
+            // Behind the crest, with a depth of its own for every tier.
+            let z = 216.0+(i%7).to_f64()*0.9+(2-k).to_f64()*0.25
+            let low = root+tall*0.26*k.to_f64()
+            let high = low+tall*0.48
+            let w = tall*(0.27-0.06*k.to_f64())
+            let mid = corner(s,v(x,low,z),1)
+            let tip = corner(s,v(x,high,z),2)
+            face(mut m,s,corner(s,v(x-w,low,z),0),mid,tip,lit(s,0x2f4a3e,v(-0.6,0.3,-0.74),v(x,low,z)))
+            face(mut m,s,mid,corner(s,v(x+w,low,z),3),tip,lit(s,0x3d5f49,v(0.6,0.3,-0.74),v(x,low,z)))
+        }
+    }
+    m
+}

@@ -1,0 +1,372 @@
+namespace d3d12
+
+/// States a buffer or an image can be in, as Direct3D numbers them. `READ` is
+/// for shaders of every kind.
+pub const COMMON:u32 = 0
+pub const TARGET_STATE:u32 = 4
+pub const WRITE:u32 = 8
+pub const DEPTH_WRITE:u32 = 16
+pub const READ:u32 = 192
+pub const INDIRECT:u32 = 512
+pub const COPY_TO:u32 = 1024
+pub const COPY_FROM:u32 = 2048
+const DEPTH_READ:u32 = 32
+/// All that a buffer can be read as at once.
+const UPLOADED:u32 = 2755
+
+/// Formats of images, as DXGI numbers them.
+pub const RGBA8:u32 = 28
+pub const RGBA16F:u32 = 10
+pub const RGBA32F:u32 = 2
+pub const WORD:u32 = 42
+pub const FLOAT:u32 = 41
+pub const DEPTH32:u32 = 40
+/// The bytes of one pixel, or 0 for a format that the package does not know.
+pub fn pixel_bytes(format:u32) -> u64 { match format { 28 | 40 | 41 | 42 | 87 => 4, 10 => 8, 2 => 16, _ => 0 } }
+
+/// What an image is for. Add up what applies.
+pub const TARGET:u32 = 1
+pub const DEPTH:u32 = 2
+pub const SAMPLED:u32 = 4
+pub const STORAGE:u32 = 8
+
+/// Where a buffer lives. The processor writes `Upload` and reads `Readback`.
+/// `Default` is the fast memory of the card, which only the device reaches.
+@derive(Copy, Eq) pub enum Kind { Upload, Default, Readback }
+
+/// Memory for numbers. `address` is what a root view in a shader takes. Fields
+/// of a buffer, an image and a span can be read anywhere and written only here,
+/// since bounds and addresses are taken from them.
+pub struct Buffer { priv tag:Tag, priv resource:u64, priv address:u64, priv size:u64, priv kind:Kind, priv writable:bool, priv at:u64 = 0 }
+/// An image without smaller copies. `target` and `depth` are handles for `aim`,
+/// `read_slot` and `write_slot` are places among the views that shaders see.
+pub struct Image { priv tag:Tag = Tag {}, priv resource:u64, priv wide:u64, priv tall:u64, priv format:u32, priv uses:u32, priv clear:[f64;4] = [0.0,0.0,0.0,0.0], priv target:u64 = 0, priv depth:u64 = 0, priv read_slot:Option<u32> = .None, priv write_slot:Option<u32> = .None, priv target_slot:Option<u32> = .None, priv depth_slot:Option<u32> = .None }
+/// What image to make. Clearing it to `clear` is the fastest.
+@derive(Copy) pub struct ImageWish { pub wide:u64, pub tall:u64, pub format:u32 = 28, pub uses:u32 = 5, pub clear:[f64;4] = [0.0,0.0,0.0,0.0] }
+/// Upload memory that is good until `submit` or `abandon`. It is that of one
+/// recording, `serial`, of one device.
+@derive(Copy) pub struct Span { priv owner:Owner = Owner {}, priv serial:u64 = 0, priv resource:u64, priv offset:u64, priv address:u64, priv size:u64, priv at:u64 }
+
+/// One resource with memory of its own. Kinds of memory: 1 on the card, 2 for
+/// upload, 3 for reading back.
+priv fn make(mut d:Device,memory:u32,desc:ResourceDesc,state:u32,clear:Option<ClearValue>) -> Result<u64,Fault> needs { Direct } {
+    let out = [0u64;1]
+    let code = match clear {
+        .Some(c) => Direct.make_resource(d.handle,.{kind:memory},desc,state,.Some([c]),id_resource(),mut out),
+        .None => Direct.make_resource(d.handle,.{kind:memory},desc,state,.None,id_resource(),mut out)
+    }
+    check(mut d,"CreateCommittedResource",code)?
+    .Ok(out[0])
+}
+/// Whether `size` bytes from `at` lie inside `whole`. Holds for every number.
+pub fn within(at:u64,size:u64,whole:u64) -> bool { size <= whole && at <= whole-size }
+priv fn stranger<T>(what:str) -> Result<T,Fault> { misuse("$what of another device, or one that was dropped") }
+
+/// Make a buffer. `writable` lets shaders write it, which only `.Default` can.
+pub fn buffer(mut d:Device,size:u64,kind:Kind,writable:bool) -> Result<Buffer,Fault> needs { Direct } {
+    if size == 0 || size > 1099511627776 || (writable && kind != .Default) { return misuse("buffer of this size or kind") }
+    let (memory,state):(u32,u32) = match kind { .Default => (1,COMMON), .Upload => (2,UPLOADED), .Readback => (3,COPY_TO) }
+    let r = make(mut d,memory,.{dimension:1,wide:size,layout:1,flags:if writable { 4 } else { 0 }},state,.None)?
+    let from = 0u64
+    if kind != .Default {
+        let out = [0u64;1]
+        if check(mut d,"ID3D12Resource.Map",Direct.map(r,mut out)) is .Err(e) { let_go(r); return .Err(move e) }
+        from = out[0]
+    }
+    let tag = enroll(mut d,.{object:r,state:state,decays:kind == .Default})
+    .Ok(.{tag:tag,resource:r,address:Direct.address(r),size:size,kind:kind,writable:writable,at:from})
+}
+/// Give a buffer up. It goes once the device is done with it. A device refuses
+/// what it did not make: such a buffer stays as it is, and shows as a reference
+/// left when its own device closes. The same holds for images and pipelines.
+pub fn drop_buffer(mut d:Device,move b:Buffer) -> Result<bool,Fault> {
+    if !knows(d,b.tag) { return stranger("buffer") }
+    forget(mut d,b.tag)
+    retire(mut d,b.resource,0,0)
+    .Ok(true)
+}
+
+priv fn holds(d:Device,b:Buffer,kind:Kind,at:u64,size:u64) -> bool { knows(d,b.tag) && b.kind == kind && within(at,size,b.size) }
+/// Write into an `.Upload` buffer. False when it does not fit or is not of this
+/// device. Do not write what a frame on its way still reads: use one part for
+/// each frame, or `lend`.
+pub fn write(d:Device,b:Buffer,at:u64,data:[u8]) -> bool needs { Direct } { if !holds(d,b,.Upload,at,data.len()) { return false }; Direct.put(b.at+at,data); true }
+pub fn write_words(d:Device,b:Buffer,at:u64,data:[u32]) -> bool needs { Direct } { if !holds(d,b,.Upload,at,data.len()*4) { return false }; Direct.put32(b.at+at,data); true }
+pub fn write_floats(d:Device,b:Buffer,at:u64,data:[f32]) -> bool needs { Direct } { if !holds(d,b,.Upload,at,data.len()*4) { return false }; Direct.putf(b.at+at,data); true }
+/// Read from a `.Readback` buffer, after the device is done with it.
+pub fn read(d:Device,b:Buffer,at:u64,mut out:[u8]) -> bool needs { Direct } { if !holds(d,b,.Readback,at,out.len()) { return false }; Direct.get(b.at+at,mut out); true }
+
+/// Take upload memory for this frame: for constants, things to draw, or bytes on
+/// their way to the card. `align` is 256 for constants and 512 for images.
+pub fn lend(mut d:Device,size:u64,align:u64) -> Result<Span,Fault> needs { Direct } {
+    if d.lost { return over(d,"lend") }
+    if !d.recording { return misuse("lend outside of a frame") }
+    if size == 0 || size > 4294967296 || align == 0 || align > 65536 || align&(align-1) != 0 { return misuse("lend of this size") }
+    let i = d.turn
+    let from = (d.frames[i].used+align-1)/align*align
+    if d.frames[i].block == 0 || !within(from,size,d.frames[i].size) {
+        let room = std.num.max<u64>(std.num.max<u64>((size+65535)/65536*65536,d.frames[i].size*2),1048576)
+        let r = make(mut d,2,.{dimension:1,wide:room,layout:1},UPLOADED,.None)?
+        let out = [0u64;1]
+        if check(mut d,"ID3D12Resource.Map",Direct.map(r,mut out)) is .Err(e) { let_go(r); return .Err(move e) }
+        let old = d.frames[i].block
+        if old != 0 { retire(mut d,old,0,0) }
+        d.frames[i].block = r
+        d.frames[i].at = out[0]
+        d.frames[i].address = Direct.address(r)
+        d.frames[i].size = room
+        from = 0
+    }
+    d.frames[i].used = from+size
+    .Ok(.{owner:d.owner,serial:d.serial,resource:d.frames[i].block,offset:from,address:d.frames[i].address+from,size:size,at:d.frames[i].at+from})
+}
+/// Whether lent memory is still that of the frame being recorded, and lies in
+/// its block or in one that the frame has outgrown.
+priv fn lives(d:Device,s:Span) -> bool {
+    if !open_frame(d) || s.owner != d.owner || s.serial != d.serial { return false }
+    if s.resource == d.frames[d.turn].block { return within(s.offset,s.size,d.frames[d.turn].used) }
+    for g in d.gone { if g.object == s.resource && g.ticket == d.ticket+1 { return true } }
+    false
+}
+/// Write into lent memory. False when it does not fit, or when the memory was
+/// lent for another frame or by another device.
+pub fn write_span(d:Device,s:Span,at:u64,data:[u8]) -> bool needs { Direct } { if !lives(d,s) || !within(at,data.len(),s.size) { return false }; Direct.put(s.at+at,data); true }
+pub fn write_span_words(d:Device,s:Span,at:u64,data:[u32]) -> bool needs { Direct } { if !lives(d,s) || !within(at,data.len()*4,s.size) { return false }; Direct.put32(s.at+at,data); true }
+pub fn write_span_floats(d:Device,s:Span,at:u64,data:[f32]) -> bool needs { Direct } { if !lives(d,s) || !within(at,data.len()*4,s.size) { return false }; Direct.putf(s.at+at,data); true }
+
+/// Whether a state is one of these. States for reading may be added up, one for
+/// writing stands alone.
+priv fn legal(state:u32,reads:u32,writes:u32) -> bool { state&reads == state || (state&writes == state && state&(state-1) == 0) }
+priv fn image_may(m:Image,state:u32) -> bool {
+    let reads = COPY_FROM|(if m.uses&SAMPLED != 0 { READ } else { 0 })|(if m.uses&DEPTH != 0 { DEPTH_READ } else { 0 })
+    legal(state,reads,COPY_TO|(if m.uses&TARGET != 0 { TARGET_STATE } else { 0 })|(if m.uses&STORAGE != 0 { WRITE } else { 0 })|(if m.uses&DEPTH != 0 { DEPTH_WRITE } else { 0 }))
+}
+/// Upload and readback memory stays in the state that Windows made it in.
+priv fn buffer_may(b:Buffer,state:u32) -> bool { match b.kind { .Upload => legal(state,UPLOADED,0), .Readback => legal(state,COPY_TO,0), .Default => legal(state,UPLOADED,COPY_TO|(if b.writable { WRITE } else { 0 })) } }
+/// The state that something is in at this point of the recording.
+priv fn state_in(d:Device,place:u64) -> u32 { let k = d.known[place]; if k.decays && k.era != d.serial { COMMON } else { k.state } }
+priv fn turn_to(mut d:Device,place:u64,state:u32) needs { Direct } {
+    let before = state_in(d,place)
+    if before == state { return }
+    if d.known[place].era != d.serial { d.known[place].era = d.serial; d.known[place].was = before }
+    d.known[place].state = state
+    push(mut d,.{kind:0,resource:d.known[place].object,part:4294967295,before:before,after:state})
+}
+/// Whether a frame may use the image at this place. Of the images of a window
+/// Windows takes only the one that it shows next, and only one in a submission.
+/// It is the device that knows them, so neither a copy of the handle nor the list
+/// in the window matters. The turn passes with `show`, which ends the frame, so
+/// what was allowed stays so until then. Every call asks before it records.
+priv fn in_turn(d:Device,place:u64) -> bool needs { Direct } { let k = d.known[place]; k.chain == 0 || Direct.turn(k.chain).to_u64() == k.nth }
+/// Change what an image is used as. False outside of a frame, for an image of
+/// another device, for one of a window that is not its next, and for a state that
+/// its uses do not allow. Changes wait until `settle`, which every call of this
+/// package that needs them does by itself. Call `settle` before your own draws
+/// and dispatches.
+pub fn change(mut d:Device,mut m:Image,state:u32) -> bool needs { Direct } {
+    if !open_frame(d) || !knows(d,m.tag) || !in_turn(d,m.tag.place) || !image_may(m,state) { return false }
+    turn_to(mut d,m.tag.place,state)
+    true
+}
+/// The same for a buffer. Upload and readback memory never changes: true when it
+/// can be used like that all the time. Windows puts every buffer back to
+/// `COMMON` between submissions, and so does this. `WRITE` is only for a buffer
+/// that was made writable.
+pub fn change_buffer(mut d:Device,mut b:Buffer,state:u32) -> bool needs { Direct } {
+    if !open_frame(d) || !knows(d,b.tag) || !buffer_may(b,state) { return false }
+    if b.kind == .Default { turn_to(mut d,b.tag.place,state) }
+    true
+}
+/// Finish what shaders write into a resource before the next ones touch it. False
+/// unless it is one of this device and in the state `WRITE`.
+pub fn order(mut d:Device,resource:u64) -> bool needs { Direct } {
+    if !open_frame(d) || resource == 0 { return false }
+    for i in 0..d.known.len() { if d.known[i].object == resource && state_in(d,i) == WRITE { push(mut d,.{kind:2,resource:resource}); return true } }
+    false
+}
+priv fn push(mut d:Device,b:Barrier) needs { Direct } { let again = false; for w in d.waiting { if w.resource == b.resource { again = true } }; if again { settle(mut d) }; d.waiting.push(b) }
+/// Send the changes that wait.
+pub fn settle(mut d:Device) needs { Direct } { if d.recording && !d.waiting.is_empty() { Direct.barriers(d.list,d.waiting.view_of()) }; d.waiting.clear() }
+
+/// Copy between two buffers. False when a part lies outside or the kinds do not
+/// fit, and within one buffer, which cannot be read and written at once.
+pub fn copy_buffer(mut d:Device,mut to:Buffer,to_at:u64,mut from:Buffer,from_at:u64,size:u64) -> bool needs { Direct } {
+    if !open_frame(d) || !knows(d,to.tag) || !knows(d,from.tag) || to.resource == from.resource || size == 0 || to.kind == .Upload || from.kind == .Readback || !within(to_at,size,to.size) || !within(from_at,size,from.size) { return false }
+    let _ = change_buffer(mut d,mut to,COPY_TO)
+    let _ = change_buffer(mut d,mut from,COPY_FROM)
+    settle(mut d)
+    Direct.copy_bytes(d.list,to.resource,to_at,from.resource,from_at,size)
+    true
+}
+/// Bring bytes into a `.Default` buffer with this frame.
+pub fn fill_buffer(mut d:Device,mut to:Buffer,at:u64,data:[u8]) -> Result<bool,Fault> needs { Direct } {
+    if !knows(d,to.tag) { return stranger("buffer") }
+    if data.is_empty() || to.kind != .Default || !within(at,data.len(),to.size) { return misuse("fill_buffer outside of the buffer") }
+    let s = lend(mut d,data.len(),16)?
+    if !write_span(d,s,0,data) { return misuse("fill_buffer") }
+    let _ = change_buffer(mut d,mut to,COPY_TO)
+    settle(mut d)
+    Direct.copy_bytes(d.list,to.resource,at,s.resource,s.offset,data.len())
+    .Ok(true)
+}
+
+/// Make an image with the views that its uses ask for.
+pub fn image(mut d:Device,wish:ImageWish) -> Result<Image,Fault> needs { Direct } {
+    let deep = wish.uses&DEPTH != 0
+    if wish.wide == 0 || wish.tall == 0 || wish.wide > 16384 || wish.tall > 16384 || pixel_bytes(wish.format) == 0 || wish.uses == 0 || wish.uses > 15 { return misuse("image of this size, format or use") }
+    if deep != (wish.format == DEPTH32) || (deep && wish.uses&(TARGET|STORAGE) != 0) { return misuse("depth goes with DEPTH32 and not with TARGET or STORAGE") }
+    let flags = (if wish.uses&TARGET != 0 { 1u32 } else { 0 })|(if deep { 2 } else { 0 })|(if wish.uses&STORAGE != 0 { 4 } else { 0 })
+    // A depth image has no fixed type, so that shaders can read it as numbers.
+    let desc = ResourceDesc {dimension:3,wide:wish.wide,tall:wish.tall.to_u32(),format:if deep { 39 } else { wish.format },flags:flags}
+    let c = wish.clear
+    let clear:Option<ClearValue> = if wish.uses&(TARGET|DEPTH) == 0 { .None } else { .Some(.{format:wish.format,a:c[0].to_f32(),b:if deep { 0.0 } else { c[1].to_f32() },c:if deep { 0.0 } else { c[2].to_f32() },d:if deep { 0.0 } else { c[3].to_f32() }}) }
+    let r = make(mut d,1,desc,COMMON,clear)?
+    let tag = enroll(mut d,.{object:r,format:wish.format,wide:wish.wide,tall:wish.tall})
+    let m = Image {tag:tag,resource:r,wide:wish.wide,tall:wish.tall,format:wish.format,uses:wish.uses,clear:c}
+    if !look(mut d,mut m) { let _ = drop_image(mut d,move m); return .Err(.{call:"no place left for a view",code:0x8007000E}) }
+    .Ok(move m)
+}
+/// Make the views of an image that the device knows.
+priv fn look(mut d:Device,mut m:Image) -> bool needs { Direct } {
+    if m.uses&TARGET != 0 { let i = pick(mut d.targets) ?? return false; m.target_slot = .Some(i); m.target = spot(d.targets,i); d.known[m.tag.place].target = m.target; Direct.view_target(d.handle,m.resource,m.target) }
+    if m.uses&DEPTH != 0 { let i = pick(mut d.depths) ?? return false; m.depth_slot = .Some(i); m.depth = spot(d.depths,i); d.known[m.tag.place].depth = m.depth; Direct.view_depth(d.handle,m.resource,.{format:DEPTH32,dimension:3},m.depth) }
+    if m.uses&SAMPLED != 0 {
+        let i = pick(mut d.views) ?? return false
+        m.read_slot = .Some(i)
+        // 5768 leaves red, green, blue and alpha where they are.
+        let desc = ReadDesc {format:if m.format == DEPTH32 { FLOAT } else { m.format },dimension:4,mapping:5768}
+        Direct.view_read(d.handle,m.resource,.Some([desc]),spot(d.views,i))
+    }
+    if m.uses&STORAGE != 0 { let i = pick(mut d.views) ?? return false; m.write_slot = .Some(i); Direct.view_write(d.handle,m.resource,spot(d.views,i)) }
+    true
+}
+/// The handle of a view for a table of a root signature: the one that shaders
+/// read for `SAMPLED`, the one that they write for `STORAGE`.
+pub fn view_seen(d:Device,m:Image,use:u32) -> Option<u64> {
+    if !knows(d,m.tag) { return .None }
+    let slot:Option<u32> = if use == SAMPLED { m.read_slot } else if use == STORAGE { m.write_slot } else { .None }
+    let slot = slot ?? return .None
+    .Some(d.views.seen+slot.to_u64()*d.views.step)
+}
+/// Give an image and its views up. They go once the device is done with them. An
+/// image of a window goes with its window, and is refused here.
+pub fn drop_image(mut d:Device,move m:Image) -> Result<bool,Fault> {
+    if !knows(d,m.tag) { return stranger("image") }
+    if d.known[m.tag.place].window != 0 { return misuse("drop_image of an image of a window") }
+    forget(mut d,m.tag)
+    retire(mut d,m.resource,0,0)
+    if m.target_slot is .Some(i) { retire(mut d,0,2,i) }
+    if m.depth_slot is .Some(i) { retire(mut d,0,3,i) }
+    if m.read_slot is .Some(i) { retire(mut d,0,1,i) }
+    if m.write_slot is .Some(i) { retire(mut d,0,1,i) }
+    .Ok(true)
+}
+
+/// The bytes from one row to the next when an image lies in a buffer: Direct3D
+/// wants a multiple of 256.
+pub fn pitch(wide:u64,format:u32) -> u64 { (wide*pixel_bytes(format)+255)/256*256 }
+/// How large a buffer must be to take the image.
+pub fn room_for(m:Image) -> u64 { pitch(m.wide,m.format)*m.tall }
+priv fn part(m:Image) -> Place { .{resource:m.resource,kind:0} }
+priv fn rows(m:Image,resource:u64,at:u64) -> Place { .{resource:resource,kind:1,at:at,format:if m.format == DEPTH32 { FLOAT } else { m.format },wide:m.wide.to_u32(),tall:m.tall.to_u32(),deep:1,pitch:pitch(m.wide,m.format).to_u32()} }
+
+/// Copy an image into a buffer that is not `.Upload`. `at` is a multiple of 512.
+pub fn copy_out(mut d:Device,mut m:Image,mut to:Buffer,at:u64) -> bool needs { Direct } {
+    if !open_frame(d) || !knows(d,m.tag) || !in_turn(d,m.tag.place) || !knows(d,to.tag) || to.kind == .Upload || at%512 != 0 || !within(at,room_for(m),to.size) { return false }
+    let _ = change(mut d,mut m,COPY_FROM)
+    let _ = change_buffer(mut d,mut to,COPY_TO)
+    settle(mut d)
+    Direct.copy_place(d.list,rows(m,to.resource,at),part(m))
+    true
+}
+/// Copy one image over another of the same size and format.
+pub fn copy_image(mut d:Device,mut to:Image,mut from:Image) -> bool needs { Direct } {
+    if !open_frame(d) || !knows(d,to.tag) || !knows(d,from.tag) || !in_turn(d,to.tag.place) || !in_turn(d,from.tag.place) || to.wide != from.wide || to.tall != from.tall || to.format != from.format || to.resource == from.resource { return false }
+    let _ = change(mut d,mut to,COPY_TO)
+    let _ = change(mut d,mut from,COPY_FROM)
+    settle(mut d)
+    Direct.copy_place(d.list,part(to),part(from))
+    true
+}
+/// Bring pixels, row after row without gaps, into an image with this frame.
+pub fn fill_image(mut d:Device,mut m:Image,data:[u8]) -> Result<bool,Fault> needs { Direct } {
+    if !knows(d,m.tag) { return stranger("image") }
+    let row = m.wide*pixel_bytes(m.format)
+    if data.len() != row*m.tall || m.format == DEPTH32 { return misuse("fill_image with another number of bytes") }
+    if open_frame(d) && !in_turn(d,m.tag.place) { return misuse("fill_image of an image of a window that is not its next") }
+    let s = lend(mut d,room_for(m),512)?
+    for y in 0..m.tall { if !write_span(d,s,y*pitch(m.wide,m.format),data[y*row..(y+1)*row]) { return misuse("fill_image") } }
+    let _ = change(mut d,mut m,COPY_TO)
+    settle(mut d)
+    Direct.copy_place(d.list,part(m),rows(m,s.resource,s.offset))
+    .Ok(true)
+}
+/// The pixels that `copy_out` brought, row after row without gaps. Wait for the
+/// device first.
+pub fn pixels(d:Device,m:Image,b:Buffer,at:u64) -> Option<Vec<u8>> needs { Direct } {
+    if !holds(d,b,.Readback,at,room_for(m)) { return .None }
+    let row = m.wide*pixel_bytes(m.format)
+    let all = Vec.filled<u8>(row*m.tall,0)
+    for y in 0..m.tall { Direct.get(b.at+at+y*pitch(m.wide,m.format),mut all.items.slice_mut(y*row,(y+1)*row)) }
+    .Some(move all)
+}
+/// Read an image in a frame of its own and wait for it. For checks and pictures
+/// of the screen, not for every frame. The next image of a window can be read
+/// before `show`, the others hold nothing that Windows vouches for.
+pub fn read_image(mut d:Device,mut m:Image) -> Result<Vec<u8>,Fault> needs { Direct } {
+    if !knows(d,m.tag) { return stranger("image") }
+    if !d.lost && !in_turn(d,m.tag.place) { return misuse("read_image of an image of a window that is not its next") }
+    let b = buffer(mut d,room_for(m),.Readback,false)?
+    let r = bring(mut d,mut m,mut b)
+    let _ = drop_buffer(mut d,move b)
+    move r
+}
+priv fn bring(mut d:Device,mut m:Image,mut b:Buffer) -> Result<Vec<u8>,Fault> needs { Direct } {
+    begin(mut d)?
+    if !copy_out(mut d,mut m,mut b,0) { let _ = abandon(mut d); return misuse("read_image") }
+    finish(mut d)?
+    match pixels(d,m,b,0) { .Some(p) => .Ok(move p), .None => misuse("read_image") }
+}
+
+/// Fill a target with one color, or a depth image with one depth.
+pub fn clear_color(mut d:Device,mut m:Image,color:[f64;4]) -> bool needs { Direct } {
+    if m.target == 0 || !change(mut d,mut m,TARGET_STATE) { return false }
+    settle(mut d)
+    Direct.clear_color(d.list,m.target,[color[0].to_f32(),color[1].to_f32(),color[2].to_f32(),color[3].to_f32()])
+    true
+}
+pub fn clear_depth(mut d:Device,mut m:Image,depth:f64) -> bool needs { Direct } {
+    if m.depth == 0 || !change(mut d,mut m,DEPTH_WRITE) { return false }
+    settle(mut d)
+    Direct.clear_depth(d.list,m.depth,depth.to_f32())
+    true
+}
+/// Find the image that a handle for `aim` belongs to. It has to be large enough.
+priv fn aim_place(d:Device,handle:u64,deep:bool,wide:u64,tall:u64) -> Option<u64> {
+    if handle == 0 { return .None }
+    for i in 0..d.known.len() { let k = d.known[i]; if (if deep { k.depth } else { k.target }) == handle { return if wide <= k.wide && tall <= k.tall { .Some(i) } else { .None } } }
+    .None
+}
+priv fn depth_ready(d:Device,depth:u64,wide:u64,tall:u64) -> bool { match aim_place(d,depth,true,wide,tall) { .Some(i) => state_in(d,i) == DEPTH_WRITE, .None => false } }
+/// Draw into these from now on, over the whole size. `colors` are the `target`
+/// of images in `TARGET_STATE`, `depth` the one of an image in `DEPTH_WRITE`, or
+/// 0. False when one of them is not of this device, in another state, smaller,
+/// there twice, or of a window but not its next.
+pub fn aim(mut d:Device,colors:[u64],depth:u64,wide:u64,tall:u64) -> bool needs { Direct } {
+    if !open_frame(d) || colors.len() > 8 || wide == 0 || tall == 0 || wide > 16384 || tall > 16384 { return false }
+    if depth != 0 && !depth_ready(d,depth,wide,tall) { return false }
+    let set:Vec<Tag> = []
+    for c in colors {
+        let i = aim_place(d,c,false,wide,tall) ?? return false
+        if state_in(d,i) != TARGET_STATE || !in_turn(d,i) { return false }
+        for t in set { if t.place == i { return false } }
+        set.push(.{owner:d.owner,place:i,id:d.known[i].id})
+    }
+    settle(mut d)
+    if depth == 0 { Direct.targets(d.list,colors,.None) } else { Direct.targets(d.list,colors,.Some([depth])) }
+    Direct.views(d.list,.{wide:wide.to_f32(),tall:tall.to_f32()})
+    Direct.cuts(d.list,.{right:wide.to_i32(),bottom:tall.to_i32()})
+    d.aimed = move set
+    d.aimed_depth = match aim_place(d,depth,true,wide,tall) { .Some(i) => .{owner:d.owner,place:i,id:d.known[i].id}, .None => Tag {} }
+    true
+}

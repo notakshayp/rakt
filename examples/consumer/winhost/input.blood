@@ -1,0 +1,237 @@
+namespace winhost
+
+/// What happened, in order. Keys use the virtual codes of Windows: letters are
+/// their capital ASCII letter, 27 is Escape, 32 is Space, and 37 to 40 are left,
+/// up, right and down. `again` marks a key that was down already. Places are
+/// client pixels from the top left. Buttons are 1 left, 2 middle, 3 right, 4 and
+/// 5 at the side. A wheel step is 120. Text carries the UTF-16 units from
+/// WM_CHAR in order, including the repeat count. Relative movements arrive
+/// only if the game has registered its mouse with Windows for raw input.
+@derive(Copy,Eq)
+pub enum Event { Key { code:u32, down:bool, again:bool }, Text { unit:u32, repeats:u32 }, Relative { dx:i32, dy:i32 }, Move { x:i32, y:i32 }, Button { which:u32, down:bool, x:i32, y:i32 }, Wheel { by:i32 }, Size { wide:u64, tall:u64 }, Scale { dpi:u32 }, Focus { on:bool }, Minimized { on:bool }, Held { on:bool }, Pad { slot:u32, on:bool }, Close }
+
+/// The keys a small game needs. Letters and arrows are apart: W is `w`, the up
+/// arrow is `up`. `steer`, `look` and `walk` put them together.
+@derive(Copy,Eq)
+pub struct Keys { pub w:bool = false, pub a:bool = false, pub s:bool = false, pub d:bool = false, pub c:bool = false, pub up:bool = false, pub down:bool = false, pub left:bool = false, pub right:bool = false, pub space:bool = false, pub n:bool = false, pub r:bool = false, pub escape:bool = false }
+@derive(Copy,Eq)
+pub struct Buttons { pub left:bool = false, pub middle:bool = false, pub right:bool = false }
+/// A controller, or zeros when there is none or the window has no focus. Sticks
+/// go from -1 to 1 with up and right positive, triggers from 0 to 1. The dead
+/// middle is taken out.
+@derive(Copy)
+pub struct Pad { pub on:bool = false, pub slot:u32 = 0, pub held:u32 = 0, pub pressed:u32 = 0, pub left_x:f32 = 0.0, pub left_y:f32 = 0.0, pub right_x:f32 = 0.0, pub right_y:f32 = 0.0, pub left_trigger:f32 = 0.0, pub right_trigger:f32 = 0.0 }
+/// `held` is down now. `pressed` went down since the last pump, even when it is
+/// up again already. `drag_x` and `drag_y` are how far the pointer went since the
+/// last pump while the left button was down, even when it is up again already.
+/// None of it survives a loss of focus.
+@derive(Copy)
+pub struct Input { pub held:Keys = Keys {}, pub pressed:Keys = Keys {}, pub mouse_x:i32 = 0, pub mouse_y:i32 = 0, pub mouse_held:Buttons = Buttons {}, pub mouse_pressed:Buttons = Buttons {}, pub drag_x:i32 = 0, pub drag_y:i32 = 0, pub pad:Pad = Pad {} }
+/// Size is the last one that was not empty, so that a minimized window does not
+/// ask for pictures without pixels. Draw only while `drawable`.
+@derive(Copy,Eq)
+pub struct View { pub wide:u64, pub tall:u64, pub dpi:u32, pub focused:bool, pub minimized:bool, pub drawable:bool }
+
+pub const PAD_UP:u32 = 1
+pub const PAD_DOWN:u32 = 2
+pub const PAD_LEFT:u32 = 4
+pub const PAD_RIGHT:u32 = 8
+pub const PAD_START:u32 = 16
+pub const PAD_BACK:u32 = 32
+pub const PAD_A:u32 = 4096
+pub const PAD_B:u32 = 8192
+pub const PAD_X:u32 = 16384
+pub const PAD_Y:u32 = 32768
+
+/// For a game that steers and looks around at the same time: WASD, the cross and
+/// the left stick. Right and up are positive. Each of the two is a control of its
+/// own, from -1 to 1, so full speed and full rudder go together.
+pub fn steer(i:Input) -> (f32,f32) {
+    (unit(axis(i.held.d || i.pad.held&PAD_RIGHT != 0,i.held.a || i.pad.held&PAD_LEFT != 0)+i.pad.left_x),
+     unit(axis(i.held.w || i.pad.held&PAD_UP != 0,i.held.s || i.pad.held&PAD_DOWN != 0)+i.pad.left_y))
+}
+/// The other half: arrows and the right stick. It never steers.
+pub fn look(i:Input) -> (f32,f32) {
+    (unit(axis(i.held.right,i.held.left)+i.pad.right_x),unit(axis(i.held.up,i.held.down)+i.pad.right_y))
+}
+/// For a game that only walks, where arrows and WASD mean the same: right and up
+/// are positive, no longer than 1. The cross and the left stick count too.
+pub fn walk(i:Input) -> (f32,f32) {
+    let x = axis(i.held.d || i.held.right || i.pad.held&PAD_RIGHT != 0,i.held.a || i.held.left || i.pad.held&PAD_LEFT != 0)+i.pad.left_x
+    let y = axis(i.held.w || i.held.up || i.pad.held&PAD_UP != 0,i.held.s || i.held.down || i.pad.held&PAD_DOWN != 0)+i.pad.left_y
+    let far = std.f32.sqrt(x*x+y*y)
+    if far > 1.0 { (x/far,y/far) } else { (x,y) }
+}
+priv fn axis(more:bool,less:bool) -> f32 { if more == less { 0.0 } else if more { 1.0 } else { -1.0 } }
+priv fn unit(v:f32) -> f32 { if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v } }
+
+/// What the messages add up to. No call into Windows, so tests can feed it.
+/// `modal` has a bit for each loop of Windows that keeps us, and `quiet` says that
+/// the focus or the like changed since the last pump.
+priv struct State { wide:u64, tall:u64, dpi:u32, focused:bool, minimized:bool, empty:bool = false, closing:bool = false, gone:bool = false, modal:u32 = 0, quiet:bool = false, down:Vec<u32> = [], fresh:Vec<u32> = [], buttons:u32 = 0, clicked:u32 = 0, x:i32 = 0, y:i32 = 0, drag_x:i32 = 0, drag_y:i32 = 0, pads:Pads = Pads {} }
+
+/// Forget what was pressed for the last frame, not what is held.
+priv fn turn(mut s:State) { s.fresh.clear(); s.clicked = 0; s.drag_x = 0; s.drag_y = 0; s.quiet = false; s.pads.now.pressed = 0 }
+/// Whether what a player does is meant for the game.
+priv fn active(s:State) -> bool { s.focused && !s.minimized && !s.empty && !s.closing && !s.gone && s.modal == 0 }
+/// Let go of everything. Windows sends no release to a window without focus.
+priv fn let_go(mut s:State,mut out:Vec<Event>) {
+    for code in s.down { out.push(.Key {code:code,down:false,again:false}) }
+    s.down.clear()
+    s.fresh.clear()
+    drop_buttons(mut s,mut out)
+    s.clicked = 0
+    s.drag_x = 0
+    s.drag_y = 0
+    s.quiet = true
+}
+priv fn drop_buttons(mut s:State,mut out:Vec<Event>) {
+    for b in 1u32..6 { if s.buttons&(1u32<<b) != 0 { out.push(.Button {which:b,down:false,x:s.x,y:s.y}) } }
+    s.buttons = 0
+}
+/// The pointer is somewhere else now. With the left button down that is a drag.
+priv fn point(mut s:State,at:i64) {
+    let x = signed(low(at))
+    let y = signed(high(at))
+    if s.buttons&2 != 0 { s.drag_x += x-s.x; s.drag_y += y-s.y }
+    s.x = x
+    s.y = y
+}
+priv fn low(v:i64) -> u32 { (v&65535).to_u32() }
+priv fn high(v:i64) -> u32 { ((v>>16)&65535).to_u32() }
+/// Sixteen bits with a sign: a pointer left of the window has a negative place.
+priv fn signed(v:u32) -> i32 { if v < 32768 { v.to_i32() } else { v.to_i32()-65536 } }
+
+priv fn take(mut s:State,m:Raw,mut out:Vec<Event>) {
+    let word = (m.wp&65535).to_u32()
+    if m.msg == WM_KEYDOWN || m.msg == WM_SYSKEYDOWN {
+        if !active(s) { return }
+        // Alt can already be down when focus returns. Windows preserves
+        // that context in bit 29 even if this window missed the press.
+        if m.msg == WM_SYSKEYDOWN && word != 18 && m.lp&0x20000000 != 0 { return }
+        let held = s.down.contains(word)
+        let before = m.lp&1073741824 != 0
+        if !held { s.down.push(word); if !before { s.fresh.push(word) } }
+        out.push(.Key {code:word,down:true,again:held || before})
+    } else if m.msg == WM_KEYUP || m.msg == WM_SYSKEYUP {
+        if s.down.contains(word) { s.down.retain { k => k != word }; out.push(.Key {code:word,down:false,again:false}) }
+    } else if m.msg == WM_CHAR {
+        if active(s) { out.push(.Text {unit:word,repeats:std.num.max<u32>(1,low(m.lp))}) }
+    } else if m.msg == WM_INPUT {
+        if active(s) { out.push(.Relative {dx:delta(m.wp),dy:delta(m.lp.to_u64())}) }
+    } else if m.msg == WM_MOUSEMOVE {
+        // The place stays right in the background, so that the next drag does not jump.
+        point(mut s,m.lp)
+        if active(s) { out.push(.Move {x:s.x,y:s.y}) }
+    } else if button(m.msg,m.wp) is .Some(b) {
+        let (which,down) = b
+        point(mut s,m.lp)
+        let bit = 1u32<<which
+        if down { if !active(s) { return }; s.buttons = s.buttons|bit; s.clicked = s.clicked|bit; out.push(.Button {which:which,down:true,x:s.x,y:s.y}) }
+        else if s.buttons&bit != 0 { s.buttons = s.buttons^bit; out.push(.Button {which:which,down:false,x:s.x,y:s.y}) }
+    } else if m.msg == WM_MOUSEWHEEL { if active(s) { out.push(.Wheel {by:signed(((m.wp>>16)&65535).to_u32())}) } }
+    else if m.msg == WM_CAPTURECHANGED { drop_buttons(mut s,mut out) }
+    else if m.msg == WM_SIZE {
+        let small = m.wp == 1
+        shrink(mut s,small,mut out)
+        if !small { fit(mut s,low(m.lp).to_u64(),high(m.lp).to_u64(),mut out) }
+    } else if m.msg == WM_DPICHANGED {
+        if word != s.dpi && word > 0 { s.dpi = word; out.push(.Scale {dpi:word}) }
+    } else if m.msg == WM_SETFOCUS { if !s.focused { s.focused = true; s.quiet = true; out.push(.Focus {on:true}) } }
+    else if m.msg == WM_KILLFOCUS { let_go(mut s,mut out); if s.focused { s.focused = false; out.push(.Focus {on:false}) } }
+    else if m.msg == WM_ENTERSIZEMOVE || m.msg == WM_ENTERMENULOOP {
+        let_go(mut s,mut out)
+        if s.modal == 0 { out.push(.Held {on:true}) }
+        s.modal = s.modal|(if m.msg == WM_ENTERSIZEMOVE { 1 } else { 2 })
+    } else if m.msg == WM_EXITSIZEMOVE || m.msg == WM_EXITMENULOOP {
+        let bit = if m.msg == WM_EXITSIZEMOVE { 1u32 } else { 2 }
+        if s.modal == bit { resume(mut s,mut out) } else if s.modal&bit != 0 { s.modal = s.modal^bit }
+    } else if mark_of(m) == MARK_CLOSE { finish(mut s,mut out) }
+    else if m.msg == WM_NCDESTROY { finish(mut s,mut out); s.focused = false; s.gone = true }
+}
+/// The loop of Windows is over.
+priv fn resume(mut s:State,mut out:Vec<Event>) { if s.modal != 0 { s.modal = 0; s.quiet = true; out.push(.Held {on:false}) } }
+/// Said once, however many times it is asked for.
+priv fn finish(mut s:State,mut out:Vec<Event>) { let_go(mut s,mut out); if !s.closing { s.closing = true; out.push(.Close) } }
+priv fn shrink(mut s:State,on:bool,mut out:Vec<Event>) {
+    if on == s.minimized { return }
+    if on { let_go(mut s,mut out) }
+    s.minimized = on
+    s.quiet = true
+    out.push(.Minimized {on:on})
+}
+
+/// How the window really is, asked of Windows.
+@derive(Copy)
+priv struct Live { wide:u64, tall:u64, dpi:u32, focused:bool, minimized:bool }
+/// Messages were missed. What they left behind is asked anew, and what cannot be
+/// asked was marked. A key may have come up, so let go of all of them.
+priv fn recover(mut s:State,marks:u64,now:Live,mut out:Vec<Event>) {
+    let_go(mut s,mut out)
+    if marks&MARK_HELD != 0 && s.modal == 0 { out.push(.Held {on:true}); s.modal = 1 }
+    resume(mut s,mut out)
+    if marks&MARK_CLOSE != 0 { finish(mut s,mut out) }
+    if marks&MARK_GONE != 0 { take(mut s,Raw {msg:WM_NCDESTROY,extra:0,wp:0,lp:0},mut out) }
+    if s.gone { return }
+    if now.dpi != s.dpi && now.dpi > 0 { s.dpi = now.dpi; out.push(.Scale {dpi:now.dpi}) }
+    shrink(mut s,now.minimized,mut out)
+    if !now.minimized { fit(mut s,now.wide,now.tall,mut out) }
+    // The focus may have gone and come back. A game that pauses wants to know.
+    let was = s.focused
+    if was && (marks&MARK_LOST != 0 || !now.focused) { s.focused = false; out.push(.Focus {on:false}) }
+    if now.focused { if !s.focused { s.focused = true; out.push(.Focus {on:true}) } }
+    else if !was && marks&MARK_GOT != 0 { out.push(.Focus {on:true}); out.push(.Focus {on:false}) }
+}
+/// A size without pixels is remembered as empty. The last real one stays.
+priv fn fit(mut s:State,wide:u64,tall:u64,mut out:Vec<Event>) {
+    if !s.empty && (wide == 0 || tall == 0) { let_go(mut s,mut out) }
+    s.empty = wide == 0 || tall == 0
+    if s.empty || (wide == s.wide && tall == s.tall) { return }
+    s.wide = wide
+    s.tall = tall
+    out.push(.Size {wide:wide,tall:tall})
+}
+priv fn button(msg:u32,wp:u64) -> Option<(u32,bool)> {
+    match msg {
+        0x201 => .Some((1,true)), 0x202 => .Some((1,false)),
+        0x207 => .Some((2,true)), 0x208 => .Some((2,false)),
+        0x204 => .Some((3,true)), 0x205 => .Some((3,false)),
+        0x20B => .Some((if (wp>>16)&65535 == 2 { 5 } else { 4 },true)),
+        0x20C => .Some((if (wp>>16)&65535 == 2 { 5 } else { 4 },false)),
+        _ => .None
+    }
+}
+priv fn keys_of(v:Vec<u32>) -> Keys {
+    Keys {w:v.contains(87),a:v.contains(65),s:v.contains(83),d:v.contains(68),c:v.contains(67),up:v.contains(38),down:v.contains(40),left:v.contains(37),right:v.contains(39),space:v.contains(32),n:v.contains(78),r:v.contains(82),escape:v.contains(27)}
+}
+priv fn buttons_of(v:u32) -> Buttons { Buttons {left:v&2 != 0,middle:v&4 != 0,right:v&8 != 0} }
+priv fn input_of(s:State) -> Input { Input {held:keys_of(s.down),pressed:keys_of(s.fresh),mouse_x:s.x,mouse_y:s.y,mouse_held:buttons_of(s.buttons),mouse_pressed:buttons_of(s.clicked),drag_x:s.drag_x,drag_y:s.drag_y,pad:s.pads.now} }
+priv fn view_of(s:State) -> View { View {wide:s.wide,tall:s.tall,dpi:s.dpi,focused:s.focused,minimized:s.minimized,drawable:!s.minimized && !s.empty && !s.gone} }
+
+priv const WM_SIZE:u32 = 0x5
+priv const WM_SETFOCUS:u32 = 0x7
+priv const WM_KILLFOCUS:u32 = 0x8
+priv const WM_CLOSE:u32 = 0x10
+priv const WM_QUIT:u32 = 0x12
+priv const WM_ENDSESSION:u32 = 0x16
+priv const WM_NCDESTROY:u32 = 0x82
+/// Interpret one unsigned RAWMOUSE field as a Windows LONG.
+priv fn delta(x:u64) -> i32 {
+    let n = (x&0xFFFFFFFF).to_i64()
+    (if n < 2147483648 { n } else { n-4294967296 }).to_i32()
+}
+priv const WM_INPUT:u32 = 0xFF
+priv const WM_CHAR:u32 = 0x102
+priv const WM_KEYDOWN:u32 = 0x100
+priv const WM_KEYUP:u32 = 0x101
+priv const WM_SYSKEYDOWN:u32 = 0x104
+priv const WM_SYSKEYUP:u32 = 0x105
+priv const WM_SYSCOMMAND:u32 = 0x112
+priv const WM_MOUSEMOVE:u32 = 0x200
+priv const WM_MOUSEWHEEL:u32 = 0x20A
+priv const WM_ENTERMENULOOP:u32 = 0x211
+priv const WM_EXITMENULOOP:u32 = 0x212
+priv const WM_CAPTURECHANGED:u32 = 0x215
+priv const WM_ENTERSIZEMOVE:u32 = 0x231
+priv const WM_EXITSIZEMOVE:u32 = 0x232
+priv const WM_DPICHANGED:u32 = 0x2E0

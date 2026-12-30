@@ -1,0 +1,105 @@
+namespace wincheck
+
+/// One culling run on the device against `rakt.drawlist`. The shader works in
+/// float32 with a margin, so it may keep a box that the CPU rejects, though
+/// never the other way round. `expected_false_positives` says how many.
+@derive(std.Json)
+pub struct FrustumRow {
+    pub name:str, pub slots:u64, pub live:u64, pub planes:u64, pub groups:u64
+    pub visible:u64, pub candidates:u64
+    pub missed:u64, pub false_positives:u64, pub expected_false_positives:u64
+    /// Removed slots that were kept, and slots that still hold the 2 from before.
+    pub hole_leaks:u64, pub unwritten:u64, pub wrong_values:u64
+    /// Slots kept when the same shader gets no planes. All live ones have to be.
+    pub without_culling:u64
+    /// What `headland.verify_frustum_readback` says to the same bytes.
+    pub audit:bool
+}
+
+/// Count both masks without the audit of headland.
+pub fn count_mask(w:headland.FrustumWorkload,name:str,culled:[u8],all:[u8]) -> FrustumRow {
+    let out = FrustumRow {name:name.clone(),slots:w.slots,live:0,planes:w.packet.plane_count,groups:w.groups_x*w.groups_y,visible:0,candidates:0,missed:0,false_positives:0,
+        expected_false_positives:w.expected_extra,hole_leaks:0,unwritten:0,wrong_values:0,without_culling:0,audit:headland.verify_frustum_readback(w,culled,all).ok}
+    if culled.len() != w.slots*4 || all.len() != w.slots*4 { out.wrong_values = 1; return out }
+    for i in 0..w.slots {
+        let a = word(culled,i*4)
+        let b = word(all,i*4)
+        for x in [a,b] { if x == 2 { out.unwritten += 1 } else if x > 2 { out.wrong_values += 1 } }
+        if b == 1 { out.without_culling += 1 }
+        if a == 1 { out.candidates += 1 }
+        if !w.live_mask[i] { if a == 1 { out.hole_leaks += 1 }; if b == 1 { out.hole_leaks += 1 }; continue }
+        out.live += 1
+        if w.expected_visible[i] { out.visible += 1; if a != 1 { out.missed += 1 } } else if a == 1 { out.false_positives += 1 }
+    }
+    out
+}
+priv fn sound(q:FrustumRow) -> bool { q.audit && q.missed+q.hole_leaks+q.unwritten+q.wrong_values == 0 && q.false_positives == q.expected_false_positives && q.without_culling == q.live && q.candidates == q.visible+q.false_positives }
+
+/// Fill the answers with 2 and run the shader over them, or not at all.
+priv fn sift(mut d:d3d12.Device,p:d3d12.Pipeline,w:headland.FrustumWorkload,bounds:[u8],planes:[u8],numbers:[u8],really:bool) -> Result<Vec<u8>,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes } {
+    let g = Goods {}
+    let got = sifted(mut d,mut g,p,w,bounds,planes,numbers,really)
+    give_back(mut d,move g,move got)
+}
+/// On the card: the boxes, the planes and the answers.
+priv fn sifted(mut d:d3d12.Device,mut g:Goods,p:d3d12.Pipeline,w:headland.FrustumWorkload,bounds:[u8],planes:[u8],numbers:[u8],really:bool) -> Result<Vec<u8>,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes } {
+    let size = w.slots*4
+    g.card.push(d3d12.buffer(mut d,bounds.len(),.Default,false)?)
+    g.card.push(d3d12.buffer(mut d,planes.len(),.Default,false)?)
+    g.card.push(d3d12.buffer(mut d,size,.Default,true)?)
+    g.back.push(d3d12.buffer(mut d,size,.Readback,false)?)
+    let unset = std.bytes.Bytes.with_capacity(size)
+    for _ in 0..w.slots { unset.push_u32_le(2) }
+    d3d12.begin(mut d)?
+    d3d12.fill_buffer(mut d,mut g.card[0],0,bounds)?
+    d3d12.fill_buffer(mut d,mut g.card[1],0,planes)?
+    d3d12.fill_buffer(mut d,mut g.card[2],0,unset.view_of())?
+    for (i,state) in [(0u64,d3d12.READ),(1,d3d12.READ),(2,d3d12.WRITE)] { did(d3d12.change_buffer(mut d,mut g.card[i],state),"change for the mask")? }
+    let c = constants(mut d,numbers)?
+    if really { d3d12.dispatch(mut d,p,.Some(d3d12.lent(c)),[d3d12.all_of(g.card[0]),d3d12.all_of(g.card[1])],.Some(d3d12.all_of(g.card[2])),w.groups_x,w.groups_y,1)? }
+    did(d3d12.copy_buffer(mut d,mut g.back[0],0,mut g.card[2],0,size),"copy of the mask")?
+    d3d12.finish(mut d)?
+    let all = Vec.filled<u8>(size,0)
+    did(d3d12.read(d,g.back[0],0,mut all),"reading the mask")?
+    .Ok(move all)
+}
+/// The culled run and the one without planes.
+priv fn both(mut d:d3d12.Device,p:d3d12.Pipeline,w:headland.FrustumWorkload,name:str,bounds:[u8],planes:[u8],really:bool) -> Result<FrustumRow,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes } {
+    let culled = sift(mut d,p,w,bounds,planes,w.numbers_cbv_bytes.view_of(),really)?
+    let all = sift(mut d,p,w,bounds,planes,w.zero_plane_cbv_bytes.view_of(),really)?
+    .Ok(count_mask(w,name,culled.view_of(),all.view_of()))
+}
+
+priv fn frustum(mut d:d3d12.Device,c:Codes,mut r:Report) -> Result<bool,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes } {
+    let p = d3d12.compute_pipeline(mut d,c.cull_cs,.{constants:8,reads:[16,16,0,0],writes:4})?
+    let done = masks(mut d,p,mut r)
+    retire_pipeline(mut d,move p,move done)
+}
+priv fn masks(mut d:d3d12.Device,p:d3d12.Pipeline,mut r:Report) -> Result<bool,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes } {
+    for q in [(1000u64,0u64,"camera"),(1000,1,"mirror"),(1000,2,"light"),(100000,0,"camera"),(5,3,"edge")] {
+        let w = if q.1 == 3 { need("frustum_edge_workload",headland.frustum_edge_workload())? } else { need("frustum_standard_workload",headland.frustum_standard_workload(q.0,q.1))? }
+        let row = both(mut d,p,w,q.2,w.packet.bounds.view_of(),w.packet.planes.view_of(),true)?
+        if !sound(row) { r.reasons.push("frustum ${q.2} ${q.0}: missed ${row.missed}, false ${row.false_positives} of ${row.expected_false_positives}, holes ${row.hole_leaks}, unwritten ${row.unwritten}") }
+        if row.visible == 0 || row.visible == row.live || row.live != w.live { r.reasons.push("frustum ${q.2} ${q.0}: the view tests nothing") }
+        r.frustum.push(move row)
+    }
+    let w = need("frustum_standard_workload",headland.frustum_standard_workload(1000,0))?
+    let other = need("frustum_standard_workload",headland.frustum_standard_workload(1000,2))?
+    let bounds = w.packet.bounds.view_of()
+    let planes = w.packet.planes.view_of()
+    // Every normal turned round, by the sign bits of the second half of a plane.
+    let turned = w.packet.planes.clone()
+    for i in 0..planes.len()/32 { for k in 0u64..3 { let at = i*32+16+k*4+3; turned.set(at,planes[at]^128) } }
+    let a = both(mut d,p,w,"turned",bounds,turned.view_of(),true)?
+    control(mut r,"frustum-planes-turned",!a.audit && a.missed > 0,a.missed,"missed ${a.missed}, false ${a.false_positives}")
+    let a = both(mut d,p,w,"other",bounds,other.packet.planes.view_of(),true)?
+    control(mut r,"frustum-planes-of-the-light",!a.audit && a.missed > 0 && a.false_positives > 0,a.missed+a.false_positives,"missed ${a.missed}, false ${a.false_positives}")
+    let a = both(mut d,p,w,"unset",bounds,planes,false)?
+    control(mut r,"frustum-no-dispatch",!a.audit && a.unwritten == 2*w.slots,a.unwritten,"unwritten ${a.unwritten}")
+    // The fourth number of a box says that its slot is taken.
+    let filled = w.packet.bounds.clone()
+    for i in 0..w.slots { if !w.live_mask[i] { filled.set(i*32+14,128); filled.set(i*32+15,63) } }
+    let a = both(mut d,p,w,"hole",filled.view_of(),planes,true)?
+    control(mut r,"frustum-hole-taken",!a.audit && a.missed == 0 && a.false_positives == 0,a.hole_leaks,"holes ${a.hole_leaks}")
+    .Ok(true)
+}

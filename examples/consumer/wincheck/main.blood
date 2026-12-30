@@ -1,0 +1,120 @@
+namespace wincheck
+
+priv const USAGE:str = "usage: wincheck SHADER_DIR EVIDENCE_DIR [--adapter N]"
+priv const MOST_SHADER:u64 = 4194304
+
+/// A device run that is wrong on purpose. `rejected` says that the comparison
+/// noticed, `found` how much of it was wrong and `said` what the public check
+/// of the engine or of headland answered.
+@derive(std.Json)
+pub struct Control { pub name:str, pub rejected:bool, pub found:u64, pub said:str }
+
+@derive(std.Json)
+pub struct Card { pub index:u32, pub name:str, pub driver:str, pub software:bool, pub feature_level:str, pub shader_model:str, pub debug_layer:bool }
+
+@derive(std.Json)
+pub struct Report {
+    pub ok:bool = false
+    pub adapter:Option<Card> = .None
+    pub scenes:Vec<SceneRow> = []
+    pub instances:Vec<SelectRow> = []
+    pub instance_picture:Option<PictureRow> = .None
+    pub frustum:Vec<FrustumRow> = []
+    pub controls:Vec<Control> = []
+    /// References to the device after closing. Anything else than 0 is a leak.
+    pub references_left:Option<u32> = .None
+    pub debug_messages:Vec<str> = []
+    pub files:Vec<str> = []
+    pub reasons:Vec<str> = []
+}
+
+/// The bytecode of one stage each, by the names of `headland.hlsl_sources`.
+priv struct Codes { graph_vs:std.bytes.Bytes, graph_ps:std.bytes.Bytes, choose_cs:std.bytes.Bytes, many_vs:std.bytes.Bytes, many_ps:std.bytes.Bytes, cull_cs:std.bytes.Bytes }
+
+priv fn fault<T>(why:str) -> Result<T,d3d12.Fault> { .Err(.{call:why.clone(),code:0x80004005}) }
+/// Carry a refusal of the engine or of headland on as a fault.
+priv fn need<T>(what:str,move r:Result<T,str>) -> Result<T,d3d12.Fault> { match move r { .Ok(x) => .Ok(move x), .Err(e) => fault("$what: $e") } }
+priv fn word(b:[u8],at:u64) -> u32 { std.bytes.load_u32_le(b,at) }
+
+priv fn code_of(dir:str,name:str) -> Result<std.bytes.Bytes,str> needs { std.sys.Fs } {
+    let path = std.path.join(dir,"$name.dxbc")
+    .Ok(std.sys.Fs.read_regular_bounded(path,MOST_SHADER) ?? return .Err("cannot read shader $name.dxbc"))
+}
+/// Every stage that headland lists must be there, and be of its stage.
+priv fn load(dir:str) -> Result<Codes,str> needs { std.sys.Fs } {
+    let all:Map<str,std.bytes.Bytes> = Map.new()
+    for s in headland.hlsl_sources()? {
+        let code = code_of(dir,s.file)?
+        let kind = match d3d12.inspect(code) { .Ok(k) => k, .Err(e) => { return .Err("${s.file}.dxbc: $e") } }
+        let wanted = match s.stage { "vertex" => d3d12.VERTEX, "pixel" => d3d12.PIXEL, _ => d3d12.COMPUTE }
+        if kind.stage != wanted { return .Err("${s.file}.dxbc is not a ${s.stage} shader") }
+        let _ = all.insert(s.file.clone(),move code)
+    }
+    let take:Vec<std.bytes.Bytes> = []
+    for n in ["graph-vs.hlsl","graph-ps.hlsl","instances-cs.hlsl","instances-vs.hlsl","instances-ps.hlsl","frustum-cs.hlsl"] {
+        let code = all.lookup(n) ?? return .Err("headland lists no $n")
+        take.push(code.clone())
+    }
+    .Ok(.{graph_vs:take[0].clone(),graph_ps:take[1].clone(),choose_cs:take[2].clone(),many_vs:take[3].clone(),many_ps:take[4].clone(),cull_cs:take[5].clone()})
+}
+
+priv fn keep(mut r:Report,dir:str,name:str,data:[u8]) needs { std.sys.Fs } {
+    if data.is_empty() { r.reasons.push("no picture for $name"); return }
+    std.sys.Fs.write_atomic(std.path.join(dir,name),data) ?? { r.reasons.push("cannot write $name"); return }
+    r.files.push(name.clone())
+}
+/// Note a run that was made to fail, and complain when nobody noticed.
+priv fn control(mut r:Report,name:str,rejected:bool,found:u64,said:str) {
+    let good = rejected && found > 0
+    if !good { r.reasons.push("control $name was not noticed") }
+    r.controls.push(.{name:name.clone(),rejected:good,found:found,said:said.clone()})
+}
+/// A block of constants for this frame, filled up to a multiple of 256.
+priv fn constants(mut d:d3d12.Device,data:[u8]) -> Result<d3d12.Span,d3d12.Fault> needs { d3d12.Direct } {
+    let whole = std.bytes.Bytes.with_capacity((data.len()+255)/256*256)
+    for b in data { whole.push_byte(b) }
+    whole.resize((data.len()+255)/256*256,0)
+    let s = d3d12.lend(mut d,whole.len(),256)?
+    did(d3d12.write_span(d,s,0,whole.view_of()),"writing constants")?
+    .Ok(s)
+}
+
+/// The three checks, up to the first call that fails. What follows a failure on a
+/// device would only repeat it.
+priv fn everything(mut d:d3d12.Device,c:Codes,dir:str,mut r:Report) needs { d3d12.Direct, d3d12.Pipes, d3d12.Indirect, std.sys.Fs, std.sys.Clock } {
+    if graph(mut d,c,dir,mut r) is .Err(e) { r.reasons.push("graph: ${d3d12.explain(e)}"); return }
+    if instances(mut d,c,dir,mut r) is .Err(e) { r.reasons.push("instances: ${d3d12.explain(e)}"); return }
+    if frustum(mut d,c,mut r) is .Err(e) { r.reasons.push("frustum: ${d3d12.explain(e)}") }
+}
+priv fn run(shaders:str,dir:str,index:Option<u32>) -> Report needs { d3d12.Direct, d3d12.Pipes, d3d12.Indirect, std.sys.Fs, std.sys.Clock } {
+    let r = Report {}
+    let c = match load(shaders) { .Ok(x) => x, .Err(e) => { r.reasons.push(move e); return r } }
+    std.sys.Fs.make_dir_all(dir) ?? { r.reasons.push("cannot make the evidence folder"); return r }
+    // The debug layer watches where Windows has it. A minute covers a software device.
+    let d = match d3d12.open(.{index:index,validate:true,limit_ms:60000}) { .Ok(x) => x, .Err(e) => { r.reasons.push("open: ${d3d12.explain(e)}"); return r } }
+    r.adapter = .Some(.{index:d.adapter.index,name:d.adapter.name.clone(),driver:d.adapter.driver.clone(),software:d.adapter.software,
+        feature_level:"${d.adapter.level>>12}_${(d.adapter.level>>8)&15}",shader_model:"${d.model>>4}.${d.model&15}",debug_layer:d.validated})
+    everything(mut d,c,dir,mut r)
+    r.debug_messages = d3d12.notes(mut d)
+    match d3d12.shut(move d) {
+        .Ok(left) => { r.references_left = .Some(left); if left != 0 { r.reasons.push("$left references to the device are left") } },
+        .Err(e) => r.reasons.push("shut: ${d3d12.explain(e)}")
+    }
+    if !r.debug_messages.is_empty() { r.reasons.push("the debug layer complained") }
+    r.ok = r.reasons.is_empty() && !r.scenes.is_empty() && !r.instances.is_empty() && !r.frustum.is_empty() && r.instance_picture is .Some(_)
+    r
+}
+
+/// 0 when all agrees, 1 when something does not, 2 for wrong arguments. The
+/// last line of stdout is the report in every case.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    let index:Option<u32> = .None
+    let good = args.len() == 2 || (args.len() == 4 && args[2] == "--adapter")
+    if args.len() == 4 { let n = std.num.parse_u64(args[3]) ?? 4294967296; if n > 4294967295 { good = false } else { index = .Some(n.to_u32()) } }
+    let r = if good { provide { std.Unsafe } { provide { d3d12.Real } { provide { d3d12.RealPipes, d3d12.RealIndirect } { run(args[0],args[1],index) } } } }
+        else { Report {reasons:[USAGE.clone()]} }
+    for why in r.reasons { std.sys.Stdio.eprintln(why) }
+    std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+    if !good { 2 } else if r.ok { 0 } else { 1 }
+}

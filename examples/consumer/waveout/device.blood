@@ -1,0 +1,235 @@
+namespace waveout
+
+/// Whatever Windows plays on. Windows moves it when the player picks another.
+pub const DEFAULT:u32 = 0xffffffff
+priv const NO_MEMORY:u32 = 7
+priv const INVALID:u32 = 11
+priv const STILL_PLAYING:u32 = 33
+priv const DONE:u32 = 1
+priv const IN_QUEUE:u32 = 16
+/// A device that finishes nothing for this long after its sound should have
+/// ended is gone.
+priv const PATIENCE:u64 = 3000
+priv const LONGEST_WAIT:u32 = 10000
+
+/// `blocks` pieces of `block` frames may wait in the device. The usual ones
+/// are 60 ms.
+@derive(Copy)
+pub struct Settings { pub device:u32 = DEFAULT, pub rate:u32 = 48000, pub block:u32 = 480, pub blocks:u32 = 6 }
+/// What was tried when something went wrong.
+@derive(Copy,Eq)
+pub enum Step { System, Settings, Memory, Event, Open, Prepare, Write, Unprepare, Reset, Close, Stalled, Frames }
+/// `code` is the number Windows gave, or 0 when the package found it itself.
+@derive(Copy,Eq)
+pub struct Fault { pub step:Step, pub code:u32 }
+pub fn Fault.text(f:Fault) -> str {
+    let what = match f.step { .System => "waveOut is on Windows only", .Settings => "settings", .Memory => "HeapAlloc", .Event => "CreateEventW", .Open => "waveOutOpen", .Prepare => "waveOutPrepareHeader", .Write => "waveOutWrite", .Unprepare => "waveOutUnprepareHeader", .Reset => "waveOutReset", .Close => "waveOutClose", .Stalled => "device stopped playing", .Frames => "odd count of numbers" }
+    let why = if f.code == 0 { "" } else if f.code == 2 { "no such device" } else if f.code == 4 { "device is taken" } else if f.code == 5 { "handle is not valid" } else if f.code == 6 { "no driver or no device" } else if f.code == 7 { "no memory" } else if f.code == 11 { "wrong value" } else if f.code == 32 { "format is not possible" } else if f.code == 33 { "still playing" } else { "refused" }
+    if f.code == 0 { what.clone() } else { "$what: $why (code ${f.code})" }
+}
+
+/// Held is prepared, but the device never took it.
+@derive(Copy,Eq)
+priv enum Slot { Free, Queued { frames:u32 }, Held }
+
+/// A sound device that takes two channels. Use it from one thread at a time.
+pub linear struct Device {
+    priv handle:u64, priv event:u64, priv room:u64, priv settings:Settings, priv slots:Vec<Slot>, priv next:u64 = 0, priv bytes:std.bytes.Bytes,
+    priv moved:u64, priv running:bool = false, priv stumbles:u32 = 0, priv stuck:u32 = 0,
+    /// Frames the device took, and frames it finished.
+    pub sent:u64 = 0, pub done:u64 = 0,
+    /// How often it ran dry between two sends.
+    pub breaks:u64 = 0, pub lost:bool = false, pub fault:Option<Fault> = .None
+}
+/// What closing left behind. The device took `sent` frames and gave back
+/// `done` of them as finished. The rest is `unheard`: thrown away, or never
+/// confirmed. When Windows does not let go of the memory it is `kept` for good,
+/// never freed too early.
+/// `fault` is the last thing the device noticed, or else the first that went
+/// wrong while closing. `reset`, `unprepare` and `close` are the codes of the
+/// calls that let go, 0 when they worked. They are told even when closing
+/// worked in the end.
+/// `losses` is 1 when the device was lost before it closed, and `keeps` is 1
+/// when its memory was kept. An output counts all its devices in both.
+@derive(Copy)
+pub struct Closed { pub sent:u64 = 0, pub done:u64 = 0, pub unheard:u64 = 0, pub kept:bool = false, pub fault:Option<Fault> = .None, pub reset:u32 = 0, pub unprepare:u32 = 0, pub close:u32 = 0, pub losses:u32 = 0, pub keeps:u32 = 0 }
+
+// One piece of native memory: format, position, headers, then the frames.
+priv fn header_at(room:u64,i:u64) -> u64 { room+64+i*64 }
+priv fn frames_at(room:u64,s:Settings,i:u64) -> u64 { room+64+s.blocks.to_u64()*64+i*s.block.to_u64()*4 }
+
+pub fn Settings.fits(s:Settings) -> bool { s.rate >= 8000 && s.rate <= 192000 && s.block >= 32 && s.block <= 8192 && s.blocks >= 2 && s.blocks <= 16 && s.block*s.blocks <= s.rate/2 }
+pub fn devices() -> u32 needs { Wave } { Wave.count() }
+/// Can take some 100 ms.
+pub fn open(s:Settings) -> Result<Device,Fault> needs { Wave } {
+    if !s.fits() { return .Err(.{step:.Settings,code:INVALID}) }
+    if !Wave.here() { return .Err(.{step:.System,code:0}) }
+    let room = Wave.take(frames_at(0,s,s.blocks.to_u64()))
+    if room == 0 { return .Err(.{step:.Memory,code:NO_MEMORY}) }
+    let event = Wave.event()
+    if event == 0 { Wave.give(room); return .Err(.{step:.Event,code:NO_MEMORY}) }
+    // WAVEFORMATEX: whole numbers of 16 bits, two channels.
+    let b = std.bytes.Bytes.with_capacity(s.block.to_u64()*4)
+    b.push_u16_le(1); b.push_u16_le(2); b.push_u32_le(s.rate); b.push_u32_le(s.rate*4); b.push_u16_le(4); b.push_u16_le(16); b.push_u16_le(0)
+    Wave.put(room,b.view_of())
+    let handle = 0u64
+    let code = Wave.open(mut handle,s.device,room,event)
+    if code != 0 || handle == 0 { Wave.drop_event(event); Wave.give(room); return .Err(.{step:.Open,code:if code == 0 { 1 } else { code }}) }
+    .Ok(.{handle:handle,event:event,room:room,settings:s,slots:Vec.filled<Slot>(s.blocks.to_u64(),.Free),bytes:move b,moved:Wave.now()})
+}
+
+priv fn lose(mut d:Device,step:Step,code:u32) { d.lost = true; d.fault = .Some(.{step:step,code:code}) }
+priv fn queued(d:Device) -> u64 { let n = 0u64; for s in d.slots { if s is .Queued {frames} { n += frames.to_u64() } }; n }
+/// Blocks that `send` can fill now. It fills them in turn, so a free one
+/// behind one that still plays does not count.
+priv fn free(d:Device) -> u64 { let n = 0u64; let all = d.slots.len(); while n < all && d.slots[(d.next+n)%all] == Slot.Free { n += 1 }; n }
+/// Take back what the device finished.
+priv fn reap(mut d:Device) needs { Wave } {
+    if d.lost { return }
+    for i in 0..d.slots.len() {
+        let .Queued {frames} = d.slots[i] else { continue }
+        let flags = Wave.peek(header_at(d.room,i)+24)
+        if flags&DONE == 0 || flags&IN_QUEUE != 0 { continue }
+        let code = Wave.unprepare(d.handle,header_at(d.room,i))
+        if code == STILL_PLAYING { continue }
+        if code != 0 { lose(mut d,.Unprepare,code); return }
+        d.slots[i] = .Free
+        d.done += frames.to_u64()
+        d.moved = Wave.now()
+    }
+    let left = queued(d)
+    if left > 0 && Wave.now() > d.moved+left*1000/d.settings.rate.to_u64()+PATIENCE { lose(mut d,.Stalled,0) }
+}
+/// How many frames `send` takes now. Always whole blocks. Never waits.
+pub fn space(mut d:Device) -> u64 needs { Wave } { reap(mut d); if d.lost { 0 } else { free(d)*d.settings.block.to_u64() } }
+/// Frames that still have to be heard, counted in whole pieces.
+pub fn behind(mut d:Device) -> u64 needs { Wave } { reap(mut d); if d.lost { 0 } else { queued(d) } }
+
+priv fn whole(v:f32) -> u16 {
+    if !std.f32.is_finite(v) { return 0 }
+    // Shift it above zero, so that cutting off rounds. The low 16 bits stay.
+    let n = (std.f32.clamp(v,-1.0,1.0)*32767.0+32768.5).to_i32()-32768
+    (n&0xffff).to_u16()
+}
+/// Copy frames into free blocks, two numbers each, and return how many fit.
+/// Never waits. `fault` tells about a refusal. When `lost` is set, `shut` it
+/// and open the device again.
+pub fn send(mut d:Device,frames:[f32]) -> u64 needs { Wave } {
+    if d.lost { return 0 }
+    if frames.len()%2 != 0 { d.fault = .Some(.{step:.Frames,code:0}); return 0 }
+    reap(mut d)
+    let total = frames.len()/2
+    let done = 0u64
+    while done < total && !d.lost {
+        let i = d.next
+        if d.slots[i] != Slot.Free { break }
+        let n = std.num.min<u64>(total-done,d.settings.block.to_u64())
+        let data = frames_at(d.room,d.settings,i)
+        let header = header_at(d.room,i)
+        d.bytes.clear()
+        for v in frames[done*2..(done+n)*2] { d.bytes.push_u16_le(whole(v)) }
+        Wave.put(data,d.bytes.view_of())
+        // WAVEHDR
+        d.bytes.clear()
+        d.bytes.push_u64_le(data); d.bytes.push_u32_le((n*4).to_u32())
+        for _ in 0u64..9 { d.bytes.push_u32_le(0) }
+        Wave.put(header,d.bytes.view_of())
+        let code = Wave.prepare(d.handle,header)
+        if code != 0 { stumble(mut d,.Prepare,code); break }
+        let dry = queued(d) == 0
+        code = Wave.write(d.handle,header)
+        if code != 0 {
+            let back = Wave.unprepare(d.handle,header)
+            if back != 0 { d.slots[i] = .Held; d.stuck = back; lose(mut d,.Write,code) } else { stumble(mut d,.Write,code) }
+            break
+        }
+        d.slots[i] = .Queued {frames:n.to_u32()}
+        d.next = (i+1)%d.slots.len()
+        if dry { d.moved = Wave.now(); if d.running { d.breaks += 1 } }
+        d.running = true
+        d.stumbles = 0
+        d.sent += n
+        done += n
+    }
+    done
+}
+/// Missing memory may pass. Everything else, or eight times in a row, is a loss.
+priv fn stumble(mut d:Device,step:Step,code:u32) { d.stumbles += 1; if code != NO_MEMORY || d.stumbles >= 8 { lose(mut d,step,code) } else { d.fault = .Some(.{step:step,code:code}) } }
+
+priv fn until(mut d:Device,blocks:u64,ms:u32) -> bool needs { Wave } {
+    let end = Wave.now()+std.num.min<u32>(ms,LONGEST_WAIT).to_u64()
+    loop {
+        reap(mut d)
+        if d.lost { return false }
+        if free(d) >= blocks { return true }
+        let now = Wave.now()
+        if now >= end { return false }
+        // Look again from time to time, even if no event came.
+        let r = Wave.wait(d.event,std.num.min<u64>(end-now,20).to_u32())
+        if r != 0 && r != 258 { lose(mut d,.Event,r); return false }
+    }
+}
+/// Wait until `send` takes a block, or until the time is over. At most 10 s.
+pub fn wait(mut d:Device,ms:u32) -> bool needs { Wave } { until(mut d,1,ms) }
+/// Wait until everything was heard, or until the time is over. At most 10 s.
+pub fn drain(mut d:Device,ms:u32) -> bool needs { Wave } { let all = d.slots.len(); let ok = until(mut d,all,ms); if ok { d.running = false }; ok }
+/// Throw away what waits. The device can be used again afterwards. `sent` no
+/// longer counts what was thrown away. When it fails the device is lost, and
+/// `shut` counts those frames as unheard.
+pub fn stop(mut d:Device) -> bool needs { Wave } {
+    reap(mut d)
+    if d.lost { return false }
+    let unheard = queued(d)
+    let done = d.done
+    let code = Wave.reset(d.handle)
+    if code != 0 { lose(mut d,.Reset,code); return false }
+    // Reset marks every block as done, but nobody heard them.
+    let clear = drain(mut d,200)
+    d.done = done
+    if !clear { if !d.lost { lose(mut d,.Reset,STILL_PLAYING) }; return false }
+    d.sent -= unheard
+    true
+}
+/// Frames the device played since it was opened or stopped. Only the low 32
+/// bits, so it starts again at 0 after a day.
+pub fn position(d:Device) -> Option<u32> needs { Wave } {
+    if d.lost { return .None }
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u32_le(2); b.push_u32_le(0); b.push_u32_le(0)
+    Wave.put(d.room+32,b.view_of())
+    if Wave.position(d.handle,d.room+32) != 0 { return .None }
+    // A driver may answer in bytes instead.
+    let kind = Wave.peek(d.room+32)
+    let n = Wave.peek(d.room+36)
+    if kind == 2 { .Some(n) } else if kind == 4 { .Some(n/4) } else { .None }
+}
+/// Play what waits for at most `ms`, throw away the rest and let go of the
+/// device. A device can neither be copied, nor closed twice, nor used
+/// afterwards, nor forgotten: the compiler refuses each of them.
+pub fn shut(move d:Device,ms:u32) -> Closed needs { Wave } {
+    if ms > 0 { let _ = drain(mut d,ms) }
+    reap(mut d)
+    let Device {handle,event,room,slots,fault,stuck,sent,done,lost,..} = move d
+    let reset = 0u32
+    let code = STILL_PLAYING
+    let tries = 0u64
+    // Reset gives every block back. Until then the memory is not ours.
+    while code == STILL_PLAYING && tries < 20 {
+        if tries > 0 { let _ = Wave.wait(event,10) }
+        tries += 1
+        let r = Wave.reset(handle)
+        if r != 0 { reset = r }
+        for i in 0..slots.len() {
+            if slots[i] == Slot.Free { continue }
+            let u = Wave.unprepare(handle,header_at(room,i))
+            if u == 0 { slots[i] = .Free } else if u != STILL_PLAYING { stuck = u }
+        }
+        code = Wave.close(handle)
+    }
+    // Still playing is only worth telling when it never ended.
+    if stuck == 0 { for s in slots { if s != Slot.Free { stuck = STILL_PLAYING } } }
+    let kept = code != 0
+    if !kept { Wave.drop_event(event); Wave.give(room) }
+    if fault is .None { fault = if reset != 0 { .Some(.{step:.Reset,code:reset}) } else if stuck != 0 { .Some(.{step:.Unprepare,code:stuck}) } else if kept { .Some(.{step:.Close,code:code}) } else { .None } }
+    .{sent:sent,done:done,unheard:sent-done,kept:kept,fault:fault,reset:reset,unprepare:stuck,close:code,losses:if lost { 1 } else { 0 },keeps:if kept { 1 } else { 0 }}
+}

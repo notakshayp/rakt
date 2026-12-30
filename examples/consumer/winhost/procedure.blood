@@ -1,0 +1,114 @@
+namespace winhost
+
+/// Windows calls this, sometimes from within its own loops. It only notes what
+/// came. `pump` makes sense of it later, in plain Blood that a test can run.
+@c_fn("winhost_window_proc")
+priv fn window_proc(h:u64,msg:u32,wp:u64,lp:i64) -> i64 { provide { Win32 } { receive(h,msg,wp,lp) } }
+priv fn receive(h:u64,msg:u32,wp:u64,lp:i64) -> i64 needs { Win32 } {
+    let box = Win32.slot(h,BOX)
+    if box == 0 { return Win32.fallback(h,msg,wp,lp) }
+    // Capture that goes from us to us is not lost: a second button went down.
+    if msg == WM_CAPTURECHANGED && lp.to_u64() == h { return 0 }
+    // Alt alone would open the menu and stop the game. Alt and Space may.
+    if msg == WM_SYSCOMMAND && wp&0xFFF0 == 0xF100 && lp != 32 { return 0 }
+    if msg == WM_INPUT {
+        // HRAWINPUT expires when the message is dispatched. Copy only the
+        // relative deltas now and leave cleanup to DefWindowProcW.
+        if wp&255 == 0 && Win32.focused() == h {
+            let data = [0u32;12]
+            let size = [48u32;1]
+            let got = Win32.raw_input(lp.to_u64(),0x10000003,mut data,mut size,24)
+            if mouse_motion(data,got) is .Some(m) { note(box,m) }
+        }
+        return Win32.fallback(h,msg,wp,lp)
+    }
+    if !wanted(msg) { return Win32.fallback(h,msg,wp,lp) }
+    note(box,Raw {msg:msg,extra:0,wp:wp,lp:lp})
+    if (msg == WM_KILLFOCUS || (msg == WM_SIZE && (wp == 1 || low(lp) == 0 || high(lp) == 0))) && Win32.captured() == h {
+        let _ = Win32.release()
+    }
+    // Closing is up to the game.
+    if msg == WM_CLOSE || msg == WM_KEYDOWN || msg == WM_KEYUP { return 0 }
+    if msg == WM_DPICHANGED {
+        // Windows proposes where the window should be on the other screen.
+        let r = rect_at(lp.to_u64())
+        let _ = Win32.place(h,0,r.left,r.top,r.right-r.left,r.bottom-r.top,4|16)
+        return 0
+    }
+    if msg == WM_NCDESTROY { let _ = Win32.set_slot(h,BOX,0); return Win32.fallback(h,msg,wp,lp) }
+    if button(msg,wp) is .Some(b) {
+        // A button that goes down inside also reports when it comes up outside.
+        let (which,down) = b
+        if down {
+            if Win32.focused() == h && Win32.iconic(h) == 0 { let _ = Win32.capture(h) }
+        } else if wp&0x73 == 0 && Win32.captured() == h { let _ = Win32.release() }
+        return if which > 3 { 1 } else { 0 }
+    }
+    Win32.fallback(h,msg,wp,lp)
+}
+// On Windows x64 a mouse packet has a 24-byte header and a 24-byte
+// RAWMOUSE record. Absolute devices already have a WM_MOUSEMOVE path.
+priv fn mouse_motion(data:[u32],bytes:u32) -> Option<Raw> {
+    if bytes != 48 || data.len() != 12 || data[0] != 0 || data[1] != 48 || data[6]&1 != 0 { return .None }
+    if data[9] == 0 && data[10] == 0 { return .None }
+    .Some(.{msg:WM_INPUT,extra:0,wp:data[9].to_u64(),lp:data[10].to_i64()})
+}
+priv fn wanted(msg:u32) -> bool {
+    match msg {
+        WM_SIZE | WM_SETFOCUS | WM_KILLFOCUS | WM_CLOSE | WM_ENDSESSION | WM_NCDESTROY | WM_CHAR | WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_ENTERMENULOOP | WM_EXITMENULOOP | WM_CAPTURECHANGED | WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE | WM_DPICHANGED => true
+        _ => button(msg,0) is .Some(_)
+    }
+}
+/// Windows calls this for each window of a thread that was told to quit. Another
+/// package may have windows there too, so ask whose class it is. The class keeps
+/// our procedure even if someone has put their own in front of a window.
+@c_fn("winhost_each_window")
+priv fn each_window(h:u64,_param:i64) -> i32 { provide { Win32 } { tell(h); 1 } }
+priv fn tell(h:u64) needs { Win32 } {
+    if Win32.class_slot(h,CLASS_PROCEDURE) != Win32.procedure().raw() { return }
+    let box = Win32.slot(h,BOX)
+    if box != 0 { note(box,Raw {msg:WM_QUIT,extra:0,wp:0,lp:0}) }
+}
+
+priv fn note(box:u64,m:Raw) needs { Win32 } {
+    let head = load(box)
+    let last = if head.msg > 0 { load(box+head.msg.to_u64()*RAW) } else { m }
+    let (next,at) = admit(head,last,m)
+    if at > 0 { save(box+at*RAW,m) }
+    save(box,next)
+}
+/// Where a message goes, counted from one, and what the head says after it. Zero
+/// means there is no room: then only its mark stays. Of moves and sizes in a row
+/// only the last one counts, which keeps a long drag from filling the box.
+priv fn admit(head:Raw,last:Raw,m:Raw) -> (Raw,u64) {
+    let next = head
+    let n = head.msg.to_u64()
+    // A lost key, focus or button change separates the two moves too.
+    if head.extra == 0 && n > 0 && last.msg == m.msg &&
+        (m.msg == WM_MOUSEMOVE || (m.msg == WM_SIZE && last.wp == m.wp &&
+         low(last.lp) != 0 && high(last.lp) != 0 && low(m.lp) != 0 && high(m.lp) != 0)) { return (next,n) }
+    if n < ROOM { next.msg += 1; return (next,n+1) }
+    if next.extra < 4294967295 { next.extra += 1 }
+    next.wp = next.wp|mark_of(m)
+    (next,0)
+}
+priv const MARK_CLOSE:u64 = 1
+priv const MARK_GONE:u64 = 2
+priv const MARK_LOST:u64 = 4
+priv const MARK_GOT:u64 = 8
+priv const MARK_HELD:u64 = 16
+/// Everything else can be asked again. These cannot.
+priv fn mark_of(m:Raw) -> u64 {
+    match m.msg {
+        WM_CLOSE | WM_QUIT => MARK_CLOSE
+        WM_ENDSESSION => if m.wp != 0 { MARK_CLOSE } else { 0 }
+        WM_NCDESTROY => MARK_GONE
+        WM_KILLFOCUS => MARK_LOST
+        WM_SETFOCUS => MARK_GOT
+        WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => MARK_HELD
+        _ => 0
+    }
+}
+priv fn load(at:u64) -> Raw needs { Win32 } { let r = Raw {msg:0,extra:0,wp:0,lp:0}; Win32.load(mut r,at,RAW); r }
+priv fn save(at:u64,m:Raw) needs { Win32 } { let r = m; Win32.save(at,mut r,RAW) }
+priv fn rect_at(at:u64) -> Rect needs { Win32 } { let r = Rect {left:0,top:0,right:0,bottom:0}; Win32.load_rect(mut r,at,RECT); r }

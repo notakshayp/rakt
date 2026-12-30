@@ -1,0 +1,429 @@
+namespace headland
+
+pub const MOST_INSTANCES:u64 = 100000
+priv const MIRROR_Y:f64 = -1.0
+
+/// Everything one selection dispatch and its three draws consume. Constant
+/// buffers carry their zero padding to 256 bytes.
+pub struct InstanceWorkload {
+    pub count:u64
+    pub capacity:u64
+    pub view_index:u64
+    pub pool:rakt.instances.Pool
+    pub tiers:Vec<rakt.spatial.Indexed>
+    pub view:rakt.spatial.ChunkView
+    pub selection:rakt.instances.Selection
+    pub rows_bytes:std.bytes.Bytes
+    pub view_cbv_bytes:std.bytes.Bytes
+    pub indirect_init_bytes:std.bytes.Bytes
+    pub camera_cbv_bytes:std.bytes.Bytes
+    pub index_counts:[u64;3]
+    pub groups:u64
+}
+
+priv fn padded(move b:std.bytes.Bytes) -> std.bytes.Bytes { b.resize(256,0); b }
+
+priv fn four(mut b:std.bytes.Bytes,p:rakt.spatial.Point,w:f64) {
+    for x in [p.x,p.y,p.z,w] { b.push_u32_le(std.f32.to_bits(x.to_f32())) }
+}
+
+/// The 80 active bytes of `cbuffer Camera` in graph-vs.hlsl, padded to 256.
+pub fn camera_cbv_fixture(lens:rakt.spatial.Projection) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(256)
+    four(mut b,lens.camera.eye,0.0)
+    four(mut b,lens.side,lens.camera.focal_px)
+    four(mut b,lens.up,1.0)
+    four(mut b,lens.forward,std.f64.max(0.001,lens.camera.near_m))
+    four(mut b,v(0.0,0.0,90.0*lens.width.to_f64()/lens.height.to_f64()),0.0)
+    padded(move b)
+}
+
+/// The 96 active bytes of `cbuffer InstanceCamera`, padded to 256. A mirror
+/// uses the reflected lens and keeps only what lies on the side of the eye.
+priv fn instance_camera(view:rakt.spatial.ChunkView) -> std.bytes.Bytes {
+    let f = if view.water_y is .Some(y) { rakt.spatial.reflection_frustum(view.lens,y) }
+        else { rakt.spatial.projection_frustum(view.lens) }
+    let p = f.lens
+    let sign = if view.water_y is .Some(y) { if view.lens.camera.eye.y >= y { 1.0 } else { -1.0 } } else { 0.0 }
+    let b = std.bytes.Bytes.with_capacity(256)
+    four(mut b,p.camera.eye,0.0)
+    four(mut b,p.side,p.camera.focal_px)
+    four(mut b,p.up,if f.reverse_winding { -1.0 } else { 1.0 })
+    four(mut b,p.forward,std.f64.max(p.camera.near_m,0.001))
+    four(mut b,v(p.shift_x,p.shift_y,90.0*p.width.to_f64()/p.height.to_f64()),p.far_m ?? 0.0)
+    four(mut b,v(view.water_y ?? 0.0,sign,0.0),0.0)
+    padded(move b)
+}
+
+/// Marker buoys in three levels of detail, each inside the unit sphere. The
+/// low byte of a vertex word is the shade of its face.
+priv fn markers() -> Vec<rakt.spatial.Indexed> {
+    let out:Vec<rakt.spatial.Indexed> = []
+    for k in 0u64..3 {
+        let sides = [3u64,6,12][k]
+        let rings:Vec<(f64,f64)> = if k == 0 { [(0.55,-0.7),(0.0,0.95)] }
+            else if k == 1 { [(0.60,-0.7),(0.50,-0.2),(0.0,0.95)] }
+            else { [(0.45,-0.85),(0.68,-0.5),(0.62,-0.2),(0.22,-0.1),(0.15,0.6),(0.26,0.65),(0.0,0.95)] }
+        let b = std.bytes.Bytes.new()
+        for j in 1..rings.len() { for i in 0..sides {
+            let a = std.f64.TAU*i.to_f64()/sides.to_f64()
+            let c = std.f64.TAU*((i+1)%sides).to_f64()/sides.to_f64()
+            let (r,y) = rings[j-1]
+            let (q,h) = rings[j]
+            let shade = (150+(i*41+j*29)%106).to_u32()
+            let low = v(r*std.f64.sin(a),y,-r*std.f64.cos(a))
+            let high = v(q*std.f64.sin(c),h,-q*std.f64.cos(c))
+            for p in [low,v(r*std.f64.sin(c),y,-r*std.f64.cos(c)),high] { rakt.spatial.append_world(mut b,p,shade) }
+            if q > 0.0 {
+                for p in [low,high,v(q*std.f64.sin(a),h,-q*std.f64.cos(a))] { rakt.spatial.append_world(mut b,p,shade) }
+            }
+        } }
+        out.push(rakt.spatial.indexed(b))
+    }
+    out
+}
+
+/// IDs start above 32 bits, so a shader that drops the high half fails.
+priv fn marker(i:u64) -> rakt.instances.Instance {
+    let id = 4294967311+i*37
+    if i == 0 { return .{id:id,position:v(0.0,1.5,9.0),radius:1.0,material:0xf3bd65} }
+    let k = (i*7919)%100000
+    let z = (k/320).to_f64()*2.0-312.0
+    let y = if i%9 == 0 { -3.0 } else { 0.4+(k%11).to_f64()*0.25 }
+    let color:u32 = if i%7 == 0 { 0xe48652 } else if i%3 == 0 { 0xf0e4c0 } else { 0x3f9fb0 }
+    .{id:id,position:v((k%320).to_f64()*2.0-320.0,y,if z < 0.0 { z-4.0 } else { z+4.0 }),
+      radius:0.5+(i%3).to_f64()*0.25,yaw:(i%17).to_f64()*0.37,material:color}
+}
+
+/// 0 is the camera, 1 its mirror in the water and 2 the lamp behind it.
+priv fn chunk_view(index:u64) -> Option<rakt.spatial.ChunkView> {
+    let eye = rakt.spatial.Camera {eye:v(0.0,2.5,0.0),near_m:0.25,focal_px:160.0}
+    let lamp = rakt.spatial.Camera {eye:v(2.0,6.0,1.0),near_m:0.25,yaw:std.f64.PI,pitch:-0.08,focal_px:160.0}
+    match index {
+        0 => .Some(.{lens:rakt.spatial.projection(eye,320,180)}),
+        1 => .Some(.{lens:rakt.spatial.projection(eye,320,180),water_y:.Some(MIRROR_Y)}),
+        2 => .Some(.{lens:rakt.spatial.projection(lamp,320,180)}),
+        _ => .None
+    }
+}
+
+/// Prepare the view once. The CPU selection and the constant buffer then hold
+/// the very same planes.
+priv fn assemble(move pool:rakt.instances.Pool,move tiers:Vec<rakt.spatial.Indexed>,view:rakt.spatial.ChunkView,
+        index:u64) -> Result<InstanceWorkload,str> {
+    if !rakt.instances.valid_tiers(tiers.view_of()) { return .Err("tiers") }
+    let ready = match rakt.instances.prepare(view,.{medium_px:4,fine_px:20}) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let counts = [tiers[0].indices.len()/4,tiers[1].indices.len()/4,tiers[2].indices.len()/4]
+    let s = rakt.instances.stats(pool)
+    let selection = rakt.instances.select(pool,ready)
+    let rows = rakt.instances.changes(pool,true).data
+    let constants = padded(rakt.instances.uniforms(pool,ready))
+    let init = rakt.instances.arguments(counts[..])
+    init.resize(rakt.instances.indirect_bytes(s.capacity),0)
+    .Ok(.{count:s.count,capacity:s.capacity,view_index:index,pool:move pool,tiers:move tiers,view:view,
+        selection:move selection,rows_bytes:move rows,view_cbv_bytes:move constants,indirect_init_bytes:move init,
+        camera_cbv_bytes:instance_camera(view),index_counts:counts,groups:(s.count+63)/64})
+}
+
+pub fn instance_workload(count:u64,capacity:u64,view_index:u64) -> Result<InstanceWorkload,str> {
+    if count == 0 || count > capacity || capacity > MOST_INSTANCES { return .Err("instance_count") }
+    let view = chunk_view(view_index) ?? return .Err("view_index")
+    let pool = match rakt.instances.open_pool(capacity) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    for i in 0..count {
+        let e = rakt.instances.insert(mut pool,marker(i))
+        if !e.is_empty() { return .Err(move e) }
+    }
+    assemble(move pool,markers(),view,view_index)
+}
+
+/// What a full pool answers to one more instance, and its overflow counter.
+pub fn overflow_control(capacity:u64) -> (str,u64) {
+    let .Ok(pool) = rakt.instances.open_pool(capacity) else { return ("instance_capacity",0) }
+    for i in 0..capacity { let _ = rakt.instances.insert(mut pool,marker(i)) }
+    let e = rakt.instances.insert(mut pool,marker(capacity))
+    (move e,rakt.instances.stats(pool).overflow)
+}
+
+priv fn word(b:[u8],at:u64) -> i64 { std.bytes.load_u32_le(b,at).to_i64() }
+priv fn put_word(mut b:std.bytes.Bytes,at:u64,x:u64) {
+    for k in 0u64..4 { b.set(at+k,((x>>(8*k).to_u8())&255).to_u8()) }
+}
+priv fn magnitude(x:i64) -> i64 { if x < 0 { -x } else { x } }
+/// The shader works in 32-bit integers. Report any value that would wrap.
+priv fn wraps(x:i64) -> bool { x > 2147483647 || x < -2147483648 }
+
+/// Follow instances-cs.hlsl over the packed bytes alone: rows, constants and
+/// initial arguments. No CPU selection goes in, so the audit against it checks
+/// every offset. `backwards` visits the rows from the end, as another legal
+/// append order.
+pub fn instance_cpu_buffer(w:InstanceWorkload,backwards:bool) -> Result<std.bytes.Bytes,str> {
+    let rows = w.rows_bytes.view_of()
+    let view = w.view_cbv_bytes.view_of()
+    if view.len() < 160 { return .Err("result_size") }
+    let out = w.indirect_init_bytes.clone()
+    let count = word(view,0).to_u64()
+    let capacity = word(view,4).to_u64()
+    if rows.len() != count*48 || count > capacity || capacity > 100000 || word(view,8).to_u64() > 7 ||
+       out.len() != rakt.instances.indirect_bytes(capacity) { return .Err("result_size") }
+    // These unsigned words become signed in HLSL. Reject them before
+    // computing a product even the wider CPU intermediate could not hold.
+    for i in 3u64..40 { if wraps(word(view,i*4)) { return .Err("int32_range") } }
+    for n in 0..count {
+        let i = if backwards { count-1-n } else { n }
+        let at = i*48
+        let c = [word(rows,at)-131072,word(rows,at+4)-131072,word(rows,at+8)-131072]
+        let radius = word(rows,at+12)
+        for k in 0u64..4 { if wraps(word(rows,at+k*4)) { return .Err("int32_range") } }
+        if wraps(2*radius) || wraps(radius+word(view,24)) { return .Err("int32_range") }
+        let hidden = false
+        let depth = 0i64
+        // The forward plane follows the thresholds, and the clip planes it.
+        for j in 0..word(view,8).to_u64()+1 {
+            let p = [0i64;4]
+            for k in 0u64..4 { p[k] = word(view,32+j*16+k*4)-536870912 }
+            let d = 0i64
+            for k in 0u64..3 {
+                if wraps(c[k]*p[k]) { return .Err("int32_range") }
+                d += c[k]*p[k]
+                if wraps(d) { return .Err("int32_range") }
+            }
+            d += p[3]
+            if j == 0 { depth = d/1024; if wraps(d) { return .Err("int32_range") }; continue }
+            let scale = magnitude(p[0])+magnitude(p[1])+magnitude(p[2])
+            if wraps(scale) { return .Err("int32_range") }
+            let reach = radius*scale
+            if wraps(d) || wraps(reach) || wraps(d+reach) { return .Err("int32_range") }
+            if d+reach < 0 { hidden = true; break }
+        }
+        if hidden { continue }
+        let wide = 2*radius*word(view,12)
+        let medium = depth*word(view,16)
+        let fine = depth*word(view,20)
+        if wraps(wide) || wraps(medium) || wraps(fine) { return .Err("int32_range") }
+        let tier:u64 = if depth <= radius+word(view,24) || wide >= fine { 2 } else if wide >= medium { 1 } else { 0 }
+        let used = word(out.view_of(),32*tier+4).to_u64()
+        if used >= capacity {
+            put_word(mut out,32*tier+20,word(out.view_of(),32*tier+20).to_u64()+1)
+            continue
+        }
+        put_word(mut out,32*tier+4,used+1)
+        let to = 96+16*(tier*capacity+used)
+        put_word(mut out,to,i)
+        put_word(mut out,to+4,word(rows,at+32).to_u64())
+        put_word(mut out,to+8,word(rows,at+36).to_u64())
+        put_word(mut out,to+12,tier)
+    }
+    .Ok(move out)
+}
+
+/// A picture of instances whose edges miss every pixel center at 320 x 180.
+pub struct InstanceRaster { pub workload:InstanceWorkload, pub picture:rakt.spatial.View }
+
+/// One quad in pixels from the middle of an instance. Each number counts half
+/// pixels. The corners take the four classes of `corner`.
+priv fn tile(mut b:std.bytes.Bytes,radius:f64,x:i64,y:i64,u:i64,t:i64,lean:i64,shade:u32) {
+    let at = [(x,y,0.0f64),(u,y,0.125),(u-lean,t,0.375),(x+lean,t,0.25)]
+    for k in [0u64,1,2,0,2,3] {
+        let (a,c,r) = at[k]
+        rakt.spatial.append_world(mut b,v((a.to_f64()*0.5+0.125)/radius,(c.to_f64()*0.5+r)/radius,0.0),shade)
+    }
+}
+
+/// Flat signs that face an unturned camera at the origin. Depths and
+/// positions are exact in 1/256 m, tiers differ by distance, and nothing
+/// overlaps or comes near the water or a far plane.
+pub fn instance_raster_reference() -> Result<InstanceRaster,str> {
+    let signs:Vec<rakt.spatial.Indexed> = []
+    for k in 0u64..3 {
+        let b = std.bytes.Bytes.new()
+        if k == 0 { tile(mut b,1.5,-2,-2,2,1,0,255) }
+        if k == 1 {
+            tile(mut b,8.0,-10,-10,10,-4,2,210)
+            tile(mut b,8.0,-4,-3,4,8,2,160)
+            tile(mut b,8.0,-3,9,3,13,0,255)
+        }
+        if k == 2 {
+            tile(mut b,16.0,-22,-20,22,-9,4,214)
+            tile(mut b,16.0,-10,-8,10,1,1,170)
+            tile(mut b,16.0,-8,2,8,11,1,240)
+            tile(mut b,16.0,-6,12,6,19,1,150)
+            tile(mut b,16.0,-5,21,5,28,0,255)
+        }
+        signs.push(rakt.spatial.indexed(b))
+    }
+    let pool = match rakt.instances.open_pool(64) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let inks = [0xe5392fu32,0x22d668,0x2f6fd0,0xffdd78,0xf6e7c8]
+    // Pixel columns and heights, the depth and the radius of each row.
+    for row in [(4u64,-108i64,72i64,-52i64,10.0f64,1.0f64),(8,-126,36,4,20.0,1.0),(16,-135,18,44,40.0,0.375),(16,-126,18,56,40.0,0.375)] {
+        for i in 0..row.0 {
+            let n = rakt.instances.stats(pool).count
+            let x = (row.1+row.2*i.to_i64()).to_f64()*row.4/160.0
+            let item = rakt.instances.Instance {id:4294967311+n*37,position:v(x,row.3.to_f64()*row.4/160.0,row.4),
+                radius:row.5,material:inks[n%5]}
+            let e = rakt.instances.insert(mut pool,item)
+            if !e.is_empty() { return .Err(move e) }
+        }
+    }
+    let eye = rakt.spatial.Camera {eye:v(0.0,0.0,0.0),near_m:0.25,focal_px:160.0}
+    let made = assemble(move pool,move signs,.{lens:rakt.spatial.projection(eye,320,180)},0)
+    let w = match made { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let ids = rakt.instances.direct(w.selection)
+    match rakt.instances.raster(w.view,w.tiers.view_of(),w.rows_bytes.view_of(),ids.view_of()) {
+        .Ok(picture) => .Ok(.{workload:move w,picture:move picture}),
+        .Err(e) => .Err(move e)
+    }
+}
+
+/// One culling dispatch, its unculled control and the answers of the CPU.
+pub struct FrustumWorkload {
+    pub packet:rakt.drawlist.FrustumRows
+    pub numbers_cbv_bytes:std.bytes.Bytes
+    pub zero_plane_cbv_bytes:std.bytes.Bytes
+    pub groups_x:u64
+    pub groups_y:u64
+    pub slots:u64
+    pub live:u64
+    pub expected_visible:Vec<bool>
+    /// Exact candidate mask expected from the float32 shader (equals
+    /// `expected_visible` except on explicitly allowed boundary slots).
+    pub expected_candidates:Vec<bool>
+    pub live_mask:Vec<bool>
+    /// Slots that the shader keeps although the CPU rejects them.
+    pub expected_extra:u64
+}
+
+priv fn cull_model() -> Option<rakt.drawlist.Model> {
+    let points:Vec<rakt.spatial.Point> = [v(-0.2,-0.2,0.0),v(0.2,-0.2,0.0),v(0.0,0.2,0.0)]
+    let level = rakt.drawlist.level(points.view_of(),0.0) ?? return .None
+    rakt.drawlist.model([move level])
+}
+
+priv fn cull_workload(w:rakt.drawlist.World,lens:rakt.spatial.Projection,extra_slots:[u64]) -> Result<FrustumWorkload,str> {
+    let q = rakt.drawlist.frustum_rows(w,lens) ?? return .Err("frustum_rows")
+    let k = rakt.drawlist.frustum_kernel()
+    if rakt.shade.write(k,.Hlsl) is .Err(e) { return .Err(move e) }
+    let (x,y) = rakt.shade.spread(k,q.slots) ?? return .Err("frustum_groups")
+    let numbers = rakt.shade.pack(k,[q.slots.to_f64(),q.plane_count.to_f64()]) ?? return .Err("frustum_numbers")
+    let zero = rakt.shade.pack(k,[q.slots.to_f64(),0.0]) ?? return .Err("frustum_numbers")
+    let (_,work) = rakt.drawlist.begin(w,lens,.{hidden:false,detail:false,facing:false},rakt.drawlist.past(w))
+    let seen:Vec<bool> = Vec.with_capacity(q.slots)
+    let want:Vec<bool> = Vec.with_capacity(q.slots)
+    let live:Vec<bool> = Vec.with_capacity(q.slots)
+    for i in 0..q.slots {
+        let v = work.reasons[i] != .Outside
+        seen.push(v)
+        want.push(v)
+        live.push(rakt.drawlist.exists(w,i))
+    }
+    let extra = 0u64
+    for slot in extra_slots {
+        if slot >= q.slots || !live[slot] || want[slot] { return .Err("frustum_extra") }
+        want[slot] = true
+        extra += 1
+    }
+    let slots = q.slots
+    let out = FrustumWorkload {packet:move q,numbers_cbv_bytes:padded(move numbers),zero_plane_cbv_bytes:padded(move zero),
+        groups_x:x,groups_y:y,slots:slots,live:w.live,expected_visible:move seen,expected_candidates:move want,
+        live_mask:move live,expected_extra:extra}
+    // The widened band of the shader may only add the explicitly allowed slots.
+    let culled = simulate_frustum_gpu_mask(out,false)
+    let all = simulate_frustum_gpu_mask(out,true)
+    if !verify_frustum_readback(out,culled.view_of(),all.view_of()).ok { return .Err("frustum_margin") }
+    .Ok(move out)
+}
+
+/// Boxes on a jittered field with one removed slot in the middle.
+pub fn frustum_standard_workload(slot_count:u64,view_index:u64) -> Result<FrustumWorkload,str> {
+    if slot_count < 2 || slot_count > MOST_INSTANCES { return .Err("slot_count") }
+    let view = chunk_view(view_index) ?? return .Err("view_index")
+    let lens = if view.water_y is .Some(y) { rakt.spatial.reflection_frustum(view.lens,y).lens } else { view.lens }
+    let model = cull_model() ?? return .Err("frustum_model")
+    let side = std.f64.ceil(std.f64.sqrt(slot_count.to_f64())).to_u64()
+    let things:Vec<rakt.drawlist.Thing> = Vec.with_capacity(slot_count)
+    for i in 0..slot_count {
+        let x = ((i%side).to_f64()-0.5*side.to_f64())*4.0+2.5*chance(i*3+1)
+        let z = ((i/side).to_f64()-0.5*side.to_f64())*4.0+2.5*chance(i*3+2)
+        things.push(.{id:i+1,model:0,place:v(x,3.0*chance(i*3+3),z),turn:(i%63).to_f64()*0.1,scale:1.0+2.0*chance(i+7)})
+    }
+    let w = rakt.drawlist.world([move model],things.view_of(),50.0) ?? return .Err("frustum_world")
+    if !rakt.drawlist.remove(mut w,slot_count/2) { return .Err("frustum_hole") }
+    cull_workload(w,lens,[])
+}
+
+/// Five boxes on the near and far planes. In float32 the fourth (slot 3) lies
+/// on the far plane, so the shader keeps it and the CPU does not.
+pub fn frustum_edge_workload() -> Result<FrustumWorkload,str> {
+    let model = cull_model() ?? return .Err("frustum_model")
+    let things:Vec<rakt.drawlist.Thing> = []
+    for z in [0.0f64,0.25,10.0,32768.001,32769.0] { things.push(.{id:things.len()+1,model:0,place:v(0.0,0.0,z)}) }
+    let w = rakt.drawlist.world([move model],things.view_of(),50.0) ?? return .Err("frustum_world")
+    let lens = rakt.spatial.projection(.{eye:v(0.0,0.0,0.0),near_m:0.25,focal_px:160.0},320,180)
+    lens.far_m = .Some(32768.0)
+    cull_workload(w,lens,[3])
+}
+
+priv fn real(b:[u8],at:u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b,at)) }
+
+/// Follow frustum-cs.hlsl over the packed bytes in float32. The output starts
+/// at the sentinel 2, as on a device.
+pub fn simulate_frustum_gpu_mask(w:FrustumWorkload,unculled:bool) -> std.bytes.Bytes {
+    let bounds = w.packet.bounds.view_of()
+    let planes = w.packet.planes.view_of()
+    let numbers = if unculled { w.zero_plane_cbv_bytes.view_of() } else { w.numbers_cbv_bytes.view_of() }
+    let out = std.bytes.Bytes.with_capacity(w.slots*4)
+    for _ in 0..w.slots { out.push_u32_le(2) }
+    for i in 0..word(numbers,0).to_u64() {
+        put_word(mut out,i*4,0)
+        if real(bounds,i*32+12) == 0.0 { continue }
+        let keep = true
+        for j in 0..word(numbers,4).to_u64() {
+            let reach:f32 = 0.0
+            let inside:f32 = 0.0
+            for k in 0u64..3 {
+                let origin = real(planes,j*32+k*4)
+                let n = real(planes,j*32+16+k*4)
+                let c = if n > 0.0 { real(bounds,i*32+16+k*4) } else { real(bounds,i*32+k*4) }
+                reach += (std.f32.abs(c)+std.f32.abs(origin))*std.f32.abs(n)
+                inside += (c-origin)*n
+            }
+            let tolerance:f32 = 0.0001+0.000002*reach
+            if inside < -tolerance { keep = false; break }
+        }
+        if keep { put_word(mut out,i*4,1) }
+    }
+    out
+}
+
+/// Sizes and gates of one workload, for a driver that allocates before it runs.
+@derive(std.Json)
+pub struct WorkloadSpec {
+    pub name:str
+    pub elements:u64
+    pub input_bytes:u64
+    pub constant_bytes:u64
+    pub output_bytes:u64
+    pub readback_bytes:u64
+    pub calls:Vec<u64>
+}
+
+pub fn workload_specs() -> Vec<WorkloadSpec> {
+    let out:Vec<WorkloadSpec> = []
+    for scale in [1u64,4] {
+        let w = 320*scale
+        let h = 180*scale
+        out.push(.{name:"graph_${w}x$h",elements:MOST_TRIANGLES,input_bytes:MOST_UPLOAD,constant_bytes:256,output_bytes:w*h*8,
+            readback_bytes:(w*4+255)/256*256*h,calls:[3]})
+    }
+    for n in [4096u64,100000] {
+        let size = rakt.instances.indirect_bytes(n)
+        out.push(.{name:"instances_$n",elements:n,input_bytes:n*48,constant_bytes:256,output_bytes:size,readback_bytes:size,
+            calls:[(n+63)/64,1,1]})
+    }
+    out.push(.{name:"frustum_1000",elements:1000,input_bytes:32160,constant_bytes:256,output_bytes:4000,readback_bytes:4000,calls:[16,1,1]})
+    out.push(.{name:"frustum_edge",elements:5,input_bytes:352,constant_bytes:256,output_bytes:20,readback_bytes:20,calls:[1,1,1]})
+    out
+}
+
+/// Budgets of the graph scene.
+pub const MOST_TRIANGLES:u64 = 8000
+pub const MOST_UPLOAD:u64 = 524288

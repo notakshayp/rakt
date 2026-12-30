@@ -1,0 +1,209 @@
+namespace d3d12
+
+/// The bytes of a structure as C would read them.
+priv extern service DrawsBytes {
+    fn of_row(@ptr mut out:[u8],@ptr from:[ArgumentRow],size:u64) = "memcpy"
+    fn of_signature(@ptr mut out:[u8],@ptr from:[SignatureDesc],size:u64) = "memcpy"
+    fn of_view(@ptr mut out:[u8],@ptr from:[IndexView],size:u64) = "memcpy"
+    fn of_record(@ptr mut out:[u8],@ptr from:[IndexedDraw],size:u64) = "memcpy"
+}
+priv fn draws_words(b:[u8],want:[u32]) -> bool { if b.len() != want.len()*4 { return false }; for i in 0..want.len() { if word(b,i*4) != want[i] { return false } }; true }
+test "structures of an indirect draw lie as the SDK has them" {
+    assert std.mem.size_of<ArgumentRow>() == 16 && std.mem.size_of<SignatureDesc>() == 24 && std.mem.size_of<IndexView>() == 16 && std.mem.size_of<IndexedDraw>() == DRAW_BYTES
+    assert std.mem.align_of<SignatureDesc>() == 8 && std.mem.align_of<IndexView>() == 8 && std.mem.align_of<IndexedDraw>() == 4
+    provide { DrawsBytes } {
+        let a = Vec.filled<u8>(16,170)
+        DrawsBytes.of_row(mut a,[.{kind:1}],16)
+        assert draws_words(a,[1,0,0,0])
+        let b = Vec.filled<u8>(24,170)
+        DrawsBytes.of_signature(mut b,[.{stride:32,count:1,rows:0x1122334455667788}],24)
+        assert draws_words(b,[32,1,0x55667788,0x11223344,0,0])
+        let c = Vec.filled<u8>(16,170)
+        DrawsBytes.of_view(mut c,[.{address:0x1122334455667788,size:36,format:WORD}],16)
+        assert draws_words(c,[0x55667788,0x11223344,36,42])
+        let e = Vec.filled<u8>(20,170)
+        DrawsBytes.of_record(mut e,[.{indices:6,copies:5,first_index:4,base:-3,first_copy:2}],20)
+        assert draws_words(e,[6,5,4,4294967293,2])
+    }
+    let id = id_signature()
+    assert id[0] == 0x7c && id[3] == 0xc3 && id[4] == 0x80 && id[6] == 0x0a && id[8] == 0x89 && id[15] == 0xd1
+}
+
+/// Notes the calls of an indirect draw on the tape of the pipeline tests.
+priv layer DrawsStage(m:view std.sync.Mutex<PipeTape>): Indirect {
+    fn copy(at:u64,row:ArgumentRow) { m.with { mut t => if !t.blocks.contains(at) { t.wrong += 1 }; t.log.push("row ${row.kind} ${row.a} ${row.b} ${row.c}") } }
+    fn make_signature(_this:u64,desc:SignatureDesc,id:[u8],mut out:[u64]) -> u32 {
+        let v = [0u64;1]
+        let known = id == id_signature()[..]
+        let code = m.with { mut t => if !known || t.blocks.is_empty() || desc.count != 1 || desc.node != 0 { t.wrong += 1 }; t.log.push("signature ${desc.stride}"); makes(mut t,mut v) }
+        out[0] = v[0]
+        code
+    }
+    fn use_indices(_this:u64,view:IndexView) { m.with { mut t => t.log.push("indices ${view.address} ${view.size} ${view.format}") } }
+    fn execute(_this:u64,signature:u64,count:u32,records:u64,from:u64) { m.with { mut t => t.log.push("execute $signature $count $records $from") } }
+}
+/// A device in the middle of a frame, aimed at a color and a depth image.
+priv fn draws_card() -> Device {
+    let d = Device {adapter:no_adapter(),limit_ms:1000}
+    d.handle = 0x1000
+    d.list = 0x2000
+    d.model = 0x60
+    d.ticket = 6
+    d.serial = 9
+    d.recording = true
+    d.owner = .{queue:0x1100,born:1}
+    d.frames.push(.{allocator:1,block:0x5000,address:0x100000,size:65536,used:4096})
+    let color = enroll(mut d,.{object:0x8000,state:TARGET_STATE,format:BGRA8,target:0x8100,wide:8,tall:8})
+    let depth = enroll(mut d,.{object:0x9000,state:DEPTH_WRITE,format:DEPTH32,depth:0x9100,wide:8,tall:8})
+    d.aimed.push(color)
+    d.aimed_depth = depth
+    d
+}
+priv fn draws_line(mut d:Device) -> Pipeline { let t = enroll(mut d,.{object:0x4000}); .{tag:t,root:0x3000,state:0x4000,wish:.{binds:.{constants:96,reads:[16,48,16,0],seen:.Vertex},format:BGRA8,depth:.Reverse},compute:false} }
+priv fn draws_buffer(mut d:Device,object:u64,address:u64,size:u64,state:u32) -> Buffer {
+    let t = enroll(mut d,.{object:object,state:state,era:d.serial,decays:true})
+    .{tag:t,resource:object,address:address,size:size,kind:.Default,writable:true}
+}
+priv fn draws_span(d:Device,offset:u64,size:u64) -> Span { .{owner:d.owner,serial:d.serial,resource:0x5000,offset:offset,address:0x100000+offset,size:size,at:0} }
+priv fn draws_no(r:Result<bool,Fault>,why:str) -> bool { match r { .Err(e) => e.code == MISUSED && e.call.contains(why), .Ok(_) => false } }
+/// One tier of a buffer with room for `DRAWS_ROOM` members behind three records.
+const DRAWS_ROOM:u64 = 16
+
+test "a draw from a buffer binds, then hands over place and number of records" {
+    let m = std.sync.Mutex.new(PipeTape {})
+    provide { PipeBench(m), PipeStage(m), DrawsStage(m) } {
+        let d = draws_card()
+        let p = draws_line(mut d)
+        let .Ok(s) = indexed_draws(mut d,32) else { assert false; let Device {..} = move d; return }
+        let signature = s.object
+        assert m.with { mut t => t.log == ["row 1 0 0 0","signature 32"] }
+        m.with { mut t => t.log.clear() }
+        let mesh = draws_buffer(mut d,0x6000,0x200000,4096,READ)
+        let ids = draws_buffer(mut d,0x6100,0x300000,96,INDEX)
+        let out = draws_buffer(mut d,0x6200,0x400000,4096,WRITE)
+        let eye = draws_span(d,0,256)
+        assert change_buffer(mut d,mut out,READ|INDIRECT) && d.waiting.len() == 1 && d.waiting[0].before == WRITE && d.waiting[0].after == 704
+        let members = part_of(out,96+DRAWS_ROOM*16,DRAWS_ROOM*16)
+        assert draw_from(mut d,p,s,.Some(lent(eye)),[part_of(mesh,0,64),part_of(mesh,0,96),members],part_of(ids,24,36),part_of(out,32,32)) is .Ok(_)
+        let want = ["barriers 1","root 8192 false 12288","state 8192 16384","b false 0 1048576","t false 1 2097152","t false 2 2097152","t false 3 4194656","shape 4","indices 3145752 36 42","execute $signature 1 25088 32"]
+        assert m.with { mut t => t.log == want }
+        // All three records at once, and records in memory lent for the frame.
+        assert draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],all_of(ids),part_of(out,0,96)) is .Ok(_)
+        assert m.with { mut t => t.log[t.log.len()-1] == "execute $signature 3 25088 0" }
+        let own = draws_span(d,512,64)
+        assert draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],lent(draws_span(d,1024,12)),lent(own)) is .Ok(_)
+        assert m.with { mut t => t.log[t.log.len()-1] == "execute $signature 2 20480 512" }
+        let Device {..} = move d
+    }
+    assert pipe_tidy(m.into_inner())
+}
+test "a draw from a buffer that cannot be right records nothing" {
+    let m = std.sync.Mutex.new(PipeTape {})
+    provide { PipeBench(m), PipeStage(m), DrawsStage(m) } {
+        let d = draws_card()
+        let p = draws_line(mut d)
+        let .Ok(s) = indexed_draws(mut d,32) else { assert false; let Device {..} = move d; return }
+        m.with { mut t => t.log.clear() }
+        let mesh = draws_buffer(mut d,0x6000,0x200000,4096,READ)
+        let ids = draws_buffer(mut d,0x6100,0x300000,96,INDEX)
+        let out = draws_buffer(mut d,0x6200,0x400000,4096,READ|INDIRECT)
+        let eye = draws_span(d,0,256)
+        // Where the indices and the records lie.
+        for q in [(0u64,0u64,"outside"),(0,108,"outside"),(96,12,"outside"),(18446744073709551612,12,"outside"),(2,12,"aligned"),(0,16,"whole triangles"),(0,4,"whole triangles")] {
+            assert draws_no(draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],part_of(ids,q.0,q.1),part_of(out,0,32)),q.2)
+        }
+        for q in [(0u64,0u64,"outside"),(4096,32,"outside"),(4080,32,"outside"),(18446744073709551584,64,"outside"),(2,32,"aligned"),(0,20,"whole records"),(0,48,"whole records")] {
+            assert draws_no(draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],all_of(ids),part_of(out,q.0,q.1)),q.2)
+        }
+        // States. Each of the two uses of `out` needs its own half.
+        for q in [(READ,"records is in the wrong state"),(INDIRECT,"t2 is in the wrong state"),(WRITE,"t2 is in the wrong state"),(COMMON,"t2 is in the wrong state"),(COPY_FROM,"t2 is in the wrong state")] {
+            d.known[out.tag.place].state = q.0
+            assert draws_no(draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],all_of(ids),part_of(out,0,32)),q.1)
+        }
+        // A state from the submission before this one is gone.
+        d.known[out.tag.place].state = READ|INDIRECT
+        d.known[out.tag.place].era = d.serial-1
+        assert draws_no(draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(mesh)],all_of(ids),part_of(out,0,32)),"records is in the wrong state")
+        d.known[out.tag.place].era = d.serial
+        d.known[ids.tag.place].state = READ
+        assert draws_no(draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],all_of(ids),part_of(out,0,32)),"index buffer is in the wrong state")
+        d.known[ids.tag.place].state = INDEX
+        // A pipeline that looks up t1, one that computes, and other bindings.
+        p.wish.indexed = true
+        assert draws_no(draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],all_of(ids),part_of(out,0,32)),"by itself")
+        p.wish.indexed = false
+        p.compute = true
+        assert draws_no(draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],all_of(ids),part_of(out,0,32)),"drawing pipeline")
+        p.compute = false
+        assert draws_no(draw_from(mut d,p,s,.None,[all_of(mesh),part_of(mesh,0,96),all_of(out)],all_of(ids),part_of(out,0,32)),"bind exactly")
+        assert draws_no(draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh)],all_of(ids),part_of(out,0,32)),"bind exactly")
+        // Lent memory of another frame.
+        let old = draws_span(d,512,32)
+        old.serial -= 1
+        assert draws_no(draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],all_of(ids),lent(old)),"another frame")
+        assert draws_no(draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],lent(old),part_of(out,0,32)),"another frame")
+        // No target, and no frame.
+        let aimed = d.aimed[0]
+        d.aimed.clear()
+        assert draws_no(draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],all_of(ids),part_of(out,0,32)),"target")
+        d.aimed.push(aimed)
+        d.recording = false
+        assert draws_no(draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],all_of(ids),part_of(out,0,32)),"outside of a frame")
+        d.recording = true
+        d.lost = true
+        assert draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],all_of(ids),part_of(out,0,32)) is .Err(e) && e.code == REMOVED
+        d.lost = false
+        assert m.with { mut t => t.log.is_empty() } && d.waiting.is_empty()
+        // And with everything put right again it draws.
+        assert draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(out)],all_of(ids),part_of(out,0,32)) is .Ok(_)
+        let Device {..} = move d
+    }
+    assert pipe_tidy(m.into_inner())
+}
+test "a record layout stays with its device and goes once" {
+    let m = std.sync.Mutex.new(PipeTape {reached:6})
+    provide { PipeBench(m), PipeStage(m), DrawsStage(m) } {
+        let d = draws_card()
+        let other = draws_card()
+        other.owner.born = 2
+        for stride in [0u64,16,18,22,2052,4294967328] { assert indexed_draws(mut d,stride) is .Err(e) && e.code == MISUSED }
+        assert m.with { mut t => t.step == 0 }
+        let .Ok(s) = indexed_draws(mut other,32) else { assert false; let Device {..} = move d; let Device {..} = move other; return }
+        let p = draws_line(mut d)
+        let mesh = draws_buffer(mut d,0x6000,0x200000,4096,READ|INDIRECT)
+        let ids = draws_buffer(mut d,0x6100,0x300000,96,INDEX)
+        let eye = draws_span(d,0,256)
+        assert draws_no(draw_from(mut d,p,s,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(mesh)],all_of(ids),part_of(mesh,0,32)),"record layout of another device")
+        // A buffer of another device, once as records and once as indices.
+        let .Ok(own) = indexed_draws(mut d,32) else { assert false; let Device {..} = move d; let Device {..} = move other; return }
+        let far = draws_buffer(mut other,0x7000,0x500000,96,INDEX|INDIRECT)
+        assert draws_no(draw_from(mut d,p,own,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(mesh)],all_of(ids),part_of(far,0,32)),"records is a buffer of another device")
+        assert draws_no(draw_from(mut d,p,own,.Some(lent(eye)),[all_of(mesh),part_of(mesh,0,96),all_of(mesh)],all_of(far),part_of(mesh,0,32)),"index buffer is a buffer of another device")
+        // Dropped inside of a frame it lives until that one is through.
+        let held = own.object
+        assert drop_draws(mut d,move own) is .Ok(_)
+        collect(mut d)
+        assert m.with { mut t => t.objects.contains(held) }
+        m.with { mut t => t.reached = 7 }
+        collect(mut d)
+        assert m.with { mut t => !t.objects.contains(held) }
+        assert drop_draws(mut d,move s) is .Err(_)
+        d.lost = true
+        assert indexed_draws(mut d,32) is .Err(e) && e.code == REMOVED
+        let Device {..} = move d
+        let Device {..} = move other
+    }
+    assert pipe_tidy(m.into_inner())
+}
+test "a record layout that cannot be made leaves nothing behind" {
+    for q in [(1u64,0x8007000Eu32,false),(2,0x8007000E,false),(2,REMOVED,true)] {
+        let m = std.sync.Mutex.new(PipeTape {breaks_at:q.0,code:q.1})
+        provide { PipeBench(m), PipeStage(m), DrawsStage(m) } {
+            let d = draws_card()
+            assert indexed_draws(mut d,32) is .Err(e) && e.code == q.1
+            assert d.lost == q.2 && m.with { mut t => t.objects.is_empty() }
+            let Device {..} = move d
+        }
+        assert pipe_tidy(m.into_inner())
+    }
+}

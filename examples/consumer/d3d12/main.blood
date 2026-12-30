@@ -1,0 +1,107 @@
+namespace d3d12
+
+/// Name the adapters, then clear, fill, copy and read back on one of them.
+/// `--adapter N` takes another than the default, `--list` only names them.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let wish = Wish {}
+    let only = false
+    let i = 0u64
+    while i < args.len() {
+        if args[i] == "--list" { only = true }
+        else if args[i] == "--validate" { wish.validate = true }
+        else if args[i] == "--adapter" && i+1 < args.len() {
+            i += 1
+            let n = std.num.parse_u64(args[i]) ?? 4294967296
+            if n > 4294967295 { let _ = say("--adapter wants a number from the list"); return 2 }
+            wish.index = .Some(n.to_u32())
+        }
+        else { let _ = say("d3d12.main [--list] [--adapter N] [--validate]"); return 2 }
+        i += 1
+    }
+    provide { std.Unsafe } { provide { Real } {
+        match tour(wish,only) { .Ok(good) => if good { 0 } else { 1 }, .Err(e) => { let _ = say(explain(e)); 1 } }
+    } }
+}
+priv fn say(line:str) -> bool needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? return false; true }
+/// One line that names an adapter.
+pub fn title(a:Adapter) -> str { "${a.index}: ${a.name}, ${if a.software { "software" } else { "hardware" }}, ${a.dedicated/1048576} MiB of its own, driver ${if a.driver.is_empty() { "unknown" } else { a.driver }}, ${if a.level == 0 { "no Direct3D 12" } else { "feature level ${a.level>>12}_${(a.level>>8)&15}" }}" }
+
+priv fn tour(wish:Wish,only:bool) -> Result<bool,Fault> needs { Direct, std.sys.Stdio } {
+    let all = adapters()?
+    if all.is_empty() { let _ = say("DXGI lists no adapter."); return .Ok(false) }
+    for a in all { let _ = say(title(a)) }
+    if only { return .Ok(true) }
+    let d = open(wish)?
+    let _ = say("Opened ${d.adapter.index}: ${d.adapter.name}, shader model ${d.model>>4}.${d.model&15}, debug layer ${if d.validated { "on" } else if wish.validate { "not installed" } else { "off" }}")
+    let r = smoke(mut d)
+    let said = notes(mut d)
+    for n in said { let _ = say(n) }
+    let left = shut(move d)
+    if left is .Ok(n) { let _ = say("References to the device after closing: $n") }
+    let s = r?
+    let _ = say("Cleared ${s.wide} x ${s.tall}: ${s.cleared_wrong} pixels wrong. Depth: ${s.depth_wrong} wrong. Filled image: ${s.filled_wrong} bytes wrong. Buffer on the card: ${s.buffer_wrong} bytes wrong. Device time ${s.clear_ns} ns.")
+    let kept = left?
+    let good = passed(s,said.len(),kept)
+    let _ = say(if good { "PASS" } else { "FAIL" })
+    .Ok(good)
+}
+
+/// A run is good when every byte is right, the debug layer is silent and nothing
+/// of the device was left behind.
+pub fn passed(s:Smoke,notes:u64,left:u32) -> bool { s.cleared_wrong+s.depth_wrong+s.filled_wrong+s.buffer_wrong == 0 && notes == 0 && left == 0 }
+
+/// What came back from the device, compared byte by byte on the processor.
+@derive(Copy) pub struct Smoke { pub wide:u64, pub tall:u64, pub cleared_wrong:u64, pub depth_wrong:u64, pub filled_wrong:u64, pub buffer_wrong:u64, pub clear_ns:u64 }
+priv fn differ(got:[u8],want:[u8]) -> u64 { if got.len() != want.len() { return std.num.max<u64>(got.len(),want.len()) }; let n = 0u64; for i in 0..got.len() { if got[i] != want[i] { n += 1 } }; n }
+/// Bytes that repeat only after a long while, so that a shifted row shows.
+priv fn pattern(n:u64,seed:u64) -> Vec<u8> { let v = Vec.with_capacity<u8>(n); let x = seed; for _ in 0..n { x = (x*1103515245+12345)&2147483647; v.push(((x>>16)&255).to_u8()) }; v }
+/// What `smoke` makes, to be given back whatever happens.
+priv struct Kit { images:Vec<Image> = [], card:Vec<Buffer> = [], back:Vec<Buffer> = [] }
+/// Clear a color and a depth image, fill an image and a buffer on the card, and
+/// read all four back. The odd size makes rows end before their pitch. Nothing
+/// that it made is left when it fails, and no frame is open.
+pub fn smoke(mut d:Device) -> Result<Smoke,Fault> needs { Direct } {
+    if d.recording { return misuse("smoke inside of a frame") }
+    let kit = Kit {}
+    let result = trial(mut d,mut kit)
+    let _ = abandon(mut d)
+    let Kit {images,card,back} = move kit
+    let given = true
+    for b in move back { if drop_buffer(mut d,move b) is .Err(_) { given = false } }
+    for b in move card { if drop_buffer(mut d,move b) is .Err(_) { given = false } }
+    for m in move images { if drop_image(mut d,move m) is .Err(_) { given = false } }
+    if result is .Ok(_) && !given { return misuse("smoke could not give back what it made") }
+    move result
+}
+priv fn trial(mut d:Device,mut kit:Kit) -> Result<Smoke,Fault> needs { Direct } {
+    let (wide,tall) = (257u64,131u64)
+    let s = Smoke {wide:wide,tall:tall,cleared_wrong:0,depth_wrong:0,filled_wrong:0,buffer_wrong:0,clear_ns:0}
+    // Each of these is a whole number of 255ths, so there is nothing to round.
+    let color:[f64;4] = [0.2,0.4,0.6,1.0]
+    kit.images.push(image(mut d,.{wide:wide,tall:tall,format:RGBA8,uses:TARGET|SAMPLED,clear:color})?)
+    kit.images.push(image(mut d,.{wide:wide,tall:tall,format:DEPTH32,uses:DEPTH|SAMPLED,clear:[0.25,0.0,0.0,0.0]})?)
+    kit.images.push(image(mut d,.{wide:wide,tall:tall,format:RGBA8,uses:SAMPLED|STORAGE})?)
+    let whole = pattern(100003,7)
+    kit.card.push(buffer(mut d,whole.len(),.Default,true)?)
+    kit.back.push(buffer(mut d,whole.len(),.Readback,false)?)
+    let picture = pattern(wide*tall*4,11)
+    begin(mut d)?
+    let (target,depth) = (kit.images[0].target,kit.images[1].depth)
+    if !clear_color(mut d,mut kit.images[0],color) || !clear_depth(mut d,mut kit.images[1],0.25) || !aim(mut d,[target],depth,wide,tall) { return misuse("smoke could not clear") }
+    fill_image(mut d,mut kit.images[2],picture.view_of())?
+    fill_buffer(mut d,mut kit.card[0],0,whole.view_of())?
+    if !copy_buffer(mut d,mut kit.back[0],0,mut kit.card[0],0,whole.len()) { return misuse("smoke could not copy") }
+    s.clear_ns = finish(mut d)?
+    let got = read_image(mut d,mut kit.images[0])?
+    for i in 0..wide*tall { if got[i*4] != 51 || got[i*4+1] != 102 || got[i*4+2] != 153 || got[i*4+3] != 255 { s.cleared_wrong += 1 } }
+    let deep = read_image(mut d,mut kit.images[1])?
+    // 0.25 as a 32-bit float is 3E800000.
+    for i in 0..wide*tall { if deep[i*4] != 0 || deep[i*4+1] != 0 || deep[i*4+2] != 128 || deep[i*4+3] != 62 { s.depth_wrong += 1 } }
+    let filled = read_image(mut d,mut kit.images[2])?
+    s.filled_wrong = differ(filled.view_of(),picture.view_of())
+    let bytes = Vec.filled<u8>(whole.len(),0)
+    if !read(d,kit.back[0],0,mut bytes) { return misuse("smoke could not read") }
+    s.buffer_wrong = differ(bytes.view_of(),whole.view_of())
+    .Ok(s)
+}

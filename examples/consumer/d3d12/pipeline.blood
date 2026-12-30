@@ -1,0 +1,339 @@
+namespace d3d12
+
+/// Which stage of a draw reads what is bound.
+@derive(Copy,Eq) pub enum Seen { All, Vertex, Pixel }
+/// What a pipeline reads and writes, always in register space 0, by the shape
+/// that its shaders give it: the bytes of the constants in b0, the bytes of one
+/// element of each buffer from t0 to t3, and those of the one that a compute
+/// shader writes in u0. 0 is for none, 4 for a byte address buffer. Addresses go
+/// straight into the root signature, so no slot of a heap is spent. The device
+/// does not check them against the end of a buffer. `draw` and `dispatch` check
+/// what they can, a shader must not index beyond its elements.
+@derive(Copy,Eq) pub struct Binds { pub constants:u64 = 0, pub reads:[u64;4] = [0,0,0,0], pub writes:u64 = 0, pub seen:Seen = .All }
+/// `Reverse` keeps the pixel with the greater depth and writes it: clear to 0,
+/// near is 1. The depth image is `DEPTH32`.
+@derive(Copy,Eq) pub enum DepthRule { Off, Reverse }
+/// How to draw. `format` is that of the one color target. `indexed` says that
+/// the vertex shader looks up SV_VertexID in t1, 4 bytes for each corner, so
+/// that `draw` can tell when it would run past the end.
+@derive(Copy) pub struct DrawWish { pub binds:Binds = Binds {}, pub format:u32 = 28, pub depth:DepthRule = .Off, pub indexed:bool = false }
+/// Blue first in memory, as DXGI numbers it.
+pub const BGRA8:u32 = 87
+
+/// A shader and how it is fed, ready for use. It belongs to the device that made it.
+pub struct Pipeline { priv tag:Tag, priv root:u64, priv state:u64, priv wish:DrawWish, priv compute:bool }
+
+/// What a compiled shader says about itself: its stage and its model, 0x51 for 5.1.
+@derive(Copy,Eq) pub struct ShaderKind { pub stage:u32, pub model:u32 }
+pub const PIXEL:u32 = 0
+pub const VERTEX:u32 = 1
+pub const COMPUTE:u32 = 5
+const NO_MEMORY:u32 = 0x8007000E
+
+priv fn word(b:[u8],i:u64) -> u32 { b[i].to_u32()|(b[i+1].to_u32()<<8)|(b[i+2].to_u32()<<16)|(b[i+3].to_u32()<<24) }
+/// Look into the container that fxc and dxc write, before the driver has to. It
+/// refuses what is cut short, padded, not signed, or no shader at all.
+pub fn inspect(code:[u8]) -> Result<ShaderKind,str> {
+    let n = code.len()
+    if n < 32 || word(code,0) != 0x43425844 { return .Err("not a compiled shader") }
+    if word(code,24).to_u64() != n { return .Err("shader is not as long as it says") }
+    let signed = false
+    for i in 4u64..20 { if code[i] != 0 { signed = true } }
+    if !signed { return .Err("shader is not signed") }
+    let parts = word(code,28).to_u64()
+    if parts > 64 || 32+parts*4 > n { return .Err("shader has a broken table") }
+    let found:Option<ShaderKind> = .None
+    for i in 0..parts {
+        let at = word(code,32+i*4).to_u64()
+        if at%4 != 0 || at < 32+parts*4 || at+8 > n { return .Err("shader has a broken table") }
+        let size = word(code,at+4).to_u64()
+        if at+8+size > n { return .Err("shader has a broken part") }
+        let name = word(code,at)
+        // SHDR, SHEX and DXIL. Each begins with its stage and model.
+        if name != 0x52444853 && name != 0x58454853 && name != 0x4C495844 { continue }
+        if size < 8 || found is .Some(_) { return .Err("shader has a broken part") }
+        let v = word(code,at+8)
+        found = .Some(.{stage:v>>16,model:v&255})
+    }
+    match found { .Some(k) => .Ok(k), .None => .Err("container without a shader") }
+}
+priv struct Wire { name:str, index:u32, special:u32, register:u32 }
+/// What a stage hands on (OSGN, OSG1) or takes (ISGN, ISG1). Empty when the
+/// container has no such part, or one that is not sound.
+priv fn wires(code:[u8],old:u32,new:u32) -> Vec<Wire> {
+    let list:Vec<Wire> = []
+    for i in 0..word(code,28).to_u64() {
+        let at = word(code,32+i*4).to_u64()
+        let name = word(code,at)
+        if name != old && name != new { continue }
+        let b = code[at+8..at+8+word(code,at+4).to_u64()]
+        // The newer kind has the stream in front of each row and its precision behind.
+        let (step,skip):(u64,u64) = if name == new { (32,4) } else { (24,0) }
+        if b.len() < 8 { return [] }
+        let n = word(b,0).to_u64()
+        if n > 64 || 8+n*step > b.len() { return [] }
+        for k in 0..n {
+            let row = 8+k*step+skip
+            let from = word(b,row).to_u64()
+            if from >= b.len() { return [] }
+            list.push(.{name:std.text.from_utf8_lossy(b[from..b.find_byte(from,b.len(),0)]),index:word(b,row+4),special:word(b,row+8),register:word(b,row+16)})
+        }
+    }
+    move list
+}
+/// Windows only says "wrong argument" when two stages do not meet. This finds
+/// the first thing that the pixel shader misses, or nothing.
+priv fn gap_between(vertex:[u8],pixel:[u8]) -> str {
+    let given = wires(vertex,0x4E47534F,0x3147534F)
+    for w in wires(pixel,0x4E475349,0x31475349) {
+        // Beyond the position, the device makes special values by itself.
+        if w.special > 1 { continue }
+        let found = false
+        for g in given { if g.name == w.name && g.index == w.index { found = true; if g.register != w.register { return ": the pixel shader takes ${w.name}${w.index} from register ${w.register}, the vertex shader writes it to ${g.register}" } } }
+        if !found { return ": the vertex shader does not write ${w.name}${w.index}" }
+    }
+    ""
+}
+priv fn fits(d:Device,code:[u8],stage:u32,name:str) -> Result<bool,Fault> {
+    match inspect(code) {
+        .Err(e) => misuse("$name: $e"),
+        .Ok(k) => if k.stage != stage { misuse("$name: shader of another stage") } else if k.model >= 0x60 && k.model > d.model { .Err(.{call:"$name: shader model ${k.model>>4}.${k.model&15} is newer than the device",code:0x887A0004}) } else { .Ok(true) }
+    }
+}
+
+priv fn read_count(b:Binds) -> u64 { let n = 0u64; while n < 4 && b.reads[n] != 0 { n += 1 }; n }
+/// Whether the shapes are ones that Direct3D has.
+priv fn sound(b:Binds) -> Result<bool,Fault> {
+    if b.constants > 65536 { return misuse("b0 holds up to 65536 bytes") }
+    for i in 0u64..4 { if b.reads[i]%4 != 0 || b.reads[i] > 2048 { return misuse("an element of t$i has 4 to 2048 bytes, in fours") }; if i > 0 && b.reads[i] != 0 && b.reads[i-1] == 0 { return misuse("buffers to read start at t0 without a gap") } }
+    if b.writes%4 != 0 || b.writes > 2048 { return misuse("an element of u0 has 4 to 2048 bytes, in fours") }
+    .Ok(true)
+}
+
+/// The rows of the root signature: b0, then t0 and on, then u0.
+priv fn root_rows(b:Binds) -> Vec<RootRow> {
+    let seen = match b.seen { .All => 0u32, .Vertex => 1, .Pixel => 5 }
+    let rows:Vec<RootRow> = []
+    if b.constants != 0 { rows.push(.{kind:2,register:0,seen:seen}) }
+    for i in 0..read_count(b) { rows.push(.{kind:3,register:i.to_u32(),seen:seen}) }
+    if b.writes != 0 { rows.push(.{kind:4,register:0,seen:seen}) }
+    rows
+}
+/// Stages that never read get told so. Compute has no such flags.
+priv fn root_flags(b:Binds,compute:bool) -> u32 { if compute { 0 } else { 0x1C|(match b.seen { .All => 0u32, .Vertex => 0x20, .Pixel => 0x2 }) } }
+priv fn blob_text(blob:u64) -> str needs { Direct, Pipes } {
+    if blob == 0 { return "" }
+    let n = std.num.min<u64>(Pipes.blob_size(blob),1024)
+    let letters = Vec.filled<u8>(n,0)
+    if n > 0 { Direct.get(Pipes.blob_at(blob),mut letters) }
+    while n > 0 && letters[n-1] <= 32 { n -= 1 }
+    ": ${std.text.from_utf8_lossy(letters.view_of()[0..n])}"
+}
+priv fn make_root(mut d:Device,b:Binds,compute:bool) -> Result<u64,Fault> needs { Direct, Pipes } {
+    let rows = root_rows(b)
+    let room = 0u64
+    if rows.len() > 0 {
+        room = Direct.take(rows.len()*32)
+        if room == 0 { return .Err(.{call:"room for a root signature",code:NO_MEMORY}) }
+        Pipes.copy(room,rows)
+    }
+    let blob = [0u64;1]
+    let why = [0u64;1]
+    let code = Pipes.serialize(.{count:rows.len().to_u32(),rows:room,flags:root_flags(b,compute)},mut blob,mut why)
+    if room != 0 { Direct.give(room) }
+    let said = if failed(code) { blob_text(why[0]) } else { "" }
+    let_go(why[0])
+    if failed(code) { let_go(blob[0]); return .Err(.{call:"D3D12SerializeRootSignature$said",code:code}) }
+    let out = [0u64;1]
+    let code = Pipes.make_root(d.handle,Pipes.blob_at(blob[0]),Pipes.blob_size(blob[0]),id_root(),mut out)
+    let_go(blob[0])
+    check(mut d,"CreateRootSignature",code)?
+    .Ok(out[0])
+}
+priv fn draw_desc(root:u64,vertex:Code,pixel:Code,w:DrawWish) -> DrawDesc {
+    let deep = w.depth == .Reverse
+    .{root:root,vertex:vertex,pixel:pixel,targets:[w.format,0,0,0,0,0,0,0],depth:if deep { .{on:1,write:1,compare:5} } else { .{} },depth_format:if deep { DEPTH32 } else { 0 }}
+}
+priv fn ready(d:Device) -> Result<bool,Fault> { if d.lost { over(d,"pipeline") } else if d.handle == 0 { misuse("pipeline without a device") } else { .Ok(true) } }
+
+/// Make a pipeline that draws triangles from both sides, opaque, into one color
+/// target, without an input layout. The shaders come compiled, by fxc or dxc.
+/// They are copied, so their bytes may go. This takes long: do it while loading.
+pub fn draw_pipeline(mut d:Device,vertex:[u8],pixel:[u8],w:DrawWish) -> Result<Pipeline,Fault> needs { Direct, Pipes } {
+    ready(d)?
+    sound(w.binds)?
+    if w.binds.writes != 0 { return misuse("only compute writes to u0") }
+    if w.format != BGRA8 && w.format != RGBA8 { return misuse("draw_pipeline draws to BGRA8 or RGBA8") }
+    if w.indexed && w.binds.reads[1] != 4 { return misuse("an indexed pipeline reads 4 bytes for each corner from t1") }
+    fits(d,vertex,VERTEX,"vertex shader")?
+    fits(d,pixel,PIXEL,"pixel shader")?
+    let root = make_root(mut d,w.binds,false)?
+    // Both shaders in one block. malloc aligns to 16, and so is the second one.
+    let second = (vertex.len()+15)/16*16
+    let room = Direct.take(second+pixel.len())
+    if room == 0 { let_go(root); return .Err(.{call:"room for shaders",code:NO_MEMORY}) }
+    Direct.put(room,vertex)
+    Direct.put(room+second,pixel)
+    let out = [0u64;1]
+    let code = Pipes.make_draw(d.handle,draw_desc(root,.{at:room,size:vertex.len()},.{at:room+second,size:pixel.len()},w),id_pipeline(),mut out)
+    Direct.give(room)
+    finish_pipeline(mut d,"CreateGraphicsPipelineState${if code == MISUSED { gap_between(vertex,pixel) } else { "" }}",code,root,out[0],w,false)
+}
+/// Make a pipeline that computes. Everything it binds is seen by the one stage.
+pub fn compute_pipeline(mut d:Device,code:[u8],binds:Binds) -> Result<Pipeline,Fault> needs { Direct, Pipes } {
+    ready(d)?
+    sound(binds)?
+    if binds.seen != .All { return misuse("compute has one stage, so leave `seen` alone") }
+    fits(d,code,COMPUTE,"compute shader")?
+    let root = make_root(mut d,binds,true)?
+    let room = Direct.take(code.len())
+    if room == 0 { let_go(root); return .Err(.{call:"room for shaders",code:NO_MEMORY}) }
+    Direct.put(room,code)
+    let out = [0u64;1]
+    let answer = Pipes.make_compute(d.handle,.{root:root,code:.{at:room,size:code.len()}},id_pipeline(),mut out)
+    Direct.give(room)
+    finish_pipeline(mut d,"CreateComputePipelineState",answer,root,out[0],.{binds:binds,format:0},true)
+}
+priv fn finish_pipeline(mut d:Device,call:str,code:u32,root:u64,state:u64,w:DrawWish,compute:bool) -> Result<Pipeline,Fault> needs { Direct } {
+    match check(mut d,call,code) { .Err(e) => { let_go(root); return .Err(move e) }, .Ok(_) => {} }
+    let tag = enroll(mut d,.{object:state})
+    .Ok(.{tag:tag,root:root,state:state,wish:w,compute:compute})
+}
+/// Give a pipeline up. It goes once the device is done with what was recorded.
+pub fn drop_pipeline(mut d:Device,move p:Pipeline) -> Result<bool,Fault> {
+    if !knows(d,p.tag) { return stranger("pipeline") }
+    forget(mut d,p.tag)
+    retire(mut d,p.state,0,0)
+    retire(mut d,p.root,0,0)
+    .Ok(true)
+}
+
+/// Bytes that a shader sees: a part of a buffer or of memory lent for this
+/// frame. While it exists the buffer can be neither changed nor dropped.
+pub enum Part { Of { buffer:view Buffer, at:u64, size:u64 }, Lent { span:view Span } }
+pub fn all_of(b:Buffer) -> Part { .Of {buffer:b,at:0,size:b.size} }
+pub fn part_of(b:Buffer,at:u64,size:u64) -> Part { .Of {buffer:b,at:at,size:size} }
+pub fn lent(s:Span) -> Part { .Lent {span:s} }
+
+/// How the address of an element must be aligned: as its size is, 16 at most.
+priv fn align_of(stride:u64) -> u64 { let a = 4u64; while a < 16 && stride%(a*2) == 0 { a *= 2 }; a }
+/// The address of a part, once everything about it fits. `states` are those
+/// that allow the use, and one of them is enough unless it asks for more.
+priv fn place(d:Device,p:Part,name:str,align:u64,states:u32) -> Result<(u64,u64),Fault> {
+    let (address,size) = match p {
+        .Of {buffer,at,size} => {
+            if !knows(d,buffer.tag) { return misuse("$name is a buffer of another device, or one that was dropped") }
+            if size == 0 || !within(at,size,buffer.size) { return misuse("$name lies outside of its buffer") }
+            if state_in(d,buffer.tag.place)&states != states { return misuse("$name is in the wrong state, see change_buffer") }
+            if states == WRITE && !buffer.writable { return misuse("$name is a buffer that was not made writable") }
+            (buffer.address+at,size)
+        }
+        .Lent {span} => {
+            if states == WRITE { return misuse("$name is memory that shaders only read") }
+            if !lives(d,span) { return misuse("$name was lent for another frame or by another device") }
+            (span.address,span.size)
+        }
+    }
+    if address == 0 || address%align != 0 { return misuse("$name is not aligned to $align bytes") }
+    .Ok((address,size))
+}
+priv struct Bound { constants:u64 = 0, reads:[u64;4] = [0,0,0,0], writes:u64 = 0, indices:u64 = 0 }
+/// Check everything a call binds, before any of it is recorded.
+priv fn gather(d:Device,p:Pipeline,compute:bool,constants:Option<Part>,reads:[Part],write:Option<Part>) -> Result<Bound,Fault> {
+    if d.lost { return over(d,"pipeline") }
+    if !d.recording { return misuse("draw or dispatch outside of a frame") }
+    if !knows(d,p.tag) { return stranger("pipeline") }
+    if p.compute != compute { return misuse("draw takes a drawing pipeline and dispatch a computing one") }
+    let b = p.wish.binds
+    if (constants is .Some(_)) != (b.constants != 0) || reads.len() != read_count(b) || (write is .Some(_)) != (b.writes != 0) { return misuse("bind exactly what the pipeline asks for") }
+    let out = Bound {}
+    if constants is .Some(c) {
+        let (address,size) = place(d,c,"b0",256,1)?
+        // The device loads constants in blocks of 256.
+        if size < b.constants || size%256 != 0 { return misuse("b0 is shorter than the constants or no multiple of 256") }
+        out.constants = address
+    }
+    for i in 0..reads.len() {
+        let (address,size) = place(d,reads[i],"t$i",align_of(b.reads[i]),READ)?
+        if size%b.reads[i] != 0 { return misuse("t$i ends within an element") }
+        out.reads[i] = address
+        if i == 1 { out.indices = size/4 }
+    }
+    if write is .Some(w) {
+        let (address,size) = place(d,w,"u0",align_of(b.writes),WRITE)?
+        if size%b.writes != 0 { return misuse("u0 ends within an element") }
+        out.writes = address
+    }
+    .Ok(out)
+}
+/// Set all there is to set. No call relies on what the one before it has left.
+priv fn bind(mut d:Device,p:Pipeline,b:Bound) needs { Direct, Pipes } {
+    settle(mut d)
+    let c = p.compute
+    Pipes.use_root(d.list,c,p.root)
+    Pipes.use_state(d.list,p.state)
+    let slot = 0u32
+    if b.constants != 0 { Pipes.use_constants(d.list,c,slot,b.constants); slot += 1 }
+    for a in b.reads { if a != 0 { Pipes.use_read(d.list,c,slot,a); slot += 1 } }
+    if b.writes != 0 { Pipes.use_write(d.list,c,slot,b.writes) }
+}
+
+/// Draw into this image from now on, over its whole size, with pipelines like
+/// `p`. Unlike `aim` it checks that formats and depth fit, and changes states.
+pub fn aim_at(mut d:Device,p:Pipeline,mut color:Image) -> Result<bool,Fault> needs { Direct } {
+    aims(d,p,color)?
+    if p.wish.depth != .Off { return misuse("this pipeline needs a depth image, see aim_deep") }
+    if !change(mut d,mut color,TARGET_STATE) { return misuse("aim_at") }
+    if aim(mut d,[color.target],0,color.wide,color.tall) { .Ok(true) } else { misuse("aim_at") }
+}
+/// The same with a depth image of the same size. Clear it to 0 first.
+pub fn aim_deep(mut d:Device,p:Pipeline,mut color:Image,mut depth:Image) -> Result<bool,Fault> needs { Direct } {
+    aims(d,p,color)?
+    if p.wish.depth == .Off { return misuse("this pipeline knows no depth, see aim_at") }
+    if !knows(d,depth.tag) { return stranger("depth image") }
+    if depth.depth == 0 || depth.format != DEPTH32 || depth.wide != color.wide || depth.tall != color.tall { return misuse("depth image of another kind or size") }
+    if !change(mut d,mut color,TARGET_STATE) || !change(mut d,mut depth,DEPTH_WRITE) { return misuse("aim_deep") }
+    if aim(mut d,[color.target],depth.depth,color.wide,color.tall) { .Ok(true) } else { misuse("aim_deep") }
+}
+priv fn aims(d:Device,p:Pipeline,color:Image) -> Result<bool,Fault> {
+    if d.lost { return over(d,"aim") }
+    if !d.recording { return misuse("aim outside of a frame") }
+    if !knows(d,p.tag) { return stranger("pipeline") }
+    if !knows(d,color.tag) { return stranger("target") }
+    if p.compute { return misuse("aim with a pipeline that does not draw") }
+    if color.target == 0 || color.format != p.wish.format { return misuse("target of another format than the pipeline") }
+    .Ok(true)
+}
+
+/// Whether what `aim` has set is still there, in the state for drawing, and what
+/// the pipeline draws to.
+priv fn on_target(d:Device,p:Pipeline) -> bool {
+    if d.aimed.len() != 1 || !knows(d,d.aimed[0]) { return false }
+    let at = d.aimed[0].place
+    if state_in(d,at) != TARGET_STATE || d.known[at].format != p.wish.format { return false }
+    p.wish.depth == .Off || (knows(d,d.aimed_depth) && state_in(d,d.aimed_depth.place) == DEPTH_WRITE)
+}
+
+/// Draw triangles, `corners` for each of `copies`. The vertex shader makes them
+/// from SV_VertexID and SV_InstanceID. Aim first, in the same frame, and leave
+/// the images in the state for drawing.
+pub fn draw(mut d:Device,p:Pipeline,constants:Option<Part>,reads:[Part],corners:u64,copies:u64) -> Result<bool,Fault> needs { Direct, Pipes } {
+    let b = gather(d,p,false,constants,reads,.None)?
+    if corners == 0 || corners%3 != 0 || corners > 4294967295 || copies == 0 || copies > 4294967295 { return misuse("draw takes whole triangles") }
+    if p.wish.indexed && corners > b.indices { return misuse("draw goes past the indices in t1") }
+    if !on_target(d,p) { return misuse("draw without a target that fits, see aim_at") }
+    bind(mut d,p,b)
+    // A list of triangles. The pipeline has its own number for triangles, 3.
+    Pipes.shape(d.list,4)
+    Pipes.draw(d.list,corners.to_u32(),copies.to_u32())
+    .Ok(true)
+}
+/// Run a compute shader for x * y * z groups. When a later call uses what this
+/// one wrote, put `order` or `change_buffer` between them.
+pub fn dispatch(mut d:Device,p:Pipeline,constants:Option<Part>,reads:[Part],write:Option<Part>,x:u64,y:u64,z:u64) -> Result<bool,Fault> needs { Direct, Pipes } {
+    let b = gather(d,p,true,constants,reads,write)?
+    for n in [x,y,z] { if n == 0 || n > 65535 { return misuse("dispatch takes 1 to 65535 groups each way") } }
+    bind(mut d,p,b)
+    Pipes.dispatch(d.list,x.to_u32(),y.to_u32(),z.to_u32())
+    .Ok(true)
+}
