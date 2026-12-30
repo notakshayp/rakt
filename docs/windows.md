@@ -2,13 +2,21 @@
 
 [Player guide](../games/signal/windows/README.md) · [Release builder](../bench/windows_release.blood) · [Checks](../bench/windows.blood) · [Coast scene](windows-scene.md)
 
-[Last Light](last-light.md) builds and runs as a native Windows x64 game. It uses Direct3D 12, Win32 and WinMM through Blood bindings, without C or C++ code. The [root command](#the-root-command) plays it from a checkout. The other games have no Windows window yet.
+Rakt runs natively on Windows x64. Blood bindings provide windows, input, sound and Direct3D 12. Build Blood once to run the examples below.
+
+| Goal | Start here |
+| --- | --- |
+| Play from a checkout | [`rakt play`](#the-root-command) opens Last Light on Direct3D 12. [`rakt play NAME`](#play-the-cpu-games) opens the CPU games |
+| Step through a recording | [`rakt watch`](#replay-and-capture) |
+| Follow an agent and take over | [`rakt mcp --visible`](#let-an-agent-play-in-a-window) |
+| Build the CPU games or a viewer as programs | [`arcade`, `lookout_game` and `viewer`](#build-the-cpu-games-as-programs) |
+| Package Last Light for another PC | [`blood run rakt.windows`](#build-and-play-last-light) |
 
 ## What you need
 
-**To play:** Windows 10 or 11 x64, a processor with AVX2, a Direct3D 12 adapter with Shader Model 5.1 and the [Microsoft Visual C++ x64 runtime](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+The players require Windows 10 or 11 x64, a processor with AVX2 and the [Microsoft Visual C++ x64 runtime](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist). Last Light and the `d3d12` check also need a Direct3D 12 adapter with Shader Model 5.1. The [host record](platforms.md#windows-x64--2026-12-30) covers Windows 11.
 
-**To build,** also install:
+Building from source also requires these tools.
 
 - Git for Windows.
 - LLVM with `clang.exe` 16 or newer and `lld-link.exe`. The recorded build used [LLVM 21.1.8](https://github.com/llvm/llvm-project/releases/tag/llvmorg-21.1.8). SHA-256 of `LLVM-21.1.8-win64.exe`: `7a5386c26497db1691f320121e5b113364dd0274b98e55f15f4dbc00c0450113`.
@@ -51,7 +59,7 @@ The [0.0.19 release](https://github.com/anomalyco/blood/releases/tag/v0.0.19) ha
    .\blood.exe build --std-store .\std-store
    ```
 
-4. Put it on `PATH`. Repeat this step in each new window.
+4. Put it on `PATH`. Repeat this step in each new window before you build.
 
    ```powershell
    $env:BLOOD_STD_STORE = 'C:\src\blood\std-store'
@@ -61,13 +69,148 @@ The [0.0.19 release](https://github.com/anomalyco/blood/releases/tag/v0.0.19) ha
 
 Expect `blood 0.0.19` with store vintage `#c0ae8ad1`. The first hash identifies the compiler build and can differ.
 
-## Build and play Last Light
+## The root command
 
 ```powershell
 git clone https://github.com/notakshayp/rakt.git C:\src\rakt
 cd C:\src\rakt
 blood check
 blood test
+blood build -o rakt.exe
+.\rakt.exe doctor --json
+.\rakt.exe d3d12 --json
+.\rakt.exe play
+```
+
+`doctor` should report `"gpu":"d3d12_device_available"`. `d3d12` should print `"ok":true`. `play` then opens Last Light with the [controls below](#controls).
+
+Start `rakt.exe` from the root of the checkout. It reads the shader, the scenarios and the recordings there and writes to `out`.
+
+| Command | What it does |
+| --- | --- |
+| `doctor --json` | Reports `d3d12_device_available`, `d3d12_software_only` or `no_d3d12_device` without opening a window |
+| `d3d12 --json` | Compiles a small shader, draws a triangle three times off screen and reads it back. The counterpart of `metal --json` |
+| `play [signal]` | Compiles [signal.hlsl](../games/signal/signal.hlsl) from the checkout and plays Last Light. Takes no options |
+| `play NAME` | Opens `ember`, `gate`, `broken`, `bell` or `silent`, drawn by the CPU |
+| `watch [FILE]` | Verifies a recording and opens it paused. The default is `fixtures/ember.rkt` |
+| `mcp --project ROOT --visible` | Serves an agent over standard input and output and shows its game in a window |
+
+`play NAME` and `watch` accept `--cpu`, which changes nothing here because the CPU always draws them. With `--smoke` they run without sound, present 60 pictures, resize the window twice and end by themselves.
+
+These windows return 0 on success, 2 for wrong arguments, 3 when a capture cannot be written and 4 when the window fails. `watch` returns 1 for a recording that does not verify. `d3d12` and Last Light report a failure as JSON with `"ok":false` and return 1.
+
+Replays, captures, audio export and `mcp --project .` work without a window, as on Linux. `blood build rakt.headless -o out\rakt-headless.exe` builds only those commands and leaves out Direct3D, the window and sound. Keep every executable except `rakt.exe` under `out`, or `policy` refuses it.
+
+The root has a [workspace](../workspace.blood) because `rakt.main` uses four of the [packages below](#packages-for-your-own-game). `blood check` and `blood test` cover all of them, on every system.
+
+## Play the CPU games
+
+```powershell
+.\rakt.exe play ember
+.\rakt.exe play bell
+```
+
+| Name | What to do |
+| --- | --- |
+| `ember` | Press **Space**, then collect five lights before the rain wins |
+| `gate` | Walk right onto the plate. The gate opens |
+| `broken` | The same yard with a gate that stays shut, for debugging |
+| `bell` | The Fourth Bell. Walk to the bell, ring it and enter the shelter |
+| `silent` | The same courtyard with a gate that does not hear the bell |
+
+| Key | Action |
+| --- | --- |
+| **WASD** or arrows | Move. In the courtyard W and S walk, A and D turn |
+| **Space** | Start Ember or ring the bell |
+| **P** · **N** | Pause or resume · advance one tick and pause |
+| **R** | Start again |
+| **B** | Pin a note to this moment. **Enter** keeps it, **Esc** cancels |
+| **C** | Save the recording so far and a picture |
+| **H** | In the courtyard, switch between 320 × 180 and 640 × 360 |
+| **F** | In the courtyard, take a still through the lens. Press **F** again to return |
+| **Esc** or **Q** | Quit |
+
+These games use the keyboard only. Switching to another window, minimizing or holding the title bar pauses the game and releases every key. Press **P** to go on. A run ends after 3,600 ticks, one minute of play.
+
+## Replay and capture
+
+```powershell
+.\rakt.exe watch fixtures/ember.rkt
+```
+
+Press **Space** or **P** to play, **Left** and **Right** to move one tick and **R** to return to the start. **T** takes over at the current tick. Then **P** starts your own branch. The recording that you opened stays unchanged.
+
+**C** saves the inputs through the current tick in `out/live.rkt` and the picture without the status strip in `out/live.png`. It needs at least one tick. If you are watching one of those two files, the pair goes to a new folder such as `out/watch-0` instead. Use these commands to verify and reopen a capture.
+
+```powershell
+.\rakt.exe replay out/live.rkt --verify
+.\rakt.exe watch out/live.rkt
+```
+
+You can also export recordings without opening a window.
+
+```powershell
+.\rakt.exe replay fixtures/ember.rkt --verify
+.\rakt.exe capture fixtures/ember.rkt 65
+.\rakt.exe audio fixtures/ember.rkt
+(Get-FileHash out/ember-65.png).Hash -eq (Get-FileHash docs/evidence/ember-65.png).Hash
+```
+
+Expect `"verified_ticks":145` and, at the end, `True`. The sound is in `out/ember.wav`.
+
+## Let an agent play in a window
+
+Give your MCP client the full path of the executable and of the checkout. Leave out `--visible` for the same server without a window.
+
+```json
+{"mcpServers":{"rakt":{"command":"C:\\src\\rakt\\rakt.exe","args":["mcp","--project","C:\\src\\rakt","--visible"]}}}
+```
+
+The window waits for `session_start`. The agent then plays any of the five CPU games. **T** takes control from the agent and pauses, **P** resumes, **N** advances one tick and **T** gives control back. **B** also takes control and pins a note that the agent can read and answer. [Agent controls](agent.md#watch-the-mcp-session) has the tools and the rules for both sides.
+
+To try it without a client, send the seven recorded requests and the initialization notification. PowerShell has no `<`, so `cmd` redirects the files.
+
+```powershell
+New-Item -ItemType Directory -Force out | Out-Null
+cmd /c '.\rakt.exe mcp --project . --visible < fixtures\visible.jsonl > out\replies.jsonl'
+$last = Get-Content out\replies.jsonl | Select-Object -Last 1 | ConvertFrom-Json
+[IO.File]::WriteAllBytes("$PWD\out\mcp.png", [Convert]::FromBase64String($last.result.content[0].data))
+(Get-FileHash out\mcp.png).Hash -eq (Get-FileHash docs\evidence\gate-40.png).Hash
+```
+
+The window closes when the input ends. The last reply shows the open gate at tick 40, so the comparison should print `True`.
+
+- The session lasts as long as the client keeps standard input open. Closing the window, **Esc** and **Q** end it too.
+- Standard output carries only MCP replies. Use a pipe or a file. A socket is refused with exit code 4 before a window opens.
+- Losing the focus does not pause a game that the agent controls. While you drag the window or hold its menu open, replies wait.
+
+## Build the CPU games as programs
+
+Three entries build a single game or a viewer without the commands above. Keep them under `out`.
+
+```powershell
+New-Item -ItemType Directory -Force out\players | Out-Null
+blood build rakt.arcade -o out\players\arcade.exe
+blood build rakt.lookout_game -o out\players\lookout_game.exe
+blood build rakt.viewer -o out\players\viewer.exe
+Copy-Item fixtures\ember.rkt out\players\demo.rkt
+.\out\players\viewer.exe
+```
+
+| Program | Contents | Files it needs |
+| --- | --- | --- |
+| `arcade.exe` | Ember | None |
+| `lookout_game.exe` | The Fourth Bell | None |
+| `viewer.exe` | One recording, opened paused | `demo.rkt` in the same folder |
+
+They start from any folder and never write captures, so **C** does nothing. They contain no Direct3D, shader compiler or agent server. `viewer.exe` accepts any recording under the name `demo.rkt`. It ends without a message, with 2 when the file is missing or malformed and with 1 when it does not verify. On another PC all three need the Visual C++ runtime named above. They are unsigned.
+
+## Build and play Last Light
+
+`rakt play` needs the checkout. This builds the separate player, `LastLight.exe`, which runs without it. Clone the repository first, as [above](#the-root-command).
+
+```powershell
+cd C:\src\rakt
 blood run rakt.windows
 if ($LASTEXITCODE -ne 0) { throw 'The Windows build failed.' }
 $release = Get-Content out\windows\latest.json -Raw | ConvertFrom-Json
@@ -77,6 +220,8 @@ $release = Get-Content out\windows\latest.json -Raw | ConvertFrom-Json
 `rakt.windows` builds the **working tree**, including uncommitted edits. Each run uses a new folder under `out/windows` and prints the paths of the player, the ZIP and the receipt.
 
 ### Controls
+
+`rakt play` and `LastLight.exe` run [the same game code](../games/signal/desktop) and share these controls.
 
 | Action | Keyboard or mouse | XInput controller |
 | --- | --- | --- |
@@ -92,6 +237,8 @@ $release = Get-Content out\windows\latest.json -Raw | ConvertFrom-Json
 The title bar shows the distance. Losing focus, minimizing or opening a window menu pauses the boat and the sound and releases every held control. Without a sound device the game stays silent. If the graphics device is lost during play, the game opens a new one once and continues from the same tick.
 
 ### Options
+
+These belong to `LastLight.exe`. `rakt play signal` takes none.
 
 | Option | Effect |
 | --- | --- |
@@ -121,7 +268,7 @@ The left column shows the repository's [Metal references](last-light.md#one-cour
 
 ## What ships
 
-`LastLight-win-x64.zip` holds one folder with exactly these files:
+`LastLight-win-x64.zip` contains one folder with the files listed below.
 
 | File | Purpose |
 | --- | --- |
@@ -160,7 +307,9 @@ blood run rakt.bench -- --windows    # adds the release and hardware checks
 
 The second command opens windows and takes the focus. Leave the desktop alone, run nothing else on the graphics card and do one hardware run at a time. Sound checks send silence. The [benchmark guide](benchmarks.md#windows-desktop) explains how to read the reports.
 
-To check one part, build it in the folder that `rakt.windows` printed:
+For a quick look at one window, use `.\rakt.exe play bell --smoke` or `.\rakt.exe watch fixtures/ember.rkt --smoke`. Each ends by itself after a line such as `Presented 60 frames, tick 50, focus true`. The tick depends on speed.
+
+To check one package, build it in the folder that `rakt.windows` printed.
 
 ```powershell
 cd (Split-Path $release.receipt)
@@ -173,43 +322,27 @@ blood build wincheck.main --release -o wincheck.exe
 
 `d3d12.exe` ends with `PASS` when every byte matches. `wincheck.exe` prints a JSON report and saves its pictures in `evidence\scene`.
 
-## The root command
-
-```powershell
-cd C:\src\rakt
-blood build -o rakt.exe
-.\rakt.exe doctor --json
-.\rakt.exe d3d12 --json
-.\rakt.exe play
-```
-
-| Command | What it does |
-| --- | --- |
-| `doctor --json` | Names the graphics status: `d3d12_device_available`, `d3d12_software_only` or `no_d3d12_device`. Opens no window |
-| `d3d12 --json` | Compiles a small shader, draws a triangle three times off screen and reads it back. The counterpart of `metal --json` |
-| `play [signal]` | Compiles [signal.hlsl](../games/signal/signal.hlsl) from the checkout and plays Last Light. Takes no options |
-
-Both `d3d12` and `play` report a failure as JSON with `"ok":false`. Unlike the player, the root command contains the shader compiler and needs the checkout. Both run [the same game code](../games/signal/desktop).
-
-Replays, captures, audio export and `mcp --project .` work as on Linux. `blood build rakt.headless -o rakt.exe` leaves out Direct3D, the window and sound. Keep any other executable under `out`, or `policy` refuses it.
-
-The root has a [workspace](../workspace.blood) because `rakt.main` uses four of the packages above. `blood check` and `blood test` cover all of them, on every system.
-
 ## What works elsewhere only
 
-These need macOS:
+The following features use macOS.
 
-- `rakt play NAME`, `rakt watch`, `rakt metal` and `rakt mcp --project ROOT --visible`. On Windows they exit 2 and say so.
-- `rakt.signal_game`, which is the Mac app. Its Windows counterpart is the player.
+- `rakt metal`. It exits 2 and names `d3d12 --json`, its counterpart.
+- The GPU courtyard. `play bell`, `play silent` and `watch` draw on the CPU here, so **M** and **V** do nothing.
+- `rakt.signal_game`, which is the Mac app. It exits 2. Its Windows counterpart is `LastLight.exe`.
 - `rakt.bench` with `--metal`, `--desktop`, `--depot`, `--sustain` or `--sustain-desktop`. Windows refuses these options.
 - The app bundles in the [verification journal](status.md) and [Last Light](last-light.md#reproduce).
+
+[Crash capture from a fatal signal](crash-window.md#capture-a-gate-worker-segmentation-signal) needs Linux or macOS. The suite skips that check on Windows.
 
 ## Limits
 
 - Hardware runs so far used one Windows 11 PC with two AMD adapters. NVIDIA, Intel and Windows 10 are untested.
-- The debug layer was not installed there, so Windows validated no Direct3D 12 call. Install the optional Windows feature **Graphics Tools** to include it. The suite reports it as skipped otherwise.
+- The Direct3D 12 debug layer was unavailable on the test machine. Install the optional Windows feature **Graphics Tools** to include it. The suite reports it as skipped otherwise.
+- The CPU games ran in short automated window checks. The [host record](platforms.md#windows-x64--2026-12-30) describes their coverage.
+- Last Light has no recording, `watch` or interactive MCP session. `signal_inspect` replays its fixed course.
+- Visible MCP was driven by a test client. No third-party MCP client has been checked.
 - No controller was connected. The suite always skips the sticks and buttons, which need a person.
-- Automated sound runs are silent. They check that the device took and played the samples, not what a speaker sounds like.
+- The benchmark sends silent samples to check device playback. It does not assess speaker quality.
 - The device-loss check removes the device of its own process. A driver reset or an unplugged card was not tried.
 - Pictures are compared with the Metal references within [fixed tolerances](../bench/windows_images.blood). They are not identical.
 - `--bench` waits for the GPU after each frame and presents nothing. It does not measure the frame rate on screen.

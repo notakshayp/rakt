@@ -11,7 +11,7 @@ Extract into an empty directory and add that directory to PATH. Keep std-store b
 | Compiler, native CLI | tested | blood new, test, build and run. Disposable assertion 3u64 == 4 failed with exit 1, corrected equality passed. |
 | Darwin ABI | runs | Direct getpid and pthread_main_np calls returned a positive PID and main thread status 1. |
 | Web | blocked | Minimal wasm32-unknown-unknown build failed at link with “could not start wasm-ld”. |
-| Windows x64, Last Light and headless CLI | tested | [Added 2026-12-30](#windows-x64--2026-12-30). The original games, the viewer and visible MCP have no Windows window. |
+| Windows x64, Last Light, CPU games and CLI | tested | [Added 2026-12-30](#windows-x64--2026-12-30). The table there gives the state of each part. |
 | Mobile, audio callback | planned | No verified consumer builds |
 
 Planned means untried. Blocked means an observed obstacle. Compiles means a successful build. Runs means observed execution. Tested means specific checks passed. Supported requires ongoing regression coverage. Blood has profile and bench, with no standalone source formatter listed by this release.
@@ -33,11 +33,18 @@ Blood 0.0.19 has no Windows archive. The compiler was built from the tagged sour
 | Window and keyboard, mouse | tested | Automated Win32 events |
 | Sound | tested | Silent samples through WinMM. Audible output was not recorded |
 | Headless CLI | tested | `rakt.headless` with replays, captures and MCP transcripts |
-| Root command | compiles | `rakt.main` with `doctor`, `d3d12` and `play signal`. See [the root command](windows.md#the-root-command) |
+| Root command | tested | `rakt.main` with `policy`, `doctor` and `d3d12`. The probe read back three triangles on the Radeon RX 9060 XT and left no device reference |
+| Replay and capture | tested | Three recordings verified. Three captured pictures equal the references byte for byte |
+| `play ember`, `gate`, `broken`, `bell`, `silent` | tested | CPU drawing. Each muted `--smoke` run presented 60 pictures and resized twice |
+| `watch` | tested | The same window check with the Ember, Gate and Fourth Bell recordings |
+| Keys, notes, takeover and captures in these windows | tested | Automated key events on a muted test build. Recording protection included alternate paths and hard links |
+| `mcp --visible` | tested | Gate through pipes and a file, takeover, notes and replies, minimize, restore, a stalled reader and exit on closed input |
+| `play signal` from the checkout | tested | The Direct3D 12 window switched to night and presented 21 of 21 frames. No device references remained after close |
+| `arcade`, `lookout_game`, `viewer` | tested | All three launched from a separate folder with spaces and non-ASCII characters. Their import tables exclude Direct3D, the shader compiler and process pipes |
 | Controller, Direct3D 12 debug layer | skipped | No controller connected and no debug layer installed |
 | Metal checks, app bundles | macOS only | They link AppKit and Metal |
 
-These are development runs on one PC. [Benchmarks](benchmarks.md) holds the measurements for a committed revision.
+These checks cover one Windows 11 PC. Windows 10, other graphics vendors and audible playback need separate validation. See the [Windows commands](windows.md#the-root-command) and the [benchmark procedure](benchmarks.md#windows-desktop).
 
 ## Native first light · 2026-12-23
 
@@ -47,7 +54,7 @@ The standalone application was launched outside the repository. Manual input col
 
 ## Courtyard
 
-The CPU reference path is portable. On Apple Silicon the courtyard also supports Metal. H changes the internal resolution of the active backend. M switches backends where available. MCP keeps a 320 × 180 frame for reproducible pixel queries. The macOS binding adds the NSSound `setVolume:` selector through `objc_msgSend`. The bell uses mono attenuation and one fixed shelter region. It has no stereo positioning or geometric audio ray tracing. The 1280 × 720 movie uses offline replay capture with the 24 kHz mono WAV. Live speaker output was not independently recorded.
+The CPU reference path is portable. On Apple Silicon the courtyard also supports Metal. H changes the internal resolution of the active backend. M switches backends where available. Windows draws the courtyard on the CPU only. MCP keeps a 320 × 180 frame for reproducible pixel queries. The macOS binding adds the NSSound `setVolume:` selector through `objc_msgSend`. The bell uses mono attenuation and one fixed shelter region. It has no stereo positioning or geometric audio ray tracing. The 1280 × 720 movie uses offline replay capture with the 24 kHz mono WAV. Live speaker output was not independently recorded.
 
 ## Apple Silicon Metal readback
 

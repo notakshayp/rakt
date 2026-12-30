@@ -12,7 +12,7 @@ Steer through the swells toward the red light. When the buoy comes within six me
 
 ## Try it
 
-Install [Anomaly Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) with its standard library and Xcode Command Line Tools on Apple Silicon. From a trusted checkout, run the following commands.
+On Apple Silicon, install [Anomaly Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) with its standard library and Xcode Command Line Tools. Then run the following commands.
 
 ```sh
 git clone https://github.com/notakshayp/rakt.git
@@ -20,6 +20,16 @@ cd rakt
 blood test
 blood build -o rakt
 ./rakt play
+```
+
+On Windows x64, follow the [Windows setup](windows.md#what-you-need) once. Then run these in PowerShell.
+
+```powershell
+git clone https://github.com/notakshayp/rakt.git C:\src\rakt
+cd C:\src\rakt
+blood test
+blood build -o rakt.exe
+.\rakt.exe play
 ```
 
 | Action | Controls |
@@ -30,7 +40,7 @@ blood build -o rakt
 | Confirm rescue when prompted in the title bar | **Space** |
 | Start again · quit | **R** · **Esc** |
 
-Last Light requires Metal. For a CPU scene, run `./rakt play bell --cpu`. On Linux x86-64 build with `blood build rakt.headless -o rakt` and use the headless commands below.
+Last Light needs Metal on a Mac or Direct3D 12 on Windows. For a CPU scene, run `./rakt play bell --cpu`, or `.\rakt.exe play bell` on Windows. On Linux x86-64 build with `blood build rakt.headless -o rakt` and use the headless commands below.
 
 ## What the engine renders
 
@@ -42,7 +52,7 @@ Both images use the same camera and wave phase at 6.5 seconds. Only the rescue f
 
 ![The near shoreline, pine branches and rock at the waterline](evidence/signal-shore.png)
 
-The coastline, sky and sea come from a [procedural Metal shader](../games/signal/signal.metal). Fine water detail fades with distance. The scene uses no imported texture sets. Skinned characters and refractive caustics remain open. [See the measurements and limits](last-light.md).
+The coastline, sky and sea come from a procedural shader, written for [Metal](../games/signal/signal.metal) and [Direct3D 12](../games/signal/signal.hlsl). Fine water detail fades with distance. The scene uses no imported texture sets. Skinned characters and refractive caustics remain open. [See the measurements and limits](last-light.md).
 
 ## Alpine Pass
 
@@ -52,7 +62,7 @@ Fly through 22,074 trees, 2,442 rocks and 256 terrain chunks. Press **L** to com
 
 **[See all benchmark results](benchmarks.md)** · [Play Alpine Pass](benchmarks.md#play-the-standalone-example) · [Compare the full-detail frame](evidence/alpine-full.png)
 
-Run `blood run rakt.bench` from the repository root for portable checks or `blood run rakt.bench -- --metal` for the full suite in a Mac desktop session. Both write `out/benchmarks/report.md` and `report.json`. GitHub Actions shows portable results in the run summary.
+Run `blood run rakt.bench` from the repository root for portable checks, `blood run rakt.bench -- --metal` for the full suite in a Mac desktop session or `blood run rakt.bench -- --windows` on a [Windows desktop](windows.md#check-it). All write `out/benchmarks/report.md` and `report.json`. GitHub Actions shows portable results in the run summary.
 
 ## Inspect a run
 
@@ -68,7 +78,7 @@ Call `signal_inspect` with `{}` to reproduce the [six checkpoints](evidence/sign
 | Feature | Try it | Evidence |
 | --- | --- | --- |
 | Wet stone, shadows, reflections and distance-based sound | `./rakt play bell` · W/S walk, A/D turn, Space rings the bell | [Courtyard walk with audio](https://github.com/notakshayp/rakt/raw/main/docs/evidence/metal.mp4) · [Live timing](platforms.md#courtyard-frame-pacing) |
-| CPU and Metal, detail and depth of field | In the courtyard press **M** for backend, **H** for detail, **F** for a still | [Lens comparison](evidence/lens.html) · [Five inspection views](regression-gallery.md) |
+| CPU and Metal, detail and depth of field | In the courtyard press **H** for detail, **F** for a still and, on a Mac, **M** for backend | [Lens comparison](evidence/lens.html) · [Five inspection views](regression-gallery.md) |
 | An independent game with its own mesh, camera and shader | [Check assets](metal-consumer.md#check-assets-before-opening-metal) · [Build Prism](metal-consumer.md) | [Orbit clip](https://github.com/notakshayp/rakt/raw/main/docs/evidence/orbit.mp4) · [GPU check](evidence/prism.json) |
 
 Every screenshot above comes from the engine. Open the [capture gallery](evidence/index.html) locally for video playback and comparisons.
