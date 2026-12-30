@@ -108,7 +108,25 @@ A probe that only appears to face a surface because of rounding can get a tiny p
 | 13 | 16,777,216 | 0.03993311% | 0.00001875% |
 | 13 | −16,777,216 | 0.06343200% | 0.00001085% |
 
-On validation-enabled llvmpipe, the 13-wide check changed from exit 1 to exit 0. Every origin still used 24 dispatches and 256 probe rows, with 5,015,340 buffer bytes for width 16 and 4,283,532 for width 13. Validation stderr was empty. The shared suite checks both widths against the same 0.05% light and stored-probe limits. The moving tunnel and door-opening house remain separate controls. Arbitrary offsets, physical GPU execution and live Metal timing remain open. [Issue #209](https://github.com/notakshayp/rakt/issues/209)
+On validation-enabled llvmpipe, the 13-wide check changed from exit 1 to exit 0. Every origin still used 24 dispatches and 256 probe rows, with 5,015,340 buffer bytes for width 16 and 4,283,532 for width 13. Validation stderr was empty. The shared suite checks both widths against the same 0.05% light and stored-probe limits.
+
+### Opening the door at a large origin
+
+In the same export, run `blood run shadecheck.main --release -- glow-origin moving`. The house opens its sliding door on frames 21–30. At frames 10 and 20, the ray across the closed position must hit and the ray across the open position must clear. At frames 30 and 40, the results must swap. The two short CPU ray queries stop before the wall. The Vulkan run independently compares light at 500 surfaces and the stored probes at each reported frame.
+
+On [423bfef](https://github.com/notakshayp/rakt/commit/423bfefb346bc445d48df9cdc464e6252c7b8f2d), opening the door in a translated house rebuilt the door at world zero and notified both probe grids there. That left both door positions clear at frames 30 and 40 for both distant houses, even though the device agreed closely with the CPU. The updated Blood consumer uses the house origin for the animated door and for both probe invalidations. To reproduce the original result while keeping the measurements, set the two origins in the door update block of `shade_glow_step` to `0.0` and rerun the same command.
+
+On llvmpipe (LLVM 19.1.7) with Vulkan validation, the moving run changed from exit 1 to exit 0. The obstruction results below are the same at frames 30 and 40. Mean light is the CPU reference at frame 30.
+
+| House origin (m) | Open position blocked before | Open position blocked after | Mean light before → after |
+| ---: | --- | --- | ---: |
+| 0 | Yes | Yes | 0.131209 → 0.131209 |
+| 16,777,216 | No | Yes | 0.146260 → 0.131022 |
+| −16,777,216 | No | Yes | 0.147947 → 0.131244 |
+
+The corrected run checked 6,000 surface samples across 12 reports. The maximum relative surface and stored-probe errors were 0.00001007% and 0.00001261%, with at most 24 dispatches and 5,015,340 buffer bytes per reported frame. Validation stderr was empty in both runs.
+
+The stationary 13-wide and 16-wide houses and the moving tunnel remain separate controls. Arbitrary offsets, physical GPU execution and live Metal timing remain open. [Issue #209](https://github.com/notakshayp/rakt/issues/209)
 
 ### Screen-space reflections
 
