@@ -64,6 +64,37 @@ Every screen here is laid out again each frame. Keep a `Screen` while its text s
 
 During development, 18,037 texts in the three scripts matched HarfBuzz glyph for glyph and place for place, with the full Noto Sans fonts. 24,000 mixed orderings matched an independent implementation of Unicode's direction rules. The engine's own tests keep a few HarfBuzz results.
 
+### Carry subtitle settings into Prism Harbour
+
+From the exported SDK with Blood 0.0.19, run the
+[CPU capture probe](../examples/consumer/prism/menu_captions.blood).
+
+```sh
+blood run prism.menu_captions --release
+```
+
+The probe navigates the Arabic menu at 200% text size. It opens Settings,
+turns subtitles off, returns to the opening menu, enters the call sign
+and starts the journey. It compares the first Harbour view with the
+default view and writes both PNGs to `prism-results/menu/`.
+
+The [native Linux run](https://github.com/notakshayp/rakt/actions/runs/52776492427/job/163354224408)
+used the same fixture with the subtitle guard in `menu_world` removed
+for the before build. Both before captures showed the subtitle and the
+probe exited 1. The revised probe exited 0 and reported
+`{"subtitle_pixels":45876,"other_pixels":0,"sign_same":true}`. All changed
+pixels were within x=206–752 and y=432–515 of the 960 × 540 captures.
+
+| Before, subtitles off in Settings | After, subtitles off in Settings |
+| --- | --- |
+| ![The subtitle is still drawn below the sign](evidence/prism-captions-before.png) | ![The subtitle is hidden and the sign stays in the scene](evidence/prism-captions-after.png) |
+
+Both images are the same crop from the recorded CPU frames. All eight
+routes in **Menus in four languages** passed, and all nine existing
+captures matched, including the default Harbour view with subtitles.
+Physical input verification stays open under
+[#46](https://github.com/notakshayp/rakt/issues/46).
+
 ### Large text in a narrow menu
 
 In the exported SDK, run the original Prism opening menu at 400% with
