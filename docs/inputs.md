@@ -50,8 +50,29 @@ The last row should have `phase=3`, `moves=6`, `headings=[1,2,3]` and
 screen with the first lantern facing east. No server or signing is
 required for either terminal mode.
 
-The [shared check](../bench/inputs.blood) runs the second command and
-independently verifies all 12 frames of the first. On an Apple silicon
+### Check terminal call-sign input
+
+From the standalone export, pipe a valid CRLF line, two invalid edits
+and an unfinished line to the normal terminal entry point.
+
+```sh
+printf 'JX\r\nBaykeeper\r\nX\nNorth\rBay\nX\nHarbour\r\r\nX\nGhost\r' | ./harbour > terminal.out 2> terminal.err
+grep 'Harbour Lights  ·' terminal.out
+cat terminal.err
+```
+
+The title changes from Keeper to Baykeeper and stays there. Only the
+single CR immediately before LF belongs to the line ending. The
+embedded CR in `North\rBay` and the extra CR before the Harbour line
+ending both reach the text validator, which rejects the whole edit and
+prints `Enter up to 16 printable characters.` EOF leaves Ghost
+unsubmitted. The shared **Action map and UI** check runs this through
+the real terminal process as part of [#46](https://github.com/notakshayp/rakt/issues/46).
+
+### Check input routes
+
+The [shared check](../bench/inputs.blood) runs `input-audit` and
+independently verifies all 12 frames of the headless solve. On an Apple silicon
 Mac it also runs the controller check below and records its JSON result.
 The audit replays synthetic keyboard,
 pointer, touch and gamepad events followed by headless actions. Each
