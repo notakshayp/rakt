@@ -2,7 +2,7 @@
 
 Run `blood run rakt.bench` at a committed checkout using Blood 0.0.19. The **Reproduction windows** row writes `replay-probes.json` plus one file per fault to the run directory. In an [exported consumer](../examples/consumer) run `blood run prism.evidence_windows --release`. It writes the same payloads to `prism-results/replays` and prints the combined record.
 
-The [fence game](../examples/consumer/prism/evidence_windows.blood) generates a 56-tick reference pan with a moving fence, an opaque wall and glass. It evaluates 55 pairs with no injected change. The first tick is a cut. Each planted fault is reproduced twice from tick 24 and tick 25 alone. All six serialized windows must agree exactly with their own second run.
+The [fence game](../examples/consumer/prism/evidence_windows.blood) generates a 56-tick reference pan with a moving fence, an opaque wall and glass. It evaluates 55 pairs with no injected change. The first tick is a cut. Each of the seven planted faults is reproduced twice from tick 24 and tick 25 alone. Each serialized window must agree exactly with its own second run.
 
 ## Read a window
 
@@ -18,6 +18,7 @@ Give `replay_window` the previous clean image, current control, current candidat
 | held | Use all RGB from tick 24 | Repeated image |
 | jitter | Shift the horizontal sampling position by 0.25 px | Pose drift above 0.1 px |
 | flash | Raise linear red at the probe to 16 | One light fault |
+| motion | Keep the rendered sample and set its X motion to zero | One motion fault |
 
 A valid window with unmatched current views preserves the route and probe evidence and reports `surfaces=null` and zero comparable mip probes. The `subpixel` control rerenders tick 25 at a 0.0625 px offset and reports one different sampled mip. With a 0.1 px drift threshold, the window reports `window=true`, `jitter=false`, `failed=false`, `surfaces=false`, `comparable=0` and `wrong_mip=0`. Changing the recorded footprint also keeps the window and both probe records, marked by `footprint_window=true`. A second control adds a valid candidate probe and retains the shifted window with `probe_count_window=true`. Mip parity requires comparable probes. Coverage, depth and light require surface evidence.
 
@@ -64,6 +65,19 @@ blood run prism.evidence_windows --release | jq '.motion_receipt'
 ```
 
 Expect both invalid components to serialize as zero with `motion_valid=false`, a successful typed JSON round trip, and a clean window. Use the validity flag to interpret the numeric fields. A second control uses finite components with missing previous depth. Their recorded values are preserved and the motion remains unusable. The valid control and all six existing fault windows still pass.
+
+### Catch stale but available motion
+
+The pan moves the opaque panel 7.98 px between ticks 24 and 25. At pixel 1334 the current clean sample reprojects to the same panel in the previous frame. Setting only the candidate's X motion to zero points it at the previous wall. The candidate's current surface, depth and RGB still match the clean sample.
+
+```sh
+blood run prism.evidence_windows --release > windows.json
+jq '{ok, checks, prior_id: .stale_motion.prior.id, control_id: .stale_motion.control.id, control_motion_x: .stale_motion.control.motion_x, actual_motion_x: .stale_motion.actual.motion_x, failed: .stale_motion.failed, surfaces: .stale_motion.surfaces}' windows.json
+```
+
+For the before run, export the SDK from [a33f10b](https://github.com/notakshayp/rakt/commit/a33f10bd41da99bc9e7af142cb5e179cbf57b398) and copy only the current `prism/evidence_windows.blood` into the export. The command writes the diagnostic and exits 1 because the stale motion passed the earlier comparison. The updated engine reports `ok=true`, `failed=true`, `motion=1` and `first_pixel=1334`. All 55 clean pairs retain 141,281 stable checks.
+
+The diagnostic checks available motion for aligned samples with stable control history. Different vectors can still point to the same prior surface at the expected depth. Unavailable vectors keep their separate validity state. This offline CPU replay injects one motion value and leaves all presentation intervals null.
 
 ## Measure CPU window inspection
 
