@@ -73,31 +73,68 @@ Blood 0.0.19.
 blood run prism.menu_zoom --release -- --captures
 ```
 
-For a baseline, export [main 5a28b80](https://github.com/notakshayp/rakt/commit/5a28b80f07fb5541505f029fbacb81adb2afc4e7)
-and copy only the new `prism/menu_zoom.blood` into that export. The
-probe uses the game's catalog and fonts to lay out both menus, moves focus
-from New game to Settings, and samples the CPU-drawn Settings button.
-The hit test must return that button and the menu must open Settings.
+For the baseline, export [main 32bda65](https://github.com/notakshayp/rakt/commit/32bda6567b5ea209014aa58b704eca755a701c1e)
+and copy only `prism/menu_zoom.blood` from this revision into that export.
+The probe moves focus from New game to Settings, counts complete Settings
+glyphs in the CPU-drawn button and checks that the hit test and Confirm open
+Settings. The text size remains 64 px at all three widths.
 
-At 200 × 240, the text area is 72 pixels wide. The menu uses a 72-pixel
-heading in that viewport and keeps the 64-pixel text scale for each button.
-At 320 × 240, a 96-pixel heading fits and the button size stays at
-64 pixels. The shared menu check verifies both sizes.
+At 200 px, the panel gives up some horizontal padding to keep 128 px of
+text room. When a wrapped button is taller than the viewport, it takes its
+line height from the fonts used in that button. This lets the two lines of
+Settings fit at both narrow widths. The 640 px layout already fits on one line.
+
+| Native Linux x86-64 viewport | Baseline complete glyphs | Revised complete glyphs |
+| --- | --- | --- |
+| 200 × 240 | 2 of 8 on four lines | 8 of 8 on two lines |
+| 320 × 240 | 6 of 8 on two lines | 8 of 8 on two lines |
+| 640 × 240 | 8 of 8 on one line | 8 of 8 and byte-identical PNG |
+| Exit status | 1 | 0 |
+
+The optional PNGs under `prism-results/menu` show the focused opening-menu
+button at each width.
+
+| 200 × 240 baseline | 200 × 240 revised |
+| --- | --- |
+| ![The upper part of the cropped Settings label](evidence/menu-zoom-200.png) | ![The whole Settings label at 64 pixel text size](evidence/menu-zoom-200-readable.png) |
+
+These captures use the CPU renderer. Other labels and viewport heights
+can still require scrolling. Host input and physical-device testing remain
+open in [#46](https://github.com/notakshayp/rakt/issues/46).
+
+### Settings reports the active text scale
+
+Run the [Prism Settings probe](../examples/consumer/prism/menu_settings.blood)
+from an exported SDK with Blood 0.0.19.
+
+```sh
+blood run prism.menu_settings --release -- --captures
+```
+
+For the baseline, export [main 494406a](https://github.com/notakshayp/rakt/commit/494406a68e3d95c4604f35880297b84f948c56fe)
+and copy only `prism/menu_settings.blood` from this branch into that export.
+The probe opens Settings using keyboard navigation, then paints the status
+row in the destination screen with the shipped fonts. It records the text,
+focus, writing direction and nonbackground pixels in that row at 100%, 200%
+and 400% in English, German, Arabic and Hindi. The existing
+`menucheck.main` run verifies all twelve results alongside the menu routes.
 
 | Native Linux x86-64 check | Baseline | Revised |
 | --- | --- | --- |
-| Menu at 200 × 240 | Composition refused, no frame | Focus and pointer selected Settings (3). Confirm opened Settings. Zero lost glyphs. |
-| Menu at 320 × 240 | Focus and pointer selected Settings (3) | Same receipt and byte-identical CPU PNG. |
-| Exit status of the two-width probe | 1 | 0 |
+| English Settings at 100% | `Text size: 200%`, 694 painted status pixels | `Text size: 100%`, 682 painted status pixels |
+| English Settings at 200% | `Text size: 200%`, 2,103 painted status pixels | Same receipt and byte-identical PNG |
+| English Settings at 400% | `Text size: 200%`, 7,068 painted status pixels | `Text size: 400%`, 7,124 painted status pixels |
+| Correct locale and scale | 4 of 12 | 12 of 12 |
+| Exit status | 1 | 0 |
 
-The optional PNGs capture the focused Settings button at each width in
-`prism-results/menu`. The 200 × 240 image shows the scrolled upper part of
-the button because its 400% label wraps beyond the viewport height.
+| Baseline at 100% | Revised at 100% |
+| --- | --- |
+| ![Settings incorrectly shows 200 percent at 100 percent text scale](evidence/menu-settings-scale-before.png) | ![Settings correctly shows 100 percent at 100 percent text scale](evidence/menu-settings-scale-after.png) |
 
-![CPU frame of the top of the focused Settings button at 400%](evidence/menu-zoom-200.png)
-
-The measurements use the native CPU path. Host input, physical devices and
-complete label readability at 400% remain open. [Issue #46](https://github.com/notakshayp/rakt/issues/46)
+The optional captures save the three English Settings screens under
+`prism-results/menu`. These are 960 × 540 CPU views. Focus stays on the
+subtitles toggle and no glyphs are lost in either run. Narrow-window label
+readability and physical input are separate parts of [#46](https://github.com/notakshayp/rakt/issues/46).
 
 ### Text field capacity
 
