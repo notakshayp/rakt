@@ -34,6 +34,19 @@ blood run prism.evidence_windows --release | jq '{ok, phase: (.stationary_phase 
 
 The phase window keeps 2,904 stable samples and `drift_px=0.0625`. It reports `failed=false`, `jitter=false`, `repeated=false`, `surfaces=null` and `replay_from=null`. A false `repeated` flag in an unaligned window leaves held color unverified. The independently seeded hold at matched sample positions still reports `failed=true`, `repeated=true` and `replay_from=24`. This is a CPU-rendered diagnostic fixture with null presentation intervals.
 
+### Catch a held frame during a rail reveal
+
+The stationary fence renders tick 2 at a Y sample offset of 0 px and tick 3 at 0.375 px. At tick 3 the lower rail reveals part of the wall and panel. The fault keeps the current camera, sample offset, depth and surface IDs while retaining the RGB from tick 2.
+
+```sh
+blood run prism.evidence_windows --release > windows.json
+jq '.rail_reveal | {changed_pixels, revealed_pixels, clean, unchanged, repeated: .held.route.repeated, replay_from: .held.route.replay_from, stable: .held.route.stable, failed: .held.failed}' windows.json
+```
+
+For the before run, export the SDK from [4f4126b](https://github.com/notakshayp/rakt/commit/4f4126bec5d33bac6f8dc36fc8bfcef0cfa259c7) and copy the current `prism/evidence_windows.blood` into that export. All 54 RGB changes belong to newly revealed pixels. The earlier route check left the held image unflagged because its 2,850 stable pixels were unchanged. The revised check reports `repeated=true`, `replay_from=2` and `failed=true`. The independently rendered tick 3 control passes, the stationary repeat at the same sample offset stays legal, and all stable-surface fault counts stay zero. Both runs use the Blood CPU renderer and supplied sample offsets. The window records no device timings.
+
+The [native before-and-after run](https://github.com/notakshayp/rakt/actions/runs/52777440757/job/163357458569) checked all 141,281 clean sequence comparisons. It also verified byte-identical output across the eight earlier replay files.
+
 ### Check camera drift after translating the origin
 
 The same CPU-rendered fence depth and stable pixels feed three lens comparisons for [#67](https://github.com/notakshayp/rakt/issues/67). Add 0.25 reference pixels to the reported focal length at the local origin and again with both eyes translated east by 2⁴⁴ m. At the distant origin, the earlier projection rounded reconstructed world positions before measuring their drift and crossed the 0.05 output-pixel threshold. Projecting relative to the control eye gives 0.0460477941 px at both origins. A one-reference-pixel focal change still gives 0.1841911765 px and requests replay from frame 24.
@@ -78,6 +91,25 @@ jq '{ok, checks, prior_id: .stale_motion.prior.id, control_id: .stale_motion.con
 For the before run, export the SDK from [a33f10b](https://github.com/notakshayp/rakt/commit/a33f10bd41da99bc9e7af142cb5e179cbf57b398) and copy only the current `prism/evidence_windows.blood` into the export. The command writes the diagnostic and exits 1 because the stale motion passed the earlier comparison. The updated engine reports `ok=true`, `failed=true`, `motion=1` and `first_pixel=1334`. All 55 clean pairs retain 141,281 stable checks.
 
 The diagnostic checks available motion for aligned samples with stable control history. Different vectors can still point to the same prior surface at the expected depth. Unavailable vectors keep their separate validity state. This offline CPU replay injects one motion value and leaves all presentation intervals null.
+
+### Catch a wrong previous depth
+
+In an exported SDK, run the [Prism regression](../examples/consumer/prism/previous_depth.blood) with Blood 0.0.19.
+
+```sh
+blood test --engine native -k 'rendered fence previous depth reaches the stable surface comparator' --show-output
+```
+
+The test draws the fence at tick 24 and draws the control and candidate independently at tick 25. At pixel 1334 it changes only the candidate's expected previous depth from the panel's 4 m to the wall's 12 m. Both X/Y motion components and the current color, surface and depth are identical.
+
+For the before run, export [fe1d4c8](https://github.com/notakshayp/rakt/commit/fe1d4c834c3f2e61d82dfdda8924eaa20a966c35) and copy the new `prism/previous_depth.blood` into that SDK. The native check on Linux x86-64 used a scoped SDK containing the test, Prism's original fence renderer and the engine declarations used by the comparison.
+
+| Revision | Stable samples | Motion faults | Native test |
+| --- | ---: | ---: | --- |
+| Before | 2,424 | 0 | Exit 1, `0 != 1` |
+| With the previous-depth check | 2,424 | 1 at pixel 1334 | Exit 0 |
+
+The clean pair still reports zero faults. The modified sample reports no current coverage, depth or light faults and fails the motion check because the previous image cannot satisfy its depth estimate. This test uses offline CPU frames and supplies no display timings.
 
 ## Measure CPU window inspection
 

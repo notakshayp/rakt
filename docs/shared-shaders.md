@@ -128,6 +128,43 @@ The corrected run checked 6,000 surface samples across 12 reports. The maximum r
 
 The stationary 13-wide and 16-wide houses and the moving tunnel remain separate controls. Arbitrary offsets, physical GPU execution and live Metal timing remain open. [Issue #209](https://github.com/notakshayp/rakt/issues/209)
 
+### Bounced-light error cleanup
+
+Use the [exported SDK](metal-consumer.md#check-assets-before-opening-metal),
+Blood 0.0.19 and [Vulkan validation](linux-vulkan.md#what-you-need).
+
+```sh
+export VK_LAYER_DUPLICATE_MESSAGE_LIMIT=100
+blood run shadecheck.main --release -- glow-cleanup allocation
+blood run shadecheck.main --release -- glow-cleanup dispatch
+blood run shadecheck.main --release -- glow-origin moving
+```
+
+The allocation fixture refuses the 13th buffer before it is created. The
+dispatch fixture records one compute dispatch, then requests 65,536 groups.
+The command recorder refuses the oversized count before it calls Vulkan.
+Both fixtures preserve the original error and report zero output rows.
+The shared suite requires both output streams to be free of validation
+messages. The normal route checks 12 reports across the three house origins.
+
+For the success-only control, use the revised test commands and move the
+retained-buffer, frame-buffer and pipeline releases in `glow_on` back to the
+ends of their successful paths. Keep device shutdown in its scope so Vulkan
+can report surviving resources.
+
+The [native software run](https://github.com/notakshayp/rakt/actions/runs/52776275919/job/163353486662)
+used Blood 0.0.19, llvmpipe with LLVM 20.1.2 and Khronos validation 1.3.275.
+
+| Live objects reported at device shutdown | Success-only release | Release on exit |
+| --- | ---: | ---: |
+| Allocation refusal | 30 (12 buffers, 12 allocations, 3 pipelines, 3 shader modules) | 0 |
+| Oversized dispatch refusal | 48 (21 buffers, 21 allocations, 3 pipelines, 3 shader modules) | 0 |
+
+Both versions returned code `-1` with zero frame rows for each refusal. All
+non-timing fields matched across the normal route's 12 reports and 6,000
+surface samples. These fixtures exercise setup and command recording on
+software Vulkan for [#209](https://github.com/notakshayp/rakt/issues/209).
+
 ### Screen-space reflections
 
 `rakt.kernels.mirror`, `smooth_colors` and `steady` do the work of [`rakt.nearby.reflect`, `smooth` and `settle`](contact-and-reflections.md). `rakt.nearby.mirror_numbers`, `probe_rows` and `steady_numbers` prepare what they read. The device blends its own frames.

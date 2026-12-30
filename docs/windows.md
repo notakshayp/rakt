@@ -269,6 +269,8 @@ Choose at most one of the first five. `--route` takes no other option. The progr
 Get-Content out\signal\signal-route.json
 ```
 
+Let the muted `--demo` finish. Its report must show `"ticks":480`, `"rescue_tick":390`, `"frames":480` and `"presented":480`. Run it again and press **Esc** or close the window early. It exits with code 1 and reports `demo cancelled` with the counts so far. A run that draws all 480 frames but misses a presentation also exits with code 1 and reports `incomplete demo presentation`. In ordinary play you can quit at any time.
+
 Look for the red light to turn green on tick 390. The [route](evidence/signal-route.json) records six checkpoints over 480 simulation ticks at 60 Hz. The [eight-second clip](evidence/windows-signal.mp4) shows the automatic pilot on a Radeon RX 9060 XT. The recording captured every second tick off screen at 1280 × 720 and encoded the 240 frames at 960 × 540, 30 fps, without sound. Its raw rescue frame matched the player's sunset capture byte for byte. Use the benchmark for timings.
 
 ![The green buoy at tick 390. Metal on the left and Direct3D 12 on the right, with sunset above night.](evidence/windows-pair.png)
@@ -331,9 +333,19 @@ blood build wincheck.main --release -o wincheck.exe
 
 `d3d12.exe` ends with `PASS` when every byte matches. `wincheck.exe` prints a JSON report and saves its pictures in `evidence\scene`.
 
-For your own device checks, drop the window, buffers and images, then call [`d3d12.shut_strict(move d)`](../examples/consumer/d3d12/strict.blood). Require no `fault` and `left == .Some(0)`. Inspect `d3d12.said(end.heard)` for messages and `d3d12.doubt(end.heard)` for a failure to read the log. `.Absent` means there was no validation. A device that timed out may still use its objects, so its reference count is unknown.
+For your own Windows program, put [`provide { d3d12.Real }`](../examples/consumer/d3d12/abi.blood) around all device work once at startup. Make the validation decision on the first [`open`](../examples/consumer/d3d12/device.blood). If you need the debug layer, set `validate:true` there. The same provider enables the layer at most once, remembers when it is unavailable, and rejects late activation with `DXGI_ERROR_INVALID_CALL`. A second provider has its own state. Never nest or replace the provider or create devices outside it. [Enabling the layer after device creation](https://learn.microsoft.com/windows/win32/api/d3d12sdklayers/nf-d3d12sdklayers-id3d12debug-enabledebuglayer) removes the existing device.
+
+Drop the window, buffers and images, then call [`d3d12.shut_strict(move d)`](../examples/consumer/d3d12/strict.blood). Require no `fault` and `left == .Some(0)`. Inspect `d3d12.said(end.heard)` for messages and `d3d12.doubt(end.heard)` for a failure to read the log. `.Absent` means there was no validation. A device that timed out may still use its objects, so its reference count is unknown.
 
 Last Light retries once when device loss interrupts live play. A loss discovered only at shutdown fails the run without opening another window. A successful restart preserves any diagnostic failure from the first device.
+
+## Hear the rescue
+
+Play [the Windows rescue call](evidence/windows-rescue.wav). The sea is audible first. At **1.00 s** the radio sounds twice, followed by its echo. To try it in the shipped player, run `& $release.player` without options, steer with WASD and press Space within six metres. Keep the window in front for two seconds after the light turns green.
+
+The clip comes from ordinary play on Windows 11 at `2bbb1fd`. A test build used a Blood layer around [the WinMM output](../examples/consumer/waveout) to copy the game's own PCM on successful `waveOutWrite` calls. It recorded no microphone or desktop audio. The player presented 456 frames and confirmed the rescue at tick 343. The device returned all 182,880 stereo frames without a reset, rejected write or shortage. All 365,760 sample values matched [the sea and radio mix](../games/signal/desktop/sea.blood), including the full 28,800-frame call in 120 blocks.
+
+The WAV contains 2.7 seconds of those samples unchanged, at 24 kHz and 16 bits per channel. This checks what WinMM accepted and finished. Speaker volume and sound quality depend on the listening setup. The release has no capture layer.
 
 ## What works elsewhere only
 
@@ -355,7 +367,7 @@ The following features use macOS.
 - Last Light has no recording, `watch` or interactive MCP session. `signal_inspect` replays its fixed course.
 - Visible MCP was driven by a test client. No third-party MCP client has been checked.
 - No controller was connected. The suite always skips the sticks and buttons, which need a person.
-- The benchmark sends silent samples to check device playback. It does not assess speaker quality.
+- The shared benchmark uses silent audio. The [rescue call](#hear-the-rescue) comes from a separate play session.
 - The device-loss check removes the device of its own process. A driver reset or an unplugged card was not tried.
 - Pictures are compared with the Metal references within [fixed tolerances](../bench/windows_images.blood). They are not identical.
 - `--bench` waits for the GPU after each frame and presents nothing. It does not measure the frame rate on screen.

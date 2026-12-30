@@ -64,6 +64,109 @@ Every screen here is laid out again each frame. Keep a `Screen` while its text s
 
 During development, 18,037 texts in the three scripts matched HarfBuzz glyph for glyph and place for place, with the full Noto Sans fonts. 24,000 mixed orderings matched an independent implementation of Unicode's direction rules. The engine's own tests keep a few HarfBuzz results.
 
+### Carry subtitle settings into Prism Harbour
+
+From the exported SDK with Blood 0.0.19, run the
+[CPU capture probe](../examples/consumer/prism/menu_captions.blood).
+
+```sh
+blood run prism.menu_captions --release
+```
+
+The probe navigates the Arabic menu at 200% text size. It opens Settings,
+turns subtitles off, returns to the opening menu, enters the call sign
+and starts the journey. It compares the first Harbour view with the
+default view and writes both PNGs to `prism-results/menu/`.
+
+The [native Linux run](https://github.com/notakshayp/rakt/actions/runs/52776492427/job/163354224408)
+used the same fixture with the subtitle guard in `menu_world` removed
+for the before build. Both before captures showed the subtitle and the
+probe exited 1. The revised probe exited 0 and reported
+`{"subtitle_pixels":45876,"other_pixels":0,"sign_same":true}`. All changed
+pixels were within x=206–752 and y=432–515 of the 960 × 540 captures.
+
+| Before, subtitles off in Settings | After, subtitles off in Settings |
+| --- | --- |
+| ![The subtitle is still drawn below the sign](evidence/prism-captions-before.png) | ![The subtitle is hidden and the sign stays in the scene](evidence/prism-captions-after.png) |
+
+Both images are the same crop from the recorded CPU frames. All eight
+routes in **Menus in four languages** passed, and all nine existing
+captures matched, including the default Harbour view with subtitles.
+Physical input verification stays open under
+[#46](https://github.com/notakshayp/rakt/issues/46).
+
+### Large text in a narrow menu
+
+In the exported SDK, run the original Prism opening menu at 400% with
+Blood 0.0.19.
+
+```sh
+blood run prism.menu_zoom --release -- --captures
+```
+
+For the baseline, export [main 32bda65](https://github.com/notakshayp/rakt/commit/32bda6567b5ea209014aa58b704eca755a701c1e)
+and copy only `prism/menu_zoom.blood` from this revision into that export.
+The probe moves focus from New game to Settings, counts complete Settings
+glyphs in the CPU-drawn button and checks that the hit test and Confirm open
+Settings. The text size remains 64 px at all three widths.
+
+At 200 px, the panel gives up some horizontal padding to keep 128 px of
+text room. When a wrapped button is taller than the viewport, it takes its
+line height from the fonts used in that button. This lets the two lines of
+Settings fit at both narrow widths. The 640 px layout already fits on one line.
+
+| Native Linux x86-64 viewport | Baseline complete glyphs | Revised complete glyphs |
+| --- | --- | --- |
+| 200 × 240 | 2 of 8 on four lines | 8 of 8 on two lines |
+| 320 × 240 | 6 of 8 on two lines | 8 of 8 on two lines |
+| 640 × 240 | 8 of 8 on one line | 8 of 8 and byte-identical PNG |
+| Exit status | 1 | 0 |
+
+The optional PNGs under `prism-results/menu` show the focused opening-menu
+button at each width.
+
+| 200 × 240 baseline | 200 × 240 revised |
+| --- | --- |
+| ![The upper part of the cropped Settings label](evidence/menu-zoom-200.png) | ![The whole Settings label at 64 pixel text size](evidence/menu-zoom-200-readable.png) |
+
+These captures use the CPU renderer. Other labels and viewport heights
+can still require scrolling. Host input and physical-device testing remain
+open in [#46](https://github.com/notakshayp/rakt/issues/46).
+
+### Settings reports the active text scale
+
+Run the [Prism Settings probe](../examples/consumer/prism/menu_settings.blood)
+from an exported SDK with Blood 0.0.19.
+
+```sh
+blood run prism.menu_settings --release -- --captures
+```
+
+For the baseline, export [main 494406a](https://github.com/notakshayp/rakt/commit/494406a68e3d95c4604f35880297b84f948c56fe)
+and copy only `prism/menu_settings.blood` from this branch into that export.
+The probe opens Settings using keyboard navigation, then paints the status
+row in the destination screen with the shipped fonts. It records the text,
+focus, writing direction and nonbackground pixels in that row at 100%, 200%
+and 400% in English, German, Arabic and Hindi. The existing
+`menucheck.main` run verifies all twelve results alongside the menu routes.
+
+| Native Linux x86-64 check | Baseline | Revised |
+| --- | --- | --- |
+| English Settings at 100% | `Text size: 200%`, 694 painted status pixels | `Text size: 100%`, 682 painted status pixels |
+| English Settings at 200% | `Text size: 200%`, 2,103 painted status pixels | Same receipt and byte-identical PNG |
+| English Settings at 400% | `Text size: 200%`, 7,068 painted status pixels | `Text size: 400%`, 7,124 painted status pixels |
+| Correct locale and scale | 4 of 12 | 12 of 12 |
+| Exit status | 1 | 0 |
+
+| Baseline at 100% | Revised at 100% |
+| --- | --- |
+| ![Settings incorrectly shows 200 percent at 100 percent text scale](evidence/menu-settings-scale-before.png) | ![Settings correctly shows 100 percent at 100 percent text scale](evidence/menu-settings-scale-after.png) |
+
+The optional captures save the three English Settings screens under
+`prism-results/menu`. These are 960 × 540 CPU views. Focus stays on the
+subtitles toggle and no glyphs are lost in either run. Narrow-window label
+readability and physical input are separate parts of [#46](https://github.com/notakshayp/rakt/issues/46).
+
 ### Text field capacity
 
 Run from the repository root with Blood 0.0.19.

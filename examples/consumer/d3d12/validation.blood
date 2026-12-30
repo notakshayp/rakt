@@ -1,0 +1,76 @@
+namespace d3d12
+
+// Windows wants the debug layer turned on before the first device of a process.
+// Turned on later it removes every device that is open.
+
+/// What `open` says when it is too late to validate.
+priv const INVALID_CALL:u32 = 0x887A0001
+/// No device was made yet, and the debug layer was not turned on.
+priv const PHASE_FRESH:u32 = 0
+/// One caller is making the first device or enabling the layer.
+priv const PHASE_OPENING:u32 = 1
+/// The debug layer is on, for good.
+priv const PHASE_ENABLED:u32 = 2
+/// A device was made after Windows had said that the layer is not installed.
+priv const PHASE_ABSENT:u32 = 3
+/// A device was made without the layer, so now it is too late for it.
+priv const PHASE_UNVALIDATED:u32 = 4
+
+/// Lets the debug layer be turned on at most once, and never after a device was made.
+priv struct DebugGate { phase:std.sync.Atomic<u32> }
+priv fn debug_gate() -> DebugGate { .{phase:std.sync.Atomic<u32>.new(PHASE_FRESH)} }
+
+/// How making a device went. Fields stay private so outside layers can forward
+/// `Direct.open_device` with `..` without forging an outcome.
+@derive(Copy) pub struct OpenResult { priv code:u32, priv check_queue:bool = false, priv unwatched:u32 = 0, priv refused:bool = false }
+
+/// Wait until nobody is at the first device, then either become the one who makes
+/// it (`PHASE_FRESH`) or learn how it went.
+priv fn gate_enter(g:DebugGate) -> u32 {
+    loop {
+        let p = g.phase.load(.Acquire)
+        if p == PHASE_OPENING { continue }
+        if p != PHASE_FRESH { return p }
+        let (_,won) = g.phase.compare_exchange(PHASE_FRESH,PHASE_OPENING,.AcqRel,.Acquire)
+        if won { return PHASE_FRESH }
+    }
+}
+/// Make a device, and turn the debug layer on before it when that was asked for
+/// and is still possible. The layer stays on also when the device then fails.
+/// `make_device` keeps the device itself.
+priv fn gate_open(g:DebugGate,validate:bool,get_debug:|mut [u64]| -> u32 from {},enable_debug:|u64| -> () from {},release_debug:|u64| -> () from {},make_device:|| -> u32 from {}) -> OpenResult {
+    let p = gate_enter(g)
+    if p == PHASE_UNVALIDATED && validate { return .{code:INVALID_CALL,refused:true} }
+    if p != PHASE_FRESH { return .{code:make_device(),check_queue:validate && p == PHASE_ENABLED,unwatched:if validate && p == PHASE_ABSENT { NO_LAYER } else { 0 }} }
+    let why = 0u32
+    if validate {
+        let layer = [0u64;1]
+        let code = get_debug(mut layer)
+        if !failed(code) && layer[0] != 0 {
+            enable_debug(layer[0])
+            release_debug(layer[0])
+            g.phase.store(PHASE_ENABLED,.Release)
+            return .{code:make_device(),check_queue:true}
+        }
+        why = if failed(code) { code } else { 0x80004005 }
+    }
+    let code = make_device()
+    g.phase.store(if failed(code) { PHASE_FRESH } else if why == NO_LAYER { PHASE_ABSENT } else { PHASE_UNVALIDATED },.Release)
+    .{code:code,unwatched:why}
+}
+/// `Direct.device` called by itself: it counts as a device without the layer.
+priv fn gate_direct_device(g:DebugGate,make_device:|| -> u32 from {}) -> u32 {
+    if gate_enter(g) != PHASE_FRESH { return make_device() }
+    let code = make_device()
+    g.phase.store(if failed(code) { PHASE_FRESH } else { PHASE_UNVALIDATED },.Release)
+    code
+}
+/// `Direct.debug_on` called by itself. Returns whether it turned the layer on: it
+/// does nothing when that was done already or is too late.
+priv fn gate_direct_debug_on(g:DebugGate,this:u64,enable_debug:|u64| -> () from {}) -> bool {
+    if this == 0 { return false }
+    if gate_enter(g) != PHASE_FRESH { return false }
+    enable_debug(this)
+    g.phase.store(PHASE_ENABLED,.Release)
+    true
+}
