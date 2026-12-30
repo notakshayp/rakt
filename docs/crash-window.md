@@ -99,6 +99,37 @@ PY
 
 Generation 1 stayed byte-identical in both runs. The process limit exercises a real rejected payload write. Disk exhaustion, directory metadata exhaustion and power-loss durability remain open.
 
+### Recover past an oversized generation
+
+An oversized regular file now counts as a damaged generation. The reader checks the 1 MiB limit before loading its contents. If the other generation passes validation, a fresh process can replay it and the next checkpoint can replace the damaged side.
+
+With the same headless and staged-writer builds used above, run each version in a fresh directory. These commands extend only the second committed file to 1,048,577 bytes.
+
+```sh
+dir=$(mktemp -d out/gate-oversized.XXXXXX)
+./rakt crash-window demo "$dir/first.json"
+./rakt crash-window checkpoint "$dir/first.json" "$dir/store"
+./out/gate-crash-stage "$dir/store" "$dir/next.json" --publish
+./rakt crash-window recover "$dir/store"
+python3 - "$dir/store/slot-1-0.json" <<'PY'
+import pathlib, sys
+
+path = pathlib.Path(sys.argv[1])
+with path.open("ab") as file:
+    file.write(b" " * (1048577 - path.stat().st_size))
+PY
+./rakt crash-window recover "$dir/store"
+printf 'recovery exit=%s\n' "$?"
+```
+
+On Linux x86-64 with Blood 0.0.19, both runs initially replayed 121 inputs through tick 3,602. After the append, [423bfef](https://github.com/notakshayp/rakt/commit/423bfefb346bc445d48df9cdc464e6252c7b8f2d) exited 1 with `{"ok":false,"error":"size"}`. The revised reader exits 0 and reports:
+
+```text
+{"ok":true,"generation":1,"recovery":"size","checkpoint_tick":3481,"verified_inputs":120,"state":{"tick":3601,"x":110,"opened_at":3530}}
+```
+
+Run `./rakt crash-window checkpoint "$dir/next.json" "$dir/store"` and recover again to verify generation 2 and all 121 inputs. The shared **Gate crash recovery** row also replaces the slot with a directory and verifies that recovery reports `read` and exits 1. This test models file damage in a disposable store.
+
 ## Capture a Gate goal timeout
 
 Opt in with `scenario run gate --crash-store DIR` to save the final inputs when the Gate scenario finishes without meeting its goal. The command keeps exit status 1 and the ordinary `goal_timeout` diagnostic. Its `crash_capture` field gives the committed generation or the storage error. Successful scenarios, invalid fixtures and runs without the flag do not write a crash capture.
