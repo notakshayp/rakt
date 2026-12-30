@@ -6,7 +6,7 @@
 
 | Goal | Where to look or what to run |
 | --- | --- |
-| Review a pull request | Check that the quick **Blood** workflow passes on Linux and macOS. Then read the full suite and speed results that the author posted for the revision. |
+| Review a pull request | Check that the quick **Blood** workflow passes on Linux. macOS runs after the merge. Then read the full suite and speed results that the author posted for the revision. |
 | Check main or a release | Open the [**Nightly** workflow](#when-each-suite-runs) and read the Linux and macOS job summaries. Each one lists passes, failures and skips. Check the packaging step separately. |
 | Check a commit locally | Run `blood run rakt.bench` from the repository root. This is the same portable suite as the nightly run. |
 | Compare visuals, GPU cost or pacing | Run `blood run rakt.bench -- --metal` in an Apple Silicon Mac desktop session. It includes the portable suite. |
@@ -60,7 +60,8 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 
 | When | What runs |
 | --- | --- |
-| Every push to a pull request that changes more than Markdown | `blood check`, `blood test`, the build, the policy check and `blood check` on the separate packages, on Linux and macOS |
+| Every push to a pull request that changes more than Markdown | `blood check`, `blood test`, the build, the policy check and `blood check` on the separate packages, on Linux |
+| Every merge to main that changes more than Markdown | The same checks on macOS. A newer merge replaces an older run |
 | Twice a day on main, if it changed since the last pass | The full suite on both, `rakt.compare` on Linux and the packages for both. If everything passes, a [release](#releases) |
 | Every push to a `release/` branch | Both full suites, the Linux comparison and the packages |
 | Every push to a `release/verify-` branch | The same, on Linux only |
