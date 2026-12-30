@@ -326,7 +326,7 @@ blood run prism.presented --release
 blood run prism.presented_warm_input --release
 ```
 
-The first fixture supplies presentations at 21 and 53 ms with a skipped attempt between them. On [19edc4b](https://github.com/notakshayp/rakt/commit/19edc4b968a34e0df3023bdf848f5ae5d762c48c), `display_endpoints.no_pair_rejected` was false. The corrected Linux result is true. An ordinary `rakt.trials.analyze` call needs one adjacent pair. Restoring the middle presentation yields two measured intervals.
+The first fixture supplies presentations at 21 and 53 ms with a skipped attempt between them. On [19edc4b](https://github.com/notakshayp/rakt/commit/19edc4b968a34e0df3023bdf848f5ae5d762c48c), `display_endpoints.no_pair_rejected` was false. The corrected Linux result is true. An ordinary `rakt.trials.analyze` call needs one adjacent pair. Restoring the middle presentation while keeping Prism’s cut yields one interval. Without the cut, the three consecutive presentations yield two intervals. The native test also puts cuts between all three presentations. Even with zero skips, those cuts leave no interval to measure.
 
 The second fixture exercises `after_warmup`. Its `no_adjacent_presentations` summary still reports `span_us = 32000`, two 500 µs input delays, zero intervals and false for both budgets. Even with a zero-length warmup, that API keeps the diagnostic summary.
 
