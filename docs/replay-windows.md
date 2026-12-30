@@ -34,6 +34,19 @@ blood run prism.evidence_windows --release | jq '{ok, phase: (.stationary_phase 
 
 The phase window keeps 2,904 stable samples and `drift_px=0.0625`. It reports `failed=false`, `jitter=false`, `repeated=false`, `surfaces=null` and `replay_from=null`. A false `repeated` flag in an unaligned window leaves held color unverified. The independently seeded hold at matched sample positions still reports `failed=true`, `repeated=true` and `replay_from=24`. This is a CPU-rendered diagnostic fixture with null presentation intervals.
 
+### Catch a held frame during a rail reveal
+
+The stationary fence renders tick 2 at a Y sample offset of 0 px and tick 3 at 0.375 px. At tick 3 the lower rail reveals part of the wall and panel. The fault keeps the current camera, sample offset, depth and surface IDs while retaining the RGB from tick 2.
+
+```sh
+blood run prism.evidence_windows --release > windows.json
+jq '.rail_reveal | {changed_pixels, revealed_pixels, clean, unchanged, repeated: .held.route.repeated, replay_from: .held.route.replay_from, stable: .held.route.stable, failed: .held.failed}' windows.json
+```
+
+For the before run, export the SDK from [4f4126b](https://github.com/notakshayp/rakt/commit/4f4126bec5d33bac6f8dc36fc8bfcef0cfa259c7) and copy the current `prism/evidence_windows.blood` into that export. All 54 RGB changes belong to newly revealed pixels. The earlier route check left the held image unflagged because its 2,850 stable pixels were unchanged. The revised check reports `repeated=true`, `replay_from=2` and `failed=true`. The independently rendered tick 3 control passes, the stationary repeat at the same sample offset stays legal, and all stable-surface fault counts stay zero. Both runs use the Blood CPU renderer and supplied sample offsets. The window records no device timings.
+
+The [native before-and-after run](https://github.com/notakshayp/rakt/actions/runs/52777440757/job/163357458569) checked all 141,281 clean sequence comparisons. It also verified byte-identical output across the eight earlier replay files.
+
 ### Check camera drift after translating the origin
 
 The same CPU-rendered fence depth and stable pixels feed three lens comparisons for [#67](https://github.com/notakshayp/rakt/issues/67). Add 0.25 reference pixels to the reported focal length at the local origin and again with both eyes translated east by 2⁴⁴ m. At the distant origin, the earlier projection rounded reconstructed world positions before measuring their drift and crossed the 0.05 output-pixel threshold. Projecting relative to the control eye gives 0.0460477941 px at both origins. A one-reference-pixel focal change still gives 0.1841911765 px and requests replay from frame 24.
