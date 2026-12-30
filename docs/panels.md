@@ -81,7 +81,7 @@ About 80% of the lights were far enough to count as points. Times are from one c
 
 ## Limits
 
-- No shadows, tubes, shiny reflection, light profiles, textured lights or units such as lumen.
+- No shadows, shiny reflection, light profiles, textured lights or units such as lumen. [Tubes](tube-lights.md) have their own guide.
 - The Metal and Vulkan renderers do not use this. Nothing was measured on a graphics device or a Mac.
 - `rakt.lamps.sort` does not know these lights yet.
 - Switching between the shape and a point can step by up to the error above. Where the light meets the surface or its own face at a flat angle, that was up to about 6% of the little light that is there.
