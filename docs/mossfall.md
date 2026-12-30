@@ -2,6 +2,8 @@
 
 A moving geometry and interaction test in an external Blood game. A courier waits by a lamp on the lakeshore. At 30 ticks per second, the automatic path takes 36 seconds. The camera walks through a shelter, looks through an opening and approaches the courier. The interaction changes the lamp and face colours. The last turn looks across the water.
 
+The [waterfall comparison](mossfall-waterfall.md) shows the connected panels at the final route pose.
+
 ## Inspect the geometry
 
 These are the actual 320 × 180 CPU diagnostic images from a Linux x86-64 run at e84d673. They match a separate run at 20474d0 byte for byte. The camera projection for the scene is 1280 × 720. The images use face normals, a shadow probe and flat swatches for mapped materials. Use them to find lost triangles or selection errors. They do not measure Metal appearance or frame time.
