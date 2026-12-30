@@ -192,6 +192,7 @@ priv layer Pier(m:view std.sync.Mutex<Berth>,shore:view std.sync.Mutex<Shore>): 
         let bad = m.with { mut b => n < 2 && b.bad[n] }
         past.lost = .None
         past.interrupted = lost
+        past.forced = lost
         let sound = sea()
         sound.mute = true
         sound.before = past.audio_total().kept
@@ -220,7 +221,7 @@ priv fn number(v:std.json.Value,key:str) -> u64 { (v.get(key) ?? .Null).as_u64()
 /// Where the first of a few sessions goes wrong: while it plays, by a loss or by a
 /// device that hangs, and after it, with its swap chain or with the device itself.
 @derive(Copy,Eq)
-priv enum Woe { Calm, Lost, Hangs, LostWithChain, LostAtEnd }
+priv enum Woe { Calm, Lost, Hangs, LostWithChain, LostAtEnd, MissedThenLost, Unplanned }
 /// `kept` is the window of the last session, `astray` a window that went before its
 /// swap chain or stayed without one.
 @derive(Copy)
@@ -239,6 +240,7 @@ priv layer Dock(m:view std.sync.Mutex<Rig>,t:view std.sync.Mutex<Trip>): Session
         past.interrupted = false
         let d = match d3d12.open(.{limit_ms:50,validate:o.wish.validate}) { .Ok(x) => x, .Err(e) => { return .Err(d3d12.explain(e)) } }
         let result = dock_play(mut d,m,woe,mut h)
+        past.forced = woe == .Lost
         let removed:Option<u32> = if d.lost { .Some(d.reason) } else { .None }
         let end = d3d12.shut_strict(move d)
         let held = !window_free(end)
@@ -251,11 +253,19 @@ priv layer Dock(m:view std.sync.Mutex<Rig>,t:view std.sync.Mutex<Trip>): Session
 priv fn dock_play(mut d:d3d12.Device,m:view std.sync.Mutex<Rig>,woe:Woe,mut h:Helm) -> Result<str,d3d12.Fault> needs { d3d12.Direct } {
     let w = d3d12.window(mut d,77,640,640,true)?
     for _ in 0u64..24 { step(mut h.boat,pilot(h.boat.tick)) }
-    m.with { mut r => r.gone = woe == .Lost; r.hang = woe == .Hangs; r.late = woe == .LostWithChain }
+    m.with { mut r =>
+        r.gone = woe == .Lost || woe == .Unplanned
+        r.hang = woe == .Hangs
+        r.late = woe == .LostWithChain || woe == .MissedThenLost
+    }
     let there = d3d12.alive(mut d)
     // The player leaves, unless the device was faster.
-    h.over = woe != .Lost && woe != .Hangs
+    h.over = woe == .Calm || woe == .LostWithChain || woe == .LostAtEnd
     let closed = d3d12.drop_window(mut d,move w)
+    if woe == .MissedThenLost {
+        assert d.lost && closed is .Err(_)
+        return failure("incomplete presentation before removal")
+    }
     if woe == .LostAtEnd { m.with { mut r => r.late = true } }
     there?
     closed?
@@ -293,6 +303,19 @@ test "a second removal after tick 48 fails recovery after releasing both devices
         assert r is .Err(_)
         assert said(r).starts_with("ID3D12CommandQueue.Signal: 0x887A0005 device removed, reason 0x887A0005")
     }
+}
+test "a missed presentation followed by teardown loss must not restart the run" {
+    for mode in [Mode.Play,.Recover] {
+        let (r,t) = crossing(mode,false,.MissedThenLost,.{})
+        assert t.runs == 1 && t.tick == 24 && !t.kept && !t.astray
+        assert r is .Err(_) && said(r).starts_with("incomplete presentation before removal")
+    }
+}
+test "only the requested removal counts for recovery, even at tick 24" {
+    let (r,t) = crossing(.Recover,false,.Unplanned,.{})
+    assert r is .Err(_) && t.runs == 1 && t.tick == 24 && !t.kept && !t.astray
+    let (live,play) = crossing(.Play,false,.Unplanned,.{})
+    assert live is .Ok(_) && play.runs == 2 && !play.kept && !play.astray
 }
 test "a device that hangs keeps its window, and nobody tries again" {
     for mode in [Mode.Recover,.Play,.Smoke] {
