@@ -2,7 +2,7 @@
 
 [Rays to a light](../engine/panels_lit.blood) · [Places on a light](../engine/panels_spot.blood) · [Example](../examples/consumer/softcheck/main.blood) · [Check](../bench/soft_shadows.blood)
 
-`rakt.panels.lit` gives the light from a [rectangle, disc or ball](panels.md), less what stands in its way. A shadow is sharp where the blocker touches the floor and grows softer behind it. This is a CPU module for stills and baking, not for a live frame.
+`rakt.panels.lit` gives the light from a [rectangle, disc or ball](panels.md), less what stands in its way. A shadow is sharp where the blocker touches the floor and grows softer behind it. This CPU module is for stills and baking. The renderers do not use it.
 
 Each row shows one light with the hard shadow of one ray, with 16 rays, with 256 rays, and from a sum that shares no code with the engine.
 
@@ -24,7 +24,7 @@ The floor below the edge of a sheet, seen from above, for lights 0.5, 1 and 2 m 
 let e = rakt.panels.lit(light,trees,place,normal,16,pixel) ?? return .None
 ```
 
-`None` means what it means for `incoming`, or that the number of rays is not 1 to 1,024.
+`None` means the same as for `incoming`, or a number of rays outside 1 to 1,024.
 
 **Rays.** Take 16 for speed and 256 for a still picture. One ray gives a hard shadow: it goes to the middle of the light, or to one place in its part above the horizon.
 
@@ -69,40 +69,39 @@ The error is the difference from the sum, in percent of the unshadowed light at 
 | --- | ---: | ---: |
 | 16 rays, highest mean / worst error without the fence | 5 / 20% | 3.9 / 19.3% |
 | 10% to 90% width of six soft edges, against closed forms | 5% | 0.3% |
-| Middle of the edge, of its whole width | 2% | 0.7% |
 | Share of the light at 20 places, against closed forms, in points of 100 | 1.5 | 1.0 |
 | Mean of 1,024 turns of 16 rays, 0.5 m from a light of 2 × 1 m, in points of 100 | 0.5 | 0.1 |
 | Places in full light or full shadow that differ from `incoming` or 0, of 12,200 | 0 | 0 |
 
 Each check has a mistake planted beside it that must fail: 4 rays, one ray, equal counts, rays that start on the surface, a sheet that did not move.
 
-The tables are for one turn at each place. Over 32 other turns every mean held. The target for the worst place was missed here:
+The tables are for one turn at each place. Every mean also held over 32 other turns and in the pictures. The worst place missed its target here:
 
 | | Target | Places past it | Worst |
 | --- | ---: | ---: | ---: |
 | Edge under the disc, 256 rays | 3% | 2 of 6,528 | 3.05% |
 | Bars under the disc and the ball, 16 rays | 20% | 3 of 17,408 | 21.6% |
 | Fence under the disc and the ball, 256 rays | 5% | 6 of 15,360 | 5.7% |
+| Random boxes in front of balls, 256 rays | 3% | 1 of 291 | 3.1% |
 | Pictures above, 256 rays | 3% | 3 of 6,934 | 3.6% |
 | Pictures above, 16 rays | 20% | 3 of 6,934 | 26% |
 
 | Time to light one place | 1 light | 32 lights | 256 lights |
 | --- | ---: | ---: | ---: |
-| Point lamp, 1 ray | 0.25 µs | 11 µs | 69 µs |
-| Rectangle, 16 rays | 1.2 µs | 81 µs | 585 µs |
-| Disc, 16 rays | 1.4 µs | 96 µs | 706 µs |
-| Ball, 16 rays | 4.2 µs | 145 µs | 1,111 µs |
+| Point lamp, 1 ray | 0.28 µs | 11 µs | 76 µs |
+| Rectangle, 16 rays | 1.2 µs | 81 µs | 581 µs |
+| Disc, 16 rays | 1.5 µs | 97 µs | 705 µs |
+| Ball, 16 rays | 4.3 µs | 145 µs | 1,131 µs |
 
-The lights hang over 60 boxes and a ball, 17,000 triangles in two trees. With one ray for the 80% that are far, 256 lights take NEARTIME µs. Nothing is allocated. One core of a shared Linux x86-64 virtual machine.
+One core of a shared Linux x86-64 virtual machine, 17,000 triangles in two trees. With one ray for the 80% that are far, 256 lights take 196 to 273 µs. Nothing is allocated.
 
 ## Limits
 
-- Thin things are the hard case. 16 rays see a fence of 2 cm bars with an error of 7% on average and up to 32%. Take 256.
+- Thin things are the hard case. 16 rays see a fence of 2 cm bars with an error of 7 to 8% on average and up to 44%.
 - Nearer to a flat light than about a fifth of its width, the targets are missed, and more turns do not help. 0.1 m from a light 1 m wide the error is 7.6% on average and 54% at worst with 16 rays, 0.52% and 6.0% with 256.
 - A place exactly on the line where two walls meet can turn black. Move it a little into the room.
 - Rays start 0.5 mm off the surface and stop 0.5 mm short of the light (`LIFT`). Something closer than that casts no shadow. The shadow of a thing a few centimetres away moves by a few percent of its soft edge.
 - Leave the glowing surface itself, and a glass globe around a lamp, out of the trees. They would hide the light.
 - Everything in a tree blocks all light. There is no glass, and no leaf with holes.
 - There are no shadows in shiny reflection.
-- The Metal and Vulkan renderers do not use it.
 - Nothing was measured on a Mac.
