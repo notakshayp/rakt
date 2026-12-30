@@ -1,0 +1,234 @@
+namespace rakt.profile
+
+// The light of a real lamp in each direction, from an IES file (LM-63, type
+// C, without tilt). `read` takes files made by strangers. It checks every
+// count before it reserves memory and never opens another file. See
+// docs/light-profiles.md.
+
+/// The most bytes in a file, angles in one direction, and values in all.
+const LARGEST:u64 = 4194304
+const ANGLES:u64 = 721
+const VALUES:u64 = 262144
+/// The most candela in any direction.
+const BRIGHTEST:f64 = 1000000000.0
+const DEGREE:f64 = 0.017453292519943295
+
+/// Which part of the circle the planes of a file cover. The rest mirrors it.
+@derive(Copy)
+priv enum Part { Round, Quarter, Half, Across, Full }
+/// Made by `read`. Angles are in degrees, `table` holds candela, all angles
+/// `down` for the first plane `around`, then for the next.
+pub struct Profile { priv part:Part, priv down:Vec<f64>, priv around:Vec<f64>, priv table:Vec<f64>, priv total:f64, priv most:f64, priv bare:f64 }
+/// Why a file was refused: size, tilt, number, count, header, type, angles,
+/// seam or candela. `line` counts from one. It is zero for the whole file.
+@derive(Eq)
+pub struct Fault { pub code:str, pub line:u64 }
+
+// ---- Reading
+
+/// Where the reader is, and the line there.
+priv struct Place { at:u64, line:u64 }
+
+priv fn blank(c:u8) -> bool { c == 32 || c == 9 || c == 44 }
+/// Past one line end: CR, LF or both.
+priv fn turn(text:[u8],mut p:Place) {
+    p.at += if text[p.at] == 13 && p.at+1 < text.len() && text[p.at+1] == 10 { 2 } else { 1 }
+    p.line += 1
+}
+/// The next number and its line, or nothing at the end.
+priv fn next(text:[u8],mut p:Place) -> Option<(f64,u64)> fails { Fault } {
+    while p.at < text.len() { if blank(text[p.at]) { p.at += 1 } else if text[p.at] == 10 || text[p.at] == 13 { turn(text,mut p) } else { break } }
+    if p.at == text.len() { return .None }
+    let from = p.at
+    while p.at < text.len() && !blank(text[p.at]) && text[p.at] != 10 && text[p.at] != 13 { p.at += 1 }
+    let word = text[from..p.at]
+    // Longer than any honest number.
+    if word.len() > 64 { fail Fault {code:"number",line:p.line} }
+    let x = std.num.parse_f64_bytes(word) ?? fail Fault {code:"number",line:p.line}
+    // The parser takes "nan" and "inf", and gives infinity for 1e999.
+    if !std.f64.is_finite(x) { fail Fault {code:"number",line:p.line} }
+    .Some((x,p.line))
+}
+priv fn need(text:[u8],mut p:Place) -> (f64,u64) fails { Fault } { next(text,mut p)? ?? fail Fault {code:"count",line:p.line} }
+
+priv fn begins(s:[u8],word:str) -> bool {
+    if s.len() < word.len() { return false }
+    for i in 0..word.len() { if s[i] != word.byte(i) { return false } }
+    true
+}
+/// Go behind the TILT line. Returns whether the file is from before 1995.
+priv fn opening(text:[u8],mut p:Place) -> bool fails { Fault } {
+    if begins(text,"\u{feff}") { p.at = 3 }
+    let first = true
+    let old = true
+    while p.at < text.len() {
+        while p.at < text.len() && blank(text[p.at]) { p.at += 1 }
+        let from = p.at
+        while p.at < text.len() && text[p.at] != 10 && text[p.at] != 13 { p.at += 1 }
+        let to = p.at
+        while to > from && blank(text[to-1]) { to -= 1 }
+        let line = text[from..to]
+        if first && line.len() > 0 { first = false; old = !begins(line,"IES") || begins(line,"IESNA91") }
+        if begins(line,"TILT=") {
+            if line.len() != 9 || !begins(line,"TILT=NONE") { fail Fault {code:"tilt",line:p.line} }
+            return old
+        }
+        if p.at < text.len() { turn(text,mut p) }
+    }
+    fail Fault {code:"tilt",line:0}
+}
+
+/// How the planes cover the circle, or nothing if they do not.
+priv fn covered(around:[f64]) -> Option<Part> {
+    let last = around[around.len()-1]
+    if around.len() == 1 { return if last == 0.0 { .Some(.Round) } else { .None } }
+    if around[0] == 90.0 && last == 270.0 { return .Some(.Across) }
+    if around[0] != 0.0 { return .None }
+    if last == 90.0 { return .Some(.Quarter) }
+    if last == 180.0 { return .Some(.Half) }
+    // Some files leave out the plane at 360, which repeats the first.
+    let step:f64 = 0.0
+    for i in 1..around.len() { step = std.f64.max(step,around[i]-around[i-1]) }
+    if last > 180.0 && last <= 360.0 && 360.0-last <= step*1.001 { .Some(.Full) } else { .None }
+}
+
+/// Read the text of an IES file. Give the bytes as they are.
+pub fn read(text:[u8]) -> Profile fails { Fault } {
+    if text.len() == 0 || text.len() > LARGEST { fail Fault {code:"size",line:0} }
+    // Old programs end a file with Ctrl-Z.
+    let end = text.len()
+    while end > 0 && (blank(text[end-1]) || text[end-1] == 10 || text[end-1] == 13) { end -= 1 }
+    if end > 0 && text[end-1] == 26 { end -= 1 }
+    let body = text[0..end]
+    let p = Place {at:0,line:1}
+    let old = opening(body,mut p)?
+    // Lamps, lumen of each, multiplier, both counts, type, units, three sizes,
+    // ballast factor, a factor that later years use for other things, watts.
+    let head = [0.0f64;13]
+    let line = [0u64;13]
+    for i in 0u64..13 { let (x,l) = need(body,mut p)?; head[i] = x; line[i] = l }
+    for k in [(3u64,2.0f64),(4,1.0)] { let n = head[k.0]; if !(n >= k.1 && n <= ANGLES.to_f64() && n == std.f64.floor(n)) { fail Fault {code:"count",line:line[k.0]} } }
+    let tall = head[3].to_u64()
+    let wide = head[4].to_u64()
+    // Every number takes a digit and something before it.
+    if tall*wide > VALUES || (tall*wide+tall+wide)*2 > body.len()-p.at { fail Fault {code:"count",line:line[3]} }
+    if head[5] != 1.0 { fail Fault {code:"type",line:line[5]} }
+    if !(head[0] >= 1.0 && head[0] == std.f64.floor(head[0])) || !(head[1] >= 0.0 || head[1] == -1.0) || !std.f64.is_finite(head[0]*head[1]) || !(head[2] > 0.0) { fail Fault {code:"header",line:line[0]} }
+    if head[6] != 1.0 && head[6] != 2.0 { fail Fault {code:"header",line:line[6]} }
+    if !(head[10] > 0.0) || (old && !(head[11] > 0.0)) || head[12] < 0.0 { fail Fault {code:"header",line:line[10]} }
+    let factor = head[2]*head[10]*(if old { head[11] } else { 1.0 })
+    let down:Vec<f64> = Vec.with_capacity(tall)
+    let around:Vec<f64> = Vec.with_capacity(wide+1)
+    for i in 0..tall+wide {
+        let (x,l) = need(body,mut p)?
+        let first = i == 0 || i == tall
+        if !first && !(x > (if i < tall { down[i-1] } else { around[i-tall-1] })) { fail Fault {code:"angles",line:l} }
+        if i < tall { down.push(x) } else { around.push(x) }
+        if i+1 == tall && ((down[0] != 0.0 && down[0] != 90.0) || (x != 90.0 && x != 180.0)) { fail Fault {code:"angles",line:l} }
+    }
+    let part = covered(around.view_of()) ?? fail Fault {code:"angles",line:p.line}
+    let table:Vec<f64> = Vec.with_capacity(tall*(wide+1))
+    let most:f64 = 0.0
+    for i in 0..tall*wide {
+        let (x,l) = need(body,mut p)?
+        let c = x*factor
+        if !(c >= 0.0 && c <= BRIGHTEST) { fail Fault {code:"candela",line:l} }
+        table.push(c)
+        most = std.f64.max(most,c)
+    }
+    if next(body,mut p)? is .Some(more) { fail Fault {code:"count",line:more.1} }
+    if part is .Full {
+        if around[wide-1] == 360.0 {
+            // The last plane is the first one again, give or take a new reading.
+            for i in 0..tall { if std.f64.abs(table[i]-table[(wide-1)*tall+i]) > most*0.01 { fail Fault {code:"seam",line:p.line} } }
+        } else { around.push(360.0); for i in 0..tall { table.push(table[i]) } }
+    }
+    let total = whole(down.view_of(),around.view_of(),table.view_of())
+    if !(total > 0.0) { fail Fault {code:"candela",line:0} }
+    .{part:part,down:move down,around:move around,table:move table,total:total,most:most,bare:head[0]*head[1]}
+}
+
+/// All the light, exact for candela that run in straight lines over degrees.
+priv fn whole(down:[f64],around:[f64],table:[f64]) -> f64 {
+    let tall = down.len()
+    let sum:f64 = 0.0
+    for j in 0..around.len() {
+        let ring:f64 = 0.0
+        for i in 0..tall-1 {
+            // The two shares of a step, written so that a tiny one loses nothing.
+            let m = (down[i]+down[i+1])*0.5*DEGREE
+            let h = (down[i+1]-down[i])*0.5*DEGREE
+            let s = std.f64.sin(h)
+            let even = if h > 0.0 { std.f64.cos(m)*(std.f64.cos(h)-s/h) } else { 0.0 }
+            let lean = std.f64.sin(m)*s
+            ring += table[j*tall+i]*std.f64.max(0.0,lean+even)+table[j*tall+i+1]*std.f64.max(0.0,lean-even)
+        }
+        let before = if j == 0 { 0.0 } else { around[j]-around[j-1] }
+        let after = if j+1 == around.len() { 0.0 } else { around[j+1]-around[j] }
+        sum += ring*(if around.len() == 1 { 1.0 } else { (before+after)*0.5/(around[around.len()-1]-around[0]) })
+    }
+    sum*360.0*DEGREE
+}
+
+// ---- Asking
+
+priv fn unit(a:rakt.spatial.Point) -> Option<rakt.spatial.Point> {
+    // Divide by the largest part first, so that no square runs out of range.
+    if !std.f64.is_finite(a.x) || !std.f64.is_finite(a.y) || !std.f64.is_finite(a.z) { return .None }
+    let most = std.f64.max(std.f64.abs(a.x),std.f64.max(std.f64.abs(a.y),std.f64.abs(a.z)))
+    if most == 0.0 { return .None }
+    let b = rakt.spatial.v(a.x/most,a.y/most,a.z/most)
+    .Some(rakt.motion.scale(b,1.0/std.f64.sqrt(rakt.spatial.dot(b,b))))
+}
+/// The last entry that is not above `x`, and how far `x` is on the way to the
+/// next one.
+priv fn between(list:[f64],x:f64) -> (u64,f64) {
+    if list.len() == 1 { return (0,0.0) }
+    let low = 0u64
+    let high = list.len()-1
+    while high-low > 1 { let m = (low+high)/2; if list[m] <= x { low = m } else { high = m } }
+    (low,std.f64.min(std.f64.max((x-list[low])/(list[low+1]-list[low]),0.0),1.0))
+}
+
+/// Candela towards `to`. `way` points straight down from the lamp as it was
+/// measured, and `side` along its plane of 0 degrees. Seen from above, the
+/// plane of 90 degrees is a quarter turn counterclockwise from there. `None`
+/// for a direction without length and for a `side` that runs along `way`.
+pub fn candela(p:Profile,way:rakt.spatial.Point,side:rakt.spatial.Point,to:rakt.spatial.Point) -> Option<f64> {
+    let w = unit(way) ?? return .None
+    let across = rakt.spatial.cross(unit(side) ?? return .None,w)
+    // Rounding alone leaves a little of a side that runs along the lamp.
+    if rakt.spatial.dot(across,across) < 0.000000000001 { return .None }
+    let ninety = unit(across) ?? return .None
+    let t = unit(to) ?? return .None
+    let x = rakt.spatial.dot(t,rakt.spatial.cross(w,ninety))
+    let y = rakt.spatial.dot(t,ninety)
+    let down = std.f64.atan2(std.f64.sqrt(x*x+y*y),rakt.spatial.dot(t,w))/DEGREE
+    // Nothing was measured outside. Rounding must not cut the last angle off.
+    let tall = p.down.len()
+    if down < p.down[0]-0.000000001 || down > p.down[tall-1]+0.000000001 { return .Some(0.0) }
+    let turn = std.f64.atan2(y,x)/DEGREE
+    if turn < 0.0 { turn += 360.0 }
+    let around = match p.part {
+        .Round => 0.0,
+        .Quarter => { let h = std.f64.min(turn,360.0-turn); std.f64.min(h,180.0-h) },
+        .Half => std.f64.min(turn,360.0-turn),
+        .Across => if turn < 90.0 { 180.0-turn } else if turn > 270.0 { 540.0-turn } else { turn },
+        .Full => turn,
+    }
+    let (i,a) = between(p.down.view_of(),down)
+    let (j,b) = between(p.around.view_of(),around)
+    let one = p.table[j*tall+i]+(p.table[j*tall+i+1]-p.table[j*tall+i])*a
+    if b == 0.0 { return .Some(one) }
+    let k = (j+1)*tall+i
+    let two = p.table[k]+(p.table[k+1]-p.table[k])*a
+    .Some(one+(two-one)*b)
+}
+
+/// All the light that leaves the lamp, in lumen, from the table.
+pub fn lumens(p:Profile) -> f64 { p.total }
+/// The most candela in any direction.
+pub fn peak(p:Profile) -> f64 { p.most }
+/// The lumen of the bare lamps inside, as the file states them. Less than that
+/// leaves the lamp. `None` where the file gives none.
+pub fn rated(p:Profile) -> Option<f64> { if p.bare > 0.0 { .Some(p.bare) } else { .None } }
