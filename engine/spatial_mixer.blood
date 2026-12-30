@@ -41,6 +41,7 @@ pub struct Stereo { pub left:f64 = 0.0, pub right:f64 = 0.0 }
 
 priv struct Voice {
     cue:Cue
+    repeat_key:u64 = 0
     active:bool = false
     done:bool = false
     phase:f64 = 0.0
@@ -175,12 +176,22 @@ priv fn voice_index(m:Mixer,id:u64) -> Option<u64> {
 }
 
 pub fn queue(mut m:Mixer,c:Cue) -> bool {
+    queue_cue(mut m,c,0)
+}
+
+/// Queue a sound that may occupy only one active voice per nonzero key.
+/// A strictly higher priority repeat replaces the current voice for that key.
+pub fn queue_exclusive(mut m:Mixer,c:Cue,key:u64) -> bool {
+    key != 0 && queue_cue(mut m,c,key)
+}
+
+priv fn queue_cue(mut m:Mixer,c:Cue,key:u64) -> bool {
     if c.id == 0 || c.at < m.meters.samples || c.frames == 0 || c.frames > 86400000 ||
        !valid_motion(c.source) || c.bus >= m.gains.len() || !(c.gain >= 0.0 && c.gain <= 1.0) ||
        voice_index(m,c.id) is .Some(_) || m.voices.len() >= 2*m.limit { return false }
     let capacity = m.capacity
     // The path query keeps eight taps and may insert a ninth before trimming.
-    m.voices.push(.{cue:c,page:Vec.filled<f64>(capacity,0.0),delayed:Vec.filled<f64>(HISTORY,0.0),
+    m.voices.push(.{cue:c,repeat_key:key,page:Vec.filled<f64>(capacity,0.0),delayed:Vec.filled<f64>(HISTORY,0.0),
         paths:.{reflected:Vec.with_capacity<Tap>(9)}})
     if m.headphones {
         let last = m.voices.len()-1
@@ -188,6 +199,44 @@ pub fn queue(mut m:Mixer,c:Cue) -> bool {
     }
     count_buffers(mut m)
     true
+}
+
+test "exclusive repeat replaces its own voice at capacity and frees the key after its tail" {
+    let m = open(2,4,1) ?? { assert false; return }
+    let cue = Cue {id:1,at:0,frames:4,source:.{position:.{}},priority:5}
+    let pcm:[u8;8] = [0;8]
+    assert !queue_exclusive(mut m,cue,0)
+    assert queue_exclusive(mut m,cue,7) && feed(mut m,1,0,pcm)
+    cue.id = 2
+    cue.priority = 1
+    assert queue_exclusive(mut m,cue,8) && feed(mut m,2,0,pcm)
+    cue.id = 3
+    cue.at = 1
+    cue.priority = 6
+    assert queue_exclusive(mut m,cue,7) && feed(mut m,3,0,pcm)
+    cue.id = 4
+    cue.at = 2
+    assert queue_exclusive(mut m,cue,7) && feed(mut m,4,0,pcm)
+    let ear = Listener {motion:.{position:.{}}}
+    let output = Vec.with_capacity<Stereo>(4096)
+    assert render_into(mut m,.{},ear,4,mut output)
+    let log = events(mut m)
+    assert log.len() == 5
+    assert log[2].id == 1 && log[2].kind == STOLEN && log[2].sample == 1
+    assert log[3].id == 3 && log[3].kind == START && log[3].sample == 1
+    assert log[4].id == 4 && log[4].kind == REJECTED && log[4].sample == 2
+    cue.id = 5
+    cue.at = 5+HISTORY
+    cue.priority = 0
+    assert queue_exclusive(mut m,cue,7) && feed(mut m,5,0,pcm)
+    assert render_into(mut m,.{},ear,HISTORY,mut output)
+    assert render_into(mut m,.{},ear,2,mut output)
+    let tail = events(mut m)
+    assert tail.len() == 3
+    assert tail[0].id == 2 && tail[0].kind == END && tail[0].sample == 4+HISTORY
+    assert tail[1].id == 3 && tail[1].kind == END && tail[1].sample == 5+HISTORY
+    assert tail[2].id == 5 && tail[2].kind == START && tail[2].sample == 5+HISTORY
+    assert metrics(m).underruns == 0
 }
 
 test "headphone history follows existing and new voices without charging speakers" {
@@ -281,8 +330,15 @@ test "mixer event storage preserves the cap and snapshots across a drain" {
 priv fn admit(mut m:Mixer,index:u64) {
     let count = 0u64
     let low = index
+    let key = m.voices[index].repeat_key
+    let repeat = false
     for i in 0..m.voices.len() {
         if !m.voices[i].active || m.voices[i].done { continue }
+        if key != 0 && m.voices[i].repeat_key == key {
+            low = i
+            repeat = true
+            break
+        }
         let candidate = m.voices[i].cue
         let victim = m.voices[low].cue
         if count == 0 || candidate.priority < victim.priority ||
@@ -292,7 +348,7 @@ priv fn admit(mut m:Mixer,index:u64) {
         count += 1
     }
     let c = m.voices[index].cue
-    if count >= m.limit {
+    if repeat || count >= m.limit {
         if m.voices[low].cue.priority >= c.priority {
             m.voices[index].done = true
             m.meters.rejected += 1
@@ -309,6 +365,17 @@ priv fn admit(mut m:Mixer,index:u64) {
     m.voices[index].active = true
     m.meters.starts += 1
     mark(mut m,c.id,START,c.at)
+}
+
+priv fn repeats_compete(m:Mixer,due:[u64]) -> bool {
+    for i in 0..due.len() {
+        let key = m.voices[due[i]].repeat_key
+        if key == 0 { continue }
+        for j in 0..i {
+            if m.voices[due[j]].repeat_key == key { return true }
+        }
+    }
+    false
 }
 
 /// Consider all arrivals at the sample before starting a competing voice.
@@ -329,7 +396,7 @@ priv fn admit_batch(mut m:Mixer,first:u64,at:u64) {
     for voice in m.voices {
         if voice.active && !voice.done { active += 1 }
     }
-    if active+count > m.limit {
+    if active+count > m.limit || repeats_compete(m,due[0..count]) {
         for i in 1..count {
             let next = due[i]
             let priority = m.voices[next].cue.priority
