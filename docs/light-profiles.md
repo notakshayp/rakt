@@ -57,6 +57,7 @@ It matters only for lopsided lamps. If one looks mirrored next to its data sheet
 LM-63 files of 1986, 1991, 1995, 2002 and 2019 with type C angles and `TILT=NONE`. That is the common form for room and street lamps.
 
 - Planes may cover the full circle, a half, a quarter, 90 to 270 degrees, or be a single one for a lamp that is even all round. The rest mirrors them. A full circle may leave out its plane at 360 degrees.
+- The planes at 0 and 360 degrees are one. Where a file gives two readings for it, both are joined, each counting by the gap to the plane on its side. So the light does not jump there and the lumen stay the same.
 - Between angles, candela run in straight lines over degrees. Outside the measured angles there is no light.
 - Candela are multiplied by the multiplier and the ballast factor. A third factor counts only where the first line starts with `IESNA91` or does not start with `IES`. Later files use that place for other things.
 - Numbers may be split over lines as they come, with spaces, tabs or commas, and with any kind of line end.
@@ -94,6 +95,7 @@ blood run iescheck.main --release
 | Lumen of the four, against Python | 1e-9 | 2e-16 | |
 | The same from 1,000,000 directions | 0.5% | below 0.0001% | plain mean of the table: 2 to 25% off |
 | One lamp with full, half and quarter planes | 1e-12 of the peak | 2e-16 | gap at 360 degrees left open: 1.7% off |
+| Both sides of a seam where the file reads 100 and 104 cd, and its lumen | 102, 102 and 631.4601 within 1e-9 | 102, 102 and 631.4601, within 1e-12 | readings kept apart: 104 and 100 |
 | Third factor of 1.1 | counts in 1986 and 1991 only | so it is | |
 | Cosine table against a disc of 1 mm in `rakt.panels` | 0.01% | 0.0003% | |
 | 1,000 cd cosine lamp, 2.5 m up and 1.5 m aside | 86.505 lx | 86.505 lx | same all round: 100.88 lx, upside down: 0 |
@@ -101,8 +103,9 @@ blood run iescheck.main --release
 | The same lamp written in other ways | all 12 | 12 | |
 | Cut at each of 275 places | only without its last line end | so it is | |
 | 10,000 changed bytes and 1,176 changed numbers | no crash, no unsound light | 0 | |
+| 1, 32 and 256 lamps, places with light from profiles and from bare lamps | above 10% each | 100% | only the light of the profiles lost: 0% and 100% |
 | Memory for a short file that promises 262,144 values | at most 4 KiB | 0 | |
-| Pixels in the picture file, against the same wall worked out another way | all within 1 of 255 | all 157,696 | the wall beside it: most of them differ. A file with one row too few: refused |
+| Pixels in the picture file, against the same wall worked out another way | all within 1 of 255 | all 157,696 | the wall beside it: most of them differ. A file with one row too few, or a see-through pixel: refused |
 
 Sound means: candela in 55 directions lie between zero and the peak, and the lumen between zero and 4π times the peak.
 
@@ -118,7 +121,7 @@ Times on one core of a busy, shared Linux x86-64 virtual machine, in ten runs:
 
 Two loops time a lookup and must agree within a factor of 3. The ten runs gave 0.8 to 1.1. A lookup reserves no memory. It costs several times as much as a plain lamp, so give profiles to the lamps whose shape is seen.
 
-Outside this repository, 62 different files were read as well, most of them from makers. Lumen and candela match Python within 1e-13, except next to straight down and up, where rounding leaves up to 2e-7 of the peak. The files hold single planes, quarters, halves, full circles with and without a plane at 360 degrees, and one runs from 90 to 270. None shines only upwards: a made-up lamp stands in for that form. Two files showed that `END` must be skipped and that the plane at 360 degrees can be 2.1% off.
+Outside this repository, 62 different files were read as well, most of them from makers. Lumen and candela match Python within 1e-13, except next to straight down and up, where rounding leaves up to 2e-7 of the peak. The files hold single planes, quarters, halves, full circles with and without a plane at 360 degrees, and one runs from 90 to 270. None shines only upwards: a made-up lamp stands in for that form. Two files showed that `END` must be skipped and that the plane at 360 degrees can be 2.1% off. This was before the two readings at a seam were joined, which changes only files whose readings differ there.
 
 ## Limits
 
