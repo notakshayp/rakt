@@ -62,9 +62,43 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | --- | --- |
 | Every push to a pull request | `blood check`, `blood test`, the build, the policy check and `blood check` on the separate packages, on Linux and macOS |
 | Every night on main, if it changed since the last pass | `blood run rakt.bench` on both, `rakt.compare` on Linux and the Mac app packages |
-| Every push to a `release/` branch or a `v` tag | The same as the nightly run |
+| Every push to a `release/` branch | Both full suites, the Linux comparison and Mac packaging |
+| Every `v` tag | Link to a verified release run on the same commit, or run the full matrix |
 
 Pull requests don't run the full suite in CI. Authors run `blood run rakt.bench` and `blood run rakt.compare -- HEAD^1` on the committed revision and post the results. Before a release, push its commit to a `release/` branch and tag it only after both platforms pass. To run the full suite on any other branch, start **Nightly** by hand from the Actions page.
+
+### Verify a version tag
+
+Open the tag's **plan** summary. A reused result links to the original Nightly run.
+The most recent release push for this exact commit must have started within
+24 hours, after the last successful main run. Both platform jobs must have
+passed the shared suite and published the report. Linux must also have passed
+the speed comparison and macOS must have packaged the apps and built the
+separate Metal consumer. A successful retry can supply the missing platform.
+Incomplete job lists, missing steps and failed release lookups all trigger a
+fresh matrix. Manual runs always request fresh checks.
+
+To try the decision without pushing a tag, use a trusted checkout with Bash,
+jq and an authenticated GitHub CLI. Supply a release branch commit as `REV`.
+This only reads Actions metadata. It never downloads or executes a build.
+
+```sh
+(
+  set -eo pipefail
+  d=$(mktemp -d)
+  export GITHUB_REPOSITORY=notakshayp/rakt GITHUB_SERVER_URL=https://github.com
+  export GITHUB_EVENT_NAME=push GITHUB_REF=refs/tags/v-example
+  export GITHUB_SHA=${REV:?set REV to the full release commit}
+  export GITHUB_OUTPUT="$d/output" GITHUB_STEP_SUMMARY="$d/summary"
+  sed -n '/^          runs=/,/^          echo "run=/p' .github/workflows/nightly.yml |
+    bash -eo pipefail
+  cat "$d/output" "$d/summary"
+)
+```
+
+`run=false` with a link means the tag would reuse the proof. Try a commit
+without a release run to see `run=true`. The same commit becomes ineligible
+as the main comparison changes or the proof expires.
 
 If a nightly job fails on main, the workflow opens an issue or adds to the open one. Fix that before merging other work.
 
