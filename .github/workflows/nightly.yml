@@ -1,0 +1,447 @@
+name: Nightly
+# Main runs when changed and publishes a release when everything passes.
+# Release branches always test, and release/verify-* uses only Linux so that
+# pull requests keep the few macOS runners. A version tag can point to the full
+# release run that just verified its exact commit.
+on:
+  schedule:
+    - cron: "23 8 * * *"
+    - cron: "23 20 * * *"
+  workflow_dispatch:
+  push:
+    branches: ["release/**"]
+    tags: ["v*"]
+permissions:
+  contents: read
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/release/') }}
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      base: ${{ steps.last.outputs.base }}
+      run: ${{ steps.last.outputs.run }}
+      parts: ${{ steps.split.outputs.parts }}
+      whole: ${{ steps.split.outputs.whole }}
+    steps:
+      - name: Find the last main revision that passed
+        id: last
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs"
+          tag=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then tag=true; fi
+          if ! main=$(gh api "$runs?branch=main&status=success&per_page=1" |
+              jq -ce 'if .total_count == 0 and .workflow_runs == [] then {head_sha:"",updated_at:""}
+                      else .workflow_runs[0] | select(.head_branch == "main" and .conclusion == "success"
+                        and (.head_sha | test("^[0-9a-f]{40}$")) and (.updated_at | fromdateiso8601))
+                        | {head_sha,updated_at} end'); then
+            # Preserve normal main/release failures. A tag can still do a
+            # fresh run using the comparison step's first-parent fallback.
+            if [[ "$tag" != true ]]; then exit 1; fi
+            echo "Main lookup failed. Testing against the first parent." >> "$GITHUB_STEP_SUMMARY"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base=$(jq -r .head_sha <<< "$main")
+          run=true
+          if test "$GITHUB_EVENT_NAME" = schedule && test "$base" = "$GITHUB_SHA"; then
+            run=false
+            echo "Main has not changed since $base passed." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$tag" == true ]]; then
+            # Only the latest release push qualifies. Do not search past a
+            # failed or unfinished run, or reuse a comparison after base moved.
+            if id=$(gh api "$runs?event=push&head_sha=$GITHUB_SHA&per_page=100" |
+                jq -er --argjson main "$main" '
+                  [.workflow_runs[] | select(.head_branch | startswith("release/"))]
+                  | max_by(.id)
+                  | select(.event == "push" and .path == ".github/workflows/nightly.yml"
+                      and .head_repository.full_name == env.GITHUB_REPOSITORY
+                      and .head_sha == env.GITHUB_SHA and .status == "completed"
+                      and .conclusion == "success" and (.created_at | fromdateiso8601) >= now - 86400
+                      and .created_at > $main.updated_at)
+                  | .id | numbers') &&
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?filter=latest&per_page=100" |
+                jq -e --argjson id "$id" '
+                  def passed($step): any(.steps[]; .name == $step and .conclusion == "success");
+                  def verified($name; $step):
+                    [.jobs[] | select(.name == $name)] | length == 1 and
+                    (.[0] | .run_id == $id and .head_sha == env.GITHUB_SHA
+                      and .status == "completed" and .conclusion == "success"
+                      and passed($step));
+                  .total_count == (.jobs | length)
+                  and verified("linux-x86_64"; "Join the parts and check the baselines")
+                  and verified("macos-arm64"; "Join the parts and check the baselines")
+                  and verified("speed"; "Compare hot paths with the last main revision that passed")
+                  and verified("package macos-arm64"; "Package Mac apps and build the standalone Metal consumer")
+                ' >/dev/null; then
+              run=false
+              echo "Reused [Linux and macOS verification]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id) for $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "No matching release proof. Running the full suite." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          # Comparing a revision with itself says nothing. Use its first parent.
+          if test "$base" = "$GITHUB_SHA"; then base=""; fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - name: Split the suite
+        id: split
+        env:
+          MAC: ${{ !startsWith(github.ref, 'refs/heads/release/verify-') }}
+        run: |
+          # Three macOS parts and the packages leave a runner for pull requests.
+          whole=$(jq -cn --argjson mac "$MAC" '
+            [{platform:"linux-x86_64",runner:"ubuntu-24.04",of:6}]
+            + if $mac then [{platform:"macos-arm64",runner:"macos-26",of:3}] else [] end')
+          echo "whole=$whole" >> "$GITHUB_OUTPUT"
+          echo "parts=$(jq -c '[.[] | . + {part: range(1; .of + 1)}]' <<< "$whole")" >> "$GITHUB_OUTPUT"
+  suite:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    name: ${{ matrix.platform }} part ${{ matrix.part }}/${{ matrix.of }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.parts) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+        id: blood
+        with:
+          objects: part-${{ matrix.part }}
+      - name: Install Vulkan with a software device, its validation layer and ALSA
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q mesa-vulkan-drivers libvulkan-dev libx11-dev glslang-tools vulkan-validationlayers xvfb libasound2-dev
+      - name: Run one part of the shared portable benchmarks
+        run: blood run rakt.bench -- --part ${{ matrix.part }}/${{ matrix.of }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: suite-${{ matrix.platform }}-${{ matrix.part }}
+          path: out/benchmarks/part-${{ matrix.part }}.json
+          retention-days: 7
+          overwrite: true
+      # Only a passing main job can fill this cache. Do not persist .blood,
+      # test verdicts or the rest of the runner home.
+      - name: Save Blood native objects
+        if: success() && github.ref == 'refs/heads/main' && steps.blood.outputs.save-key != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/blood-objects
+          key: ${{ steps.blood.outputs.save-key }}
+  whole:
+    needs: [plan, suite]
+    if: "!cancelled() && needs.plan.outputs.run == 'true'"
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.whole) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: suite-${{ matrix.platform }}-*
+          path: out/benchmarks
+          merge-multiple: true
+      - name: Join the parts and check the baselines
+        run: blood run rakt.bench -- --join ${{ matrix.of }}
+      - name: Publish benchmark results in the run summary
+        if: always()
+        run: |
+          if test -s out/benchmarks/report.md; then
+            cat out/benchmarks/report.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Benchmark runner did not produce a report. See the step log." >> "$GITHUB_STEP_SUMMARY"
+          fi
+  speed:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          # The first parent is the fallback for the speed comparison.
+          fetch-depth: 2
+      - uses: ./.github/actions/blood
+      - name: Compare hot paths with the last main revision that passed
+        env:
+          BASE: ${{ needs.plan.outputs.base }}
+        run: |
+          if test -n "$BASE"; then git fetch --depth=1 origin "$BASE"; else BASE=HEAD^1; fi
+          blood run rakt.compare -- "$BASE"
+      - name: Publish the comparison in the run summary
+        if: always()
+        run: if test -s out/compare/report.md; then cat out/compare/report.md >> "$GITHUB_STEP_SUMMARY"; fi
+  package:
+    needs: plan
+    # A tag that reuses a verified run still needs its downloads.
+    if: needs.plan.outputs.run == 'true' || startsWith(github.ref, 'refs/tags/v')
+    name: package ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.whole) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - name: Name the build
+        id: build
+        run: |
+          rev=$(git rev-parse HEAD)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version=${GITHUB_REF_NAME#v}
+          else version="nightly-$(TZ=UTC0 git show -s --date=format-local:%Y%m%d --format=%cd HEAD)-${rev:0:8}"; fi
+          echo "name=rakt-$version" >> "$GITHUB_OUTPUT"
+          mkdir -p assets "staged/notices"
+          cp LICENSE THIRD_PARTY_NOTICES.md SECURITY.md staged/
+          cp "$RUNNER_TEMP"/toolchain/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} staged/notices/
+          echo "$rev" > staged/REVISION
+      - name: Package the Linux command line, sample game and SDK
+        if: runner.os == 'Linux'
+        env:
+          NAME: ${{ steps.build.outputs.name }}
+        run: |
+          rev=$(git rev-parse HEAD)
+          sdk="$NAME-sdk" linux="$NAME-linux-x86_64"
+          cp -R staged "$sdk"
+          git archive "$rev" examples/consumer | tar -xf - -C "$sdk"
+          git archive "$rev" LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$sdk/examples/consumer/kit"
+          cp docs/evidence/ember.wav "$sdk/examples/consumer/starter/ember.wav"
+          cp -R "$sdk/examples/consumer" "$RUNNER_TEMP/consumer"
+          cp -R staged "$linux"
+          blood build rakt.headless --release -o "$linux/rakt"
+          cp -R fixtures "$linux/"
+          (
+            cd "$RUNNER_TEMP/consumer"
+            blood build yard.scaffold -o buoy-maker
+            ./buoy-maker north "$rev" console
+            ./buoy-maker north "$rev" verify
+          )
+          cp -R "$RUNNER_TEMP/consumer/north/release" "$linux/buoy"
+          for name in "$sdk" "$linux"; do
+            if grep -aErl '/home/runner/' "$name"; then echo "A package contains a build path"; exit 1; fi
+            tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --format=%ct HEAD)" -cf - "$name" | gzip -n -9 > "assets/$name.tar.gz"
+          done
+          # Play from the archive, the way a player gets it.
+          tar xzf "assets/$linux.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/$linux"
+          ./rakt replay fixtures/ember.rkt --verify
+          (cd buoy && ./buoy right | jq -e --arg rev "$rev" '.revision == $rev and .covered == 2048 and .audio_frames == 70000')
+      - name: Package Mac apps and build the standalone Metal consumer
+        if: runner.os == 'macOS'
+        run: |
+          blood build rakt.main -o rakt
+          ./rakt scenario run panorama --json --record
+          mkdir -p out/Signal.app/Contents/MacOS out/Signal.app/Contents/Resources
+          cp games/signal/Info.plist out/Signal.app/Contents/
+          cp games/signal/signal.metal out/Signal.app/Contents/Resources/
+          blood build rakt.signal_game -o out/Signal.app/Contents/MacOS/signal
+          codesign --force --sign - out/Signal.app
+          codesign --verify --strict out/Signal.app
+          blood build rakt.signal.score -o out/score
+          (cd out && ./score)
+          test "$(wc -c <out/signal.wav)" -eq 384044
+          mkdir -p out/Ember.app/Contents/MacOS out/Ember.app/Contents/Resources
+          mkdir -p out/Watch.app/Contents/MacOS out/Watch.app/Contents/Resources
+          cp platform/Info.plist out/Ember.app/Contents/
+          cp platform/Watch.plist out/Watch.app/Contents/Info.plist
+          cp fixtures/ember.rkt out/Watch.app/Contents/Resources/demo.rkt
+          blood build rakt.arcade -o out/Ember.app/Contents/MacOS/ember
+          blood build rakt.viewer -o out/Watch.app/Contents/MacOS/watch
+          blood build rakt.brand.mac_icon -o out/pack-icon
+          ./out/pack-icon
+          cp out/rakt.icns out/Ember.app/Contents/Resources/
+          cp games/ridge.metal out/rakt.icns out/Watch.app/Contents/Resources/
+          codesign --force --sign - out/Ember.app
+          codesign --force --sign - out/Watch.app
+          codesign --verify --strict out/Ember.app
+          codesign --verify --strict out/Watch.app
+          mkdir -p out/Lookout.app/Contents/MacOS out/Lookout.app/Contents/Resources
+          cp platform/Lookout.plist out/Lookout.app/Contents/Info.plist
+          cp games/ridge.metal out/rakt.icns out/Lookout.app/Contents/Resources/
+          blood build rakt.lookout_game -o out/Lookout.app/Contents/MacOS/lookout
+          codesign --force --sign - out/Lookout.app
+          codesign --verify --strict out/Lookout.app
+          mkdir -p out/MetalCheck.app/Contents/MacOS out/MetalCheck.app/Contents/Resources
+          cp platform/MetalCheck.plist out/MetalCheck.app/Contents/Info.plist
+          cp platform/probe.metal out/rakt.icns out/MetalCheck.app/Contents/Resources/
+          blood build rakt.mac.probe -o out/MetalCheck.app/Contents/MacOS/metalcheck
+          codesign --force --sign - out/MetalCheck.app
+          codesign --verify --strict out/MetalCheck.app
+          mkdir -p out/RidgeCheck.app/Contents/MacOS out/RidgeCheck.app/Contents/Resources
+          cp platform/RidgeCheck.plist out/RidgeCheck.app/Contents/Info.plist
+          cp games/ridge.metal out/panorama.rkt out/rakt.icns out/RidgeCheck.app/Contents/Resources/
+          blood build rakt.mac.inspect_walk -o out/RidgeCheck.app/Contents/MacOS/ridgecheck
+          codesign --force --sign - out/RidgeCheck.app
+          codesign --verify --strict out/RidgeCheck.app
+          # No games, MCP transport or bundled app code in the consumer workspace.
+          rev=$(git rev-parse HEAD)
+          device=$(./rakt doctor --json)
+          stage=$(mktemp -d)
+          git archive "$rev" examples/consumer | tar -xf - -C "$stage"
+          root="$stage/examples/consumer"
+          git archive "$rev" LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$root/kit"
+          cd "$root"
+          blood check
+          blood test
+          mkdir -p Prism.app/Contents/MacOS Prism.app/Contents/Resources
+          cp prism/Info.plist Prism.app/Contents/
+          cp prism/prism.metal kit/platform/scene.metal Prism.app/Contents/Resources/
+          blood build prism.main -o Prism.app/Contents/MacOS/prism
+          codesign --force --sign - Prism.app
+          codesign --verify --strict Prism.app
+          mkdir -p Quay.app/Contents/MacOS Quay.app/Contents/Resources
+          cp quay/Info.plist Quay.app/Contents/
+          cp kit/platform/scene.metal Quay.app/Contents/Resources/
+          blood build quay.main -o Quay.app/Contents/MacOS/quay
+          codesign --force --sign - Quay.app
+          codesign --verify --strict Quay.app
+          if echo "$device" | grep -q '"gpu":"metal_device_available"'; then
+            echo yes > Prism.app/Contents/Resources/scene-check.txt
+            codesign --force --sign - Prism.app
+            codesign --verify --strict Prism.app
+            ./Prism.app/Contents/MacOS/prism
+            cat prism-results/scene.json >> "$GITHUB_STEP_SUMMARY"
+            ./Quay.app/Contents/MacOS/quay
+            cat quay-results/scene.json >> "$GITHUB_STEP_SUMMARY"
+            echo "Quay offscreen captures matched. Live drawable copies require the desktop suite." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Skipped Prism and Quay scene captures. No Metal device on this runner." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Archive the Mac apps
+        if: runner.os == 'macOS'
+        env:
+          NAME: ${{ steps.build.outputs.name }}
+        run: |
+          mac="$NAME-macos-arm64"
+          cp -R staged "$mac"
+          cp -R rakt fixtures "$mac/"
+          for app in Signal Ember Lookout Watch; do ditto "out/$app.app" "$mac/$app.app"; done
+          if grep -aErl '/Users/runner/' "$mac"; then echo "A package contains a build path"; exit 1; fi
+          ditto -c -k --keepParent "$mac" "assets/$mac.zip"
+          # Check the apps that come back out of the archive.
+          ditto -x -k "assets/$mac.zip" "$RUNNER_TEMP/unpacked"
+          for app in "$RUNNER_TEMP/unpacked/$mac"/*.app; do codesign --verify --strict "$app"; done
+          (cd "$RUNNER_TEMP/unpacked/$mac" && ./rakt replay fixtures/ember.rkt --verify)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: package-${{ matrix.platform }}
+          path: assets/*
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+  release:
+    needs: [plan, whole, speed, package]
+    # Main publishes only after every check passed. A tag may instead rely on
+    # the verified run that the plan linked.
+    if: >-
+      !cancelled() && needs.package.result == 'success' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
+      ((needs.whole.result == 'success' && needs.speed.result == 'success') ||
+       (startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.run == 'false'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: package-*
+          path: assets
+          merge-multiple: true
+      - name: Publish the downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd assets
+          version=$(ls rakt-*-sdk.tar.gz); version=${version#rakt-}; version=${version%-sdk.tar.gz}
+          sha256sum rakt-* > "$RUNNER_TEMP/sums"
+          mv "$RUNNER_TEMP/sums" "rakt-$version-SHA256SUMS"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tag=$GITHUB_REF_NAME; else tag=$version; fi
+          if have=$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null); then
+            # Someone wrote this release by hand, or this is a retry. Keep
+            # what is there and add only the missing files.
+            for file in *; do
+              if grep -qxF "$file" <<< "$have"; then echo "Kept the existing $file"; else gh release upload "$tag" "$file"; fi
+            done
+            exit 0
+          fi
+          {
+            echo "Built from $GITHUB_SHA. [Checks]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+            echo
+            echo "- **Mac with Apple Silicon:** \`rakt-$version-macos-arm64.zip\` has Last Light (Signal), Ember, Lookout, the replay viewer (Watch) and the \`rakt\` command. The apps are not notarized, so macOS asks before the first launch."
+            echo "- **Linux x86-64:** \`rakt-$version-linux-x86_64.tar.gz\` has the \`rakt\` command without a window and the Buoy console sample."
+            echo "- **SDK:** \`rakt-$version-sdk.tar.gz\` has the engine source and the example packages."
+          } > "$RUNNER_TEMP/notes.md"
+          flags=(--title "Rakt Engine $version" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes)
+          if [[ "$tag" == *-* ]]; then flags+=(--prerelease); fi
+          if [[ "$tag" == nightly-* ]]; then
+            flags+=(--target "$GITHUB_SHA")
+            last=$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // ""')
+            if test -n "$last"; then flags+=(--notes-start-tag "$last"); fi
+          else
+            flags+=(--verify-tag)
+          fi
+          gh release create "$tag" "${flags[@]}" -- *
+  report:
+    needs: [plan, whole, speed, package, release]
+    if: always() && github.ref == 'refs/heads/main' && needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Open or update one issue when a job fails
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.plan.outputs.base }}
+        run: |
+          # A job that never got a runner is cancelled, so it is not a failure.
+          # Its missing part also fails the joined report, which only counts
+          # when every part ran.
+          failed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" --jq '
+            [.jobs[] | select(.conclusion == "cancelled") | .name | split(" part ")[0]] as $absent
+            | [.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name
+               | select(. as $name | $absent | index($name) | not)] | join(", ")')
+          if test -z "$failed"; then exit 0; fi
+          title="Nightly suite fails on main"
+          body="**$failed** failed on $GITHUB_SHA. [Open the run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+          if test -n "$BASE"; then
+            body="$body [Changes since the last pass]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$BASE...$GITHUB_SHA)."
+          fi
+          body="$body Fix this before merging other work."
+          number=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" --jq "[.[] | select(.title == \"$title\") | .number][0] // \"\"")
+          if test -n "$number"; then
+            gh api "repos/$GITHUB_REPOSITORY/issues/$number/comments" -f body="$body" --silent
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$title" -f body="$body" --silent
+          fi

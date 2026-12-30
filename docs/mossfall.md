@@ -53,9 +53,24 @@ The export writes `prism-results/mossfall/pose-<tick>.json` with the camera, inp
 | `owners` | One-based game asset ID |
 | `detail` | Selected tier plus one |
 
+For [#3](https://github.com/notakshayp/rakt/issues/3), the **Mossfall route** benchmark archives 49 complete 320×180 PNGs across ticks 0, 420, 564, 775, 825 and 1079, including the tick-825 `unlit` view. Each input must be a regular file no larger than 256 KiB. The planned `color` and unculled `all` must have identical decoded pixels at each tick, and all six decoded color views must be distinct. The benchmark retains the original PNG bytes and the six pose records.
+
+From the repository root, run `blood test -k "Mossfall route rejects incomplete captures"` with the pinned compiler. The test accepts intact captures, then rejects a repeated color pair, a changed `color` without its matching `all`, an `unlit` image missing its last byte, and a valid PNG of the wrong size. A matching replacement pair from a distinct pose or a same-sized substituted diagnostic can still pass this archive check. The foreground Metal run below measures device rendering and display timing separately.
+
 ## Check interaction reach
 
-In the exported SDK, run `blood run prism.mossfall_reach --release` to exercise the interaction at the courier. The first press uses the shared gameplay and CPU collision path with a solid collider in front of the courier. The second press removes that collider at the same camera pose. The first press must leave reach, lamp and cue false. With a clear path all three become true. The **Mossfall interaction** benchmark runs the same check. The cue is a gameplay event.
+In the exported SDK, run `blood run prism.mossfall_reach --release` with Blood 0.0.19. The **Mossfall interaction** benchmark uses this same command. The probe presses interact from the tick-825 camera pose with a solid blocker, a clear path, a 4 mm strip on the sightline and the same strip 7.5 mm below the sightline. The ray points toward the courier and stops at the courier or the 1.32 m forward limit. The cue is a gameplay event.
+
+For the before run, export [4f4126b](https://github.com/notakshayp/rakt/commit/4f4126bec5d33bac6f8dc36fc8bfcef0cfa259c7) and copy only the current `mossfall_reach` function into `prism/hollow_route.blood`. The [native Linux comparison](https://github.com/notakshayp/rakt/actions/runs/52785924581/job/163386498229) observed these reach, lamp and cue results.
+
+| Tick-825 press | Previous | Corrected |
+| --- | --- | --- |
+| Solid blocker | All false | All false |
+| Clear path | All true | All true |
+| Strip on the sightline | All true | All false |
+| Strip below the sightline | All false | All true |
+
+The probe exited 1 before the change and 0 after it. Both complete 1,080-tick CPU routes produced the same gameplay and mesh digests, 218 reachable ticks, the cue at tick 825, and identical bytes for all 49 PNGs and six pose records. This exercises the shared gameplay and collision logic. Foreground Metal and frame pacing are measured separately.
 
 ## Check packed geometry uploads
 
@@ -162,6 +177,14 @@ Export the SDK at [2d52c34](https://github.com/notakshayp/rakt/commit/2d52c343f5
 
 All 49 CPU PNGs, six pose records, both digests and the cue at tick 825 matched. The CPU count measures writes to the game staging buffer. Foreground Metal rendering and frame pacing require the device run below.
 
+## Verify display receipts
+
+The automatic walk writes `prism-results/mossfall/display-attempts.json` after the timed loop and both final receipts. It contains 1,080 observations with frame and simulation tick, monotonic input and display samples, focus, and submission, acquire, wait and GPU durations. The walk report includes the hash of the exact bytes as `display_receipt` and records peak RSS before writing.
+
+The Metal benchmark reads at most 512 KiB, matches the file to the fresh walk report, verifies ticks 0 through 1,079 and recomputes the full `display` summary using the existing 30-frame warmup and the reported RSS. It copies matched receipts to `mossfall-display-attempts.json` beside the benchmark report. A complete, recomputed measurement can miss the display budget.
+
+On Linux, run `blood test --engine native --release --show-output -k 'Mossfall display receipts'`. The **Mossfall display receipts** benchmark runs the same synthetic control. It accepts 1,080 observations that produce 1,049 intervals and a p95 of 40,000 µs. It rejects a claimed p95 of 33,000 µs, stale receipt bytes and a skipped simulation tick. These are verifier checks. Actual rendering and pacing still require the foreground Apple Silicon run.
+
 ## Run the Apple silicon build
 
 The shared device check is `blood run rakt.bench -- --metal`. For manual control, continue in the exported directory on a Mac with a graphical session.
@@ -183,7 +206,7 @@ The app checks for the native arm64 executable produced by this build before ope
 
 To switch modes change the marker, sign again and reopen. Check `prism-results/mossfall-<mode>.json` for a fresh success report. The app uses the same resident scene renderer in each mode.
 
-* `proof` captures six pairs with culling enabled and disabled, checks the planned draw counts and records the replay digest. The comparison is between two Metal submissions at each pose.
+* `proof` captures six pairs with culling enabled and disabled, checks the planned draw counts and records the replay digest. The comparison is between two Metal submissions at each pose. At tick 825 a separate upward view saves the legacy sky, noon and midnight in `sky-*-825.png`. The noon and midnight center pixels must match the CPU sky within one code value per channel. The three captures happen outside the timed walk.
 * `walk` plays the automatic route in a window and fires the sound. It records work time including synchronization, completion intervals, GPU timing and peak RSS. The separate `display` summary uses Metal presentation timestamps, with at most two retained drawables and a 100 ms deadline per receipt. Waiting can slow the next frame. Manual play uses the original input path without sampling.
 
   The first 30 frames are warmup. The clock order check spans the entire capture, including any received warmup timestamps. The reported intervals exclude warmup. Display samples 1 through 1,050 correspond to ticks 30 through 1,079. A complete measurement needs 1,049 consecutive intervals and all 1,050 focus, input and GPU samples. Read `display.interval` for p50, p95, p99 and the maximum in microseconds, `display.input` for input sampling to presentation, and `display.missed_30` for intervals over 33,333 µs. A complete measurement can miss the target. Check `display.target_30` separately. The 30 Hz walk cannot establish 60 Hz throughput.

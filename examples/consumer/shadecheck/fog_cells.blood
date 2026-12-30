@@ -1,0 +1,125 @@
+namespace shadecheck
+
+@derive(std.Json)
+priv struct CellFogRow {
+    origin:f64, smoke:bool, cpu_fogged:u64 = 0, device_fogged:u64 = 0,
+    packed:bool = false, density_bytes:u64 = 0, bytes:u64 = 0, calls:u64 = 0,
+    glow_different:u64 = 0, sums_different:u64 = 0, glow_error:f64 = 0.0, sums_error:f64 = 0.0
+}
+priv enum FogFailure { Clean, Allocation, Dispatch }
+@derive(std.Json)
+priv struct CellFogCleanup { ok:bool, software:bool, allocation_refused:bool, dispatch_refused:bool }
+
+@derive(std.Json)
+priv struct CellFogReport { ok:bool, device:str, software:bool, froxels:u64, rays:u64, rows:Vec<CellFogRow> }
+
+/// A small simulation grid with distinct densities in all eight entries.
+/// Only four view boxes cross it. Clear air then uses the same grid geometry.
+priv fn fog_cells_case(mut d:vulkan.Device,mut p:vulkan.Pen,origin:f64,smoke:bool,legacy:bool,failure:FogFailure) -> Result<CellFogRow,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+    let zero = rakt.spatial.v(0.0,0.0,0.0)
+    let eye = rakt.lamps.Eye {eye:rakt.spatial.v(origin,0.0,0.0),forward:rakt.spatial.v(0.0,0.0,1.0),side:rakt.spatial.v(1.0,0.0,0.0),up:rakt.spatial.v(0.0,1.0,0.0),wide:1.0,tall:1.0,near:1.0,far:256.0}
+    let near = rakt.lamps.sort(eye,[]) ?? return .Err(.{call:"fog lamps",code:-1})
+    let sun = rakt.lamps.cast([],64,[])
+    let sky = rakt.haze.Sky {way:rakt.spatial.v(0.0,-1.0,0.0),sun:zero,around:rakt.spatial.v(2.0,1.0,0.5)}
+    let boxes = rakt.haze.boxes(8,8,8) ?? return .Err(.{call:"fog boxes",code:-1})
+    let walls = Vec.filled<f64>(64,eye.far)
+    let thick:Vec<f64> = if smoke { [0.05,0.1,0.15,0.2,0.25,0.3,0.35,0.4] } else { Vec.filled<f64>(8,0.0) }
+    let grid = rakt.haze.Cells {low:rakt.spatial.v(origin-1.0,-1.0,2.0),cell:1.0,nx:2,ny:2,nz:2,thick:move thick}
+    let medium = rakt.haze.Medium {cells:.Some(move grid)}
+    let atlas = rakt.lamps.atlas()
+    rakt.haze.fill(mut boxes,eye,medium,sky,sun,[],near,atlas,walls.view_of(),false)
+    let glow = rakt.haze.glow_of(boxes)
+    let sums = rakt.haze.sums_of(boxes)
+    let row = CellFogRow {origin:origin,smoke:smoke}
+    for i in 0u64..512 { if glow[i*4+3] > 0.0 { row.cpu_fogged += 1 } }
+    if legacy {
+        row.packed = rakt.haze.fog_frame_numbers_from([8,8,8],1,.None,eye,medium,sky,sun,near,false,eye.eye) is .Some(_)
+        return .Ok(move row)
+    }
+    let frame = rakt.haze.fog_cells_from([8,8,8],1,.None,eye,medium,sky,sun,near,false,eye.eye) ?? return .Err(.{call:"fog density frame",code:-1})
+    row.packed = true
+    row.density_bytes = frame.density.len()*4
+    let buffers:Vec<vulkan.Buffer> = []
+    defer {
+        for b in move buffers { vulkan.drop_buffer(d,move b) }
+    }
+    for i in 0u64..13 {
+        if i == 12 && failure is .Allocation { return .Err(.{call:"forced final allocation",code:-1}) }
+        let buffer = match i {
+            0 => room(mut d,mut p,walls.view_of()),
+            5 => whole(mut d,mut p,near.first.view_of()),
+            9 => room(mut d,mut p,Vec.filled<f64>(glow.len(),0.0).view_of()),
+            10 => vulkan.buffer(mut d,mut p,glow.len()*4),
+            11 => floats(mut d,mut p,frame.density.view_of()),
+            12 => vulkan.buffer(mut d,mut p,sums.len()*4),
+            _ => room(mut d,mut p,[])
+        }
+        match buffer { .Ok(b) => { buffers.push(move b) }, .Err(e) => { return .Err(move e) } }
+    }
+    let addresses:Vec<u64> = []
+    for i in 0u64..12 { addresses.push(buffers[i].address) }
+    if once(mut d,mut p,rakt.kernels.fog_cells(),addresses.view_of(),frame.numbers.view_of(),512) is .Err(e) { return .Err(move e) }
+    let rays = if failure is .Dispatch { 0 } else { 64 }
+    if once(mut d,mut p,rakt.kernels.fog_sum(),[buffers[10].address,buffers[12].address],frame.numbers.view_of(),rays) is .Err(e) { return .Err(move e) }
+    row.calls = 2
+    row.bytes = frame.numbers.len()*4
+    for b in buffers { row.bytes += b.size }
+    for i in 0..glow.len() {
+        let got = vulkan.getf(buffers[10],i)
+        if i%4 == 3 && got > 0.0 { row.device_fogged += 1 }
+        let gap = std.f64.abs(got-glow[i])
+        if !(gap <= 0.00001) { row.glow_different += 1 }
+        if std.f64.is_finite(gap) { row.glow_error = std.f64.max(row.glow_error,gap) }
+    }
+    for i in 0..sums.len() {
+        let gap = std.f64.abs(vulkan.getf(buffers[12],i)-sums[i])
+        if !(gap <= 0.00001) { row.sums_different += 1 }
+        if std.f64.is_finite(gap) { row.sums_error = std.f64.max(row.sums_error,gap) }
+    }
+    .Ok(move row)
+}
+
+priv fn fog_cells_demo(mut p:vulkan.Pen,legacy:bool) -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let d = match vulkan.open(mut p,"",true,[]) {
+        .Ok(b) => b, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 }
+    }
+    defer vulkan.shut(move d)
+    let report = CellFogReport {ok:true,device:d.name.clone(),software:d.kind == 4,froxels:512,rays:64,rows:[]}
+    for origin in [0.0f64,16777216.0,-16777216.0] {
+        for smoke in [true,false] {
+            let row = match fog_cells_case(mut d,mut p,origin,smoke,legacy,.Clean) {
+                .Ok(q) => q, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 }
+            }
+            if !row.packed || row.calls != 2 || row.density_bytes != 60 || row.bytes > 65536 ||
+               row.cpu_fogged != (if smoke { 4 } else { 0 }) || row.cpu_fogged != row.device_fogged ||
+               row.glow_different != 0 || row.sums_different != 0 { report.ok = false }
+            report.rows.push(move row)
+        }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 3
+    if report.ok { 0 } else { 1 }
+}
+
+/// Exercise error exits with actual tracked objects and validation active.
+priv fn fog_cleanup_case(mut p:vulkan.Pen,failure:FogFailure,expected:str) -> Option<(bool,bool)> needs {
+    vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio
+} {
+    let d = match vulkan.open(mut p,"",true,[]) {
+        .Ok(b) => b, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return .None }
+    }
+    defer vulkan.shut(move d)
+    let refused = match fog_cells_case(mut d,mut p,0.0,true,false,failure) {
+        .Ok(_) => false,
+        .Err(e) => e.call == expected && e.code == -1
+    }
+    .Some((d.kind == 4,refused))
+}
+
+priv fn fog_cleanup_demo(mut p:vulkan.Pen) -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let (software,allocation) = fog_cleanup_case(mut p,.Allocation,"forced final allocation") ?? return 1
+    let (second,dispatch) = fog_cleanup_case(mut p,.Dispatch,"spread") ?? return 1
+    let ok = software == second && allocation && dispatch
+    let row = CellFogCleanup {ok:ok,software:software,allocation_refused:allocation,dispatch_refused:dispatch}
+    std.sys.Stdio.write_out("${std.json.encode(row)}\n") ?? return 3
+    if ok { 0 } else { 1 }
+}

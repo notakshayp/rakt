@@ -1,0 +1,102 @@
+namespace shadecheck
+
+@derive(std.Json)
+priv struct ProbeOriginRow {
+    origin:f64, pixels:u64, cpu_screen:u64, device_screen:u64 = 0,
+    different:u64 = 0, nonfinite:u64 = 0, worst:f64 = 0.0, calls:u64 = 1, bytes:u64
+}
+priv enum ProbeOriginFault { Clean, Allocation, Dispatch }
+
+@derive(std.Json)
+priv struct ProbeOrigins { ok:bool, device:str, software:bool, rows:Vec<ProbeOriginRow> }
+
+priv fn probe_origin_row(mut d:vulkan.Device,mut p:vulkan.Pen,origin:f64, fault:ProbeOriginFault) -> Result<ProbeOriginRow,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+    // Only the boxed probe supplies light to this plane.
+    let wide = 16u64
+    let tall = 8u64
+    let n = wide*tall
+    let eye = rakt.lamps.Eye {eye:rakt.spatial.v(origin+0.375,0.0,0.0),forward:rakt.spatial.v(0.0,0.0,1.0),
+        side:rakt.spatial.v(1.0,0.0,0.0),up:rakt.spatial.v(0.0,1.0,0.0),wide:0.45,tall:0.35,near:0.1,far:32.0}
+    let normals = Vec.filled<rakt.spatial.Point>(n,rakt.spatial.v(0.0,0.0,-1.0))
+    let shot = rakt.nearby.Shot {wide:wide,tall:tall,eye:eye,depth:Vec.filled<f64>(n,4.0),
+        out:normals,light:Vec.filled<rakt.spatial.Point>(n,rakt.spatial.v(0.0,0.0,0.0))}
+    let q = rakt.nearby.probe(rakt.spatial.v(origin+0.625,0.25,1.75),rakt.spatial.v(origin-2.125,-2.25,0.25),
+        rakt.spatial.v(origin+2.875,2.25,6.25),8,|v| rakt.spatial.v(0.5+v.x*0.5,0.5+v.y*0.5,0.5+v.z*0.5)) ?? return .Err(.{call:"probe",code:-1})
+    let rough = Vec.filled<f64>(n,0.0)
+    let tally = rakt.nearby.Tally {}
+    let want = rakt.nearby.reflect(shot,rough.view_of(),q,0.001,8,0,mut tally)
+    let outs:Vec<f64> = []
+    for _ in 0..n { outs.push(0.0); outs.push(0.0); outs.push(-1.0) }
+    let lit = Vec.filled<f64>(n*3,0.0)
+    let grades = rakt.nearby.probe_rows(q)
+    let zero = Vec.filled<f64>(n*4,0.0)
+    let allocated = d.allocated
+    let lists:Vec<vulkan.Buffer> = []
+    defer {
+        for b in move lists { vulkan.drop_buffer(d,move b) }
+    }
+    let inputs = [shot.depth.view_of(),outs.view_of(),lit.view_of(),rough.view_of(),grades.view_of(),zero.view_of()]
+    for i in 0..inputs.len() {
+        if i == inputs.len()-1 && fault is .Allocation { return .Err(.{call:"forced probe output allocation",code:-1}) }
+        match room(mut d,mut p,inputs[i]) { .Ok(x) => { lists.push(move x) }, .Err(e) => { return .Err(move e) } }
+    }
+    let addresses:Vec<u64> = []
+    for b in lists { addresses.push(b.address) }
+    let args = rakt.kernels.lens(shot)
+    for x in rakt.nearby.mirror_numbers(shot,q,0.001,8,0) { args.push(x) }
+    let resident = d.allocated-allocated
+    let current = d.allocated
+    let count = if fault is .Dispatch { 0 } else { n }
+    match once(mut d,mut p,rakt.kernels.mirror(),addresses.view_of(),args.view_of(),count) {
+        .Ok(_) => {}, .Err(e) => { return .Err(move e) }
+    }
+    let r = ProbeOriginRow {origin:origin,pixels:n,cpu_screen:tally.screen,bytes:resident+d.allocated-current}
+    for i in 0..n {
+        let expected = [want[i].x,want[i].y,want[i].z]
+        let gap = 0.0
+        let valid = true
+        for c in 0u64..3 {
+            let actual = vulkan.getf(lists[5],i*4+c)
+            if !std.f64.is_finite(actual) || !std.f64.is_finite(expected[c]) { valid = false }
+            else { gap = std.f64.max(gap,std.f64.abs(actual-expected[c])) }
+        }
+        let hit = vulkan.getf(lists[5],i*4+3)
+        if !std.f64.is_finite(hit) { valid = false }
+        if hit > 0.5 { r.device_screen += 1 }
+        if !valid { r.nonfinite += 1 }
+        if !valid || gap > 0.00001 { r.different += 1 }
+        r.worst = std.f64.max(r.worst,gap)
+    }
+    .Ok(move r)
+}
+
+priv fn probe_origin_demo(mut p:vulkan.Pen) -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 } }
+    defer vulkan.shut(move d)
+    let result = ProbeOrigins {ok:true,device:d.name.clone(),software:d.kind == 4,rows:[]}
+    for origin in [0.0f64,16777216.0,-16777216.0] {
+        let r = match probe_origin_row(mut d,mut p,origin,.Clean) { .Ok(x) => x, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 } }
+        if r.different != 0 || r.cpu_screen != 0 || r.device_screen != 0 { result.ok = false }
+        result.rows.push(move r)
+    }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? return 3
+    if result.ok { 0 } else { 1 }
+}
+
+@derive(std.Json)
+priv struct ProbeOriginCleanup { ok:bool, software:bool, allocation_refused:bool, dispatch_refused:bool }
+
+priv fn probe_origin_cleanup_demo(mut p:vulkan.Pen) -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 } }
+    defer vulkan.shut(move d)
+    let allocation = match probe_origin_row(mut d,mut p,0.0,.Allocation) {
+        .Ok(_) => false, .Err(e) => e.call == "forced probe output allocation" && e.code == -1
+    }
+    let dispatch = match probe_origin_row(mut d,mut p,0.0,.Dispatch) {
+        .Ok(_) => false, .Err(e) => e.call == "spread" && e.code == -1
+    }
+    let ok = allocation && dispatch
+    let result = ProbeOriginCleanup {ok:ok,software:d.kind == 4,allocation_refused:allocation,dispatch_refused:dispatch}
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? return 3
+    if ok { 0 } else { 1 }
+}

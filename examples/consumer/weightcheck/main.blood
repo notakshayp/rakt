@@ -1,0 +1,218 @@
+namespace weightcheck
+
+/// The 30 mm between the legs is two and a half of these, as the guide asks.
+priv const CELL:f64 = 0.012
+/// The legs are the full 30 mm apart up to here and join at 0.82.
+priv const CROTCH:f64 = 0.78
+/// Well below the crotch, for comparison.
+priv const LOW:f64 = 0.7
+priv const TARGET_NS:u64 = 5000000000
+priv const TARGET_STRETCH:f64 = 3.0
+priv const TARGET_GAP:f64 = 0.01
+priv const FOLDER:str = "prism-results/weights"
+
+@derive(std.Json)
+priv struct Result { name:str, points:u64, triangles:u64, open_edges:u64, turned_deg:f64, sums_ok:bool, repeat:bool, reached:u64, loose_points:u64, cells:u64, inside:u64, bytes:u64, work:u64, gap:f64, gap_points:u64, gap_low:f64, stretch:f64, stretch_pose:u64, control_gap:f64, control_gap_points:u64, control_gap_low:f64, control_stretch:f64, control_stretch_pose:u64 }
+@derive(std.Json)
+priv struct Met { time:bool = false, gap:bool = false, stretch:bool = false }
+/// `ok` says that the weights are sound and better than the control. `met`
+/// says which targets hold for every body.
+@derive(std.Json)
+priv struct Report { ok:bool = false, reason:str = "", met:Met = .{}, poses:u64 = 20, cell_m:f64 = CELL, target_ns:u64 = TARGET_NS, target_stretch:f64 = TARGET_STRETCH, target_gap:f64 = TARGET_GAP, bodies:Vec<Result> = [], times_ns:Vec<u64> = [], median_ns:u64 = 0, refused:u64 = 0 }
+
+priv struct Weights { joints:Vec<[u32;4]> = [], weights:Vec<[f64;4]> = [] }
+
+/// The control: the same falloff, but straight distances to the nearest bones.
+priv fn plain(b:Body,bones:[rakt.weights.Bone],s:rakt.weights.Settings) -> Weights {
+    let r = Weights {}
+    for p in b.p {
+        let far = [std.f64.INFINITY;5]
+        let joint = [0u32;5]
+        for j in 0u32..7 {
+            let d = std.f64.INFINITY
+            for q in bones { if q.joint == j { d = std.f64.min(d,rakt.weights.straight(q,p)) } }
+            if d >= far[4] { continue }
+            let k = 4u64
+            while k > 0 && d < far[k-1] { far[k] = far[k-1]; joint[k] = joint[k-1]; k -= 1 }
+            far[k] = d
+            joint[k] = j
+        }
+        let (j,w) = rakt.weights.blend(joint,far,5,s)
+        r.joints.push(j)
+        r.weights.push(w)
+    }
+    r
+}
+
+priv fn sums(w:Weights) -> bool {
+    for q in w.weights { let sum:f32 = 0.0; for k in q { if !(k >= 0.0) { return false }; sum += k.to_f32() }; if sum != 1.0f32 { return false } }
+    true
+}
+/// The most weight that a leg point below a height has from the other leg, and
+/// how many points have more than the target.
+priv fn across(b:Body,w:Weights,below:f64) -> (f64,u64) {
+    let most = 0.0
+    let over = 0u64
+    for i in 0..b.p.len() {
+        if b.p[i].y >= below { continue }
+        let sum = 0.0
+        for k in 0u64..4 {
+            let j = w.joints[i][k]
+            let other = if b.p[i].x < 0.0 { j == THIGH_R || j == SHIN_R } else { j == THIGH_L || j == SHIN_L }
+            if other { sum += w.weights[i][k] }
+        }
+        most = std.f64.max(most,sum)
+        if sum > TARGET_GAP { over += 1 }
+    }
+    (most,over)
+}
+
+priv fn posed(b:Body,w:Weights,rest:[rakt.motion.Transform],now:[rakt.motion.Transform]) -> Option<Vec<[f32;4]>> {
+    let part = rakt.gltf.Part {positions:b.p.clone(),normals:Vec.filled<rakt.spatial.Point>(b.p.len(),rakt.spatial.v(0.0,1.0,0.0)),joints:w.joints.clone(),weights:w.weights.clone(),indices:b.i.clone()}
+    let m = rakt.faces.mesh(part,rest.len(),0.0) ?? return .None
+    let s = rakt.faces.stand(m)
+    let turned:Vec<[f32;16]> = []
+    for i in 0..rest.len() { turned.push(rakt.faces.bone(rest[i],now[i])) }
+    if !rakt.faces.change(m,turned.view_of(),[],mut s,true) { return .None }
+    .Some(s.now.clone())
+}
+/// The longest any edge gets over the poses, as a multiple of its length at
+/// rest, and the pose where that happens.
+priv fn stretch(b:Body,w:Weights,rig:[rakt.motion.Joint],rest:[rakt.motion.Transform]) -> Option<(f64,u64)> {
+    let most = 0.0
+    let which = 0u64
+    for n in 0..POSES.len() {
+        let p = posed(b,w,rest,(pose(rig,n) ?? return .None).view_of()) ?? return .None
+        for t in 0..b.i.len()/3 { for k in 0u64..3 {
+            let i = b.i[t*3+k].to_u64()
+            let j = b.i[t*3+(k+1)%3].to_u64()
+            let long = rakt.motion.distance(b.p[i],b.p[j])
+            if long < 0.000000001 { continue }
+            let q = rakt.motion.distance(point(p[i]),point(p[j]))/long
+            if q > most { most = q; which = n }
+        } }
+    }
+    .Some((most,which))
+}
+priv fn point(p:[f32;4]) -> rakt.spatial.Point { rakt.spatial.v(p[0].to_f64(),p[1].to_f64(),p[2].to_f64()) }
+
+/// The body and its bones are turned about the vertical before the weights are
+/// worked out, so that the grid meets them at another angle. All figures use
+/// the body as it was.
+priv fn measure(name:str,b:Body,degrees:f64,settings:rakt.weights.Settings,rig:[rakt.motion.Joint],rest:[rakt.motion.Transform]) -> Option<Result> {
+    let list = bones(rest)
+    let q = rakt.motion.yaw(degrees*0.017453292519943295)
+    let p = b.p.clone()
+    let turned = bones(rest)
+    if degrees != 0.0 {
+        for x in mut p { x = rakt.motion.rotate(q,x) }
+        for x in mut turned { x.from = rakt.motion.rotate(q,x.from); x.to = rakt.motion.rotate(q,x.to) }
+    }
+    let r = rakt.weights.bind(p.view_of(),b.i.view_of(),turned.view_of(),settings,.{}) ?? return .None
+    let again = rakt.weights.bind(p.view_of(),b.i.view_of(),turned.view_of(),settings,.{}) ?? return .None
+    let same = again.joints == r.joints && again.weights == r.weights
+    let made = Weights {joints:r.joints.clone(),weights:r.weights.clone()}
+    let control = plain(b,list.view_of(),settings)
+    let (gap,over) = across(b,made,CROTCH)
+    let (old_gap,old_over) = across(b,control,CROTCH)
+    let (long,at) = stretch(b,made,rig,rest) ?? return .None
+    let (old_long,old_at) = stretch(b,control,rig,rest) ?? return .None
+    .Some(.{name:name.clone(),points:b.p.len(),triangles:b.i.len()/3,open_edges:rims(b),turned_deg:degrees,sums_ok:sums(made) && sums(control),repeat:same,reached:r.report.reached,loose_points:r.report.loose_points,
+        cells:r.report.plan.cells,inside:r.report.inside,bytes:r.report.plan.bytes,work:r.report.plan.work,gap:gap,gap_points:over,gap_low:across(b,made,LOW).0,stretch:long,stretch_pose:at,control_gap:old_gap,control_gap_points:old_over,control_gap_low:across(b,control,LOW).0,control_stretch:old_long,control_stretch_pose:old_at})
+}
+
+/// One pose from the front and a little to the side, with plain shading.
+priv fn picture(b:Body,p:[[f32;4]]) -> std.bytes.Bytes {
+    let f = rakt.spatial.scaled(.{eye:rakt.spatial.v(0.0,0.8,-2.4),focal_px:210.0},2)
+    for i in 0..f.canvas.rgb.len() { f.canvas.rgb[i] = 0x1c222b }
+    for t in 0..b.i.len()/3 {
+        let x = point(p[b.i[t*3].to_u64()])
+        let y = point(p[b.i[t*3+1].to_u64()])
+        let z = point(p[b.i[t*3+2].to_u64()])
+        let n = rakt.spatial.cross(rakt.spatial.minus(y,x),rakt.spatial.minus(z,x))
+        let long = std.f64.sqrt(rakt.spatial.dot(n,n))
+        let lit = if long > 0.0 { rakt.spatial.dot(n,rakt.spatial.v(-0.45,0.55,-0.7))/long } else { 0.0 }
+        let k = std.num.clamp<f64>(0.28+0.72*lit,0.18,1.0)
+        let ink = ((226.0*k).to_u32()<<16)|((178.0*k).to_u32()<<8)|(132.0*k).to_u32()
+        rakt.spatial.triangle(mut f,x,y,z,ink,1)
+    }
+    rakt.spatial.png(f)
+}
+
+@derive(std.Json)
+priv struct Grid { size:Vec<u64>, origin:Vec<f64>, cell:f64, open:Vec<u8>, bones:Vec<rakt.weights.Bone>, points:Vec<rakt.spatial.Point>, far:Vec<Vec<f64>> }
+/// The filled grid and the distance of each joint at a few points, so that
+/// another program can search the same grid.
+priv fn grid(b:Body,list:[rakt.weights.Bone],s:rakt.weights.Settings) -> Option<str> {
+    let v = rakt.weights.volume(b.p.view_of(),b.i.view_of(),s,.{}) ?? return .None
+    let g = Grid {size:[v.size[0],v.size[1],v.size[2]],origin:[v.origin[0],v.origin[1],v.origin[2]],cell:v.cell,open:v.open.clone(),bones:[],points:[],far:[]}
+    for q in list { g.bones.push(q) }
+    for k in 0u64..12 { g.points.push(b.p[(k*2+1)*b.p.len()/24]) }
+    for j in 0u32..7 {
+        let own:Vec<rakt.weights.Bone> = []
+        for q in list { if q.joint == j { own.push(q) } }
+        let far = rakt.weights.distances(v,own.view_of())
+        let row:Vec<f64> = []
+        for p in g.points { row.push(rakt.weights.reach(v,far.view_of(),p)) }
+        g.far.push(move row)
+    }
+    .Some(std.json.encode(g))
+}
+
+priv fn route(mut r:Report,save_grid:bool) -> Option<str> needs { std.sys.Fs,std.sys.Clock } {
+    let settings = rakt.weights.Settings {cell:CELL}
+    let frame = rig()
+    let rest = rakt.motion.world(frame.view_of(),rakt.motion.rest(frame.view_of())) ?? return .Some("rig")
+    let list = bones(rest.view_of())
+    let _ = std.sys.Fs.make_dir_all(FOLDER) ?? return .Some("folder")
+    let whole = body(0.012)
+    let holed = torn(whole)
+    let fine = body(0.0042)
+    r.bodies.push(measure("closed",whole,0.0,settings,frame.view_of(),rest.view_of()) ?? return .Some("closed"))
+    r.bodies.push(measure("holes",holed,0.0,settings,frame.view_of(),rest.view_of()) ?? return .Some("holes"))
+    r.bodies.push(measure("fine",fine,0.0,settings,frame.view_of(),rest.view_of()) ?? return .Some("fine"))
+    r.bodies.push(measure("turned",whole,45.0,settings,frame.view_of(),rest.view_of()) ?? return .Some("turned"))
+    r.bodies.push(measure("holes turned",holed,45.0,settings,frame.view_of(),rest.view_of()) ?? return .Some("holes turned"))
+    for _ in 0u64..5 {
+        let from = std.sys.Clock.now()
+        let made = rakt.weights.bind(fine.p.view_of(),fine.i.view_of(),list.view_of(),settings,.{}) ?? return .Some("time")
+        r.times_ns.push(std.sys.Clock.now()-from)
+        if made.weights.len() != fine.p.len() { return .Some("size") }
+    }
+    let order = r.times_ns.clone()
+    order.sort()
+    r.median_ns = order[2]
+    // The same pose for each: one leg out to the side.
+    let now = pose(frame.view_of(),13) ?? return .Some("pose")
+    let made = rakt.weights.bind(whole.p.view_of(),whole.i.view_of(),list.view_of(),settings,.{}) ?? return .Some("picture")
+    let cut = rakt.weights.bind(holed.p.view_of(),holed.i.view_of(),list.view_of(),settings,.{}) ?? return .Some("picture")
+    let a = posed(whole,plain(whole,list.view_of(),settings),rest.view_of(),now.view_of()) ?? return .Some("picture")
+    let b = posed(whole,.{joints:made.joints.clone(),weights:made.weights.clone()},rest.view_of(),now.view_of()) ?? return .Some("picture")
+    let c = posed(holed,.{joints:cut.joints.clone(),weights:cut.weights.clone()},rest.view_of(),now.view_of()) ?? return .Some("picture")
+    std.sys.Fs.write_atomic("$FOLDER/straight.png",picture(whole,a.view_of())) ?? return .Some("write")
+    std.sys.Fs.write_atomic("$FOLDER/inside.png",picture(whole,b.view_of())) ?? return .Some("write")
+    std.sys.Fs.write_atomic("$FOLDER/holes.png",picture(holed,c.view_of())) ?? return .Some("write")
+    if save_grid { std.sys.Fs.write_atomic("$FOLDER/grid.json",std.bytes.of_str(grid(whole,list.view_of(),settings) ?? return .Some("grid"))) ?? return .Some("write") }
+    // Each of these must come back as a refusal.
+    let bad = whole.p.clone()
+    bad[0].x = std.f64.NAN
+    if (try rakt.weights.bind(bad.view_of(),whole.i.view_of(),list.view_of(),settings,.{})).is_err() { r.refused += 1 }
+    if (try rakt.weights.bind([],[],list.view_of(),settings,.{})).is_err() { r.refused += 1 }
+    if (try rakt.weights.bind(whole.p.view_of(),[0u32,1,4000000000],list.view_of(),settings,.{})).is_err() { r.refused += 1 }
+    if (try rakt.weights.bind(whole.p.view_of(),whole.i.view_of(),list.view_of(),.{cell:0.0001},.{})).is_err() { r.refused += 1 }
+    if r.refused != 4 { return .Some("refusals") }
+    for q in r.bodies {
+        if !q.sums_ok || !q.repeat || q.reached != 7 || q.loose_points != 0 { return .Some("weights") }
+        if q.gap >= q.control_gap || q.gap_low*10.0 > q.control_gap_low || q.stretch >= q.control_stretch { return .Some("control") }
+    }
+    r.met = .{time:r.median_ns <= TARGET_NS,gap:true,stretch:true}
+    for q in r.bodies { if q.gap > TARGET_GAP { r.met.gap = false }; if q.stretch > TARGET_STRETCH { r.met.stretch = false } }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    let r = Report {}
+    match route(mut r,std.os.args().contains("--grid")) { .None => { r.ok = true }, .Some(why) => { r.reason = why } }
+    std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+    if r.ok { 0 } else { 1 }
+}

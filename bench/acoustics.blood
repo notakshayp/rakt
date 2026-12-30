@@ -99,6 +99,23 @@ priv fn acoustic_valid(v:std.json.Value) -> bool {
         obj(stream,"checkpoints").encode() == obj(offline,"checkpoints").encode()
 }
 
+priv fn speaker_blocks_ok(data:std.json.Value) -> bool {
+    let clean = obj(data,"clean")
+    let crc = obj(clean,"wav_crc32").as_u64() ?? return false
+    if !yes(data,"ok") || !yes(data,"same_wav") || num(data,"callback_frames") != 384 ||
+       num(clean,"accepted") != 128 || num(clean,"waiting") != 256 ||
+       obj(clean,"retried").as_u64() != .Some(0) || num(clean,"gaps") != 1 ||
+       obj(clean,"nonfinite").as_u64() != .Some(0) || obj(clean,"allocations").as_u64() != .Some(0) ||
+       crc != 3738124215 { return false }
+    for name in ["nan","overflow"] {
+        let row = obj(data,name)
+        if obj(row,"accepted").as_u64() != .Some(0) || num(row,"waiting") != 128 ||
+           num(row,"retried") != 128 || num(row,"gaps") != 1 || obj(row,"wav_crc32").as_u64() != .Some(crc) ||
+           obj(row,"nonfinite").as_u64() != .Some(0) || obj(row,"allocations").as_u64() != .Some(0) { return false }
+    }
+    true
+}
+
 priv fn acoustic_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
     if output(r.src,"cp",["docs/evidence/ember.wav","examples/consumer/acoustic-source.wav"]) is .None ||
        !build(consumer,"prism.grotto_walk","grotto") {
@@ -122,6 +139,48 @@ priv fn acoustic_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.
     let reads = num(row,"reads")
     let end = num(obj(row,"events").at(1) ?? .Null,"sample")
     report(mut r,"Spatial mixer","pass","68,400 matched frames · left source $rms · wall $wall/$wet · arrivals 280/505/1120 · events 437/$end · $reads reads · four priority and five simultaneous-start controls · 0 underruns · 106496/578304 B · p95 $speed ns",v.encode())
+
+    let storage = parse(output(consumer,"blood",["run","prism.mixer_storage","--release"]) ?? "")
+    let stable = yes(storage,"ok") && yes(storage,"reflection_changes_pcm") &&
+        num(storage,"reflected") == 1 && num(storage,"delay") == 210 && num(storage,"warmed_blocks") == 8 &&
+        rakt.host.number(storage,"empty_allocations") == 0 && rakt.host.number(storage,"reflecting_allocations") == 0 &&
+        rakt.host.number(storage,"underruns") == 0
+    metric(mut r,"Mixer reflection storage",stable,"8 warmed blocks · one wall reflection · zero allocations",storage)
+
+    let events = parse(output(consumer,"blood",["run","prism.mixer_event_storage","--release"]) ?? "")
+    let starts = r#"[{"id":1,"sample":0,"kind":1},{"id":2,"sample":32,"kind":1}]"#
+    let retained = rakt.host.number(events,"after_drain_allocations") == 0 &&
+        rakt.host.number(events,"dropped") == 0 && rakt.host.number(events,"underruns") == 0 &&
+        obj(events,"events").encode() == starts &&
+        rakt.host.string(events,"wav_blake3") == "efee2c652c783de14aff0e8a61f4f0f31cb19379289d0d311216a20fd49741e6"
+    metric(mut r,"Mixer event storage",retained,"START samples 0/32 · drained between blocks · zero allocations",events)
+
+    let blend = parse(output(consumer,"blood",["run","prism.mixer_bus_blend","--release","--","acoustic-source.wav"]) ?? "")
+    let cut_step = num(blend,"hard_step_pcm16")
+    let fade_step = num(blend,"fade_step_pcm16")
+    let smooth = yes(blend,"ok") && num(blend,"frames") == 5500 && num(blend,"start") == 896 &&
+        num(blend,"fade") == 960 && cut_step > 7000 && fade_step < 250 &&
+        yes(blend,"envelope_matches") && yes(blend,"same_pcm_after_split") &&
+        rakt.host.number(blend,"underruns") == 0 && rakt.host.number(blend,"allocations") == 0
+    metric(mut r,"Mixer bus blend",smooth,"Ember pickup · 960 samples · boundary step $cut_step to $fade_step PCM16 · zero allocations",blend)
+
+    let repeat = parse(output(consumer,"blood",["run","prism.mixer_repeat","--release","--","acoustic-source.wav"]) ?? "")
+    let limited = yes(repeat,"ok") && num(repeat,"frames") == 5500 && num(repeat,"uncapped_starts") == 5 &&
+        num(repeat,"exclusive_starts") == 3 && num(repeat,"rejected") == 2 && num(repeat,"steals") == 1 &&
+        yes(repeat,"split_matches") && rakt.host.number(repeat,"allocations") == 0 &&
+        rakt.host.number(repeat,"underruns") == 0 && rakt.host.number(repeat,"clipped") == 0 &&
+        rakt.host.number(repeat,"dropped") == 0
+    metric(mut r,"Mixer repeat limit",limited,"Ember pickup · five arrivals, one voice per sound key · two priority refusals and one replacement · zero allocations",repeat)
+
+    let delivery = parse(output(consumer,"blood",["run","prism.speaker_blocks","--release","--","acoustic-source.wav"]) ?? "")
+    metric(mut r,"Speaker sample validation",speaker_blocks_ok(delivery),"Ember pickup · two malformed blocks refused · 384 callback frames match · zero allocations",delivery)
+
+    let rate = parse(output(consumer,"blood",["run","prism.speaker_rate","--release","--","acoustic-source.wav"]) ?? "")
+    let recovered = yes(rate,"ok") && yes(rate,"same_pcm") && num(rate,"source_rate") == 24000 &&
+        num(rate,"device_rate") == 44100 && num(rate,"warm_frames") == 234 && num(rate,"retry_frames") == 237 &&
+        obj(rate,"malformed_frames").as_u64() == .Some(0) && obj(rate,"malformed_nonfinite").as_u64() == .Some(0) &&
+        obj(rate,"retry_nonfinite").as_u64() == .Some(0) && num(rate,"clean_pcm_crc32") > 0
+    metric(mut r,"Resampler sample validation",recovered,"Ember pickup · 24 kHz to 44.1 kHz · malformed block refused · 237 retry frames match clean PCM",rate)
 }
 
 test "a stream claim needs a matched reference and observed arrivals" {

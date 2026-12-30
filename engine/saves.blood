@@ -1,5 +1,7 @@
 namespace rakt.saves
 
+priv const MAX_FILE_BYTES:u64 = 1048576
+
 /// Stable handles survive an unload. A new occupant gets a new incarnation.
 @derive(Copy,std.Json)
 pub struct Reference { pub cell:u64, pub entity:u64, pub incarnation:u64 }
@@ -138,15 +140,17 @@ priv fn packed(slot:u64,generation:u64,s:State) -> str {
 priv fn bounded(path:str) -> Result<str,str> needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return .Err("read")
     let bytes = std.bytes.Bytes.new()
-    let ok = try {
+    let error = try {
         let info = std.sys.Fs.stat_fd(fd)?
-        if info.kind is .File && info.len <= 1048576 {
-            while bytes.len() <= 1048576 && std.sys.Fs.read_some_max(fd,mut bytes,1048577-bytes.len())? > 0 {}
-            bytes.len() == info.len
-        } else { false }
-    } catch { std.sys.IoError { .. } => false }
+        if !(info.kind is .File) { "read" }
+        else if info.len > MAX_FILE_BYTES { "size" }
+        else {
+            while bytes.len() <= MAX_FILE_BYTES && std.sys.Fs.read_some_max(fd,mut bytes,MAX_FILE_BYTES+1-bytes.len())? > 0 {}
+            if bytes.len() != info.len { "size" } else { "" }
+        }
+    } catch { std.sys.IoError { .. } => "read" }
     std.sys.Fs.close(move fd) ?? return .Err("read")
-    if !ok { return .Err("size") }
+    if !error.is_empty() { return .Err(move error) }
     .Ok(bytes.to_str() ?? return .Err("envelope"))
 }
 
@@ -163,16 +167,15 @@ priv fn unpacked(raw:str,slot:u64,side:u64) -> Result<Candidate,str> {
 }
 
 priv fn physical_error(reason:str) -> bool {
-    reason == "crc32" || reason == "envelope"
+    reason == "crc32" || reason == "envelope" || reason == "size"
 }
 
-/// Reject incompatible committed data. Fall back only on evidence of a
-/// malformed envelope or checksum failure, never on an unknown schema.
-pub fn load(folder:str,slot:u64) -> Result<Candidate,str> needs { std.sys.Fs } {
+priv fn load_slot(folder:str,slot:u64,classify_pending:bool) -> Result<Candidate,str> needs { std.sys.Fs } {
     if slot == 0 || slot > 999 { return .Err("slot") }
     let best:Option<Candidate> = .None
     let reason = "empty"
     let latest = 0u64
+    let published = ""
     for side in 0u64..2 {
         let path = "$folder/slot-$slot-$side.json"
         if !(std.sys.Fs.exists(path) ?? return .Err("read")) { continue }
@@ -193,18 +196,29 @@ pub fn load(folder:str,slot:u64) -> Result<Candidate,str> needs { std.sys.Fs } {
         if file.generation > latest {
             latest = file.generation
             best = .Some(move file)
+            if classify_pending { published = move data }
         }
     }
     let .Some(chosen) = best else { return .Err(move reason) }
+    let pending = "$folder/slot-$slot.pending"
     if reason != "empty" { chosen.recovery = .Some(move reason) }
-    else if (std.sys.Fs.exists("$folder/slot-$slot.pending") ?? return .Err("read")) {
-        chosen.recovery = .Some("interrupted")
+    else if (std.sys.Fs.exists(pending) ?? return .Err("read")) && classify_pending {
+        // Atomic replacement commits before cleanup. The exact committed
+        // bytes in pending indicate cleanup was interrupted after the commit.
+        let committed = if bounded(pending) is .Ok(raw) { raw == published } else { false }
+        if !committed { chosen.recovery = .Some("interrupted") }
     }
     .Ok(move chosen)
 }
 
+/// Reject unreadable or incompatible committed data. Fall back on a damaged
+/// envelope, invalid file length or checksum failure.
+pub fn load(folder:str,slot:u64) -> Result<Candidate,str> needs { std.sys.Fs } {
+    load_slot(folder,slot,true)
+}
+
 priv fn generation_of(folder:str,slot:u64) -> Result<u64,str> needs { std.sys.Fs } {
-    let found = load(folder,slot)
+    let found = load_slot(folder,slot,false)
     if found is .Err("empty") { return .Ok(0) }
     if found is .Err(reason) { return .Err(reason.clone()) }
     let .Ok(file) = found else { return .Err("read") }
@@ -222,7 +236,7 @@ pub fn stage(folder:str,slot:u64,expected:u64,s:State) -> Result<Write,str> need
     let .Ok(n) = prior else { return .Err("read") }
     if n != expected || expected == std.u64.MAX { return .Err("generation") }
     let raw = packed(slot,expected+1,s)
-    if raw.len() > 1048576 { return .Err("size") }
+    if raw.len() > MAX_FILE_BYTES { return .Err("size") }
     std.sys.Fs.write_atomic("$folder/slot-$slot.pending",raw) ?? return .Err("stage")
     .Ok(.{folder:folder.clone(),slot:slot,generation:expected+1,raw:move raw})
 }
@@ -242,8 +256,8 @@ pub fn cancel(mut w:Write) -> bool needs { std.sys.Fs } {
     true
 }
 
-/// Atomic replacement of the inactive generation is the commit point.
-/// A failed cleanup may leave a pending file but cannot undo publication.
+/// Rename the validated pending file over the inactive generation.
+/// Publication needs no second copy of the payload.
 pub fn publish(mut w:Write) -> Result<Receipt,str> needs { std.sys.Fs } {
     if !current(w) { return .Err("pending") }
     let prior = generation_of(w.folder,w.slot)
@@ -251,9 +265,8 @@ pub fn publish(mut w:Write) -> Result<Receipt,str> needs { std.sys.Fs } {
     let .Ok(n) = prior else { return .Err("read") }
     if n != w.generation-1 { return .Err("generation") }
     let path = "${w.folder}/slot-${w.slot}-${w.generation%2}.json"
-    std.sys.Fs.write_atomic(path,w.raw) ?? return .Err("publish")
+    std.sys.Fs.rename(staged_file(w),path) ?? return .Err("publish")
     w.active = false
-    let _ = try { std.sys.Fs.remove(staged_file(w))?; true } catch { std.sys.IoError { .. } => false }
     .Ok(.{generation:w.generation,bytes:w.raw.len()})
 }
 

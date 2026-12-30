@@ -1,0 +1,1449 @@
+namespace rakt.curve
+
+/// Metres. A cubic Bezier curve through points, measured by its real length.
+/// `enter` and `leave` are the handles, as offsets from the point. They must
+/// face away from each other, so that the curve has no corner. Give a straight
+/// stretch handles about a third as long as itself.
+@derive(Copy,std.Json)
+pub struct Knot { pub at:rakt.spatial.Point, pub enter:rakt.spatial.Point, pub leave:rakt.spatial.Point }
+
+@derive(Copy,Eq,std.Json)
+pub enum Fault {
+    /// Too few or too many inputs, or an index that is not there.
+    Size,
+    /// A number that is not finite, or is past `FAR`.
+    Number,
+    /// Neighbouring points or a handle under a millimetre, or an up along the curve.
+    Direction,
+    /// The two handles of one point do not face away from each other.
+    Corner,
+    /// A cusp, a turn too fast to follow, or a radius under a centimetre.
+    Tight,
+    /// The length could not be measured to `LENGTH_ERROR`.
+    Uneven,
+    /// A distance before the start or past the end.
+    Range,
+    /// A row that does not fit this curve at its present length. Make a new one.
+    Stale,
+    /// Not one whole piece fits.
+    Short,
+    /// A mesh piece with a bad index, an empty triangle or a point outside its length.
+    Shape,
+    /// The two ends of a mesh piece differ, so repeats would leave a gap.
+    Seam,
+    /// The bend needs more cross-sections in the mesh piece.
+    Coarse,
+    /// The piece would fold over itself on the inside of a bend.
+    Fold,
+}
+
+pub const MOST_SEGMENTS:u64 = 256
+pub const MOST_MARKS:u64 = 65536
+pub const MOST_CORNERS:u64 = 1048576
+/// Points in one mesh piece. Triangles may be twice as many.
+pub const MOST_POINTS:u64 = 4096
+pub const FAR:f64 = 1000000.0
+/// Largest accepted estimate of the length error of one segment, in metres.
+pub const LENGTH_ERROR:f64 = 0.00001
+
+/// Each segment keeps 32 measured steps.
+const STEPS:u64 = 32
+/// No two points and no handle may be closer than this, in metres.
+const NEAR:f64 = 0.001
+
+/// Everything here follows from two neighbouring points alone. `refs` is a
+/// frame with its own starting angle, so an edit elsewhere never touches it.
+@derive(std.Json)
+priv struct Segment {
+    a:rakt.spatial.Point
+    b:rakt.spatial.Point
+    c:rakt.spatial.Point
+    d:rakt.spatial.Point
+    // The three control points of the first derivative.
+    d0:rakt.spatial.Point
+    d1:rakt.spatial.Point
+    d2:rakt.spatial.Point
+    nodes:Vec<f64>
+    refs:Vec<rakt.spatial.Point>
+    // A curvature that no point of the step exceeds.
+    bends:Vec<f64>
+    error:f64
+}
+
+/// A turn about the direction of travel, as cosine and sine.
+@derive(Copy,std.Json)
+priv struct Turn { x:f64, y:f64 }
+
+/// Where each segment starts along the curve and how far its frame is turned.
+@derive(std.Json)
+priv struct Links { starts:Vec<f64>, turns:Vec<Turn>, twist:f64 }
+
+/// Only `build` makes one and only `change` edits it. Other packages cannot
+/// construct, decode or write one, so its tables always agree. To save a curve,
+/// keep its points, whether it is closed and its up, and build it again.
+pub struct Curve { priv knots:Vec<Knot>, priv closed:bool, priv up:rakt.spatial.Point, priv parts:Vec<Segment>, priv links:Links }
+
+/// A right-handed frame. `side` is X, `up` is Y and `ahead` is Z.
+@derive(Copy,std.Json)
+pub struct Place { pub at:rakt.spatial.Point, pub ahead:rakt.spatial.Point, pub up:rakt.spatial.Point, pub side:rakt.spatial.Point }
+
+/// What moving one point did. Nothing before `from` changed. The curve grew by
+/// `longer`, so distances after the edit shift by that much. `turned` counts
+/// the segments whose shape is as before but whose frame turned about the
+/// curve, by up to `turn` radians.
+@derive(Copy,std.Json)
+pub struct Edit { pub recalculated:u64, pub from:f64, pub longer:f64, pub turned:u64, pub turn:f64 }
+
+/// Where the length that is left over goes. `End` leaves it after the last
+/// step. `Both` leaves half at each end. `Share` widens every step a little so
+/// that nothing is left. Steps are never narrower than asked.
+@derive(Copy,Eq,std.Json)
+pub enum Rest { End, Both, Share }
+
+@derive(Copy,std.Json)
+pub struct Row { pub first:f64, pub spacing:f64, pub steps:u64, pub left:f64 }
+
+/// A small mesh. X is sideways, Y up and Z runs from 0 to `length`. Both ends
+/// must have the same outline.
+pub struct Piece { pub points:Vec<rakt.spatial.Point>, pub triangles:Vec<[u32;3]>, pub length:f64 }
+
+/// Points and triangles of all pieces, in order along the curve.
+pub struct Bent { pub points:Vec<rakt.spatial.Point>, pub triangles:Vec<[u32;3]>, pub pieces:u64, pub left:f64 }
+
+priv fn size(a:rakt.spatial.Point) -> f64 { std.f64.sqrt(rakt.spatial.dot(a,a)) }
+priv fn times(a:rakt.spatial.Point,k:f64) -> rakt.spatial.Point { .{x:a.x*k,y:a.y*k,z:a.z*k} }
+priv fn plus(a:rakt.spatial.Point,b:rakt.spatial.Point) -> rakt.spatial.Point { .{x:a.x+b.x,y:a.y+b.y,z:a.z+b.z} }
+priv fn blend(a:rakt.spatial.Point,i:f64,b:rakt.spatial.Point,j:f64) -> rakt.spatial.Point { plus(times(a,i),times(b,j)) }
+priv fn unit(a:rakt.spatial.Point) -> rakt.spatial.Point { times(a,1.0/size(a)) }
+priv fn near(x:f64) -> bool { std.f64.is_finite(x) && std.f64.abs(x) <= FAR }
+priv fn sound(p:rakt.spatial.Point) -> bool { near(p.x) && near(p.y) && near(p.z) }
+
+/// The first derivative in its two-argument form. Equal arguments give the
+/// derivative there. Two ends of a step give the middle control point.
+priv fn slope(g:Segment,s:f64,t:f64) -> rakt.spatial.Point {
+    plus(blend(g.d0,(1.0-s)*(1.0-t),g.d1,(1.0-s)*t+s*(1.0-t)),times(g.d2,s*t))
+}
+
+/// Eight-point Gauss-Legendre length between two parameters.
+priv fn measure(g:Segment,a:f64,b:f64) -> f64 {
+    let x:[f64;4] = [0.1834346424956498,0.5255324099163290,0.7966664774136267,0.9602898564975363]
+    let w:[f64;4] = [0.3626837833783620,0.3137066458778873,0.2223810344533745,0.1012285362903763]
+    let mid = (a+b)*0.5
+    let half = (b-a)*0.5
+    let sum = 0.0f64
+    for i in 0u64..4 {
+        let p = mid-half*x[i]
+        let q = mid+half*x[i]
+        sum += w[i]*(size(slope(g,p,p))+size(slope(g,q,q)))
+    }
+    sum*half
+}
+
+/// Carry a frame from parameter a to b without twisting it: the double
+/// reflection of Wang, Jüttler, Zheng and Liu, "Computation of Rotation
+/// Minimizing Frames", ACM Transactions on Graphics 27(1), 2008. The step
+/// comes from the derivative, so it stays exact far from the origin.
+priv fn hop(g:Segment,a:f64,b:f64,r:rakt.spatial.Point) -> rakt.spatial.Point {
+    let p = slope(g,a,a)
+    let q = slope(g,b,b)
+    let step = plus(plus(p,slope(g,a,b)),q)
+    let t = unit(p)
+    let k = 2.0/rakt.spatial.dot(step,step)
+    let r1 = blend(r,1.0,step,-k*rakt.spatial.dot(step,r))
+    let t1 = blend(t,1.0,step,-k*rakt.spatial.dot(step,t))
+    let ahead = unit(q)
+    let v = rakt.spatial.minus(ahead,t1)
+    let r2 = blend(r1,1.0,v,-2.0*rakt.spatial.dot(v,r1)/rakt.spatial.dot(v,v))
+    unit(blend(r2,1.0,ahead,-rakt.spatial.dot(r2,ahead)))
+}
+
+/// Carry a frame from the start of step i to t, in quarters of a step. A place
+/// in the middle stops at the same quarters, so the frame never jumps.
+priv fn carry(g:Segment,i:u64,t:f64,r:rakt.spatial.Point) -> rakt.spatial.Point {
+    let w = 0.25/STEPS.to_f64()
+    let up = r
+    for q in 0u64..4 {
+        let a = (i*4+q).to_f64()*w
+        if t <= a { break }
+        up = hop(g,a,std.f64.min((i*4+q+1).to_f64()*w,t),up)
+    }
+    up
+}
+
+/// A curvature that no point between two parameters exceeds. The step must have
+/// passed the cone check. It is halved until the bound is within a tenth of the
+/// real curvature at one of its ends, since speed can change a lot beside a
+/// short handle.
+priv fn tightness(g:Segment,s:f64,t:f64,deep:u64) -> f64 {
+    let p = slope(g,s,s)
+    let q = slope(g,s,t)
+    let r = slope(g,t,t)
+    let mid = unit(plus(p,r))
+    let least = std.f64.min(rakt.spatial.dot(p,mid),std.f64.min(rakt.spatial.dot(q,mid),rakt.spatial.dot(r,mid)))
+    let a = size(rakt.spatial.cross(p,q))
+    let b = size(rakt.spatial.cross(q,r))
+    let k = 2.0/(t-s)
+    let most = k*std.f64.max(a,std.f64.max(size(rakt.spatial.cross(p,r))*0.5,b))/(least*least*least)
+    let x = size(p)
+    let y = size(r)
+    let real = std.f64.max(k*a/(x*x*x),k*b/(y*y*y))
+    if deep == 0 || most <= real*1.1 || most <= 1.0/FAR { return most }
+    let half = (s+t)*0.5
+    std.f64.max(tightness(g,s,half,deep-1),tightness(g,half,t,deep-1))
+}
+
+priv fn check(k:Knot) -> Result<(),Fault> {
+    if !sound(k.at) || !sound(k.enter) || !sound(k.leave) { return .Err(.Number) }
+    // The curve stays inside its points and handle ends.
+    if !sound(plus(k.at,k.enter)) || !sound(plus(k.at,k.leave)) { return .Err(.Number) }
+    let a = size(k.enter)
+    let b = size(k.leave)
+    if a < NEAR || b < NEAR { return .Err(.Direction) }
+    // A hundredth of a degree.
+    if rakt.spatial.dot(k.enter,k.leave) > 0.0 ||
+       size(rakt.spatial.cross(times(k.enter,1.0/a),times(k.leave,1.0/b))) > 0.000174 { return .Err(.Corner) }
+    .Ok(())
+}
+
+priv fn join(m:Knot,n:Knot) -> Result<Segment,Fault> {
+    if size(rakt.spatial.minus(n.at,m.at)) < NEAR { return .Err(.Direction) }
+    let b = plus(m.at,m.leave)
+    let c = plus(n.at,n.enter)
+    let g = Segment {a:m.at,b:b,c:c,d:n.at,d0:times(m.leave,3.0),d1:times(rakt.spatial.minus(c,b),3.0),
+        d2:times(n.enter,-3.0),nodes:[0.0],refs:[],bends:[],error:0.0}
+    let w = 1.0/STEPS.to_f64()
+    let total = 0.0f64
+    for i in 0..STEPS {
+        let s = i.to_f64()*w
+        let t = (i+1).to_f64()*w
+        let p = slope(g,s,s)
+        let q = slope(g,s,t)
+        let r = slope(g,t,t)
+        // The direction stays inside the cone around these three. A narrow cone
+        // rules out a cusp anywhere in the step, not only where it is sampled.
+        let mid = plus(p,r)
+        let long = size(mid)
+        if !(long > 0.0) { return .Err(.Tight) }
+        for v in [p,q,r] {
+            let along = rakt.spatial.dot(v,mid)/long
+            // Fifteen degrees.
+            if !(along >= 0.9659258262890683*size(v)) || !(along > 0.0) { return .Err(.Tight) }
+        }
+        let bend = tightness(g,s,t,10)
+        if !(bend <= 100.0) { return .Err(.Tight) }
+        g.bends.push(bend)
+        let whole = measure(g,s,t)
+        let half = (s+t)*0.5
+        // The difference alone was up to 2.5 times too low in trials.
+        g.error += 3.0*std.f64.abs(measure(g,s,half)+measure(g,half,t)-whole)
+        total += whole
+        g.nodes.push(total)
+    }
+    if !(g.error <= LENGTH_ERROR) { return .Err(.Uneven) }
+    // Any start will do. The links turn it to meet the segment before.
+    let t = unit(g.d0)
+    let x = std.f64.abs(t.x)
+    let y = std.f64.abs(t.y)
+    let z = std.f64.abs(t.z)
+    let axis = if y <= x && y <= z { rakt.spatial.v(0.0,1.0,0.0) } else if x <= z { rakt.spatial.v(1.0,0.0,0.0) } else { rakt.spatial.v(0.0,0.0,1.0) }
+    let r = unit(blend(axis,1.0,t,-rakt.spatial.dot(axis,t)))
+    g.refs.push(r)
+    for i in 0..STEPS {
+        r = carry(g,i,(i+1).to_f64()*w,r)
+        g.refs.push(r)
+    }
+    .Ok(move g)
+}
+
+priv fn turned(r:rakt.spatial.Point,ahead:rakt.spatial.Point,t:Turn) -> rakt.spatial.Point {
+    blend(r,t.x,rakt.spatial.cross(ahead,r),t.y)
+}
+/// The turn that takes r to the direction nearest to `to`.
+priv fn toward(r:rakt.spatial.Point,ahead:rakt.spatial.Point,to:rakt.spatial.Point) -> Turn {
+    let x = rakt.spatial.dot(to,r)
+    let y = rakt.spatial.dot(to,rakt.spatial.cross(ahead,r))
+    let k = 1.0/std.f64.sqrt(x*x+y*y)
+    .{x:x*k,y:y*k}
+}
+
+/// Additions over all segments, with no measuring.
+priv fn link(parts:[Segment],closed:bool,up:rakt.spatial.Point) -> Result<Links,Fault> {
+    let out = Links {starts:[0.0],turns:[],twist:0.0}
+    let start = unit(parts[0].d0)
+    // One degree.
+    if size(rakt.spatial.cross(unit(up),start)) < 0.0174524064 { return .Err(.Direction) }
+    let hold = up
+    let sum = 0.0f64
+    for g in parts {
+        let turn = toward(g.refs[0],unit(g.d0),hold)
+        out.turns.push(turn)
+        hold = turned(g.refs[STEPS],unit(g.d2),turn)
+        sum += g.nodes[STEPS]
+        out.starts.push(sum)
+    }
+    if closed {
+        let first = turned(parts[0].refs[0],start,out.turns[0])
+        let extra = toward(first,start,hold)
+        out.twist = std.f64.atan2(extra.y,extra.x)
+    }
+    .Ok(move out)
+}
+
+/// `up` sets the frame at the first point. An open curve takes 2 to 257 points
+/// and a closed one 2 to 256. Every point needs both handles.
+pub fn build(knots:[Knot],closed:bool,up:rakt.spatial.Point) -> Result<Curve,Fault> {
+    let n = knots.len()
+    if n < 2 || n > (if closed { MOST_SEGMENTS } else { MOST_SEGMENTS+1 }) { return .Err(.Size) }
+    if !sound(up) { return .Err(.Number) }
+    if size(up) < NEAR { return .Err(.Direction) }
+    for k in knots { if check(k) is .Err(e) { return .Err(e) } }
+    let parts:Vec<Segment> = []
+    for i in 0..(if closed { n } else { n-1 }) {
+        match join(knots[i],knots[(i+1)%n]) { .Ok(g) => parts.push(move g), .Err(e) => { return .Err(e) } }
+    }
+    match link(parts,closed,up) {
+        .Ok(l) => .Ok(.{knots:knots.to_vec(),closed:closed,up:up,parts:move parts,links:move l}),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// A fingerprint of everything the curve holds. Equal ones mean equal curves,
+/// down to the last bit.
+pub fn stamp(c:Curve) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(std.json.encode(c.knots))
+    h.update(std.json.encode(c.closed))
+    h.update(std.json.encode(c.up))
+    h.update(std.json.encode(c.parts))
+    h.update(std.json.encode(c.links))
+    std.enc.hex_32(h.finish())
+}
+
+pub fn length(c:Curve) -> f64 { c.links.starts[c.parts.len()] }
+pub fn segments(c:Curve) -> u64 { c.parts.len() }
+/// Estimated length error in metres: three times the difference between each
+/// step measured whole and in halves. It is not a proof.
+pub fn error(c:Curve) -> f64 { let sum = 0.0f64; for g in c.parts { sum += g.error }; sum }
+/// The turn in radians that a closed curve spreads evenly along itself so that
+/// its frame meets. Zero for an open curve.
+pub fn twist(c:Curve) -> f64 { c.links.twist }
+/// No bend is tighter than this radius in metres. It can be a little under the
+/// true smallest radius, and a nearly straight curve gives `FAR`.
+pub fn radius(c:Curve) -> f64 {
+    let most = 1.0/FAR
+    for g in c.parts { for b in g.bends { most = std.f64.max(most,b) } }
+    1.0/most
+}
+
+/// The last index whose value is not past s. The first value is zero.
+priv fn last(values:[f64],s:f64) -> u64 {
+    let lo = 0u64
+    let hi = values.len()-1
+    while hi-lo > 1 {
+        let mid = (lo+hi)/2
+        if values[mid] <= s { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The parameter `ahead` metres after the start of step i.
+priv fn solve(g:Segment,i:u64,ahead:f64) -> f64 {
+    let w = 1.0/STEPS.to_f64()
+    let s = i.to_f64()*w
+    let whole = g.nodes[i+1]-g.nodes[i]
+    if ahead <= 0.0 { return s }
+    if ahead >= whole { return (i+1).to_f64()*w }
+    let lo = s
+    let hi = s+w
+    let t = s+w*ahead/whole
+    for _ in 0u64..24 {
+        let off = measure(g,s,t)-ahead
+        if std.f64.abs(off) <= whole*0.00000000000001 { break }
+        if off > 0.0 { hi = t } else { lo = t }
+        let next = t-off/size(slope(g,t,t))
+        t = if next > lo && next < hi { next } else { (lo+hi)*0.5 }
+    }
+    t
+}
+
+/// The place `s` metres along the curve.
+pub fn at(c:Curve,s:f64) -> Result<Place,Fault> {
+    match locate(c,s) { .Ok(p) => .Ok(p.0), .Err(e) => .Err(e) }
+}
+
+/// A place and the bend there: it points at the centre of the bend, and its
+/// size is one over the radius.
+priv fn locate(c:Curve,s:f64) -> Result<(Place,rakt.spatial.Point),Fault> {
+    if !std.f64.is_finite(s) { return .Err(.Number) }
+    let all = length(c)
+    if s < 0.0 || s > all { return .Err(.Range) }
+    let d = if c.closed && s == all { 0.0 } else { s }
+    let i = last(c.links.starts,d)
+    let g = c.parts[i]
+    let rest = std.f64.min(d-c.links.starts[i],g.nodes[STEPS])
+    let k = last(g.nodes,rest)
+    let t = solve(g,k,rest-g.nodes[k])
+    let u = 1.0-t
+    let ahead = unit(slope(g,t,t))
+    let up = turned(carry(g,k,t,g.refs[k]),ahead,c.links.turns[i])
+    if c.closed {
+        let (y,x) = std.f64.sin_cos(-c.links.twist*d/all)
+        up = turned(up,ahead,.{x:x,y:y})
+    }
+    let speed = slope(g,t,t)
+    let push = blend(rakt.spatial.minus(g.d1,g.d0),2.0*u,rakt.spatial.minus(g.d2,g.d1),2.0*t)
+    let bend = times(blend(push,1.0,ahead,-rakt.spatial.dot(push,ahead)),1.0/rakt.spatial.dot(speed,speed))
+    let place = Place {at:plus(blend(g.a,u*u*u,g.b,3.0*u*u*t),blend(g.c,3.0*u*t*t,g.d,t*t*t)),
+        ahead:ahead,up:up,side:rakt.spatial.cross(up,ahead)}
+    .Ok((place,bend))
+}
+
+/// Replace one point. Only the one or two segments that touch it are measured
+/// again. The result equals `build` with the new points bit for bit. A refused
+/// change leaves the curve as it was.
+pub fn change(mut c:Curve,index:u64,knot:Knot) -> Result<Edit,Fault> {
+    let n = c.knots.len()
+    if index >= n { return .Err(.Size) }
+    if check(knot) is .Err(e) { return .Err(e) }
+    let count = c.parts.len()
+    let done = 0u64
+    let old = c.knots[index]
+    let kept:Vec<Segment> = []
+    let touched:Vec<u64> = []
+    if c.closed || index > 0 { touched.push((index+n-1)%n) }
+    if c.closed || index+1 < n { touched.push(index) }
+    c.knots[index] = knot
+    let fresh:Vec<Segment> = []
+    for i in touched {
+        match join(c.knots[i],c.knots[(i+1)%n]) {
+            .Ok(g) => { fresh.push(move g); done += 1 },
+            .Err(e) => { c.knots[index] = old; return .Err(e) },
+        }
+    }
+    let k = 0u64
+    for g in move fresh { kept.push(std.mem.replace(mut c.parts[touched[k]],move g)); k += 1 }
+    let links = match link(c.parts,c.closed,c.up) {
+        .Ok(l) => l,
+        .Err(e) => {
+            k = 0
+            for g in move kept { c.parts[touched[k]] = move g; k += 1 }
+            c.knots[index] = old
+            return .Err(e)
+        },
+    }
+    let before = std.mem.replace(mut c.links,move links)
+    let all = c.links.starts[count]
+    let past = before.starts[count]
+    let out = Edit {recalculated:done,from:if c.closed || index == 0 { 0.0 } else { before.starts[index-1] },
+        longer:all-past,turned:0,turn:0.0}
+    for i in 0..count {
+        if touched.contains(i) { continue }
+        let a = before.turns[i]
+        let b = c.links.turns[i]
+        let base = std.f64.atan2(b.y*a.x-b.x*a.y,b.x*a.x+b.y*a.y)
+        // The turn changes evenly from one end of the segment to the other. When
+        // it passes half a turn on the way, half a turn is the largest.
+        let half = 3.141592653589793f64
+        let ends = [base,base]
+        if c.closed {
+            for j in 0u64..2 { ends[j] += before.twist*before.starts[i+j]/past-c.links.twist*c.links.starts[i+j]/all }
+        }
+        let laps = [std.f64.floor((ends[0]/half+1.0)*0.5),std.f64.floor((ends[1]/half+1.0)*0.5)]
+        let most = if laps[0] != laps[1] { half } else {
+            std.f64.max(std.f64.abs(ends[0]-laps[0]*2.0*half),std.f64.abs(ends[1]-laps[1]*2.0*half))
+        }
+        if most > 0.000000000001 { out.turned += 1 }
+        out.turn = std.f64.max(out.turn,most)
+    }
+    .Ok(out)
+}
+
+/// Even steps along the curve, at least `spacing` metres each.
+pub fn row(c:Curve,spacing:f64,rest:Rest) -> Result<Row,Fault> {
+    if !near(spacing) || spacing < NEAR { return .Err(.Number) }
+    let all = length(c)
+    // A spacing that fits exactly must not lose a step to rounding.
+    let whole = std.f64.floor(all/spacing+0.000000001)
+    if whole < 1.0 { return .Err(.Short) }
+    if whole >= MOST_MARKS.to_f64() { return .Err(.Size) }
+    let left = std.f64.max(all-whole*spacing,0.0)
+    let steps = whole.to_u64()
+    .Ok(match rest {
+        .End => .{first:0.0,spacing:spacing,steps:steps,left:left},
+        .Both => .{first:left*0.5,spacing:spacing,steps:steps,left:left},
+        .Share => .{first:0.0,spacing:all/whole,steps:steps,left:0.0},
+    })
+}
+
+/// A row's fields are open, and an edit can change the length under it. It
+/// fits when its steps and what is left add up to the curve as it is now. That
+/// sum also bounds the spacing. `Share` can stretch it past `FAR`, or round it
+/// to just under `NEAR`, so neither is a limit here.
+priv fn fits(c:Curve,r:Row) -> bool {
+    if r.steps == 0 || r.steps >= MOST_MARKS || !std.f64.is_finite(r.spacing) || r.spacing < NEAR*0.99999999 ||
+       !(r.first >= 0.0) || !(r.left >= 0.0) { return false }
+    let all = length(c)
+    // `row` allows this much rounding when a spacing fits exactly.
+    let slack = r.spacing*0.000000001+all*0.00000000000001
+    std.f64.abs(r.spacing*r.steps.to_f64()+r.left-all) <= slack &&
+        (r.first == 0.0 || std.f64.abs(r.first-r.left*0.5) <= slack)
+}
+
+/// How many marks a row has: one more than its steps on an open curve. A closed
+/// curve has as many as steps, because one more would stand less than a step
+/// from the first. Never more than `MOST_MARKS`.
+pub fn marks(c:Curve,r:Row) -> Result<u64,Fault> {
+    if !fits(c,r) { return .Err(.Stale) }
+    .Ok(if c.closed { r.steps } else { r.steps+1 })
+}
+
+/// The distance of mark i, counting from zero. A row made before the length
+/// changed is refused as `Stale`.
+pub fn mark(c:Curve,r:Row,i:u64) -> Result<f64,Fault> {
+    if !fits(c,r) { return .Err(.Stale) }
+    if i > r.steps { return .Err(.Range) }
+    let s = r.first+r.spacing*i.to_f64()
+    let all = length(c)
+    // Closed or exact rows end on the curve's end and not a rounding away.
+    .Ok(if s > all-0.000000001 || (i == r.steps && r.left < LENGTH_ERROR) { all } else { s })
+}
+
+/// The tightest bend between two distances, as a curvature.
+priv fn tightest(c:Curve,a:f64,b:f64) -> f64 {
+    let most = 0.0f64
+    let i = last(c.links.starts,a)
+    while i < c.parts.len() && c.links.starts[i] < b {
+        let g = c.parts[i]
+        let k = last(g.nodes,std.f64.max(a-c.links.starts[i],0.0))
+        while k < STEPS && c.links.starts[i]+g.nodes[k] < b { most = std.f64.max(most,g.bends[k]); k += 1 }
+        i += 1
+    }
+    most
+}
+
+/// Whether the used points of two neighbouring cross-sections stay on the
+/// outer side of every bend centre between them. Past a centre, going ahead
+/// would lead back. Only a measured step that
+/// could be tight enough is looked at, in eight places. `reach` is how far the
+/// farthest of the points lies from the curve.
+priv fn clears(c:Curve,a:f64,b:f64,near:[rakt.spatial.Point],past:[rakt.spatial.Point],reach:f64) -> bool {
+    let i = last(c.links.starts,a)
+    while i < c.parts.len() && c.links.starts[i] < b {
+        let start = c.links.starts[i]
+        let k = last(c.parts[i].nodes,std.f64.max(a-start,0.0))
+        while k < STEPS && start+c.parts[i].nodes[k] < b {
+            let from = std.f64.max(a,start+c.parts[i].nodes[k])
+            let long = std.f64.min(b,start+c.parts[i].nodes[k+1])-from
+            if c.parts[i].bends[k]*reach >= 1.0 && long > 0.0 {
+                for n in 0u64..8 {
+                    let s = from+long*n.to_f64()*0.125
+                    let (f,centre) = locate(c,s).ok() ?? return false
+                    let x = rakt.spatial.dot(f.side,centre)
+                    let y = rakt.spatial.dot(f.up,centre)
+                    for q in near { if !(q.x*x+q.y*y < 1.0) { return false } }
+                    for q in past { if !(q.x*x+q.y*y < 1.0) { return false } }
+                }
+            }
+            k += 1
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn face(p:[rakt.spatial.Point],t:[u32;3],base:u64) -> rakt.spatial.Point {
+    let a = p[base+t[0].to_u64()]
+    rakt.spatial.cross(rakt.spatial.minus(p[base+t[1].to_u64()],a),rakt.spatial.minus(p[base+t[2].to_u64()],a))
+}
+
+/// Whether the two ends join without a hole. Every point that a triangle uses
+/// at one end needs its partner at the other, and so does every edge there that
+/// belongs to a wall. Triangles flat in an end are caps and join nothing.
+priv fn ends_meet(p:Piece,used:[bool]) -> bool {
+    let n = p.points.len()
+    // Points with the same outline position share the number of the first.
+    let name = Vec.filled<u64>(n,n)
+    let sides = [0u64,0]
+    for i in 0..n {
+        let q = p.points[i]
+        if !used[i] || (q.z != 0.0 && q.z != p.length) { continue }
+        sides[if q.z == 0.0 { 0 } else { 1 }] += 1
+        let met = false
+        for j in 0..n {
+            let o = p.points[j]
+            if !used[j] || o.x != q.x || o.y != q.y || (o.z != 0.0 && o.z != p.length) { continue }
+            if name[i] == n { name[i] = j }
+            if o.z != q.z { met = true; break }
+        }
+        if !met { return false }
+    }
+    if sides[0] == 0 || sides[1] == 0 { return false }
+    let starting:Vec<u64> = []
+    let ending:Vec<u64> = []
+    for t in p.triangles {
+        for k in 0u64..3 {
+            let a = t[k].to_u64()
+            let b = t[(k+1)%3].to_u64()
+            let z = p.points[a].z
+            if p.points[b].z != z || p.points[t[(k+2)%3].to_u64()].z == z || (z != 0.0 && z != p.length) { continue }
+            let key = std.num.min<u64>(name[a],name[b])*MOST_POINTS+std.num.max<u64>(name[a],name[b])
+            if z == 0.0 { starting.push(key) } else { ending.push(key) }
+        }
+    }
+    starting.sort()
+    ending.sort()
+    let i = 0u64
+    let j = 0u64
+    while i < starting.len() && j < ending.len() {
+        let key = starting[i]
+        if ending[j] != key { return false }
+        // Several triangles may share an edge.
+        while i < starting.len() && starting[i] == key { i += 1 }
+        while j < ending.len() && ending[j] == key { j += 1 }
+    }
+    i == starting.len() && j == ending.len()
+}
+
+/// Check one piece. Gives its normals, the longest reach of a triangle along it
+/// and which points a triangle uses.
+priv fn inspect(p:Piece) -> Result<(Vec<rakt.spatial.Point>,f64,Vec<bool>),Fault> {
+    let n = p.points.len()
+    if n < 3 || n > MOST_POINTS || p.triangles.is_empty() || p.triangles.len() > MOST_POINTS*2 { return .Err(.Size) }
+    if !near(p.length) || p.length < NEAR { return .Err(.Number) }
+    for q in p.points {
+        if !sound(q) { return .Err(.Number) }
+        if q.z < 0.0 || q.z > p.length { return .Err(.Shape) }
+    }
+    let normals:Vec<rakt.spatial.Point> = []
+    let reach = 0.0f64
+    for t in p.triangles {
+        for v in t { if v.to_u64() >= n { return .Err(.Shape) } }
+        let normal = face(p.points,t,0)
+        if !(size(normal) > 0.000000000001) { return .Err(.Shape) }
+        normals.push(normal)
+        let a = p.points[t[0].to_u64()].z
+        let b = p.points[t[1].to_u64()].z
+        let d = p.points[t[2].to_u64()].z
+        reach = std.f64.max(reach,std.f64.max(a,std.f64.max(b,d))-std.f64.min(a,std.f64.min(b,d)))
+    }
+    let used = Vec.filled<bool>(n,false)
+    for t in p.triangles { for v in t { used[v.to_u64()] = true } }
+    if !ends_meet(p,used) { return .Err(.Seam) }
+    .Ok((move normals,reach,move used))
+}
+
+/// Repeat a piece along the curve and bend it to fit. It is never stretched
+/// along the curve, so `Share` is refused. What is left over stays bare.
+pub fn bend(c:Curve,p:Piece,rest:Rest) -> Result<Bent,Fault> {
+    if rest == .Share { return .Err(.Shape) }
+    let (normals,reach,used) = match inspect(p) { .Ok(x) => x, .Err(e) => { return .Err(e) } }
+    let line = match row(c,p.length,rest) { .Ok(r) => r, .Err(e) => { return .Err(e) } }
+    let n = p.points.len()
+    if line.steps*n > MOST_CORNERS || line.steps*p.triangles.len() > MOST_CORNERS { return .Err(.Size) }
+    let rings:Vec<f64> = []
+    for q in p.points { rings.push(q.z) }
+    rings.sort()
+    let levels:Vec<f64> = []
+    for z in rings { if levels.is_empty() || levels[levels.len()-1] != z { levels.push(z) } }
+    let which:Vec<u64> = []
+    for q in p.points {
+        let i = last(levels,q.z)
+        which.push(if levels[i] == q.z { i } else { i+1 })
+    }
+    // The points that carry triangles, sorted once by cross-section, and how
+    // far each cross-section reaches from the curve.
+    let solid:Vec<Vec<rakt.spatial.Point>> = []
+    let wide = Vec.filled<f64>(levels.len(),0.0)
+    for _ in 0..levels.len() { solid.push([]) }
+    for i in 0..n {
+        if !used[i] { continue }
+        let q = p.points[i]
+        solid[which[i]].push(q)
+        wide[which[i]] = std.f64.max(wide[which[i]],std.f64.sqrt(q.x*q.x+q.y*q.y))
+    }
+    let out = Bent {points:Vec.with_capacity(line.steps*n),triangles:Vec.with_capacity(line.steps*p.triangles.len()),pieces:line.steps,left:line.left}
+    let frames:Vec<Place> = []
+    for k in 0..line.steps {
+        let start = match mark(c,line,k) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        // The next piece starts from this same number, so the seam is exact.
+        let end = match mark(c,line,k+1) { .Ok(s) => s, .Err(e) => { return .Err(e) } }
+        // Half a radian across one triangle.
+        if reach*tightest(c,start,end) > 0.5 { return .Err(.Coarse) }
+        frames.clear()
+        let before = start
+        let near = 0u64
+        for j in 0..levels.len() {
+            let z = levels[j]
+            let s = if z == 0.0 { start } else if z == p.length { end } else { std.f64.min(start+z,end) }
+            match at(c,s) { .Ok(f) => frames.push(f), .Err(e) => { return .Err(e) } }
+            if solid[j].is_empty() { continue }
+            if j > near && !clears(c,before,s,solid[near],solid[j],std.f64.max(wide[near],wide[j])) { return .Err(.Fold) }
+            before = s
+            near = j
+        }
+        let base = k*n
+        for i in 0..n {
+            let f = frames[which[i]]
+            out.points.push(plus(f.at,blend(f.side,p.points[i].x,f.up,p.points[i].y)))
+        }
+        for i in 0..p.triangles.len() {
+            let t = p.triangles[i]
+            let f = frames[which[t[0].to_u64()]]
+            let m = normals[i]
+            let kept = plus(blend(f.side,m.x,f.up,m.y),times(f.ahead,m.z))
+            if !(rakt.spatial.dot(face(out.points,t,base),kept) > 0.0) { return .Err(.Fold) }
+            let b = base.to_u32()
+            out.triangles.push([t[0]+b,t[1]+b,t[2]+b])
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn point(x:f64,y:f64,z:f64) -> rakt.spatial.Point { rakt.spatial.v(x,y,z) }
+priv fn bends() -> Vec<Knot> {
+    [.{at:point(0.0,0.0,0.0),enter:point(-6.0,-1.0,0.0),leave:point(6.0,1.0,0.0)},
+     .{at:point(14.0,4.0,9.0),enter:point(-1.0,-1.0,-6.0),leave:point(1.0,1.0,6.0)},
+     .{at:point(4.0,9.0,22.0),enter:point(5.0,-1.0,-2.0),leave:point(-5.0,1.0,2.0)}]
+}
+priv fn line(size:f64) -> Vec<Knot> {
+    let h = size/3.0
+    [.{at:point(0.0,0.0,0.0),enter:point(0.0,0.0,-h),leave:point(0.0,0.0,h)},
+     .{at:point(0.0,0.0,size),enter:point(0.0,0.0,-h),leave:point(0.0,0.0,h)}]
+}
+/// Four arcs near a circle, lifted at three points so that the loop is not flat.
+priv fn ring(r:f64,lift:f64) -> Vec<Knot> {
+    let k = r*0.5522847498
+    [.{at:point(r,0.0,0.0),enter:point(0.0,0.0,-k),leave:point(0.0,0.0,k)},
+     .{at:point(0.0,lift,r),enter:point(k,0.0,0.0),leave:point(-k,0.0,0.0)},
+     .{at:point(-r,0.5*lift,0.0),enter:point(0.0,0.0,k),leave:point(0.0,0.0,-k)},
+     .{at:point(0.0,2.0*lift,-r),enter:point(-k,0.0,0.0),leave:point(k,0.0,0.0)}]
+}
+priv fn up() -> rakt.spatial.Point { point(0.0,1.0,0.0) }
+priv fn made(knots:[Knot],closed:bool) -> Curve fails { Fault } { build(knots,closed,up())? }
+priv fn refused(knots:[Knot],closed:bool) -> Option<Fault> { build(knots,closed,up()).err() }
+priv fn gap(a:rakt.spatial.Point,b:rakt.spatial.Point) -> f64 { size(rakt.spatial.minus(a,b)) }
+priv fn same(a:Place,b:Place) -> bool { std.json.encode(a) == std.json.encode(b) }
+/// A flat strip two metres long with a cross-section every half metre.
+priv fn strip(half:f64,rings:u64) -> Piece {
+    let p = Piece {points:[],triangles:[],length:2.0}
+    for i in 0..rings+1 {
+        let z = 2.0*i.to_f64()/rings.to_f64()
+        p.points.push(point(-half,0.0,z))
+        p.points.push(point(half,0.0,z))
+        if i < rings {
+            let a = (i*2).to_u32()
+            p.triangles.push([a,a+2,a+3])
+            p.triangles.push([a,a+3,a+1])
+        }
+    }
+    p
+}
+
+test "length, position and frame match SciPy 1.18.1 on a climbing double bend" {
+    let c = made(bends(),false)?
+    assert std.f64.abs(length(c)-36.8204203343433419) < 0.00001
+    let distances:[f64;5] = [3.5,12.25,20.0,31.0,36.8204203343]
+    let spots = [point(3.4195509140803053,0.6516412212872305,0.3137000784778434),
+        point(11.06222792283071,2.673985122747932,3.817892218052066),
+        point(14.108421898208777,4.293506250041529,10.496498352590097),
+        point(8.87013969062904,7.5469279257520085,19.204572785780606),point(4.0,9.0,22.0)]
+    let ups = [point(-0.2073830330524192,0.9782526503522153,-0.0037456215566175934),
+        point(-0.2854985224919614,0.9575540867387258,-0.039758830778474155),
+        point(-0.3292474320588227,0.9196703304420153,-0.2140154475437331),
+        point(-0.15259856795405952,0.789501011443457,-0.594476097070461),
+        point(-0.09688454872765438,0.77199072669778,-0.6282067351680269)]
+    for i in 0u64..5 {
+        let p = at(c,distances[i])?
+        assert gap(p.at,spots[i]) < 0.00001
+        // A hundredth of a degree.
+        assert gap(p.up,ups[i]) < 0.000174
+        assert std.f64.abs(rakt.spatial.dot(p.up,p.ahead)) < 0.000000000001
+        assert std.f64.abs(size(p.side)-1.0) < 0.000000000001
+    }
+}
+
+test "a straight or flat curve keeps its frame and exact ends" {
+    let c = made(line(30.0),false)?
+    assert std.f64.abs(length(c)-30.0) < 0.000000001
+    let p = at(c,12.5)?
+    assert gap(p.at,point(0.0,0.0,12.5)) < 0.000000001 && gap(p.ahead,point(0.0,0.0,1.0)) < 0.000000001
+    assert gap(p.side,point(1.0,0.0,0.0)) < 0.000000001
+    assert at(c,length(c))?.at.z == 30.0 && at(c,0.0)?.at.z == 0.0
+    assert at(c,-0.001).err() == .Some(.Range) && at(c,30.1).err() == .Some(.Range)
+    let flat = made(ring(12.0,0.0),true)?
+    for i in 0u64..200 { assert gap(at(flat,length(flat)*i.to_f64()/200.0)?.up,up()) < 0.000000001 }
+}
+
+test "the frame never jumps, not even across points and measured steps" {
+    let c = made(bends(),false)?
+    let last = at(c,0.0)?
+    let step = length(c)/4000.0
+    for i in 1u64..4001 {
+        let p = at(c,std.f64.min(i.to_f64()*step,length(c)))?
+        assert gap(p.up,last.up) < 0.01 && gap(p.at,last.at) <= step*1.0000001
+        last = p
+    }
+}
+
+test "a closed curve meets itself with the same frame" {
+    let c = made(ring(12.0,3.0),true)?
+    assert segments(c) == 4 && std.f64.abs(twist(c)) > 0.01
+    assert same(at(c,length(c))?,at(c,0.0)?)
+    let near = at(c,length(c)-0.000001)?
+    assert gap(near.up,at(c,0.0)?.up) < 0.00001 && gap(near.at,at(c,0.0)?.at) < 0.00001
+}
+
+test "moving one point recalculates its neighbours and equals a rebuild exactly" {
+    for closed in [false,true] {
+        let knots = ring(20.0,3.0)
+        let c = made(knots,closed)?
+        let before = c.clone()
+        for i in 0u64..4 {
+            let was = length(c)
+            knots[i].at.x += 1.5
+            knots[i].at.y += 0.75
+            let e = change(mut c,i,knots[i])?
+            let ends = !closed && (i == 0 || i == 3)
+            assert e.recalculated == if ends { 1 } else { 2 }
+            assert stamp(c) == stamp(made(knots,closed)?)
+            assert std.f64.abs(length(c)-was-e.longer) < 0.000000001
+            assert !closed || e.from == 0.0
+            if i == 1 && !closed {
+                // The frame of the last segment, which was not recalculated, did turn.
+                assert e.turned == 1 && e.turn > 0.0001
+            }
+        }
+        assert stamp(c) != stamp(before)
+    }
+}
+
+test "nothing before an edit moves and later frames turn by one angle" {
+    let knots = bends()
+    knots.push(.{at:point(-9.0,12.0,30.0),enter:point(4.0,-1.0,-4.0),leave:point(-4.0,1.0,4.0)})
+    knots.push(.{at:point(-9.0,15.0,44.0),enter:point(-1.0,-1.0,-4.0),leave:point(1.0,1.0,4.0)})
+    let c = made(knots,false)?
+    let old = c.clone()
+    knots[2].at.y += 2.0
+    let e = change(mut c,2,knots[2])?
+    assert e.recalculated == 2 && e.from > 18.0 && e.from < 19.0 && e.turned == 1
+    for i in 0u64..20 { assert same(at(c,e.from*i.to_f64()/20.0)?,at(old,e.from*i.to_f64()/20.0)?) }
+    for i in 0u64..10 {
+        let a = at(old,length(old)-i.to_f64())?
+        let b = at(c,length(c)-i.to_f64())?
+        assert gap(a.at,b.at) < 0.000001 && gap(a.ahead,b.ahead) < 0.000001
+        let angle = std.f64.acos(std.num.clamp<f64>(rakt.spatial.dot(a.up,b.up),-1.0,1.0))
+        assert std.f64.abs(angle-e.turn) < 0.000001
+    }
+}
+
+test "a refused edit leaves the curve as it was" {
+    let knots = bends()
+    let c = made(knots,false)?
+    let before = stamp(c)
+    let bad = knots[1]
+    bad.at.x = 0.0/0.0
+    assert change(mut c,1,bad).err() == .Some(.Number)
+    assert change(mut c,1,.{at:knots[0].at,enter:knots[1].enter,leave:knots[1].leave}).err() == .Some(.Direction)
+    assert change(mut c,0,.{at:knots[0].at,enter:point(0.0,-4.0,0.0),leave:point(0.0,4.0,0.0)}).err() == .Some(.Direction)
+    assert change(mut c,3,knots[1]).err() == .Some(.Size)
+    assert stamp(c) == before
+}
+
+test "marks state where the leftover length goes" {
+    let c = made(line(10.0),false)?
+    let end = row(c,3.0,.End)?
+    assert end.steps == 3 && end.first == 0.0 && std.f64.abs(end.left-1.0) < 0.000000001 && marks(c,end)? == 4
+    let both = row(c,3.0,.Both)?
+    assert std.f64.abs(both.first-0.5) < 0.000000001 && both.spacing == 3.0
+    let share = row(c,3.0,.Share)?
+    assert share.steps == 3 && share.left == 0.0 && std.f64.abs(share.spacing-10.0/3.0) < 0.000000001
+    assert mark(c,share,3)? == length(c) && mark(c,share,4).err() == .Some(.Range)
+    let exact = row(c,2.5,.End)?
+    assert exact.steps == 4 && std.f64.abs(exact.left) < 0.000000001
+    assert row(c,11.0,.End).err() == .Some(.Short)
+    assert row(c,0.0/0.0,.End).err() == .Some(.Number) && row(c,-1.0,.End).err() == .Some(.Number)
+    assert row(c,0.0001,.End).err() == .Some(.Number)
+    let long = made(line(90000.0),false)?
+    assert row(long,1.0,.End).err() == .Some(.Size)
+    // A loop keeps its last mark a full step from the first, whatever is left.
+    let small = made(ring(1.7,0.0),true)?
+    for rest in [Rest.End,Rest.Both] {
+        let r = row(small,length(small)/10.0-0.00001,rest)?
+        assert r.steps == 10 && marks(small,r)? == 10
+    }
+    let round = made(ring(12.0,0.0),true)?
+    let posts = row(round,2.0,.Share)?
+    // The last mark would stand on the first.
+    assert marks(round,posts)? == posts.steps
+}
+
+test "a row from another length or with broken numbers places nothing" {
+    let c = made(line(10.0),false)?
+    let forged = Row {first:-1.0,spacing:1.0,steps:2,left:0.0}
+    assert mark(c,forged,0).err() == .Some(.Stale)
+    // Made for 20 m, then used on 10 m: no two marks may land on one end.
+    let long = row(made(line(20.0),false)?,2.0,.End)?
+    for i in 0u64..11 { assert mark(c,long,i).err() == .Some(.Stale) }
+    // The same after an edit, whether the curve shrank or grew.
+    for far in [20.0f64,40.0] { for rest in [Rest.End,Rest.Both,Rest.Share] {
+        let road = made(line(30.0),false)?
+        let old = row(road,4.0,rest)?
+        assert mark(road,old,0).is_ok()
+        let _ = change(mut road,1,.{at:point(0.0,0.0,far),enter:point(0.0,0.0,-8.0),leave:point(0.0,0.0,8.0)})?
+        for i in 0u64..9 { assert mark(road,old,i).err() == .Some(.Stale) }
+        let fresh = row(road,4.0,rest)?
+        assert mark(road,fresh,fresh.steps).is_ok()
+    } }
+    let good = row(c,3.0,.Both)?
+    for bad in [0.0f64/0.0,1.0/0.0,-1.0/0.0,-1.0,0.0,1.0e300] { for part in 0u64..3 {
+        // Starting at zero turns this into a sound `End` row.
+        if part == 0 && bad == 0.0 { continue }
+        let r = good
+        if part == 0 { r.first = bad } else if part == 1 { r.spacing = bad } else { r.left = bad }
+        assert mark(c,r,0).err() == .Some(.Stale)
+    } }
+    for steps in [0u64,2,4,MOST_MARKS,18446744073709551615] {
+        let r = good
+        r.steps = steps
+        assert mark(c,r,0).err() == .Some(.Stale)
+          assert marks(c,r).err() == .Some(.Stale)
+    }
+      assert marks(c,forged).err() == .Some(.Stale) && marks(c,long).err() == .Some(.Stale)
+}
+
+test "the longest row and exact fits stay valid" {
+    let c = made(line(65535.0),false)?
+    let r = row(c,1.0,.End)?
+    assert r.steps == MOST_MARKS-1 && mark(c,r,r.steps)? == length(c)
+      assert marks(c,r)? == MOST_MARKS
+    for spacing in [0.1f64,0.3,0.7,1.0/3.0,2.5,9.999] { for closed in [false,true] { for rest in [Rest.End,Rest.Both,Rest.Share] {
+        let d = made(if closed { ring(12.0,3.0) } else { bends() },closed)?
+        let w = row(d,spacing,rest)?
+        let last = -1.0f64
+        for i in 0..w.steps+1 {
+            let s = mark(d,w,i)?
+            assert s > last && s <= length(d)
+            last = s
+        }
+          assert marks(d,w)? <= w.steps+1
+    } } }
+}
+
+test "a bent piece keeps its length and its seams meet exactly" {
+    for closed in [false,true] {
+        let c = made(if closed { ring(12.0,3.0) } else { bends() },closed)?
+        let p = strip(1.0,4)
+        if closed {
+            // A whole number of pieces closes the loop.
+            p.length = length(c)/40.0
+            for q in mut p.points { q.z *= p.length/2.0 }
+        }
+        let m = bend(c,p,.End)?
+        assert m.pieces == if closed { 40 } else { 18 }
+        assert m.points.len() == m.pieces*10 && m.triangles.len() == m.pieces*8
+        for k in 0..m.pieces {
+            let next = if k+1 < m.pieces { k+1 } else if closed { 0 } else { continue }
+            assert std.json.encode(m.points[k*10+8]) == std.json.encode(m.points[next*10])
+            assert std.json.encode(m.points[k*10+9]) == std.json.encode(m.points[next*10+1])
+            // The two edges average to the middle, which keeps its length.
+            let mid = at(c,p.length*k.to_f64())?
+            let sum = gap(m.points[k*10],mid.at)+gap(m.points[k*10+1],mid.at)
+            assert std.f64.abs(sum-2.0) < 0.000000001
+        }
+    }
+}
+
+test "a piece that would fold, gap or cut a corner is refused" {
+    let c = made(ring(4.0,0.0),true)?
+    assert bend(c,strip(3.5,8),.End).is_ok()
+    assert bend(c,strip(4.5,8),.End).err() == .Some(.Fold)
+    assert bend(c,strip(1.0,2),.End).is_ok()
+    assert bend(made(ring(3.0,0.0),true)?,strip(1.0,1),.End).err() == .Some(.Coarse)
+    // Widening the piece would stretch it.
+    assert bend(c,strip(1.0,4),.Share).err() == .Some(.Shape)
+    let p = strip(1.0,4)
+    p.points[9].x = 1.25
+    assert bend(c,p,.End).err() == .Some(.Seam)
+    p.points[9].x = 0.0/0.0
+    assert bend(c,p,.End).err() == .Some(.Number)
+    p = strip(1.0,4)
+    p.points[8].z = 2.5
+    assert bend(c,p,.End).err() == .Some(.Shape)
+    p = strip(1.0,4)
+    p.triangles[0][1] = 10
+    assert bend(c,p,.End).err() == .Some(.Shape)
+    p.triangles[0] = [1,1,2]
+    assert bend(c,p,.End).err() == .Some(.Shape)
+    p.triangles = []
+    assert bend(c,p,.End).err() == .Some(.Size)
+    p = strip(1.0,4)
+    p.length = 30.0
+    assert bend(c,p,.End).err() == .Some(.Seam)
+    for q in mut p.points { q.z *= 15.0 }
+    assert bend(c,p,.End).err() == .Some(.Short)
+}
+
+priv fn away(at:rakt.spatial.Point,h:rakt.spatial.Point) -> Knot { .{at:at,enter:times(h,-1.0),leave:h} }
+
+test "the radius stays just under the true one, even beside a short handle" {
+    // SciPy 1.18.1 and NumPy found the true smallest radius on a fine grid.
+    let u = unit(point(10.0,0.0,30.0))
+    let sizes:[f64;4] = [1.0,0.5,0.1,0.05]
+    let real:[f64;4] = [15.48983,15.24098,15.04758,7.76473]
+    for i in 0u64..4 {
+        let c = made([away(point(0.0,0.0,0.0),times(u,sizes[i])),away(point(10.0,0.0,40.0),point(0.0,0.0,10.0))],false)?
+        assert radius(c) <= real[i] && radius(c) > real[i]*0.9
+        assert bend(c,strip(0.2,4),.End).is_ok()
+    }
+    let r = radius(made(ring(12.0,0.0),true)?)
+    assert r > 10.8 && r < 12.0
+    assert std.f64.abs(radius(made(line(30.0),false)?)-FAR) < 1.0
+}
+
+test "a turn too fast to follow is refused even when it is wide" {
+    // The smallest radius is 3.75 m, but one step turns by 33 degrees.
+    assert refused(hook(0.1),false) == .Some(.Tight)
+    assert refused(hook(0.3),false) is .None
+}
+priv fn hook(e:f64) -> Vec<Knot> {
+    [away(point(0.0,0.0,0.0),point(1000.0,0.0,1000.0)),away(point(1000.0*(1.0-e),0.0,0.0),point(1000.0,0.0,-1000.0))]
+}
+
+test "the length estimate covers the true error and refuses past its limit" {
+    // mpmath 1.4.1 gave the length. This curve is far too long for a road.
+    let c = made(uneven(0.3),false)?
+    let off = std.f64.abs(length(c)-31977.73094555425334)
+    assert off > 0.000001 && off <= error(c) && error(c) <= LENGTH_ERROR
+    assert refused(uneven(1.0),false) == .Some(.Uneven)
+    assert refused([away(point(0.0,0.0,0.0),point(-14.2,-130.9,182.5)),away(point(57662.0,-55789.0,101612.0),point(62343.0,22412.0,-20077.0))],false) == .Some(.Uneven)
+}
+priv fn uneven(k:f64) -> Vec<Knot> {
+    [away(point(0.0,0.0,0.0),point(-25.6*k,3.5*k,-6.9*k)),away(point(-93557.0*k,30087.0*k,-36135.0*k),point(-13587.0*k,17060.0*k,-20060.0*k))]
+}
+
+test "a closed curve matches SciPy 1.18.1 with its twist spread evenly" {
+    let c = made(ring(12.0,3.0),true)?
+    assert std.f64.abs(length(c)-77.5205913513115512) < 0.00001 && std.f64.abs(twist(c)-0.015361734320622024) < 0.0000001
+    let distances:[f64;5] = [5.0,20.0,40.0,60.0,75.0]
+    let spots = [point(10.989417102253052,0.4999122433549077,4.827549004578696),point(-0.8597372760565541,2.991687241433186,11.969676003525652),
+        point(-11.846810789240156,1.6229646659007595,-1.9225806953332247),point(2.411828678443701,5.7435697074744505,-11.757549199085384),
+        point(11.742688929459838,0.27166433719527566,-2.483534148511177)]
+    let ups = [point(0.03611510534563056,0.9825162934282246,-0.182640171687221),point(-0.0017466215713053262,0.9710149566631643,-0.23901234957533052),
+        point(0.10165931628874819,0.9848058741540832,0.1407933721569204),point(0.09115788028742661,0.8832356064625432,0.4599838087783606),
+        point(0.020087776019472283,0.9782372074091088,0.20651500501179054)]
+    for i in 0u64..5 {
+        let p = at(c,distances[i])?
+        assert gap(p.at,spots[i]) < 0.00001 && gap(p.up,ups[i]) < 0.000001
+    }
+}
+
+test "the first up may come within one degree of the curve but no nearer" {
+    let k = line(30.0)
+    for degrees in [0.5f64,0.99,1.01,2.0] {
+        let a = degrees/57.29577951308232
+        let r = build(k,false,point(0.0,std.f64.sin(a),std.f64.cos(a)))
+        if degrees < 1.0 { assert r.err() == .Some(.Direction) } else { assert r.is_ok() }
+    }
+}
+
+test "an edit on a loop reports the largest turn anywhere on the kept segments" {
+    let k = [away(point(1.1,-5.3,0.1),point(-1.3,0.9,1.4)),away(point(-1.4,-5.4,2.3),point(-1.1,-2.4,-1.6)),away(point(-3.6,1.0,-7.3),point(-0.1,-2.6,-1.3))]
+    let soft = ring(20.0,3.0)
+    for flip in [true,false] {
+        let c = made(if flip { k.to_vec() } else { soft.clone() },true)?
+        let old = c.clone()
+        let e = change(mut c,0,if flip { away(point(2.5,-5.0,1.5),point(1.4,1.4,1.6)) } else { .{at:point(21.0,1.0,0.0),enter:soft[0].enter,leave:soft[0].leave} })?
+        // Segments 1 and, on the longer loop, 2 keep their shape.
+        let kept = if flip { 1u64 } else { 2 }
+        assert e.recalculated == 2 && e.from == 0.0 && e.turned == kept
+        let most = 0.0f64
+        for i in 0u64..4001 {
+            let part = (old.links.starts[1+kept]-old.links.starts[1])*i.to_f64()/4001.0
+            let a = at(old,old.links.starts[1]+part)?
+            let b = at(c,c.links.starts[1]+part)?
+            most = std.f64.max(most,std.f64.abs(std.f64.atan2(rakt.spatial.dot(b.up,rakt.spatial.cross(a.ahead,a.up)),rakt.spatial.dot(b.up,a.up))))
+        }
+        assert most <= e.turn+0.000000001 && most > e.turn-0.01
+    }
+}
+
+test "every bent piece repeats the triangles in order" {
+    let c = made(bends(),false)?
+    let p = strip(1.0,4)
+    for rest in [Rest.End,Rest.Both] {
+        let m = bend(c,p,rest)?
+        assert std.f64.abs(m.left-(length(c)-36.0)) < 0.000000001
+        let first = if rest == .Both { m.left*0.5 } else { 0.0 }
+        assert gap(times(plus(m.points[0],m.points[1]),0.5),at(c,first)?.at) < 0.000000001
+        for i in 0..m.triangles.len() {
+            let base = (i/8*10).to_u32()
+            let t = p.triangles[i%8]
+            assert m.triangles[i] == [t[0]+base,t[1]+base,t[2]+base]
+        }
+    }
+}
+
+test "bent meshes stop at their limits of points and triangles" {
+    let c = made(line(600.0),false)?
+    let p = strip(1.0,4)
+    // 300 pieces of 4,000 points, then of 8,000 triangles.
+    for _ in 0u64..3990 { p.points.push(point(0.0,0.0,1.0)) }
+    assert bend(c,p,.End).err() == .Some(.Size)
+    p = strip(1.0,4)
+    for i in 0u64..7992 { let t = p.triangles[i%8]; p.triangles.push(t) }
+    assert bend(c,p,.End).err() == .Some(.Size)
+    p.triangles.truncate(1000)
+    assert bend(c,p,.End).is_ok()
+}
+
+test "a late bend is checked as strictly as an early one" {
+    let c = made([away(point(0.0,0.0,0.0),point(0.0,0.0,10.0)),away(point(0.0,0.0,30.0),point(0.0,0.0,2.0)),away(point(4.0,0.0,34.0),point(2.0,0.0,0.0))],false)?
+    assert bend(c,strip(1.0,1),.End).err() == .Some(.Coarse)
+    assert bend(c,strip(6.0,40),.End).err() == .Some(.Fold)
+}
+
+test "boards and teeth across a bend may not cross its centre" {
+    let c = made(ring(4.0,0.0),true)?
+    for half in [3.0f64,6.0,40.0] {
+        let p = Piece {points:[],triangles:[],length:2.0}
+        for i in 0u64..5 {
+            let z = i.to_f64()*0.5
+            let b = (i*4).to_u32()
+            for q in [point(-half,0.0,z),point(half,0.0,z),point(half,1.0,z),point(-half,1.0,z)] { p.points.push(q) }
+            p.triangles.push([b,b+1,b+2])
+            p.triangles.push([b,b+2,b+3])
+        }
+        if half < 4.0 { assert bend(c,p,.End).is_ok() } else { assert bend(c,p,.End).err() == .Some(.Fold) }
+    }
+}
+
+test "an end that only loose points reach is not a seam" {
+    let c = made(bends(),false)?
+    let p = strip(1.0,4)
+    p.triangles.truncate(6)
+    assert bend(c,p,.End).err() == .Some(.Seam)
+    // The points meet, but one end joins them with another edge.
+    let q = strip(1.0,2)
+    q.points.push(point(0.0,1.0,0.0))
+    q.points.push(point(0.0,1.0,2.0))
+    q.points.push(point(0.0,1.0,1.0))
+    let whole = q.triangles.clone()
+    q.triangles.push([0,6,8])
+    q.triangles.push([4,8,7])
+    assert bend(c,q,.End).is_ok()
+    q.triangles = whole.clone()
+    q.triangles.push([1,6,8])
+    q.triangles.push([4,8,7])
+    assert bend(c,q,.End).err() == .Some(.Seam)
+    // One end has an edge that the other lacks.
+    q.triangles = move whole
+    q.triangles.push([0,6,8])
+    assert bend(c,q,.End).err() == .Some(.Seam)
+    q.triangles.push([4,8,7])
+    q.triangles.push([1,6,8])
+    assert bend(c,q,.End).err() == .Some(.Seam)
+    // Ends of different height.
+    p = strip(1.0,4)
+    p.points[9].y = 0.25
+    assert bend(c,p,.End).err() == .Some(.Seam)
+}
+
+test "handles may not reach past the largest coordinate" {
+    let k = [away(point(FAR,0.0,0.0),point(FAR,0.0,0.0)),away(point(FAR,0.0,900000.0),point(-FAR,0.0,0.0))]
+    assert refused(k,false) == .Some(.Number)
+}
+
+/// A straight run, an arc of one radius and angle, and a straight run.
+priv fn kink(r:f64,angle:f64,a:f64) -> Vec<Knot> {
+    let h = 4.0/3.0*std.f64.tan(angle*0.25)*r
+    let d = point(std.f64.sin(angle),0.0,std.f64.cos(angle))
+    let p = point(r*(1.0-std.f64.cos(angle)),0.0,a+r*std.f64.sin(angle))
+    let run = point(0.0,0.0,a/3.0)
+    [away(point(0.0,0.0,0.0),run),.{at:point(0.0,0.0,a),enter:times(run,-1.0),leave:point(0.0,0.0,h)},
+     .{at:p,enter:times(d,-h),leave:d},away(plus(p,times(d,3.0)),d)]
+}
+/// The strip, but one metre long.
+priv fn short(half:f64,rings:u64) -> Piece {
+    let p = strip(half,rings)
+    p.length = 1.0
+    for q in mut p.points { q.z *= 0.5 }
+    p
+}
+
+test "a bend is found wherever it falls in a piece" {
+    // It starts in a later segment than the piece does.
+    assert bend(made(kink(1.0,0.6,3.2),false)?,short(0.1,1),.End).err() == .Some(.Coarse)
+    assert bend(made(kink(0.25,0.2,3.02),false)?,short(0.8,10),.End).err() == .Some(.Fold)
+    // Wide triangles pass over a bend between two narrow cross-sections.
+    let p = short(0.8,10)
+    let n = p.points.len().to_u32()
+    for q in [point(-0.02,0.1,0.54),point(0.02,0.1,0.54),point(0.02,0.1,0.597)] { p.points.push(q) }
+    p.triangles.push([n,n+2,n+1])
+    assert bend(made(kink(0.25,0.2,3.545),false)?,p,.End).err() == .Some(.Fold)
+    assert bend(made(line(30.0),false)?,p,.End).is_ok()
+}
+
+test "boards on either side of a tight bend may not cross" {
+    let k = 0.5522847498f64
+    let c = made([away(point(0.0,0.0,0.0),point(0.0,0.0,3.4)),.{at:point(0.0,0.0,10.2),enter:point(0.0,0.0,-3.4),leave:point(0.0,0.0,k)},
+        .{at:point(1.0,0.0,11.2),enter:point(-k,0.0,0.0),leave:point(10.0/3.0,0.0,0.0)},away(point(11.0,0.0,11.2),point(10.0/3.0,0.0,0.0))],false)?
+    for half in [0.3f64,0.9,1.2,5.0] {
+        let p = boards([half,half],[0.0,2.0])
+        if half < 1.0 { assert bend(c,p,.End).is_ok() } else { assert bend(c,p,.End).err() == .Some(.Fold) }
+    }
+}
+
+priv fn boards(halves:[f64],levels:[f64]) -> Piece {
+    let p = Piece {points:[],triangles:[],length:2.0}
+    for i in 0..halves.len() {
+        let b = (i*4).to_u32()
+        let x = halves[i]
+        for q in [point(-x,0.0,levels[i]),point(x,0.0,levels[i]),point(x,1.0,levels[i]),point(-x,1.0,levels[i])] { p.points.push(q) }
+        p.triangles.push([b,b+1,b+2])
+        p.triangles.push([b,b+2,b+3])
+    }
+    p
+}
+
+test "a wide board is checked up to the next board, past loose points" {
+    let c = made(kink(0.25,0.2,3.5),false)?
+    let p = boards([0.1,0.8,0.1],[0.0,0.5,2.0])
+    assert bend(c,p,.End).err() == .Some(.Fold)
+    p.points.push(point(0.0,0.0,1.0))
+    assert bend(c,p,.End).err() == .Some(.Fold)
+    // Low boards on both sides of a bend, where only one of them is wide.
+    let early = made(kink(0.25,0.2,3.0),false)?
+    for halves in [[0.1f64,0.1,0.1,0.1],[0.1,0.8,0.1,0.1],[0.1,0.1,0.8,0.1]] {
+        let low = boards(halves,[0.0,0.5,1.6,2.0])
+        for q in mut low.points { q.y *= 0.1 }
+        let r = bend(early,low,.End)
+        if halves[1]+halves[2] < 0.5 { assert r.is_ok() } else { assert r.err() == .Some(.Fold) }
+    }
+    // Narrow where the bend is, wide beyond it.
+    assert bend(c,boards([0.1,0.8,0.1,0.1],[0.0,0.5,1.0,2.0]),.End).is_ok()
+}
+
+test "every row can be used at once, up to the longest and shortest spacing" {
+    // Two straight segments of 720 km, so one shared step is longer than `FAR`.
+    let h = point(0.0,0.0,240000.0)
+    let far = made([away(point(0.0,0.0,-720000.0),h),away(point(0.0,0.0,0.0),h),away(point(0.0,0.0,720000.0),h)],false)?
+    let one = row(far,800000.0,.Share)?
+    assert one.steps == 1 && marks(far,one)? == 2 && mark(far,one,0)? == 0.0 && mark(far,one,1)? == length(far)
+    assert std.f64.abs(length(far)-1440000.0) < 0.001
+    let rests:[Rest;3] = [.End,.Both,.Share]
+    for spacing in [22.0f64,7000.0,480000.0,720000.0,1000000.0] {
+        for rest in rests {
+            let r = row(far,spacing,rest)?
+            assert marks(far,r)? == r.steps+1 && mark(far,r,0)? == r.first && mark(far,r,r.steps)? <= length(far)
+        }
+    }
+    // A loop of 5,656 km, where five shared steps are each longer than `FAR`.
+    let loop_far = made(ring(900000.0,0.0),true)?
+    assert row(loop_far,FAR,.Share)?.spacing > FAR
+    // A loop just short of three metres, for the shortest spacing.
+    let loop_near = made(ring((3.0-0.0000000000005)/length(made(ring(1.0,0.0),true)?),0.0),true)?
+    assert row(loop_near,NEAR,.Share)?.spacing < NEAR
+    for rest in rests {
+        for spacing in [90.0f64,7000.0,480000.0,720000.0,FAR] {
+            let r = row(loop_far,spacing,rest)?
+            assert marks(loop_far,r)? == r.steps && mark(loop_far,r,0)? == r.first && mark(loop_far,r,r.steps)? <= length(loop_far)
+        }
+        let r = row(loop_near,NEAR,rest)?
+        assert r.steps == 3000 && marks(loop_near,r)? == 3000 && mark(loop_near,r,3000)? == length(loop_near)
+    }
+    // A length a rounding short of whole millimetres shares steps just under one.
+    for short in [0.0f64,0.0000000000005,0.0000000000009] {
+        let c = made(line(3.0-short),false)?
+        for rest in rests {
+            let r = row(c,NEAR,rest)?
+            assert r.steps == 3000 && marks(c,r)? == 3001 && mark(c,r,3000)? == length(c)
+        }
+        // Only a hand-made row steps shorter than that.
+        assert marks(c,.{first:0.0,spacing:0.0005,steps:1,left:length(c)-0.0005}).err() == .Some(.Stale)
+    }
+}
+
+/// The same curve with its sideways bends turned upwards, or downwards.
+priv fn upright(knots:[Knot],rise:f64) -> Vec<Knot> {
+    let out:Vec<Knot> = []
+    for k in knots { out.push(.{at:point(k.at.y,rise*k.at.x,k.at.z),enter:point(k.enter.y,rise*k.enter.x,k.enter.z),leave:point(k.leave.y,rise*k.leave.x,k.leave.z)}) }
+    out
+}
+
+test "tall boards fold in a dip but not over a crest" {
+    let k = 4.0*0.5522847498f64
+    for rise in [1.0f64,-1.0] {
+        // A quarter circle of 4 m.
+        let c = made([away(point(0.0,0.0,0.0),point(0.0,0.0,k)),away(point(0.0,4.0*rise,4.0),point(0.0,k*rise,0.0))],false)?
+        for tall in [3.0f64,6.0] {
+            let p = boards([0.3,0.3],[0.0,2.0])
+            for q in mut p.points { q.y *= tall }
+            let r = bend(c,p,.End)
+            if rise > 0.0 && tall > 4.0 { assert r.err() == .Some(.Fold) } else { assert r.is_ok() }
+        }
+        // A short bend between two boards, where only one of them is tall.
+        let early = made(upright(kink(0.25,0.2,3.0),rise),false)?
+        for tall in [[0.1f64,0.1,0.1,0.1],[0.1,0.8,0.1,0.1],[0.1,0.1,0.8,0.1]] {
+            let p = boards([0.1,0.1,0.1,0.1],[0.0,0.5,1.6,2.0])
+            for i in 0u64..16 { p.points[i].y *= tall[i/4] }
+            let r = bend(early,p,.End)
+            if rise > 0.0 && tall[1]+tall[2] > 0.5 { assert r.err() == .Some(.Fold) } else { assert r.is_ok() }
+        }
+    }
+}
+
+test "the tightest spot inside a measured step is seen" {
+    // `Both` keeps the ends of the pieces away from the spot.
+    // NumPy puts the smallest radius at 1.1409 m. It is 1.1718 m where the step starts.
+    let c = made([away(point(0.0,0.0,0.0),point(30.0,0.0,30.0)),away(point(21.0,0.0,0.0),point(31.5,0.0,-31.5))],false)?
+    assert bend(c,boards([1.13,1.13],[0.0,2.0]),.Both).is_ok()
+    assert bend(c,boards([1.155,1.155],[0.0,2.0]),.Both).err() == .Some(.Fold)
+}
+
+test "only the inner side of a bend can fold" {
+    let c = made(ring(8.0,0.0),true)?
+    let fine = 0u64
+    for side in [-1.0f64,1.0] {
+        let p = strip(4.0,8)
+        // From 1 m to 9 m on one side, with a loose point far on the other.
+        for q in mut p.points { q.x = q.x+5.0*side }
+        p.points.push(point(-50.0*side,0.0,1.0))
+        let r = bend(c,p,.End)
+        if r.is_ok() { fine += 1 } else { assert r.err() == .Some(.Fold) }
+    }
+    assert fine == 1
+}
+
+test "points that no triangle uses neither fold nor join" {
+    let c = made(ring(8.0,0.0),true)?
+    let p = strip(1.0,4)
+    p.points.push(point(50.0,0.0,1.0))
+    p.points.push(point(-50.0,0.0,0.0))
+    assert bend(c,p,.End).is_ok()
+    // One corner touches the start. Its partner at the end is loose.
+    p = strip(1.0,4)
+    p.points.push(point(0.0,1.0,0.0))
+    p.points.push(point(0.0,1.0,2.0))
+    p.triangles.push([2,3,10])
+    assert bend(c,p,.End).err() == .Some(.Seam)
+    p.triangles.push([6,7,11])
+    assert bend(c,p,.End).is_ok()
+    // All corners meet, but the far end has one wall more.
+    p = strip(1.0,2)
+    for z in [0.0f64,2.0,1.0] { p.points.push(point(0.0,1.0,z)) }
+    for side in [0u32,1] {
+        let q = Piece {points:p.points.clone(),triangles:p.triangles.clone(),length:2.0}
+        q.triangles.push([side,6,8])
+        q.triangles.push([4,8,7])
+        q.triangles.push([5,8,7])
+        assert bend(c,q,.End).err() == .Some(.Seam)
+    }
+}
+
+test "a mesh piece holds at most 8,192 triangles" {
+    let c = made(line(2.0),false)?
+    let p = strip(1.0,4)
+    while p.triangles.len() < MOST_POINTS*2 { p.triangles.push([0,2,3]) }
+    assert bend(c,p,.End).is_ok()
+    p.triangles.push([0,2,3])
+    assert bend(c,p,.End).err() == .Some(.Size)
+}
+
+test "the frame stays true where one segment turns very fast" {
+    // SciPy 1.18.1 with DOP853. Whole steps would be 0.036 degrees off.
+    let c = made([away(point(0.0,0.0,0.0),point(-13.813,5.5,22.908)),away(point(-10.513,12.522,26.7),point(-6.831,15.807,30.932))],false)?
+    let d = match build(c.knots,false,point(0.6873,0.9741,0.0511)) { .Ok(d) => d, .Err(_) => { assert false; return } }
+    assert gap(at(d,length(d))?.up,point(0.752236312502,-0.504430236065,0.423899359633)) < 0.00001
+}
+
+test "a mesh piece with wild indices or numbers is refused" {
+    let c = made(ring(4.0,0.0),true)?
+    for index in [10u32,2147483648,4294967295] { for part in 0u64..3 {
+        let p = strip(1.0,4)
+        p.triangles[7][part] = index
+        assert bend(c,p,.End).err() == .Some(.Shape)
+    } }
+    for bad in [0.0f64/0.0,1.0/0.0,-1.0/0.0,1.0e300] {
+        for part in 0u64..4 {
+            let p = strip(1.0,4)
+            if part == 0 { p.points[4].x = bad } else if part == 1 { p.points[4].y = bad } else if part == 2 { p.points[4].z = bad } else { p.length = bad }
+            assert bend(c,p,.End).err() == .Some(.Number)
+        }
+    }
+    for long in [0.0f64,-2.0] {
+        let p = strip(1.0,4)
+        p.length = long
+        assert bend(c,p,.End).err() == .Some(.Number)
+    }
+    let p = strip(1.0,4)
+    p.points = []
+    assert bend(c,p,.End).err() == .Some(.Size)
+    p = strip(1.0,2048)
+    assert bend(c,p,.End).err() == .Some(.Size)
+}
+
+test "curves with no direction, corners, cusps or wrong sizes are refused" {
+    let ok = bends()
+    assert refused(ok[0..1],false) == .Some(.Size) && refused([],true) == .Some(.Size)
+    let many:Vec<Knot> = []
+    for i in 0u64..258 { many.push(.{at:point(0.0,0.0,i.to_f64()*3.0),enter:point(0.0,0.0,-1.0),leave:point(0.0,0.0,1.0)}) }
+    assert refused(many,false) == .Some(.Size) && refused(many[0..257],true) == .Some(.Size)
+    assert refused(many[0..257],false) is .None
+    for bad in [0.0f64/0.0,1.0/0.0,-1.0/0.0,1.0e300,2000000.0] {
+        for part in 0u64..3 {
+            let k = bends()
+            if part == 0 { k[1].at.y = bad } else if part == 1 { k[1].enter.z = bad } else { k[2].leave.x = bad }
+            assert refused(k,false) == .Some(.Number)
+        }
+        assert build(ok,false,point(0.0,bad,0.0)).err() == .Some(.Number)
+    }
+    // Repeated points and missing handles.
+    let k = bends()
+    k[1].at = k[0].at
+    assert refused(k,false) == .Some(.Direction)
+    k = bends()
+    k[1].leave = point(0.0,0.0,0.0)
+    assert refused(k,false) == .Some(.Direction)
+    assert build(ok,false,point(6.0,1.0,0.0)).err() == .Some(.Direction)
+    assert build(ok,false,point(0.0,0.0,0.0)).err() == .Some(.Direction)
+    // Handles that do not face apart.
+    k = bends()
+    k[1].leave = point(1.0,1.0,5.0)
+    assert refused(k,false) == .Some(.Corner)
+    // Control points whose curve stops and turns back.
+    let cusp:Vec<Knot> = [.{at:point(0.0,0.0,0.0),enter:point(-1.0,0.0,-1.0),leave:point(1.0,0.0,1.0)},
+        .{at:point(1.0,0.0,0.0),enter:point(-1.0,0.0,1.0),leave:point(1.0,0.0,-1.0)}]
+    assert refused(cusp,false) == .Some(.Tight)
+    let tiny = ring(0.009,0.0)
+    assert refused(tiny,true) == .Some(.Tight)
+    assert refused(ring(0.02,0.0),true) is .None
+}
+
+test "wild numbers are refused or measured, never a trap" {
+    let seed = 1u64
+    let taken = 0u64
+    for n in 0u64..400 {
+        let k:Vec<Knot> = []
+        for i in 0u64..4 {
+            let v:Vec<f64> = []
+            for j in 0u64..6 {
+                seed = (seed*48271)%2147483647
+                let x = seed.to_f64()/1073741823.0-1.0
+                let scales:[f64;6] = [1.0,30.0,900000.0,0.002,1.0e200,10.0]
+                v.push(x*scales[if n%2 == 0 { 5 } else { (seed/7+j)%6 }])
+            }
+            let r = if n%3 == 0 { 0.5 } else { 1.0 }
+            k.push(.{at:point(v[0]+i.to_f64()*12.0,v[1],v[2]),enter:point(-v[3]*r-3.0,-v[4]*r,-v[5]*r),leave:point(v[3]+3.0/r,v[4],v[5])})
+        }
+        if build(k,n%5 == 0,up()) is .Ok(c) {
+            taken += 1
+            assert std.f64.is_finite(length(c)) && length(c) > 0.0 && error(c) <= LENGTH_ERROR*4.0
+            for i in 0u64..9 {
+                let p = at(c,length(c)*i.to_f64()/8.0)?
+                assert std.f64.abs(size(p.ahead)-1.0) < 0.000000001 && std.f64.abs(size(p.up)-1.0) < 0.000000001
+            }
+            assert at(c,0.0/0.0).err() == .Some(.Number)
+        }
+    }
+    assert taken > 20
+}

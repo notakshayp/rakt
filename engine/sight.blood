@@ -1,0 +1,823 @@
+namespace rakt.sight
+
+// A second way to first skin weights, next to `rakt.weights`, which takes the
+// same bones and gives the same layout. It runs offline on the CPU. A point
+// takes its distance to a bone in a straight line when it sees the bone
+// through the inside of its own piece of the mesh. Where it does not, the
+// distance runs on along the edges of the mesh from the points that do. So
+// weight cannot jump across a gap between two limbs, however narrow it is.
+
+@derive(Copy,std.Json)
+pub struct Settings {
+    /// A joint has no weight on a point from this many times the distance of
+    /// the nearest joint. More spreads a bend, less keeps limbs apart. Over 1,
+    /// up to 16.
+    pub reach:f64 = 2.1
+}
+
+/// `work` counts places looked at, as in `Plan`.
+@derive(Copy,std.Json)
+pub struct Limits {
+    pub points:u64 = 1000000
+    pub triangles:u64 = 2000000
+    pub bones:u64 = 1024
+    pub work:u64 = 8000000000
+}
+
+@derive(Copy,Eq,std.Json)
+pub enum Refusal {
+    /// No points, triangles or bones.
+    Empty
+    /// The number of indices is not a multiple of three.
+    Triangles
+    /// An index points past the last point.
+    Index
+    /// A coordinate is not finite or is over `FARTHEST`.
+    Number
+    /// All used points are in the same place, or as good as.
+    Flat
+    /// A joint number is over 65,534, the most a skin can hold.
+    Joint
+    Settings
+    Points
+    TriangleCount
+    Bones
+    Work
+    /// No point sees a bone through the inside. The units or the space may
+    /// differ, or the bones lie outside the mesh.
+    NoBoneInside
+}
+
+pub const FARTHEST:f64 = 1000000000.0
+
+/// What a run will take. `bytes` is the most it holds at once besides its
+/// input. `work` is the part that is known beforehand. How many triangles stand
+/// in the way of a line is not, so `bind` counts each step before it is taken and
+/// refuses with `Work` if it does not fit in the limit.
+@derive(Copy)
+pub struct Plan { pub bytes:u64, pub work:u64 }
+
+@derive(Copy)
+pub struct Report {
+    pub plan:Plan
+    /// All work done, never more than the limit.
+    pub work:u64
+    /// Points left after those in the same place are joined.
+    pub places:u64
+    /// Lines from a point to a bone that were checked for triangles between.
+    pub lines:u64
+    /// Different joints in the bone list, and how many are among the five
+    /// nearest that some point sees.
+    pub joints:u64
+    pub reached:u64
+    /// Pieces of the mesh that see no bone. Each moves as a whole with its
+    /// nearest bone in a straight line.
+    pub loose_pieces:u64
+    /// The points of those pieces, and points that no triangle uses. Each of
+    /// the second kind follows its own nearest bone.
+    pub loose_points:u64
+}
+
+/// One entry per point, as `rakt.gltf.Part` stores them. Weights are multiples
+/// of 1/65536, so they stay exact as f32 and add up to one in any order.
+/// `outside` lists the joints that no point sees, or only behind five nearer
+/// ones. They have no weight, except on loose pieces.
+pub struct Skin { pub joints:Vec<[u32;4]>, pub weights:Vec<[f64;4]>, pub outside:Vec<u32>, pub report:Report }
+
+priv const FAR:f64 = std.f64.INFINITY
+/// Too small to see. A share this large moves a point 1 mm for each metre.
+priv const TINY:f64 = 0.0009765625
+priv const NOWHERE:u32 = 4294967295
+/// Products of lengths in anything smaller would come out as 0.
+priv const SMALLEST:f64 = 1.0e-100
+/// Points closer than this count as one, as a part of the size of the skeleton:
+/// 2 micrometres on a person. Files often repeat a point with another
+/// rounding.
+priv const SAME:f64 = 0.000001
+/// Distances under this part of the size of the skeleton count as equal, so a point
+/// right on a bone does not lose all its other joints.
+priv const CLOSE:f64 = 0.001
+
+priv fn lay(p:rakt.spatial.Point) -> [f64;3] { [p.x,p.y,p.z] }
+priv fn fits(p:rakt.spatial.Point) -> bool { std.f64.abs(p.x) <= FARTHEST && std.f64.abs(p.y) <= FARTHEST && std.f64.abs(p.z) <= FARTHEST }
+priv fn low3(a:f64,b:f64,c:f64) -> f64 { std.f64.min(a,std.f64.min(b,c)) }
+priv fn high3(a:f64,b:f64,c:f64) -> f64 { std.f64.max(a,std.f64.max(b,c)) }
+
+/// The joints in order of first use, and which of them each segment is part of.
+priv struct Groups { joint:Vec<u32>, entry:Vec<u32> }
+priv fn groups(bones:[rakt.weights.Bone]) -> Groups {
+    let g = Groups {joint:Vec.with_capacity<u32>(std.num.min<u64>(bones.len(),65535)),entry:Vec.with_capacity<u32>(bones.len())}
+    let slot = Vec.filled<u32>(65536,NOWHERE)
+    for b in bones {
+        let j = b.joint.to_u64()
+        if slot[j] == NOWHERE { slot[j] = g.joint.len().to_u32(); g.joint.push(b.joint) }
+        g.entry.push(slot[j])
+    }
+    g
+}
+
+/// The corner with the lowest numbers of the box around all used points, and
+/// its longest side.
+priv fn bounds(positions:[rakt.spatial.Point],indices:[u32]) -> ([f64;3],f64) {
+    let lo = [FAR;3]
+    let hi = [-FAR;3]
+    for i in indices {
+        let q = lay(positions[i.to_u64()])
+        for k in 0u64..3 { lo[k] = std.f64.min(lo[k],q[k]); hi[k] = std.f64.max(hi[k],q[k]) }
+    }
+    (lo,high3(hi[0]-lo[0],hi[1]-lo[1],hi[2]-lo[2]))
+}
+
+/// The longest side of the box around the bones, which sets what is small. A
+/// floor or a sky in the same mesh must not. At most the size of the mesh.
+priv fn stature(bones:[rakt.weights.Bone],long:f64) -> f64 {
+    let lo = [FAR;3]
+    let hi = [-FAR;3]
+    for b in bones { for p in [lay(b.from),lay(b.to)] { for k in 0u64..3 { lo[k] = std.f64.min(lo[k],p[k]); hi[k] = std.f64.max(hi[k],p[k]) } } }
+    let size = high3(hi[0]-lo[0],hi[1]-lo[1],hi[2]-lo[2])
+    if size > 0.0 { std.num.clamp<f64>(size,long*0.0001,long) } else { long }
+}
+
+/// Check everything and state the cost. `bind` refuses exactly what this does,
+/// and also a mesh that sees no bone or takes more work than the limit.
+pub fn plan(positions:[rakt.spatial.Point],indices:[u32],bones:[rakt.weights.Bone],settings:Settings,limits:Limits) -> Plan fails { Refusal } {
+    if !std.f64.is_finite(settings.reach) || settings.reach < 1.01 || settings.reach > 16.0 { fail Refusal.Settings }
+    if positions.is_empty() || indices.is_empty() || bones.is_empty() { fail Refusal.Empty }
+    if positions.len() > limits.points || positions.len() >= 4294967295 { fail Refusal.Points }
+    if indices.len()%3 != 0 { fail Refusal.Triangles }
+    // Lists of triangles in cells take up to eight entries for each.
+    if indices.len()/3 > limits.triangles || indices.len() >= 1000000000 { fail Refusal.TriangleCount }
+    if bones.len() > limits.bones { fail Refusal.Bones }
+    for b in bones {
+        if b.joint >= 65535 { fail Refusal.Joint }
+        if !fits(b.from) || !fits(b.to) { fail Refusal.Number }
+    }
+    for p in positions { if !fits(p) { fail Refusal.Number } }
+    for i in indices { if i.to_u64() >= positions.len() { fail Refusal.Index } }
+    let (_,long) = bounds(positions,indices)
+    if !(long > SMALLEST) { fail Refusal.Flat }
+    // Every point meets every segment twice. Joining places and laying out the
+    // triangles take a fixed number of rounds.
+    let work = positions.len().to_f64()*(bones.len().to_f64()*2.0+64.0)+indices.len().to_f64()*16.0
+    if !(work <= limits.work.to_f64()) || !(work < 9000000000000000.0) { fail Refusal.Work }
+    // Each list has its full size from the start.
+    // Points: used 1, place 4, triangles around 4, edge lists 4, piece 4, its
+    // triangles 4 and grid 4, its nearest bone 12, nearest five 64,
+    // search 16, visited 4, who sees a joint 20, result 48. That is 189. Sorting
+    // places takes 48 before most of these.
+    // Corners: neighbours 8, triangles around 4, and for each triangle list 4,
+    // mark 4, cells 10, triangles in cells 32 and grids 4.
+    // Segments: joint 8, distance 8, nearest place 24, who sees it 16, order 4,
+    // outside 4.
+    // Fixed: 262144 to number the joints, and room for small things.
+    .{bytes:positions.len()*192+indices.len()*32+bones.len()*64+327680,work:work.to_u64()}
+}
+
+priv fn top(mut root:Vec<u32>,at:u32) -> u32 {
+    let a = at
+    while root[a.to_u64()] != a {
+        root[a.to_u64()] = root[root[a.to_u64()].to_u64()]
+        a = root[a.to_u64()]
+    }
+    a
+}
+priv fn join(mut root:Vec<u32>,a:u32,b:u32) {
+    let x = top(mut root,a)
+    let y = top(mut root,b)
+    if x < y { root[y.to_u64()] = x } else { root[x.to_u64()] = y }
+}
+
+/// Small cubes with 32 in a row to a large one. Points in one small cube are
+/// always closer than `SAME`, so only close ones in others need measuring.
+@derive(Copy)
+priv struct Cubes { origin:[f64;3], wide:f64 }
+priv fn cubes(origin:[f64;3],size:f64) -> Cubes { .{origin:origin,wide:size*SAME*0.577} }
+priv fn cube(c:Cubes,p:rakt.spatial.Point) -> [u64;3] {
+    let q = lay(p)
+    let r = [0u64;3]
+    // One more than needed, so that there is room for a step back.
+    for k in 0u64..3 { r[k] = std.f64.floor((q[k]-c.origin[k])/c.wide).to_u64()+2 }
+    r
+}
+/// The large cube first, then the small one in it. A mesh is at most 10,000
+/// times the skeleton, so there are fewer than 2^35 small cubes along an axis.
+priv fn named(c:[u64;3]) -> (u64,u64) { (((c[2]>>5)<<30)|(c[1]>>5),((c[0]>>5)<<15)|((c[2]&31)<<10)|((c[1]&31)<<5)|(c[0]&31)) }
+
+/// The first entry with at least this name.
+priv fn first(list:[(u64,u64,u32)],name:(u64,u64)) -> u64 {
+    let a = 0u64
+    let b = list.len()
+    while a < b { let m = (a+b)/2; if (list[m].0,list[m].1) < name { a = m+1 } else { b = m } }
+    a
+}
+
+/// The first point in the same place, for every point. Points are in the same
+/// place if they are closer than `SAME`, or if a row of such points joins them.
+/// `work` goes up for every cube and pair looked at.
+priv fn weld(positions:[rakt.spatial.Point],used:[bool],origin:[f64;3],size:f64,mut work:Meter) -> Vec<u32> fails { Refusal } {
+    let root = Vec.with_capacity<u32>(positions.len())
+    let n = 0u64
+    for i in 0..positions.len() { root.push(i.to_u32()); if used[i] { n += 1 } }
+    let c = cubes(origin,size)
+    let list = Vec.with_capacity<(u64,u64,u32)>(n)
+    for i in 0..positions.len() { if used[i] { let (h,l) = named(cube(c,positions[i])); list.push((h,l,i.to_u32())) } }
+    list.sort()
+    let a = 0u64
+    while a < n {
+        let b = a+1
+        while b < n && list[b].0 == list[a].0 && list[b].1 == list[a].1 { join(mut root,list[b].2,list[a].2); b += 1 }
+        let own = cube(c,positions[list[a].2.to_u64()])
+        // Most points are alone in their large cube.
+        let large = (list[a].0,list[a].1>>15)
+        let alone = (a == 0 || (list[a-1].0,list[a-1].1>>15) != large) && (b == n || (list[b].0,list[b].1>>15) != large)
+        let deep = true
+        for k in 0u64..3 { let x = own[k]%32; if x < 2 || x > 29 { deep = false } }
+        if !alone || !deep {
+            // Half of the cubes around it. The others look back.
+            for z in 0u64..5 { for y in 0u64..5 { for x in 0u64..5 {
+                if x+5*(y+5*z) <= 62 { continue }
+                step(mut work)?
+                let name = named([own[0]+x-2,own[1]+y-2,own[2]+z-2])
+                let from = first(list.view_of(),name)
+                if from == n || (list[from].0,list[from].1) != name { continue }
+                close(positions,list.view_of(),mut root,[a,b,from],size*SAME,mut work)?
+            } } }
+        }
+        a = b
+    }
+    for i in 0..positions.len() { root[i] = top(mut root,i.to_u32()) }
+    root
+}
+
+/// Join two small cubes if any point of one is close to any point of the other.
+/// `at` is the start and end of one and the start of the other.
+priv fn close(positions:[rakt.spatial.Point],list:[(u64,u64,u32)],mut root:Vec<u32>,at:[u64;3],same:f64,mut work:Meter) -> () fails { Refusal } {
+    let name = (list[at[2]].0,list[at[2]].1)
+    if top(mut root,list[at[0]].2) == top(mut root,list[at[2]].2) { return }
+    for i in at[0]..at[1] {
+        let j = at[2]
+        while j < list.len() && (list[j].0,list[j].1) == name {
+            step(mut work)?
+            if rakt.motion.distance(positions[list[i].2.to_u64()],positions[list[j].2.to_u64()]) < same { join(mut root,list[i].2,list[j].2); return }
+            j += 1
+        }
+    }
+}
+
+/// Work done so far and the most allowed.
+priv struct Meter { done:u64, most:u64 }
+/// Count one step before it is taken.
+priv fn step(mut work:Meter) -> () fails { Refusal } {
+    work.done += 1
+    if work.done > work.most { fail Refusal.Work }
+}
+
+/// The mesh as the search needs it. All numbers in it are places, which are
+/// the first of the points that lie together.
+priv struct Net {
+    /// Neighbours of place i are `to[start[i]..start[i+1]]`.
+    start:Vec<u32>, to:Vec<u32>
+    /// Piece of each place, by its first place.
+    piece:Vec<u32>
+    /// Triangles around place i are `fan[turn[i]..turn[i+1]]`.
+    turn:Vec<u32>, fan:Vec<u32>
+    /// Triangles of piece i are `list[own[i]..own[i+1]]`.
+    own:Vec<u32>, list:Vec<u32>
+    /// Larger pieces also have a grid that only makes looking faster. `grid[i]`
+    /// is its number. Its cells hold triangles `tri[first[c]..first[c+1]]`.
+    grid:Vec<u32>, grids:Vec<Grid>, first:Vec<u32>, tri:Vec<u32>
+}
+@derive(Copy)
+priv struct Grid { size:[u64;3], origin:[f64;3], cell:f64, at:u64 }
+/// Pieces up to this many triangles have no grid.
+priv const FEW:u64 = 16
+
+@inline
+priv fn corner(indices:[u32],place:[u32],k:u64) -> u64 { place[indices[k].to_u64()].to_u64() }
+
+priv fn slot(origin:f64,cell:f64,n:u64,x:f64) -> u64 { std.num.clamp<f64>(std.f64.floor((x-origin)/cell),0.0,(n-1).to_f64()).to_u64() }
+
+/// First and last cell of the box around a triangle, a hair wider than it is,
+/// so that rounding never hides one from a line.
+priv fn box(positions:[rakt.spatial.Point],indices:[u32],place:[u32],t:u64,origin:[f64;3],cell:f64,size:[u64;3]) -> ([u64;3],[u64;3]) {
+    let a = lay(positions[corner(indices,place,t*3)])
+    let b = lay(positions[corner(indices,place,t*3+1)])
+    let c = lay(positions[corner(indices,place,t*3+2)])
+    let lo = [0u64;3]
+    let hi = [0u64;3]
+    for k in 0u64..3 {
+        lo[k] = slot(origin[k],cell,size[k],low3(a[k],b[k],c[k])-cell*0.000001)
+        hi[k] = slot(origin[k],cell,size[k],high3(a[k],b[k],c[k])+cell*0.000001)
+    }
+    (lo,hi)
+}
+
+priv fn net(positions:[rakt.spatial.Point],indices:[u32],place:[u32]) -> Net {
+    let n = positions.len()
+    let count = indices.len()/3
+    let e = Net {start:Vec.filled<u32>(n+1,0),to:[],piece:Vec.with_capacity<u32>(n),turn:Vec.filled<u32>(n+1,0),fan:Vec.filled<u32>(indices.len(),0),own:Vec.filled<u32>(n+1,0),list:Vec.filled<u32>(count,0),grid:Vec.filled<u32>(n,NOWHERE),grids:[],first:[],tri:[]}
+    for i in 0..n { e.piece.push(i.to_u32()) }
+    for t in 0..count {
+        let v = [corner(indices,place,t*3),corner(indices,place,t*3+1),corner(indices,place,t*3+2)]
+        for k in 0u64..3 { if v[k] != v[(k+1)%3] { e.start[v[k]] += 1; e.start[v[(k+1)%3]] += 1 } }
+        for i in v { e.turn[i] += 1 }
+        join(mut e.piece,v[0].to_u32(),v[1].to_u32())
+        join(mut e.piece,v[0].to_u32(),v[2].to_u32())
+    }
+    for i in 0..n { e.piece[i] = top(mut e.piece,i.to_u32()) }
+    for t in 0..count { e.own[e.piece[corner(indices,place,t*3)].to_u64()] += 1 }
+    let large = 0u64
+    for i in 0..n { if e.own[i].to_u64() > FEW { large += 1 } }
+    for i in 0..n { e.start[i+1] += e.start[i]; e.turn[i+1] += e.turn[i]; e.own[i+1] += e.own[i] }
+    e.to = Vec.filled<u32>(e.start[n].to_u64(),0)
+    // Filled from the back, which leaves each start in its place.
+    for t in 0..count {
+        for k in 0u64..3 {
+            let a = corner(indices,place,t*3+k)
+            let b = corner(indices,place,t*3+(k+1)%3)
+            e.turn[a] -= 1
+            e.fan[e.turn[a].to_u64()] = t.to_u32()
+            if a == b { continue }
+            e.start[a] -= 1
+            e.to[e.start[a].to_u64()] = b.to_u32()
+            e.start[b] -= 1
+            e.to[e.start[b].to_u64()] = a.to_u32()
+        }
+        let i = e.piece[corner(indices,place,t*3)].to_u64()
+        e.own[i] -= 1
+        e.list[e.own[i].to_u64()] = t.to_u32()
+    }
+    e.grids = Vec.with_capacity<Grid>(large)
+    let cells = 0u64
+    let entries = 0u64
+    for i in 0..n {
+        let from = e.own[i].to_u64()
+        let to = e.own[i+1].to_u64()
+        if to-from <= FEW { continue }
+        let (g,pairs) = grid(positions,indices,place,e.list.view_of()[from..to],cells)
+        e.grid[i] = e.grids.len().to_u32()
+        e.grids.push(g)
+        cells += g.size[0]*g.size[1]*g.size[2]
+        entries += pairs
+    }
+    e.first = Vec.filled<u32>(cells+1,0)
+    e.tri = Vec.filled<u32>(entries,0)
+    for round in 0u64..2 {
+        for i in 0..n {
+            if e.grid[i] == NOWHERE { continue }
+            let g = e.grids[e.grid[i].to_u64()]
+            for x in e.own[i].to_u64()..e.own[i+1].to_u64() {
+                let t = e.list[x]
+                let (lo,up) = box(positions,indices,place,t.to_u64(),g.origin,g.cell,g.size)
+                for z in lo[2]..=up[2] { for y in lo[1]..=up[1] { for x in lo[0]..=up[0] {
+                    let c = g.at+x+g.size[0]*(y+g.size[1]*z)
+                    if round == 0 { e.first[c] += 1 } else { e.first[c] -= 1; e.tri[e.first[c].to_u64()] = t }
+                } } }
+            }
+        }
+        if round == 0 { for c in 0..cells { e.first[c+1] += e.first[c] } }
+    }
+    e
+}
+
+/// Cells of a few edges for one piece, larger if there would be too many of
+/// them or if large triangles would lie in too many. Also how many entries the
+/// cells have together. `at` is the first free cell.
+priv fn grid(positions:[rakt.spatial.Point],indices:[u32],place:[u32],list:[u32],at:u64) -> (Grid,u64) {
+    let lo = [FAR;3]
+    let hi = [-FAR;3]
+    let edge = 0.0
+    let count = list.len()
+    for t in list { for k in 0u64..3 {
+        let p = positions[corner(indices,place,t.to_u64()*3+k)]
+        let q = lay(p)
+        for a in 0u64..3 { lo[a] = std.f64.min(lo[a],q[a]); hi[a] = std.f64.max(hi[a],q[a]) }
+        edge += rakt.motion.distance(p,positions[corner(indices,place,t.to_u64()*3+(k+1)%3)])
+    } }
+    let long = high3(hi[0]-lo[0],hi[1]-lo[1],hi[2]-lo[2])
+    let cell = std.f64.max(edge/(count*3).to_f64()*2.5,long*0.0001)
+    if !(cell > 0.0) { return (.{size:[1u64;3],origin:lo,cell:1.0,at:at},count) }
+    loop {
+        let size = [0u64;3]
+        for k in 0u64..3 { size[k] = std.f64.floor((hi[k]-lo[k])/cell).to_u64()+1 }
+        if size[0].to_f64()*size[1].to_f64()*size[2].to_f64() <= (count*2+8).to_f64() {
+            let pairs = 0u64
+            for t in list {
+                let (a,b) = box(positions,indices,place,t.to_u64(),lo,cell,size)
+                pairs += (b[0]-a[0]+1)*(b[1]-a[1]+1)*(b[2]-a[2]+1)
+                if pairs > count*8 { break }
+            }
+            if pairs <= count*8 { return (.{size:size,origin:lo,cell:cell,at:at},pairs) }
+        }
+        cell *= 1.4
+    }
+}
+
+/// Whether the line from a to a+d meets a triangle between its ends. After
+/// Möller and Trumbore, "Fast, Minimum Storage Ray/Triangle Intersection",
+/// 1997. A line that only touches an edge counts as meeting it.
+@inline
+priv fn meets(a:[f64;3],d:[f64;3],p:[f64;3],q:[f64;3],r:[f64;3]) -> bool {
+    let e = [q[0]-p[0],q[1]-p[1],q[2]-p[2]]
+    let f = [r[0]-p[0],r[1]-p[1],r[2]-p[2]]
+    let h = [d[1]*f[2]-d[2]*f[1],d[2]*f[0]-d[0]*f[2],d[0]*f[1]-d[1]*f[0]]
+    let det = e[0]*h[0]+e[1]*h[1]+e[2]*h[2]
+    if det == 0.0 { return false }
+    let s = [a[0]-p[0],a[1]-p[1],a[2]-p[2]]
+    let u = (s[0]*h[0]+s[1]*h[1]+s[2]*h[2])/det
+    if u < -0.000000001 || u > 1.000000001 { return false }
+    let c = [s[1]*e[2]-s[2]*e[1],s[2]*e[0]-s[0]*e[2],s[0]*e[1]-s[1]*e[0]]
+    let v = (d[0]*c[0]+d[1]*c[1]+d[2]*c[2])/det
+    if v < -0.000000001 || u+v > 1.000000001 { return false }
+    let t = (f[0]*c[0]+f[1]*c[1]+f[2]*c[2])/det
+    t > 0.0000001 && t < 0.9999999
+}
+
+/// Distance from d to the corner between u and v that starts at zero and has
+/// no far side.
+priv fn aside(d:rakt.spatial.Point,u:rakt.spatial.Point,v:rakt.spatial.Point,n:rakt.spatial.Point) -> f64 {
+    let up = rakt.spatial.dot(d,n)
+    // Inside the corner, the triangle itself is nearest.
+    if rakt.spatial.dot(rakt.spatial.cross(u,d),n) >= 0.0 && rakt.spatial.dot(rakt.spatial.cross(d,v),n) >= 0.0 { return std.f64.abs(up) }
+    let best = FAR
+    for e in [u,v] {
+        let t = std.f64.max(0.0,rakt.spatial.dot(d,e)/rakt.spatial.dot(e,e))
+        best = std.f64.min(best,rakt.motion.distance(d,rakt.motion.scale(e,t)))
+    }
+    best
+}
+
+/// Whether the way from a place towards `to` starts under the surface. The
+/// triangle around the place that is nearest to the way decides. Where two
+/// share the nearest edge, the one that faces the way more does.
+priv fn under(e:Net,positions:[rakt.spatial.Point],indices:[u32],place:[u32],at:u64,to:rakt.spatial.Point,inward:f64,mut l:Look) -> bool fails { Refusal } {
+    let p = positions[at]
+    let d = rakt.spatial.minus(to,p)
+    let long = std.f64.sqrt(rakt.spatial.dot(d,d))
+    // On the bone itself.
+    if !(long > 0.0) { return true }
+    let dir = rakt.motion.scale(d,1.0/long)
+    let near = FAR
+    let side = 0.0
+    for k in e.turn[at].to_u64()..e.turn[at+1].to_u64() {
+        let t = e.fan[k].to_u64()*3
+        pay(mut l,1)?
+        let c = if corner(indices,place,t) == at { 0u64 } else if corner(indices,place,t+1) == at { 1u64 } else { 2u64 }
+        let u = rakt.spatial.minus(positions[corner(indices,place,t+(c+1)%3)],p)
+        let v = rakt.spatial.minus(positions[corner(indices,place,t+(c+2)%3)],p)
+        let n = rakt.spatial.cross(u,v)
+        let size = std.f64.sqrt(rakt.spatial.dot(n,n))
+        if !(size > 0.0) { continue }
+        let m = rakt.motion.scale(n,1.0/size)
+        let far = aside(dir,u,v,m)
+        let up = rakt.spatial.dot(dir,m)
+        if far < near-0.000000001 || far < near+0.000000001 && std.f64.abs(up) > std.f64.abs(side) { near = std.f64.min(near,far); side = up }
+    }
+    // Without any real triangle around it there is no inside.
+    near < FAR && side*inward <= 0.0
+}
+
+/// The normals of the triangles around a place together, by their size.
+priv fn normal(e:Net,positions:[rakt.spatial.Point],indices:[u32],place:[u32],at:u64) -> [f64;3] {
+    let f = [0.0f64;3]
+    for x in e.turn[at].to_u64()..e.turn[at+1].to_u64() {
+        let t = e.fan[x].to_u64()*3
+        let a = positions[corner(indices,place,t)]
+        let c = rakt.spatial.cross(rakt.spatial.minus(positions[corner(indices,place,t+1)],a),rakt.spatial.minus(positions[corner(indices,place,t+2)],a))
+        f = [f[0]+c.x,f[1]+c.y,f[2]+c.z]
+    }
+    f
+}
+
+/// Which triangles the current line has tested already, and all work so far.
+priv struct Look { mark:Vec<u32>, now:u32, work:u64, most:u64, lines:u64 }
+/// Count steps before they are taken, and refuse if they do not all fit.
+priv fn pay(mut l:Look,steps:u64) -> () fails { Refusal } {
+    if l.work > l.most || steps > l.most-l.work { fail Refusal.Work }
+    l.work += steps
+}
+
+/// Whether a place of the mesh sees a point on a bone. The line must start
+/// under the surface and meet no other triangle of its piece. `inward` is 1, or
+/// -1 if the mesh is inside out.
+priv fn sees(e:Net,inward:f64,positions:[rakt.spatial.Point],indices:[u32],place:[u32],from:u64,to:[f64;3],mut l:Look) -> bool fails { Refusal } {
+    let home = e.piece[from].to_u64()
+    if !under(e,positions,indices,place,from,rakt.spatial.v(to[0],to[1],to[2]),inward,mut l)? { return false }
+    let a = lay(positions[from])
+    let d = [to[0]-a[0],to[1]-a[1],to[2]-a[2]]
+    if l.now == NOWHERE { for t in 0..l.mark.len() { l.mark[t] = 0 }; l.now = 0 }
+    l.now += 1
+    l.lines += 1
+    if e.grid[home] == NOWHERE { return clear(positions,indices,place,e.list.view_of()[e.own[home].to_u64()..e.own[home+1].to_u64()],from,a,d,mut l)? }
+    let g = e.grids[e.grid[home].to_u64()]
+    let at = [0u64;3]
+    // The part of the line at which it leaves the cell, and what a cell takes.
+    let next = [FAR;3]
+    let each = [FAR;3]
+    for k in 0u64..3 {
+        at[k] = slot(g.origin[k],g.cell,g.size[k],a[k])
+        if d[k] == 0.0 { continue }
+        each[k] = g.cell/std.f64.abs(d[k])
+        next[k] = (g.origin[k]+(if d[k] > 0.0 { at[k]+1 } else { at[k] }).to_f64()*g.cell-a[k])/d[k]
+    }
+    loop {
+        let c = g.at+at[0]+g.size[0]*(at[1]+g.size[1]*at[2])
+        pay(mut l,1)?
+        if !clear(positions,indices,place,e.tri.view_of()[e.first[c].to_u64()..e.first[c+1].to_u64()],from,a,d,mut l)? { return false }
+        let k = if next[0] <= next[1] && next[0] <= next[2] { 0u64 } else if next[1] <= next[2] { 1u64 } else { 2u64 }
+        if !(next[k] <= 1.0) { return true }
+        if d[k] < 0.0 { if at[k] == 0 { return true }; at[k] -= 1 } else { at[k] += 1; if at[k] == g.size[k] { return true } }
+        next[k] += each[k]
+    }
+}
+
+/// Whether the line from a along d gets past these triangles. Those around the
+/// place it starts from do not count.
+priv fn clear(positions:[rakt.spatial.Point],indices:[u32],place:[u32],list:[u32],from:u64,a:[f64;3],d:[f64;3],mut l:Look) -> bool fails { Refusal } {
+    for i in list {
+        let t = i.to_u64()
+        pay(mut l,1)?
+        if l.mark[t] == l.now { continue }
+        l.mark[t] = l.now
+        let x = corner(indices,place,t*3)
+        let y = corner(indices,place,t*3+1)
+        let z = corner(indices,place,t*3+2)
+        if x == from || y == from || z == from { continue }
+        if meets(a,d,lay(positions[x]),lay(positions[y]),lay(positions[z])) { return false }
+    }
+    true
+}
+
+/// Places by distance, nearest first. Every place is in it once at most.
+priv struct Search { far:Vec<f64>, heap:Vec<u32>, slot:Vec<u32> }
+priv fn search(places:u64) -> Search { .{far:Vec.filled<f64>(places,FAR),heap:Vec.with_capacity<u32>(places),slot:Vec.filled<u32>(places,NOWHERE)} }
+
+priv fn offer(mut s:Search,at:u64,d:f64) {
+    if d >= s.far[at] { return }
+    s.far[at] = d
+    let i = s.slot[at].to_u64()
+    if s.slot[at] == NOWHERE { i = s.heap.len(); s.heap.push(at.to_u32()) }
+    while i > 0 {
+        let up = (i-1)/2
+        let other = s.heap[up]
+        if s.far[other.to_u64()] <= d { break }
+        s.heap[i] = other
+        s.slot[other.to_u64()] = i.to_u32()
+        i = up
+    }
+    s.heap[i] = at.to_u32()
+    s.slot[at] = i.to_u32()
+}
+priv fn nearest(mut s:Search) -> u64 {
+    let top = s.heap[0].to_u64()
+    s.slot[top] = NOWHERE
+    let n = s.heap.len()-1
+    let last = s.heap[n]
+    s.heap.truncate(n)
+    if n == 0 { return top }
+    let d = s.far[last.to_u64()]
+    let i = 0u64
+    loop {
+        let k = i*2+1
+        if k >= n { break }
+        if k+1 < n && s.far[s.heap[k+1].to_u64()] < s.far[s.heap[k].to_u64()] { k += 1 }
+        let other = s.heap[k]
+        if s.far[other.to_u64()] >= d { break }
+        s.heap[i] = other
+        s.slot[other.to_u64()] = i.to_u32()
+        i = k
+    }
+    s.heap[i] = last
+    s.slot[last.to_u64()] = i.to_u32()
+    top
+}
+
+/// Move entry k of a heap down to where it belongs, by distance and then by
+/// number.
+priv fn sink(mut heap:Vec<u32>,far:[f64],at:u64) {
+    let k = at
+    let n = heap.len()
+    let own = heap[k]
+    let d = far[own.to_u64()]
+    loop {
+        let c = k*2+1
+        if c >= n { break }
+        if c+1 < n && ahead(far,heap[c+1],heap[c]) { c += 1 }
+        let x = far[heap[c].to_u64()]
+        if d < x || d == x && own < heap[c] { break }
+        heap[k] = heap[c]
+        k = c
+    }
+    heap[k] = own
+}
+priv fn ahead(far:[f64],a:u32,b:u32) -> bool { far[a.to_u64()] < far[b.to_u64()] || far[a.to_u64()] == far[b.to_u64()] && a < b }
+
+/// The nearest place on a bone.
+priv fn on(b:rakt.weights.Bone,p:rakt.spatial.Point) -> rakt.spatial.Point {
+    let d = rakt.spatial.minus(b.to,b.from)
+    let long = rakt.spatial.dot(d,d)
+    let t = if long > 0.0 { std.num.clamp<f64>(rakt.spatial.dot(rakt.spatial.minus(p,b.from),d)/long,0.0,1.0) } else { 0.0 }
+    rakt.motion.plus(b.from,rakt.motion.scale(d,t))
+}
+
+/// The five nearest joints of a place, by their entry in `Groups`.
+@derive(Copy)
+priv struct Near { joint:[u32;5], far:[f64;5] }
+
+/// Take in a joint. False if five others come before it. No path through here
+/// can then bring it among the five of another place, because those five would
+/// come along.
+priv fn take(mut n:Near,joint:u32,d:f64) -> bool {
+    let k = 0u64
+    while k < 5 && n.joint[k] != joint { k += 1 }
+    if k == 5 {
+        if d > n.far[4] || d == n.far[4] && joint > n.joint[4] { return false }
+        k = 4
+    } else if d >= n.far[k] { return d == n.far[k] }
+    while k > 0 && (d < n.far[k-1] || d == n.far[k-1] && joint < n.joint[k-1]) { n.far[k] = n.far[k-1]; n.joint[k] = n.joint[k-1]; k -= 1 }
+    n.far[k] = d
+    n.joint[k] = joint
+    true
+}
+
+/// Share weight among one to five joints, nearest first. The first four of
+/// `joints` get it. Distances under `close` count as equal. Every share falls to zero at `reach` times the nearest
+/// distance. The share of the fifth is taken from all, so that it can become
+/// one of the four without a jump.
+pub fn blend(joints:[u32;5],far:[f64;5],count:u64,reach:f64,close:f64) -> ([u32;4],[f64;4]) {
+    let w = [0.0f64;5]
+    let out = [0.0f64;4]
+    let j = [0u32;4]
+    if count == 0 || count > 5 || !(reach > 1.0) || !(close > 0.0) || !(far[0] < FAR) { return (j,out) }
+    let first = std.f64.max(far[0],close)
+    for k in 0..count {
+        let x = std.f64.max(0.0,1.0-(std.f64.max(far[k],close)/first-1.0)/(reach-1.0))
+        w[k] = x*x
+    }
+    let sum = 0.0
+    for k in 0u64..4 { out[k] = w[k]-w[4]; sum += out[k] }
+    // Five equal shares leave nothing. The first four then stay equal.
+    if !(sum > 0.0) { for k in 0..std.num.min<u64>(count,4) { out[k] = 1.0; sum = (k+1).to_f64() } }
+    let kept = 0.0
+    for k in 0u64..4 { if out[k] < sum*TINY { out[k] = 0.0 }; kept += out[k] }
+    let left = 65536.0
+    for k in 1u64..4 { out[k] = std.f64.floor(out[k]/kept*65536.0+0.5); left -= out[k] }
+    out[0] = left
+    for k in 0u64..4 { if out[k] > 0.0 { j[k] = joints[k] } }
+    // The first takes what rounding leaves, which can put it a hair behind.
+    for k in 0u64..3 { if out[k] < out[k+1] { let w = out[k]; out[k] = out[k+1]; out[k+1] = w; let q = j[k]; j[k] = j[k+1]; j[k+1] = q } }
+    for k in 0u64..4 { out[k] /= 65536.0 }
+    (j,out)
+}
+
+/// The bone nearest to any place of each piece, by the first place of the piece.
+priv struct Whose { joint:Vec<u32>, far:Vec<f64>, places:u64 }
+
+/// Whether the mesh is inside out, which gives -1, or 1 if not. Also the bones
+/// nearest to its pieces.
+priv fn turned(e:Net,g:Groups,positions:[rakt.spatial.Point],indices:[u32],place:[u32],used:[bool],bones:[rakt.weights.Bone],close:f64) -> (f64,Whose) {
+    let n = positions.len()
+    let w = Whose {joint:Vec.filled<u32>(n,NOWHERE),far:Vec.filled<f64>(n,FAR),places:0}
+    // The bones lie behind the surface that surrounds them. If the mesh faces
+    // them instead, for the most part, it is inside out. Counted by the view,
+    // so a floor or a sheet does not outweigh a body.
+    let front = 0.0
+    let all = 0.0
+    for i in 0..n {
+        let home = e.piece[i].to_u64()
+        if used[i] && place[i] != i.to_u32() { continue }
+        w.places += 1
+        let p = positions[i]
+        let near = FAR
+        let q = p
+        let who = 0u32
+        for k in 0..bones.len() { let a = on(bones[k],p); let d = rakt.motion.distance(a,p); if d < near || d == near && g.entry[k] < who { near = d; q = a; who = g.entry[k] } }
+        let f = normal(e,positions,indices,place,i)
+        let d = [q.x-p.x,q.y-p.y,q.z-p.z]
+        let wide = std.f64.max(near,close)
+        // A large triangle close by would come out as more than it can fill.
+        let part = std.num.clamp<f64>((f[0]*d[0]+f[1]*d[1]+f[2]*d[2])/(wide*wide*wide),-1.0,1.0)
+        front += part
+        all += std.f64.abs(part)
+        if near < w.far[home] || near == w.far[home] && who < w.joint[home] { w.far[home] = near; w.joint[home] = who }
+    }
+    (if front > all*0.5 { -1.0 } else { 1.0 },w)
+}
+
+/// Work out joints and weights for every point. The result depends only on the
+/// arguments.
+pub fn bind(positions:[rakt.spatial.Point],indices:[u32],bones:[rakt.weights.Bone],settings:Settings,limits:Limits) -> Skin fails { Refusal } {
+    let p = plan(positions,indices,bones,settings,limits)?
+    let look = Look {mark:[],now:0,work:p.work,most:limits.work,lines:0}
+    run(positions,indices,bones,settings,p,mut look)?
+}
+/// All of `bind` after the plan. `look` keeps the work done, also if this fails.
+priv fn run(positions:[rakt.spatial.Point],indices:[u32],bones:[rakt.weights.Bone],settings:Settings,p:Plan,mut look:Look) -> Skin fails { Refusal } {
+    let n = positions.len()
+    let g = groups(bones)
+    let joints = g.joint.len()
+    let r = Skin {joints:[],weights:[],outside:Vec.with_capacity<u32>(joints),report:.{plan:p,work:0,places:0,lines:0,joints:joints,reached:0,loose_pieces:0,loose_points:0}}
+    let used = Vec.filled<bool>(n,false)
+    for i in indices { used[i.to_u64()] = true }
+    let (origin,long) = bounds(positions,indices)
+    let meter = Meter {done:look.work,most:look.most}
+    let size = stature(bones,long)
+    let place = weld(positions,used.view_of(),origin,size,mut meter)?
+    let e = net(positions,indices,place.view_of())
+    look.work = meter.done
+    look.mark = Vec.filled<u32>(indices.len()/3,0)
+    let (inward,whose) = turned(e,g,positions,indices,place.view_of(),used.view_of(),bones,size*CLOSE)
+    r.report.places = whose.places
+
+    // The five nearest joints that each place sees.
+    let best = Vec.filled<Near>(n,.{joint:[NOWHERE;5],far:[FAR;5]})
+    let away = Vec.filled<f64>(joints,FAR)
+    let spot = Vec.filled<[f64;3]>(joints,[0.0;3])
+    let begin = Vec.filled<u64>(joints+1,0)
+    let s = search(n)
+    let heap = Vec.with_capacity<u32>(joints)
+    for i in 0..n {
+        if !used[i] || place[i] != i.to_u32() { continue }
+        pay(mut look,joints)?
+        for j in 0..joints { away[j] = FAR }
+        for k in 0..bones.len() {
+            let j = g.entry[k].to_u64()
+            let q = on(bones[k],positions[i])
+            let d = rakt.motion.distance(q,positions[i])
+            if d < away[j] { away[j] = d; spot[j] = lay(q) }
+        }
+        heap.truncate(0)
+        for j in 0..joints { heap.push(j.to_u32()) }
+        for k in 0..joints/2 { sink(mut heap,away.view_of(),joints/2-1-k) }
+        let seen = 0u64
+        // Nearest first. A joint behind five others has no weight here and none
+        // to pass on. One past the reach may still pass some on.
+        while seen < 5 && !heap.is_empty() {
+            // A step down the heap for each doubling of the joints.
+            pay(mut look,16)?
+            let j = heap[0].to_u64()
+            let last = heap[heap.len()-1]
+            heap[0] = last
+            heap.truncate(heap.len()-1)
+            if !heap.is_empty() { sink(mut heap,away.view_of(),0) }
+            if !sees(e,inward,positions,indices,place.view_of(),i,spot[j],mut look)? { continue }
+            best[i].joint[seen] = j.to_u32()
+            best[i].far[seen] = away[j]
+            seen += 1
+            begin[j+1] += 1
+        }
+    }
+    for j in 0..joints { if begin[j+1] == 0 { r.outside.push(g.joint[j]) } else { r.report.reached += 1 }; begin[j+1] += begin[j] }
+    if r.report.reached == 0 { fail Refusal.NoBoneInside }
+    // The places that see each joint.
+    let who = Vec.filled<u32>(begin[joints],0)
+    let filled = Vec.filled<u64>(joints,0)
+    for i in 0..n { for k in 0u64..5 { let j = best[i].joint[k].to_u64(); if best[i].far[k] < FAR { who[begin[j]+filled[j]] = i.to_u32(); filled[j] += 1 } } }
+
+    let touched = Vec.with_capacity<u32>(n)
+    // Each joint on its own, along the surface.
+    for j in 0..joints {
+        for k in begin[j]..begin[j+1] {
+            let i = who[k].to_u64()
+            for x in 0u64..5 { if best[i].joint[x] == j.to_u32() { touched.push(i.to_u32()); offer(mut s,i,best[i].far[x]) } }
+        }
+        while !s.heap.is_empty() {
+            pay(mut look,1)?
+            let at = nearest(mut s)
+            let d = s.far[at]
+            if !take(mut best[at],j.to_u32(),d) { continue }
+            // All edges of a place together.
+            pay(mut look,(e.start[at+1]-e.start[at]).to_u64())?
+            for k in e.start[at].to_u64()..e.start[at+1].to_u64() {
+                let to = e.to[k].to_u64()
+                if s.far[to] == FAR { touched.push(to.to_u32()) }
+                offer(mut s,to,d+rakt.motion.distance(positions[at],positions[to]))
+            }
+        }
+        for i in touched { s.far[i.to_u64()] = FAR }
+        touched.truncate(0)
+    }
+
+    r.joints = Vec.with_capacity<[u32;4]>(n)
+    r.weights = Vec.with_capacity<[f64;4]>(n)
+    for i in 0..n {
+        let b = best[place[i].to_u64()]
+        let count = 0u64
+        while count < 5 && b.far[count] < FAR { count += 1 }
+        if count == 0 {
+            let home = e.piece[place[i].to_u64()].to_u64()
+            r.report.loose_points += 1
+            if used[i] && home == i { r.report.loose_pieces += 1 }
+            r.joints.push([g.joint[whose.joint[home].to_u64()],0,0,0])
+            r.weights.push([1.0,0.0,0.0,0.0])
+            continue
+        }
+        for k in 0..count { b.joint[k] = g.joint[b.joint[k].to_u64()] }
+        let (j,w) = blend(b.joint,b.far,count,settings.reach,size*CLOSE)
+        r.joints.push(j)
+        r.weights.push(w)
+    }
+    r.report.work = look.work
+    r.report.lines = look.lines
+    r
+}

@@ -1,0 +1,146 @@
+namespace prism
+
+priv const GROUP_WALL_NEAR:f64 = -5.15
+priv const GROUP_MIN_FOCAL:f64 = 85.0
+priv const GROUP_INSET:f64 = 0.1
+priv const GROUP_CLEARANCE_M:f64 = 0.25
+priv const GROUP_TICKS:u64 = 120
+
+@derive(Copy)
+priv struct WallGroupView {
+    camera:rakt.spatial.Camera
+    arm:rakt.camera.BoomPose
+    fits:bool
+}
+
+@derive(std.Json)
+priv struct WallGroupRoute {
+    ticks:u64 = 0
+    blocked_ticks:u64 = 0
+    wall_clip_ticks:u64 = 0
+    lost_partner_ticks:u64 = 0
+    group_inset_ticks:u64 = 0
+    max_outward_mm:u64 = 0
+    widest_eye_mm:i64 = 0
+    widest_focal_milli:u64 = 0
+    widest_partner_pixels:u64 = 0
+    recovered:bool = false
+}
+
+priv fn wall_group_world() -> Option<rakt.physics.World> {
+    let world = rakt.physics.World {}
+    if !rakt.physics.insert(mut world,[.{id:30,center:.{y:1.4,z:GROUP_WALL_NEAR-0.25},
+        half:.{x:9.0,y:1.4,z:0.25}}]) { return .None }
+    .Some(move world)
+}
+
+priv fn wall_group_pose(world:rakt.physics.World,tick:u64,resize:bool,
+                        previous_m:Option<f64>) -> Option<WallGroupView> {
+    let desired = group_pose(tick,true) ?? return .None
+    let clearance = rakt.spatial.projection(desired.camera,320,180)
+    clearance.camera.focal_px = GROUP_MIN_FOCAL
+    let arm = rakt.camera.boom_projection(world,.{y:1.4},clearance,
+        .{radius_m:GROUP_CLEARANCE_M},previous_m) ?? return .None
+    let lens = rakt.spatial.projection(desired.camera,320,180)
+    lens.camera.eye = rakt.spatial.v(arm.eye.x,arm.eye.y,arm.eye.z)
+    let targets = group_targets(tick)
+    if resize {
+        let fitted = rakt.camera.widen_group(lens,targets[0..2],GROUP_INSET,GROUP_MIN_FOCAL) ?? return .None
+        return .Some(.{arm:arm,camera:fitted,fits:true})
+    }
+    .Some(.{arm:arm,camera:lens.camera,
+        fits:rakt.camera.frame_group(lens,targets[0..2],GROUP_INSET,0.0) is .Some(_)})
+}
+
+priv fn wall_group_view(camera:rakt.spatial.Camera,tick:u64) -> rakt.spatial.View {
+    let view = group_view(camera,group_targets(tick))
+    trip_box(mut view,.{y:1.4,z:GROUP_WALL_NEAR-0.25},.{},.{x:9.0,y:1.4,z:0.25},
+        .{x:0.32,y:0.36,z:0.34},30)
+    view
+}
+
+priv fn wall_group_route(world:rakt.physics.World,resize:bool,
+                         mut trace:std.bytes.Bytes) -> Option<WallGroupRoute> {
+    let report = WallGroupRoute {}
+    let previous_m:Option<f64> = .None
+    for tick in 0u64..GROUP_TICKS {
+        let result = wall_group_pose(world,tick,resize,previous_m) ?? return .None
+        let camera = result.camera
+        let view = wall_group_view(camera,tick)
+        let lead_pixels = 0u64
+        let partner_pixels = 0u64
+        let outside = false
+        for i in 0..view.objects.len() {
+            let id = view.objects[i]
+            if id == 1 { lead_pixels += 1 }
+            else if id == 2 { partner_pixels += 1 }
+            else { continue }
+            let x = i%view.width
+            let y = i/view.width
+            if x < 32 || x >= 288 || y < 18 || y >= 162 { outside = true }
+        }
+        // The 250 mm sphere contains the near plane even at 85 px.
+        // Compare its back with the front of this axis-aligned wall.
+        if camera.eye.z-GROUP_CLEARANCE_M < GROUP_WALL_NEAR {
+            report.wall_clip_ticks += 1
+        }
+        if result.arm.blocker == .Some(30) { report.blocked_ticks += 1 }
+        if partner_pixels == 0 { report.lost_partner_ticks += 1 }
+        if result.fits && !outside && partner_pixels > 0 && lead_pixels > 0 { report.group_inset_ticks += 1 }
+        if previous_m is .Some(last) && result.arm.distance_m > last {
+            let outward = std.f64.round((result.arm.distance_m-last)*1000.0).to_u64()
+            report.max_outward_mm = std.num.max(report.max_outward_mm,outward)
+        }
+        previous_m = .Some(result.arm.distance_m)
+        if tick == 60 {
+            report.widest_eye_mm = std.f64.round(camera.eye.z*1000.0).to_i64()
+            report.widest_focal_milli = std.f64.round(camera.focal_px*1000.0).to_u64()
+            report.widest_partner_pixels = partner_pixels
+        }
+        if tick == GROUP_TICKS-1 { report.recovered = camera.eye.z == -4.0 && camera.focal_px == 170.0 }
+        report.ticks += 1
+        trace.push_u64_le(std.f64.to_bits(camera.eye.z))
+        trace.push_u64_le(std.f64.to_bits(camera.focal_px))
+        trace.push_u64_le(lead_pixels)
+        trace.push_u64_le(partner_pixels)
+        trace.push_u64_le(result.arm.blocker ?? 0)
+    }
+    .Some(report)
+}
+
+pub fn camera_wall_group() -> u8 needs { std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.sys.Env } {
+    provide { std.sys.Clock.Live,std.sys.SystemStdio,std.sys.SystemFs,std.sys.SystemEnv } {
+        let args = std.os.args()
+        let capture = args.len() == 1 && args[0] == "--captures"
+        if !args.is_empty() && !capture { return 2 }
+        let world = wall_group_world() ?? return 1
+        let trace = std.bytes.Bytes.new()
+        let fixed = wall_group_route(world,false,mut trace) ?? return 1
+        trace.clear()
+        let start = std.sys.Clock.now()
+        let widened = wall_group_route(world,true,mut trace) ?? return 1
+        let elapsed = std.sys.Clock.now()-start
+        let replay = std.bytes.Bytes.new()
+        let repeated = wall_group_route(world,true,mut replay) ?? return 1
+        let matched = if trace.len() == 40*widened.ticks && trace.view_of() == replay.view_of() &&
+            std.json.encode(repeated) == std.json.encode(widened) { widened.ticks } else { 0 }
+        let ok = fixed.ticks == GROUP_TICKS && widened.ticks == GROUP_TICKS && matched == GROUP_TICKS &&
+            fixed.lost_partner_ticks > 0 && fixed.widest_partner_pixels == 0 &&
+            widened.lost_partner_ticks == 0 && widened.group_inset_ticks == GROUP_TICKS &&
+            widened.widest_partner_pixels > 0 && widened.widest_eye_mm == fixed.widest_eye_mm &&
+            fixed.blocked_ticks > 0 && widened.blocked_ticks == fixed.blocked_ticks &&
+            fixed.wall_clip_ticks == 0 && widened.wall_clip_ticks == 0 &&
+            widened.max_outward_mm > 0 && widened.max_outward_mm <= 80 && widened.recovered &&
+            widened.widest_focal_milli >= 85000 && widened.widest_focal_milli < fixed.widest_focal_milli
+        if capture && ok {
+            let dir = "prism-results/camera-wall-group"
+            let _ = std.sys.Fs.make_dir_all(dir) ?? return 3
+            let a = wall_group_pose(world,60,false,.None) ?? return 1
+            let b = wall_group_pose(world,60,true,.None) ?? return 1
+            std.sys.Fs.write_atomic("$dir/fixed-60.png",rakt.spatial.png(wall_group_view(a.camera,60))) ?? return 3
+            std.sys.Fs.write_atomic("$dir/widened-60.png",rakt.spatial.png(wall_group_view(b.camera,60))) ?? return 3
+        }
+        std.sys.Stdio.write_out("{\"ok\":$ok,\"fixed\":${std.json.encode(fixed)},\"widened\":${std.json.encode(widened)},\"matched_ticks\":$matched,\"route_ns\":$elapsed}\n") ?? return 3
+        if ok { 0 } else { 1 }
+    }
+}

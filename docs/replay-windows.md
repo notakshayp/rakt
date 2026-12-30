@@ -1,8 +1,8 @@
 # Replay a two-tick defect
 
-Run `blood run rakt.bench` at a committed checkout using Blood 0.0.19. The **Reproduction windows** row writes `replay-probes.json` plus one file per fault to the run directory. In an [exported consumer](../examples/consumer) run `blood run prism.evidence_windows`. It writes the same payloads to `prism-results/replays` and prints the combined record.
+Run `blood run rakt.bench` at a committed checkout using Blood 0.0.19. The **Reproduction windows** row writes `replay-probes.json` plus one file per fault to the run directory. In an [exported consumer](../examples/consumer) run `blood run prism.evidence_windows --release`. It writes the same payloads to `prism-results/replays` and prints the combined record.
 
-The [fence game](../examples/consumer/prism/evidence_windows.blood) generates a 56-tick reference pan with a moving fence, an opaque wall and glass. It evaluates 55 pairs with no injected change. The first tick is a cut. Each planted fault is reproduced twice from tick 24 and tick 25 alone. All six serialized windows must agree exactly with their own second run.
+The [fence game](../examples/consumer/prism/evidence_windows.blood) generates a 56-tick reference pan with a moving fence, an opaque wall and glass. It evaluates 55 pairs with no injected change. The first tick is a cut. Each of the seven planted faults is reproduced twice from tick 24 and tick 25 alone. Each serialized window must agree exactly with its own second run.
 
 ## Read a window
 
@@ -18,9 +18,108 @@ Give `replay_window` the previous clean image, current control, current candidat
 | held | Use all RGB from tick 24 | Repeated image |
 | jitter | Shift the horizontal sampling position by 0.25 px | Pose drift above 0.1 px |
 | flash | Raise linear red at the probe to 16 | One light fault |
+| motion | Keep the rendered sample and set its X motion to zero | One motion fault |
 
 A valid window with unmatched current views preserves the route and probe evidence and reports `surfaces=null` and zero comparable mip probes. The `subpixel` control rerenders tick 25 at a 0.0625 px offset and reports one different sampled mip. With a 0.1 px drift threshold, the window reports `window=true`, `jitter=false`, `failed=false`, `surfaces=false`, `comparable=0` and `wrong_mip=0`. Changing the recorded footprint also keeps the window and both probe records, marked by `footprint_window=true`. A second control adds a valid candidate probe and retains the shifted window with `probe_count_window=true`. Mip parity requires comparable probes. Coverage, depth and light require surface evidence.
 
 Inserting a probe for pixel 1333 before the selected pixel in the prior and candidate lists leaves both `named_prior_pixel` and `named_actual_pixel` at 1334. The earlier implementation substituted pixel 1333 in both records. Removing the candidate record for pixel 1334 now yields `missing_probe_window=false` and `missing_probe_route=true`. Call `check_route_pair` for the route verdict when a named probe is unavailable.
 
+### Check a stationary sampling phase
+
+For [#67](https://github.com/notakshayp/rakt/issues/67), `stationary_phase` renders the fence three times with zero layer motion and a fixed camera. The prior image at tick 2 and the candidate at tick 3 use an X sample offset of 0 px. The tick 3 control uses 0.0625 px. The candidate renders the same colors as the prior image. The control differs, so the previous route check reported a repeat and requested replay from tick 2 even though the 0.0625 px drift was within tolerance.
+
+```sh
+blood run prism.evidence_windows --release | jq '{ok, phase: (.stationary_phase | {failed, surfaces, route: (.route | {stable, drift_px, jitter, repeated, replay_from})}), held: (.windows[3] | {failed, route: (.route | {repeated, replay_from})})}'
+```
+
+The phase window keeps 2,904 stable samples and `drift_px=0.0625`. It reports `failed=false`, `jitter=false`, `repeated=false`, `surfaces=null` and `replay_from=null`. A false `repeated` flag in an unaligned window leaves held color unverified. The independently seeded hold at matched sample positions still reports `failed=true`, `repeated=true` and `replay_from=24`. This is a CPU-rendered diagnostic fixture with null presentation intervals.
+
+### Catch a held frame during a rail reveal
+
+The stationary fence renders tick 2 at a Y sample offset of 0 px and tick 3 at 0.375 px. At tick 3 the lower rail reveals part of the wall and panel. The fault keeps the current camera, sample offset, depth and surface IDs while retaining the RGB from tick 2.
+
+```sh
+blood run prism.evidence_windows --release > windows.json
+jq '.rail_reveal | {changed_pixels, revealed_pixels, clean, unchanged, repeated: .held.route.repeated, replay_from: .held.route.replay_from, stable: .held.route.stable, failed: .held.failed}' windows.json
+```
+
+For the before run, export the SDK from [4f4126b](https://github.com/notakshayp/rakt/commit/4f4126bec5d33bac6f8dc36fc8bfcef0cfa259c7) and copy the current `prism/evidence_windows.blood` into that export. All 54 RGB changes belong to newly revealed pixels. The earlier route check left the held image unflagged because its 2,850 stable pixels were unchanged. The revised check reports `repeated=true`, `replay_from=2` and `failed=true`. The independently rendered tick 3 control passes, the stationary repeat at the same sample offset stays legal, and all stable-surface fault counts stay zero. Both runs use the Blood CPU renderer and supplied sample offsets. The window records no device timings.
+
+The [native before-and-after run](https://github.com/notakshayp/rakt/actions/runs/52777440757/job/163357458569) checked all 141,281 clean sequence comparisons. It also verified byte-identical output across the eight earlier replay files.
+
+### Check camera drift after translating the origin
+
+The same CPU-rendered fence depth and stable pixels feed three lens comparisons for [#67](https://github.com/notakshayp/rakt/issues/67). Add 0.25 reference pixels to the reported focal length at the local origin and again with both eyes translated east by 2⁴⁴ m. At the distant origin, the earlier projection rounded reconstructed world positions before measuring their drift and crossed the 0.05 output-pixel threshold. Projecting relative to the control eye gives 0.0460477941 px at both origins. A one-reference-pixel focal change still gives 0.1841911765 px and requests replay from frame 24.
+
+```sh
+blood run prism.evidence_windows --release | jq '{ok, origins: (.drift_origins | map_values({stable, drift_px, jitter, replay_from}))}'
+```
+
+The earlier diagnostic reported 0.0525390625 px and requested frame 24 at the distant origin. All three comparisons use 2,424 stable pixels. The six injected faults and the 56-frame clean trace are unchanged. The translated coordinates are a numerical stress test with supplied camera poses and no device timing.
+
+### Check timing at a segment start
+
+A cut frame starts a new segment and has no incoming `interval_us`. It can be the prior view for the next pair. The next frame can carry a measured interval within that segment. The route verdict and replay window both reject a cut view with a recorded incoming interval.
+
+```sh
+blood test --engine native --release --show-output -k 'route diagnostics agree'
+```
+
+The fixture uses a 16,000 µs next-frame interval. Both verdicts accept the clean pair. Adding a 500 µs incoming interval to the prior cut makes `malformed_route`, `malformed_window` and `malformed_probe` all false. With the earlier route validator, the same fixture printed `malformed_route=true` and failed. Clearing the cut accepts the 500 µs interval in the continuous control. These are supplied timestamps, with no device measurement.
+
 A held image can also fail lighting checks. Invalid views, a skip, a cut across the pair, unusable thresholds or insufficient stable samples return no evidence. The offline CPU-rendered fence and injected offset test diagnostics. A device run must supply independent presentation and resource measurements.
+
+### Read a receipt with unavailable motion
+
+For [#67](https://github.com/notakshayp/rakt/issues/67), the same rendered fence window carries nonfinite motion on the candidate probe with its input validity bit still set. Earlier exports wrote null components and advertised valid motion. The typed replay-window reader could not load those numeric fields.
+
+```sh
+blood run prism.evidence_windows --release | jq '.motion_receipt'
+```
+
+Expect both invalid components to serialize as zero with `motion_valid=false`, a successful typed JSON round trip, and a clean window. Use the validity flag to interpret the numeric fields. A second control uses finite components with missing previous depth. Their recorded values are preserved and the motion remains unusable. The valid control and all six existing fault windows still pass.
+
+### Catch stale but available motion
+
+The pan moves the opaque panel 7.98 px between ticks 24 and 25. At pixel 1334 the current clean sample reprojects to the same panel in the previous frame. Setting only the candidate's X motion to zero points it at the previous wall. The candidate's current surface, depth and RGB still match the clean sample.
+
+```sh
+blood run prism.evidence_windows --release > windows.json
+jq '{ok, checks, prior_id: .stale_motion.prior.id, control_id: .stale_motion.control.id, control_motion_x: .stale_motion.control.motion_x, actual_motion_x: .stale_motion.actual.motion_x, failed: .stale_motion.failed, surfaces: .stale_motion.surfaces}' windows.json
+```
+
+For the before run, export the SDK from [a33f10b](https://github.com/notakshayp/rakt/commit/a33f10bd41da99bc9e7af142cb5e179cbf57b398) and copy only the current `prism/evidence_windows.blood` into the export. The command writes the diagnostic and exits 1 because the stale motion passed the earlier comparison. The updated engine reports `ok=true`, `failed=true`, `motion=1` and `first_pixel=1334`. All 55 clean pairs retain 141,281 stable checks.
+
+The diagnostic checks available motion for aligned samples with stable control history. Different vectors can still point to the same prior surface at the expected depth. Unavailable vectors keep their separate validity state. This offline CPU replay injects one motion value and leaves all presentation intervals null.
+
+### Catch a wrong previous depth
+
+In an exported SDK, run the [Prism regression](../examples/consumer/prism/previous_depth.blood) with Blood 0.0.19.
+
+```sh
+blood test --engine native -k 'rendered fence previous depth reaches the stable surface comparator' --show-output
+```
+
+The test draws the fence at tick 24 and draws the control and candidate independently at tick 25. At pixel 1334 it changes only the candidate's expected previous depth from the panel's 4 m to the wall's 12 m. Both X/Y motion components and the current color, surface and depth are identical.
+
+For the before run, export [fe1d4c8](https://github.com/notakshayp/rakt/commit/fe1d4c834c3f2e61d82dfdda8924eaa20a966c35) and copy the new `prism/previous_depth.blood` into that SDK. The native check on Linux x86-64 used a scoped SDK containing the test, Prism's original fence renderer and the engine declarations used by the comparison.
+
+| Revision | Stable samples | Motion faults | Native test |
+| --- | ---: | ---: | --- |
+| Before | 2,424 | 0 | Exit 1, `0 != 1` |
+| With the previous-depth check | 2,424 | 1 at pixel 1334 | Exit 0 |
+
+The clean pair still reports zero faults. The modified sample reports no current coverage, depth or light faults and fails the motion check because the previous image cannot satisfy its depth estimate. This test uses offline CPU frames and supplies no display timings.
+
+## Measure CPU window inspection
+
+Export the standalone SDK as above and run with Blood 0.0.19.
+
+```sh
+blood run prism.evidence_window_cost --release
+blood run prism.evidence_windows --release > windows.json
+```
+
+The timing command pre-renders the same three 64 × 48 fence views at ticks 24 and 25. It reports the median of seven 1,000-window batches, excluding rendering, report serialization and file writes. For the control copy only the revised `prism/evidence_windows.blood` into the SDK exported from [555ff6e](https://github.com/notakshayp/rakt/commit/555ff6e95f24064094131f520579baa92fbcf4e4).
+
+Three runs per build, interleaved on a shared Linux x86-64 host, gave batch medians of 349–429 ms before and 175–283 ms after. The median of those three was 400 ms before and 251 ms after. Each batch compared 2,424,000 stable pixels and the receipt digest matched. The original fence command and all seven existing files under `prism-results/replays` also matched byte for byte. The window now validates the three image buffers once, then reuses that validation when reading probes and comparing matched surfaces. This measures CPU inspection only. [Issue #67](https://github.com/notakshayp/rakt/issues/67)

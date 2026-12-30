@@ -21,13 +21,20 @@ priv fn judge(mut ratios:Vec<f64>) -> Speed {
 
 /// Export one revision with its SDK and build only the benchmark.
 priv fn stage_hot(rev:str,dir:str) -> Option<str> needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } {
-    let _ = output(".","mkdir",["-p","$dir/src"]) ?? return .None
-    let _ = output(".","git",["archive","--format=tar","-o","$dir/source.tar",rev.clone()]) ?? return .None
-    let _ = output(".","tar",["-xf","$dir/source.tar","-C","$dir/src"]) ?? return .None
-    let consumer = "$dir/src/examples/consumer"
-    let source = std.sys.Fs.read_text("$consumer/prism/hotpaths.blood") ?? ""
+    let entry = "examples/consumer/prism/hotpaths.blood"
+    let found = output(".","git",["ls-tree","--name-only",rev.clone(),"--",entry.clone()]) ?? return .None
+    if found.is_empty() { return .Some("") }
+    let source = output(".","git",["show","$rev:$entry"]) ?? return .None
     // Earlier benchmarks cannot run one system or report its fastest tenth.
     if !source.contains("p10_ns") { return .Some("") }
+    let _ = output(".","mkdir",["-p","$dir/src"]) ?? return .None
+    let archive = "$dir/source.tar"
+    let _ = output(".","git",["archive","--format=tar","-o",archive.clone(),rev.clone(),"--",
+        "LICENSE","engine","examples/consumer","platform/cocoa.blood","platform/device.blood",
+        "platform/window.blood","platform/scene.blood","platform/scene.metal"]) ?? return .None
+    let _ = output(".","tar",["-xf",archive.clone(),"-C","$dir/src"]) ?? return .None
+    std.sys.Fs.remove(archive) ?? return .None
+    let consumer = "$dir/src/examples/consumer"
     let _ = output("$dir/src","cp",["-R","LICENSE","engine","examples/consumer/kit/"]) ?? return .None
     let _ = output("$dir/src","mkdir",["-p","examples/consumer/kit/platform"]) ?? return .None
     let _ = output("$dir/src","cp",["platform/cocoa.blood","platform/device.blood","platform/window.blood",
@@ -39,12 +46,12 @@ priv fn stage_hot(rev:str,dir:str) -> Option<str> needs { std.sys.Process,std.sy
 }
 
 @derive(std.Json)
-priv struct HotMeasure { name:str, frames:u64, p10_ns:u64, allocations:u64 }
+priv struct HotMeasure { name:str, work:u64, frames:u64, p10_ns:u64, allocations:u64, bytes:u64 }
 
 @derive(std.Json)
 priv struct HotReply { ok:bool, rows:Vec<HotMeasure> }
 
-priv enum HotStart { Invalid, End, Pair, New }
+priv enum HotStart { Invalid, End, Pair, New, ChangedWork(u64,u64) }
 priv struct HotList { names:Vec<str> = [], base_ended:bool = false }
 
 /// Only a successful, empty array marks the end of the list. A failed
@@ -53,7 +60,7 @@ priv fn hot_reply(raw:Option<str>) -> Option<HotReply> {
     let reply = std.json.decode<HotReply>(raw ?? return .None) ?? return .None
     if !reply.ok || reply.rows.len() > 1 { return .None }
     for row in reply.rows {
-        if row.name.trim().is_empty() || row.frames != 240 || row.p10_ns == 0 { return .None }
+        if row.name.trim().is_empty() || row.work == 0 || row.frames != 240 || row.p10_ns == 0 { return .None }
     }
     .Some(move reply)
 }
@@ -72,7 +79,10 @@ priv fn hot_start(mut list:HotList,first:Option<HotReply>,second:Option<HotReply
     if new.rows.is_empty() { return if old.rows.is_empty() { .End } else { .Invalid } }
     let name = new.rows[0].name
     if list.names.contains(name) { return .Invalid }
-    if !old.rows.is_empty() && (list.base_ended || old.rows[0].name != name) { return .Invalid }
+    if !old.rows.is_empty() {
+        if list.base_ended || old.rows[0].name != name { return .Invalid }
+        if old.rows[0].work != new.rows[0].work { return .ChangedWork(old.rows[0].work,new.rows[0].work) }
+    }
     list.names.push(name.clone())
     list.base_ended = old.rows.is_empty()
     if list.base_ended { .New } else { .Pair }
@@ -88,10 +98,9 @@ priv fn hot_complete(base:u64,head:u64,ratios:u64) -> bool {
     base == PAIRS && head == PAIRS && ratios == PAIRS
 }
 
-priv fn hot_failure(dir:str,md:str,message:str) -> u8 needs { std.sys.Stdio,std.sys.Fs } {
+priv fn hot_failure(md:str,message:str) -> u8 needs { std.sys.Stdio,std.sys.Fs } {
     std.sys.Stdio.eprintln(message)
     std.sys.Fs.write_atomic("out/compare/report.md","$md\n**Incomplete.** $message\n") ?? return 3
-    std.sys.Fs.remove_tree(dir) ?? return 3
     1
 }
 
@@ -105,6 +114,12 @@ pub fn versus(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.St
     let new = output(".","git",["rev-parse","--verify","HEAD"]) ?? return 2
     std.sys.Fs.make_dir_all("out/compare") ?? return 3
     let dir = output(".","mktemp",["-d","out/compare/run-XXXXXX"]) ?? return 3
+    let status = hot_compare(dir,old,new,plant)
+    std.sys.Fs.remove_tree(dir) ?? return 3
+    status
+}
+
+priv fn hot_compare(dir:str,old:str,new:str,plant:str) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } {
     let md = "# Speed against the base revision\n\n`$old` to `$new`\n\n"
     // Do not let a previous successful report stand for an interrupted run.
     std.sys.Fs.write_atomic("out/compare/report.md","${md}**Incomplete.** No verdict yet.\n") ?? return 3
@@ -117,7 +132,7 @@ pub fn versus(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.St
         std.sys.Stdio.eprintln("Skipped. The base revision has no comparable benchmark")
         return 0
     }
-    md.push("| System | Result | New / old | Old p10 ns | New p10 ns | Allocations |\n| --- | --- | ---: | ---: | ---: | ---: |\n")
+    md.push("| System | Result | New / old | Old p10 ns | New p10 ns | Allocations | Allocated bytes |\n| --- | --- | ---: | ---: | ---: | ---: | ---: |\n")
     let failed = 0u64
     let unclear = 0u64
     let systems = HotList {}
@@ -126,16 +141,19 @@ pub fn versus(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.St
         let first = hot_sample(after,s,"")
         let start = hot_start(mut systems,hot_sample(before,s,""),first)
         if start is .Invalid {
-            return hot_failure(dir,md,"Missing, invalid or changed result at system $s")
+            return hot_failure(md,"Missing, invalid or changed result at system $s")
         }
         if start is .End { break }
         let head = first ?? return 1
         let sample = head.rows[0]
         let name = sample.name
+        if start is .ChangedWork(was,now) {
+            return hot_failure(md,"Different workload for $name at system $s: $was and $now")
+        }
         if start is .New {
-            md.push("| $name | new | | | ${sample.p10_ns} | ${sample.allocations} |\n")
+            md.push("| $name | new | | | ${sample.p10_ns} | ${sample.allocations} | ${sample.bytes} |\n")
             std.sys.Stdio.eprintln("$name is new")
-            if sample.allocations > 0 { failed += 1 }
+            if sample.allocations > 0 || sample.bytes > 0 { failed += 1 }
             continue
         }
         // One system at a time keeps both halves of a pair close together.
@@ -144,6 +162,8 @@ pub fn versus(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.St
         let ratios:Vec<f64> = []
         let was = 0u64
         let now = 0u64
+        let was_bytes = 0u64
+        let now_bytes = 0u64
         for i in 0..PAIRS {
             let p = Option<HotReply>.None
             let q = Option<HotReply>.None
@@ -157,19 +177,24 @@ pub fn versus(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.St
                 }
             }
             let base = hot_measure(p,name) ?? {
-                return hot_failure(dir,md,"Missing or invalid base result for $name in pair ${i+1}")
+                return hot_failure(md,"Missing or invalid base result for $name in pair ${i+1}")
             }
             let head_row = hot_measure(q,name) ?? {
-                return hot_failure(dir,md,"Missing or invalid new result for $name in pair ${i+1}")
+                return hot_failure(md,"Missing or invalid new result for $name in pair ${i+1}")
+            }
+            if base.work != sample.work || head_row.work != sample.work {
+                return hot_failure(md,"Different workload for $name in pair ${i+1}: ${base.work} and ${head_row.work}, expected ${sample.work}")
             }
             ratios.push(head_row.p10_ns.to_f64()/base.p10_ns.to_f64())
             x.push(base.p10_ns)
             y.push(head_row.p10_ns)
             was = std.num.max(was,base.allocations)
             now = std.num.max(now,head_row.allocations)
+            was_bytes = std.num.max(was_bytes,base.bytes)
+            now_bytes = std.num.max(now_bytes,head_row.bytes)
         }
         if !hot_complete(x.len(),y.len(),ratios.len()) {
-            return hot_failure(dir,md,"Incomplete samples for $name")
+            return hot_failure(md,"Incomplete samples for $name")
         }
         let speed = judge(mut ratios)
         x.sort()
@@ -177,16 +202,15 @@ pub fn versus(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.St
         let word = match speed { .Steady => "steady", .Faster => "faster", .Slower => "**slower**", .Unclear => "unclear" }
         if speed is .Slower { failed += 1 }
         if speed is .Unclear { unclear += 1 }
-        if now > was { word = "**allocates**"; failed += 1 }
+        if now > was || now_bytes > was_bytes { word = "**allocates**"; failed += 1 }
         let middle = std.f64.round((ratios[(PAIRS-1)/2]+ratios[PAIRS/2])*500.0)/1000.0
-        md.push("| $name | $word | $middle | ${x[PAIRS/2]} | ${y[PAIRS/2]} | $was → $now |\n")
-        std.sys.Stdio.eprintln("$name $word $middle x (${std.f64.round(ratios[0]*1000.0)/1000.0} to ${std.f64.round(ratios[ratios.len()-1]*1000.0)/1000.0}) · allocations $was to $now")
+        md.push("| $name | $word | $middle | ${x[PAIRS/2]} | ${y[PAIRS/2]} | $was → $now | $was_bytes → $now_bytes |\n")
+        std.sys.Stdio.eprintln("$name $word $middle x (${std.f64.round(ratios[0]*1000.0)/1000.0} to ${std.f64.round(ratios[ratios.len()-1]*1000.0)/1000.0}) · allocations $was to $now · allocated bytes $was_bytes to $now_bytes")
     }
-    if systems.names.is_empty() { return hot_failure(dir,md,"No results") }
+    if systems.names.is_empty() { return hot_failure(md,"No results") }
     md.push("\n$PAIRS alternating pairs on one machine. Slower means at least 10% in the middle and 5% in nearly every pair. Unclear results do not fail and make no claim.\n")
     std.sys.Fs.write_atomic("out/compare/report.md",md) ?? return 3
     std.sys.Stdio.eprintln("$failed slower or allocating · $unclear unclear · out/compare/report.md")
-    std.sys.Fs.remove_tree(dir) ?? return 3
     if failed == 0 { 0 } else { 1 }
 }
 
@@ -203,16 +227,16 @@ test "the speed verdict needs a large and repeated slowdown" {
 
 test "the speed comparison distinguishes a missing sample from an empty list" {
     assert hot_reply(.None) is .None
-    let sample = "{\"name\":\"Spheres\",\"p10_ns\":73,\"allocations\":0,\"frames\":240}"
+    let sample = "{\"name\":\"Spheres\",\"work\":400,\"p10_ns\":73,\"allocations\":0,\"bytes\":0,\"frames\":240}"
     for raw in ["", "{", "null", "{}", "{\"ok\":true}", "{\"ok\":true,\"rows\":{}}",
         "{\"ok\":false,\"rows\":[]}", "{\"ok\":false,\"rows\":[$sample]}",
         "{\"ok\":true,\"rows\":[$sample,$sample]}"] {
         assert hot_reply(.Some(raw.clone())) is .None
     }
-    for row in ["null", "{}", "{\"name\":\"\",\"p10_ns\":73,\"allocations\":0,\"frames\":240}",
-        "{\"name\":\"Spheres\",\"p10_ns\":0,\"allocations\":0,\"frames\":240}",
-        "{\"name\":\"Spheres\",\"p10_ns\":1,\"frames\":240}",
-        "{\"name\":\"Spheres\",\"p10_ns\":1,\"allocations\":-1,\"frames\":240}"] {
+    for row in ["null", "{}", "{\"name\":\"\",\"work\":400,\"p10_ns\":73,\"allocations\":0,\"bytes\":0,\"frames\":240}",
+        "{\"name\":\"Spheres\",\"work\":400,\"p10_ns\":0,\"allocations\":0,\"bytes\":0,\"frames\":240}",
+        "{\"name\":\"Spheres\",\"work\":400,\"p10_ns\":1,\"bytes\":0,\"frames\":240}",
+        "{\"name\":\"Spheres\",\"work\":400,\"p10_ns\":1,\"allocations\":-1,\"bytes\":0,\"frames\":240}"] {
         assert hot_reply(.Some("{\"ok\":true,\"rows\":[$row]}")) is .None
     }
     let empty = hot_reply(.Some("{\"ok\":true,\"rows\":[]}"))
@@ -222,7 +246,7 @@ test "the speed comparison distinguishes a missing sample from an empty list" {
     assert hot_start(mut list,.None,measured) is .Invalid
     assert hot_start(mut list,measured,.None) is .Invalid
     assert hot_start(mut list,.None,.None) is .Invalid
-    let other = hot_reply(.Some("{\"ok\":true,\"rows\":[{\"name\":\"Fog\",\"p10_ns\":1,\"allocations\":0,\"frames\":240}]}"))
+    let other = hot_reply(.Some("{\"ok\":true,\"rows\":[{\"name\":\"Fog\",\"work\":13824,\"p10_ns\":1,\"allocations\":0,\"bytes\":0,\"frames\":240}]}"))
     assert hot_start(mut list,measured,other) is .Invalid
     assert hot_start(mut list,measured,measured) is .Pair
     assert hot_start(mut list,empty,other) is .New
@@ -230,13 +254,13 @@ test "the speed comparison distinguishes a missing sample from an empty list" {
     assert hot_measure(empty,"Spheres") is .None && hot_measure(.None,"Spheres") is .None
     assert hot_measure(other,"Spheres") is .None
     let a = hot_measure(measured,"Spheres") ?? { assert false; return }
-    assert a.p10_ns == 73 && a.allocations == 0
+    assert a.p10_ns == 73 && a.allocations == 0 && a.bytes == 0
 }
 
 test "the speed comparison refuses a gap inside the base list" {
     let none = hot_reply(.Some(r#"{"ok":true,"rows":[]}"#))
-    let crate = hot_reply(.Some(r#"{"ok":true,"rows":[{"name":"Crates","p10_ns":70,"allocations":0,"frames":240}]}"#))
-    let animation = hot_reply(.Some(r#"{"ok":true,"rows":[{"name":"Animation","p10_ns":42,"allocations":0,"frames":240}]}"#))
+    let crate = hot_reply(.Some(r#"{"ok":true,"rows":[{"name":"Crates","work":100,"p10_ns":70,"allocations":0,"bytes":0,"frames":240}]}"#))
+    let animation = hot_reply(.Some(r#"{"ok":true,"rows":[{"name":"Animation","work":256,"p10_ns":42,"allocations":0,"bytes":0,"frames":240}]}"#))
     // Crates can be a new system only if the base list really ended.
     let list = HotList {}
     assert hot_start(mut list,none,crate) is .New
@@ -247,7 +271,7 @@ test "the speed comparison refuses a gap inside the base list" {
 }
 
 test "the speed comparison refuses a repeated system at the next index" {
-    let row = hot_reply(.Some(r#"{"ok":true,"rows":[{"name":"Spheres","p10_ns":70,"allocations":0,"frames":240}]}"#))
+    let row = hot_reply(.Some(r#"{"ok":true,"rows":[{"name":"Spheres","work":400,"p10_ns":70,"allocations":0,"bytes":0,"frames":240}]}"#))
     let list = HotList {}
     assert hot_start(mut list,row,row) is .Pair
     assert hot_start(mut list,row,row) is .Invalid
@@ -255,16 +279,31 @@ test "the speed comparison refuses a repeated system at the next index" {
     assert list.names.len() == 1
 }
 
-test "the speed comparison requires whole timing and allocation counts" {
-    let sample = r#"{"ok":true,"rows":[{"name":"Crates","p10_ns":73,"allocations":42,"frames":240}]}"#
+test "the speed comparison requires whole work, timing and allocation counters" {
+    let sample = r#"{"ok":true,"rows":[{"name":"Crates","work":100,"p10_ns":73,"allocations":42,"bytes":168,"frames":240}]}"#
     for n in ["null","true","\"1\"","1.5","-1","18446744073709551616"] {
+        assert hot_reply(.Some(sample.replace("100",n))) is .None
         assert hot_reply(.Some(sample.replace("73",n))) is .None
         assert hot_reply(.Some(sample.replace("42",n))) is .None
+        assert hot_reply(.Some(sample.replace("168",n))) is .None
     }
+    assert hot_reply(.Some(sample.replace("100","0"))) is .None
+    assert hot_reply(.Some(sample.replace("\"work\":100,",""))) is .None
+    assert hot_reply(.Some(sample.replace("\"bytes\":168,",""))) is .None
+}
+
+test "the speed comparison refuses changed workload before pairing" {
+    let raw = r#"{"ok":true,"rows":[{"name":"Spheres","work":400,"p10_ns":73,"allocations":0,"bytes":0,"frames":240}]}"#
+    let measured = hot_reply(.Some(raw.clone()))
+    let changed = hot_reply(.Some(raw.replace("400","600")))
+    let list = HotList {}
+    assert hot_start(mut list,measured,changed) is .ChangedWork(400,600)
+    assert list.names.is_empty()
+    assert hot_start(mut list,measured,measured) is .Pair
 }
 
 test "the speed comparison rejects short frame runs even with a positive fastest tenth" {
-    let sample = r#"{"ok":true,"rows":[{"name":"Crates","p10_ns":73,"allocations":0,"frames":240}]}"#
+    let sample = r#"{"ok":true,"rows":[{"name":"Crates","work":100,"p10_ns":73,"allocations":0,"bytes":0,"frames":240}]}"#
     assert hot_reply(.Some(sample.clone())) is .Some(_)
     for n in ["0","1","239","241","240.5","null"] {
         assert hot_reply(.Some(sample.replace("240",n))) is .None

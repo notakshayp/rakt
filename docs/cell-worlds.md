@@ -185,7 +185,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --release -k 'placed world'
 ```
 
 ```text
-ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0
+ok listed=0 picked=36 executed=36 passed=36 failed=0 skipped=0 refused=0
 ```
 
 ## One frame
@@ -217,10 +217,9 @@ at the adjacent representable value on each side.
    `Read` handle and exactly the requested slice of pack bytes. Pass an
    empty slice for a failed or cancelled job. Even a cancelled job must
    answer once. The owner never waits for a missing reply. A failed page
-   gets one retry at its original priority. Further failures are retried
-   after fresh requests, oldest failed ticket first. This prevents a
-   broken page from keeping a single reader busy while another player
-   has a healthy page waiting.
+   gets one retry at its original priority. Further failures join the
+   [deferred queue](#when-a-page-fails-twice). This keeps a permanently
+   broken page from taking every turn while fresh pages are waiting.
 2. Call `advance` with a strictly increasing positive tick, the players
    and the active layer mask. It validates all inputs before changing
    demand. A player's current cell ranks first. The cell reached using
@@ -254,7 +253,8 @@ If the available reads or slots cannot cover every current centre, pages
 that have waited longer go first. This includes the neighbouring pages
 needed for a crossing. A page keeps its place through one failed read.
 Leaving the group of current centres and their dependencies loses that
-place. With enough capacity the normal read order is unchanged. The
+place. With enough capacity the normal read order among healthy pages
+is unchanged. The
 `selected` and `owners` lists always keep their original priority order.
 
 The native tests give two players one reader. One player alternates
@@ -264,6 +264,84 @@ active on tick 3. With two-tick replies the first read is cancelled and
 returns late. Cell 3 is active on tick 5. The result holds in either
 player order. Another test checks that cell 3 and its crossing object
 appear together even when the object belongs to cell 2.
+
+### When a page fails twice
+
+A moving player can keep a reader busy indefinitely. With one reader,
+a second player whose page failed twice could be left waiting even
+after the data became readable again.
+
+Every eighth issued request gives a deferred page a turn. Requests
+8, 24, 40 and so on first consider the oldest eligible page needed for a
+player’s current cell, including objects crossing into it. If there is
+none, the oldest eligible page of any kind gets the turn. Requests 16,
+32, 48 and so on always take the oldest eligible page of any kind.
+Fresh requests still have priority on the other seven turns.
+Unused capacity goes immediately to the oldest retry. This counts requests across
+frames and within a batch, so missed ticks cannot skip a turn. The
+owner scans at most the 96 admitted pages to find a retry and adds no
+per-page storage. It skips the scheduled scan until there have been two
+failed replies in the world.
+
+A page must still be wanted and have no pending read to take a turn.
+Once issued, it goes behind older attempts even if its player leaves and
+the request is cancelled. This bounds how frequently the queue gets
+service. It cannot guarantee a delivery time or repair a damaged page.
+A worker that never replies can still exhaust a single-reader budget.
+
+For a fixed set of D continuously eligible deferred pages, every page
+gets a turn in at most 16 × D dispatches. With only centre pages or only
+optional pages the bound is 8 × D. Player movement can bring back older
+failures from outside the current set. In that case, a continuously
+eligible page can be overtaken on unrestricted turns at most once by
+each other page in the world. The conservative bound is 16 times the
+world’s cell count. These bounds count requests, not frames.
+
+In the [standalone consumer](../examples/consumer/cellcheck/retry.blood),
+a camp lamp in cell 3 needs a read. The first two replies fail. A flyer
+then alternates between cells 0 and 2. Both player orders must agree.
+Run this from the exported consumer with Blood 0.0.19.
+
+```sh
+blood run cellcheck.main --release -- --retry
+```
+
+| Linux CPU, one simulated reader | Read 1–2 | Read 3–7 | Read 8 | Read 9–16 | Camp first visible |
+| --- | --- | --- | --- | --- | --- |
+| Previous owner | 3, 3 | 0, 2, 0, 2, 0 | 2 | 0, 2, 0, 2, 0, 2, 0, 2 | Still waiting at tick 16 |
+| Bounded retries | 3, 3 | 0, 2, 0, 2, 0 | 3 | 0, 2, 0, 2, 0, 2, 0, 2 | Tick 9 |
+
+The entries are cell numbers. The [previous owner](https://github.com/notakshayp/rakt/blob/ab75144996bdb5b430288f245bd0ffd04244ba21/engine/partition.blood)
+is the only file replaced for the control, in the exported kit. That
+run exits 1 with `visible_at` set to zero. The fixed run exits 0 and prints
+
+```json
+{"served":[3,3,0,2,0,2,0,3,0,2,0,2,0,2,0,2],"visible_at":9,"failed":2,"flyer_reads":13}
+```
+
+The separate million-placement run below keeps its original digest,
+memory budget and allocation counts. Both checks use simulated reads.
+Physical disk and MacBook Air measurements remain open.
+
+### Recovering a crossing before optional scenery
+
+Run `blood run cellcheck.main --release -- --crossing` in the exported
+consumer. A player leaves cell 2 after two failed reads. The player now
+stands in cell 5 and predicts a return to cell 2. A tree in cell 4
+reaches across the boundary into cell 5. The tree’s page also fails twice.
+From tick 6 a flyer alternates between cells 0 and 1. A single simulated
+reader serves both players.
+
+| Linux CPU · Blood 0.0.19 | Request 8 | Request 16 | Current cell and tree visible | Predicted cell visible |
+| --- | --- | --- | --- | --- |
+| Oldest only · 31be369 | 2 | 4 | Tick 17 | Tick 9 |
+| Alternating priority | 4 | 2 | Tick 9 | Tick 17 |
+
+The baseline used the same game with only `engine/partition.blood`
+from 31be369. The shared benchmark checks all 17 requests and both
+visibility ticks. The focused test also fails the crossing again on
+request 8. The prediction still receives request 16 and the crossing
+recovers on request 24. Neither case changes the read or memory budget.
 
 ### Saving changes
 
@@ -389,5 +467,5 @@ blood run cellcheck.main --release -- --untimed
 ```
 
 ```json
-{"ok":true,"repeat":true,"restored":true,"journal_bytes":96,"directory_bytes":622152,"run":{"frames":4016,"stats":{"cells":6400,"placements":1000000,"pack_bytes":32000000,"reserved_bytes":2950880,"tick":4017,"resident":0,"peak_resident":28,"outstanding":0,"flight_bytes":0,"peak_flight":40096,"peak_reads":8,"peak_choices":20,"peak_owners":28,"read_bytes":41033728,"requested":8204,"accepted":8030,"cancelled":173,"late":173,"retired":8030,"corrupt":1,"denied":0,"edits":2},"walked":80,"flown":80,"checks":15532636,"visible":7933436,"crossings":23023,"links":2102,"layers":255,"returned":true,"withheld":8,"control_bytes":100024,"owner_heap_bytes":2880968,"owner_with_reader":2947432,"frame_allocations":0,"frame_bytes":0,"state":"d2a56338d1845eb726d2a40b93eed56d72425b00150156c74ee8fc356b596641","p50_ns":0,"p95_ns":0,"p99_ns":0,"worst_ns":0}}
+{"ok":true,"repeat":true,"restored":true,"journal_bytes":96,"directory_bytes":622152,"retry":{"served":[3,3,0,2,0,2,0,3,0,2,0,2,0,2,0,2],"visible_at":9,"failed":2,"flyer_reads":13},"run":{"frames":4016,"stats":{"cells":6400,"placements":1000000,"pack_bytes":32000000,"reserved_bytes":2950880,"tick":4017,"resident":0,"peak_resident":28,"outstanding":0,"flight_bytes":0,"peak_flight":40096,"peak_reads":8,"peak_choices":20,"peak_owners":28,"read_bytes":41033728,"requested":8204,"accepted":8030,"cancelled":173,"late":173,"retired":8030,"corrupt":1,"denied":0,"edits":2},"walked":80,"flown":80,"checks":15532636,"visible":7933436,"crossings":23023,"links":2102,"layers":255,"returned":true,"withheld":8,"control_bytes":100024,"owner_heap_bytes":2880968,"owner_with_reader":2947432,"frame_allocations":0,"frame_bytes":0,"state":"d2a56338d1845eb726d2a40b93eed56d72425b00150156c74ee8fc356b596641","p50_ns":0,"p95_ns":0,"p99_ns":0,"worst_ns":0}}
 ```

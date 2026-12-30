@@ -3,6 +3,7 @@ using namespace metal;
 
 struct Lens {
     float4 eye, side, up, forward, lens, water, settings, point, energy;
+    float4 skySunExposure, skyDirect, skyHorizon, skyZenith;
 };
 
 struct SurfaceVertex {
@@ -137,20 +138,40 @@ static float visibility(float3 world,float3 normal,constant Lens &l,depth2d<floa
     return amount;
 }
 
+// Match rakt.atmosphere.sky for a normalized world-space ray.
+static float3 atmosphericSky(constant Lens &c,float3 dir) {
+    const float3 dome = mix(c.skyHorizon.rgb,c.skyZenith.rgb,smoothstep(0.f,1.f,dir.y*1.5f));
+    const float cosine = dot(c.skySunExposure.xyz,dir);
+    const float glow = smoothstep(0.f,1.f,(cosine-0.87f)/0.13f);
+    const float disk = smoothstep(0.f,1.f,(cosine-0.99965f)/0.0002f);
+    return dome+c.skyDirect.rgb*(0.55f*glow*glow+18.f*disk);
+}
+
+static float3 sceneDisplay(float3 rgb,float exposure) {
+    // Match rakt.lighting.tonemap when a shared exposure is present.
+    if (exposure > 0.f) {
+        const float3 lit = max(rgb,0.f)*exposure;
+        return sqrt(lit/(1.f+lit));
+    }
+    return sqrt(saturate(rgb));
+}
+
 fragment float4 developScene(Screen v [[stage_in]], constant Lens &c [[buffer(0)]],
     constant Lens &light [[buffer(1)]],texture2d<float,access::read> material [[texture(0)]],
     depth2d<float,access::read> depth [[texture(1)]],texture2d<float,access::read> mirror [[texture(2)]],
     depth2d<float,access::read> shadow [[texture(3)]]) {
     const uint2 pixel = uint2(v.clip.xy);
     const float2 uv = v.clip.xy/float2(depth.get_width(),depth.get_height());
-    const float3 sky = mix(float3(0.12f,0.32f,0.55f),float3(0.92f,0.79f,0.55f),smoothstep(0.f,0.75f,uv.y));
     const float rz = depth.read(pixel);
     const float2 xy = (uv-0.5f)*float2(2.f*c.lens.z,-180.f)/c.side.w - c.lens.xy;
     const float3 ray = c.forward.xyz+c.side.xyz*xy.x+c.up.xyz*xy.y;
+    const float exposure = c.skySunExposure.w;
+    const float3 sky = exposure > 0.f ? atmosphericSky(c,normalize(ray)) :
+        mix(float3(0.12f,0.32f,0.55f),float3(0.92f,0.79f,0.55f),smoothstep(0.f,0.75f,uv.y));
     const float3 world = c.eye.xyz+ray*(c.forward.w/max(rz,1.e-6f));
     const float3 n = cross(dfdx(world),dfdy(world));
     const float3 normal = n*rsqrt(max(1.e-24f,dot(n,n)));
-    if (rz <= 0.f) return float4(sqrt(sky),1.f);
+    if (rz <= 0.f) return float4(sceneDisplay(sky,exposure),1.f);
     const float4 base = material.read(pixel);
     float3 rgb = base.rgb*visibility(world,normal,light,shadow);
     // Finite window and near-field clamp match rakt.lighting.incident.
@@ -171,8 +192,10 @@ fragment float4 developScene(Screen v [[stage_in]], constant Lens &c [[buffer(0)
         const float roughness = saturate(2.f*base.a-1.f);
         const float grazing = 1.f-abs(normalize(ray).y);
         const float weight = (0.38f+0.6f*grazing*grazing)*(1.f-roughness);
-        rgb = mix(rgb,reflection.a > 0.f ? reflection.rgb : sky,weight);
+        const float3 reflectedRay = float3(ray.x,-ray.y,ray.z);
+        const float3 reflectedSky = exposure > 0.f ? atmosphericSky(c,normalize(reflectedRay)) : sky;
+        rgb = mix(rgb,reflection.a > 0.f ? reflection.rgb : reflectedSky,weight);
         rgb = mix(rgb,sky,0.52f*smoothstep(0.83f,1.f,grazing));
     }
-    return float4(sqrt(saturate(rgb)),1.f);
+    return float4(sceneDisplay(rgb,exposure),1.f);
 }

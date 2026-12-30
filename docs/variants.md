@@ -59,6 +59,24 @@ Run `blood run prism.variant_catalog --release` in the [standalone export](metal
 
 Both warmup paths use `plan_catalog` to get the original source positions from the lookup that selected each key. The previous renderer repeated a linear search for each retained key after planning. On this fixture it compared 4,126,815 keys in those searches. The new path keeps the same 63 positions and removes those searches before dispatching the worker. This is CPU preparation for [#318](https://github.com/notakshayp/rakt/issues/318). Shader compilation and first-run frame intervals require a foreground device check.
 
+### Share identical shader sources
+
+The background worker prepares one library and pipeline state per byte-identical source. Each retained key still has its own slot and owns one reference to its state. The worker counts actual library creations, strict archive hits and pipeline builds. The original ordered keys, source bytes, archive identity and byte limits still apply.
+
+Run `blood run prism.variant_aliases --release` in the standalone export. The route gives two retained keys the same Prism material shader and gives a third that shader with one additional newline. The previous worker dispatched three library jobs. The current worker plan dispatches two, with the same selection slots `[1,2,3,1]` and archive identity. The shared suite reports this under **Variant source aliases**. This portable probe counts preparation jobs before the Metal calls. Actual compiler time and first-launch pacing remain device checks for [#318](https://github.com/notakshayp/rakt/issues/318).
+
+For device verification, build `Cache.app` as shown in [Two process comparison](#two-process-comparison), then run this single offscreen guard while no other scene is running.
+
+```sh
+printf '%s' guard > Cache.app/Contents/Resources/program-profile.txt
+codesign --force --sign - Cache.app
+codesign --verify --strict Cache.app
+open -n -W Cache.app
+jq '.aliases' prism-results/program-guard.json
+```
+
+The guard expects one library and one pipeline build from cold storage, followed by one library and one strict archive hit from warm storage. It compares captures through both slots, then verifies that the selected alias still draws the same image after cancelling preparation and after a later shader fails.
+
 ### Identity and limits
 
 The [portable format](../engine/program_archive.blood) fingerprints the indexed ABI revision, fixed attachments, Metal device registry ID, system version hash, compiler ID, build ID, fallback source and ordered material/pass keys with exact source digests. The system version hash comes from Foundation. A stale, truncated or damaged entry is rejected before giving its data to Metal. A strict state lookup uses `MTLPipelineOptionFailOnBinaryArchiveMiss`. An incompatible driver archive causes a recorded rejection and a background build. The game supplies trusted shader sources on both runs.

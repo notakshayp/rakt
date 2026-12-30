@@ -7,9 +7,11 @@ const SIDE:u64 = 2048
 const SIZES:[u64;3] = [512,256,128]
 const STARTS:[u64;3] = [0,4,20]
 const TILES:u64 = 148
+const CUBE_OPEN:f64 = 1.04
+const LAMP_NEAR:f64 = 0.03
 
 @derive(Copy)
-priv struct Tile { lamp:u64, face:u64, used:u64, ready:bool, dirty:bool, since:u64 }
+priv struct Tile { lamp:u64, face:u64, used:u64, ready:bool, dirty:bool, drawn:bool = false, since:u64 }
 @derive(Copy,std.Json)
 pub struct Work { pub wanted:u64 = 0, pub kept:u64 = 0, pub drawn:u64 = 0, pub waiting:u64 = 0, pub refused:u64 = 0, pub triangles:u64 = 0 }
 pub struct Atlas { far:Vec<f32>, tiles:Vec<Tile>, clock:u64 = 0, last:Vec<Lamp> = [], index:std.Map<(u64,u64),u64> }
@@ -36,7 +38,7 @@ priv fn basis(l:Lamp,face:u64) -> (rakt.spatial.Point,rakt.spatial.Point,rakt.sp
     let s = if face%2 == 0 { 1.0 } else { -1.0 }
     let z = if face < 2 { rakt.spatial.v(s,0.0,0.0) } else if face < 4 { rakt.spatial.v(0.0,s,0.0) } else { rakt.spatial.v(0.0,0.0,s) }
     let x = if face < 2 { rakt.spatial.v(0.0,0.0,1.0) } else if face < 4 { rakt.spatial.v(1.0,0.0,0.0) } else { rakt.spatial.v(0.0,1.0,0.0) }
-    (x,rakt.spatial.cross(z,x),z,1.04)
+    (x,rakt.spatial.cross(z,x),z,CUBE_OPEN)
 }
 priv fn face_of(l:Lamp,d:rakt.spatial.Point) -> u64 {
     if faces(l) == 1 { return 0 }
@@ -60,6 +62,37 @@ priv fn shows(e:Eye,c:rakt.spatial.Point,r:f64) -> bool {
 @derive(Copy)
 pub struct Moved { pub place:rakt.spatial.Point, pub radius:f64 }
 
+// The six bit positions follow basis(): +X, -X, +Y, -Y, +Z, -Z.
+// A sphere can cross a side plane when its centre lies within the radius
+// times the length of the plane normal. Include the cube-face overlap.
+priv fn face_pair(depth:f64,width:f64,radius:f64,pad:f64) -> u64 {
+    let front = depth+radius >= LAMP_NEAR && width <= CUBE_OPEN*depth+pad
+    let back = -depth+radius >= LAMP_NEAR && width <= -CUBE_OPEN*depth+pad
+    (if front { 1u64 } else { 0u64 }) | (if back { 2u64 } else { 0u64 })
+}
+
+priv fn changed_faces(l:Lamp,moved:[Moved]) -> u64 {
+    let mask = 0u64
+    for m in moved {
+        let d = rakt.spatial.minus(m.place,l.place)
+        // An unusable motion bound cannot prove any cached face unchanged.
+        if !finite(d) || !std.f64.is_finite(m.radius) || m.radius < 0.0 { return 63 }
+        let radius = m.radius+0.000001
+        let reach = l.reach+radius
+        if rakt.spatial.dot(d,d) > reach*reach { continue }
+        if faces(l) == 1 { return 1 }
+        let pad = radius*std.f64.sqrt(1.0+CUBE_OPEN*CUBE_OPEN)
+        let x = std.f64.abs(d.x)
+        let y = std.f64.abs(d.y)
+        let z = std.f64.abs(d.z)
+        mask |= face_pair(d.x,std.f64.max(y,z),radius,pad)
+        mask |= face_pair(d.y,std.f64.max(x,z),radius,pad)<<2
+        mask |= face_pair(d.z,std.f64.max(x,y),radius,pad)<<4
+        if mask == 63 { break }
+    }
+    mask
+}
+
 /// Give the most important lamps their tiles and draw at most `budget` of
 /// them. Lamps that wait for their first tile stay dark, so no light leaks.
 pub fn refresh(mut a:Atlas,e:Eye,lamps:[Lamp],moved:[Moved],triangles:[rakt.spatial.Point],budget:u64) -> Work {
@@ -69,9 +102,19 @@ pub fn refresh(mut a:Atlas,e:Eye,lamps:[Lamp],moved:[Moved],triangles:[rakt.spat
     for l in lamps {
         let same = false
         for o in a.last { if o.id == l.id { let d = rakt.spatial.minus(o.place,l.place); let t = rakt.spatial.minus(o.way,l.way); same = rakt.spatial.dot(d,d)+rakt.spatial.dot(t,t) == 0.0 && o.reach == l.reach && o.last == l.last } }
-        let near_by = false
-        for m in moved { let d = rakt.spatial.minus(m.place,l.place); let r = l.reach+m.radius; if rakt.spatial.dot(d,d) < r*r { near_by = true } }
-        if !same || near_by { for i in 0..TILES { if a.tiles[i].lamp == l.id && !a.tiles[i].dirty { a.tiles[i].dirty = true; a.tiles[i].since = a.clock } } }
+        let dirty = if same { changed_faces(l,moved) } else { 63u64 }
+        if dirty == 0 { continue }
+        for face in 0u64..6 {
+            if (dirty>>face.to_u8())&1 == 0 { continue }
+            let i = a.index.lookup((l.id,face)) ?? continue
+            // The old projection cannot be read using a new transform.
+            // Preserve queue age even if a caster already dirtied this tile.
+            if !same { a.tiles[i].ready = false }
+            if !a.tiles[i].dirty {
+                a.tiles[i].dirty = true
+                a.tiles[i].since = a.clock
+            }
+        }
     }
     a.last = lamps.to_vec()
     let order:Vec<(f64,u64,u64)> = []
@@ -116,14 +159,16 @@ pub fn refresh(mut a:Atlas,e:Eye,lamps:[Lamp],moved:[Moved],triangles:[rakt.spat
             a.index.insert((l.id,q.2),slot)
         }
         a.tiles[slot].used = a.clock
-        if a.tiles[slot].dirty || !a.tiles[slot].ready { ask.push((a.tiles[slot].ready,a.tiles[slot].since,q.0,slot)) } else { w.kept += 1 }
+        if a.tiles[slot].dirty || !a.tiles[slot].ready { ask.push((a.tiles[slot].drawn,a.tiles[slot].since,q.0,slot)) } else { w.kept += 1 }
     }
-    // New tiles first, then those that wait longest.
+    // Newly allocated tiles first, then those that wait longest. Moving
+    // an existing lamp must not let it jump this queue every frame.
     ask.sort()
     for k in 0..ask.len() {
         if k >= budget { w.waiting += 1; continue }
         let i = ask[k].3
         for l in lamps { if l.id == a.tiles[i].lamp { w.triangles += draw_tile(mut a,i,l,triangles); break } }
+        a.tiles[i].drawn = true
         a.tiles[i].ready = true
         a.tiles[i].dirty = false
         w.drawn += 1
@@ -142,13 +187,13 @@ priv fn draw_tile(mut a:Atlas,i:u64,l:Lamp,triangles:[rakt.spatial.Point]) -> u6
         let low = 1.0e30
         let deep = [0.0f64,0.0,0.0]
         for c in 0u64..3 { deep[c] = rakt.spatial.dot(p[c],z); low = std.f64.min(low,deep[c]) }
-        if std.f64.max(deep[0],std.f64.max(deep[1],deep[2])) < 0.03 || low > l.reach { continue }
+        if std.f64.max(deep[0],std.f64.max(deep[1],deep[2])) < LAMP_NEAR || low > l.reach { continue }
         // Cut off what lies behind the lamp.
         let poly:Vec<rakt.spatial.Point> = []
         for c in 0u64..3 {
             let b = (c+1)%3
-            if deep[c] >= 0.03 { poly.push(p[c]) }
-            if (deep[c] >= 0.03) != (deep[b] >= 0.03) { let s = (0.03-deep[c])/(deep[b]-deep[c]); poly.push(rakt.motion.plus(p[c],rakt.motion.scale(rakt.spatial.minus(p[b],p[c]),s))) }
+            if deep[c] >= LAMP_NEAR { poly.push(p[c]) }
+            if (deep[c] >= LAMP_NEAR) != (deep[b] >= LAMP_NEAR) { let s = (LAMP_NEAR-deep[c])/(deep[b]-deep[c]); poly.push(rakt.motion.plus(p[c],rakt.motion.scale(rakt.spatial.minus(p[b],p[c]),s))) }
         }
         if poly.len() < 3 { continue }
         let q:Vec<[f64;3]> = []
@@ -169,7 +214,7 @@ pub fn lit(a:Atlas,l:Lamp,p:rakt.spatial.Point,n:rakt.spatial.Point) -> f64 {
     let (ox,oy,side) = corner(i)
     let (x,y,z,open) = basis(l,f)
     let far = rakt.spatial.dot(d,z)
-    if far <= 0.03 { return 1.0 }
+    if far <= LAMP_NEAR { return 1.0 }
     let texel = far*open*2.0/side.to_f64()
     let long = std.f64.sqrt(rakt.spatial.dot(d,d))
     let c = std.f64.abs(rakt.spatial.dot(n,d))/long
@@ -183,8 +228,16 @@ pub fn lit(a:Atlas,l:Lamp,p:rakt.spatial.Point,n:rakt.spatial.Point) -> f64 {
 /// place, reach, way, cosines, power and shadow, and six tile numbers each. A
 /// tile that is not ready is -1.
 pub fn lamp_rows(lamps:[Lamp]) -> Vec<f64> {
+    lamp_rows_from(lamps,rakt.spatial.v(0.0,0.0,0.0))
+}
+
+/// The same lamps relative to the origin of the receiver positions.
+pub fn lamp_rows_from(lamps:[Lamp],origin:rakt.spatial.Point) -> Vec<f64> {
     let out:Vec<f64> = Vec.with_capacity(lamps.len()*16)
-    for l in lamps { for v in [l.place.x,l.place.y,l.place.z,l.reach,l.way.x,l.way.y,l.way.z,l.full,l.power.x,l.power.y,l.power.z,l.last,if l.shadow { 1.0 } else { 0.0 },if faces(l) == 1 { 1.0 } else { 6.0 },0.0,0.0] { out.push(v) } }
+    for l in lamps {
+        let place = rakt.spatial.minus(l.place,origin)
+        for v in [place.x,place.y,place.z,l.reach,l.way.x,l.way.y,l.way.z,l.full,l.power.x,l.power.y,l.power.z,l.last,if l.shadow { 1.0 } else { 0.0 },if faces(l) == 1 { 1.0 } else { 6.0 },0.0,0.0] { out.push(v) }
+    }
     out
 }
 pub fn lamp_tiles(a:Atlas,lamps:[Lamp]) -> Vec<f64> {

@@ -1,0 +1,70 @@
+namespace prism
+
+priv const REPEAT_FRAMES:u64 = 5500
+
+priv struct RepeatTake {
+    frames:Vec<rakt.acoustics.Stereo>
+    events:Vec<rakt.acoustics.Event>
+    meters:rakt.acoustics.Metrics
+    allocations:u64
+}
+
+priv fn repeat_take(pcm:[u8],exclusive:bool,reverse:bool,steps:[u64]) -> Option<RepeatTake> {
+    let m = rakt.acoustics.open(8,REPEAT_FRAMES,1) ?? return .None
+    let order:[u64;5] = if reverse { [2,1,3,4,5] } else { [1,2,3,4,5] }
+    let starts:[u64;5] = [0,0,0,896,1792]
+    let priorities:[u64;5] = [1,4,2,3,5]
+    for id in order {
+        let cue = rakt.acoustics.Cue {id:id,at:starts[id-1],frames:REPEAT_FRAMES,priority:priorities[id-1],gain:0.22,source:.{position:.{}}}
+        let key = if id == 3 { 8u64 } else { 7u64 }
+        let queued = if exclusive { rakt.acoustics.queue_exclusive(mut m,cue,key) } else { rakt.acoustics.queue(mut m,cue) }
+        if !queued || !rakt.acoustics.feed(mut m,id,0,pcm) { return .None }
+    }
+    let ear = rakt.acoustics.Listener {motion:.{position:.{}}}
+    let frames = Vec.with_capacity<rakt.acoustics.Stereo>(REPEAT_FRAMES)
+    let block = Vec.with_capacity<rakt.acoustics.Stereo>(4096)
+    let before = std.perf.heap_allocs()
+    for n in steps {
+        if !rakt.acoustics.render_into(mut m,.{},ear,n,mut block) { return .None }
+        for f in block { frames.push(f) }
+    }
+    let allocations = std.perf.heap_allocs()-before
+    .Some(.{frames:move frames,events:rakt.acoustics.events(mut m),meters:rakt.acoustics.metrics(m),allocations:allocations})
+}
+
+pub fn mixer_repeat() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } {
+    provide { std.sys.SystemEnv,std.sys.SystemFs,std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 1 && args.len() != 3 { return 2 }
+        if args.len() == 3 && (args[1] == args[2] ||
+           (std.sys.Fs.exists(args[1]) ?? return 3) || (std.sys.Fs.exists(args[2]) ?? return 3)) { return 2 }
+        let raw = std.sys.Fs.read_regular_bounded(args[0],140044) ?? return 1
+        let info = rakt.assets.wav(raw.view_of()) ?? return 1
+        if info.offset != 44 || info.frames != 70000 || info.rate != 24000 { return 1 }
+        let pcm = raw.view_of()[16044..16044+2*REPEAT_FRAMES]
+        let plain = repeat_take(pcm,false,false,[4096,1404]) ?? return 1
+        let capped = repeat_take(pcm,true,false,[4096,1404]) ?? return 1
+        let split = repeat_take(pcm,true,true,[895,1,800,1792,2012]) ?? return 1
+        let dry = rakt.acoustics.stereo_wav(plain.frames.view_of()) ?? return 1
+        let limited = rakt.acoustics.stereo_wav(capped.frames.view_of()) ?? return 1
+        let reordered = rakt.acoustics.stereo_wav(split.frames.view_of()) ?? return 1
+        let receipts = std.json.encode(capped.events)
+        let expected = r#"[{"id":2,"sample":0,"kind":1},{"id":3,"sample":0,"kind":1},{"id":1,"sample":0,"kind":4},{"id":4,"sample":896,"kind":4},{"id":2,"sample":1792,"kind":3},{"id":5,"sample":1792,"kind":1}]"#
+        let same = limited.view_of() == reordered.view_of() && receipts == std.json.encode(split.events)
+        let different_pcm = dry.view_of() != limited.view_of()
+        let allocations = plain.allocations+capped.allocations+split.allocations
+        let underruns = plain.meters.underruns+capped.meters.underruns+split.meters.underruns
+        let clipped = plain.meters.clipped+capped.meters.clipped+split.meters.clipped
+        let dropped = plain.meters.dropped_events+capped.meters.dropped_events+split.meters.dropped_events
+        let ok = receipts == expected && same && different_pcm && plain.meters.starts == 5 && capped.meters.starts == 3 &&
+            capped.meters.rejected == 2 && capped.meters.steals == 1 && allocations == 0 && underruns == 0 && clipped == 0 && dropped == 0
+        if ok && args.len() == 3 {
+            std.sys.Fs.write_atomic(args[1],dry) ?? return 3
+            std.sys.Fs.write_atomic(args[2],limited) ?? return 3
+        }
+        let before_hash = std.enc.hex_32(std.hash.blake3(dry.view_of()))
+        let after_hash = std.enc.hex_32(std.hash.blake3(limited.view_of()))
+        std.sys.Stdio.write_out("{\"ok\":$ok,\"frames\":$REPEAT_FRAMES,\"uncapped_starts\":${plain.meters.starts},\"exclusive_starts\":${capped.meters.starts},\"rejected\":${capped.meters.rejected},\"steals\":${capped.meters.steals},\"events\":$receipts,\"split_matches\":$same,\"allocations\":$allocations,\"underruns\":$underruns,\"clipped\":$clipped,\"dropped\":$dropped,\"uncapped_blake3\":\"$before_hash\",\"exclusive_blake3\":\"$after_hash\"}\n") ?? return 3
+        if ok { 0 } else { 1 }
+    }
+}

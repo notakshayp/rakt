@@ -30,7 +30,7 @@ blood run ferrycheck.main --release
 
 Read the four `routes` in the JSON result. For each machine model the first route runs uninterrupted and the second starts a fresh world halfway through. The five observations in `beats`, including the clerk's caption text, must match across all four routes. The [shared suite](benchmarks.md) also checks the times and transitions against an independent schedule.
 
-[Street setup](../examples/consumer/ferrycheck/street.blood) uses public editor commands to author two prefabs and place a service door and lamp. It reopens the editor log and builds a runtime world. Each input must be within one metre of its target. The test supplies positions directly. Movement between them, weather, sound, spoken dialogue, settings and rendering are still to come.
+[Street setup](../examples/consumer/ferrycheck/street.blood) uses public editor commands to author two prefabs and place a service door and lamp. It reopens the editor log and builds a runtime world. Each input must be within one metre of its target. The test supplies positions directly. Movement between them, weather, live sound, spoken dialogue, settings and live rendering are still to come. The [service room](service-room.md) has pictures and a short clip with music.
 
 [Checkpoint code](../examples/consumer/ferrycheck/checkpoint.blood) uses a memory filesystem with the engine's [save slots](saves.md). It stores the key and the two object values, then resolves their stable IDs in a new world. It rejects a stale write, missing object, prematurely lit lamp and different game content. The three rejected restores must leave the destination unchanged. This is a single checkpoint with no physical disk or process restart test.
 
