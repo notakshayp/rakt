@@ -61,6 +61,15 @@ cmp prism-results/graph/cpu.png prism-results/graph/vulkan.png
 
 The CPU-only entry writes `prism-results/graph/morning.png`. The standalone checker reports its device, feature flags, group and pass IDs, payloads, times and mismatches. It always requests the Khronos validation layer. The environment variable also requests checks for missing memory barriers. The suite sets it and scans both output streams for validation complaints. The [Dusk instructions](render-graph.md#reproduce) reproduce the separate source export.
 
+The [native software Vulkan runs](https://github.com/notakshayp/rakt/actions/runs/52767029309) rendered ten frames and matched all 4,896,000 pixels per comparison with both settings on each tested layer. The diagnostic verdict changed on Khronos 1.4.341 because that layer warns about the old variable.
+
+| Ubuntu and Khronos validation | Old setting | New setting |
+| --- | --- | --- |
+| 24.04 and 1.3.275 | Clean | Clean |
+| 26.04 and 1.4.341 | Deprecation warning | Clean |
+
+The layer's information receipt confirmed synchronization validation under the new setting on both versions. The benchmark continues to reject validation complaints. [Issue #209](https://github.com/notakshayp/rakt/issues/209)
+
 ### Record the flight
 
 The longer command checks all four pictures at every 720p frame. It saves the fused Vulkan image only after all comparisons agree. For a short interval, supply a first index and an exclusive end, for example `./graph-check film 144 145`. The full route writes `prism-results/graph/film-0-288.json` with one record per frame. FFmpeg is only needed to encode the silent recording.
