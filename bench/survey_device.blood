@@ -158,6 +158,43 @@ priv fn device_gameplay_match(points:std.json.Value,frames:u64,row:std.json.Valu
         rakt.host.string(row,"gameplay") == std.enc.hex_32(digest.finish())
 }
 
+priv fn device_projection_value(point:std.json.Value,key:str,expected:f64) -> bool {
+    let value = obj(point,key).as_f64() ?? return false
+    std.f64.abs(value-expected) <= 0.000001
+}
+
+/// Reproject the fixed Prism crystal from the archived 720p camera at each attempt.
+/// These projection coordinates apply to clipped, offscreen and occluded points.
+priv fn device_landmarks_match(points:std.json.Value,frames:u64) -> bool {
+    if points.len() != frames { return false }
+    let previous_x = 0.0
+    let previous_y = 0.0
+    for i in 0..frames {
+        let point = points.at(i) ?? return false
+        let texture = point.get("texture_first") ?? return false
+        if obj(point,"object").as_u64() != .Some(4) || obj(point,"tier").as_u64() != .Some(0) ||
+           !texture.is_null() || obj(point,"motion_valid").as_bool() != .Some(i != 0) { return false }
+        let camera = std.json.decode<rakt.spatial.Camera>(obj(point,"pose").encode()) ?? return false
+        let projection = rakt.spatial.projection(camera,1280,720)
+        if camera.focal_px != 255.0 || !rakt.spatial.projection_valid(projection) { return false }
+        let center = rakt.spatial.projected_space(projection,rakt.spatial.v(0.0,2.75,0.0))
+        if !(center.z > 0.0) { return false }
+        let focal = camera.focal_px*rakt.spatial.pixel_scale(projection)
+        let scale = focal/center.z
+        let x = center.x*scale
+        let y = center.y*scale
+        let dx = if i == 0 { 0.0 } else { x-previous_x }
+        let dy = if i == 0 { 0.0 } else { y-previous_y }
+        if !device_projection_value(point,"depth_m",center.z) ||
+           !device_projection_value(point,"projected_px",2.36*focal/center.z) ||
+           !device_projection_value(point,"motion_x",dx) ||
+           !device_projection_value(point,"motion_y",dy) { return false }
+        previous_x = x
+        previous_y = y
+    }
+    true
+}
+
 priv fn device_saved_pass_match(raw:std.json.Value,row:std.json.Value) -> bool {
     let order = obj(row,"order").as_u64() ?? return false
     let queued = obj(row,"queued").as_bool() ?? return false
@@ -166,7 +203,9 @@ priv fn device_saved_pass_match(raw:std.json.Value,row:std.json.Value) -> bool {
        obj(raw,"queued").as_bool() != .Some(queued) ||
        obj(raw,"cache").as_str() != .Some(cache) { return false }
     let summary = obj(row,"result")
-    device_gameplay_match(obj(raw,"landmarks"),num(summary,"frames"),row) &&
+    let points = obj(raw,"landmarks")
+    let frames = num(summary,"frames")
+    device_gameplay_match(points,frames,row) && device_landmarks_match(points,frames) &&
         device_attempts_match(raw,summary)
 }
 
@@ -452,6 +491,15 @@ test "sustained profile ties its summary to recorded frame attempts" {
     assert !device_attempts_match(parse("{\"observations\":$before,\"display\":[],\"begin_us\":100,\"peak_rss_bytes\":1024}"),parse(summary))
 }
 
+priv fn saved_landmark(i:u64,hit:bool) -> str {
+    // A fixed-depth lateral camera sweep, including offscreen projections.
+    let x = (i%600).to_f64()*0.02
+    let camera = rakt.spatial.Camera {eye:.{x:x,y:2.75,z:-12.0},focal_px:255.0}
+    let prev = if i == 0 { x } else { ((i-1)%600).to_f64()*0.02 }
+    let motion = if i == 0 { "0.0" } else { std.json.encode(-x*85.0-(-prev*85.0)) }
+    "{\"pose\":${std.json.encode(camera)},\"object\":4,\"depth_m\":12.0,\"projected_px\":200.6,\"tier\":0,\"texture_first\":null,\"motion_x\":$motion,\"motion_y\":0.0,\"motion_valid\":${i != 0},\"collision\":$hit}"
+}
+
 priv fn saved_gameplay_fixture() -> Option<(Vec<str>,u64,str)> {
     // Match the crystal and ray of the standalone Prism trial.
     let world = rakt.physics.World {}
@@ -467,7 +515,7 @@ priv fn saved_gameplay_fixture() -> Option<(Vec<str>,u64,str)> {
             if hit { count += 1 }
             digest.update(if hit { "1" } else { "0" })
         }
-        landmarks.push("{\"collision\":$hit}")
+        landmarks.push(saved_landmark(i,hit))
     }
     .Some((move landmarks,count,std.enc.hex_32(digest.finish())))
 }
@@ -521,6 +569,15 @@ test "sustained profile refuses a skipped tick at the lap boundary" {
     assert saved_tick_fixture(landmarks,count,gameplay,0,1) == .Some(false)
 }
 
+test "sustained profile accepts a near-clipped projection" {
+    let camera = rakt.spatial.Camera {eye:.{x:0.0,y:2.75,z:-0.04},focal_px:255.0}
+    let pose = std.json.encode(camera)
+    let point = "{\"pose\":$pose,\"object\":4,\"depth_m\":0.04,\"projected_px\":60180.0,\"tier\":0,\"texture_first\":null,\"motion_x\":0.0,\"motion_y\":0.0,\"motion_valid\":false}"
+    assert device_landmarks_match(parse("[$point]"),1)
+    let wrong = point.replace("\"object\":4","\"object\":5")
+    assert !device_landmarks_match(parse("[$wrong]"),1)
+}
+
 test "sustained profile requires archived passes and parity PNGs to match the capture" {
     provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.SystemStdio } {
         std.sys.Fs.make_dir_all("out") ?? { assert false; return }
@@ -536,8 +593,8 @@ test "sustained profile requires archived passes and parity PNGs to match the ca
                 let time = 1000+i*16667
                 attempts.push(.{stamp:.{frame:i+1,tick:i,input_us:.Some(time-500),presented_us:.Some(time),cut:i == 0},
                     focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
-                let point = landmarks[i%600]
-                collision.push(if pass == 5 && i == 602 { point.replace("}",",\"depth_m\":17.5}") } else { point.clone() })
+                let pose = if i > 0 && i%600 == 0 { 600u64 } else { i%600 }
+                collision.push(landmarks[pose].clone())
             }
             let trial = rakt.trials.analyze(attempts.view_of(),100,.Some(1024)) ?? { assert false; return }
             let queued = pass == 2 || pass == 3 || pass == 5
@@ -593,7 +650,7 @@ test "sustained profile requires archived passes and parity PNGs to match the ca
         let restored_pass_accepted = device_attempts_path(dir,obj(profile,"runs"))
         std.sys.Stdio.eprintln("{\"linked_pass_accepted\":$linked_pass_accepted,\"restored_pass_accepted\":$restored_pass_accepted,\"largest_fixture_pass_bytes\":${authored.len()}}")
         assert !linked_pass_accepted && restored_pass_accepted
-        let changed = authored.replace("\"depth_m\":17.5","\"depth_m\":18.5")
+        let changed = authored.replace("\"depth_m\":12.0","\"depth_m\":18.5")
         assert changed != authored
         std.sys.Fs.write_atomic(pass,changed) ?? { assert false; return }
         let changed_pass = device_attempts_path(dir,obj(profile,"runs"))
@@ -601,6 +658,23 @@ test "sustained profile requires archived passes and parity PNGs to match the ca
         let incomplete = parse(profile.encode().replace("\"pass_digest\":","\"unused_digest\":"))
         let missing_receipt = device_attempts_path(dir,obj(incomplete,"runs"))
         assert "$good,$changed_pass,$missing_receipt" == "true,false,false"
+        let original_digest = std.enc.hex_32(std.hash.blake3(authored))
+        assert original_profile.contains(original_digest)
+        let changed_digest = std.enc.hex_32(std.hash.blake3(changed))
+        let wrong_depth = parse(original_profile.replace(original_digest,changed_digest))
+        std.sys.Fs.write_atomic(pass,changed) ?? { assert false; return }
+        let depth_accepted = device_attempts_path(dir,obj(wrong_depth,"runs"))
+        let changed_motion = authored.replace("\"motion_x\":0.0,\"motion_y\":0.0,\"motion_valid\":false",
+            "\"motion_x\":1.0,\"motion_y\":0.0,\"motion_valid\":false")
+        assert changed_motion != authored
+        let motion_digest = std.enc.hex_32(std.hash.blake3(changed_motion))
+        let wrong_motion = parse(original_profile.replace(original_digest,motion_digest))
+        std.sys.Fs.write_atomic(pass,changed_motion) ?? { assert false; return }
+        let motion_accepted = device_attempts_path(dir,obj(wrong_motion,"runs"))
+        std.sys.Fs.write_atomic(pass,authored) ?? { assert false; return }
+        let restored = device_attempts_path(dir,obj(profile,"runs"))
+        std.sys.Stdio.eprintln("{\"intact\":$good,\"redigested_depth_accepted\":$depth_accepted,\"redigested_motion_accepted\":$motion_accepted,\"restored\":$restored}")
+        assert good && !depth_accepted && !motion_accepted && restored
         let first = "$dir/pose-0.png"
         let captured = std.sys.Fs.read_regular_bounded_nofollow(first,SURVEY_PNG_LIMIT) ?? { assert false; return }
         std.sys.Fs.remove(first) ?? { assert false; return }
