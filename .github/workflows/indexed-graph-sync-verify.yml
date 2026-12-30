@@ -1,0 +1,93 @@
+name: Verify indexed Vulkan synchronization validation
+on:
+  push:
+    branches: [verify/indexed-graph-sync-209]
+permissions:
+  contents: read
+jobs:
+  graph:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: '24.04'
+            validation: '1.3.275.0-1'
+          - distro: '26.04'
+            validation: '1.4.341.0-1'
+    container: ubuntu:${{ matrix.distro }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install pinned validation layer and software Vulkan
+        env:
+          RAKT_VALIDATION: ${{ matrix.validation }}
+        run: |
+          apt-get update -q
+          apt-get install --no-install-recommends -y -q ca-certificates curl git python3 build-essential libvulkan-dev libx11-dev glslang-tools mesa-vulkan-drivers "vulkan-validationlayers=$RAKT_VALIDATION"
+          dpkg-query -W vulkan-validationlayers mesa-vulkan-drivers
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify and unpack Blood 0.0.19
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz -o blood.tar.gz
+          echo '1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  blood.tar.gz' | sha256sum -c -
+          mkdir toolchain
+          tar xzf blood.tar.gz -C toolchain
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+      - name: Compare the same ten rendered frames under both settings
+        env:
+          RAKT_VALIDATION: ${{ matrix.validation }}
+        run: |
+          set -euo pipefail
+          blood --version
+          git show -s --format='%H %T %P'
+          stage=$(mktemp -d)
+          git archive HEAD examples/consumer | tar -xf - -C "$stage"
+          game="$stage/examples/consumer"
+          git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$game/kit"
+          cd "$game"
+          export VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -f "$VK_DRIVER_FILES"
+          env -u VK_LAYER_ENABLES -u VK_LAYER_VALIDATE_SYNC blood build graphcheck.main --release -o graph-check
+          env -u VK_LAYER_VALIDATE_SYNC VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT ./graph-check > old.out 2> old.err
+          cp prism-results/graph/vulkan.png old.png
+          env -u VK_LAYER_ENABLES VK_LAYER_VALIDATE_SYNC=1 ./graph-check > new.out 2> new.err
+          cmp old.png prism-results/graph/vulkan.png
+          cmp prism-results/graph/cpu.png prism-results/graph/vulkan.png
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          tokens = ("Validation Error", "Validation Warning", "Validation Performance Warning", "VUID-", "UNASSIGNED-", "[ERROR |", "[WARNING |", "ERROR:")
+          version = os.environ["RAKT_VALIDATION"]
+          for mode in ("old", "new"):
+              out = Path(f"{mode}.out").read_text()
+              err = Path(f"{mode}.err").read_text()
+              rows = [json.loads(line) for line in out.splitlines() if line.startswith('{"ok"')]
+              assert len(rows) == 1, (mode, out, err)
+              r = rows[0]
+              assert r["ok"] and r["validation"] and r["software"] and r["frames"] == 10 and r["pixels"] == 4896000 and r["wrong"] == 0 and r["control_pixels"] == 1296, (mode, r)
+              diagnostics = [line for line in (out + "\n" + err).splitlines() if any(token in line for token in tokens)]
+              clean = not diagnostics
+              print(f"layer={version} setting={mode} device={r['device']} frames={r['frames']} pixels={r['pixels']} wrong={r['wrong']} clean={str(clean).lower()}")
+              for diagnostic in diagnostics:
+                  print(diagnostic)
+              if version.startswith("1.4") and mode == "old":
+                  assert not clean and "VK_LAYER_ENABLES" in (out + err) and "deprecated" in (out + err).lower()
+              else:
+                  assert clean
+          PY
+          echo "RAKT_GRAPH_STAGE=$game" >> "$GITHUB_ENV"
+          echo "VK_DRIVER_FILES=$VK_DRIVER_FILES" >> "$GITHUB_ENV"
+      - name: Verify the layer reports synchronization validation enabled
+        run: |
+          set -euo pipefail
+          cd "$RAKT_GRAPH_STAGE"
+          settings=$(mktemp -d)
+          printf '%s\n' 'khronos_validation.report_flags = info,error,warn' > "$settings/vk_layer_settings.txt"
+          env -u VK_LAYER_ENABLES VK_LAYER_SETTINGS_PATH="$settings/vk_layer_settings.txt" VK_LAYER_VALIDATE_SYNC=1 ./graph-check film 0 1 > sync.out 2>&1
+          grep -A4 'Current Enables:' sync.out | grep 'SYNCHRONIZATION_VALIDATION'
