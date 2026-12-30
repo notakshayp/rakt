@@ -64,6 +64,41 @@ Every screen here is laid out again each frame. Keep a `Screen` while its text s
 
 During development, 18,037 texts in the three scripts matched HarfBuzz glyph for glyph and place for place, with the full Noto Sans fonts. 24,000 mixed orderings matched an independent implementation of Unicode's direction rules. The engine's own tests keep a few HarfBuzz results.
 
+### Large text in a narrow menu
+
+In the exported SDK, run the original Prism opening menu at 400% with
+Blood 0.0.19.
+
+```sh
+blood run prism.menu_zoom --release -- --captures
+```
+
+For a baseline, export [main 5a28b80](https://github.com/notakshayp/rakt/commit/5a28b80f07fb5541505f029fbacb81adb2afc4e7)
+and copy only the new `prism/menu_zoom.blood` into that export. The
+probe uses the game's catalog and fonts to lay out both menus, moves focus
+from New game to Settings, and samples the CPU-drawn Settings button.
+The hit test must return that button and the menu must open Settings.
+
+At 200 × 240, the text area is 72 pixels wide. The menu uses a 72-pixel
+heading in that viewport and keeps the 64-pixel text scale for each button.
+At 320 × 240, a 96-pixel heading fits and the button size stays at
+64 pixels. The shared menu check verifies both sizes.
+
+| Native Linux x86-64 check | Baseline | Revised |
+| --- | --- | --- |
+| Menu at 200 × 240 | Composition refused, no frame | Focus and pointer selected Settings (3). Confirm opened Settings. Zero lost glyphs. |
+| Menu at 320 × 240 | Focus and pointer selected Settings (3) | Same receipt and byte-identical CPU PNG. |
+| Exit status of the two-width probe | 1 | 0 |
+
+The optional PNGs capture the focused Settings button at each width in
+`prism-results/menu`. The 200 × 240 image shows the scrolled upper part of
+the button because its 400% label wraps beyond the viewport height.
+
+![CPU frame of the top of the focused Settings button at 400%](evidence/menu-zoom-200.png)
+
+The measurements use the native CPU path. Host input, physical devices and
+complete label readability at 400% remain open. [Issue #46](https://github.com/notakshayp/rakt/issues/46)
+
 ### Text field capacity
 
 Run from the repository root with Blood 0.0.19.
