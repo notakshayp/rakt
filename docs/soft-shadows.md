@@ -4,7 +4,7 @@
 
 `rakt.panels.lit` gives the light from a [rectangle, disc or ball](panels.md), less what stands in its way. A shadow is sharp where the blocker touches the floor and grows softer behind it. This is a CPU module for stills and baking, not for a live frame.
 
-Each row shows the same light as a point with one ray, with 16 rays, with 256 rays, and from a sum that shares no code with the engine.
+Each row shows one light with the hard shadow of one ray, with 16 rays, with 256 rays, and from a sum that shares no code with the engine.
 
 ![A rectangle beside a plinth, a bar and a ball](evidence/soft-shadows-rectangle.png)
 ![A disc above the same room](evidence/soft-shadows-disc.png)
@@ -26,22 +26,22 @@ let e = rakt.panels.lit(light,trees,place,normal,16,pixel) ?? return .None
 
 `None` means what it means for `incoming`, or that the number of rays is not 1 to 1,024.
 
-**Rays.** Take 16 for speed and 256 for a still picture. One ray goes to the middle of the light and gives the hard shadow of a point.
+**Rays.** Take 16 for speed and 256 for a still picture. One ray goes to the middle of the light, or of its part above the horizon, and gives a hard shadow.
 
-**Turn.** The same turn gives the same answer. One turn for a whole picture shows bands in the soft edge. Another turn for each pixel shows grain instead. The mean of calls with different turns comes closer to the truth, but only with 16 rays or more in each call. With a few rays it stays off.
+**Turn.** The same turn gives the same answer. One turn for a whole picture shows bands in the soft edge. Another turn for each pixel shows grain instead. The mean of calls with different turns comes closer to the truth if each call has 16 rays or more and the light is not very near.
 
 **Many lights.** `lit` does not spare rays by itself. The caller may ask for one ray where `rakt.panels.far` says that a light may count as a point. The soft edge is lost there. A light that gives nothing costs no ray.
 
 ## How it works
 
 1. `incoming` gives the light as if nothing were in the way.
-2. `spot` spreads points evenly over the light, in the pattern of Hammersley (Wong, Luk and Heng, *Sampling with Hammersley and Halton points*, 1997). The turn shifts all of them. For a disc a square is laid over it without a seam (Shirley and Chiu, *A low distortion map between disk and square*, 1997). For a ball the points are even over the round outline that the place sees. Of a rectangle only a box around the part above the horizon gets points.
+2. `spot` spreads points evenly over the light, in the pattern of Hammersley (Wong, Luk and Heng, *Sampling with Hammersley and Halton points*, 1997). The turn shifts all of them. For a disc a square is laid over it without a seam (Shirley and Chiu, *A low distortion map between disk and square*, 1997). For a ball the points are even over the round outline that the place sees. Where the horizon cuts the light, only the part above it gets points: a box around it on a rectangle, lines from the horizon to the rim on a disc or a ball.
 3. Each point counts by the light it sends: both angles, the squared distance and its part of the surface.
 4. One ray goes to each point. The result is the light of step 1 times the open part of all counts (Heitz, Hill and McGuire, *Combining analytic direct illumination and stochastic shadows*, 2018).
 
 So a place that sees all of the light gets `incoming` to the last bit, and one that sees nothing gets exactly 0. Only the soft edge has an error. Counting each open ray alike looks as smooth but is wrong with any number of rays: by 11% on average where the horizon cuts the light.
 
-When only a sliver of the light between the points is above the horizon, one ray decides for it.
+When all points of a rectangle miss the sliver above the horizon, one ray decides for it.
 
 ## Check it
 
@@ -72,7 +72,7 @@ The error is the difference from the sum, in percent of the unshadowed light at 
 | 10% to 90% width of six soft edges, against closed forms | 5% | 0.3% |
 | Middle of the edge, of its whole width | 2% | 0.7% |
 | Share of the light at 20 places, against closed forms, in points of 100 | 1.5 | 1.0 |
-| Mean of 1,024 turns of 16 rays very near a light, in points of 100 | 0.5 | 0.1 |
+| Mean of 1,024 turns of 16 rays, 0.5 m from a light of 2 × 1 m, in points of 100 | 0.5 | 0.1 |
 | Places in full light or full shadow that differ from `incoming` or 0, of 12,384 | 0 | 0 |
 
 Each check has a mistake planted beside it that must fail: 4 rays, one ray, equal counts, rays that start on the surface, a sheet that did not move.
@@ -93,11 +93,13 @@ The lights hang over 60 boxes and a ball, 17,000 triangles in two trees. About 8
 
 ## Limits
 
-- Thin things are the hard case. 16 rays see a fence of 2 cm bars with an error of 7% on average and 32% at worst. Take 256.
+- Thin things are the hard case. 16 rays see a fence of 2 cm bars with an error of FENCE. Take 256.
+- Nearer to a flat light than about a fifth of its width, the targets are missed. NEAR More turns do not help there.
+- A place exactly on the line where two walls meet can turn black. Move it a little into the room.
 - Rays start 0.5 mm off the surface and stop 0.5 mm short of the light (`LIFT`). Something closer than that casts no shadow. The start moves the shadow of a thing a few centimetres away by a few percent of its soft edge.
 - Leave the glowing surface itself, and a glass globe around a lamp, out of the trees. They would hide the light.
 - Everything in a tree blocks all light. There is no glass, and no leaf with holes.
 - A tree cannot be moved or turned. Build it again.
 - `lit` is for diffuse light. There are no shadows in shiny reflection.
 - It does not choose among many lights. The Metal and Vulkan renderers do not use it.
-- The same call gives the same bits in one build. Sines may round differently on another machine, so a disc or a ball can differ in the last digits there. Nothing was measured on a Mac.
+- The same call gives the same bits in one build. Nothing was measured on a Mac.
