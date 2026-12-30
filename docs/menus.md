@@ -109,6 +109,29 @@ still use the offset supplied by the input method. The shared menu row
 includes all three routes in its `text_boundaries` result. Physical input and
 the host input method remain outside this portable check. [Issue #46](https://github.com/notakshayp/rakt/issues/46)
 
+### Pasting into the call sign field
+
+Run `blood run prism.menu_text_boundaries --release` in the exported SDK.
+The `filtered_input` receipt records a paste over selected text, a mixed paste
+and a draft update. Run the same check with only the revised
+`prism/menu_text.blood` copied into the SDK from
+[a33f10b](https://github.com/notakshayp/rakt/commit/a33f10bd41da99bc9e7af142cb5e179cbf57b398)
+to reproduce the old behavior.
+
+| Native Linux x86-64 check | Before | After |
+| --- | --- | --- |
+| Paste carriage return, line feed and tab over `XY` in `aXYz` | `az`, selection lost | `aXYz`, selection retained |
+| Follow with `Q`, tab, NEL, line and paragraph separators, then `R` | `Q` and `R` inserted with three separators | `aQRz` |
+| Send a line feed update and an NEL commit during a draft of `É` | Draft closed and NEL remained in the field | `aÉz`, draft still active |
+| Send an explicit empty draft update | NEL remained in the field | `az` |
+
+The check exited 1 before and 0 after with Blood 0.0.19. The editor ignores
+a nonempty commit or draft update made entirely of filtered characters. An
+explicit empty draft update still cancels composition. The shared
+`menucheck.main` run includes the receipt alongside all eight menu routes.
+Host clipboard, IME and physical device behavior require a device run.
+[Issue #46](https://github.com/notakshayp/rakt/issues/46)
+
 ### Pointer hits during animated scrolling
 
 In the exported SDK, run `blood run prism.menu_hits --release` with Blood
