@@ -315,4 +315,23 @@ The same partner crosses behind a concrete pillar and returns in both passes. Th
 | Partner pixels at tick 60 | 0 | 564 |
 | Ticks using the alternate | 0 | 63 |
 
-All 120 selected eyes and both actor pixel counts matched their replay. The view returned to the preferred camera. The separate SDK test puts both sight lines behind a wide wall and confirms the selection reports no eligible view. The **Group camera target occlusion** benchmark runs the same fixture without writing captures. The reported time covers CPU drawing, checking both candidates and counting actor pixels. The fixture uses at most four rays per tick across both views. The sight test uses target centers, and the fixture changes between two fixed eyes. Partial-coverage checks, transitions and foreground Metal timing remain open.
+All 120 selected eyes and both actor pixel counts matched their replay. The view returned to the preferred camera. The separate SDK test puts both sight lines behind a wide wall and confirms the selection reports no eligible view. The **Group camera target occlusion** benchmark runs the same fixture without writing captures. The reported time covers CPU drawing, checking both candidates and counting actor pixels. This route uses at most four rays per tick across both views.
+
+### Check partial cover
+
+For [#295](https://github.com/notakshayp/rakt/issues/295), use `rakt.camera.group_samples_visible` to set the minimum number of clear sample rays for each target in a candidate view. It checks the same group inset and uses the same collision filter as the center-ray check. It samples the center and four half-radius offsets along the lens side and up axes. Request one to five clear rays per target. The function returns as soon as it can decide and uses at most five rays per target, or 160 rays for the maximum group size of 32. Small blockers can fall between samples. Use this as a bound-based visibility check.
+
+From the [exported SDK](physics.md#run-the-independent-lab), run this check with Blood 0.0.19.
+
+```sh
+blood run prism.camera_cover --release -- --captures
+```
+
+The fixture puts a low wall in front of the partner at tick 60 of the group-camera route. Its center is visible from the primary camera. The command writes both 320 × 180 captures to `prism-results/camera-occlusion/` and reports the eye and partner object-ID counts for each sample mode. Each denominator counts the partner from the same eye with the wall removed.
+
+| Center ray at X = 0 m | Five samples at X = −2.2 m |
+| --- | --- |
+| ![The lower part of the orange actor is hidden by the wall from the primary eye](evidence/camera-cover-centers-60.png) | ![The entire orange actor is visible from the alternate eye](evidence/camera-cover-samples-60.png) |
+| 258 of 438 pixels visible (58.9%) | 564 of 564 pixels visible (100%) |
+
+The pair was rendered by the native Blood 0.0.19 CPU raster on Linux x86-64, after a focused native test verified the selected eyes. The expected combined command result is `"ok":true` and exit 0. The **Group camera partial cover** benchmark runs that check without writing captures. The fixture measures one pose. Continuous visibility during transitions, route replay for partial cover and foreground Metal timing remain open.
