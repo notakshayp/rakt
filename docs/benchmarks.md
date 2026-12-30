@@ -85,7 +85,7 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 | Every night on main, if it changed since the last pass | `blood run rakt.bench` on both, `rakt.compare` on Linux and the Mac app packages |
 | Every push to a `release/` branch or a `v` tag | The same as the nightly run |
 
-Pull requests don't run the full suite in CI. Authors run `blood run rakt.bench` and `blood run rakt.compare -- HEAD^1` on the committed revision and post the results. Before a release, push its commit to a `release/` branch and tag it only after both platforms pass. To run the full suite on any other branch, start **Nightly** by hand from the Actions page.
+Pull requests don't run the full suite in CI. Authors run `blood run rakt.bench` and `blood run rakt.compare -- HEAD^1` on the committed revision, on Linux, macOS or Windows, and post the results. Before a release, push its commit to a `release/` branch and tag it only after both platforms pass. To run the full suite on any other branch, start **Nightly** by hand from the Actions page.
 
 If a nightly job fails on main, the workflow opens an issue or adds to the open one. Fix that before merging other work.
 

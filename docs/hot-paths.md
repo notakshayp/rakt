@@ -65,6 +65,8 @@ The allocation columns show the maximum count and total allocated bytes observed
 
 Prove the alarm works with `blood run rakt.compare -- HEAD --plant slow`, which gives skinning about 20% more work, and `--plant alloc`, which allocates once in 240 frames. Both must exit 1. Comparing `HEAD` with itself must exit 0.
 
+The same commands work in PowerShell on Windows with the [Windows toolchain](windows.md#what-you-need). Both revisions are exported below `out/c` there, because short paths matter more. The command refuses a checkout whose exported source would be longer than 70 UTF-16 units, so clone to at most 50 characters. Every host writes `out/compare/report.md`.
+
 One trial on a shared four-core Linux virtual machine compared this revision with itself.
 
 | Runs | Planted | Exit 1 | Skinning, new / old |
@@ -77,7 +79,7 @@ Clean runs reported between zero and five of the first seven systems as unclear,
 
 ## Incomplete comparisons
 
-Use the following check with Blood 0.0.19 on Linux. It asks for an unused system index in the new build on the last Spheres pair, after eleven complete pairs.
+Use the following check with Blood 0.0.19. It asks for an unused system index in the new build on the last Spheres pair, after eleven complete pairs.
 
 ```sh
 blood run rakt.compare -- HEAD --plant missing
