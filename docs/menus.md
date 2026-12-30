@@ -109,6 +109,29 @@ still use the offset supplied by the input method. The shared menu row
 includes all three routes in its `text_boundaries` result. Physical input and
 the host input method remain outside this portable check. [Issue #46](https://github.com/notakshayp/rakt/issues/46)
 
+### Pasting into the call sign field
+
+Run `blood run prism.menu_text_boundaries --release` in the exported SDK.
+The `filtered_input` receipt records a paste over selected text, a mixed paste
+and a draft update. Run the same check with only the revised
+`prism/menu_text.blood` copied into the SDK from
+[a33f10b](https://github.com/notakshayp/rakt/commit/a33f10bd41da99bc9e7af142cb5e179cbf57b398)
+to reproduce the old behavior.
+
+| Native Linux x86-64 check | Before | After |
+| --- | --- | --- |
+| Paste carriage return, line feed and tab over `XY` in `aXYz` | `az`, selection lost | `aXYz`, selection retained |
+| Follow with `Q`, tab, NEL, line and paragraph separators, then `R` | `Q` and `R` inserted with three separators | `aQRz` |
+| Send a line feed update and an NEL commit during a draft of `É` | Draft closed and NEL remained in the field | `aÉz`, draft still active |
+| Send an explicit empty draft update | NEL remained in the field | `az` |
+
+The check exited 1 before and 0 after with Blood 0.0.19. The editor ignores
+a nonempty commit or draft update made entirely of filtered characters. An
+explicit empty draft update still cancels composition. The shared
+`menucheck.main` run includes the receipt alongside all eight menu routes.
+Host clipboard, IME and physical device behavior require a device run.
+[Issue #46](https://github.com/notakshayp/rakt/issues/46)
+
 ### Pointer hits during animated scrolling
 
 In the exported SDK, run `blood run prism.menu_hits --release` with Blood
@@ -203,8 +226,29 @@ command. The baseline exits 1. The revised fixture exits 0.
 
 The anchor uses the current caret before a draft exists and returns to it
 after commit. During a draft it stays at the draft start. The shared menu
-check records this as `cursor_anchor`. Host input method and device checks
-remain open in [#46](https://github.com/notakshayp/rakt/issues/46).
+check records this as `cursor_anchor`.
+
+### Caret after trailing spaces
+
+The same 200% fixture types two spaces after `keeper`, moves left between
+them, moves right, then composes and cancels `É`. To reproduce the earlier
+result, copy only the updated `prism/menu_anchor.blood` into a clean SDK
+exported from [19edc4b](https://github.com/notakshayp/rakt/commit/19edc4b968a34e0df3023bdf848f5ae5d762c48c)
+and run `blood run prism.menu_anchor_cursor --release`. It exits 1.
+The revised fixture exits 0.
+
+| Native Linux x86-64, Blood 0.0.19 | Earlier caret / anchor x (px) | Revised caret / anchor x (px) |
+| --- | ---: | ---: |
+| Initial text | 144 / 144.128 | 144 / 144.128 |
+| Between spaces | 144 / 144.128 | 152 / 152.448 |
+| After both spaces | 144 / 144.128 | 161 / 160.768 |
+| While composing | 180 / 160.768 | 180 / 160.768 |
+| After canceling | 144 / 144.128 | 161 / 160.768 |
+
+Editable text keeps the advance of trailing spaces in the drawing and IME
+queries. Static labels still trim those advances. This fixture checks CPU
+geometry. Host input method and device tests remain open in
+[#46](https://github.com/notakshayp/rakt/issues/46).
 
 ## Limits
 

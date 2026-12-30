@@ -201,6 +201,43 @@ the ample-slot case. The five controls also run in the **Spatial mixer**
 benchmark. The command returned 1 on the baseline and 0 after the fix
 on Linux x86-64.
 
+## Limit overlapping copies of one effect
+
+[Issue #303](https://github.com/notakshayp/rakt/issues/303) lets a game
+queue a sound with `queue_exclusive` and a nonzero repeat key. One copy
+can occupy that key, including its delayed returns. A higher-priority
+copy takes the slot. Equal or lower priority leaves the active copy in
+place. Give unrelated effects other keys or send them through `queue`.
+Both forms share the same total voice limit. The event stream reports
+priority refusals and replacements as `REJECTED` and `STOLEN`.
+
+From the separate SDK export above, use Blood 0.0.19 and the same `source.wav`.
+
+```sh
+blood run prism.mixer_repeat --release -- source.wav uncapped.wav exclusive.wav
+```
+
+For the before result, export [4d06510](https://github.com/notakshayp/rakt/commit/4d065107c133e3bdb11963ca51ce2e245c0deae4).
+Copy only `prism/mixer_repeat.blood` into that SDK, replace its
+`queue_exclusive(mut m,cue,key)` call with `queue(mut m,cue)`, and run
+the same command without the output filenames. The fixture printed all
+five starts and returned 1. The engine with exclusive admission returned 0.
+
+The command renders the public Ember pickup through the same eight-slot
+mixer both ways. With four scheduled copies on one key and one on a
+second key, ordinary `queue` started all five. Exclusive admission
+started three, refused two and replaced the first accepted copy at
+sample 1,792 when a higher-priority copy arrived. The second key's cue
+played throughout. Reversing queue order and moving the audio block
+boundaries reproduced every PCM byte and receipt. All three renders
+reported zero allocations, underruns, clipped samples and dropped events.
+The **Mixer repeat limit** benchmark checks the same result. Listen to the
+[uncapped WAV](evidence/mixer-repeat-uncapped.wav) and the
+[exclusive WAV](evidence/mixer-repeat-exclusive.wav). Both are offline CPU
+WAVs with 5,500 stereo frames at 24 kHz. Their measured absolute PCM16
+peaks were 5,200 and 3,467, respectively. Device playback and live mix
+balance remain open.
+
 ## Use the public API
 
 1. Build [geometry](../engine/acoustic_paths.blood) from a
