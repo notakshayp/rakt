@@ -51,6 +51,10 @@ The export writes `prism-results/mossfall/pose-<tick>.json` with the camera, inp
 | `owners` | One-based game asset ID |
 | `detail` | Selected tier plus one |
 
+For [#3](https://github.com/notakshayp/rakt/issues/3), the **Mossfall route** benchmark archives 49 complete 320×180 PNGs across ticks 0, 420, 564, 775, 825 and 1079, including the tick-825 `unlit` view. Each input must be a regular file no larger than 256 KiB. The planned `color` and unculled `all` must have identical decoded pixels at each tick, and all six decoded color views must be distinct. The benchmark retains the original PNG bytes and the six pose records.
+
+From the repository root, run `blood test -k "Mossfall route rejects incomplete captures"` with the pinned compiler. The test accepts intact captures, then rejects a repeated color pair, a changed `color` without its matching `all`, an `unlit` image missing its last byte, and a valid PNG of the wrong size. A matching replacement pair from a distinct pose or a same-sized substituted diagnostic can still pass this archive check. The foreground Metal run below measures device rendering and display timing separately.
+
 ## Check interaction reach
 
 In the exported SDK, run `blood run prism.mossfall_reach --release` to exercise the interaction at the courier. The first press uses the shared gameplay and CPU collision path with a solid collider in front of the courier. The second press removes that collider at the same camera pose. The first press must leave reach, lamp and cue false. With a clear path all three become true. The **Mossfall interaction** benchmark runs the same check. The cue is a gameplay event.
