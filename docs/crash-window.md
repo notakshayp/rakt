@@ -273,3 +273,31 @@ supervised exit=3
 The supervisor reads the receipt pipe during the run. Reads and reaping share the original deadline. The supervisor stops the worker before it publishes a capture from the validated prefix. The protocol still rejects truncated, malformed and oversized receipt data. The local store contains only the typed Gate replay window.
 
 The `--terminate` control sends SIGTERM after the same route. It returns exit 3 with `gate_worker_io` and leaves the store empty. The shared Gate trap capture check covers the bounds trap, abort, arithmetic, bus and segmentation signals, watchdog and ordinary exits. Live games, other exit causes, general event logs and physical disk failures still need verification. A worker that stops before the first completed step has no replay to save.
+
+### Capture a Gate worker illegal-instruction signal
+
+For [#219](https://github.com/notakshayp/rakt/issues/219), the native probe sends itself SIGILL after 140 completed Gate steps. It does this without executing an illegal instruction and disables core files. The companion worker returns the same number through ordinary process exit.
+
+```sh
+mkdir -p out
+dir=$(mktemp -d out/gate-illegal.XXXXXX)
+blood build rakt.headless --release -o rakt
+blood build rakt.checks.gate_trap_probe --release -o out/gate-trap-probe
+status=0
+./out/gate-trap-probe "$dir/store" --illegal || status=$?
+printf 'supervisor exit=%s\n' "$status"
+./rakt crash-window recover "$dir/store"
+status=0
+./out/gate-trap-probe "$dir/ordinary" --exit-illegal || status=$?
+printf 'ordinary supervisor exit=%s\n' "$status"
+test ! -e "$dir/ordinary"
+```
+
+Copy just the updated fixture `bench/crash_store.blood` into [19edc4b](https://github.com/notakshayp/rakt/commit/19edc4b968a34e0df3023bdf848f5ae5d762c48c) and build it for the before result. The old Linux supervisor returned `gate_worker_io` and exit 3. A fresh recovery process reported `empty`. The revised supervisor returned exit 132 and preserved the validated prefix:
+
+```text
+{"ok":false,"error":"worker_illegal_instruction","worker_signal":4,"tick":140,"crash_capture":{"ok":true,"generation":1}}
+{"ok":true,"generation":1,"recovery":null,"checkpoint_tick":20,"verified_inputs":120,"state":{"tick":140,"x":72,"opened_at":30}}
+```
+
+An ordinary worker exit 132 still returns `gate_worker_io` with supervisor exit 3 and leaves no store. This is the Gate fixture. General live-game capture and physical storage failures remain open.
