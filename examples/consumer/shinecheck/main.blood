@@ -1,0 +1,280 @@
+namespace shinecheck
+
+/// A floor at a flat angle under one light with a size, in five roughness
+/// values, once as metal and once as varnish. Each light is drawn three times:
+/// by `rakt.finish.panel`, by the reference, and with a point in its place.
+/// The lights cast no shadow. See docs/shiny-lights.md.
+const WIDE:u64 = 80
+const TALL:u64 = 60
+const GAP:u64 = 4
+/// Room for the labels, on the left and at the top.
+const LEFT:u64 = 80
+const TOP:u64 = 16
+const ACROSS_ALL:u64 = 500
+const TALL_ALL:u64 = 592
+const SEED:u64 = 251
+const ROUGH:[f64;5] = [0.1,0.25,0.5,0.75,1.0]
+const REACH:f64 = 9000.0
+/// Paths and points: this many squared, for each of the eight repeats.
+const ACROSS_METAL:u64 = 24
+const ACROSS_VARNISH:u64 = 18
+const DIR:str = "shine-results"
+
+/// One roughness of one light. Errors are for the worst of red, green and blue:
+/// the mean in percent of the mean light, the worst pixel in percent of the
+/// brightest. `control` is a planted mistake, see `Truth`. `apart` is how far
+/// the points differ from the paths or from both joined, in standard errors.
+@derive(std.Json)
+priv struct Row { shape:str, finish:str, roughness:f64, pixels:u64, flat_pixels:u64, bright_pixels:u64, peak:f64, mean_error_pct:f64, worst_error_pct:f64, noise_pct:f64, apart:f64, point_mean_error_pct:f64, control_mean_error_pct:f64, control_apart:f64 }
+/// What the PNG file on the disk shows, read back, and its checksum. `wrong` counts its pixels
+/// that are not the label, `panel` or point that belongs there, worked out anew,
+/// and `swapped` the same when it is taken for the other finish.
+/// The reference is compared with `panel` in steps of 255, and a point with it.
+@derive(std.Json)
+priv struct File { finish:str, crc:u64, pixels:u64, wrong:u64, swapped:u64, reference_mean:f64, reference_worst:u64, reference_differs:u64, point_mean:f64 }
+@derive(std.Json)
+priv struct Report { ok:bool, reason:str, repeat:bool, seed:u64, rows:Vec<Row>, files:Vec<File>, balls:Option<Balls>, sky:Option<Sky>, flat:Option<Flat>, far:Option<Far>, small_places:u64, small_error_pct:f64, dark:Option<Dark>, refusals:u64, refused:u64, close_places:u64, close_fine:u64, costs:Vec<Cost> }
+
+/// Gold, and varnish over dark blue. Both have a channel in which nothing but
+/// the reflection counts: gold sends back all red, and the blue has no red.
+priv fn finish(metal:bool,rough:f64) -> rakt.finish.Material {
+    .{sample:.{albedo:if metal { v(1.0,0.78,0.34) } else { v(0.0,0.08,0.30) },normal:v(0.0,1.0,0.0),roughness:rough,metalness:if metal { 1.0 } else { 0.0 },occlusion:1.0,alpha:1.0}}
+}
+priv fn named(metal:bool) -> str { if metal { "metal" } else { "varnish" } }
+priv fn lamp(kind:u64) -> Shape { shape(kind,v(0.0,1.3,8.2),v(0.25,-0.1,-1.0),if kind == RECTANGLE { 1.2 } else { 0.7 },if kind == RECTANGLE { 0.5 } else { 0.7 }) }
+
+// ---- Pictures
+
+/// What one pixel looks at. `floor` is false where it is the lamp or nothing.
+@derive(Copy)
+priv struct Spot { floor:bool, lamp:bool, place:rakt.spatial.Point, eye:rakt.spatial.Point }
+priv fn spot(s:Shape,x:u64,y:u64) -> Spot {
+    let eye = v(0.0,0.6,0.0)
+    let way = norm(v((x.to_f64()+0.5-WIDE.to_f64()*0.5)/100.0,(TALL.to_f64()*0.5-y.to_f64()-0.5)/100.0-0.115,1.0))
+    let far = -eye.y/way.y
+    let floor = way.y < 0.0
+    // The lamp stands seven metres away or more, in front of the floor behind it.
+    let lamp = density(s,eye,way) > 0.0 && (!floor || far > 7.0)
+    .{floor:floor && !lamp,lamp:lamp,place:add(eye,times(way,far)),eye:times(way,-1.0)}
+}
+/// What `panel` and a point in place of the light give there.
+priv fn shown(s:Shape,l:rakt.panels.Panel,metal:bool,rough:f64,q:Spot) -> Option<(rakt.spatial.Point,rakt.spatial.Point)> {
+    let h = rakt.finish.prepare(finish(metal,rough),q.eye) ?? return .None
+    let real = rakt.finish.panel(h,l,q.place,v(1.0,1.0,1.0)) ?? return .None
+    let to = less(s.place,q.place)
+    let point = times(rakt.finish.light(h,to,v(1.0,1.0,1.0)) ?? return .None,rakt.panels.as_point(l,q.place,to) ?? return .None)
+    .Some((real,point))
+}
+
+@derive(Copy)
+priv struct Dot { spot:Spot, real:[f64;3], point:[f64;3], truth:Option<Truth> }
+priv fn three(p:rakt.spatial.Point) -> [f64;3] { [p.x,p.y,p.z] }
+priv fn draw(kind:u64,metal:bool,rough:f64) -> Option<Vec<Dot>> needs { std.tasks.Tasks } {
+    let s = lamp(kind)
+    let l = panel(s,REACH) ?? return .None
+    let none = v(0.0,0.0,0.0)
+    let dots = Vec.filled<Dot>(WIDE*TALL,.{spot:.{floor:false,lamp:false,place:none,eye:none},real:[0.0;3],point:[0.0;3],truth:.None})
+    std.tasks.par_for_chunks_mut(mut dots.view_of_mut(),WIDE) { y, line => for x in 0..WIDE {
+        line[x].spot = spot(s,x,y)
+        if line[x].spot.floor {
+            if shown(s,l,metal,rough,line[x].spot) is .Some(k) {
+                line[x].real = three(k.0)
+                line[x].point = three(k.1)
+                line[x].truth = truth(finish(metal,rough),s,line[x].spot.place,line[x].spot.eye,if metal { ACROSS_METAL } else { ACROSS_VARNISH },SEED*100000+y*WIDE+x)
+            }
+        }
+    } }
+    .Some(move dots)
+}
+priv fn ink(q:Spot,k:[f64;3]) -> u32 {
+    if q.lamp { return 0xfff8e8 }
+    let word = 0u32
+    for c in k { word = (word<<8)|(std.f64.pow(1.0-std.f64.exp(-(c*4.0+0.002)),1.0/2.2)*255.0).to_u32() }
+    word
+}
+
+priv fn paper() -> rakt.ui.Picture {
+    let p = rakt.ui.Picture {width:ACROSS_ALL,height:TALL_ALL,rgb:Vec.filled<u32>(ACROSS_ALL*TALL_ALL,0xffffff)}
+    label(mut p,2,3,"ROUGHNESS")
+    p
+}
+priv fn label(mut p:rakt.ui.Picture,x:u64,y:u64,text:str) { let _ = rakt.pixels.label_picture(mut p,x.to_i64(),y.to_i64(),text,2,0x202020) }
+priv fn at(row:u64,column:u64,x:u64,y:u64) -> u64 { (TOP+row*(TALL+GAP)+y)*ACROSS_ALL+LEFT+column*(WIDE+GAP)+x }
+
+/// Judge the file, not the list it was made from.
+priv fn judge(path:str,metal:bool) -> Option<File> needs { std.sys.Fs } {
+    let file = std.sys.Fs.read(path) ?? return .None
+    let seen = rakt.assets.png_pixels(file.view_of(),4096) ?? return .None
+    if seen.width != ACROSS_ALL || seen.height != TALL_ALL { return .None }
+    let r = File {finish:named(metal),crc:std.hash.crc32(file.view_of()).to_u64(),pixels:seen.width*seen.height,wrong:0,swapped:0,reference_mean:0.0,reference_worst:0,reference_differs:0,point_mean:0.0}
+    let want = paper()
+    let count = 0u64
+    for kind in 0u64..3 {
+        let s = lamp(kind)
+        let l = panel(s,REACH) ?? return .None
+        // The labels must name what is worked out here, not what was drawn.
+        for i in 0u64..3 { label(mut want,2,at(kind*3+i,0,0,0)/ACROSS_ALL,if s.kind == RECTANGLE { "RECTANGLE" } else if s.kind == DISC { "DISC" } else { "BALL" }) }
+        label(mut want,2,at(kind*3,0,0,0)/ACROSS_ALL+16,"PANEL")
+        label(mut want,2,at(kind*3+1,0,0,0)/ACROSS_ALL+16,"REFERENCE")
+        label(mut want,2,at(kind*3+2,0,0,0)/ACROSS_ALL+16,"POINT")
+        for column in 0u64..5 { label(mut want,at(0,column,0,0)%ACROSS_ALL,3,"${ROUGH[column]}"); for y in 0..TALL { for x in 0..WIDE {
+            let q = spot(s,x,y)
+            let (real,point) = if q.floor { shown(s,l,metal,ROUGH[column],q) ?? return .None } else { (v(0.0,0.0,0.0),v(0.0,0.0,0.0)) }
+            let i = at(kind*3+1,column,x,y)
+            want.rgb[at(kind*3,column,x,y)] = ink(q,three(real))
+            want.rgb[at(kind*3+2,column,x,y)] = ink(q,three(point))
+            // Off the floor the reference is the same as the others.
+            if !q.floor { want.rgb[i] = ink(q,[0.0;3]); continue }
+            let differs = false
+            for c in 0u64..3 {
+                let is = seen.rgba[i*4+c].to_f64()
+                let down = (16-c*8).to_u32()
+                let step = std.f64.abs(is-((ink(q,three(real))>>down)&255).to_f64())
+                r.reference_mean += step
+                r.reference_worst = std.num.max<u64>(r.reference_worst,step.to_u64())
+                r.point_mean += std.f64.abs(is-((ink(q,three(point))>>down)&255).to_f64())
+                if step > 0.0 { differs = true }
+                count += 1
+            }
+            if differs { r.reference_differs += 1 }
+            // Judged above.
+            want.rgb[i] = (seen.rgba[i*4].to_u32()<<16)|(seen.rgba[i*4+1].to_u32()<<8)|seen.rgba[i*4+2].to_u32()
+        } } }
+    }
+    for i in 0..want.rgb.len() { if want.rgb[i] != (seen.rgba[i*4].to_u32()<<16)|(seen.rgba[i*4+1].to_u32()<<8)|seen.rgba[i*4+2].to_u32() || seen.rgba[i*4+3] != 255 { r.wrong += 1 } }
+    r.reference_mean /= count.to_f64()
+    r.point_mean /= count.to_f64()
+    .Some(move r)
+}
+
+priv fn measure(kind:u64,metal:bool,rough:f64,dots:[Dot]) -> Option<Row> {
+    let r = Row {shape:NAMES[kind].clone(),finish:named(metal),roughness:rough,pixels:0,flat_pixels:0,bright_pixels:0,peak:0.0,mean_error_pct:0.0,worst_error_pct:0.0,noise_pct:0.0,apart:0.0,point_mean_error_pct:0.0,control_mean_error_pct:0.0,control_apart:0.0}
+    let top = [0.0f64;3]
+    for c in 0u64..3 {
+        let (sum,off,worst,noise,point,wrong,wrong_sum) = (0.0f64,0.0f64,0.0f64,0.0f64,0.0f64,0.0f64,0.0f64)
+        let (paths,points,spread,points_spread,joined_spread) = (0.0f64,0.0f64,0.0f64,0.0f64,0.0f64)
+        for d in dots {
+            if !d.spot.floor { continue }
+            let t = d.truth ?? return .None
+            let k = t.value[c]
+            sum += k
+            top[c] = most(top[c],k)
+            off += std.f64.abs(d.real[c]-k)
+            worst = most(worst,std.f64.abs(d.real[c]-k))
+            point += std.f64.abs(d.point[c]-k)
+            noise += t.slack[c]
+            paths += t.paths[c]
+            points += t.points[c]
+            spread += t.paths_slack[c]*t.paths_slack[c]
+            points_spread += t.points_slack[c]*t.points_slack[c]
+            joined_spread += t.slack[c]*t.slack[c]
+            // The eye sees the floor at less than six degrees.
+            if c == 0 { r.pixels += 1; if d.spot.eye.y < 0.1 { r.flat_pixels += 1 }; wrong += std.f64.abs(t.wrong-k); wrong_sum += t.wrong }
+        }
+        r.mean_error_pct = most(r.mean_error_pct,off/sum*100.0)
+        r.worst_error_pct = most(r.worst_error_pct,worst/top[c]*100.0)
+        r.noise_pct = most(r.noise_pct,noise/sum*100.0)
+        r.apart = most(r.apart,most(std.f64.abs(paths-points)/std.f64.sqrt(spread+points_spread),std.f64.abs(sum-points)/std.f64.sqrt(joined_spread+points_spread)))
+        if c == 0 {
+            r.point_mean_error_pct = point/sum*100.0
+            r.control_mean_error_pct = wrong/sum*100.0
+            r.control_apart = std.f64.abs(wrong_sum-points)/std.f64.sqrt(points_spread)
+            r.peak = top[0]/brightness(lamp(kind))
+            for d in dots { if d.truth is .Some(t) { if t.value[0] > top[0]*0.5 { r.bright_pixels += 1 } } }
+        }
+    }
+    .Some(move r)
+}
+
+priv fn pictures(metal:bool,mut r:Report) -> str needs { std.sys.Fs,std.tasks.Tasks } {
+    let p = paper()
+    for kind in 0u64..3 { for column in 0u64..5 {
+        let dots = draw(kind,metal,ROUGH[column]) ?? return "light"
+        label(mut p,LEFT+column*(WIDE+GAP),3,"${ROUGH[column]}")
+        for row in 0u64..3 {
+            label(mut p,2,TOP+(kind*3+row)*(TALL+GAP),NAMES[kind])
+            label(mut p,2,TOP+(kind*3+row)*(TALL+GAP)+16,["PANEL","REFERENCE","POINT"][row])
+        }
+        for y in 0..TALL { for x in 0..WIDE {
+            let d = dots[y*WIDE+x]
+            p.rgb[at(kind*3,column,x,y)] = ink(d.spot,d.real)
+            p.rgb[at(kind*3+1,column,x,y)] = ink(d.spot,if d.truth is .Some(t) { t.value } else { [0.0;3] })
+            p.rgb[at(kind*3+2,column,x,y)] = ink(d.spot,d.point)
+        } }
+        r.rows.push(measure(kind,metal,ROUGH[column],dots) ?? return "light")
+        // The same once more, bit for bit.
+        if metal && kind == DISC && column == 1 {
+            let again = draw(kind,metal,ROUGH[column]) ?? return "light"
+            r.repeat = true
+            for i in 0..dots.len() { for c in 0u64..3 {
+                let one = if dots[i].truth is .Some(t) { t.value[c] } else { 0.0 }
+                let two = if again[i].truth is .Some(t) { t.value[c] } else { 0.0 }
+                if std.f64.to_bits(one) != std.f64.to_bits(two) || std.f64.to_bits(dots[i].real[c]) != std.f64.to_bits(again[i].real[c]) { r.repeat = false }
+            } }
+        }
+    } }
+    let path = "$DIR/${named(metal)}.png"
+    std.sys.Fs.write_atomic(path,(rakt.pixels.png_picture(p) ?? return "picture").view_of()) ?? return "picture"
+    let file = judge(path,metal) ?? return "file"
+    // The other finish must not pass for this one.
+    file.swapped = (judge(path,!metal) ?? return "file").wrong
+    r.files.push(move file)
+    ""
+}
+
+/// The first claim that does not hold, or nothing. A figure that is not a
+/// number holds no claim.
+priv fn check(mut r:Report) -> str needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks } {
+    let _ = std.sys.Fs.make_dir_all(DIR) ?? return "folder"
+    for metal in [true,false] { let why = pictures(metal,mut r); if why != "" { return why } }
+    let ball = balls() ?? return "balls"
+    let sky = skies() ?? return "sky"
+    let flat = flats() ?? return "flat"
+    let far = fars() ?? return "far"
+    let (places,worst) = smalls() ?? return "small"
+    let dark = darks() ?? return "dark"
+    let (all,no,close,fine) = refusals()
+    r.small_places = places
+    r.small_error_pct = worst
+    r.refusals = all
+    r.refused = no
+    r.close_places = close
+    r.close_fine = fine
+    for n in [1u64,32,256] { r.costs.push(cost(n) ?? return "cost") }
+    let why = ""
+    for q in r.rows {
+        let metal = q.finish == "metal"
+        let smooth = q.roughness < 0.5
+        let mean = if metal { if smooth { 2.0 } else { 5.0 } } else if smooth { 3.0 } else { 8.0 }
+        if !(q.noise_pct <= (if metal { 0.4 } else { 0.6 }) && q.apart <= 3.0) { why = "reference" }
+        if !(q.mean_error_pct <= mean && q.worst_error_pct <= (if metal { 12.0 } else { 20.0 })) { why = "error" }
+        if q.flat_pixels == 0 || q.bright_pixels == 0 { why = "no reflection" }
+    }
+    for f in r.files { if f.wrong != 0 || f.swapped == 0 || !(f.reference_mean <= 1.0) || f.reference_differs == 0 { why = "file" } }
+    if !r.repeat { why = "repeat" }
+    if !(ball.error_pct <= 0.5 && ball.falling) { why = "balls" }
+    if !(sky.error_pct <= 1.0 && sky.over_pct <= 0.0) { why = "sky" }
+    if !(flat.mean_error_pct <= 0.3 && flat.worst_error_pct <= 2.0 && flat.noise_pct <= 0.1) { why = "flat" }
+    if !(far.error_pct <= 2.0 && far.near_error_pct <= 3.0 && far.noise_pct <= 1.5) { why = "far" }
+    if !(r.small_error_pct <= 0.01) { why = "small" }
+    if dark.dark != dark.places || !(dark.own_side < 0.001) { why = "dark" }
+    if r.refused != r.refusals || r.close_fine != r.close_places { why = "refusals" }
+    for c in r.costs { if c.refused != 0 || !(c.sum_apart <= 0.000000001) { why = "cost" } }
+    r.balls = .Some(move ball)
+    r.sky = .Some(sky)
+    r.flat = .Some(flat)
+    r.far = .Some(far)
+    r.dark = .Some(dark)
+    why
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemStdio,std.tasks.PoolTasks } {
+        let r = Report {ok:false,reason:"",repeat:false,seed:SEED,rows:[],files:[],balls:.None,sky:.None,flat:.None,far:.None,small_places:0,small_error_pct:0.0,dark:.None,refusals:0,refused:0,close_places:0,close_fine:0,costs:[]}
+        let why = check(mut r)
+        r.ok = why == ""
+        r.reason = move why
+        std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+        if r.ok { 0 } else { 1 }
+    }
+}
