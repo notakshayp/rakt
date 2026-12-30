@@ -10,6 +10,11 @@ priv struct Run {
     desktop:bool
     depot:bool = false
     sustained:bool = false
+    part:u64 = 1
+    parts:u64 = 1
+    load:Vec<u64> = []
+    /// This part built the engine executable.
+    home:bool = true
     rows:str = ""
     records:str = ""
     failed:u64 = 0
@@ -102,17 +107,75 @@ priv fn report(mut r:Run,name:str,status:str,summary:str,data:str) needs { std.s
     std.sys.Stdio.eprintln("[$status] $name  $summary")
 }
 
+/// A split run gives each group of checks to one part. Every part walks the
+/// same list and picks the least loaded part, so they all agree without
+/// talking to each other. Costs are rough seconds. A wrong cost makes a part
+/// slower and never skips a check.
+priv fn mine(mut r:Run,cost:u64) -> bool {
+    if r.parts <= 1 { return true }
+    while r.load.len() < r.parts { r.load.push(0) }
+    let best = 0u64
+    for i in 1u64..r.parts { if r.load[i] < r.load[best] { best = i } }
+    r.load[best] += cost
+    best+1 == r.part
+}
+
+/// "2/6" is the second of six parts.
+priv fn part_of(text:str) -> Option<(u64,u64)> {
+    let halves = std.text.split(text,"/")
+    if halves.len() != 2 { return .None }
+    let part = std.text.parse_u64(halves[0]) ?? return .None
+    let parts = std.text.parse_u64(halves[1]) ?? return .None
+    if part == 0 || part > parts || parts > 16 { return .None }
+    .Some((part,parts))
+}
+
 priv fn save(r:Run) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
     let totals = "${r.passed} passed, ${r.failed} failed, ${r.skipped} skipped"
     let md = "# Rakt benchmark report\n\n**$totals**\n\nCommit `${r.revision}` · ${r.platform} · ${r.compiler}\n\n| Check | Result | Observation |\n| --- | --- | --- |\n${r.rows}\nA pass confirms the stated checks. Timing varies with hardware and load. Skipped checks have no result for this run.\n"
-    let json = "{\"schema\":1,\"revision\":${std.json.encode(r.revision)},\"platform\":${std.json.encode(r.platform)},\"compiler\":${std.json.encode(r.compiler)},\"metal_requested\":${r.metal},\"passed\":${r.passed},\"failed\":${r.failed},\"skipped\":${r.skipped},\"checks\":[\n${r.records}\n]}\n"
+    let json = "{\"schema\":1,\"part\":${r.part},\"parts\":${r.parts},\"revision\":${std.json.encode(r.revision)},\"platform\":${std.json.encode(r.platform)},\"compiler\":${std.json.encode(r.compiler)},\"metal_requested\":${r.metal},\"passed\":${r.passed},\"failed\":${r.failed},\"skipped\":${r.skipped},\"checks\":[\n${r.records}\n]}\n"
     let _ = std.json.Value.parse(json) ?? return 3
     for folder in [r.dir.clone(),"out/benchmarks"] {
         std.sys.Fs.write_atomic("$folder/report.json",json) ?? return 3
         std.sys.Fs.write_atomic("$folder/report.md",md) ?? return 3
     }
+    if r.parts > 1 { std.sys.Fs.write_atomic("out/benchmarks/part-${r.part}.json",json) ?? return 3 }
     std.sys.Stdio.eprintln("$totals · ${r.dir}/report.md")
     if r.failed == 0 { 0 } else { 1 }
+}
+
+/// Add one part's report to the whole. Refuse a part of another commit,
+/// platform, compiler or split.
+priv fn add_part(mut r:Run,v:std.json.Value,part:u64,parts:u64) -> bool needs { std.sys.Stdio } {
+    let checks = obj(v,"checks")
+    if num(v,"schema") != 1 || num(v,"part") != part || num(v,"parts") != parts || checks.len() == 0 ||
+       rakt.host.string(v,"revision") != r.revision || yes(v,"metal_requested") { return false }
+    let platform = rakt.host.string(v,"platform")
+    let compiler = rakt.host.string(v,"compiler")
+    if platform.is_empty() || compiler.is_empty() { return false }
+    if part == 1 { r.platform = platform.clone(); r.compiler = compiler.clone() }
+    if platform != r.platform || compiler != r.compiler { return false }
+    for i in 0..checks.len() {
+        let row = checks.at(i) ?? return false
+        let status = rakt.host.string(row,"status")
+        // Every part exports the commit. Keep one of those rows.
+        if part > 1 && rakt.host.string(row,"name") == "Export" && status == "pass" { continue }
+        report(mut r,rakt.host.string(row,"name"),status,rakt.host.string(row,"summary"),obj(row,"data").encode())
+    }
+    true
+}
+
+/// Join the reports of a split run and check the counters that span parts.
+priv fn join(mut r:Run,parts:u64) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    for part in 1u64..parts+1 {
+        let v = parse(std.sys.Fs.read_text("out/benchmarks/part-$part.json") ?? "")
+        if !add_part(mut r,v,part,parts) {
+            report(mut r,"Part $part of $parts","fail","Missing report, or from another commit, platform or split","null")
+        }
+    }
+    r.src = "."
+    baseline_checks(mut r)
+    save(r)
 }
 
 pub fn suite(args:Vec<str>) -> u8 needs { std.sys.Clock,std.sys.Process,std.sys.Stdio,std.sys.Fs } {
@@ -120,8 +183,10 @@ pub fn suite(args:Vec<str>) -> u8 needs { std.sys.Clock,std.sys.Process,std.sys.
     let desktop = args.contains("--desktop") || args.contains("--sustain-desktop")
     let depot = args.contains("--depot")
     let metal = depot || sustained || desktop || args.contains("--metal")
-    if args.len() > 1 || (args.len() == 1 && !metal) {
-        std.sys.Stdio.eprintln("Use blood run rakt.bench or blood run rakt.bench -- --metal (use --depot for repeated release startup, --desktop for manual launches, --sustain or --sustain-desktop for the dedicated M5 trial)")
+    let split:Option<(u64,u64)> = if args.len() == 2 && args[0] == "--part" { part_of(args[1]) } else { .None }
+    let whole:Option<(u64,u64)> = if args.len() == 2 && args[0] == "--join" { part_of("1/${args[1]}") } else { .None }
+    if (split is .None && whole is .None) && (args.len() > 1 || (args.len() == 1 && !metal)) {
+        std.sys.Stdio.eprintln("Use blood run rakt.bench or blood run rakt.bench -- --metal (use --depot for repeated release startup, --desktop for manual launches, --sustain or --sustain-desktop for the dedicated M5 trial). Split a portable run with --part 1/6 to --part 6/6, collect the part files in out/benchmarks and finish with --join 6")
         return 2
     }
     let rev = output(".","git",["rev-parse","--verify","HEAD"]) ?? return 2
@@ -132,6 +197,8 @@ pub fn suite(args:Vec<str>) -> u8 needs { std.sys.Clock,std.sys.Process,std.sys.
     let src = "$dir/src"
     std.sys.Fs.make_dir_all(src) ?? return 3
     let r = Run {dir:dir.clone(),src:src.clone(),revision:rev.clone(),platform:platform.clone(),compiler:compiler.clone(),metal:metal,desktop:desktop,sustained:sustained,depot:depot}
+    if split is .Some(chosen) { r.part = chosen.0; r.parts = chosen.1 }
+    if whole is .Some(all) { return join(mut r,all.1) }
     std.sys.Stdio.eprintln("Testing committed HEAD $rev on $platform")
     if output(".","git",["archive","--format=tar","-o","$dir/source.tar",rev.clone()]) is .None ||
        output(".","tar",["-xf","$dir/source.tar","-C",src.clone()]) is .None {
@@ -142,9 +209,45 @@ pub fn suite(args:Vec<str>) -> u8 needs { std.sys.Clock,std.sys.Process,std.sys.
     report(mut r,"Export","pass","Clean snapshot of committed HEAD","null")
     if !sustained && !depot { portable(mut r) }
     standalone(mut r)
-    if !sustained && !depot { graphics(mut r); baseline_checks(mut r) }
+    if !sustained && !depot && mine(mut r,1) { graphics(mut r) }
+    // The counters span parts, so a split run checks them after the join.
+    if !sustained && !depot && r.parts == 1 { baseline_checks(mut r) }
     let status = save(r)
     // Only discard our own temporary export after both reports were written.
     if status == 0 { std.sys.Fs.remove_tree(src) ?? return 3 }
     status
+}
+
+test "every group runs in exactly one part and the parts stay balanced" {
+    let costs:Vec<u64> = [72,116,73,57,7,11,54,55,3,23,56,34,90,76]
+    for parts in [1u64,2,3,6,16] {
+        let runs:Vec<Run> = []
+        for part in 1u64..parts+1 {
+            runs.push(.{dir:"",src:"",revision:"fixture",platform:"fixture",compiler:"fixture",metal:false,desktop:false,part:part,parts:parts})
+        }
+        for cost in costs {
+            let owners = 0u64
+            for i in 0..runs.len() { if mine(mut runs[i],cost) { owners += 1 } }
+            assert owners == 1
+        }
+    }
+    assert part_of("2/6") == .Some((2,6))
+    for bad in ["","0/6","7/6","2","2/6/1","a/6","1/17"] { assert part_of(bad) is .None }
+}
+
+test "a joined report refuses a missing part and another commit" {
+    provide { std.sys.Stdio.Null } {
+        let r = Run {dir:"",src:"",revision:"abc",platform:"",compiler:"",metal:false,desktop:false}
+        let good = r#"{"schema":1,"part":1,"parts":2,"revision":"abc","platform":"p","compiler":"c","metal_requested":false,"checks":[{"name":"Export","status":"pass","summary":"s","data":null},{"name":"A","status":"fail","summary":"s","data":null}]}"#
+        assert !add_part(mut r,.Null,1,2)
+        assert !add_part(mut r,parse(good),2,2)
+        assert !add_part(mut r,parse(good),1,3)
+        assert !add_part(mut r,parse(good.replace("\"abc\"","\"def\"")),1,2)
+        assert add_part(mut r,parse(good),1,2)
+        assert r.passed == 1 && r.failed == 1
+        let second = good.replace("\"part\":1","\"part\":2")
+        assert !add_part(mut r,parse(second.replace("\"p\"","\"q\"")),2,2)
+        assert add_part(mut r,parse(second),2,2)
+        assert r.passed == 1 && r.failed == 2
+    }
 }

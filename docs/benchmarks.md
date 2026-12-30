@@ -6,7 +6,7 @@
 
 | Goal | Where to look or what to run |
 | --- | --- |
-| Review a pull request | Check that the quick **Blood** workflow passes on Linux and macOS. Then read the full suite and speed results that the author posted for the revision. |
+| Review a pull request | Check that the quick **Blood** workflow passes on Linux. macOS runs after the merge. Then read the full suite and speed results that the author posted for the revision. |
 | Check main or a release | Open the [**Nightly** workflow](#when-each-suite-runs) and read the Linux and macOS job summaries. Each one lists passes, failures and skips. Check the packaging step separately. |
 | Check a commit locally | Run `blood run rakt.bench` from the repository root. This is the same portable suite as the nightly run. |
 | Compare visuals, GPU cost or pacing | Run `blood run rakt.bench -- --metal` in an Apple Silicon Mac desktop session. It includes the portable suite. |
@@ -60,10 +60,28 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 
 | When | What runs |
 | --- | --- |
-| Every push to a pull request | `blood check`, `blood test`, the build, the policy check and `blood check` on the separate packages, on Linux and macOS |
-| Every night on main, if it changed since the last pass | `blood run rakt.bench` on both, `rakt.compare` on Linux and the Mac app packages |
-| Every push to a `release/` branch | Both full suites, the Linux comparison and Mac packaging |
-| Every `v` tag | Link to a verified release run on the same commit, or run the full matrix |
+| Every push to a pull request that changes more than Markdown | `blood check`, `blood test`, the build, the policy check and `blood check` on the separate packages, on Linux |
+| Every merge to main that changes more than Markdown | The same checks on macOS. A newer merge replaces an older run |
+| Twice a day on main, if it changed since the last pass | The full suite on both, `rakt.compare` on Linux and the packages for both. If everything passes, a [release](#releases) |
+| Every push to a `release/` branch | Both full suites, the Linux comparison and the packages |
+| Every push to a `release/verify-` branch | The same, on Linux only |
+| Every `v` tag | Link to a verified release run on the same commit, or run the full matrix. Then a [release](#releases) |
+
+### Split the suite
+
+Nightly splits the suite over six Linux and three macOS machines. Each machine runs `--part`, and a last job joins the reports. Every group of checks belongs to exactly one part. The join refuses a missing part or one from another commit, platform or split, then checks the [reviewed counters](../bench/baselines.json) that span parts. To do the same by hand, use one clean checkout per part.
+
+```sh
+blood run rakt.bench -- --part 1/3   # also 2/3 and 3/3, on any machine of the same kind
+# collect each out/benchmarks/part-K.json in one checkout, then
+blood run rakt.bench -- --join 3
+```
+
+GitHub runs only a few macOS jobs at a time for the whole repository. A full Mac suite on every `release/verify-` branch kept pull requests waiting for up to an hour, so those branches use Linux. When a change needs the full Mac suite, start **Nightly** by hand on its branch.
+
+### Releases
+
+Each passing run on main publishes a pre-release named `nightly-<date>-<commit>`. Each `v` tag publishes its own. Both carry the Mac apps, the Linux command line with the Buoy sample, the SDK and checksums. If a release for the tag already exists, the workflow adds only missing files and leaves its text alone. The Mac apps have a local signature and are not notarized.
 
 Pull requests don't run the full suite in CI. Authors run `blood run rakt.bench` and `blood run rakt.compare -- HEAD^1` on the committed revision and post the results. Before a release, push its commit to a `release/` branch and tag it only after both platforms pass. To run the full suite on any other branch, start **Nightly** by hand from the Actions page.
 
@@ -71,10 +89,9 @@ Pull requests don't run the full suite in CI. Authors run `blood run rakt.bench`
 
 Open the tag's **plan** summary. A reused result links to the original Nightly run.
 The most recent release push for this exact commit must have started within
-24 hours, after the last successful main run. Both platform jobs must have
-passed the shared suite and published the report. Linux must also have passed
-the speed comparison and macOS must have packaged the apps and built the
-separate Metal consumer. A successful retry can supply the missing platform.
+24 hours, after the last successful main run. Both platforms must have joined
+all their parts. The **speed** comparison must have passed and **package
+macos-arm64** must have packaged the apps and built the separate Metal consumer. A successful retry can supply the missing platform.
 Incomplete job lists, missing steps and failed release lookups all trigger a
 fresh matrix. Manual runs always request fresh checks.
 
@@ -102,7 +119,7 @@ as the main comparison changes or the proof expires.
 
 If a nightly job fails on main, the workflow opens an issue or adds to the open one. Fix that before merging other work.
 
-GitHub cancels a macOS job when no runner is free, with the message "The job was not acquired by Runner". That job did not run, so it is neither a pass nor a failure of the code. Run it again. The next nightly run also repeats a revision that did not pass on both platforms.
+GitHub cancels a macOS job when no runner is free, with the message "The job was not acquired by Runner". That job did not run, so it is neither a pass nor a failure of the code. [Retry missing runners](../.github/workflows/retry.yml) starts it again, up to three times. After that, run it again by hand. The next nightly run also repeats a revision that did not pass on both platforms.
 
 ## What the report measures
 

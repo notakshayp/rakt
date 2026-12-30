@@ -46,7 +46,7 @@ Physics reuses its own storage and needs no change. A world still allocates whil
 Two checks run every night on main and before a release. Pull request authors run both on their own machine and post the results. See [when each suite runs](benchmarks.md#when-each-suite-runs).
 
 1. **Reviewed baselines** runs in the shared suite on Linux and macOS. [The file](../bench/baselines.json) lists counters such as draws, triangles, uploaded bytes and allocations with the most each may reach. They depend on the work and not on the machine, so one unit over the ceiling fails and names the counter. A missing counter also fails. Lower a ceiling when a change improves it. Raise one only in a reviewed change that explains why.
-2. **Speed against the base revision** runs on Linux in the same job, so both versions share one machine. The nightly base is the last main revision that passed. Reproduce it from a committed checkout with `blood run rakt.compare -- HEAD^1`, or name any revision.
+2. **Speed against the base revision** runs on Linux in its own **speed** job, so both versions share one machine. The nightly base is the last main revision that passed. Reproduce it from a committed checkout with `blood run rakt.compare -- HEAD^1`, or name any revision.
 
 The speed check builds the hot path benchmark from both revisions. It runs one system at a time, old and new back to back, in twelve pairs of alternating order. Each run contributes its fastest tenth of frames, because other work on the host can only add time.
 
