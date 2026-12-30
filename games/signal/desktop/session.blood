@@ -1,0 +1,163 @@
+namespace rakt.signal
+
+// The Direct3D 12 game from opening a device to letting go of it. The installed
+// player and the root command run this same code. It never compiles a shader.
+
+@derive(Copy,Eq)
+priv enum Mode { Play, Capture, Bench, Smoke, Demo, Route, Recover }
+priv struct Options { mode:Mode = .Play, dir:str = "", wish:d3d12.Wish = .{} }
+
+/// What outlives a device.
+pub struct Past {
+    /// Why it was lost, and only once nothing of it is left. Then, and never
+    /// after a mere timeout, another device may take over.
+    lost:Option<u32> = .None
+    /// True only when the loss interrupted play, before shutdown diagnostics.
+    interrupted:bool = false
+    /// What the sound of each session left behind, in order.
+    audio:Vec<SeaReport> = []
+}
+pub fn Past.audio_total(p:Past) -> SeaReport { let all = SeaReport {}; for a in p.audio { all = all.plus(a) }; all }
+pub fn Past.audio_each(p:Past,muted:bool) -> str {
+    let all = "["
+    for a in p.audio { if all.len() > 1 { all.push(",") }; all.push(a.json(muted)) }
+    all.push("]")
+    all
+}
+
+/// One device with its window and its sound, from opening to letting go. A test
+/// can put its own in place, for example one that is lost.
+priv service Session {
+    fn run(o:Options,code:Shaders,mut h:Helm,mut past:Past) -> Result<str,str>
+}
+priv layer OnWindows: Session
+    needs { d3d12.Direct,d3d12.Pipes,d3d12.RecoveryTest,winhost.Win32,waveout.Wave,std.sys.Fs,std.sys.Clock } {
+    fn run(o:Options,code:Shaders,mut h:Helm,mut past:Past) -> Result<str,str> { attempt(o,code,mut h,mut past) }
+}
+
+/// Whether nothing is left that could still show a picture in the window. A
+/// device that did not come to rest keeps its swap chain, and a reference that
+/// is left may belong to one.
+priv fn window_free(end:Result<u32,d3d12.Fault>) -> bool { match end { .Ok(left) => left == 0, .Err(_) => false } }
+
+priv fn offscreen(mut d:d3d12.Device,p:d3d12.Pipeline,o:Options)
+    -> Result<str,d3d12.Fault> needs { d3d12.Direct,d3d12.Pipes,std.sys.Fs,std.sys.Clock } {
+    let target = d3d12.image(mut d,.{wide:WIDTH,tall:HEIGHT,format:d3d12.RGBA8,uses:d3d12.TARGET})?
+    let result = if o.mode == .Bench { measure(mut d,p,mut target,o.dir) } else { capture(mut d,p,mut target,o.dir) }
+    let _ = d3d12.abandon(mut d)
+    d3d12.drop_image(mut d,move target)?
+    move result
+}
+
+priv fn session(mut d:d3d12.Device,code:Shaders,o:Options,mut h:Helm,mut window:Option<winhost.Window>,mut past:Past)
+    -> Result<str,d3d12.Fault> needs { d3d12.Direct,d3d12.Pipes,d3d12.RecoveryTest,winhost.Win32,waveout.Wave,std.sys.Fs,std.sys.Clock } {
+    let p = d3d12.draw_pipeline(mut d,code.vs,code.ps,.{binds:.{constants:64,seen:.Vertex},format:d3d12.RGBA8})?
+    let result = if o.mode == .Capture || o.mode == .Bench { offscreen(mut d,p,o) }
+        else { play_desktop(mut d,p,mut h,o.mode,mut window,mut past) }
+    d3d12.drop_pipeline(mut d,move p)?
+    move result
+}
+
+priv fn attempt(o:Options,code:Shaders,mut h:Helm,mut past:Past) -> Result<str,str>
+    needs { d3d12.Direct,d3d12.Pipes,d3d12.RecoveryTest,winhost.Win32,waveout.Wave,std.sys.Fs,std.sys.Clock } {
+    past.lost = .None
+    past.interrupted = false
+    let d = match d3d12.open(o.wish) { .Ok(x) => x, .Err(e) => { return .Err(d3d12.explain(e)) } }
+    let card = "\"adapter\":${d.adapter.index},\"name\":${std.json.encode(d.adapter.name)},\"driver\":${std.json.encode(d.adapter.driver)},\"software\":${d.adapter.software},\"validation\":${d.validated}"
+    // A failed queue wait can defer release of a swap chain until shut.
+    // Keep the HWND alive through that last wait.
+    let window:Option<winhost.Window> = .None
+    let result = session(mut d,code,o,mut h,mut window,mut past)
+    let removed:Option<u32> = if d.lost { .Some(d.reason) } else { .None }
+    let debug = d3d12.notes(mut d)
+    let end = d3d12.shut(move d)
+    let free = window_free(end)
+    let held = !free && window is .Some(_)
+    let closed = match move window {
+        .Some(w) => if free { winhost.shut(move w) } else { winhost.retain(move w); true }
+        .None => true
+    }
+    // The caller only reports this and ends, and the window goes with the process.
+    let note = if held { ", window kept until the process ends" } else { "" }
+    let left = match move end { .Ok(x) => x, .Err(e) => { return .Err("${d3d12.explain(e)}$note") } }
+    if left != 0 { return .Err("device references left: $left$note") }
+    if !closed { return .Err("close window") }
+    past.lost = removed
+    past.interrupted = removed is .Some(_) && result is .Err(_) && !h.over
+    let fields = match move result { .Ok(x) => x, .Err(e) => { return .Err(d3d12.explain(e)) } }
+    if !debug.is_empty() { return .Err("D3D12: ${std.json.encode(debug)}") }
+    .Ok("$card,\"references_left\":$left,$fields")
+}
+
+/// Play with the cooked shaders beside the running executable.
+priv fn run_installed(o:Options) -> Result<str,str>
+    needs { Module,d3d12.Direct,d3d12.Pipes,d3d12.RecoveryTest,winhost.Win32,waveout.Wave,std.sys.Fs,std.sys.Clock } {
+    if o.mode == .Route { return .Ok("{${inspect_fields()}}") }
+    run_at(o,directory()?)
+}
+
+priv fn run_at(o:Options,base:str) -> Result<str,str>
+    needs { d3d12.Direct,d3d12.Pipes,d3d12.RecoveryTest,winhost.Win32,waveout.Wave,std.sys.Fs,std.sys.Clock } {
+    run_with(o,shaders(base)?)
+}
+
+/// Play with stages that somebody has checked already.
+priv fn run_with(o:Options,code:Shaders) -> Result<str,str>
+    needs { d3d12.Direct,d3d12.Pipes,d3d12.RecoveryTest,winhost.Win32,waveout.Wave,std.sys.Fs,std.sys.Clock } {
+    if !o.dir.is_empty() { std.sys.Fs.make_dir_all(o.dir) ?? return .Err("create output directory") }
+    let report = provide { OnWindows } { drive(o,code) }?
+    if !o.dir.is_empty() {
+        std.sys.Fs.write_atomic(std.path.join(o.dir,"report.json"),report) ?? return .Err("write report")
+    }
+    .Ok(move report)
+}
+
+priv fn drive(o:Options,code:Shaders) -> Result<str,str> needs { Session } {
+    let past = Past {}
+    let result = relay(o,code,mut past)
+    if past.audio_total().clean() { return move result }
+    let why = "audio cleanup: ${past.audio_each(o.mode != .Play)}"
+    match move result {
+        .Err(e) => .Err("$e, $why")
+        // A person who pulled the plug of the headphones has still played well.
+        // An automatic run and a recovery have to leave nothing behind.
+        .Ok(report) => if o.mode == .Play && past.audio.len() < 2 { .Ok(move report) } else { .Err(move why) }
+    }
+}
+
+priv fn relay(o:Options,code:Shaders,mut past:Past) -> Result<str,str> needs { Session } {
+    let h = Helm {}
+    let first = Session.run(o,code,mut h,mut past)
+    // One bounded restart for live play. Never splice failed samples into
+    // benchmark results. Release keys held through the loss of focus.
+    let lost = past.lost
+    // Removal discovered while closing a finished session must not reopen it.
+    let retry = first is .Err(_) && past.interrupted && lost is .Some(_) && (o.mode == .Play || o.mode == .Recover)
+    let loss = if lost is .Some(reason) { "\"${d3d12.hex(reason)}\"" } else { "null" }
+    let tick = h.boat.tick
+    let fields = if retry {
+        let resumed = Helm {boat:h.boat,look:Look {yaw:h.look.yaw,pitch:h.look.pitch}}
+        let after = Session.run(o,code,mut resumed,mut past)?
+        if o.mode == .Recover {
+            let expected = Boat {}
+            for i in 0u64..48 { step(mut expected,pilot(i)) }
+            if tick != 24 || resumed.boat.tick != 48 || resumed.boat.x != expected.x ||
+                resumed.boat.z != expected.z || resumed.boat.yaw != expected.yaw {
+                return .Err("the course changed across device loss")
+            }
+        }
+        after
+    } else { first? }
+    if o.mode == .Recover && !retry { return .Err("expected a device removal") }
+    // `audio` adds the sessions up. `audio_sessions` tells them apart.
+    let muted = o.mode != .Play
+    let audio = if past.audio.is_empty() { "" } else { ",\"audio\":${past.audio_total().json(muted)},\"audio_sessions\":${past.audio_each(muted)}" }
+    .Ok("{\"ok\":true,\"backend\":\"d3d12\",\"recovered\":$retry,\"removal_reason\":$loss,\"resume_tick\":${if retry { tick } else { 0 }},$fields$audio}")
+}
+
+priv fn print_result(move result:Result<str,str>) -> u8 needs { std.sys.Stdio } {
+    match move result {
+        .Ok(text) => { std.sys.Stdio.write_out("$text\n") ?? return 3; 0 }
+        .Err(why) => { std.sys.Stdio.eprintln("{\"ok\":false,\"error\":${std.json.encode(why)}}"); 1 }
+    }
+}

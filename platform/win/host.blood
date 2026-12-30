@@ -1,0 +1,199 @@
+namespace rakt.win
+
+/// What this host can show. `main` and `capabilities` read these, so a command
+/// is never offered before it works.
+pub const GAMES:bool = true
+/// `mcp --project ROOT --visible`.
+pub const VISIBLE:bool = true
+
+/// What the loop asks of its window. A test answers from a list.
+priv enum Order { Look, Show {shot:Shot,title:str}, Size {wide:u64,tall:u64}, Rest {ms:u32} }
+priv struct Reply { ok:bool = true, events:Vec<winhost.Event> = [], closing:bool = false, drawable:bool = true, focused:bool = false, wide:u64 = 0, tall:u64 = 0 }
+
+/// So many pictures in a row may fail before the window counts as broken. A
+/// locked screen or a remote session that ends refuses some.
+priv const REFUSED:u64 = 120
+priv const SMOKE_FRAMES:u64 = 60
+/// A smoke run that cannot draw ends after so many passes.
+priv const SMOKE_PASSES:u64 = 2000
+
+/// Turn until someone quits. `agent` answers what an agent asks and says false
+/// when it is gone. It has a turn in every pass, also while the game stands
+/// still or nobody can see it. Returns the exit code.
+priv fn turn(mut d:Desk,mut m:Mixer,smoke:bool,agent:(mut rakt.host.Session) -> bool,front:(Order) -> Reply) -> u8
+    needs { waveout.Wave,std.sys.Clock,std.sys.Stdio,std.sys.Fs } {
+    let refused = 0u64
+    let passes = 0u64
+    loop {
+        let now = front(.Look)
+        for e in now.events {
+            match d.hear(e) {
+                .Quit => { return left(smoke) }
+                .Capture => { if !capture(d) { return 3 } }
+                .Nothing => {}
+            }
+        }
+        if now.closing { return left(smoke) }
+        if !agent(mut d.s) { return 0 }
+        let started = std.sys.Clock.now()
+        d.advance(started)
+        hear(mut m,d.listen())
+        feed(mut m,d.sounding())
+        if now.drawable && d.changed() {
+            let title = d.title()
+            if front(.Show {shot:d.draw(),title:move title}).ok { d.done(); refused = 0 }
+            else {
+                refused += 1
+                if smoke || refused >= REFUSED {
+                    if !d.server { std.sys.Stdio.eprintln("Windows refused the picture") }
+                    return 4
+                }
+            }
+            // A slow picture took time from the sound.
+            feed(mut m,d.sounding())
+        }
+        if smoke {
+            passes += 1
+            if d.frames == 10 && !front(.Size {wide:640,tall:360}).ok { return stuck("resize") }
+            if d.frames == 15 && (now.wide != 640 || now.tall != 360) { return stuck("resize") }
+            if d.frames == 20 && !front(.Size {wide:960,tall:540}).ok { return stuck("resize") }
+            if d.frames == 25 && (now.wide != 960 || now.tall != 540) { return stuck("resize") }
+            if d.frames >= SMOKE_FRAMES {
+                std.sys.Stdio.eprintln("Presented ${d.frames} frames, tick ${d.s.world.tick}, focus ${now.focused}")
+                return 0
+            }
+            if passes >= SMOKE_PASSES { return stuck("draw") }
+        }
+        let spent = (std.sys.Clock.now()-started)/1000000
+        let wait = d.wait_ms().to_u64()
+        let _ = front(.Rest {ms:if spent+1 < wait { (wait-spent).to_u32() } else { 1 }})
+    }
+}
+/// A smoke run that somebody closed did not see everything.
+priv fn left(smoke:bool) -> u8 needs { std.sys.Stdio } { if smoke { std.sys.Stdio.eprintln("The window closed early"); 4 } else { 0 } }
+priv fn stuck(what:str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("The window did not $what"); 4 }
+
+/// When watching a capture, the name alone does not say which file it is.
+/// A different spelling or a hard link can still lead to the same recording.
+priv fn separate(watched:str) -> bool needs { std.sys.Fs } {
+    if watched.is_empty() { return true }
+    let info = std.sys.Fs.stat(watched) ?? return false
+    let id = info.file_id() ?? return false
+    for path in ["out/live.rkt","out/live.png"] {
+        if std.sys.Fs.exists(path) ?? return false {
+            let dest = std.sys.Fs.stat(path) ?? return false
+            let other = dest.file_id() ?? return false
+            if other == id { return false }
+        }
+    }
+    true
+}
+
+priv fn capture_folder(watched:str) -> Option<str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("out") ?? return .None
+    if separate(watched) { return .Some("out") }
+    for i in 0u64..1000 {
+        let dir = "out/watch-$i"
+        let made:Result<(),std.sys.IoError> = try std.sys.Fs.create_dir_mode(dir,448)
+        match made {
+            .Ok(_) => return .Some(move dir)
+            .Err(e) => if !(e.kind is .Exists) { return .None }
+        }
+    }
+    .None
+}
+
+/// The recording and the picture of this moment, for a checkout.
+priv fn capture(d:Desk) -> bool needs { std.sys.Fs,std.sys.Stdio } {
+    // An empty recording cannot be replayed. Keep the last good pair while
+    // waiting at the start screen or at the beginning of a replay.
+    if d.s.tape.frames.is_empty() {
+        if !d.server { std.sys.Stdio.eprintln("Play at least one tick before capturing") }
+        return true
+    }
+    let folder = capture_folder(d.watched_file) ?? {
+        if !d.server { std.sys.Stdio.eprintln("Cannot create a capture folder in out") }
+        return false
+    }
+    let ok = try {
+        std.sys.Fs.write_atomic("$folder/live.rkt",std.json.encode(d.s.tape))?
+        std.sys.Fs.write_atomic("$folder/live.png",rakt.pixels.png(rakt.host.draw(d.s.world)))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    // The client's error pipe can be full, independently of standard output.
+    if !d.server { std.sys.Stdio.eprintln(if ok { "Captured tick ${d.s.world.tick} in $folder" } else { "Cannot write to $folder" }) }
+    ok
+}
+
+/// Whole pixels for each pixel of the small picture: three on an ordinary
+/// screen, more on a dense one.
+priv fn enlarge(dpi:u32) -> u64 { std.num.clamp<u64>(dpi.to_u64()*3/96,3,6) }
+
+/// A verified recording or a game for a person. No protocol or client pipes.
+/// An empty watched path means a game or a packaged replay with captures off.
+pub fn launch_game(scene:str,smoke:bool,source:rakt.host.Tape,dev:bool,watched:str) -> u8
+    needs { winhost.Win32,waveout.Wave,std.sys.Clock,std.sys.Stdio,std.sys.Fs } {
+    let d = desk(scene,false,smoke,source,dev,.{})
+    d.watched_file = watched.clone()
+    window(mut d,{ mut s => true })
+}
+
+/// Visible MCP. Only protocol replies go to the client. Neither output stream
+/// may stop the window waiting for its reader.
+pub fn launch_server(traces:rakt.host.Recordings) -> u8
+    needs { winhost.Win32,waveout.Wave,Stdin,std.sys.Clock,std.sys.Stdio,std.sys.Fs } {
+    let input = stdin_feed()
+    if !listen(mut input) { return 4 }
+    let d = desk("gate",true,false,rakt.host.record(.{}),true,traces)
+    let proto = rakt.host.protocol()
+    let code = window(mut d,{ mut s => pump_stdin(mut input,mut s,mut proto) })
+    farewell(mut input)
+    code
+}
+
+/// Exit 0 on success, 3 on a failed capture and 4 on a window or smoke failure.
+priv fn window(mut d:Desk,agent:(mut rakt.host.Session) -> bool) -> u8
+    needs { winhost.Win32,waveout.Wave,std.sys.Clock,std.sys.Stdio,std.sys.Fs } {
+    let server = d.server
+    let smoke = d.smoke
+    let w = match winhost.open("RAKT",960,540) {
+        .Err(why) => {
+            if !server { std.sys.Stdio.eprintln("No window: ${why.call} (code ${why.code})") }
+            return 4
+        }
+        .Ok(real) => real
+    }
+    let scale = enlarge(winhost.view(w).dpi)
+    if !smoke && scale != 3 { let _ = winhost.set_size(mut w,scale*320,scale*180) }
+    let paper = winhost.paper()
+    let title = ""
+    let code = 4u8
+    match mixer(smoke) {
+        .None => {}
+        .Some(m) => {
+            code = turn(mut d,mut m,smoke,agent,{ order => answer(mut w,mut paper,mut title,order) })
+            let sound = hush(move m,if smoke { 500 } else { 0 })
+            if smoke && !quiet_end(sound) { std.sys.Stdio.eprintln("The sound device was not given back"); code = 4 }
+        }
+    }
+    // The picture first: it needs its window.
+    let _ = winhost.put_away(w,move paper)
+    if !winhost.shut(move w) { if !server { std.sys.Stdio.eprintln("The window did not close") }; if code == 0 { code = 4 } }
+    code
+}
+
+priv fn answer(mut w:winhost.Window,mut paper:winhost.Picture,mut title:str,order:Order) -> Reply needs { winhost.Win32 } {
+    match order {
+        .Look => {
+            let events = winhost.pump(mut w)
+            let v = winhost.view(w)
+            .{events:move events,closing:winhost.closing(w),drawable:v.drawable,focused:v.focused,wide:v.wide,tall:v.tall}
+        }
+        .Show {shot,title:name} => {
+            if name != title && winhost.set_title(mut w,name) { title = name.clone() }
+            .{ok:winhost.present(w,mut paper,shot.rgb.view_of(),shot.wide,shot.tall)}
+        }
+        .Size {wide,tall} => .{ok:winhost.set_size(mut w,wide,tall)}
+        .Rest {ms} => { winhost.rest(ms); .{} }
+    }
+}

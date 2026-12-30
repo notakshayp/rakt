@@ -28,7 +28,9 @@ blood test
 | --- | --- | --- |
 | Apple Silicon | `blood build -o rakt` | `./rakt play` |
 | Linux x86-64 | `blood build rakt.headless -o rakt` | `./rakt scenario run signal --json` |
-| Windows x64 | `blood run rakt.windows` | `LastLight.exe` from the [printed folder](docs/windows.md#build-and-play-last-light) |
+| Windows x64 | `blood build -o rakt.exe` | `.\rakt.exe play` |
+
+On Windows, `blood run rakt.windows` packages [Last Light as a separate player](docs/windows.md#build-and-play-last-light).
 
 In Last Light, steer with **WASD**. Press **Space** within six metres of the buoy and watch the red light turn green. **N** switches between sunset and night.
 

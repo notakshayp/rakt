@@ -4,7 +4,7 @@
 
 Run `./rakt play` or `./rakt play signal` from the project on an Apple Silicon Mac with Metal. Click in the window, then drag with the left button or hold the arrows to look around. **C** faces the bow. **N** switches lighting. Tap **D** briefly to line up with the beacon, hold **W** to accelerate and release it to coast. **S** reverses and **A** turns left. Press **Space** inside six metres. Once the lamp changes, you can still look around. **R** restarts at sunset. **Esc** quits. The title shows distance and the next action. Switching away stops the sound and clears held controls.
 
-On Windows x64, `blood run rakt.windows` builds a separate player for Direct3D 12. Keyboard and mouse work the same way and an XInput controller is supported. `rakt play` stays a Mac command. See [Windows](windows.md#build-and-play-last-light).
+On Windows x64, `.\rakt.exe play` runs the checkout on Direct3D 12 and `blood run rakt.windows` builds a separate player. Keyboard and mouse work the same way and an XInput controller is supported. See [Windows](windows.md#the-root-command).
 
 ## One course, two skies
 
@@ -40,7 +40,7 @@ The p95 difference of 1.591 ms covers the entire lighting change. Isolating the 
 
 ## Reproduce
 
-These steps need a Mac. For Windows use the [release builder](windows.md#build-and-play-last-light) and `LastLight.exe --capture DIR`.
+These steps need a Mac, and `rakt.signal_game` is the Mac app only. For Windows use the [release builder](windows.md#build-and-play-last-light) and `LastLight.exe --capture DIR`.
 
 From a clean checkout, build a local app. Skip the line that writes `film.txt` for interactive play, or use `stills.txt` instead for only the paired checkpoints and controls. A film run writes hundreds of PNGs next to the bundle.
 

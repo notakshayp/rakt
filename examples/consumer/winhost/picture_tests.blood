@@ -1,0 +1,330 @@
+namespace winhost
+
+/// A window made of numbers. It scales the way COLORONCOLOR does, keeps its
+/// rows from the top as a screen does, and counts everything that must not
+/// happen: memory used after it went, and a device context that is never left.
+priv struct Easel {
+    slots:Vec<u64>, wide:u64, tall:u64, seen:Vec<u32>, touched:Vec<u32>, spare:u64 = 0, live:Vec<u64> = [], heads:Vec<Head> = [], stores:Vec<Vec<u32>> = [],
+    next:u64 = 0x10000, stales:u64 = 0, open:u64 = 0, begins:u64 = 0, ends:u64 = 0, gets:u64 = 0, wrong:u64 = 0, sharp:i64 = -1,
+    no_memory:bool = false, no_context:bool = false, no_stretch:bool = false,
+    tries:u64 = 0, due:u64 = 0, clock:u64 = 5000, refusals:u64 = 0
+}
+priv const WINDOW:u64 = 77
+priv const CASE:u64 = 0x1000000
+priv const NOTHING:u32 = 0xABCDEF
+priv fn easel(wide:u64,tall:u64) -> Easel { .{slots:[CASE],wide:wide,tall:tall,seen:Vec.filled<u32>(wide*tall,NOTHING),touched:Vec.filled<u32>(wide*tall,0)} }
+priv fn easel_size(mut e:Easel,wide:u64,tall:u64) { e.wide = wide; e.tall = tall; easel_wipe(mut e) }
+priv fn easel_wipe(mut e:Easel) { e.seen = Vec.filled<u32>(e.wide*e.tall,NOTHING); e.touched = Vec.filled<u32>(e.wide*e.tall,0) }
+priv fn easel_at(e:Easel,at:u64) -> Option<u64> { for i in 0..e.live.len() { if e.live[i] == at { return .Some(i) } }; .None }
+priv fn easel_dot(mut e:Easel,x:i32,y:i32,v:u32) {
+    if x < 0 || y < 0 || x.to_u64() >= e.wide || y.to_u64() >= e.tall { e.wrong += 1; return }
+    let i = y.to_u64()*e.wide+x.to_u64()
+    e.seen[i] = v
+    e.touched[i] += 1
+}
+priv layer OnEasel(m:view std.sync.Mutex<Easel>): Screen {
+    fn box_of(h:u64) -> u64 { m.with { mut e => if h == WINDOW { e.slots[0] } else { 0 } } }
+    fn number(at:u64) -> u64 { m.with { mut e => if at == CASE+TRIES { e.tries } else if at == CASE+DUE { e.due } else if at != CASE+SPARE { e.wrong += 1; 0 } else { e.spare } } }
+    fn set_number(at:u64,v:u64) { m.with { mut e => if at == CASE+TRIES { e.tries = v; return }; if at == CASE+DUE { e.due = v; return }; if at != CASE+SPARE || (v != 0 && easel_at(e,v) is .None) { e.wrong += 1 }; e.spare = v } }
+    fn take(bytes:u64) -> u64 { m.with { mut e =>
+        if e.no_memory { return 0 }
+        let at = e.next
+        e.next += 0x1000000
+        e.live.push(at)
+        e.heads.push(.{wide:0,tall:0,room:0})
+        e.stores.push(Vec.filled<u32>((bytes-HEAD)/4,0))
+        at
+    } }
+    fn give(at:u64) { m.with { mut e =>
+        // Never while the window can still reach it.
+        if e.spare == at { e.wrong += 1 }
+        let .Some(i) = easel_at(e,at) else { e.wrong += 1; return }
+        e.live[i] = 0
+    } }
+    fn head(at:u64) -> Head { m.with { mut e => let .Some(i) = easel_at(e,at) else { e.wrong += 1; return .{wide:0,tall:0,room:0} }; e.heads[i] } }
+    fn set_head(at:u64,v:Head) { m.with { mut e => let .Some(i) = easel_at(e,at) else { e.wrong += 1; return }; e.heads[i] = v } }
+    fn pixels(at:u64,from:[u32]) { m.with { mut e =>
+        let .Some(i) = easel_at(e,at-HEAD) else { e.wrong += 1; return }
+        if from.len() > e.stores[i].len() { e.wrong += 1; return }
+        for k in 0..from.len() { e.stores[i][k] = from[k] }
+    } }
+    fn now() -> u64 { m.with { mut e => e.clock } }
+    fn sharp(context:i64) -> i64 { m.with { mut e => let was = e.sharp; e.sharp = context; was } }
+    fn inside(h:u64) -> (u64,u64) { m.with { mut e => if h == WINDOW { (e.wide,e.tall) } else { (0,0) } } }
+    fn begin(_h:u64,mut p:Paint) -> u64 {
+        let dc = m.with { mut e => if e.no_context { return 0 }; e.begins += 1; e.open += 1; 5 }
+        p.dc = dc
+        dc
+    }
+    fn end(_h:u64,mut p:Paint) { let dc = p.dc; m.with { mut e => e.ends += 1; if dc != 5 || e.open == 0 { e.wrong += 1 } else { e.open -= 1 } } }
+    fn stale(_h:u64) { m.with { mut e => e.stales += 1 } }
+    fn context(_h:u64) -> u64 { m.with { mut e => if e.sharp != PER_MONITOR { e.wrong += 1 }; if e.no_context { return 0 }; e.gets += 1; e.open += 1; 5 } }
+    fn leave(_h:u64,dc:u64) { m.with { mut e => if dc != 5 || e.open == 0 { e.wrong += 1 } else { e.open -= 1 } } }
+    fn black(_dc:u64,r:Rect) { m.with { mut e =>
+        if e.open == 0 { e.wrong += 1 }
+        for y in r.top..r.bottom { for x in r.left..r.right { easel_dot(mut e,x,y,0) } }
+    } }
+    fn stretch(_dc:u64,to:Rect,h:Head,at:u64) -> bool { m.with { mut e =>
+        if e.no_stretch { e.refusals += 1; return false }
+        if e.open == 0 { e.wrong += 1 }
+        let .Some(i) = easel_at(e,at-HEAD) else { e.wrong += 1; return false }
+        let info = bitmap(h)
+        // Only a positive height says that the first row is the lowest.
+        if info.tall <= 0 || info.bits != 32 || info.packed != 0 { e.wrong += 1; return false }
+        let w = (to.right-to.left).to_u64()
+        let t = (to.bottom-to.top).to_u64()
+        for y in 0..t { for x in 0..w {
+            let row = h.tall.to_u64()-1-y*h.tall.to_u64()/t
+            let v = e.stores[i][row*h.wide.to_u64()+x*h.wide.to_u64()/w]
+            easel_dot(mut e,to.left+x.to_i32(),to.top+y.to_i32(),v)
+        } }
+        true
+    } }
+}
+/// Red below left, green below right, blue above left, white above right.
+priv fn landmarks(wide:u64,tall:u64) -> Vec<u32> {
+    let v = Vec.filled<u32>(wide*tall,0x101010)
+    v[0] = 0xFF0000
+    v[wide-1] = 0x00FF00
+    v[(tall-1)*wide] = 0x0000FF
+    v[wide*tall-1] = 0xFFFFFF
+    v
+}
+priv fn seen_at(e:Easel,x:u64,y:u64) -> u32 { e.seen[y*e.wide+x] }
+/// Everything drawn, and nothing drawn twice.
+priv fn once(e:Easel) -> bool { for n in e.touched { if n != 1 { return false } }; true }
+priv fn neat(e:Easel) -> bool { if e.wrong != 0 || e.open != 0 || e.begins != e.ends || e.spare != 0 || e.tries != 0 || e.sharp != -1 { return false }; for at in e.live { if at != 0 { return false } }; true }
+
+test "the native records have the sizes that Windows expects" {
+    assert std.mem.size_of<Bitmap>() == 40 && std.mem.size_of<Paint>() == 72 && std.mem.size_of<Head>() == HEAD
+    let b = bitmap(.{wide:320,tall:180,room:0})
+    assert b.size == 40 && b.wide == 320 && b.tall == 180 && b.planes == 1 && b.bits == 32 && b.packed == 0 && b.used == 0
+    // The box has 64 bytes behind its messages. The name comes first.
+    assert wide_text(NAME).len()*2 <= SPARE-(ROOM+1)*RAW && TRIES == SPARE+8 && DUE == TRIES+8 && DUE+8 <= (ROOM+1)*RAW+64
+}
+
+test "a picture keeps its shape in the middle of every window" {
+    let cases:Vec<(u64,u64,Rect)> = [
+        (960,540,.{left:0,top:0,right:960,bottom:540}),(640,360,.{left:0,top:0,right:640,bottom:360}),
+        (1920,540,.{left:480,top:0,right:1440,bottom:540}),(640,640,.{left:0,top:140,right:640,bottom:500}),
+        (17,17,.{left:0,top:4,right:17,bottom:13}),(1,1,.{left:0,top:0,right:1,bottom:1}),
+        (1,900,.{left:0,top:449,right:1,bottom:450}),(900,1,.{left:449,top:0,right:450,bottom:1}),
+        (65535,65535,.{left:0,top:14336,right:65535,bottom:51199})]
+    for (w,t,want) in cases { assert fit_picture(w,t,320,180) == want; assert fit_picture(w,t,640,360) == want }
+    for w in 1u64..200 { for t in 1u64..120 {
+        let r = fit_picture(w,t,320,180)
+        assert r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top && r.right.to_u64() <= w && r.bottom.to_u64() <= t
+        // In the middle, and as large as it can be.
+        let right = w.to_i32()-r.right
+        let below = t.to_i32()-r.bottom
+        assert right-r.left >= 0 && right-r.left <= 1 && below-r.top >= 0 && below-r.top <= 1
+        assert (r.left == 0 && right <= 1) || (r.top == 0 && below <= 1)
+    } }
+    for (w,t,a,b) in [(0u64,9u64,320u64,180u64),(9,0,320,180),(9,9,0,180),(9,9,320,0),(65536,9,320,180),(9,9,4097,1)] { assert fit_picture(w,t,a,b) == Rect {left:0,top:0,right:0,bottom:0} }
+}
+
+test "the lowest row is shown lowest, in the right colors, with black around it" {
+    let m = std.sync.Mutex.new(easel(48,40))
+    let v = landmarks(16,9)
+    provide { OnEasel(m) } {
+        let p = paper()
+        assert show(WINDOW,CASE,mut p,v.view_of(),16,9)
+        // Three times as large: rows 6 to 32.
+        m.with { mut e =>
+            assert once(e) && e.gets == 1 && e.stales == 0
+            assert seen_at(e,0,6) == 0x0000FF && seen_at(e,47,6) == 0xFFFFFF && seen_at(e,0,32) == 0xFF0000 && seen_at(e,47,32) == 0x00FF00
+            assert seen_at(e,2,8) == 0x0000FF && seen_at(e,3,8) == 0x101010 && seen_at(e,2,9) == 0x101010
+            assert seen_at(e,0,5) == 0 && seen_at(e,47,33) == 0 && seen_at(e,20,0) == 0 && seen_at(e,20,39) == 0
+        }
+        // Bars at the sides.
+        m.with { mut e => easel_size(mut e,64,18) }
+        assert show(WINDOW,CASE,mut p,v.view_of(),16,9)
+        m.with { mut e => assert once(e) && seen_at(e,15,0) == 0 && seen_at(e,16,0) == 0x0000FF && seen_at(e,47,17) == 0x00FF00 && seen_at(e,48,17) == 0 }
+        assert remove(WINDOW,CASE,move p)
+    }
+    assert neat(m.into_inner())
+}
+
+test "Windows gets the last picture again after a drag, a cover and a restore" {
+    let m = std.sync.Mutex.new(easel(32,18))
+    let v = landmarks(16,9)
+    provide { OnEasel(m) } {
+        // A window with a swap chain, or before its first picture.
+        for msg in [WM_PAINT,WM_ERASEBKGND,WM_SIZE,WM_KEYDOWN,WM_CLOSE] { assert repaint(WINDOW,msg) is .None }
+        assert repaint(WINDOW+1,WM_PAINT) is .None
+        let p = paper()
+        assert show(WINDOW,CASE,mut p,v.view_of(),16,9)
+        // The frame is dragged. `pump` does not return, yet everything is drawn.
+        m.with { mut e => easel_size(mut e,40,30) }
+        assert repaint(WINDOW,WM_SIZE) is .None
+        m.with { mut e => assert e.stales == 1 }
+        assert repaint(WINDOW,WM_ERASEBKGND) == .Some(1)
+        assert repaint(WINDOW,WM_PAINT) == .Some(0)
+        m.with { mut e => assert once(e) && e.begins == 1 && e.ends == 1 && seen_at(e,0,4) == 0x0000FF && seen_at(e,39,25) == 0x00FF00 }
+        // Everything else goes its usual way.
+        for msg in [WM_KEYDOWN,WM_CHAR,WM_CLOSE,WM_SETFOCUS,WM_NCDESTROY] { assert repaint(WINDOW,msg) is .None }
+        // Flat as its caption: nothing to draw, but Windows gets its answer.
+        m.with { mut e => easel_size(mut e,0,0) }
+        assert repaint(WINDOW,WM_PAINT) == .Some(0)
+        assert show(WINDOW,CASE,mut p,Vec.filled<u32>(144,0x336699).view_of(),16,9)
+        // What came while it was minimized shows afterwards.
+        m.with { mut e => easel_size(mut e,16,9) }
+        assert repaint(WINDOW,WM_PAINT) == .Some(0)
+        m.with { mut e => assert once(e) && seen_at(e,0,0) == 0x336699 }
+        assert remove(WINDOW,CASE,move p)
+        // Put away, it is an ordinary window again.
+        for msg in [WM_PAINT,WM_ERASEBKGND,WM_SIZE] { assert repaint(WINDOW,msg) is .None }
+    }
+    assert neat(m.into_inner())
+}
+
+test "a larger picture gets new memory, a smaller one uses it again" {
+    let m = std.sync.Mutex.new(easel(32,18))
+    let small = landmarks(16,9)
+    let large = landmarks(32,18)
+    provide { OnEasel(m) } {
+        let p = paper()
+        assert show(WINDOW,CASE,mut p,small.view_of(),16,9) && show(WINDOW,CASE,mut p,small.view_of(),16,9)
+        m.with { mut e => assert e.live.len() == 1 }
+        assert show(WINDOW,CASE,mut p,large.view_of(),32,18)
+        m.with { mut e => assert e.live.len() == 2 && e.live[0] == 0 && seen_at(e,1,0) == 0x101010; easel_wipe(mut e) }
+        assert show(WINDOW,CASE,mut p,small.view_of(),16,9)
+        m.with { mut e => assert e.live.len() == 2 && once(e) && seen_at(e,1,0) == 0x0000FF && seen_at(e,31,17) == 0x00FF00 }
+        assert remove(WINDOW,CASE,move p)
+    }
+    assert neat(m.into_inner())
+}
+
+test "a wrong size, no memory and a refusal leave the last picture in place" {
+    let m = std.sync.Mutex.new(easel(16,9))
+    let v = landmarks(16,9)
+    provide { OnEasel(m) } {
+        let p = paper()
+        let none:Vec<u32> = []
+        assert !show(WINDOW,CASE,mut p,none.view_of(),0,0)
+        for (w,t) in [(16u64,8u64),(0,9),(16,0),(4097,1),(1,4097),(17179869184,17179869184)] {
+            assert !show(WINDOW,CASE,mut p,v.view_of(),w,t)
+        }
+        assert !show(0,CASE,mut p,v.view_of(),16,9) && !show(WINDOW,0,mut p,v.view_of(),16,9)
+        m.with { mut e => assert e.live.is_empty() && e.gets == 0; e.no_memory = true }
+        assert !show(WINDOW,CASE,mut p,v.view_of(),16,9)
+        m.with { mut e => e.no_memory = false }
+        assert show(WINDOW,CASE,mut p,v.view_of(),16,9)
+        // A larger one finds no memory. The old one still answers Windows.
+        m.with { mut e => e.no_memory = true; easel_wipe(mut e) }
+        assert !show(WINDOW,CASE,mut p,landmarks(32,18).view_of(),32,18)
+        assert repaint(WINDOW,WM_PAINT) == .Some(0)
+        m.with { mut e => assert once(e) && seen_at(e,0,0) == 0x0000FF; e.no_memory = false; e.no_stretch = true }
+        assert !show(WINDOW,CASE,mut p,Vec.filled<u32>(144,7).view_of(),16,9)
+        // It asks to be painted, and answers even when that fails again.
+        m.with { mut e => assert e.stales == 1 }
+        assert repaint(WINDOW,WM_PAINT) == .Some(0)
+        m.with { mut e => e.no_stretch = false; easel_wipe(mut e) }
+        assert repaint(WINDOW,WM_PAINT) == .Some(0)
+        m.with { mut e => assert seen_at(e,3,3) == 7; e.no_context = true }
+        assert !show(WINDOW,CASE,mut p,v.view_of(),16,9) && repaint(WINDOW,WM_PAINT) is .None
+        m.with { mut e => e.no_context = false }
+        // It never moves to another window.
+        assert !show(WINDOW+1,CASE,mut p,v.view_of(),16,9)
+        assert remove(WINDOW,CASE,move p) && remove(WINDOW,CASE,paper())
+    }
+    assert neat(m.into_inner())
+}
+
+test "a picture of another window is kept, not freed under it" {
+    let m = std.sync.Mutex.new(easel(16,9))
+    provide { OnEasel(m) } {
+        let p = paper()
+        assert show(WINDOW,CASE,mut p,landmarks(16,9).view_of(),16,9)
+        assert !remove(WINDOW+1,CASE,move p)
+        assert repaint(WINDOW,WM_PAINT) == .Some(0)
+    }
+    let e = m.into_inner()
+    assert e.wrong == 0 && e.live[0] != 0 && e.spare == e.live[0]
+}
+
+/// Passes of a loop that has nothing to present, `ms` apart, as `pump` makes them.
+priv fn idle(m:view std.sync.Mutex<Easel>,count:u64,ms:u64) needs { Screen } { for _ in 0..count { m.with { mut e => e.clock += ms }; mend(WINDOW,CASE) } }
+
+test "a request that could not be drawn is made good by the loop, without another one" {
+    // Windows refuses the pixels, or even the device context.
+    for blind in [false,true] {
+        let m = std.sync.Mutex.new(easel(48,40))
+        provide { OnEasel(m) } {
+            let p = paper()
+            assert show(WINDOW,CASE,mut p,landmarks(16,9).view_of(),16,9)
+            idle(m,50,100)
+            m.with { mut e => assert e.gets == 1; easel_wipe(mut e); if blind { e.no_context = true } else { e.no_stretch = true } }
+            assert (repaint(WINDOW,WM_PAINT) is .None) == blind
+            idle(m,4,100)
+            m.with { mut e => assert e.tries > 1 && e.stales == 0; easel_wipe(mut e); e.no_context = false; e.no_stretch = false }
+            // No message from here on.
+            idle(m,20,100)
+            m.with { mut e => assert once(e) && seen_at(e,0,6) == 0x0000FF && seen_at(e,47,32) == 0x00FF00 && e.stales == 0 && e.tries == 0; easel_wipe(mut e) }
+            // Once is enough.
+            idle(m,50,100)
+            m.with { mut e => assert e.touched[0] == 0 }
+            assert remove(WINDOW,CASE,move p)
+        }
+        assert neat(m.into_inner())
+    }
+}
+
+test "tries to draw again get rarer and end, and the next request brings new ones" {
+    let m = std.sync.Mutex.new(easel(16,9))
+    provide { OnEasel(m) } {
+        let p = paper()
+        assert show(WINDOW,CASE,mut p,landmarks(16,9).view_of(),16,9)
+        m.with { mut e => e.no_stretch = true }
+        assert repaint(WINDOW,WM_PAINT) == .Some(0)
+        // The mouse can turn the loop much faster.
+        idle(m,99,1)
+        m.with { mut e => assert e.refusals == 1 }
+        idle(m,1,1)
+        m.with { mut e => assert e.refusals == 2 }
+        // More requests that fail neither hurry it nor hold it up.
+        for _ in 0u64..20 { assert repaint(WINDOW,WM_PAINT) == .Some(0); idle(m,1,10) }
+        m.with { mut e => assert e.refusals == 23 && e.tries == 3 }
+        idle(m,40000,1)
+        m.with { mut e => assert e.refusals == 41 && e.tries == MEND_MOST+1 && e.stales == 0 }
+        idle(m,1000,100)
+        m.with { mut e => assert e.refusals == 41; e.no_stretch = false; easel_wipe(mut e) }
+        // Windows draws again. This request may have been for a corner only.
+        assert repaint(WINDOW,WM_PAINT) == .Some(0)
+        m.with { mut e => easel_wipe(mut e) }
+        idle(m,1,100)
+        m.with { mut e => assert once(e) && e.tries == 0 && e.stales == 0 }
+        assert remove(WINDOW,CASE,move p)
+    }
+    assert neat(m.into_inner())
+}
+
+test "a corner drawn well does not end the tries, a whole new picture does" {
+    let m = std.sync.Mutex.new(easel(16,9))
+    let v = landmarks(16,9)
+    provide { OnEasel(m) } {
+        let p = paper()
+        // Never touched without a picture.
+        idle(m,3,100)
+        assert show(WINDOW,CASE,mut p,v.view_of(),16,9)
+        m.with { mut e => e.no_stretch = true }
+        assert repaint(WINDOW,WM_PAINT) == .Some(0)
+        m.with { mut e => e.no_stretch = false }
+        assert repaint(WINDOW,WM_PAINT) == .Some(0)
+        m.with { mut e => assert e.tries == 1 }
+        assert show(WINDOW,CASE,mut p,v.view_of(),16,9)
+        m.with { mut e => assert e.tries == 0; e.no_stretch = true }
+        // `present` asks for one request each time it fails, `mend` for none.
+        assert !show(WINDOW,CASE,mut p,v.view_of(),16,9) && repaint(WINDOW,WM_PAINT) == .Some(0)
+        idle(m,1000,100)
+        m.with { mut e => assert e.stales == 1 && e.tries == MEND_MOST+1 }
+        // Minimized there is nothing to see. The way back brings its own request.
+        assert repaint(WINDOW,WM_PAINT) == .Some(0)
+        m.with { mut e => assert e.tries == 1; easel_size(mut e,0,0) }
+        idle(m,1,100)
+        m.with { mut e => assert e.tries == 0; e.no_stretch = false }
+        assert remove(WINDOW,CASE,move p)
+        idle(m,3,100)
+    }
+    assert neat(m.into_inner())
+}

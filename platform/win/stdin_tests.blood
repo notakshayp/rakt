@@ -1,0 +1,215 @@
+namespace rakt.win
+
+priv const HELLO:str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"t","version":"1"},"capabilities":{}}}"#
+
+/// A ping of exactly `size` bytes, padded with spaces that JSON ignores.
+priv fn ping(id:u64,size:u64) -> str {
+    let head = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"ping\""
+    let line = head.clone()
+    for _ in 0..size-head.len()-1 { line.push(" ") }
+    line.push("}")
+    line
+}
+
+/// A client at the other end of a pipe. `room` is what the pipe takes now, and
+/// `piece` the most it takes at once. `reads` is what the client makes free
+/// after each write.
+priv struct Client { got:std.bytes.Bytes, room:u64 = 0, piece:u64 = 1000000, reads:u64 = 0, gone:bool = false, tries:u64 = 0 }
+priv fn client(room:u64) -> Client { Client {got:std.bytes.Bytes.new(),room:room} }
+priv fn give(mut c:Client,bytes:[u8]) -> Option<u64> {
+    c.tries += 1
+    if c.gone { return .None }
+    let n = std.num.min<u64>(bytes.len(),std.num.min<u64>(c.room,c.piece))
+    for i in 0..n { c.got.push_byte(bytes[i]) }
+    c.room = c.room-n+c.reads
+    .Some(n)
+}
+
+/// Everything the pump answers when it is fed `text`, in calls that never see
+/// the end of input.
+priv fn answers(text:str,now:Waiting) -> str { through(text,now,1000000000,1000000,0) }
+priv fn through(text:str,now:Waiting,room:u64,piece:u64,reads:u64) -> str {
+    provide { std.sys.Stdio.Capture,std.sys.Clock.Test } {
+        std.sys.Stdio.Capture.feed_text(text)
+        let feed = stdin_feed()
+        let s = rakt.host.session()
+        let p = rakt.host.protocol()
+        let c = client(room)
+        c.piece = piece
+        c.reads = reads
+        while std.sys.Stdio.Capture.stdin_left() > 0 || feed.at < feed.lines.len() || !feed.answer.is_empty() {
+            if !talk(mut feed,mut s,mut p,{ => now },{ bytes => give(mut c,bytes) }) { return "stopped" }
+        }
+        c.got.to_str() ?? "malformed"
+    }
+}
+/// What the server without a window answers.
+priv fn plain(text:str) -> str {
+    provide { std.sys.Stdio.Capture } {
+        let s = rakt.host.session()
+        let p = rakt.host.protocol()
+        rakt.host.process(mut p,mut s,text,false) ?? return "failed"
+        std.sys.Stdio.Capture.stdout_text() ?? "malformed"
+    }
+}
+
+test "line ends lose their carriage return and nothing else changes" {
+    let feed = stdin_feed()
+    assert unix_lines(mut feed,"a\r\nb\n\r\n").to_str()? == "a\nb\n\n"
+    assert unix_lines(mut feed,"a\rb\r\r\n").to_str()? == "a\rb\r\n"
+    assert unix_lines(mut feed,"c\r").to_str()? == "c"
+    assert unix_lines(mut feed,"\nd\r").to_str()? == "\nd"
+    assert unix_lines(mut feed,"e").to_str()? == "\re"
+}
+
+test "idle and closed input never read" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("$HELLO\n")
+        let before = std.sys.Stdio.Capture.stdin_left()
+        let feed = stdin_feed()
+        assert take(mut feed,.Idle) && !take(mut feed,.Closed)
+        assert std.sys.Stdio.Capture.stdin_left() == before && feed.lines.len() == 0
+        assert take(mut feed,.Pipe) && feed.lines.len() == before
+        // Nothing left: a file is over, a pipe may only have had an empty message.
+        assert take(mut feed,.Pipe) && !take(mut feed,.File)
+    }
+}
+
+test "a client that stopped listening ends the session" {
+    provide { std.sys.Stdio.Capture,std.sys.Clock.Test } {
+        std.sys.Stdio.Capture.feed_text("$HELLO\n")
+        let feed = stdin_feed()
+        let s = rakt.host.session()
+        let p = rakt.host.protocol()
+        let c = client(0)
+        assert talk(mut feed,mut s,mut p,{ => .Pipe },{ bytes => give(mut c,bytes) })
+        c.gone = true
+        assert !talk(mut feed,mut s,mut p,{ => .Pipe },{ bytes => give(mut c,bytes) })
+    }
+}
+
+test "both line ends keep the full line limit and recover after it" {
+    let long = 65536u64
+    for end in ["\n","\r\n"] {
+        let text = "$HELLO$end${ping(2,long)}$end${ping(3,long+1)}$end${ping(4,60)}$end"
+        let got = answers(text,.Pipe)
+        let rows:Vec<str> = []
+        for row in got.lines() { rows.push(row.clone()) }
+        assert rows.len() == 4
+        assert rows[1].contains("\"id\":2,\"result\"") && rows[2].contains("Line over 65536 bytes")
+        assert rows[3].contains("\"id\":4,\"result\"") && answers(text,.File) == got
+    }
+}
+
+test "small pipes and slow clients get the same bytes as the server without a window" {
+    let text = "$VISIT\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"frame_capture\",\"arguments\":{}}}\n${ping(8,50)}\n"
+    let want = plain(text)
+    assert want.len() > 4000 && want.contains("\"id\":7,\"result\"") && want.contains("\"id\":8,\"result\"")
+    assert through(text,.Pipe,1000000000,1000000,0) == want
+    assert through(text,.Pipe,4096,1000000,512) == want
+    assert through(text,.File,1,1,1) == want
+    assert through(text.replace("\n","\r\n"),.Pipe,100,37,100) == want
+}
+
+test "nothing runs and no time passes while a client does not read" {
+    provide { std.sys.Stdio.Capture,std.sys.Clock.Test } {
+        std.sys.Stdio.Capture.feed_text("$VISIT\n${VISIT.replace("\n"," \n").repeat(5)}\n")
+        let feed = stdin_feed()
+        let s = rakt.host.session()
+        let p = rakt.host.protocol()
+        let c = client(0)
+        // Room for the first answer only. The second request opens the session.
+        assert talk(mut feed,mut s,mut p,{ => .Pipe },{ bytes => give(mut c,bytes) })
+        assert p.stage == 1 && s.revision == 0
+        c.room = feed.answer.len()+3
+        assert talk(mut feed,mut s,mut p,{ => .Pipe },{ bytes => give(mut c,bytes) })
+        assert p.stage == 2 && s.revision == 1 && feed.sent == 3
+        let left = std.sys.Stdio.Capture.stdin_left()
+        let now = std.sys.Clock.now()
+        let tries = c.tries
+        for _ in 0u64..1000 { assert talk(mut feed,mut s,mut p,{ => .Pipe },{ bytes => give(mut c,bytes) }) }
+        // One look in each pass, no sleep, no read, no request.
+        assert c.tries == tries+1000 && std.sys.Clock.now() == now
+        assert s.revision == 1 && s.world.tick == 0 && std.sys.Stdio.Capture.stdin_left() == left
+    }
+}
+
+test "one call never spends long on a client that keeps reading a little" {
+    provide { std.sys.Clock.Test } {
+        let feed = stdin_feed()
+        feed.answer = "x".repeat(1000000)
+        let c = client(10)
+        c.piece = 10
+        // Free again only after a look that finds it full.
+        let full = false
+        let start = std.sys.Clock.now()
+        let r = send(mut feed,start+TALK,{ bytes =>
+            full = !full
+            if full { c.room = 10; give(mut c,bytes) } else { .Some(0) }
+        })
+        assert r is .Later && feed.sent == 90 && std.sys.Clock.now() == start+TALK
+    }
+}
+
+test "input that ended waits for the last answer" {
+    provide { std.sys.Stdio.Capture,std.sys.Clock.Test } {
+        std.sys.Stdio.Capture.feed_text("$HELLO\n${ping(2,60)}\n")
+        let feed = stdin_feed()
+        let s = rakt.host.session()
+        let p = rakt.host.protocol()
+        let c = client(0)
+        assert talk(mut feed,mut s,mut p,{ => .Pipe },{ bytes => give(mut c,bytes) })
+        for _ in 0u64..5 { assert talk(mut feed,mut s,mut p,{ => .Closed },{ bytes => give(mut c,bytes) }) }
+        c.room = 100000
+        assert !talk(mut feed,mut s,mut p,{ => .Closed },{ bytes => give(mut c,bytes) })
+        assert c.got.to_str()? == plain("$HELLO\n${ping(2,60)}\n")
+    }
+}
+
+test "the farewell ends in time whatever the client does" {
+    provide { std.sys.Clock.Test } {
+        let start = std.sys.Clock.now()
+        let feed = stdin_feed()
+        finish(mut feed,{ _ => .Some(0) })
+        assert std.sys.Clock.now() == start
+        // Nobody reads.
+        feed.answer = "x".repeat(1000)
+        finish(mut feed,{ _ => .Some(0) })
+        let silent = std.sys.Clock.now()-start
+        assert silent >= SILENT && silent < SILENT+10000000
+        // Somebody reads slowly and gets it all.
+        let c = client(0)
+        let turns = 0u64
+        finish(mut feed,{ bytes => turns += 1; if turns%20 == 0 { c.room = 100 }; give(mut c,bytes) })
+        assert c.got.len() == 1000 && feed.answer.is_empty()
+        // Too slowly.
+        feed.answer = "x".repeat(100000)
+        start = std.sys.Clock.now()
+        c.room = 0
+        finish(mut feed,{ bytes => c.room = 1; give(mut c,bytes) })
+        let long = std.sys.Clock.now()-start
+        assert long >= LONGEST && long < LONGEST+20000000
+        // Nobody is there.
+        start = std.sys.Clock.now()
+        finish(mut feed,{ _ => .None })
+        assert std.sys.Clock.now() == start
+    }
+}
+
+test "a person takes over, plays and leaves while the agent does not read" {
+    let box = std.sync.Mutex.new(Speaker {})
+    let s = Stage {script:[key_at(10,'T'),key_at(11,'P'),key_at(12,'D')],close_at:90}
+    let d = desk("gate",true,false,blank_tape(),true,.{})
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Stdio.Capture,OnSpeaker(box) } {
+        std.sys.Stdio.Capture.feed_text("$VISIT\n")
+        let feed = stdin_feed()
+        let proto = rakt.host.protocol()
+        // Room for the answer to `initialize` and a part of the next one.
+        let c = client(200)
+        let .Some(m) = mixer(false) else { assert false; return }
+        assert turn(mut d,mut m,false,{ mut who => talk(mut feed,mut who,mut proto,{ => .Pipe },{ bytes => give(mut c,bytes) }) },{ order => act(mut s,order) }) == 0
+        assert quiet_end(hush(move m,0))
+    }
+    assert returned(box.into_inner())
+    assert s.pass == 90 && d.s.human && d.s.world.tick == 37 && s.shown.len() > 30
+}

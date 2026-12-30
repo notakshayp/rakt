@@ -2,7 +2,7 @@
 
 [Player guide](../games/signal/windows/README.md) · [Release builder](../bench/windows_release.blood) · [Checks](../bench/windows.blood) · [Coast scene](windows-scene.md)
 
-[Last Light](last-light.md) builds and runs as a native Windows x64 game. It uses Direct3D 12, Win32 and WinMM through Blood bindings, without C or C++ code. The other games have no Windows window yet.
+[Last Light](last-light.md) builds and runs as a native Windows x64 game. It uses Direct3D 12, Win32 and WinMM through Blood bindings, without C or C++ code. The [root command](#the-root-command) plays it from a checkout. The other games have no Windows window yet.
 
 ## What you need
 
@@ -147,7 +147,7 @@ If you invoke `cook.exe` directly, use a new destination and wait for exit code 
 | [headland](windows-scene.md) | CPU reference scene and compute workloads |
 | [wincheck](../examples/consumer/wincheck) | Compare D3D12 results with that reference |
 
-They are members of the [Windows workspace](../examples/winrelease/workspace.blood), not of the shared consumer workspace. `rakt.windows` stages all of them beside the SDK.
+They are members of the [Windows workspace](../examples/winrelease/workspace.blood), not of the shared consumer workspace. The first four are also members of the [root workspace](../workspace.blood). `rakt.windows` stages all of them beside the SDK.
 
 ## Check it
 
@@ -173,23 +173,34 @@ blood build wincheck.main --release -o wincheck.exe
 
 `d3d12.exe` ends with `PASS` when every byte matches. `wincheck.exe` prints a JSON report and saves its pictures in `evidence\scene`.
 
-## What works elsewhere only
-
-The root command builds on Windows without its desktop part:
+## The root command
 
 ```powershell
 cd C:\src\rakt
-blood build rakt.headless -o rakt.exe
-.\rakt.exe policy
-.\rakt.exe scenario run signal --json
+blood build -o rakt.exe
+.\rakt.exe doctor --json
+.\rakt.exe d3d12 --json
+.\rakt.exe play
 ```
 
-Replays, captures, audio export and `mcp --project .` work in it. Keep any other executable under `out`, or `policy` refuses it.
+| Command | What it does |
+| --- | --- |
+| `doctor --json` | Names the graphics status: `d3d12_device_available`, `d3d12_software_only` or `no_d3d12_device`. Opens no window |
+| `d3d12 --json` | Compiles a small shader, draws a triangle three times off screen and reads it back. The counterpart of `metal --json` |
+| `play [signal]` | Compiles [signal.hlsl](../games/signal/signal.hlsl) from the checkout and plays Last Light. Takes no options |
+
+Both `d3d12` and `play` report a failure as JSON with `"ok":false`. Unlike the player, the root command contains the shader compiler and needs the checkout. Both run [the same game code](../games/signal/desktop).
+
+Replays, captures, audio export and `mcp --project .` work as on Linux. `blood build rakt.headless -o rakt.exe` leaves out Direct3D, the window and sound. Keep any other executable under `out`, or `policy` refuses it.
+
+The root has a [workspace](../workspace.blood) because `rakt.main` uses four of the packages above. `blood check` and `blood test` cover all of them, on every system.
+
+## What works elsewhere only
 
 These need macOS:
 
-- `blood build -o rakt`, which builds `rakt.main` with AppKit and Metal.
-- `rakt play`, `rakt watch`, `rakt metal` and `rakt mcp --project ROOT --visible`.
+- `rakt play NAME`, `rakt watch`, `rakt metal` and `rakt mcp --project ROOT --visible`. On Windows they exit 2 and say so.
+- `rakt.signal_game`, which is the Mac app. Its Windows counterpart is the player.
 - `rakt.bench` with `--metal`, `--desktop`, `--depot`, `--sustain` or `--sustain-desktop`. Windows refuses these options.
 - The app bundles in the [verification journal](status.md) and [Last Light](last-light.md#reproduce).
 

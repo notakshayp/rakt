@@ -1,0 +1,171 @@
+namespace rakt.win
+
+/// One tick of the game is 400 of these frames.
+priv const RATE:u32 = 24000
+priv const TICK_FRAMES:u64 = 400
+/// 20 ms.
+priv const BLOCK:u64 = 480
+priv const BLOCKS:u64 = 16
+/// 10 ms. Long enough to stop without a click.
+priv const FADE:f64 = 240.0
+priv const BELL:u64 = 6
+priv const FOOTSTEP:u64 = 7
+priv const LATCH:u64 = 8
+
+/// One sound under way.
+@derive(Copy)
+priv struct Playing { voice:u64, at:u64 = 0, level:f64 = 1.0, leaving:bool = false }
+
+/// The nine sounds of the CPU games on one device: six chimes, the bell, a step
+/// and the latch of the gate. They are the samples of the offline renders. A
+/// computer without a sound device plays the game all the same.
+pub linear struct Mixer {
+    priv out:waveout.Output
+    priv bank:Vec<Vec<f32>>
+    priv playing:Vec<Playing> = []
+    // Goes to 0 while the game stands still. Sounds wait there and go on later.
+    priv open:f64 = 1.0
+    priv gain:f64 = 1.0
+    priv wanted:f64 = 1.0
+    priv mute:bool
+    priv last:Option<u64> = .None
+    priv ran:bool = false
+    // The longest pass of the running game, forgotten slowly.
+    priv gap:u64 = 0
+}
+
+/// `mute` sends silence to the device instead of sound.
+pub fn mixer(mute:bool) -> Option<Mixer> {
+    let bank:Vec<Vec<f32>> = []
+    for pitch in 0u64..BELL {
+        let mix = rakt.audio.silence(30)
+        rakt.audio.strike(mut mix,0,pitch)
+        bank.push(floats(mix))
+    }
+    bank.push(floats(rakt.lookout.bell_wave()))
+    bank.push(floats(rakt.lookout.foley(false)))
+    bank.push(floats(rakt.lookout.foley(true)))
+    match waveout.output(.{rate:RATE,block:BLOCK.to_u32(),blocks:BLOCKS.to_u32()}) {
+        .Ok(out) => .Some(.{out:move out,bank:move bank,mute:mute}),
+        .Err(_) => .None
+    }
+}
+priv fn floats(mix:rakt.audio.Mix) -> Vec<f32> { [(v.to_f64()/32768.0).to_f32() for v in mix.samples] }
+
+/// A sound that still plays is not started again, as with NSSound.
+priv fn start(mut m:Mixer,voice:u64,at:u64) {
+    if at >= m.bank[voice].len() { return }
+    for p in m.playing { if p.voice == voice && !p.leaving { return } }
+    // Into the middle of a sound there is a fade as well.
+    m.playing.push(.{voice:voice,at:at,level:if at == 0 { 1.0 } else { 0.0 }})
+}
+priv fn leave(mut m:Mixer,voice:Option<u64>) {
+    for i in 0..m.playing.len() { if voice is .None || voice == Option<u64>.Some(m.playing[i].voice) { m.playing[i].leaving = true } }
+}
+priv fn skip(mut m:Mixer,frames:u64) {
+    for i in 0..m.playing.len() { m.playing[i].at += frames }
+    sweep(mut m)
+}
+/// Nobody hears the fades that are not over yet.
+priv fn settle(mut m:Mixer) { for i in 0..m.playing.len() { if m.playing[i].leaving { m.playing[i].level = 0.0 } }; sweep(mut m) }
+priv fn sweep(mut m:Mixer) {
+    let left:Vec<Playing> = []
+    for p in m.playing { if p.at < m.bank[p.voice].len() && !(p.leaving && p.level <= 0.0) { left.push(p) } }
+    m.playing = move left
+}
+
+/// Take in what a pass gave to hear.
+pub fn hear(mut m:Mixer,s:Sound) {
+    if s.cut { leave(mut m,.None) }
+    // One step at a time makes no sound, but the sounds keep up with the game.
+    if m.open <= 0.0 && s.ticks > 0 { skip(mut m,s.ticks*TICK_FRAMES) }
+    m.wanted = s.gain
+    if !s.bell { leave(mut m,.Some(BELL)) }
+    if s.chime is .Some(score) { start(mut m,std.num.min<u64>(score,BELL-1),0) }
+    if s.step { start(mut m,FOOTSTEP,0) }
+    if s.gate { start(mut m,LATCH,0) }
+    if s.ring is .Some(ticks) { m.gain = s.gain; start(mut m,BELL,ticks*TICK_FRAMES) }
+}
+
+/// Mix the next block, two numbers for each frame.
+priv fn blend(mut m:Mixer,running:bool) -> Vec<f32> {
+    let out = Vec.filled<f32>(BLOCK*2,0.0)
+    let goal = if running { 1.0 } else { 0.0 }
+    let from = m.gain
+    for i in 0..BLOCK {
+        m.open = toward(m.open,goal)
+        if m.open <= 0.0 { break }
+        let near = from+(m.wanted-from)*(i+1).to_f64()/BLOCK.to_f64()
+        let sum = 0.0
+        for k in 0..m.playing.len() {
+            let p = m.playing[k]
+            if p.at >= m.bank[p.voice].len() { continue }
+            p.level = toward(p.level,if p.leaving { 0.0 } else { 1.0 })
+            sum += m.bank[p.voice][p.at].to_f64()*p.level*if p.voice == BELL { near } else { 1.0 }
+            p.at += 1
+            m.playing[k] = p
+        }
+        let v = std.num.clamp<f64>(sum*m.open,-1.0,1.0).to_f32()
+        out[i*2] = v
+        out[i*2+1] = v
+    }
+    m.gain = m.wanted
+    // What was fading out when the game stopped does not come back.
+    if m.open <= 0.0 { settle(mut m) } else { sweep(mut m) }
+    if m.mute { return Vec.filled<f32>(BLOCK*2,0.0) }
+    out
+}
+priv fn toward(v:f64,goal:f64) -> f64 { if v < goal { std.num.min<f64>(goal,v+1.0/FADE) } else { std.num.max<f64>(goal,v-1.0/FADE) } }
+
+/// How much sound should wait in the device: enough for two passes as long as
+/// the longest one lately. More only makes sounds late.
+priv fn depth(gap:u64) -> u64 { let ms = std.num.clamp<u64>(gap*2+20,40,300); (ms*RATE.to_u64()/1000+BLOCK-1)/BLOCK }
+
+/// Keep the device busy. Call it once in every pass, also while the game stands
+/// still. Never waits, apart from opening a device. A block that Windows refuses
+/// is not over: the sounds stay where they were and the next pass mixes it anew,
+/// with a pause or a restart that came in between.
+pub fn feed(mut m:Mixer,running:bool) needs { waveout.Wave } {
+    let now = waveout.Wave.now()
+    let gap = if m.last is .Some(last) && now > last { now-last } else { 0 }
+    m.last = .Some(now)
+    m.gap = std.num.max<u64>(if running && m.ran { std.num.min<u64>(gap,1000) } else { 0 },m.gap*15/16)
+    m.ran = running
+    if !waveout.refresh(mut m.out) {
+        // Nobody hears it, and it is not to be heard late either.
+        m.open = if running { 1.0 } else { 0.0 }
+        settle(mut m)
+        if running { skip(mut m,gap*RATE.to_u64()/1000) }
+        return
+    }
+    let room = waveout.room(mut m.out)/BLOCK
+    let waits = BLOCKS-room
+    let want = depth(m.gap)
+    while waits < want && room > 0 && (m.mute || sounding(m,running)) {
+        let playing = m.playing.clone()
+        let open = m.open
+        let gain = m.gain
+        let frames = blend(mut m,running)
+        // The device has blocks of the same size, so it takes all of it or nothing.
+        if waveout.play(mut m.out,frames.view_of()) < BLOCK {
+            m.playing = move playing
+            m.open = open
+            m.gain = gain
+            break
+        }
+        waits += 1
+        room -= 1
+    }
+    // Nothing to fade while nothing sounds.
+    if m.playing.is_empty() { m.open = if running { 1.0 } else { 0.0 } }
+}
+priv fn sounding(m:Mixer,running:bool) -> bool { !m.playing.is_empty() && (running || m.open > 0.0) }
+
+/// Play what waits for at most `ms` and let go of the device.
+pub fn hush(move m:Mixer,ms:u32) -> waveout.Closed needs { waveout.Wave } {
+    let Mixer {out,..} = move m
+    waveout.finish(move out,ms)
+}
+/// Whether Windows took everything back without a complaint. No device at all
+/// is fine.
+pub fn quiet_end(c:waveout.Closed) -> bool { !c.kept && c.losses == 0 && c.reset == 0 && c.unprepare == 0 && c.close == 0 }

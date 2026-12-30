@@ -1,0 +1,204 @@
+namespace rakt.win
+
+/// A native address or handle. Windows passes it as a pointer, never null here.
+@derive(Copy)
+@repr(transparent)
+pub struct StdinAddress { priv at:u64 }
+
+/// The kernel32 calls that read and answer an agent without waiting for it.
+/// The shape of each one matches the declaration in std or in its pty package.
+@target(os: "windows")
+pub extern service Stdin {
+    fn handle(which:i32) -> Option<StdinAddress> = "GetStdHandle"
+    fn kind(h:u64) -> u32 = "GetFileType"
+    fn peek(h:u64,into:Option<StdinAddress>,size:u32,read:Option<StdinAddress>,mut total:u32,left:Option<StdinAddress>) -> i32 = "PeekNamedPipe"
+    fn console(h:u64,mut mode:u32) -> i32 = "GetConsoleMode"
+    fn mode(h:u64,mut mode:u32,ends:Option<StdinAddress>,most:Option<StdinAddress>,time:Option<StdinAddress>,user:Option<StdinAddress>,room:u32) -> i32 = "GetNamedPipeHandleStateW"
+    fn set_mode(h:u64,mut mode:u32,most:Option<StdinAddress>,time:Option<StdinAddress>) -> i32 = "SetNamedPipeHandleState"
+    fn write(h:Option<StdinAddress>,@ptr bytes:[u8],size:u32,mut written:u32,later:Option<StdinAddress>) -> i32 = "WriteFile"
+}
+
+/// What standard input holds for this frame.
+priv enum Waiting { Idle, Pipe, File, Closed }
+/// Where answers go. A pipe is set not to wait and gets its old `mode` back.
+@derive(Copy)
+priv enum Outlet { Plain, Pipe {to:StdinAddress,mode:u32} }
+/// How far an answer came.
+priv enum Sent { All, Later, Gone }
+
+/// Nanoseconds that one call may spend on an agent before the window has its
+/// turn again. A single request can still take longer.
+priv const TALK:u64 = 8000000
+/// The most that one write offers. A pipe takes no more than its own room.
+priv const OFFER:u64 = 65536
+/// A client that takes nothing for this long after the end is not waited for,
+/// and no client for longer than the second number.
+priv const SILENT:u64 = 250000000
+priv const LONGEST:u64 = 2000000000
+
+/// Keep one beside the protocol for the whole session. It holds one read of
+/// input and one answer. No request runs before the last answer is out, so a
+/// client that stops reading stops its own requests and nothing else.
+pub struct StdinFeed {
+    pub cr:bool = false
+    // Input that was read, and how much of it was answered.
+    priv lines:std.bytes.Bytes
+    priv at:u64 = 0
+    // An answer, and how much of it was sent.
+    priv answer:str = ""
+    priv sent:u64 = 0
+    priv outlet:Outlet = .Plain
+}
+pub fn stdin_feed() -> StdinFeed { StdinFeed {lines:std.bytes.Bytes.new()} }
+
+/// Call it once before the first `pump_stdin`, and `farewell` at the end. False
+/// for an output that could hold the window up, such as a socket. A missing
+/// output is found with the first answer.
+/// A full pipe in this mode takes nothing and says so at once. The mode is that
+/// of our end: the client does not notice.
+pub fn listen(mut feed:StdinFeed) -> bool needs { Stdin } {
+    if std.os.target_os() == 2u8 {
+        let .Some(to) = Stdin.handle(-11) else { return true }
+        if to.at == std.u64.MAX || Stdin.kind(to.at) != 3 { return true }
+        let mode = 0u32
+        // A handle that may only write cannot always be asked. Then it waited.
+        if Stdin.mode(to.at,mut mode,.None,.None,.None,.None,0) == 0 { mode = 0 }
+        let quick = mode|1
+        if Stdin.set_mode(to.at,mut quick,.None,.None) == 0 { return false }
+        feed.outlet = .Pipe {to:to,mode:mode}
+    }
+    true
+}
+
+/// Give what is left of an answer a last chance, then let the pipe wait again
+/// for whoever shares it. Ends in time whatever the client does.
+pub fn farewell(mut feed:StdinFeed) needs { Stdin,std.sys.Clock,std.sys.Stdio } {
+    let outlet = feed.outlet
+    finish(mut feed,{ bytes => offer(outlet,bytes) })
+    if std.os.target_os() == 2u8 {
+        if outlet is .Pipe {to,mode} { let old = mode; let _ = Stdin.set_mode(to.at,mut old,.None,.None) }
+    }
+    feed.outlet = .Plain
+}
+priv fn finish(mut feed:StdinFeed,offer:([u8]) -> Option<u64>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let last = now+LONGEST
+    let quiet = now+SILENT
+    while now < last && now < quiet {
+        let before = feed.sent
+        if !(send(mut feed,now,offer) is .Later) { return }
+        std.sys.Clock.sleep(.{ns:4000000})
+        now = std.sys.Clock.now()
+        if feed.sent != before { quiet = now+SILENT }
+    }
+}
+
+/// How many bytes went out now, or nothing when nobody reads any more. A pipe
+/// that has less room than it is offered may take none, so ask for less.
+priv fn offer(outlet:Outlet,bytes:[u8]) -> Option<u64> needs { Stdin,std.sys.Stdio } {
+    if std.os.target_os() == 2u8 {
+        if outlet is .Pipe {to,..} {
+            let size = std.num.min<u64>(bytes.len(),OFFER)
+            while size > 0 {
+                let written = 0u32
+                if Stdin.write(.Some(to),bytes[0..size],size.to_u32(),mut written,.None) == 0 { return .None }
+                if written > 0 { return .Some(written.to_u64()) }
+                size /= 2
+            }
+            return .Some(0)
+        }
+    }
+    std.sys.Stdio.write_out(bytes) ?? return .None
+    .Some(bytes.len())
+}
+
+/// Send until `end`. While the client reads, a full pipe is worth a moment.
+/// One that took nothing at all is left for the next pass.
+priv fn send(mut feed:StdinFeed,end:u64,offer:([u8]) -> Option<u64>) -> Sent needs { std.sys.Clock } {
+    let moved = false
+    while feed.sent < feed.answer.len() {
+        let all:[u8] = feed.answer
+        let n = offer(all[feed.sent..]) ?? return .Gone
+        feed.sent += n
+        if feed.sent == feed.answer.len() { break }
+        if (n == 0 && !moved) || std.sys.Clock.now() >= end { return .Later }
+        if n == 0 { std.sys.Clock.sleep(.{ns:1000000}) }
+        moved = n > 0
+    }
+    feed.answer = ""
+    feed.sent = 0
+    .All
+}
+
+/// Never waits and never takes a byte. A console is left alone, so keys typed
+/// there stay with its owner. NUL, a missing handle and a pipe without a
+/// writer count as closed, the pipe only once it is empty.
+/// The compiler needs the plain number: 2 is Windows.
+priv fn waiting() -> Waiting needs { Stdin } {
+    if std.os.target_os() == 2u8 {
+        let .Some(found) = Stdin.handle(-10) else { return .Closed }
+        let h = found.at
+        if h == std.u64.MAX { return .Closed }
+        let kind = Stdin.kind(h)
+        if kind == 1 { return .File }
+        if kind == 2 {
+            let mode = 0u32
+            return if Stdin.console(h,mut mode) == 0 { .Closed } else { .Idle }
+        }
+        if kind != 3 { return .Closed }
+        let total = 0u32
+        if Stdin.peek(h,.None,0,.None,mut total,.None) == 0 { return .Closed }
+        if total == 0 { .Idle } else { .Pipe }
+    } else { .Closed }
+}
+
+/// End lines the way the protocol expects. A carriage return directly before a
+/// newline is dropped, also when the two come in separate reads, so it does
+/// not count toward the line limit. Every other byte passes unchanged.
+priv fn unix_lines(mut feed:StdinFeed,bytes:[u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if feed.cr && b != 10 { out.push_byte(13) }
+        feed.cr = b == 13
+        if !feed.cr { out.push_byte(b) }
+    }
+    out
+}
+
+/// Read once. False when input is over.
+priv fn take(mut feed:StdinFeed,now:Waiting) -> bool needs { std.sys.Stdio } {
+    if now is .Closed { return false }
+    if now is .Idle { return true }
+    let chunk = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in_max(mut chunk,4096) ?? return false
+    // A message pipe can carry an empty message. Reading it gives no bytes
+    // while the pipe is still open, so only `waiting` decides when one ends.
+    if n == 0 { return now is .Pipe }
+    feed.lines = unix_lines(mut feed,chunk)
+    feed.at = 0
+    true
+}
+
+priv fn talk(mut feed:StdinFeed,mut session:rakt.host.Session,mut proto:rakt.host.Protocol,look:() -> Waiting,offer:([u8]) -> Option<u64>) -> bool needs { std.sys.Clock,std.sys.Stdio } {
+    let end = std.sys.Clock.now()+TALK
+    let fresh = true
+    loop {
+        match send(mut feed,end,offer) { .Gone => { return false }, .Later => { return true }, .All => {} }
+        if feed.at < feed.lines.len() {
+            if std.sys.Clock.now() >= end { return true }
+            feed.answer = rakt.host.next_answer(mut proto,mut session,feed.lines,mut feed.at,false)
+        } else if fresh {
+            fresh = false
+            if !take(mut feed,look()) { return false }
+        } else { return true }
+    }
+}
+
+/// Send what waits, then answer at most one read of 4096 bytes. Never waits for
+/// a client that does not read. Call it once for each pass of the window loop,
+/// on the thread that owns the session. False ends the session normally: input
+/// is over and every answer is out, or the client no longer takes answers.
+pub fn pump_stdin(mut feed:StdinFeed,mut session:rakt.host.Session,mut proto:rakt.host.Protocol) -> bool needs { Stdin,std.sys.Clock,std.sys.Stdio } {
+    let outlet = feed.outlet
+    talk(mut feed,mut session,mut proto,{ => waiting() },{ bytes => offer(outlet,bytes) })
+}

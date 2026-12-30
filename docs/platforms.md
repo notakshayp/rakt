@@ -33,8 +33,9 @@ Blood 0.0.19 has no Windows archive. The compiler was built from the tagged sour
 | Window and keyboard, mouse | tested | Automated Win32 events |
 | Sound | tested | Silent samples through WinMM. Audible output was not recorded |
 | Headless CLI | tested | `rakt.headless` with replays, captures and MCP transcripts |
+| Root command | compiles | `rakt.main` with `doctor`, `d3d12` and `play signal`. See [the root command](windows.md#the-root-command) |
 | Controller, Direct3D 12 debug layer | skipped | No controller connected and no debug layer installed |
-| `rakt.main`, Metal checks, app bundles | macOS only | They link AppKit and Metal |
+| Metal checks, app bundles | macOS only | They link AppKit and Metal |
 
 These are development runs on one PC. [Benchmarks](benchmarks.md) holds the measurements for a committed revision.
 
