@@ -65,7 +65,7 @@ Each replay confirms position 110 and the gate opening at tick 3,530. With Blood
 
 The **Gate crash recovery** row checks that the published file has the same filesystem identity as the validated pending file. The writer renames it within the store directory. A failed rename leaves the previous committed generation available.
 
-On Linux with Blood 0.0.19, use the headless and staged-writer builds above. For the before result, copy only the updated `bench/crash_store.blood` into [4d06510](https://github.com/notakshayp/rakt/commit/4d065107c133e3bdb11963ca51ce2e245c0deae4) before building. This probe saves generation 1, pauses generation 2 after staging, sets a zero-byte file-size limit on the paused writer and then resumes it. The limit is applied only to the writer process.
+On Linux with Blood 0.0.19, use the headless and staged-writer builds above. For the before result, copy only [`bench/crash_store.blood` from 1e6bf9b](https://github.com/notakshayp/rakt/blob/1e6bf9bb7f8188d739b974a4a4b939c40b05c773/bench/crash_store.blood) into [4d06510](https://github.com/notakshayp/rakt/commit/4d065107c133e3bdb11963ca51ce2e245c0deae4) before building. This probe saves generation 1, pauses generation 2 after staging, sets a zero-byte file-size limit on the paused writer and then resumes it. The limit is applied only to the writer process.
 
 ```sh
 python3 - <<'PY'
@@ -275,7 +275,7 @@ printf 'ordinary supervisor exit=%s\n' "$status"
 test ! -e "$dir/ordinary"
 ```
 
-Copy only the updated `bench/crash_store.blood` into a checkout of [6ef8f30](https://github.com/notakshayp/rakt/commit/6ef8f30f3ef6ed391bf78a670bb1b4eaf23baeb0) to run the same fixture against the earlier supervisor. On Linux x86-64 with Blood 0.0.19, it returned `gate_worker_io` with exit 3 and recovery returned `empty`. The revised native path produces:
+Copy only [`bench/crash_store.blood` from 09ce91e](https://github.com/notakshayp/rakt/blob/09ce91e672a14562fb655f2bc343feb06bae624c/bench/crash_store.blood) into a checkout of [6ef8f30](https://github.com/notakshayp/rakt/commit/6ef8f30f3ef6ed391bf78a670bb1b4eaf23baeb0) to run the same fixture against the earlier supervisor. On Linux x86-64 with Blood 0.0.19, it returned `gate_worker_io` with exit 3 and recovery returned `empty`. The revised native path produces:
 
 ```text
 {"ok":false,"error":"worker_arithmetic_fault","worker_signal":8,"tick":140,"crash_capture":{"ok":true,"generation":1}}
@@ -307,7 +307,7 @@ printf 'ordinary supervisor exit=%s\n' "$status"
 test ! -e "$dir/ordinary"
 ```
 
-Copy only the updated `bench/crash_store.blood` into [255f7bf](https://github.com/notakshayp/rakt/commit/255f7bf4751ef60363595083350da2fa737bd232) to run the same probe on the baseline supervisor. On Linux x86-64 with Blood 0.0.19, the baseline returned exit 3 with `gate_worker_io` and recovery returned `empty`. The revised Linux run produced:
+Copy only [`bench/crash_store.blood` from 1e24539](https://github.com/notakshayp/rakt/blob/1e24539fb4fd0b4764df579ced9095a5ddb34d4c/bench/crash_store.blood) into [255f7bf](https://github.com/notakshayp/rakt/commit/255f7bf4751ef60363595083350da2fa737bd232) to run the same probe on the baseline supervisor. On Linux x86-64 with Blood 0.0.19, the baseline returned exit 3 with `gate_worker_io` and recovery returned `empty`. The revised Linux run produced:
 
 ```text
 {"ok":false,"error":"worker_bus_error","worker_signal":7,"tick":140,"crash_capture":{"ok":true,"generation":1}}
@@ -352,25 +352,28 @@ On macOS, [the release check](https://github.com/notakshayp/rakt/actions/runs/52
 The supervisor launches the macOS worker directly with a one-entry environment, `BLOOD_BACKTRACE=0`. The fixed Gate worker reads its fixtures from the working directory and takes its settings from arguments. It does not inherit other environment variables on macOS. This trades the worker's native backtrace for the original signal status. The parent keeps its settings. Run the commands below with `BLOOD_BACKTRACE=1` in the parent to check that a real SIGILL still creates a replay and an ordinary exit 132 leaves no store.
 
 ```sh
+set -eu
 mkdir -p out
-dir=$(mktemp -d out/gate-illegal.XXXXXX)
+dir=$(mktemp -d out/gate.XXXXXX)
 blood build rakt.headless --release -o rakt
-blood build rakt.checks.gate_trap_probe --release -o out/gate-trap-probe
+blood build rakt.checks.gate_trap_probe --release -o "out/gate probe=trap"
 status=0
-./out/gate-trap-probe "$dir/store" --illegal || status=$?
-printf 'supervisor exit=%s\n' "$status"
+BLOOD_BACKTRACE=1 "out/gate probe=trap" "$dir/store" --illegal || status=$?
+test "$status" = 132
 ./rakt crash-window recover "$dir/store"
 status=0
-./out/gate-trap-probe "$dir/ordinary" --exit-illegal || status=$?
-printf 'ordinary supervisor exit=%s\n' "$status"
-test ! -e "$dir/ordinary"
+BLOOD_BACKTRACE=1 "out/gate probe=trap" "$dir/control" --exit-illegal || status=$?
+test "$status" = 3
+test ! -e "$dir/control"
 ```
 
-Copy just the updated fixture `bench/crash_store.blood` into [19edc4b](https://github.com/notakshayp/rakt/commit/19edc4b968a34e0df3023bdf848f5ae5d762c48c) and build it for the before result. The old Linux supervisor returned `gate_worker_io` and exit 3. A fresh recovery process reported `empty`. The revised supervisor returned exit 132 and preserved the validated prefix:
+Copy just [`bench/crash_store.blood` from 3f0d08a](https://github.com/notakshayp/rakt/blob/3f0d08abbe7fcc17ad7e3fc856219522e1873faa/bench/crash_store.blood) into [19edc4b](https://github.com/notakshayp/rakt/commit/19edc4b968a34e0df3023bdf848f5ae5d762c48c) and build it for the before result. The old Linux supervisor returned `gate_worker_io` and exit 3. A fresh recovery process reported `empty`. The revised supervisor returned exit 132 and preserved the validated prefix:
 
 ```text
 {"ok":false,"error":"worker_illegal_instruction","worker_signal":4,"tick":140,"crash_capture":{"ok":true,"generation":1}}
 {"ok":true,"generation":1,"recovery":null,"checkpoint_tick":20,"verified_inputs":120,"state":{"tick":140,"x":72,"opened_at":30}}
 ```
+
+Use the pinned fixture for the historical comparison. The current fixture depends on the shared worker launcher, which the old supervisor lacks.
 
 An ordinary worker exit 132 still returns `gate_worker_io` with supervisor exit 3 and leaves no store. This is the Gate fixture. General live-game capture and physical storage failures remain open.
