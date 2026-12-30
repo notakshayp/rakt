@@ -57,7 +57,18 @@ From the repository root, run `blood test -k "Mossfall route rejects incomplete 
 
 ## Check interaction reach
 
-In the exported SDK, run `blood run prism.mossfall_reach --release` to exercise the interaction at the courier. The first press uses the shared gameplay and CPU collision path with a solid collider in front of the courier. The second press removes that collider at the same camera pose. The first press must leave reach, lamp and cue false. With a clear path all three become true. The **Mossfall interaction** benchmark runs the same check. The cue is a gameplay event.
+In the exported SDK, run `blood run prism.mossfall_reach --release` with Blood 0.0.19. The **Mossfall interaction** benchmark uses this same command. The probe presses interact from the tick-825 camera pose with a solid blocker, a clear path, a 4 mm strip on the sightline and the same strip 7.5 mm below the sightline. The ray points toward the courier and stops at the courier or the 1.32 m forward limit. The cue is a gameplay event.
+
+For the before run, export [4f4126b](https://github.com/notakshayp/rakt/commit/4f4126bec5d33bac6f8dc36fc8bfcef0cfa259c7) and copy only the current `mossfall_reach` function into `prism/hollow_route.blood`. The [native Linux comparison](https://github.com/notakshayp/rakt/actions/runs/52785924581/job/163386498229) observed these reach, lamp and cue results.
+
+| Tick-825 press | Previous | Corrected |
+| --- | --- | --- |
+| Solid blocker | All false | All false |
+| Clear path | All true | All true |
+| Strip on the sightline | All true | All false |
+| Strip below the sightline | All false | All true |
+
+The probe exited 1 before the change and 0 after it. Both complete 1,080-tick CPU routes produced the same gameplay and mesh digests, 218 reachable ticks, the cue at tick 825, and identical bytes for all 49 PNGs and six pose records. This exercises the shared gameplay and collision logic. Foreground Metal and frame pacing are measured separately.
 
 ## Check packed geometry uploads
 
