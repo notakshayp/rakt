@@ -1,0 +1,205 @@
+namespace rakt.signal
+
+priv const HELM_SECOND:u64 = 1000000000
+/// A longer frame than this is not caught up.
+priv const HELM_BEHIND:u64 = 100000000
+/// How far a stick has to lean to count as a key.
+priv const HELM_LEAN:f32 = 0.4
+
+/// What the player's hands do to the game: the boat, the view and the clock.
+/// `hear` takes the events of one `winhost.pump`, `advance` runs the ticks.
+pub struct Helm {
+    pub boat:Boat = .{}
+    pub look:Look = .{}
+    /// Escape or the close button. Leave the loop.
+    pub over:bool = false
+    /// The window has the focus, no menu is open and it can show a picture.
+    /// Game and sound stand still while it is false.
+    pub active:bool = false
+    // WASD, and in `start` the rescue press that waits for its tick.
+    priv keys:rakt.core.Input = .{}
+    priv pad:rakt.core.Input = .{}
+    priv pad_x:f64 = 0.0
+    priv pad_y:f64 = 0.0
+    priv alt:bool = false
+    // A menu or the frame has the player's hands.
+    priv modal:bool = false
+    priv dpi:u32 = 0
+    priv drag:Option<(i32,i32)> = .None
+    // Sixty times nanoseconds, so that a tick is a whole second of it.
+    priv debt:u64 = 0
+    priv last:u64 = 0
+    priv restart:bool = true
+    priv stale:bool = true
+    priv reset:bool = false
+    priv cut:bool = false
+}
+
+/// What one turn of the display loop did.
+@derive(Copy)
+pub struct Beat {
+    pub ticks:u64 = 0
+    /// There is a new picture to draw.
+    pub due:bool = false
+    /// How long `winhost.rest` may take when nothing is due.
+    pub wait_ms:u32 = 1
+    /// The rescue happened in one of these ticks.
+    pub rescued:bool = false
+    /// The game began again.
+    pub reset:bool = false
+    /// Focus, a menu, dragging the frame or minimizing came between.
+    pub cut:bool = false
+}
+
+/// Forget every held key and a rescue press that no tick has seen yet.
+priv fn Helm.let_go(mut h:Helm) {
+    h.keys = .{}
+    h.pad = .{}
+    h.pad_x = 0.0
+    h.pad_y = 0.0
+    h.look.held = .{}
+    h.alt = false
+    h.drag = .None
+}
+
+priv fn Helm.again(mut h:Helm) {
+    h.boat = .{}
+    h.look = .{}
+    h.keys = .{}
+    h.restart = true
+    h.stale = true
+    h.reset = true
+}
+
+/// Letters steer and arrows look. winhost's snapshot joins them, its events
+/// do not.
+priv fn Helm.key(mut h:Helm,code:u32,down:bool) {
+    if code == 18 { h.alt = down }
+    // Alt with a key belongs to Windows. A release always counts.
+    if down && h.alt { return }
+    match code {
+        'W' => h.keys.up = down
+        'S' => h.keys.down = down
+        'A' => h.keys.left = down
+        'D' => h.keys.right = down
+        38 => h.look.held.up = down
+        40 => h.look.held.down = down
+        37 => h.look.held.left = down
+        39 => h.look.held.right = down
+        _ => {}
+    }
+    if !down { return }
+    match code {
+        ' ' => h.keys.start = true
+        'C' => h.look = .{}
+        'N' => h.boat.night = !h.boat.night
+        'R' => h.again()
+        27 => h.over = true
+        _ => {}
+    }
+}
+
+/// The Mac counts a drag in points. `scale` turns pixels into the same length.
+priv fn Helm.swing(mut h:Helm,x:i32,y:i32,scale:f64) {
+    let .Some(from) = h.drag else { return }
+    let dx = (x.to_i64()-from.0.to_i64()).to_f64()*scale
+    let dy = (y.to_i64()-from.1.to_i64()).to_f64()*scale
+    pan(mut h.look,dx*0.004,-dy*0.004)
+    h.drag = .Some((x,y))
+}
+
+priv fn Helm.controller(mut h:Helm,p:winhost.Pad,fresh:bool) {
+    h.pad = .{
+        up:p.held&winhost.PAD_UP != 0 || p.left_y > HELM_LEAN,
+        down:p.held&winhost.PAD_DOWN != 0 || p.left_y < -HELM_LEAN,
+        left:p.held&winhost.PAD_LEFT != 0 || p.left_x < -HELM_LEAN,
+        right:p.held&winhost.PAD_RIGHT != 0 || p.left_x > HELM_LEAN
+    }
+    h.pad_x = p.right_x.to_f64()
+    h.pad_y = p.right_y.to_f64()
+    // What was pressed during an interruption was not meant for the boat.
+    if !fresh { return }
+    if p.pressed&winhost.PAD_BACK != 0 { h.again() }
+    if p.pressed&winhost.PAD_B != 0 { h.look = .{} }
+    if p.pressed&winhost.PAD_Y != 0 { h.boat.night = !h.boat.night }
+    if p.pressed&winhost.PAD_A != 0 { h.keys.start = true }
+}
+
+/// Take in one `winhost.pump`, in order. Call it once for each pump, also when
+/// there are no events: the controller comes with `input`.
+pub fn Helm.hear(mut h:Helm,events:[winhost.Event],input:winhost.Input,view:winhost.View) {
+    // The view holds the final DPI. Events before a scale change still
+    // belong to the previous screen, even within one pump.
+    let scale = 96.0/std.num.max<u32>(view.dpi,1).to_f64()
+    if h.dpi != 0 {
+        for e in events { if e is .Scale {..} { scale = 96.0/h.dpi.to_f64(); break } }
+    }
+    h.dpi = view.dpi
+    let cut = false
+    for e in events {
+        match e {
+            // A key that repeats, or was down before the window had the focus.
+            .Key {code,down,again} => { if !again { h.key(code,down) } }
+            .Button {which,down,x,y} => {
+                if which == 1 {
+                    h.swing(x,y,scale)
+                    h.drag = if down { .Some((x,y)) } else { .None }
+                }
+            }
+            .Move {x,y} => h.swing(x,y,scale)
+            .Focus {..} | .Minimized {..} => { h.let_go(); cut = true }
+            .Held {on} => { h.let_go(); h.modal = on; cut = true }
+            .Size {..} => h.stale = true
+            .Scale {dpi} => { scale = 96.0/std.num.max<u32>(dpi,1).to_f64(); h.stale = true }
+            .Close => h.over = true
+            .Wheel {..} | .Pad {..} | .Text {..} | .Relative {..} => {}
+        }
+    }
+    // The first focus arrives while the window opens, before any pump.
+    let active = view.focused && view.drawable && !h.modal
+    if active != h.active { cut = true }
+    h.active = active
+    if active { h.controller(input.pad,!cut) } else { h.let_go() }
+    if cut { h.restart = true; h.stale = true; h.cut = true }
+}
+
+/// One tick of the look keys, taken from the game so that both stay the same.
+priv fn helm_turn() -> (f64,f64) {
+    let one = Look {held:.{up:true,right:true}}
+    look_step(mut one)
+    (one.yaw,one.pitch)
+}
+
+/// Run the 60 Hz ticks that are due. `now` is any clock in nanoseconds that
+/// only goes forward.
+pub fn Helm.advance(mut h:Helm,now:u64) -> Beat {
+    let beat = Beat {due:h.stale,reset:h.reset,cut:h.cut}
+    if !h.active || h.restart { h.debt = 0 }
+    else if now > h.last { h.debt += 60*std.num.min<u64>(now-h.last,HELM_BEHIND) }
+    h.last = now
+    h.restart = false
+    h.stale = false
+    h.reset = false
+    h.cut = false
+    let before = h.boat.rescued
+    let turn = helm_turn()
+    while h.debt >= HELM_SECOND {
+        step(mut h.boat,.{
+            up:h.keys.up || h.pad.up,
+            down:h.keys.down || h.pad.down,
+            left:h.keys.left || h.pad.left,
+            right:h.keys.right || h.pad.right,
+            start:h.keys.start
+        })
+        look_step(mut h.look)
+        pan(mut h.look,h.pad_x*turn.0,h.pad_y*turn.1)
+        h.keys.start = false
+        h.debt -= HELM_SECOND
+        beat.ticks += 1
+    }
+    beat.rescued = before == 0 && h.boat.rescued != 0
+    beat.due = beat.due || beat.ticks > 0
+    // Rounded up: a turn too early finds nothing to do.
+    beat.wait_ms = if h.active { ((HELM_SECOND-h.debt+59999999)/60000000).to_u32() } else { 100 }
+    beat
+}

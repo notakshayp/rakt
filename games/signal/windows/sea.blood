@@ -1,0 +1,228 @@
+namespace rakt.signal
+
+/// The game mixes 24,000 samples a second, 400 a tick. Windows converts.
+/// 80 ms wait in the device: a late frame passes, and the radio still answers
+/// at once.
+priv const SEA_SETTINGS:waveout.Settings = waveout.Settings {rate:24000,block:240,blocks:8}
+priv const SEA_BLOCK:u64 = 240
+priv const SEA_QUEUE:u64 = 1920
+/// Sound that starts in the middle of a wave rises within 4 ms.
+priv const SEA_RISE:u64 = 96
+/// Windows did not give the memory of this many devices back. Stop asking.
+priv const SEA_KEPT:u64 = 8
+/// The radio may be this late, a quarter of a second, before it skips. A few
+/// refused turns stay below it.
+priv const SEA_LATE:u64 = 6000
+
+/// What the sound did so far.
+@derive(Copy)
+pub struct SeaReport {
+    pub playing:bool = false
+    /// Devices opened, and devices lost while they played.
+    pub opens:u64 = 0
+    pub losses:u64 = 0
+    /// How often the device ran dry. Pauses do not count.
+    pub shortages:u64 = 0
+    /// Frames the device took, and frames that pauses, losses and closing
+    /// threw away. Those of a loss are added at the next pause or at the end.
+    pub frames:u64 = 0
+    pub unheard:u64 = 0
+    /// Devices whose memory Windows never gave back.
+    pub kept:u64 = 0
+    /// The last thing that went wrong.
+    pub fault:Option<waveout.Fault> = .None
+    /// The last codes of the calls that let go of a device, 0 when none
+    /// failed. `fault` may name an earlier cause instead.
+    pub reset:u32 = 0
+    pub unprepare:u32 = 0
+    pub close:u32 = 0
+}
+/// Two sessions after each other. As within one, a later fault or code hides
+/// an earlier one of the same kind.
+pub fn SeaReport.plus(a:SeaReport,b:SeaReport) -> SeaReport {
+    .{playing:b.playing,opens:a.opens+b.opens,losses:a.losses+b.losses,shortages:a.shortages+b.shortages,
+      frames:a.frames+b.frames,unheard:a.unheard+b.unheard,kept:a.kept+b.kept,
+      fault:if b.fault is .Some(_) { b.fault } else { a.fault },
+      reset:if b.reset != 0 { b.reset } else { a.reset },
+      unprepare:if b.unprepare != 0 { b.unprepare } else { a.unprepare },
+      close:if b.close != 0 { b.close } else { a.close }}
+}
+/// Every device that was opened was let go of without a complaint. A machine
+/// without sound is clean, and so is a device that was lost but closed well.
+pub fn SeaReport.clean(r:SeaReport) -> bool { r.kept == 0 && r.reset == 0 && r.unprepare == 0 && r.close == 0 }
+pub fn SeaReport.json(r:SeaReport,muted:bool) -> str {
+    let why = if r.fault is .Some(e) { std.json.encode(e.text()) } else { "null" }
+    "{\"muted\":$muted,\"opens\":${r.opens},\"frames\":${r.frames},\"unheard\":${r.unheard},\"losses\":${r.losses},\"shortages\":${r.shortages},\"kept\":${r.kept},\"fault\":${r.fault is .Some(_)},\"detail\":$why,\"reset\":${r.reset},\"unprepare\":${r.unprepare},\"close\":${r.close}}"
+}
+
+/// What is to be heard next. It moves on only by what the device took.
+priv struct Tide {
+    bed:Vec<i32>
+    radio:Vec<i32>
+    at:u64 = 0
+    call:Option<u64> = .None
+    /// Frames of game time since the rescue, whatever the device took.
+    age:u64 = 0
+    rise:u64 = 0
+}
+
+/// The sea in a loop and the radio over it.
+pub linear struct Sea {
+    /// Play zeros instead, for tests that nobody should hear. It can change at
+    /// any time.
+    pub mute:bool = false
+    /// Devices whose memory Windows kept before this one began.
+    pub before:u64 = 0
+    priv tide:Tide
+    priv block:Vec<f32>
+    priv out:Option<waveout.Output> = .None
+    // Counters of `out` that `past` already has.
+    priv opens:u64 = 0
+    priv breaks:u64 = 0
+    priv losses:u64 = 0
+    priv kept:u64 = 0
+    priv past:SeaReport = .{}
+}
+
+priv fn sea_tide() -> Tide {
+    let bed = soundtrack(false)
+    // The same call as on the Mac, with its echo over the water.
+    let radio = rakt.audio.silence(72)
+    for i in 0..radio.samples.len() {
+        let t = (i+1).to_f64()/24000.0
+        radio.samples[i] = (hail(t)+0.12*hail(t-0.314)).to_i32()
+    }
+    .{bed:move bed.samples,radio:move radio.samples}
+}
+
+/// Write what comes next without moving on, the same on both sides.
+priv fn sea_fill(t:Tide,mut out:[f32]) {
+    for i in 0..out.len()/2 {
+        let v = t.bed[(t.at+i)%t.bed.len()]
+        if t.call is .Some(c) && c+i < t.radio.len() { v += t.radio[c+i] }
+        let gain = std.num.min<f64>((t.rise+i).to_f64()/SEA_RISE.to_f64(),1.0)
+        let s = (v.to_f64()*gain/32767.0).to_f32()
+        out[i*2] = s
+        out[i*2+1] = s
+    }
+}
+priv fn sea_pass(mut t:Tide,frames:u64) {
+    t.at = (t.at+frames)%t.bed.len()
+    t.rise = std.num.min<u64>(t.rise+frames,SEA_RISE)
+    if t.call is .Some(c) { t.call = if c+frames < t.radio.len() { .Some(c+frames) } else { .None } }
+}
+
+/// A radio more than `slack` frames late goes on where it should be by now. One
+/// that should have ended is gone.
+priv fn sea_catch(mut t:Tide,slack:u64) {
+    if t.call is .Some(c) && t.age > c+slack { t.call = if t.age < t.radio.len() { .Some(t.age) } else { .None } }
+}
+
+/// Mixes the loop, which takes a moment. The device opens with `serve`.
+pub fn sea() -> Sea { .{tide:sea_tide(),block:Vec.filled<f32>(SEA_BLOCK*2,0.0)} }
+
+/// Take over the counters of the output that is there.
+priv fn Sea.count(mut s:Sea,o:waveout.Output) {
+    s.past.opens += o.opens-s.opens
+    s.past.shortages += o.breaks-s.breaks
+    s.past.losses += o.losses-s.losses
+    s.past.kept += o.kept-s.kept
+    s.opens = o.opens
+    s.breaks = o.breaks
+    s.losses = o.losses
+    s.kept = o.kept
+    s.blame(o.fault,o.past)
+}
+/// A later failure hides an earlier one of the same kind only.
+priv fn Sea.blame(mut s:Sea,fault:Option<waveout.Fault>,c:waveout.Closed) {
+    if fault is .Some(_) { s.past.fault = fault }
+    if c.reset != 0 { s.past.reset = c.reset }
+    if c.unprepare != 0 { s.past.unprepare = c.unprepare }
+    if c.close != 0 { s.past.close = c.close }
+}
+
+/// Nothing is there before, so nothing is ever closed here.
+priv fn Sea.keep(mut s:Sea,move o:waveout.Output) needs { waveout.Wave } {
+    match std.mem.replace(mut s.out,.Some(move o)) { .Some(old) => { let _ = waveout.finish(move old,0) }, .None => {} }
+}
+/// Silence at once, or after at most `ms`. The device is free afterwards.
+priv fn Sea.hush(mut s:Sea,ms:u32) needs { waveout.Wave } {
+    match std.mem.replace(mut s.out,.None) {
+        .Some(o) => {
+            s.count(o)
+            let c = waveout.finish(move o,ms)
+            // `c` speaks of all devices of this output. Only the last is new.
+            s.past.unheard += c.unheard
+            s.past.losses += c.losses.to_u64()-s.losses
+            s.past.kept += c.keeps.to_u64()-s.kept
+            s.blame(c.fault,c)
+        }
+        .None => {}
+    }
+    s.opens = 0
+    s.breaks = 0
+    s.losses = 0
+    s.kept = 0
+    s.past.playing = false
+}
+
+/// Look after the sound. Call it once per turn of the display loop with what
+/// `Helm.advance` returned. It never waits, except while a device opens or a
+/// lost one closes.
+pub fn Sea.serve(mut s:Sea,active:bool,beat:Beat) needs { waveout.Wave } {
+    if beat.reset { s.tide.call = .None }
+    if !active || beat.cut {
+        // As on the Mac: the sea begins anew afterwards, the radio does not.
+        s.hush(0)
+        s.tide.at = 0
+        s.tide.call = .None
+        if !active { return }
+    }
+    if beat.rescued { s.tide.call = .Some(0); s.tide.age = 0 } else { s.tide.age += beat.ticks*400 }
+    if s.out is .None && s.before+s.past.kept < SEA_KEPT {
+        match waveout.output(SEA_SETTINGS) { .Ok(o) => { o.limit = SEA_KEPT-s.before-s.past.kept; s.keep(move o) }, .Err(e) => s.past.fault = .Some(e) }
+    }
+    match std.mem.replace(mut s.out,.None) {
+        .Some(o) => { s.flow(mut o,beat.ticks); s.keep(move o) }
+        .None => sea_pass(mut s.tide,beat.ticks*400)
+    }
+}
+
+priv fn Sea.flow(mut s:Sea,mut o:waveout.Output,ticks:u64) needs { waveout.Wave } {
+    s.past.playing = waveout.refresh(mut o)
+    if !s.past.playing {
+        s.count(o)
+        // Without a device time goes on, so that the radio is not late.
+        sea_pass(mut s.tide,ticks*400)
+        sea_catch(mut s.tide,0)
+        return
+    }
+    let room = waveout.room(mut o)
+    // It is empty: a new device, or one that ran dry.
+    if room >= SEA_QUEUE { s.tide.rise = 0 }
+    // A device that stood still did not take the radio along.
+    if room >= SEA_BLOCK { sea_catch(mut s.tide,SEA_LATE) }
+    while room >= SEA_BLOCK {
+        if s.mute { for v in mut s.block { v = 0.0 } } else { sea_fill(s.tide,mut s.block) }
+        let took = waveout.play(mut o,s.block.view_of())
+        // Refused. The place in the sound stays, and the next turn tries again.
+        if took == 0 { break }
+        sea_pass(mut s.tide,took)
+        s.past.frames += took
+        room -= std.num.min<u64>(room,SEA_BLOCK)
+    }
+    // Lost just now. The next turn closes it, or a pause, or the end.
+    if o.losses > s.losses { s.past.playing = false }
+    s.count(o)
+}
+
+pub fn Sea.report(s:Sea) -> SeaReport { s.past }
+
+/// Play what waits for at most `ms`, up to half a second, and let go of the
+/// device. Windows may need another 200 ms to do so.
+pub fn Sea.close(move s:Sea,ms:u32) -> SeaReport needs { waveout.Wave } {
+    s.hush(std.num.min<u32>(ms,500))
+    let Sea {past,out,..} = move s
+    match move out { .Some(o) => { let _ = waveout.finish(move o,0) }, .None => {} }
+    past
+}
