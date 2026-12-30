@@ -55,7 +55,7 @@ git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platf
 cd "$game"
 blood run graphview.main --release
 blood build graphcheck.main --release -o graph-check
-VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT ./graph-check
+VK_LAYER_VALIDATE_SYNC=1 ./graph-check
 cmp prism-results/graph/cpu.png prism-results/graph/vulkan.png
 ```
 
