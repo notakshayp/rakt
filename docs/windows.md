@@ -175,7 +175,9 @@ blood build wincheck.main --release -o wincheck.exe
 
 `d3d12.exe` ends with `PASS` when every byte matches. `wincheck.exe` prints a JSON report and saves its pictures in `evidence\scene`.
 
-For your own device checks, drop the window, buffers and images, then call [`d3d12.shut_strict(move d)`](../examples/consumer/d3d12/strict.blood). Require no `fault` and `left == .Some(0)`. Inspect `d3d12.said(end.heard)` for messages and `d3d12.doubt(end.heard)` for a failure to read the log. `.Absent` means there was no validation. A device that timed out may still use its objects, so its reference count is unknown.
+For your own Windows program, put [`provide { d3d12.Real }`](../examples/consumer/d3d12/abi.blood) around all device work once at startup. Make the validation decision on the first [`open`](../examples/consumer/d3d12/device.blood). If you need the debug layer, set `validate:true` there. The same provider enables the layer at most once, remembers when it is unavailable, and rejects late activation with `DXGI_ERROR_INVALID_CALL`. A second provider has its own state. Never nest or replace the provider or create devices outside it. [Enabling the layer after device creation](https://learn.microsoft.com/windows/win32/api/d3d12sdklayers/nf-d3d12sdklayers-id3d12debug-enabledebuglayer) removes the existing device.
+
+Drop the window, buffers and images, then call [`d3d12.shut_strict(move d)`](../examples/consumer/d3d12/strict.blood). Require no `fault` and `left == .Some(0)`. Inspect `d3d12.said(end.heard)` for messages and `d3d12.doubt(end.heard)` for a failure to read the log. `.Absent` means there was no validation. A device that timed out may still use its objects, so its reference count is unknown.
 
 Last Light retries once when device loss interrupts live play. A loss discovered only at shutdown fails the run without opening another window. A successful restart preserves any diagnostic failure from the first device.
 

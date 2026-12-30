@@ -1,0 +1,540 @@
+namespace d3d12
+
+// Tests for one-time debug-layer activation, `..`-forwarding layer composition,
+// concurrency under `PoolTasks`, and private fixed-size `describe`.
+
+/// Wraps a `Direct` provider with the same `DebugGate` as `System`.
+priv layer Gated: Direct needs { Direct } {
+    let gate:DebugGate = debug_gate()
+    fn device(adapter:u64,level:u32,id:[u8],mut out:[u64]) -> u32 { gate_direct_device(gate,|| Direct.device(adapter,level,id,mut out)) }
+    fn debug_on(this:u64) { let _ = gate_direct_debug_on(gate,this,|d| Direct.debug_on(d)) }
+    fn open_device(adapter:u64,level:u32,validate:bool,mut out:[u64;1]) -> OpenResult {
+        gate_open(gate,validate,|mut o| Direct.debug(id_debug(),mut o),|d| Direct.debug_on(d),|d| { let _ = Direct.release(d) },|| Direct.device(adapter,level,id_device(),mut out))
+    }
+    ..
+}
+/// A plain `..`-forwarding wrapper: must delegate `open_device` to the wrapped
+/// provider rather than inheriting the ungated default body.
+priv layer Relay: Direct needs { Direct } { .. }
+
+test "an adapter description is read field by field" {
+    let w = [0u64;39]
+    // "Ab" in UTF-16, then vendor 1002, device 7590, revision C0.
+    w[0] = 0x00620041
+    w[32] = 0x0000759000001002
+    w[33] = 0x000000C0A4931DA2
+    w[34] = 17095983104
+    w[36] = 5
+    w[37] = 77
+    w[38] = 2
+    let a = describe(3,w)
+    assert a.index == 3 && a.name == "Ab" && a.vendor == 0x1002 && a.device == 0x7590 && a.revision == 0xC0
+    assert a.dedicated == 17095983104 && a.shared == 5 && a.luid == 77 && a.software
+    // Nothing at all, and only the other flags.
+    let none = describe(0,[0u64;39])
+    assert none.index == 0 && none.name.is_empty() && none.vendor == 0 && none.device == 0 && none.revision == 0
+    assert none.dedicated == 0 && none.shared == 0 && none.luid == 0 && !none.software && none.driver.is_empty() && none.level == 0
+    w[38] = 0xFFFFFFFD
+    assert !describe(3,w).software
+    // A name that fills its 128 places has no zero behind it, and what follows is no part of it.
+    let long = ""
+    for i in 0u64..32 { w[i] = 0x0078007800780078; long.push("xxxx") }
+    let full = describe(3,w)
+    assert full.name == long && long.len() == 128 && full.vendor == 0x1002 && full.luid == 77
+}
+
+/// Stand-in state for direct concurrency tests on `DebugGate`.
+priv struct Race {
+    gate:DebugGate, layer:bool,
+    asked:std.sync.Atomic<u64>, on:std.sync.Atomic<u64>, freed:std.sync.Atomic<u64>,
+    made:std.sync.Atomic<u64>, late:std.sync.Atomic<u64>,
+    go:std.sync.Latch, entered:std.sync.Latch, contender:std.sync.Latch
+}
+priv fn zero() -> std.sync.Atomic<u64> { std.sync.Atomic<u64>.new(0) }
+priv fn tick(c:std.sync.Atomic<u64>) -> u64 { c.fetch_add(1,.AcqRel)+1 }
+priv fn seen(c:std.sync.Atomic<u64>) -> u64 { c.load(.Acquire) }
+priv fn race(layer:bool) -> Race {
+    .{gate:debug_gate(),layer:layer,asked:zero(),on:zero(),freed:zero(),made:zero(),late:zero(),
+      go:std.sync.Latch.new(2),entered:std.sync.Latch.new(1),contender:std.sync.Latch.new(1)}
+}
+priv fn turn_on(r:Race) { if seen(r.made) != 0 { let _ = tick(r.late) }; let _ = tick(r.on) }
+priv fn enter(r:Race,validate:bool,hold:bool) -> OpenResult {
+    gate_open(r.gate,validate,|mut o| { let _ = tick(r.asked); if r.layer { o[0] = 7; 0 } else { NO_LAYER } },|_| turn_on(r),|_| { let _ = tick(r.freed) },|| {
+        r.entered.count_down()
+        if hold {
+            r.contender.wait()
+            for _ in 0u64..5000 { let _ = seen(r.made) }
+        }
+        let _ = tick(r.made)
+        0
+    })
+}
+priv fn run_up(r:Race,validate:bool,parallel:bool) -> OpenResult {
+    if parallel { r.go.count_down(); r.go.wait() }
+    enter(r,validate,false)
+}
+
+test "two threads that validate turn the layer on once, before both devices" {
+    provide { std.tasks.PoolTasks } {
+        let parallel = std.tasks.Tasks.width() >= 2
+        let rounds = if parallel { 200u64 } else { 20u64 }
+        for _ in 0u64..rounds {
+            let r = race(true)
+            scope {
+                let a = fork { run_up(r,true,parallel) }
+                let b = fork { run_up(r,true,parallel) }
+                for o in [a.join_ok(),b.join_ok()] { assert o.code == 0 && o.check_queue && o.unwatched == 0 && !o.refused }
+            }
+            assert seen(r.asked) == 1 && seen(r.on) == 1 && seen(r.freed) == 1 && seen(r.late) == 0 && seen(r.made) == 2
+        }
+    }
+}
+test "of two threads the one that validates comes first or is refused" {
+    provide { std.tasks.PoolTasks } {
+        let parallel = std.tasks.Tasks.width() >= 2
+        let rounds = if parallel { 200u64 } else { 20u64 }
+        for _ in 0u64..rounds {
+            let r = race(true)
+            scope {
+                let a = fork { run_up(r,false,parallel) }
+                let b = fork { run_up(r,true,parallel) }
+                let plain = a.join_ok()
+                let watched = b.join_ok()
+                assert plain.code == 0 && !plain.refused && !plain.check_queue && plain.unwatched == 0
+                if watched.refused { assert watched.code == INVALID_CALL && !watched.check_queue && seen(r.asked) == 0 && seen(r.on) == 0 && seen(r.made) == 1 }
+                else { assert watched.code == 0 && watched.check_queue && seen(r.on) == 1 && seen(r.made) == 2 }
+            }
+            assert seen(r.late) == 0
+        }
+    }
+}
+test "whoever comes while the first device is made waits for how that ends" {
+    provide { std.tasks.PoolTasks } {
+        let parallel = std.tasks.Tasks.width() >= 2
+        for (first,second,layer) in [(false,true,true),(true,true,true),(true,false,true),(true,true,false)] {
+            let r = race(layer)
+            let (one,two) = if parallel {
+                scope {
+                    let a = fork { enter(r,first,true) }
+                    let b = fork {
+                        r.entered.wait()
+                        r.contender.count_down()
+                        enter(r,second,false)
+                    }
+                    (a.join_ok(),b.join_ok())
+                }
+            } else { (enter(r,first,false),enter(r,second,false)) }
+            assert one.code == 0 && one.check_queue == (first && layer) && one.unwatched == (if first && !layer { NO_LAYER } else { 0 })
+            assert two.refused == (!first && second) && two.check_queue == (first && second && layer) && two.unwatched == (if first && second && !layer { NO_LAYER } else { 0 })
+            assert seen(r.late) == 0 && seen(r.asked) == (if first { 1 } else { 0 }) && seen(r.on) == (if first && layer { 1 } else { 0 }) && seen(r.made) == (if !first && second { 1 } else { 2 })
+        }
+    }
+}
+test "a device or a layer asked for past open goes through the same gate" {
+    let r = race(true)
+    // A device that fails leaves everything open, one that is made closes it.
+    assert gate_direct_device(r.gate,|| 0x8007000E) == 0x8007000E && r.gate.phase.load(.Acquire) == PHASE_FRESH
+    assert gate_direct_device(r.gate,|| { let _ = tick(r.made); 0 }) == 0 && r.gate.phase.load(.Acquire) == PHASE_UNVALIDATED
+    assert !gate_direct_debug_on(r.gate,7,|_| turn_on(r)) && enter(r,true,false).refused
+    assert gate_direct_device(r.gate,|| { let _ = tick(r.made); 0 }) == 0
+    assert seen(r.on) == 0 && seen(r.asked) == 0 && seen(r.made) == 2 && seen(r.late) == 0
+
+    let r = race(true)
+    // Nothing is no layer, and the layer is turned on only once.
+    assert !gate_direct_debug_on(r.gate,0,|_| turn_on(r)) && r.gate.phase.load(.Acquire) == PHASE_FRESH
+    assert gate_direct_debug_on(r.gate,7,|_| turn_on(r)) && !gate_direct_debug_on(r.gate,7,|_| turn_on(r))
+    assert gate_direct_device(r.gate,|| { let _ = tick(r.made); 0 }) == 0 && r.gate.phase.load(.Acquire) == PHASE_ENABLED
+    assert enter(r,true,false).check_queue && !enter(r,false,false).check_queue
+    assert seen(r.on) == 1 && seen(r.asked) == 0 && seen(r.made) == 3 && seen(r.late) == 0
+}
+
+/// Focused multi-adapter Windows stand-in inside `namespace d3d12` so `Gated` and
+/// `Relay` stay private. A late `debug_on` removes the live device, as in Windows.
+priv struct Probe {
+    refs:Vec<std.sync.Atomic<u64>>, card_of:Vec<std.sync.Atomic<u64>>,
+    next:std.sync.Atomic<u64>, makes:std.sync.Atomic<u64>, breaks_at:std.sync.Atomic<u64>,
+    removed:std.sync.Atomic<u64>, twice:std.sync.Atomic<u64>, clock:std.sync.Atomic<u64>,
+    fence_at:std.sync.Atomic<u64>,
+    /// 0 = not installed, 1 = installed, 2 = info queue E_NOINTERFACE,
+    /// 3 = debug E_FAIL, 4 = debug S_OK with null ptr, 5 = info queue S_OK with null ptr.
+    layer_kind:std.sync.Atomic<u64>, adapters_count:std.sync.Atomic<u64>, second_adapter_deaf:std.sync.Atomic<u64>,
+    debug_calls:std.sync.Atomic<u64>, debug_on_calls:std.sync.Atomic<u64>, devices_created:std.sync.Atomic<u64>,
+    debug_on_after_device:std.sync.Atomic<u64>, suits_calls:std.sync.Atomic<u64>
+}
+priv fn pcells() -> Vec<std.sync.Atomic<u64>> { let v:Vec<std.sync.Atomic<u64>> = []; for _ in 0u64..3002 { v.push(zero()) }; v }
+priv fn probe(kind:u64) -> Probe {
+    .{refs:pcells(),card_of:pcells(),next:std.sync.Atomic<u64>.new(1),makes:zero(),breaks_at:zero(),
+      removed:zero(),twice:zero(),clock:std.sync.Atomic<u64>.new(1000),fence_at:zero(),
+      layer_kind:std.sync.Atomic<u64>.new(kind),adapters_count:std.sync.Atomic<u64>.new(2),second_adapter_deaf:zero(),
+      debug_calls:zero(),debug_on_calls:zero(),devices_created:zero(),debug_on_after_device:zero(),suits_calls:zero()}
+}
+priv fn pget(c:std.sync.Atomic<u64>) -> u64 { c.load(.Acquire) }
+priv fn pset(c:std.sync.Atomic<u64>,v:u64) { c.store(v,.Release) }
+priv fn ppeek(v:Vec<std.sync.Atomic<u64>>,i:u64) -> u64 { let a = v.view_linear(); a[i].load(.Acquire) }
+priv fn ppoke(v:Vec<std.sync.Atomic<u64>>,i:u64,x:u64) { let a = v.view_linear(); a[i].store(x,.Release) }
+priv fn phold(s:Probe,id:u64) { let a = s.refs.view_linear(); let _ = a[id].fetch_add(1,.AcqRel) }
+priv fn pdrop(s:Probe,id:u64) -> u32 {
+    if id >= 3002 || ppeek(s.refs,id) == 0 { let _ = tick(s.twice); return 0 }
+    let a = s.refs.view_linear()
+    (a[id].fetch_sub(1,.AcqRel)-1).to_u32()
+}
+priv fn plive(s:Probe) -> u64 { let n = 0u64; for i in 0u64..3002 { n += ppeek(s.refs,i) }; n }
+priv fn pclean(s:Probe) -> bool { plive(s) == 0 && pget(s.twice) == 0 }
+priv fn pborn(s:Probe,mut out:[u64]) -> u32 {
+    if pget(s.removed) != 0 { return REMOVED }
+    let n = tick(s.makes)
+    if n == pget(s.breaks_at) { return 0x8007000E }
+    let id = tick(s.next)
+    phold(s,id)
+    out[0] = id
+    0
+}
+priv layer Mock(s:view Probe): Direct {
+    fn take(_size:u64) -> u64 { let out = [0u64;1]; if pborn(s,mut out) != 0 { 0 } else { out[0]*65536 } }
+    fn give(at:u64) { let _ = pdrop(s,at/65536) }
+    fn put(_at:u64,_data:[u8]) { }
+    fn put32(_at:u64,_data:[u32]) { }
+    fn putf(_at:u64,_data:[f32]) { }
+    fn get(_at:u64,mut out:[u8]) { for i in 0..out.len() { out[i] = 0 } }
+    fn get64(_at:u64,mut out:[u64]) { for i in 0..out.len() { out[i] = i*1000 } }
+    fn now() -> u64 { pset(s.clock,pget(s.clock)+100); pget(s.clock) }
+    fn event() -> u64 { let out = [0u64;1]; if pborn(s,mut out) != 0 { 0 } else { out[0] } }
+    fn wait(_event:u64,_ms:u32) -> u32 { 0 }
+    fn close(handle:u64) { let _ = pdrop(s,handle) }
+    fn factory(_id:[u8],mut out:[u64]) -> u32 { pborn(s,mut out) }
+    fn device(adapter:u64,_level:u32,_id:[u8],mut out:[u64]) -> u32 {
+        let c = pborn(s,mut out)
+        if c != 0 { return c }
+        let _ = pdrop(s,out[0])
+        let _ = tick(s.devices_created)
+        out[0] = 3000-ppeek(s.card_of,adapter)
+        phold(s,out[0])
+        0
+    }
+    fn suits(_adapter:u64,level:u32,_id:[u8]) -> bool { let _ = tick(s.suits_calls); level <= 0xC000 }
+    fn debug(_id:[u8],mut out:[u64]) -> u32 {
+        let _ = tick(s.debug_calls)
+        match pget(s.layer_kind) { 0 => NO_LAYER, 3 => 0x80004005, 4 => { out[0] = 0; 0 }, _ => pborn(s,mut out) }
+    }
+    fn debug_on(_this:u64) {
+        let _ = tick(s.debug_on_calls)
+        if pget(s.devices_created) != 0 { let _ = tick(s.debug_on_after_device); pset(s.removed,1) }
+    }
+    fn ask(this:u64,id:[u8],mut out:[u64]) -> u32 {
+        let log = id_messages()
+        let asks_log = id[0] == log[0] && id[1] == log[1]
+        if asks_log && (pget(s.layer_kind) == 2 || (this == 2999 && pget(s.second_adapter_deaf) != 0)) { return 0x80004002 }
+        if asks_log && pget(s.layer_kind) == 5 { out[0] = 0; return 0 }
+        pborn(s,mut out)
+    }
+    fn release(this:u64) -> u32 { pdrop(s,this) }
+    fn adapter(_this:u64,index:u32,mut out:[u64]) -> u32 {
+        if index.to_u64() >= pget(s.adapters_count) { return NOT_FOUND }
+        let c = pborn(s,mut out)
+        if c == 0 { ppoke(s.card_of,out[0],index.to_u64()) }
+        c
+    }
+    fn bind_window(_this:u64,_window:u64,_flags:u32) -> u32 { 0 }
+    fn chain(_this:u64,_queue:u64,_window:u64,_desc:ChainDesc,mut out:[u64]) -> u32 { pborn(s,mut out) }
+    fn factory_feature(_this:u64,_what:u32,mut _data:[u32]) -> u32 { 0x80004001 }
+    fn adapter_text(this:u64,mut out:[u64]) -> u32 { for i in 0..out.len() { out[i] = 0 }; let card = ppeek(s.card_of,this); out[0] = 0x0042+card; out[34] = 1048576; out[37] = card; 0 }
+    fn adapter_driver(_this:u64,_id:[u8],mut out:[u64]) -> u32 { out[0] = 0x0020000000010002; 0 }
+    fn video_memory(_this:u64,_group:u32,mut _out:[VideoMemory]) -> u32 { 0 }
+    fn make_queue(_this:u64,_desc:QueueDesc,_id:[u8],mut out:[u64]) -> u32 { pborn(s,mut out) }
+    fn make_allocator(_this:u64,_kind:u32,_id:[u8],mut out:[u64]) -> u32 { pborn(s,mut out) }
+    fn make_list(_this:u64,_kind:u32,_allocator:u64,_id:[u8],mut out:[u64]) -> u32 { pborn(s,mut out) }
+    fn feature(_this:u64,_what:u32,mut data:[u32]) -> u32 { if data[0] > 0x66 { MISUSED } else { 0 } }
+    fn make_heap(_this:u64,_desc:HeapDesc,_id:[u8],mut out:[u64]) -> u32 { pborn(s,mut out) }
+    fn step(_this:u64,_kind:u32) -> u32 { 32 }
+    fn view_read(_this:u64,_resource:u64,_desc:Option<[ReadDesc]>,_at:u64) { }
+    fn view_write(_this:u64,_resource:u64,_at:u64) { }
+    fn view_target(_this:u64,_resource:u64,_at:u64) { }
+    fn view_depth(_this:u64,_resource:u64,_desc:DepthDesc,_at:u64) { }
+    fn make_resource(_this:u64,_memory:Memory,_desc:ResourceDesc,_state:u32,_clear:Option<[ClearValue]>,_id:[u8],mut out:[u64]) -> u32 { pborn(s,mut out) }
+    fn make_fence(_this:u64,_id:[u8],mut out:[u64]) -> u32 { pborn(s,mut out) }
+    fn why_removed(_this:u64) -> u32 { if pget(s.removed) != 0 { 0x887A0006 } else { 0 } }
+    fn make_queries(_this:u64,_desc:QueryDesc,_id:[u8],mut out:[u64]) -> u32 { pborn(s,mut out) }
+    fn execute(_this:u64,_lists:[u64]) { }
+    fn signal(_this:u64,_fence:u64,value:u64) -> u32 { if pget(s.removed) != 0 { return REMOVED }; pset(s.fence_at,value); 0 }
+    fn ticks(_this:u64,mut out:[u64]) -> u32 { out[0] = 1000000; 0 }
+    fn completed(_this:u64) -> u64 { if pget(s.removed) != 0 { NEVER } else { pget(s.fence_at) } }
+    fn wake(_this:u64,_value:u64,_event:u64) -> u32 { 0 }
+    fn allocator_reset(_this:u64) -> u32 { 0 }
+    fn map(this:u64,mut out:[u64]) -> u32 { out[0] = this*65536; 0 }
+    fn address(this:u64) -> u64 { this*65536 }
+    fn heap_first(this:u64) -> u64 { this*65536 }
+    fn heap_seen(this:u64) -> u64 { this*65536 }
+    fn list_close(_this:u64) -> u32 { if pget(s.removed) != 0 { REMOVED } else { 0 } }
+    fn list_reset(_this:u64,_allocator:u64) -> u32 { 0 }
+    fn copy_bytes(_this:u64,_to:u64,_to_at:u64,_from:u64,_from_at:u64,_size:u64) { }
+    fn copy_place(_this:u64,_to:Place,_from:Place) { }
+    fn views(_this:u64,_v:View) { }
+    fn cuts(_this:u64,_r:Rect) { }
+    fn barriers(_this:u64,_list:[Barrier]) { }
+    fn heaps(_this:u64,_list:[u64]) { }
+    fn targets(_this:u64,_colors:[u64],_depth:Option<[u64]>) { }
+    fn clear_depth(_this:u64,_target:u64,_depth:f32) { }
+    fn clear_color(_this:u64,_target:u64,_color:[f32]) { }
+    fn stamp(_this:u64,_queries:u64,_index:u32) { }
+    fn stamps_out(_this:u64,_queries:u64,_first:u32,_count:u32,_to:u64,_at:u64) { }
+    fn present(_this:u64,_wait:u32,_flags:u32) -> u32 { 0 }
+    fn back(_this:u64,_index:u32,_id:[u8],mut out:[u64]) -> u32 { pborn(s,mut out) }
+    fn resize(_this:u64,_count:u32,_wide:u32,_tall:u32,_format:u32,_flags:u32) -> u32 { 0 }
+    fn turn(_this:u64) -> u32 { 0 }
+    fn message(_this:u64,_index:u64,_to:u64,mut _size:[u64]) -> u32 { 0x80004005 }
+    fn messages(_this:u64) -> u64 { 0 }
+    fn forget_messages(_this:u64) { }
+}
+
+priv fn ok_dev(move r:Result<Device,Fault>) -> Device { match move r { .Ok(d) => move d, .Err(e) => { assert false; ok_dev(.Err(move e)) } } }
+priv fn refused_dev(move r:Result<Device,Fault>) -> bool needs { Direct } { match move r { .Ok(d) => { let _ = shut(move d); false }, .Err(_) => true } }
+priv fn too_late(move r:Result<Device,Fault>) -> bool needs { Direct } {
+    match move r { .Ok(d) => { let _ = shut(move d); false }, .Err(e) => e.code == INVALID_CALL && e.call.contains("EnableDebugLayer") && meaning(e.code) == "invalid call" }
+}
+priv fn fails_in(move r:Result<Device,Fault>,call:str) -> bool needs { Direct } {
+    match move r { .Ok(d) => { let _ = shut(move d); false }, .Err(e) => e.call == call }
+}
+priv fn is_silent(h:Heard) -> bool { match h { .Said {lines} => lines.is_empty(), _ => false } }
+priv fn is_absent(h:Heard,want:u32) -> bool { match h { .Absent {code} => code == want, _ => false } }
+priv fn is_unread(h:Heard,why:str) -> bool { match h { .Unread {fault,lines} => fault.call.contains(why) && lines.is_empty(), _ => false } }
+priv fn ends_silent(move d:Device,left:u32) -> bool needs { Direct } {
+    let watched = d.validated && d.unwatched == 0 && d.deaf == 0
+    let works = begin(mut d) is .Ok(_) && finish(mut d) is .Ok(_) && !d.lost
+    let e = shut_strict(move d)
+    watched && works && is_silent(e.heard) && e.fault is .None && e.left == .Some(left)
+}
+priv fn ends_absent(move d:Device,left:u32,why:u32) -> bool needs { Direct } {
+    let watched = d.validated
+    let works = begin(mut d) is .Ok(_) && finish(mut d) is .Ok(_) && !d.lost
+    let e = shut_strict(move d)
+    !watched && works && is_absent(e.heard,why) && (doubt(e.heard) is .None) == (why == 0 || why == NO_LAYER) && e.fault is .None && e.left == .Some(left)
+}
+priv fn turned_on(s:Probe,n:u64) -> bool { pget(s.debug_on_calls) == n && pget(s.debug_on_after_device) == 0 }
+
+test "two open devices share one debug layer, on one card and on two" {
+    for other in [0u32,1] {
+        let s = probe(1)
+        provide { Mock(s) } { provide { Gated } {
+            let a = ok_dev(open(.{validate:true,index:.Some(0)}))
+            let b = ok_dev(open(.{validate:true,index:.Some(other)}))
+            assert a.validated && b.validated && a.handle == 3000 && b.handle == 3000-other.to_u64()
+            assert b.adapter.index == other && b.adapter.luid == other.to_u64()
+            assert ends_silent(move a,if other == 0 { 1 } else { 0 })
+            assert ends_silent(move b,0)
+        } }
+        assert turned_on(s,1) && pget(s.debug_calls) == 1 && pget(s.devices_created) == 2 && pclean(s)
+    }
+}
+test "with a device open without the layer it is too late to validate, and that device lives on" {
+    for other in [0u32,1] {
+        let s = probe(1)
+        provide { Mock(s) } { provide { Gated } {
+            let a = ok_dev(open(.{index:.Some(0)}))
+            let before = plive(s)
+            for _ in 0u64..2 { assert too_late(open(.{validate:true,index:.Some(other)})) && plive(s) == before }
+            let b = ok_dev(open(.{index:.Some(other)}))
+            assert ends_absent(move b,if other == 0 { 1 } else { 0 },0)
+            assert ends_absent(move a,0,0)
+        } }
+        assert turned_on(s,0) && pget(s.debug_calls) == 0 && pget(s.devices_created) == 2 && pclean(s)
+    }
+}
+test "a ..-forwarding wrapper delegates open_device to the wrapped gate" {
+    let s = probe(1)
+    provide { Mock(s) } { provide { Gated } { provide { Relay } {
+        let a = ok_dev(open(.{index:.Some(0)}))
+        assert too_late(open(.{validate:true,index:.Some(1)}))
+        assert ends_absent(move a,0,0)
+    } } }
+    assert turned_on(s,0) && pget(s.debug_calls) == 0 && pget(s.devices_created) == 1 && pclean(s)
+
+    let s = probe(1)
+    provide { Mock(s) } { provide { Gated } { provide { Relay } {
+        let a = ok_dev(open(.{validate:true,index:.Some(0)}))
+        let b = ok_dev(open(.{validate:true,index:.Some(1)}))
+        let a_ok = ends_silent(move a,0)
+        assert ends_silent(move b,0) && a_ok
+    } } }
+    assert turned_on(s,1) && pget(s.debug_calls) == 1 && pget(s.devices_created) == 2 && pclean(s)
+}
+test "it stays too late to validate after the device is closed" {
+    let s = probe(1)
+    provide { Mock(s) } { provide { Gated } {
+        assert shut(ok_dev(open(.{}))) is .Ok(0)
+        assert too_late(open(.{validate:true}))
+    } }
+    assert turned_on(s,0) && pget(s.debug_calls) == 0 && pget(s.devices_created) == 1 && pclean(s)
+}
+test "without the gate a late layer takes the open device away" {
+    let s = probe(1)
+    provide { Mock(s) } {
+        let d = ok_dev(open(.{}))
+        assert refused_dev(open(.{validate:true}))
+        assert pget(s.debug_on_after_device) == 1
+        assert shut_strict(move d).fault is .Some(f) && f.code == REMOVED
+    }
+    assert pclean(s)
+}
+test "a lost device is opened again with the layer still on" {
+    let s = probe(1)
+    provide { Mock(s) } { provide { Gated } {
+        let d = ok_dev(open(.{validate:true}))
+        assert begin(mut d) is .Ok(_)
+        pset(s.removed,1)
+        let e = shut_strict(move d)
+        assert e.fault is .Some(f) && f.code == REMOVED && e.left == .Some(0) && is_silent(e.heard)
+        pset(s.removed,0)
+        assert ends_silent(ok_dev(open(.{validate:true})),0)
+    } }
+    assert turned_on(s,1) && pget(s.debug_calls) == 1 && pclean(s)
+}
+test "a second card without a log does not pass for a silent one" {
+    let s = probe(1)
+    pset(s.second_adapter_deaf,1)
+    provide { Mock(s) } { provide { Gated } {
+        let a = ok_dev(open(.{validate:true,index:.Some(0)}))
+        let b = ok_dev(open(.{validate:true,index:.Some(1)}))
+        assert a.validated && !b.validated && b.deaf == 0x80004002
+        let e = shut_strict(move b)
+        assert is_unread(e.heard,"ID3D12InfoQueue") && doubt(e.heard) is .Some(_) && e.left == .Some(0)
+        assert ends_silent(move a,0)
+    } }
+    assert turned_on(s,1) && pclean(s)
+    // Neither does a log that is nothing.
+    let s = probe(5)
+    provide { Mock(s) } { provide { Gated } {
+        let d = ok_dev(open(.{validate:true}))
+        assert !d.validated && d.deaf == 0x80004005
+        assert is_unread(shut_strict(move d).heard,"ID3D12InfoQueue")
+    } }
+    assert turned_on(s,1) && pclean(s)
+}
+test "an open that fails before there is a device leaves the layer for the next one" {
+    for (step,call) in [(0u64,""),(1,"CreateDXGIFactory2"),(2,"IDXGIFactory1.EnumAdapters1"),(3,"IDXGIFactory1.EnumAdapters1"),(4,"IDXGIFactory1.EnumAdapters1"),(5,"D3D12CreateDevice")] {
+        let s = probe(1)
+        pset(s.breaks_at,step)
+        provide { Mock(s) } { provide { Gated } {
+            if step == 0 {
+                assert refused_dev(open(.{frames:0})) && refused_dev(open(.{limit_ms:0}))
+                assert fails_in(open(.{index:.Some(9)}),"no such adapter")
+            } else { assert fails_in(open(.{}),call) }
+            assert pget(s.devices_created) == 0 && pget(s.debug_calls) == 0 && plive(s) == 0
+            assert ends_silent(ok_dev(open(.{validate:true})),0)
+        } }
+        assert turned_on(s,1) && pclean(s)
+    }
+}
+test "an open that fails after its device was made has used up the chance" {
+    let s = probe(1)
+    pset(s.breaks_at,6)
+    provide { Mock(s) } { provide { Gated } {
+        assert fails_in(open(.{}),"CreateCommandQueue")
+        assert pget(s.devices_created) == 1 && plive(s) == 0
+        assert too_late(open(.{validate:true}))
+    } }
+    assert turned_on(s,0) && pclean(s)
+}
+test "the layer stays on when the first device or its queue fails" {
+    for (step,call) in [(6u64,"D3D12CreateDevice"),(8,"CreateCommandQueue")] {
+        let s = probe(1)
+        pset(s.breaks_at,step)
+        provide { Mock(s) } { provide { Gated } {
+            assert fails_in(open(.{validate:true}),call) && plive(s) == 0
+            assert ends_silent(ok_dev(open(.{validate:true})),0)
+        } }
+        assert turned_on(s,1) && pget(s.debug_calls) == 1 && pclean(s)
+    }
+}
+test "a layer that is not installed is told by every device and is no reason to refuse" {
+    let s = probe(0)
+    provide { Mock(s) } { provide { Gated } {
+        pset(s.breaks_at,5)
+        assert fails_in(open(.{validate:true}),"D3D12CreateDevice")
+        let a = ok_dev(open(.{validate:true,index:.Some(0)}))
+        let b = ok_dev(open(.{validate:true,index:.Some(1)}))
+        let c = ok_dev(open(.{index:.Some(1)}))
+        assert ends_absent(move c,1,0)
+        assert ends_absent(move b,0,NO_LAYER)
+        assert ends_absent(move a,0,NO_LAYER)
+        assert ends_absent(ok_dev(open(.{validate:true})),0,NO_LAYER)
+    } }
+    assert turned_on(s,0) && pget(s.debug_calls) == 2 && pclean(s)
+}
+test "a layer that fails for another reason is in doubt, and the next open is refused" {
+    for kind in [3u64,4] {
+        let s = probe(kind)
+        provide { Mock(s) } { provide { Gated } {
+            let d = ok_dev(open(.{validate:true}))
+            assert d.unwatched == 0x80004005
+            pset(s.layer_kind,1)
+            assert too_late(open(.{validate:true}))
+            assert ends_absent(move d,0,0x80004005)
+        } }
+        assert turned_on(s,0) && pget(s.debug_calls) == 1 && pclean(s)
+    }
+}
+test "naming the adapters makes no device, so validating is still possible" {
+    let s = probe(1)
+    provide { Mock(s) } { provide { Gated } {
+        assert (match adapters() { .Ok(all) => all.len(), .Err(_) => 0 }) == 2 && plive(s) == 0 && pget(s.devices_created) == 0 && pget(s.suits_calls) > 0
+        assert ends_silent(ok_dev(open(.{validate:true})),0)
+        assert (match adapters() { .Ok(all) => all.len(), .Err(_) => 0 }) == 2
+    } }
+    assert turned_on(s,1) && pclean(s)
+}
+test "who does not ask for the layer never touches it" {
+    for kind in 0u64..5 {
+        let s = probe(kind)
+        provide { Mock(s) } { provide { Gated } { for _ in 0u64..3 { assert ends_absent(ok_dev(open(.{})),0,0) } } }
+        assert turned_on(s,0) && pget(s.debug_calls) == 0 && pget(s.devices_created) == 3 && pclean(s)
+    }
+}
+test "a device made past open counts, and so does a layer" {
+    let s = probe(1)
+    provide { Mock(s) } { provide { Gated } {
+        let out = [0u64;1]
+        assert Direct.device(0,0xB000,id_device(),mut out) == 0
+        let device = out[0]
+        assert Direct.debug(id_debug(),mut out) == 0
+        Direct.debug_on(out[0])
+        assert Direct.release(out[0]) == 0 && pget(s.debug_on_calls) == 0 && too_late(open(.{validate:true}))
+        assert Direct.release(device) == 0
+    } }
+    assert turned_on(s,0) && pclean(s)
+    let s = probe(1)
+    provide { Mock(s) } { provide { Gated } {
+        let out = [0u64;1]
+        assert Direct.debug(id_debug(),mut out) == 0
+        Direct.debug_on(out[0])
+        Direct.debug_on(out[0])
+        assert Direct.release(out[0]) == 0
+        assert ends_silent(ok_dev(open(.{validate:true})),0)
+    } }
+    assert turned_on(s,1) && pclean(s)
+}
+test "a stand-in for Windows without a gate validates as before" {
+    for (kind,why) in [(1u64,0u32),(0,NO_LAYER),(3,0x80004005),(4,0x80004005)] {
+        let s = probe(kind)
+        provide { Mock(s) } {
+            let d = ok_dev(open(.{validate:true}))
+            assert if kind == 1 { ends_silent(move d,0) } else { ends_absent(move d,0,why) }
+        }
+        assert turned_on(s,if kind == 1 { 1 } else { 0 }) && pget(s.debug_calls) == 1 && pclean(s)
+    }
+}
+
+namespace d3d12.tests
+
+/// External-namespace `..`-forwarding layer over `d3d12.Direct` compiles cleanly.
+priv layer ExternalRelay: d3d12.Direct needs { d3d12.Direct } { .. }
+
+test "an outside ..-forwarding layer composes cleanly with Direct" {
+    let s = stand()
+    set(s.layer_kind,1)
+    provide { Bench(s) } { provide { ExternalRelay } {
+        let d = got(d3d12.open(.{validate:true}))
+        let ok = d.validated
+        assert got(d3d12.shut(move d)) == 0 && ok
+    } }
+    assert clean(s)
+}
