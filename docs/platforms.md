@@ -11,13 +11,32 @@ Extract into an empty directory and add that directory to PATH. Keep std-store b
 | Compiler, native CLI | tested | blood new, test, build and run. Disposable assertion 3u64 == 4 failed with exit 1, corrected equality passed. |
 | Darwin ABI | runs | Direct getpid and pthread_main_np calls returned a positive PID and main thread status 1. |
 | Web | blocked | Minimal wasm32-unknown-unknown build failed at link with “could not start wasm-ld”. |
-| Windows, mobile, audio callback | planned | No verified consumer builds |
+| Windows x64, Last Light and headless CLI | tested | [Added 2026-12-30](#windows-x64--2026-12-30). The original games, the viewer and visible MCP have no Windows window. |
+| Mobile, audio callback | planned | No verified consumer builds |
 
 Planned means untried. Blocked means an observed obstacle. Compiles means a successful build. Runs means observed execution. Tested means specific checks passed. Supported requires ongoing regression coverage. Blood has profile and bench, with no standalone source formatter listed by this release.
 
 ## Headless target
 
 On the M0 host `blood build rakt.headless --target x86_64-unknown-linux-gnu --emit ir -o out/linux-headless` produced LLVM IR without Objective-C calls. The alternate entry restricts discovery to commands that work without a window. A [native x86-64 runner](https://github.com/notakshayp/rakt/actions/runs/51355302836/job/158661156219) tested simulation, PNG, MCP and CLI parity at 1b7caf8. Linux windowing is unimplemented. The CI matrix pins the Linux x86-64 archive to SHA-256 `1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8`.
+
+## Windows x64 · 2026-12-30
+
+Windows 11 build 26300 · AMD Radeon RX 9060 XT and integrated AMD Radeon Graphics · driver 32.0.21030.2001 · LLVM 21.1.8.
+
+Blood 0.0.19 has no Windows archive. The compiler was built from the tagged source and reports `blood 0.0.19` with store `c0ae8ad1`. [Windows](windows.md) has the steps, the controls and the package contents.
+
+| Path | Result | Scope |
+| --- | --- | --- |
+| Last Light | tested | Direct3D 12 player with cooked shaders, fixed replay, captures, resize, minimize and a forced device loss |
+| Scene and compute | tested | [Coast scene](windows-scene.md), instance selection, indirect draw and culling compared with the CPU on both adapters |
+| Window and keyboard, mouse | tested | Automated Win32 events |
+| Sound | tested | Silent samples through WinMM. Audible output was not recorded |
+| Headless CLI | tested | `rakt.headless` with replays, captures and MCP transcripts |
+| Controller, Direct3D 12 debug layer | skipped | No controller connected and no debug layer installed |
+| `rakt.main`, Metal checks, app bundles | macOS only | They link AppKit and Metal |
+
+These are development runs on one PC. [Benchmarks](benchmarks.md) holds the measurements for a committed revision.
 
 ## Native first light · 2026-12-23
 

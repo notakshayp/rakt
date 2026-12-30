@@ -4,7 +4,7 @@ A survey pilot must find a clearing on a newly raised ridge. [Ridge](../examples
 
 ## Build and play
 
-Use Blood 0.0.19 on Linux x86-64 with `lscpu`, or on Apple Silicon with `sysctl` or `system_profiler`. The benchmark uses the same release compiler and game entry. Use a new writable directory for each experiment. The game overwrites its own reports and images there.
+Use Blood 0.0.19 on Linux x86-64 with `lscpu`, on Apple Silicon with `sysctl` or `system_profiler`, or on Windows x86-64 with `reg`. The benchmark uses the same release compiler and game entry. Use a new writable directory for each experiment. The game overwrites its own reports and images there.
 
 ```sh
 set -e

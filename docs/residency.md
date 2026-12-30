@@ -33,7 +33,9 @@ If the game owns persistent lists, `update_into` takes an extra `mut Vec<Errand>
 
 ## Check it
 
-The **Disk streaming** row in the [shared suite](benchmarks.md) flies past 26.8 MB of assets at 180 m/s, jumps far ahead and flies back. Every 13th read takes 40 ms longer, every 17th fails and one asset is damaged. In an exported SDK:
+The **Disk streaming** row in the [shared suite](benchmarks.md) flies past 26.8 MB of assets at 180 m/s, jumps far ahead and flies back. Every 13th read takes 40 ms longer, every 17th fails and one asset is damaged. The run records the first retry wait for asset 37's damaged level and fails if that level is ever uploaded or displayed. At tick 200 the model and blocking reader must be waiting to retry. The worker may be reading again if an earlier retry wait was observed. The report keeps the actual state at tick 200.
+
+In an exported SDK:
 
 ```sh
 blood run voyagecheck.main --release

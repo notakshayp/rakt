@@ -10,12 +10,33 @@
 | Check main or a release | Open the [**Nightly** workflow](#when-each-suite-runs) and read the Linux and macOS job summaries. Each one lists passes, failures and skips. Check the packaging step separately. |
 | Check a commit locally | Run `blood run rakt.bench` from the repository root. This is the same portable suite as the nightly run. |
 | Compare visuals, GPU cost or pacing | Run `blood run rakt.bench -- --metal` in an Apple Silicon Mac desktop session. It includes the portable suite. |
+| Check the [Windows release](windows.md) | Run `blood run rakt.bench -- --windows` on an x64 Windows desktop. This includes the portable suite, Last Light, Win32, audio and Direct3D 12. |
 | Repeat Depot startup | Run `blood run rakt.bench -- --depot` on an Apple Silicon desktop for [20 alternating launches](bundles.md#repeating-the-depot-startup-trial) and the release checks alone. The repeated Mac measurements are pending. |
 | Inspect a single item | Open the [JSON report](evidence/benchmarks.json) and find its name in `checks`. Follow the guides below for individual debugging commands. |
 
-Use Git and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) on Linux x86-64 or macOS arm64. Keep the compiler's support files beside it and put its directory on `PATH`. On macOS install the command line developer tools. Only one checkout is needed. The [runner](../bench/checks.blood) exports the current commit into a fresh directory under `out/benchmarks`. It never looks up other contributors' worktrees. Run from a clean checkout so the runner itself matches the commit. Uncommitted game and engine edits are excluded.
+Use Git and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) on Linux x86-64, macOS arm64 or [Windows x64](windows.md). Keep the compiler's support files beside it and put its directory on `PATH`. On macOS install the command line developer tools. Only one checkout is needed. The [runner](../bench/checks.blood) exports the current commit into a fresh directory under `out/benchmarks` or `out/b` on Windows. It never looks up other contributors' worktrees. Run from a clean checkout so the runner itself matches the commit. Uncommitted game and engine edits are excluded.
 
-The latest report is `out/benchmarks/report.md` with data in `out/benchmarks/report.json`. Use the printed `out/benchmarks/<commit>-<run>/` directory to compare two runs. It retains both reports, the Mac app when built, and the Alpine image pairs after a hardware run. Successful runs discard their temporary source and build tree. Failed runs retain it for debugging. The runner returns 0 on success, 1 for failed checks, 2 for usage or setup errors and 3 for file or report errors.
+The latest report is `out/benchmarks/report.md` with data in `out/benchmarks/report.json`. Use the printed `out/benchmarks/<commit>-<run>/` or Windows `out/b/<short-commit>-<run>/` directory to compare two runs. It retains both reports, the Mac app when built, and the Alpine image pairs after a hardware run. Successful runs discard their temporary source and build tree. Failed runs retain it for debugging. The runner returns 0 on success, 1 for failed checks, 2 for usage or setup errors and 3 for file or report errors.
+
+### Windows desktop
+
+Start in [a configured PowerShell session](windows.md). Use a short checkout such as `C:\src\rakt`. The runner reserves space for nested builds by checking that the absolute path through `out/b/<short-commit>-<run>/src` fits in 70 UTF-16 code units. It keeps the full commit ID in each report. The Windows desktop profile records `windows_requested` in the JSON report.
+
+```powershell
+blood run rakt.bench -- --windows
+Get-Content out\benchmarks\report.md
+```
+
+Run one desktop benchmark at a time. Keep the desktop unlocked and the test window visible. The runner builds the [release](../bench/windows_release.blood) from the exported commit and keeps the Windows files in the printed run folder under `windows`. Use these [checks](../bench/windows.blood) to distinguish a failed build from an unavailable device.
+
+| Check | What to look for |
+| --- | --- |
+| Windows packages | Check and test the staged SDK, platform packages, game and cooker. |
+| Last Light release, replay and Headland CPU reference | Unpack and verify the seven files, refuse damaged shaders, compare the six checkpoints of the 480-tick route byte for byte and check scene selection and clipping without a GPU. |
+| Win32 input and resize, Windows PCM | Exercise window events and resizing, drain a muted stereo stream and check cleanup. A missing audio device and untested physical controller input appear as skips. |
+| D3D12 adapters, clears and copies, scene and compute | Inspect results for each usable hardware adapter, including readbacks, indirect draws and compute. Software adapters and an unavailable debug layer have separate skip rows. |
+| Last Light window and device loss | Resize and restore the window and verify that removing the device and rebuilding resources preserves the simulation. |
+| Last Light D3D12 capture, pictures and timing | Check six [reference images](windows.md#check-the-rescue), report per-frame timing and memory, and inspect the measured percentiles and misses. |
 
 ### Reproduce a compiler process failure
 

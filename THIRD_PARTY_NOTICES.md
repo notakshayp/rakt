@@ -16,6 +16,14 @@ The image in docs/reference/monsoon.jpg is original AI-generated concept art for
 
 The optional [Alpine Scans demo](docs/alpine-scans.md) uses [Poly Haven assets](https://polyhaven.com/license) under CC0 1.0. The repository includes the [download manifest](docs/evidence/alpine-scans-assets.json) and rendered sample images. The source textures and models are downloaded separately.
 
+## Windows
+
+The Windows packages call system libraries directly: d3d12, dxgi, user32, gdi32, imm32, winmm, xinput and kernel32. The Blood runtime also uses ws2_32, bcrypt and the Universal C Runtime. Windows supplies all of them under Microsoft's terms.
+
+LastLight.exe needs the Microsoft Visual C++ x64 runtime. It is installed separately and is not part of the archive. The Windows SDK, the Visual C++ build tools and LLVM are external build tools.
+
+The packaging step compiles shaders with d3dcompiler_47 from Windows. The game neither ships nor loads that compiler. The shaders in games/signal/signal.hlsl and examples/windows/headland/shaders.blood are original and covered by the project MIT license, as are the compiled signal-vs.dxbc and signal-ps.dxbc.
+
 ## Unicode CLDR
 
 The plural rules in engine/words.blood and the reference forms in examples/consumer/wordcheck/reference.json are derived from the cardinal plural rules of [Unicode CLDR 49.1.0](https://github.com/unicode-org/cldr-json/tree/49.1.0), taken from the cldr-core package. The rules and forms come under the Unicode License V3. Its full text is at the end of [engine/words.blood](engine/words.blood) and [beside the reference](examples/consumer/wordcheck/UNICODE-LICENSE.md), so it goes along with an exported SDK or example. Keep it with copies of either file. The example sentences are original.
