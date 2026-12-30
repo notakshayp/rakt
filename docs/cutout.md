@@ -90,6 +90,10 @@ From the [standalone consumer export](metal-consumer.md#render-a-scene-with-shad
 
 For the Apple Silicon run, follow the scene example with `islands` in `scene-check.txt` before signing, or run `blood run rakt.bench -- --metal` from a clean checkout. [Prism](../examples/consumer/prism/islands_gpu.blood) compares the resolved PNG to an opaque mesh made only of the passing cells. Both draw orders, two sizes (200² and 400²), four resident mip choices and four views give 64 comparisons. Removing the cards or filling all holes must change each full-resolution view at level zero. In the mirror test only the reflected view includes the cards. In the shadow test only the light does. Inspect `prism-results/islands.json` and the `holes-*.png` and `filled-*.png` pairs from an individual run.
 
+### Mixed address modes
+
+The `islands` device check also compares a card that mirrors U and clamps V with 90 opaque quads placed at the expected cells. A mirror-on-both-axes control must differ. The shared Metal run checks all 160,000 pixels and writes `prism-results/mixed-wrap.png`, `mixed-wrap-expected.png`, and `mixed-wrap-control.png` in the SDK workspace. The portable test samples the same 256 cell centers and checks 30 differences against the control. These are regression fixtures.
+
 ### Apple Silicon verification
 
 The [Metal result](evidence/islands.json) matched all 64 physical references, **6,400,000 pixels** in total. The orange checker exposes the cyan stripes and blue cube. The controls in the second row close both cards.

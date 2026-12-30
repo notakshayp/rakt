@@ -46,7 +46,7 @@ Physics reuses its own storage and needs no change. A world still allocates whil
 Two checks run every night on main and before a release. Pull request authors run both on their own machine and post the results. See [when each suite runs](benchmarks.md#when-each-suite-runs).
 
 1. **Reviewed baselines** runs in the shared suite on Linux and macOS. [The file](../bench/baselines.json) lists counters such as draws, triangles, uploaded bytes and allocations with the most each may reach. They depend on the work and not on the machine, so one unit over the ceiling fails and names the counter. A missing counter also fails. Lower a ceiling when a change improves it. Raise one only in a reviewed change that explains why.
-2. **Speed against the base revision** runs on Linux in the same job, so both versions share one machine. The nightly base is the last main revision that passed. Reproduce it from a committed checkout with `blood run rakt.compare -- HEAD^1`, or name any revision.
+2. **Speed against the base revision** runs on Linux in its own **speed** job, so both versions share one machine. The nightly base is the last main revision that passed. Reproduce it from a committed checkout with `blood run rakt.compare -- HEAD^1`, or name any revision.
 
 The speed check builds the hot path benchmark from both revisions. It runs one system at a time, old and new back to back, in twelve pairs of alternating order. Each run contributes its fastest tenth of frames, because other work on the host can only add time.
 
@@ -74,6 +74,20 @@ One trial on a shared four-core Linux virtual machine compared this revision wit
 | 1 | One allocation in 240 frames | 1 | 1.000 |
 
 Clean runs reported between zero and five of the first seven systems as unclear, depending on how busy the host was. An unclear system is not checked for speed in that run. A system that the base revision does not have is listed as new.
+
+### Run the comparison with an archive size limit
+
+Use a disposable Linux checkout and Blood 0.0.19. Build the comparator before applying a 128 MiB per-file limit in Bash, then compare the same committed revision on both sides.
+
+```sh
+mkdir -p out
+blood build rakt.compare --release -o out/compare-probe
+(ulimit -f 131072; ./out/compare-probe HEAD)
+```
+
+The [native check](https://github.com/notakshayp/rakt/actions/runs/52785996807/job/163386752912) ran the previous comparator on [4f4126b](https://github.com/notakshayp/rakt/commit/4f4126bec5d33bac6f8dc36fc8bfcef0cfa259c7) and the revised comparator on the same SDK inputs. The full Git archive was 180,756,480 bytes. The 128 MiB limit stopped the archive, giving exit 2 and leaving a 134,217,728-byte partial file.
+
+The revised comparator exports the 11,253,760-byte SDK archive and discards it after extraction. It completes all 11 native comparisons with exit 0. Every timing verdict was steady and every workload recorded zero heap allocations. The selected files match the previous export byte for byte. A 4 MiB limit still exits 2, a missing last Spheres sample still exits 1, and the historical Metal courtyard revision still skips. The comparator keeps the report and clears its run directory in each case. These are Linux comparison results for [#327](https://github.com/notakshayp/rakt/issues/327).
 
 ## Incomplete comparisons
 

@@ -11,6 +11,11 @@ priv struct Run {
     desktop:bool
     depot:bool = false
     sustained:bool = false
+    part:u64 = 1
+    parts:u64 = 1
+    load:Vec<u64> = []
+    /// This part built the engine executable.
+    home:bool = true
     rows:str = ""
     records:str = ""
     failed:u64 = 0
@@ -38,29 +43,38 @@ priv fn failure_summary(f:CommandFailure) -> str {
     "ended with an unknown status"
 }
 
-priv fn run_expected(cmd:std.sys.Command,code:u8) -> Result<str,CommandFailure> needs { std.sys.Process,std.sys.Stdio } {
+priv fn report_command_failure(cmd:std.sys.Command,failure:CommandFailure,details:str) needs { std.sys.Stdio } {
+    let note = failure_summary(failure)
+    std.sys.Stdio.eprintln("${cmd.program} ${std.json.encode(cmd.args)} $note in ${cmd.cwd}$details")
+}
+
+priv fn run_accepted(cmd:std.sys.Command,code:u8,alternate:Option<u8>) -> Result<(str,str,std.sys.Exit),CommandFailure> needs { std.sys.Process,std.sys.Stdio } {
     let result = try { std.sys.Process.run_status(cmd)? } catch {
         std.sys.IoError {kind} => {
             let failure:CommandFailure = .{kind:if kind is .TimedOut { "timeout" } else { "process_io" }}
-            let note = failure_summary(failure)
-            std.sys.Stdio.eprintln("${cmd.program} ${std.json.encode(cmd.args)} $note in ${cmd.cwd}")
+            report_command_failure(cmd,failure,"")
             return .Err(failure)
         }
     }
-    let clean = std.sys.Exit.Code {code:code}
-    if result.timed_out || result.status != clean {
-        let failure:CommandFailure = if result.timed_out { .{kind:"timeout"} } else {
-            match result.status {
-                .Code(value) => .{kind:"exit",exit_code:.Some(value)}
-                .Signal(value) => .{kind:"signal",signal:.Some(value)}
-                .Unknown => .{kind:"unknown"}
-            }
-        }
-        let note = failure_summary(failure)
-        std.sys.Stdio.eprintln("${cmd.program} ${std.json.encode(cmd.args)} $note in ${cmd.cwd}\n${result.stderr}\n${result.stdout}")
-        return .Err(failure)
+    if !result.timed_out && result.status is .Code(actual) && (actual == code || alternate == .Some(actual)) {
+        return .Ok((result.stdout.clone(),result.stderr.clone(),result.status))
     }
-    .Ok(result.stdout.clone())
+    let failure:CommandFailure = if result.timed_out { .{kind:"timeout"} } else {
+        match result.status {
+            .Code(value) => .{kind:"exit",exit_code:.Some(value)}
+            .Signal(value) => .{kind:"signal",signal:.Some(value)}
+            .Unknown => .{kind:"unknown"}
+        }
+    }
+    report_command_failure(cmd,failure,"\n${result.stderr}\n${result.stdout}")
+    .Err(failure)
+}
+
+priv fn run_expected(cmd:std.sys.Command,code:u8) -> Result<str,CommandFailure> needs { std.sys.Process,std.sys.Stdio } {
+    match run_accepted(cmd,code,.None) {
+        .Ok((stdout,_,_)) => .Ok(move stdout)
+        .Err(failure) => .Err(failure)
+    }
 }
 
 priv fn expect(cwd:str,program:str,args:Vec<str>,code:u8) -> Option<str> needs { std.sys.Process,std.sys.Stdio } {
@@ -95,6 +109,19 @@ test "benchmark command distinguishes exit 137 from signal 9" {
     }
 }
 
+test "benchmark command retains an explicitly accepted nonzero receipt" {
+    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    provide { std.sys.SystemProcess,std.sys.SystemStdio } {
+        let args:Vec<str> = ["-c","printf 'measured receipt'; printf 'child diagnostic' >&2; exit 1"]
+        let .Ok((raw,stderr,status)) = run_accepted(benchmark_command(".","/bin/sh",args),0,.Some(1))
+            else { assert false; return }
+        assert raw == "measured receipt" && stderr == "child diagnostic" && status == .Code {code:1}
+        let .Err(failure) = run_expected(benchmark_command(".","/bin/sh",args),0)
+            else { assert false; return }
+        assert failure.kind == "exit" && failure.exit_code == .Some(1)
+    }
+}
+
 priv fn report(mut r:Run,name:str,status:str,summary:str,data:str) needs { std.sys.Stdio } {
     if status == "pass" { r.passed += 1 } else if status == "skip" { r.skipped += 1 } else { r.failed += 1 }
     r.rows.push("| $name | $status | $summary |\n")
@@ -103,15 +130,39 @@ priv fn report(mut r:Run,name:str,status:str,summary:str,data:str) needs { std.s
     std.sys.Stdio.eprintln("[$status] $name  $summary")
 }
 
-priv fn save(r:Run) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+/// A split run gives each group of checks to one part. Every part walks the
+/// same list and picks the least loaded part, so they all agree without
+/// talking to each other. Costs are rough seconds. A wrong cost makes a part
+/// slower and never skips a check.
+priv fn mine(mut r:Run,cost:u64) -> bool {
+    if r.parts <= 1 { return true }
+    while r.load.len() < r.parts { r.load.push(0) }
+    let best = 0u64
+    for i in 1u64..r.parts { if r.load[i] < r.load[best] { best = i } }
+    r.load[best] += cost
+    best+1 == r.part
+}
+
+/// "2/6" is the second of six parts.
+priv fn part_of(text:str) -> Option<(u64,u64)> {
+    let halves = std.text.split(text,"/")
+    if halves.len() != 2 { return .None }
+    let part = std.text.parse_u64(halves[0]) ?? return .None
+    let parts = std.text.parse_u64(halves[1]) ?? return .None
+    if part == 0 || part > parts || parts > 16 { return .None }
+    .Some((part,parts))
+}
+
+priv fn save(r:Run,part_file:bool) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
     let totals = "${r.passed} passed, ${r.failed} failed, ${r.skipped} skipped"
     let md = "# Rakt benchmark report\n\n**$totals**\n\nCommit `${r.revision}` · ${r.platform} · ${r.compiler}\n\n| Check | Result | Observation |\n| --- | --- | --- |\n${r.rows}\nA pass confirms the stated checks. Timing varies with hardware and load. Skipped checks have no result for this run.\n"
-    let json = "{\"schema\":1,\"revision\":${std.json.encode(r.revision)},\"platform\":${std.json.encode(r.platform)},\"compiler\":${std.json.encode(r.compiler)},\"metal_requested\":${r.metal},\"windows_requested\":${r.windows},\"passed\":${r.passed},\"failed\":${r.failed},\"skipped\":${r.skipped},\"checks\":[\n${r.records}\n]}\n"
+    let json = "{\"schema\":1,\"part\":${r.part},\"parts\":${r.parts},\"revision\":${std.json.encode(r.revision)},\"platform\":${std.json.encode(r.platform)},\"compiler\":${std.json.encode(r.compiler)},\"metal_requested\":${r.metal},\"windows_requested\":${r.windows},\"passed\":${r.passed},\"failed\":${r.failed},\"skipped\":${r.skipped},\"checks\":[\n${r.records}\n]}\n"
     let _ = std.json.Value.parse(json) ?? return 3
     for folder in [r.dir.clone(),"out/benchmarks"] {
         std.sys.Fs.write_atomic("$folder/report.json",json) ?? return 3
         std.sys.Fs.write_atomic("$folder/report.md",md) ?? return 3
     }
+    if part_file { std.sys.Fs.write_atomic("out/benchmarks/part-${r.part}.json",json) ?? return 3 }
     std.sys.Stdio.eprintln("$totals · ${r.dir}/report.md")
     if r.failed == 0 { 0 } else { 1 }
 }
@@ -147,15 +198,96 @@ priv fn win_run_dir(rev:str) -> Option<str> needs { std.sys.Fs,std.sys.Process,s
     .None
 }
 
+/// A desktop flag is false when absent or explicitly false. Any true or
+/// non-boolean value disqualifies a report from joining a portable split.
+priv fn desktop_requested(v:std.json.Value,k:str) -> bool {
+    try { v.get(k)?.as_bool() != .Some(false) } catch { std.NotFound { .. } => false }
+}
+
+/// Add one part's report to the whole. Refuse a part of another commit,
+/// platform, compiler or split, and one from a desktop run.
+priv fn add_part(mut r:Run,v:std.json.Value,part:u64,parts:u64) -> bool needs { std.sys.Stdio } {
+    let checks = obj(v,"checks")
+    if num(v,"schema") != 1 || num(v,"part") != part || num(v,"parts") != parts || checks.len() == 0 ||
+       rakt.host.string(v,"revision") != r.revision || desktop_requested(v,"metal_requested") ||
+       desktop_requested(v,"windows_requested") { return false }
+    let platform = rakt.host.string(v,"platform")
+    let compiler = rakt.host.string(v,"compiler")
+    if platform.is_empty() || compiler.is_empty() { return false }
+    if part == 1 { r.platform = platform.clone(); r.compiler = compiler.clone() }
+    if platform != r.platform || compiler != r.compiler { return false }
+    for i in 0..checks.len() {
+        let row = checks.at(i) ?? return false
+        let status = rakt.host.string(row,"status")
+        // Every part exports the commit. Keep one of those rows.
+        if part > 1 && rakt.host.string(row,"name") == "Export" && status == "pass" { continue }
+        report(mut r,rakt.host.string(row,"name"),status,rakt.host.string(row,"summary"),obj(row,"data").encode())
+    }
+    true
+}
+
+/// Join the reports of a split run and check the counters that span parts.
+priv fn join(mut r:Run,parts:u64) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    for part in 1u64..parts+1 {
+        let v = parse(std.sys.Fs.read_text("out/benchmarks/part-$part.json") ?? "")
+        if !add_part(mut r,v,part,parts) {
+            report(mut r,"Part $part of $parts","fail","Missing report, or from another commit, platform or split","null")
+        }
+    }
+    r.src = "."
+    baseline_checks(mut r)
+    save(r,false)
+}
+
+/// What one command line asks for.
+priv struct Mode {
+    windows:bool = false
+    metal:bool = false
+    desktop:bool = false
+    depot:bool = false
+    sustained:bool = false
+    /// An explicit --part 1/1 still needs a file for --join 1.
+    split:bool = false
+    part:u64 = 1
+    parts:u64 = 1
+    /// Join this many part reports instead of running checks.
+    join:u64 = 0
+}
+
+/// Desktop modes belong to one platform. Only the portable run splits, so a
+/// part never carries a desktop flag.
+priv fn mode_of(args:[str],windows:bool) -> Option<Mode> {
+    let m = Mode {}
+    if args.len() == 0 { return .Some(m) }
+    if args.len() == 2 && args[0] == "--part" {
+        let (part,parts) = part_of(args[1]) ?? return .None
+        m.split = true
+        m.part = part
+        m.parts = parts
+        return .Some(m)
+    }
+    if args.len() == 2 && args[0] == "--join" {
+        let (_,parts) = part_of("1/${args[1]}") ?? return .None
+        m.join = parts
+        return .Some(m)
+    }
+    if args.len() != 1 { return .None }
+    let flag = args[0]
+    if windows {
+        m.windows = flag == "--windows"
+        return if m.windows { .Some(m) } else { .None }
+    }
+    m.depot = flag == "--depot"
+    m.sustained = flag == "--sustain" || flag == "--sustain-desktop"
+    m.desktop = flag == "--desktop" || flag == "--sustain-desktop"
+    m.metal = m.depot || m.sustained || m.desktop || flag == "--metal"
+    if m.metal { .Some(m) } else { .None }
+}
+
 pub fn suite(args:Vec<str>) -> u8 needs { std.sys.Clock,std.sys.Process,std.sys.Stdio,std.sys.Fs,std.sys.Env } {
     let windows = std.os.target() is .Windows
-    let d3d = args.contains("--windows")
-    let sustained = args.contains("--sustain") || args.contains("--sustain-desktop")
-    let desktop = args.contains("--desktop") || args.contains("--sustain-desktop")
-    let depot = args.contains("--depot")
-    let metal = depot || sustained || desktop || args.contains("--metal")
-    if args.len() > 1 || (args.len() == 1 && !(if windows { d3d } else { metal })) {
-        std.sys.Stdio.eprintln("Use blood run rakt.bench, add -- --windows on a Windows desktop or -- --metal on a Mac (use --depot for repeated release startup, --desktop for manual launches, --sustain or --sustain-desktop for the dedicated M5 trial)")
+    let .Some(mode) = mode_of(args.view_of(),windows) else {
+        std.sys.Stdio.eprintln("Use blood run rakt.bench, add -- --windows on a Windows desktop or -- --metal on a Mac (use --depot for repeated release startup, --desktop for manual launches, --sustain or --sustain-desktop for the dedicated M5 trial). Split a portable run with --part 1/6 to --part 6/6, collect the part files in out/benchmarks and finish with --join 6")
         return 2
     }
     let rev = output(".","git",["rev-parse","--verify","HEAD"]) ?? return 2
@@ -166,25 +298,225 @@ pub fn suite(args:Vec<str>) -> u8 needs { std.sys.Clock,std.sys.Process,std.sys.
         win_run_dir(rev) ?? return 3
     } else { output(".","mktemp",["-d","out/benchmarks/$rev-XXXXXX"]) ?? return 3 }
     let src = "$dir/src"
+    let r = Run {dir:dir.clone(),src:src.clone(),revision:rev.clone(),platform:platform.clone(),compiler:compiler.clone(),
+        metal:mode.metal,windows:mode.windows,desktop:mode.desktop,sustained:mode.sustained,depot:mode.depot,part:mode.part,parts:mode.parts}
+    if mode.join > 0 { return join(mut r,mode.join) }
     std.sys.Fs.make_dir_all(src) ?? return 3
-    let r = Run {dir:dir.clone(),src:src.clone(),revision:rev.clone(),platform:platform.clone(),compiler:compiler.clone(),metal:metal,windows:d3d,desktop:desktop,sustained:sustained,depot:depot}
     std.sys.Stdio.eprintln("Testing committed HEAD $rev on $platform")
     if output(".","git",["-c","core.autocrlf=false","-c","core.eol=lf","archive","--format=tar","-o","$dir/source.tar",rev.clone()]) is .None ||
        output(".","tar",["-xf","$dir/source.tar","-C",src.clone()]) is .None {
         report(mut r,"Export","fail","Could not export committed HEAD","null")
-        return save(r)
+        return save(r,mode.split)
     }
     std.sys.Fs.remove("$dir/source.tar") ?? return 3
     report(mut r,"Export","pass","Clean snapshot of committed HEAD","null")
-    if !sustained && !depot { portable(mut r) }
+    let whole = !mode.sustained && !mode.depot
+    if whole { portable(mut r) }
     standalone(mut r)
-    if !sustained && !depot {
+    // Assign the final skip-only desktop rows to part 1 so an early SDK
+    // staging return on another part cannot duplicate or drop them.
+    if whole && r.part == 1 {
         graphics(mut r)
-        windows_checks(mut r,d3d)
-        baseline_checks(mut r)
+        windows_checks(mut r,mode.windows)
     }
-    let status = save(r)
+    // The counters span parts, so a split run checks them after the join.
+    if whole && !mode.split { baseline_checks(mut r) }
+    let status = save(r,mode.split)
     // Only discard our own temporary export after both reports were written.
     if status == 0 { std.sys.Fs.remove_tree(src) ?? return 3 }
     status
+}
+
+test "every group runs in exactly one part and the parts stay balanced" {
+    let costs:Vec<u64> = [72,116,73,57,7,11,54,55,3,23,56,34,90,76]
+    for parts in [1u64,2,3,6,16] {
+        let runs:Vec<Run> = []
+        for part in 1u64..parts+1 {
+            runs.push(.{dir:"",src:"",revision:"fixture",platform:"fixture",compiler:"fixture",metal:false,desktop:false,part:part,parts:parts})
+        }
+        for cost in costs {
+            let owners = 0u64
+            for i in 0..runs.len() { if mine(mut runs[i],cost) { owners += 1 } }
+            assert owners == 1
+        }
+    }
+    assert part_of("2/6") == .Some((2,6))
+    for bad in ["","0/6","7/6","2","2/6/1","a/6","1/17"] { assert part_of(bad) is .None }
+}
+
+test "a joined report refuses a missing part and another commit" {
+    provide { std.sys.Stdio.Null } {
+        let r = Run {dir:"",src:"",revision:"abc",platform:"",compiler:"",metal:false,desktop:false}
+        let good = r#"{"schema":1,"part":1,"parts":2,"revision":"abc","platform":"p","compiler":"c","metal_requested":false,"checks":[{"name":"Export","status":"pass","summary":"s","data":null},{"name":"A","status":"fail","summary":"s","data":null}]}"#
+        assert !add_part(mut r,.Null,1,2)
+        assert !add_part(mut r,parse(good),2,2)
+        assert !add_part(mut r,parse(good),1,3)
+        assert !add_part(mut r,parse(good.replace("\"abc\"","\"def\"")),1,2)
+        assert add_part(mut r,parse(good),1,2)
+        assert r.passed == 1 && r.failed == 1
+        let second = good.replace("\"part\":1","\"part\":2")
+        assert !add_part(mut r,parse(second.replace("\"p\"","\"q\"")),2,2)
+        assert add_part(mut r,parse(second),2,2)
+        assert r.passed == 1 && r.failed == 2
+    }
+}
+
+test "the command line picks one mode and refuses mixed or foreign ones" {
+    for windows in [false,true] {
+        let .Some(plain) = mode_of([],windows) else { assert false; return }
+        assert !plain.windows && !plain.metal && plain.part == 1 && plain.parts == 1 && plain.join == 0
+        let .Some(part) = mode_of(["--part","2/6"],windows) else { assert false; return }
+        assert part.part == 2 && part.parts == 6 && part.join == 0 && !part.windows && !part.metal
+        let .Some(all) = mode_of(["--join","6"],windows) else { assert false; return }
+        assert all.join == 6 && all.parts == 1 && !all.windows && !all.metal
+        assert mode_of(["--windows"],windows) is .Some(_) == windows
+        for flag in ["--metal","--depot","--desktop","--sustain","--sustain-desktop"] {
+            assert mode_of([flag.clone()],windows) is .Some(_) == !windows
+        }
+        for flag in ["--windows","--metal","--depot","--desktop","--sustain","--sustain-desktop"] {
+            for other in ["--windows","--metal","--part","--join","1/2","2"] {
+                assert mode_of([flag.clone(),other.clone()],windows) is .None
+                assert mode_of([other.clone(),flag.clone()],windows) is .None
+            }
+            for (split,count) in [("--part","1/2"),("--join","2")] {
+                assert mode_of([flag.clone(),split.clone(),count.clone()],windows) is .None
+                assert mode_of([split.clone(),count.clone(),flag.clone()],windows) is .None
+            }
+        }
+        for bad in ["","--part","--join","--part=1/2","1/2","windows","--fast"] { assert mode_of([bad.clone()],windows) is .None }
+        for bad in ["","0/2","3/2","1/17","2","a/2"] { assert mode_of(["--part",bad.clone()],windows) is .None }
+        for bad in ["","0","17","1/2","a","--part"] { assert mode_of(["--join",bad.clone()],windows) is .None }
+        assert mode_of(["--part","1/2","--join","2"],windows) is .None
+    }
+    let .Some(desk) = mode_of(["--windows"],true) else { assert false; return }
+    assert desk.windows && !desk.metal && desk.parts == 1
+    for (flag,desktop,depot,sustained) in [("--metal",false,false,false),("--desktop",true,false,false),
+        ("--depot",false,true,false),("--sustain",false,false,true),("--sustain-desktop",true,false,true)] {
+        let .Some(m) = mode_of([flag.clone()],false) else { assert false; return }
+        assert m.metal && !m.windows && m.desktop == desktop && m.depot == depot && m.sustained == sustained
+    }
+}
+
+test "a saved report names its part and desktop mode" {
+    for (part,parts,metal,windows) in [(1u64,1u64,false,false),(1,1,true,false),(1,1,false,true),(2,3,false,false)] {
+        provide { std.sys.MemFs,std.sys.Stdio.Null } {
+            for folder in ["run","out/benchmarks"] { std.sys.Fs.make_dir_all(folder) ?? { assert false; return } }
+            let r = Run {dir:"run",src:"",revision:"abc",platform:"p",compiler:"c",metal:metal,windows:windows,desktop:false,part:part,parts:parts}
+            report(mut r,"A","pass","s","null")
+            assert save(r,parts > 1) == 0
+            let text = std.sys.Fs.read_text("out/benchmarks/report.json") ?? ""
+            let v = parse(text)
+            assert num(v,"schema") == 1 && num(v,"part") == part && num(v,"parts") == parts && obj(v,"checks").len() == 1
+            assert obj(v,"metal_requested").as_bool() == .Some(metal) && obj(v,"windows_requested").as_bool() == .Some(windows)
+            assert rakt.host.string(v,"revision") == "abc" && rakt.host.string(v,"platform") == "p" && rakt.host.string(v,"compiler") == "c"
+            assert num(v,"passed") == 1 && obj(v,"failed").as_u64() == .Some(0) && obj(v,"skipped").as_u64() == .Some(0)
+            assert (std.sys.Fs.read_text("run/report.json") ?? "") == text
+            assert (std.sys.Fs.read_text("out/benchmarks/part-$part.json") ?? "") == (if parts > 1 { text } else { "" })
+        }
+    }
+}
+
+test "a joined report refuses desktop runs and keeps rows of one part" {
+    provide { std.sys.Stdio.Null } {
+        let r = Run {dir:"",src:"",revision:"abc",platform:"",compiler:"",metal:false,desktop:false}
+        let first = r#"{"schema":1,"part":1,"parts":2,"revision":"abc","platform":"p","compiler":"c","metal_requested":false,"windows_requested":false,"checks":[{"name":"Export","status":"pass","summary":"s","data":null}]}"#
+        for flag in ["metal_requested","windows_requested"] {
+            for bad in ["true","\"true\"","1","null"] {
+                assert !add_part(mut r,parse(first.replace("\"$flag\":false","\"$flag\":$bad")),1,2)
+            }
+        }
+        assert r.records.is_empty() && add_part(mut r,parse(first),1,2)
+        let row = r#",{"name":"Windows packages","status":"skip","summary":"s","data":null}]"#
+        let second = first.replace("\"part\":1","\"part\":2").replace("]",row)
+        assert add_part(mut r,parse(second),2,2)
+        assert r.passed == 1 && r.skipped == 1 && r.failed == 0 && r.rows.contains("| Windows packages | skip |")
+    }
+}
+
+/// Answers the setup commands of a suite run in memory. Every other program
+/// fails, so each group reports without building anything. When `drop_sdk` is
+/// set, the export omits `LICENSE` so standalone SDK staging returns early.
+priv layer SuiteActors(drop_sdk:bool): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd:std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let answer = ""
+        if cmd.program == "git" && cmd.args.len() >= 2 && cmd.args[0] == "rev-parse" {
+            answer = if cmd.args[1] == "--verify" { "abcdef0123" } else { "abcdef0" }
+        } else if cmd.program == "git" && cmd.args.len() >= 8 && cmd.args[4] == "archive" {
+            std.sys.Fs.write_atomic(cmd.args[7],"tar")?
+        } else if cmd.program == "tar" && cmd.args.len() >= 4 {
+            let root = cmd.args[3].clone()
+            for folder in ["engine","platform","examples/consumer/kit"] { std.sys.Fs.make_dir_all("$root/$folder")? }
+            for file in ["LICENSE","engine/a.blood","platform/cocoa.blood","platform/device.blood","platform/window.blood",
+                "platform/scene.blood","platform/scene.metal"] {
+                if drop_sdk && file == "LICENSE" { continue }
+                std.sys.Fs.write_atomic("$root/$file","x")?
+            }
+        } else if cmd.program == "mktemp" {
+            let i = 0u64
+            while std.sys.Fs.exists("out/benchmarks/run-$i")? { i += 1 }
+            answer = "out/benchmarks/run-$i"
+            std.sys.Fs.make_dir_all(answer)?
+        } else if cmd.program == "uname" { answer = "Linux x86_64" }
+        else if cmd.program == "blood" && cmd.args.len() >= 1 && cmd.args[0] == "--version" { answer = "blood 0.0.19" }
+        else if cmd.program != "cp" { return .{status:.Code {code:9},stdout:"",stderr:""} }
+        .{status:.Code {code:0},stdout:answer,stderr:""}
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound,"") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid:u64,_sig:i32) fails { std.os.Errno } { fail std.os.Errno {code:std.os.ESRCH} }
+    fn ignore_sigpipe() {}
+    fn exit(_code:u8) {}
+}
+
+/// The name and status of every row in the latest report, sorted.
+priv fn suite_test_rows() -> Vec<str> needs { std.sys.Fs } {
+    let checks = obj(parse(std.sys.Fs.read_text("out/benchmarks/report.json") ?? ""),"checks")
+    let rows:Vec<str> = []
+    for i in 0..checks.len() { let row = checks.at(i) ?? .Null; rows.push("${rakt.host.string(row,"name")}: ${rakt.host.string(row,"status")}") }
+    rows.sort()
+    rows
+}
+
+priv fn suite_test_count(rows:[str],want:str) -> u64 {
+    let seen = 0u64
+    for row in rows { if row == want { seen += 1 } }
+    seen
+}
+
+test "a split suite joins to the rows of an unsplit one" {
+    let vars = std.sys.EnvMap.empty()
+    provide { std.sys.MemFs,std.sys.Stdio.Null,std.sys.Clock.Live,std.sys.Env.Fixed(move vars) } { provide { SuiteActors(false) } {
+        assert suite(["--part","1/2","--windows"]) == 2 && suite([if std.os.target() is .Windows { "--metal" } else { "--windows" }]) == 2
+        assert !(std.sys.Fs.exists("out") ?? true)
+        assert suite([]) == 1
+        let whole = suite_test_rows()
+        for name in ["Export: pass","Engine: fail","Windows packages: skip","Prism indices: skip","Metal builds: skip","Standalone consumer: fail","Reviewed baselines: fail"] {
+            assert suite_test_count(whole.view_of(),name) == 1
+        }
+        for parts in [1u64,2,3,6,16] {
+            for part in 1u64..parts+1 {
+                assert suite(["--part","$part/$parts"]) <= 1
+                assert std.sys.Fs.exists("out/benchmarks/part-$part.json") ?? false
+                assert !suite_test_rows().contains("Reviewed baselines: fail")
+            }
+            assert suite(["--join","$parts"]) == 1
+            assert suite_test_rows() == whole
+        }
+    } }
+}
+
+test "asymmetric SDK staging failure still emits desktop skip rows once" {
+    for broken in [1u64,2,3] {
+        let vars = std.sys.EnvMap.empty()
+        provide { std.sys.MemFs,std.sys.Stdio.Null,std.sys.Clock.Live,std.sys.Env.Fixed(move vars) } {
+            for part in 1u64..4 {
+                provide { SuiteActors(part == broken) } { assert suite(["--part","$part/3"]) <= 1 }
+            }
+            provide { SuiteActors(false) } { assert suite(["--join","3"]) == 1 }
+            let joined = suite_test_rows()
+            for name in ["Export: pass","Windows packages: skip","Last Light demo: skip","Prism indices: skip","Reviewed baselines: fail"] {
+                assert suite_test_count(joined.view_of(),name) == 1
+            }
+        }
+    }
 }

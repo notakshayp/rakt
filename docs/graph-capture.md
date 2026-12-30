@@ -55,11 +55,20 @@ git archive HEAD LICENSE engine platform/cocoa.blood platform/device.blood platf
 cd "$game"
 blood run graphview.main --release
 blood build graphcheck.main --release -o graph-check
-VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT ./graph-check
+VK_LAYER_VALIDATE_SYNC=1 ./graph-check
 cmp prism-results/graph/cpu.png prism-results/graph/vulkan.png
 ```
 
 The CPU-only entry writes `prism-results/graph/morning.png`. The standalone checker reports its device, feature flags, group and pass IDs, payloads, times and mismatches. It always requests the Khronos validation layer. The environment variable also requests checks for missing memory barriers. The suite sets it and scans both output streams for validation complaints. The [Dusk instructions](render-graph.md#reproduce) reproduce the separate source export.
+
+The [native software Vulkan runs](https://github.com/notakshayp/rakt/actions/runs/52767029309) rendered ten frames and matched all 4,896,000 pixels per comparison with both settings on each tested layer. The diagnostic verdict changed on Khronos 1.4.341 because that layer warns about the old variable.
+
+| Ubuntu and Khronos validation | Old setting | New setting |
+| --- | --- | --- |
+| 24.04 and 1.3.275 | Clean | Clean |
+| 26.04 and 1.4.341 | Deprecation warning | Clean |
+
+The layer's information receipt confirmed synchronization validation under the new setting on both versions. The benchmark continues to reject validation complaints. [Issue #209](https://github.com/notakshayp/rakt/issues/209)
 
 ### Record the flight
 
