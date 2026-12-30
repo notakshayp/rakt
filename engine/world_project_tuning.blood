@@ -79,8 +79,48 @@ priv fn darwin_profiler() -> Option<Processor> needs { std.sys.Process } {
     .None
 }
 
+/// Values that `reg query` prints for one name, in order. The other lines are
+/// key paths and a translated summary.
+priv fn registry_values(raw:str,name:str) -> Vec<str> {
+    let out:Vec<str> = []
+    for line in raw.split("\n") {
+        let text = line.trim()
+        if !text.starts_with("$name ") { continue }
+        let rest = text[name.len()..text.len()].trim()
+        if rest.starts_with("REG_SZ ") { out.push(rest[7..rest.len()].trim().clone()) }
+    }
+    out
+}
+
+/// One key per logical processor. Refuse a mixed or partial answer, and any
+/// processor that is not x86-64.
+priv fn registry_cpu(raw:str) -> Option<Processor> {
+    let names = registry_values(raw,"ProcessorNameString")
+    let kinds = registry_values(raw,"Identifier")
+    let model = (names.get(0) ?? return .None).clone()
+    if kinds.len() != names.len() { return .None }
+    for name in names { if name != model { return .None } }
+    for kind in kinds { if !kind.starts_with("AMD64 ") && !kind.starts_with("Intel64 ") { return .None } }
+    if model.is_empty() { return .None }
+    .Some(.{model:model,count:"${names.len()}"})
+}
+
+priv fn windows_host() -> Option<Host> needs { std.sys.Process } {
+    let ok = std.sys.Exit.Code {code:0}
+    let cpus = std.sys.Process.run_status(.{program:"reg",args:["query",r#"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor"#,"/s"],
+        cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
+    let release = std.sys.Process.run_status(.{program:"reg",args:["query",r#"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion"#,"/v","CurrentBuildNumber"],
+        cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
+    if cpus.status != ok || release.status != ok { return .None }
+    let cpu = registry_cpu(cpus.stdout) ?? return .None
+    let build = registry_values(release.stdout,"CurrentBuildNumber")
+    if build.len() != 1 || build[0].is_empty() { return .None }
+    .Some(.{platform:"Windows x86-64",cpu:cpu.model.clone(),logical:cpu.count.clone(),kernel:build[0].clone()})
+}
+
 /// Only fixed host queries. A target name never selects a process.
 pub fn probe() -> Option<Host> needs { std.sys.Process } {
+    if std.os.target() is .Windows { return windows_host() }
     let system = std.sys.Process.run_status(.{program:"uname",args:["-sm"],cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
     let release = std.sys.Process.run_status(.{program:"uname",args:["-r"],cwd:".",stdout:.Capture,stderr:.Capture,timeout_ns:5000000000}) ?? return .None
     let ok = std.sys.Exit.Code {code:0}
@@ -251,4 +291,20 @@ test "Apple Silicon fallback reads only a measured chip and processor total" {
     assert processor_count("proc 12:8:4") == .Some(12)
     assert processor_count("proc 0:0") is .None && processor_count("10") is .None
     assert processor_count("proc 1x:2") is .None
+}
+
+test "Windows registry output yields one agreed processor and its count" {
+    let key = "HKEY_LOCAL_MACHINE\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0\r\n"
+    let kind = "    Identifier    REG_SZ    AMD64 Family 1 Model 2 Stepping 3\r\n"
+    let row = "    ProcessorNameString    REG_SZ    Example CPU 12-Core Processor             \r\n"
+    let one = "$key$kind$row    ~MHz    REG_DWORD    0xe74\r\n\r\n"
+    let .Some(cpu) = registry_cpu("\r\n$one$one") else { assert false; return }
+    assert cpu.model == "Example CPU 12-Core Processor" && cpu.count == "2"
+    assert registry_cpu("$one$key$kind    ProcessorNameString    REG_SZ    Other CPU\r\n") is .None
+    assert registry_cpu("$one$key$row") is .None && registry_cpu("$key$row") is .None
+    assert registry_cpu(one.replace("AMD64 Family","ARMv8 (64-bit) Family")) is .None
+    assert registry_cpu("ERROR: Access is denied.\r\n") is .None
+    assert registry_cpu(one.replace("REG_SZ    Example","REG_DWORD    Example")) is .None
+    assert std.text.join(registry_values("    CurrentBuildNumber    REG_SZ    26300\r\n","CurrentBuildNumber"),"|") == "26300"
+    assert registry_values("    CurrentBuildNumberX    REG_SZ    1\r\n","CurrentBuildNumber").is_empty()
 }

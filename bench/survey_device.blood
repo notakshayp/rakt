@@ -7,9 +7,11 @@ priv const AIR_PROFILE_TITLE:str = "M5 sustained presentation"
 priv const SURVEY_CACHE:[str;6] = ["first_process","warm","warm","warm","warm","sustained"]
 
 priv fn presentation_lock_path(folder:str) -> Option<str> {
-    if !folder.starts_with("/") || folder == "/" { return .None }
-    let separator = if folder.ends_with("/") { "" } else { "/" }
-    .Some("$folder${separator}rakt-sustained-presentation.lock")
+    let flavor = std.path.host_flavor()
+    // Windows also has rooted paths that depend on the current drive.
+    let fixed = if flavor is .Windows { std.path.is_fully_qualified_win(folder) } else { folder.starts_with("/") }
+    if !fixed || std.path.is_root_in(flavor,folder) { return .None }
+    .Some(std.path.join_in(flavor,std.path.trim_dir_in(flavor,folder),"rakt-sustained-presentation.lock"))
 }
 
 priv fn air_profile_lock(cwd:str) -> Option<str> needs { std.sys.Process,std.sys.Stdio } {
@@ -18,11 +20,24 @@ priv fn air_profile_lock(cwd:str) -> Option<str> needs { std.sys.Process,std.sys
     presentation_lock_path(folder)
 }
 
-priv fn acquire_presentation_lock(cwd:str,lock:str) -> bool needs { std.sys.Process,std.sys.Stdio } {
+/// Creating the directory is the atomic claim. An existing entry of any kind,
+/// including a link, means that the lock is held.
+priv fn acquire_presentation_lock(cwd:str,lock:str) -> bool needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    if std.os.target() is .Windows {
+        std.sys.Fs.create_dir(lock) ?? return false
+        return true
+    }
     output(cwd,"mkdir",[lock.clone()]) is .Some(_)
 }
 
-priv fn release_presentation_lock(cwd:str,lock:str) -> bool needs { std.sys.Process,std.sys.Stdio } {
+priv fn release_presentation_lock(cwd:str,lock:str) -> bool needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    if std.os.target() is .Windows {
+        // Like rmdir, leave a file or link that replaced our directory alone.
+        let entry = std.sys.Fs.lstat(lock) ?? return false
+        if !(entry.kind is .Dir) { return false }
+        std.sys.Fs.remove(lock) ?? return false
+        return true
+    }
     output(cwd,"rmdir",[lock.clone()]) is .Some(_)
 }
 
@@ -293,6 +308,21 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
     finish_air_profile(mut r,consumer,lock,manifest,result)
 }
 
+/// Keep the raw passes and poses beside the report.
+priv fn preserve_survey(consumer:str,to:str) -> bool needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let from = "$consumer/prism-results/survey"
+    if !(std.os.target() is .Windows) { return output(".","cp",["-R",from,to.clone()]) is .Some(_) }
+    let folder = std.sys.Fs.lstat(from) ?? return false
+    if !(folder.kind is .Dir) { return false }
+    let entries = std.sys.Fs.list(from) ?? return false
+    std.sys.Fs.create_dir("$to/survey") ?? return false
+    for entry in entries {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("$from/${entry.name}",SURVEY_PASS_LIMIT) ?? return false
+        std.sys.Fs.write_atomic("$to/survey/${entry.name}",raw.view_of()) ?? return false
+    }
+    true
+}
+
 priv fn finish_air_profile(mut r:Run,consumer:str,lock:str,manifest:TrialManifest,result:std.json.Value)
     needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
     let title = AIR_PROFILE_TITLE
@@ -306,7 +336,7 @@ priv fn finish_air_profile(mut r:Run,consumer:str,lock:str,manifest:TrialManifes
         report(mut r,title,"fail","Cannot preserve the device manifest",meta)
         return
     }
-    let copy = output(".","cp",["-R","$consumer/prism-results/survey",r.dir.clone()]) is .Some(_)
+    let copy = preserve_survey(consumer,r.dir)
     let ok = released && copy && device_rows(result) &&
         device_archive_matches("${r.dir}/survey",result) &&
         manifest.power_start != "unknown" && manifest.power_start == manifest.power_end
@@ -325,9 +355,10 @@ priv fn finish_air_profile(mut r:Run,consumer:str,lock:str,manifest:TrialManifes
 }
 
 test "sustained profile shares its lock between checkouts" {
-    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.SystemStdio } {
-        let dir = output(".","mktemp",["-d"]) ?? { assert false; return }
-        defer { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.SystemStdio,std.sys.SystemEnv } {
+        let temp = std.test.TempDir.new() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
         let first = "$dir/checkout-a"
         let second = "$dir/checkout-b"
         std.sys.Fs.make_dir_all("$first/out/benchmarks") ?? { assert false; return }
@@ -335,8 +366,11 @@ test "sustained profile shares its lock between checkouts" {
         let lock = presentation_lock_path(dir) ?? { assert false; return }
         assert presentation_lock_path("$dir/") == .Some(lock.clone())
         assert presentation_lock_path("out/benchmarks") is .None
-        let platform = output(first,"uname",["-s"]) ?? { assert false; return }
-        if platform == "Darwin" {
+        assert presentation_lock_path("/") is .None && presentation_lock_path("") is .None
+        if std.os.target() is .Windows {
+            for loose in [r#"C:\"#,r#"\temp"#,"/temp","C:temp"] { assert presentation_lock_path(loose) is .None }
+        }
+        if std.os.target() is .MacOs {
             let found = air_profile_lock(first)
             assert found is .Some(_)
             assert found == air_profile_lock(second)
@@ -347,13 +381,23 @@ test "sustained profile shares its lock between checkouts" {
         let retried = acquire_presentation_lock(second,lock)
         assert "$acquired,$competing,$released,$retried" == "true,false,true,true"
         assert release_presentation_lock(second,lock)
+        assert !release_presentation_lock(second,lock)
+        // Only an empty directory can be our lock.
+        std.sys.Fs.write_atomic(lock,"foreign") ?? { assert false; return }
+        assert !acquire_presentation_lock(first,lock) && !release_presentation_lock(first,lock)
+        assert (std.sys.Fs.read_text(lock) ?? "") == "foreign"
+        std.sys.Fs.remove(lock) ?? { assert false; return }
+        std.sys.Fs.make_dir_all("$lock/kept") ?? { assert false; return }
+        assert !acquire_presentation_lock(first,lock) && !release_presentation_lock(first,lock)
+        assert std.sys.Fs.exists("$lock/kept") ?? false
     }
 }
 
 test "sustained profile retains its lock without terminal receipt" {
-    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.SystemStdio } {
-        let dir = output(".","mktemp",["-d"]) ?? { assert false; return }
-        defer { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.SystemStdio,std.sys.SystemEnv } {
+        let temp = std.test.TempDir.new() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
         let first = "$dir/checkout-a"
         let second = "$dir/checkout-b"
         let retained = "$first/prism-results/survey"
@@ -383,6 +427,7 @@ test "sustained profile retains its lock without terminal receipt" {
         let terminal_retry = acquire_presentation_lock(second,lock)
         std.sys.Stdio.eprintln("terminal_failure_retry=$terminal_retry")
         assert terminal_retry && r.failed == 5 && r.passed == 0
+        assert (std.sys.Fs.read_text("$published/survey/partial.json") ?? "") == "{}"
         assert release_presentation_lock(second,lock)
     }
 }
@@ -578,11 +623,56 @@ test "sustained profile accepts a near-clipped projection" {
     assert !device_landmarks_match(parse("[$wrong]"),1)
 }
 
+priv const LINKS_REFUSED:str = "pass-5.json reached=true accepted=false, pose-0.png reached=true accepted=false, restored=true"
+
+/// Move an archived pass and pose to `away` in turn and leave a link to each. The
+/// target keeps the exact bytes, so only the link can make verification fail.
+/// Reading through it proves that a reader that follows links would accept it.
+priv fn linked_archive(dir:str,away:str,profile:std.json.Value) -> Option<str> needs { std.sys.Fs } {
+    let verdict = ""
+    for name in ["pass-5.json","pose-0.png"] {
+        let path = "$dir/$name"
+        let target = "$away/$name"
+        std.sys.Fs.rename(path,target) ?? return .None
+        std.sys.Fs.symlink(target,path) ?? return .None
+        let original = std.sys.Fs.read_regular_bounded_nofollow(target,SURVEY_PASS_LIMIT) ?? return .None
+        let followed = std.sys.Fs.read_regular_bounded(path,SURVEY_PASS_LIMIT) ?? return .None
+        let reached = followed.view_of() == original.view_of()
+        let accepted = device_archive_matches(dir,profile)
+        verdict.push("$name reached=$reached accepted=$accepted, ")
+        std.sys.Fs.remove(path) ?? return .None
+        std.sys.Fs.rename(target,path) ?? return .None
+    }
+    let restored = device_archive_matches(dir,profile)
+    .Some("${verdict}restored=$restored")
+}
+
+/// Repeat the link check on an in-memory copy of the archive in `dir`.
+priv fn linked_memory_archive(dir:str,profile:std.json.Value) -> Option<str> needs { std.sys.Fs } {
+    let files:Vec<(str,std.bytes.Bytes)> = []
+    for i in 0u64..18 {
+        let name = if i < 6 { "pass-$i.json" } else { "pose-${i-6}.png" }
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("$dir/$name",SURVEY_PASS_LIMIT) ?? return .None
+        files.push((name,move raw))
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/survey") ?? return .None
+        std.sys.Fs.make_dir_all("/copies") ?? return .None
+        for file in files {
+            let (name,raw) = file
+            std.sys.Fs.write_atomic("/survey/$name",raw.view_of()) ?? return .None
+        }
+        linked_archive("/survey","/copies",profile)
+    }
+}
+
 test "sustained profile requires archived passes and parity PNGs to match the capture" {
-    provide { std.sys.SystemFs,std.sys.SystemProcess,std.sys.SystemStdio } {
+    provide { std.sys.SystemFs,std.sys.SystemStdio } {
         std.sys.Fs.make_dir_all("out") ?? { assert false; return }
-        let dir = output(".","mktemp",["-d","out/survey-poses.XXXXXX"]) ?? { assert false; return }
-        defer { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+        let base = std.sys.Fs.resolve("out") ?? { assert false; return }
+        let temp = std.test.TempDir.new_in(base,"survey-poses") ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
         let .Some((landmarks,count,gameplay)) = saved_gameplay_fixture() else { assert false; return }
         let rows:Vec<str> = []
         for pass in 0u64..6 {
@@ -638,18 +728,18 @@ test "sustained profile requires archived passes and parity PNGs to match the ca
         assert good && !swapped_accepted
         let pass = "$dir/pass-5.json"
         let authored = std.sys.Fs.read_text(pass) ?? { assert false; return }
-        let copy_dir = output(".", "mktemp", ["-d","out/survey-pass-copy.XXXXXX"]) ?? { assert false; return }
-        defer { let _ = std.sys.Fs.remove_tree(copy_dir) ?? () }
-        std.sys.Fs.write_atomic("$copy_dir/pass-5.json",authored) ?? { assert false; return }
-        std.sys.Fs.remove(pass) ?? { assert false; return }
-        let absolute_copy = output(copy_dir,"pwd",[]) ?? { assert false; return }
-        let _ = output(".","ln",["-s","$absolute_copy/pass-5.json",pass.clone()]) ?? { assert false; return }
-        let linked_pass_accepted = device_attempts_path(dir,obj(profile,"runs"))
-        std.sys.Fs.remove(pass) ?? { assert false; return }
-        std.sys.Fs.write_atomic(pass,authored) ?? { assert false; return }
-        let restored_pass_accepted = device_attempts_path(dir,obj(profile,"runs"))
-        std.sys.Stdio.eprintln("{\"linked_pass_accepted\":$linked_pass_accepted,\"restored_pass_accepted\":$restored_pass_accepted,\"largest_fixture_pass_bytes\":${authored.len()}}")
-        assert !linked_pass_accepted && restored_pass_accepted
+        // Blood 0.0.19 cannot create a link on Windows, so every host checks real links
+        // in memory. POSIX hosts repeat the check on disk.
+        let memory_links = linked_memory_archive(dir,profile)
+        std.sys.Stdio.eprintln("{\"memory_links\":${std.json.encode(memory_links)}}")
+        assert memory_links == .Some(LINKS_REFUSED)
+        if !(std.os.target() is .Windows) {
+            let copies = std.test.TempDir.new_in(base,"survey-copies") ?? { assert false; return }
+            defer std.test.TempDir.close_quiet(move copies)
+            let disk_links = linked_archive(dir,copies.path(),profile)
+            std.sys.Stdio.eprintln("{\"disk_links\":${std.json.encode(disk_links)}}")
+            assert disk_links == .Some(LINKS_REFUSED)
+        }
         let changed = authored.replace("\"depth_m\":12.0","\"depth_m\":18.5")
         assert changed != authored
         std.sys.Fs.write_atomic(pass,changed) ?? { assert false; return }
@@ -679,15 +769,16 @@ test "sustained profile requires archived passes and parity PNGs to match the ca
         let captured = std.sys.Fs.read_regular_bounded_nofollow(first,SURVEY_PNG_LIMIT) ?? { assert false; return }
         std.sys.Fs.remove(first) ?? { assert false; return }
         let missing = device_archive_matches(dir,profile)
-        let _ = output(".","ln",["-s","../../docs/evidence/signal-night-0.png",first.clone()]) ?? { assert false; return }
-        let linked = device_archive_matches(dir,profile)
+        // A directory in place of a pose is not a regular file on any host.
+        std.sys.Fs.create_dir(first) ?? { assert false; return }
+        let folder = device_archive_matches(dir,profile)
         std.sys.Fs.remove(first) ?? { assert false; return }
         std.sys.Fs.write_atomic(first,captured.view_of()[0..captured.len()-1]) ?? { assert false; return }
         let truncated = device_archive_matches(dir,profile)
         let other = std.sys.Fs.read_regular_bounded_nofollow("$dir/pose-1.png",SURVEY_PNG_LIMIT) ?? { assert false; return }
         std.sys.Fs.write_atomic(first,other.view_of()) ?? { assert false; return }
         let substituted = device_archive_matches(dir,profile)
-        assert "$good,$missing,$linked,$truncated,$substituted" == "true,false,false,false,false"
+        assert "$good,$missing,$folder,$truncated,$substituted" == "true,false,false,false,false"
         let small = std.sys.Fs.read_regular_bounded_nofollow("docs/evidence/gate-40.png",SURVEY_PNG_LIMIT) ?? { assert false; return }
         std.sys.Fs.write_atomic(first,small.view_of()) ?? { assert false; return }
         let small_hash = std.enc.hex_32(std.hash.blake3(small.view_of()))

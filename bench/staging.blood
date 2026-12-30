@@ -1,0 +1,193 @@
+namespace rakt.checks
+
+priv const STAGING_DEPTH:u64 = 16
+
+/// A built program's file name. Blood writes exactly the name it is given and
+/// Windows only starts a file that ends in .exe.
+priv fn exe(name:str) -> str { "$name${std.os.EXE_SUFFIX}" }
+
+/// Fixed benchmark inputs stay below the export. Refuse absolute paths, drive
+/// prefixes, backslashes, steps up and names that Windows would shorten.
+priv fn staged_name(path:str) -> bool {
+    if path.contains("\\") || path.contains(":") { return false }
+    for part in std.text.split(path,"/") {
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") { return false }
+    }
+    true
+}
+
+/// Every step from `root` down to `path` must be a real directory. A symbolic
+/// link or junction on the way is refused.
+priv fn staged_dir(root:str,path:str) -> bool needs { std.sys.Fs } {
+    let at = root.clone()
+    for part in std.text.split(path,"/") {
+        at.push("/")
+        at.push(part)
+        let step = std.sys.Fs.lstat(at) ?? return false
+        if !(step.kind is .Dir) { return false }
+    }
+    true
+}
+
+priv fn staged_parent(root:str,path:str) -> bool needs { std.sys.Fs } {
+    if !path.contains("/") { return true }
+    staged_dir(root,std.path.parent_in(.Posix,path) ?? return false)
+}
+
+/// Replace or create one regular file. Neither end may be a link.
+priv fn copy_plain(root:str,from:str,to:str) -> bool needs { std.sys.Fs } {
+    if !staged_name(from) || !staged_name(to) || !staged_parent(root,from) || !staged_parent(root,to) { return false }
+    let _ = std.sys.Fs.copy_file_with("$root/$from","$root/$to",.{}) ?? return false
+    true
+}
+
+/// Copy a folder to a name that does not exist yet. Links, devices and names
+/// that are not UTF-8 stop the copy, so a partial tree never counts as staged.
+priv fn copy_folder(root:str,from:str,to:str,depth:u64) -> bool needs { std.sys.Fs } {
+    if depth > STAGING_DEPTH || !staged_name(from) || !staged_name(to) || !staged_dir(root,from) ||
+       !staged_parent(root,to) || std.path.is_under_in(std.path.host_flavor(),to,from) { return false }
+    let found = std.sys.Fs.list_lossless("$root/$from") ?? return false
+    if !found.invalid.is_empty() { return false }
+    std.sys.Fs.create_dir("$root/$to") ?? return false
+    for entry in found.entries {
+        let ok = match entry.kind {
+            .File => copy_plain(root,"$from/${entry.name}","$to/${entry.name}")
+            .Dir => copy_folder(root,"$from/${entry.name}","$to/${entry.name}",depth+1)
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn staged(ok:bool,root:str,from:str,to:str) -> bool needs { std.sys.Stdio } {
+    if !ok { std.sys.Stdio.eprintln("Could not stage $from as $to in $root") }
+    ok
+}
+
+/// Create a folder and any missing parents.
+priv fn stage_dir(path:str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(path) ?? return false
+    true
+}
+
+/// Create a folder that must not exist yet.
+priv fn stage_new_dir(path:str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.create_dir(path) ?? return false
+    true
+}
+
+/// Stage one fixed file under an exact name. POSIX hosts keep using cp.
+priv fn stage_file(root:str,from:str,to:str) -> bool needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    if !(std.os.target() is .Windows) { return output(root,"cp",[from.clone(),to.clone()]) is .Some(_) }
+    staged(copy_plain(root,from,to),root,from,to)
+}
+
+/// Stage fixed files in an existing folder under their own names.
+priv fn stage_files(root:str,files:Vec<str>,folder:str) -> bool needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    for from in files {
+        let name = std.path.file_name_in(.Posix,from) ?? return false
+        if !stage_file(root,from,"$folder/$name") { return false }
+    }
+    true
+}
+
+/// Stage a fixed folder under a new name.
+priv fn stage_folder(root:str,from:str,to:str) -> bool needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    if !(std.os.target() is .Windows) { return output(root,"cp",["-R",from.clone(),to.clone()]) is .Some(_) }
+    staged(copy_folder(root,from,to,0),root,from,to)
+}
+
+/// Run a built program with a fixed worker limit. The rest of the environment
+/// is inherited. Windows has no env program to set one variable for a child.
+priv fn with_threads(cwd:str,count:u64,program:str,args:Vec<str>) -> Option<str>
+    needs { std.sys.Process,std.sys.Stdio,std.sys.Env } {
+    if !(std.os.target() is .Windows) {
+        let all:Vec<str> = ["BLOOD_THREADS=$count",program.clone()]
+        for arg in args { all.push(arg.clone()) }
+        return output(cwd,"env",all)
+    }
+    let vars = std.sys.Env.snapshot().set("BLOOD_THREADS","$count") ?? return .None
+    let entries:Vec<str> = []
+    for item in vars.entries_bytes() {
+        let key = item.key.to_str() ?? return .None
+        let value = item.value.to_str() ?? return .None
+        entries.push("$key=$value")
+    }
+    let cmd = benchmark_command(cwd,program,args)
+    cmd.env = .Some(move entries)
+    if run_expected(cmd,0) is .Ok(raw) { .Some(raw.trim().clone()) } else { .None }
+}
+
+test "staged names cannot leave the export" {
+    for good in ["LICENSE","examples/consumer/kit","out/benchmarks/a-1","kit/.gitignore"] { assert staged_name(good) }
+    for bad in ["","/etc/passwd","../kit","kit/../..","kit/.","kit//engine","kit/","C:/kit","C:kit","kit\\engine","kit/a.","kit/a "] {
+        assert !staged_name(bad)
+    }
+}
+
+/// The same checks run on the real disk and in memory. Only the in-memory
+/// filesystem can create a link on Windows with Blood 0.0.19.
+priv fn staging_rules(root:str) -> str needs { std.sys.Fs } {
+    let odd:Vec<u8> = [0,255,13,10]
+    std.sys.Fs.make_dir_all("$root/kit/engine/deep") ?? return "setup"
+    std.sys.Fs.make_dir_all("$root/empty") ?? return "setup"
+    std.sys.Fs.write_atomic("$root/kit/LICENSE","terms") ?? return "setup"
+    std.sys.Fs.write_atomic("$root/kit/engine/deep/a.blood",odd.view_of()) ?? return "setup"
+    if !copy_folder(root,"kit","copy",0) { return "folder" }
+    if (std.sys.Fs.read_text("$root/copy/LICENSE") ?? "") != "terms" { return "text" }
+    let raw = std.sys.Fs.read("$root/copy/engine/deep/a.blood") ?? return "nested"
+    if raw.view_of() != odd.view_of() { return "bytes" }
+    // A second copy must not merge into the first or nest inside it.
+    if copy_folder(root,"kit","copy",0) || (std.sys.Fs.exists("$root/copy/kit") ?? true) { return "existing" }
+    if copy_folder(root,"kit","kit/engine/again",0) || (std.sys.Fs.exists("$root/kit/engine/again") ?? true) { return "inside" }
+    if copy_folder(root,"missing","other",0) || (std.sys.Fs.exists("$root/other") ?? true) { return "missing" }
+    if copy_folder(root,"kit/LICENSE","file",0) || copy_folder(root,"kit","none/copy",0) { return "kinds" }
+    if copy_folder(root,"kit","deep",STAGING_DEPTH) { return "depth" }
+    std.sys.Fs.write_atomic("$root/kit/LICENSE","newer") ?? return "setup"
+    if !copy_plain(root,"kit/LICENSE","copy/LICENSE") ||
+       (std.sys.Fs.read_text("$root/copy/LICENSE") ?? "") != "newer" { return "replace" }
+    if copy_plain(root,"kit","empty/kit") || copy_plain(root,"kit/LICENSE","empty") ||
+       copy_plain(root,"kit/LICENSE","none/LICENSE") || copy_plain(root,"../LICENSE","LICENSE") { return "file" }
+    ""
+}
+
+priv fn staging_links(root:str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("$root/away") ?? return "setup"
+    std.sys.Fs.write_atomic("$root/away/secret","keep") ?? return "setup"
+    std.sys.Fs.make_dir_all("$root/tree") ?? return "setup"
+    std.sys.Fs.symlink("$root/away","$root/linked") ?? return "setup"
+    std.sys.Fs.symlink("$root/away/secret","$root/tree/leaf") ?? return "setup"
+    std.sys.Fs.write_atomic("$root/plain","changed") ?? return "setup"
+    // Each link resolves, so following it would have made the copy succeed.
+    let real = std.sys.Fs.resolve("$root/away/secret") ?? return "setup"
+    if (std.sys.Fs.resolve("$root/linked/secret") ?? "") != real ||
+       (std.sys.Fs.resolve("$root/tree/leaf") ?? "") != real { return "reach" }
+    if copy_plain(root,"tree/leaf","out") || copy_plain(root,"linked/secret","out") { return "source" }
+    if copy_plain(root,"plain","linked/new") || copy_plain(root,"plain","tree/leaf") { return "target" }
+    if copy_folder(root,"linked","copied",0) || copy_folder(root,"tree","copied",0) ||
+       copy_folder(root,"away","linked/copied",0) { return "folder" }
+    if (std.sys.Fs.read_text("$root/away/secret") ?? "") != "keep" ||
+       (std.sys.Fs.exists("$root/away/new") ?? true) || (std.sys.Fs.exists("$root/away/copied") ?? true) { return "escaped" }
+    ""
+}
+
+test "staging copies exact bytes and never merges, nests or follows a link" {
+    provide { std.sys.SystemFs,std.sys.SystemEnv } {
+        let temp = std.test.TempDir.new() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        std.sys.Fs.create_dir("$dir/plain-rules") ?? { assert false; return }
+        assert staging_rules("$dir/plain-rules") == ""
+        if !(std.os.target() is .Windows) {
+            std.sys.Fs.create_dir("$dir/link-rules") ?? { assert false; return }
+            assert staging_links("$dir/link-rules") == ""
+        }
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/plain-rules") ?? { assert false; return }
+        std.sys.Fs.make_dir_all("/link-rules") ?? { assert false; return }
+        assert staging_rules("/plain-rules") == ""
+        assert staging_links("/link-rules") == ""
+    }
+}

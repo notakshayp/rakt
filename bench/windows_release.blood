@@ -1,0 +1,116 @@
+namespace rakt.checks
+
+/// Export a self-contained Blood workspace. The SDK and the games are sibling
+/// packages and can only reach each other through their declared dependencies.
+/// Never copy build results, a developer's caches or an entire project tree.
+priv fn win_file(src:str,dest:str) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(src,16777216) ?? return false
+    std.sys.Fs.write_atomic(dest,data.view_of()) ?? return false
+    true
+}
+
+priv fn win_sources(src:str,dest:str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(src) ?? return false
+    if !(info.kind is .Dir) { return false }
+    std.sys.Fs.create_dir(dest) ?? return false
+    let rows = std.sys.Fs.list(src) ?? return false
+    let copied = 0u64
+    for e in rows {
+        if !e.name.ends_with(".blood") { continue }
+        if !win_file("$src/${e.name}","$dest/${e.name}") { return false }
+        copied += 1
+    }
+    copied > 0
+}
+
+priv fn win_workspace(root:str,to:str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.create_dir_mode(to,448) ?? return false
+    std.sys.Fs.create_dir("$to/kit") ?? return false
+    std.sys.Fs.create_dir("$to/kit/platform") ?? return false
+    if !win_file("$root/examples/winrelease/workspace.blood","$to/workspace.blood") ||
+       !win_file("$root/examples/consumer/kit/package.blood","$to/kit/package.blood") ||
+       !win_file("$root/LICENSE","$to/kit/LICENSE") ||
+       !win_sources("$root/engine","$to/kit/engine") { return false }
+    for n in ["cocoa.blood","device.blood","window.blood","scene.blood","scene.metal"] {
+        if !win_file("$root/platform/$n","$to/kit/platform/$n") { return false }
+    }
+    for n in ["d3d12","dxcook","waveout","winhost","wincheck"] {
+        if !win_sources("$root/examples/consumer/$n","$to/$n") { return false }
+    }
+    if !win_sources("$root/examples/windows/headland","$to/headland") ||
+       !win_sources("$root/examples/winrelease/cook","$to/cook") ||
+       !win_sources("$root/examples/winrelease/recovery","$to/recovery") ||
+       !win_sources("$root/games/signal/windows","$to/lastlight") { return false }
+    for n in ["course","sound"] {
+        if !win_file("$root/games/signal/$n.blood","$to/lastlight/$n.blood") { return false }
+    }
+    win_file("$root/games/signal/signal.hlsl","$to/signal.hlsl")
+}
+
+/// Empty, or why there is no program to run.
+priv fn win_build(work:str,entry:str,file:str) -> str needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let cmd = benchmark_command(work,"blood",["build",entry.clone(),"--release","-o",file.clone()])
+    cmd.timeout_ns = 900000000000
+    if run_expected(cmd,0) is .Err(f) { return "Blood build ${failure_summary(f)}" }
+    let made = std.sys.Fs.lstat("$work/$file") ?? return "Blood build wrote no program"
+    if made.kind is .File && made.len > 0 { "" } else { "Blood build wrote no program" }
+}
+
+/// Package exactly one executable, its two shader stages, manifest and notices.
+/// Both the cooker and the archive work inside a newly reserved directory.
+priv fn win_release(root:str,work:str) -> Result<str,str> needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    if !win_workspace(root,work) { return .Err("could not stage the Windows workspace") }
+    win_pack(root,work)
+}
+/// The same in a workspace that is staged already.
+priv fn win_pack(root:str,work:str) -> Result<str,str> needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let cooker = win_build(work,"wincook.main","cook.exe")
+    if !cooker.is_empty() { return .Err("could not build the shader cooker: $cooker") }
+    let cooked = output(work,"./cook.exe",["signal.hlsl","cooked"]) ?? return .Err("shader cook failed")
+    if !yes(parse(cooked),"ok") { return .Err("missing shader receipt") }
+    let player = "cooked/LastLight"
+    let built = win_build(work,"rakt.signal.main","$player/LastLight.exe")
+    if !built.is_empty() { return .Err("could not build Last Light: $built") }
+    for n in ["LICENSE","THIRD_PARTY_NOTICES.md"] {
+        if !win_file("$root/$n","$work/$player/$n") { return .Err("copy $n") }
+    }
+    if !win_file("$root/games/signal/windows/README.md","$work/$player/README.md") { return .Err("copy player guide") }
+    let files = win_release_files()
+    let all = std.sys.Fs.list("$work/$player") ?? return .Err("list release")
+    if all.len() != files.len() { return .Err("unexpected files in player") }
+    let hashes = "["
+    for file in files {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$work/$player/$file",134217728) ?? return .Err("read back $file")
+        if bytes.len() == 0 { return .Err("empty $file") }
+        if hashes.len() > 1 { hashes.push(",") }
+        hashes.push("{\"file\":\"$file\",\"bytes\":${bytes.len()},\"blake3\":\"${std.enc.hex_32(std.hash.blake3(bytes.view_of()))}\"}")
+    }
+    hashes.push("]")
+    // Windows ships bsdtar, which chooses ZIP by the name's extension.
+    if output("$work/cooked","tar.exe",["-a","-cf","../LastLight-win-x64.zip","LastLight"]) is .None {
+        return .Err("could not create LastLight-win-x64.zip")
+    }
+    let zip = std.sys.Fs.read_regular_bounded_nofollow("$work/LastLight-win-x64.zip",134217728) ?? return .Err("read back archive")
+    if zip.len() < 4 || std.bytes.load_u32_le(zip,0) != 0x04034b50 { return .Err("not a ZIP archive") }
+    let proof = "{\"ok\":true,\"files\":$hashes,\"archive_bytes\":${zip.len()},\"archive_blake3\":\"${std.enc.hex_32(std.hash.blake3(zip.view_of()))}\",\"cook\":$cooked}"
+    std.sys.Fs.write_atomic("$work/release.json",proof) ?? return .Err("write receipt")
+    .Ok(move proof)
+}
+
+pub fn windows_release(args:Vec<str>) -> u8 needs { std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    if !(std.os.target() is .Windows) || !args.is_empty() {
+        std.sys.Stdio.eprintln("Use blood run rakt.windows on Windows x64")
+        return 2
+    }
+    let work = "out/windows/${std.sys.Clock.now()}"
+    std.sys.Fs.make_dir_all("out/windows") ?? return 3
+    match win_release(".",work) {
+        .Err(e) => { std.sys.Stdio.eprintln(e); return 1 }
+        .Ok(_) => {
+            let report = "{\"ok\":true,\"player\":\"$work/cooked/LastLight/LastLight.exe\",\"zip\":\"$work/LastLight-win-x64.zip\",\"receipt\":\"$work/release.json\"}"
+            std.sys.Fs.write_atomic("out/windows/latest.json",report) ?? return 3
+            std.sys.Stdio.write_out("$report\n") ?? return 3
+            0
+        }
+    }
+}

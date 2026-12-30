@@ -1,0 +1,738 @@
+namespace rakt.checks
+
+// `num` and `yes` read a missing field as zero or false. A counter that has to
+// be zero is read with these instead, so that an absent one fails.
+priv fn win_count(d:std.json.Value,k:str,n:u64) -> bool { obj(d,k).as_u64() == .Some(n) }
+priv fn win_zero(d:std.json.Value,keys:[str]) -> bool { for k in keys { if !win_count(d,k,0) { return false } }; true }
+priv fn win_is(d:std.json.Value,k:str,want:str) -> bool { obj(d,k).as_str() == .Some(want.clone()) }
+priv fn win_flags(d:std.json.Value,keys:[str],want:bool) -> bool { for k in keys { if obj(d,k).as_bool() != .Some(want) { return false } }; true }
+priv fn win_null(d:std.json.Value,k:str) -> bool { (d.get(k) ?? std.json.Value.from_u64(1)).is_null() }
+priv fn win_list(d:std.json.Value,k:str,n:u64) -> bool { obj(d,k).is_array() && obj(d,k).len() == n }
+priv fn win_item(d:std.json.Value,k:str,i:u64) -> std.json.Value { obj(d,k).at(i) ?? .Null }
+priv fn win_within(d:std.json.Value,k:str,most:f64) -> bool { let v = obj(d,k).as_f64() ?? return false; v >= 0.0 && v <= most }
+priv fn win_hex(s:str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0u64..64 { let c = std.text.byte(s,i); if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false } }
+    true
+}
+priv fn win_lines(out:str) -> Vec<str> { let all:Vec<str> = []; for s in std.text.split(out.trim(),"\n") { all.push(s.trim().clone()) }; all }
+
+/// A finished run. Its report is kept when it failed, for the reasons in it.
+priv struct WinRun { out:str = "", err:str = "", failure:Option<CommandFailure> = .None }
+priv fn win_run(cwd:str,program:str,args:Vec<str>,code:u8) -> WinRun needs { std.sys.Process } {
+    let got = try { std.sys.Process.run_status(benchmark_command(cwd,program,args))? } catch {
+        std.sys.IoError {kind} => { return .{failure:.Some(.{kind:if kind is .TimedOut { "timeout" } else { "process_io" }})} }
+    }
+    let failure:Option<CommandFailure> = if got.timed_out { .Some(.{kind:"timeout"}) } else {
+        match got.status {
+            .Code(value) => if value == code { .None } else { .Some(.{kind:"exit",exit_code:.Some(value)}) }
+            .Signal(value) => .Some(.{kind:"signal",signal:.Some(value)})
+            .Unknown => .Some(.{kind:"unknown"})
+        }
+    }
+    .{out:got.stdout.clone(),err:got.stderr.clone(),failure:move failure}
+}
+priv fn win_ok(q:WinRun) -> bool { q.failure is .None }
+/// Whether the program itself ended with this code, on time and not killed.
+priv fn win_left(q:WinRun,code:u8) -> bool { if q.failure is .Some(f) { f.exit_code == .Some(code) } else { false } }
+/// The report is the last line. Some programs tell a person more before it.
+priv fn win_data(q:WinRun) -> std.json.Value { let all = win_lines(q.out); parse(all[all.len()-1]) }
+/// The player says on stderr why it gave up. That is an answer of its own.
+priv fn win_error(q:WinRun) -> std.json.Value { let all = win_lines(q.err); obj(parse(all[all.len()-1]),"error") }
+/// `fault` names what is wrong with the report, empty when nothing is. A failed
+/// row says how the process ended, which its report alone cannot tell.
+priv fn win_judge(mut r:Run,name:str,q:WinRun,fault:str,note:str,data:std.json.Value) needs { std.sys.Stdio } {
+    let bad = if fault.is_empty() && !yes(data,"ok") { "the overall result" } else { fault.clone() }
+    if win_ok(q) && bad.is_empty() { metric(mut r,name,true,note,data); return }
+    if !q.err.is_empty() { std.sys.Stdio.eprintln(q.err) }
+    let ended = if q.failure is .Some(f) { "The program ${failure_summary(f)}" } else { "" }
+    let why = if data.is_null() { "It left no report" } else if bad.is_empty() { "" } else { "Look at $bad" }
+    let gap = if ended.is_empty() || why.is_empty() { "" } else { ". " }
+    report(mut r,name,"fail","$ended$gap$why",
+        "{\"failure\":${std.json.encode(q.failure)},\"fault\":${std.json.encode(bad)},\"error\":${win_error(q).encode()},\"report\":${data.encode()}}")
+}
+priv fn win_row(mut r:Run,name:str,q:WinRun,valid:bool,note:str,data:std.json.Value) needs { std.sys.Stdio } {
+    win_judge(mut r,name,q,if valid { "" } else { "a missing or wrong field" },note,data)
+}
+
+@derive(std.Json)
+priv struct WinCard { index:u64, name:str, driver:str, level:str, software:bool }
+priv fn win_usable(c:WinCard) -> bool { !c.software && c.level.starts_with("feature level ") }
+
+/// `d3d12.main --list` names one adapter per line. A name may hold commas, so
+/// the fields count from the right. One line that reads otherwise voids all.
+priv fn win_cards(out:str) -> Vec<WinCard> {
+    let all:Vec<WinCard> = []
+    for line in win_lines(out) {
+        let colon = std.text.find(line,": ") ?? return []
+        let index = std.text.parse_u64(line[0..colon]) ?? return []
+        let parts:Vec<str> = []
+        let fields = line[colon+2..line.len()].clone()
+        for p in std.text.split(fields,", ") { parts.push(p.clone()) }
+        let n = parts.len()
+        if index != all.len() || n < 5 || !parts[n-3].ends_with(" MiB of its own") || !parts[n-2].starts_with("driver ") ||
+           (parts[n-4] != "hardware" && parts[n-4] != "software") ||
+           (parts[n-1] != "no Direct3D 12" && !parts[n-1].starts_with("feature level ")) { return [] }
+        let driver = std.text.strip_prefix(parts[n-2],"driver ") ?? return []
+        let software = parts[n-4] == "software"
+        let level = parts[n-1].clone()
+        parts.truncate(n-4)
+        let name = std.text.join(parts,", ")
+        if name.is_empty() { return [] }
+        all.push(.{index:index,name:move name,driver:if driver == "unknown" { "" } else { driver.clone() },level:move level,software:software})
+    }
+    all
+}
+/// The report must speak of the adapter that was asked for.
+priv fn win_on(d:std.json.Value,key:str,c:WinCard) -> bool {
+    win_count(d,key,c.index) && win_is(d,"name",c.name) && win_is(d,"driver",c.driver) && win_flags(d,["software"],false)
+}
+
+/// Device time of the clears and copies in ns. Any other text gives none: a
+/// message of the debug layer, a leaked reference or one wrong byte.
+priv fn win_copies(out:str,c:WinCard) -> Option<u64> {
+    let all = win_lines(out)
+    let n = all.len()
+    if n < 5 || !all[n-4].starts_with("Opened ${c.index}: ${c.name}, shader model ") ||
+       all[n-3] != "References to the device after closing: 0" || all[n-1] != "PASS" { return .None }
+    let rest = std.text.strip_prefix(all[n-2],"Cleared 257 x 131: 0 pixels wrong. Depth: 0 wrong. Filled image: 0 bytes wrong. Buffer on the card: 0 bytes wrong. Device time ") ?? return .None
+    let ns = std.text.parse_u64(std.text.strip_suffix(rest," ns.") ?? return .None) ?? return .None
+    if ns == 0 { .None } else { .Some(ns) }
+}
+
+/// A successful process exit alone cannot tell us whether the device
+/// completed the buffers, or whether a reset discarded the tail.
+priv fn waveout_valid(d:std.json.Value) -> bool {
+    yes(d,"ok") && yes(d,"opened") && num(d,"devices") > 0 &&
+        num(d,"asked") == 24000 && num(d,"sent") == 24000 && num(d,"done") == 24000 &&
+        num(d,"position") == 24000 && num(d,"played_ms") >= 400 &&
+        num(d,"most_waiting") > 0 && num(d,"most_waiting") <= 2880 &&
+        num(d,"full") > 0 && yes(d,"stopped_clean") && yes(d,"again") &&
+        obj(d,"unheard").as_u64() == .Some(0) && obj(d,"kept").as_bool() == .Some(false)
+}
+/// Bad requests are refused, and a device closed while it plays accounts for
+/// every frame as either heard or thrown away.
+priv fn waveout_closed(d:std.json.Value) -> bool {
+    let done = obj(d,"again_done").as_u64() ?? return false
+    let unheard = obj(d,"again_unheard").as_u64() ?? return false
+    win_count(d,"wrong_device_code",2) && win_count(d,"wrong_settings_code",11) && win_count(d,"again_sent",2880) &&
+        done <= 2880 && unheard == 2880-done && win_is(d,"fault","")
+}
+
+/// What `waveOutOpen` says on a computer without a sound output.
+priv fn win_no_sound(text:Option<str>) -> bool {
+    text == .Some("waveOutOpen: no such device (code 2)") || text == .Some("waveOutOpen: no driver or no device (code 6)")
+}
+/// Nothing to play on is no fault. Windows has to count no device and refuse to
+/// open one for that very reason, and nothing may have been tried after it.
+priv fn waveout_absent(q:WinRun,d:std.json.Value) -> bool {
+    let wrong = num(d,"wrong_device_code")
+    win_left(q,2) && win_flags(d,["ok","opened","stopped_clean","kept","again"],false) &&
+        win_zero(d,["devices","asked","sent","done","full","most_waiting","played_ms","breaks","unheard","again_sent","again_done","again_unheard"]) &&
+        win_count(d,"wrong_settings_code",11) && (wrong == 2 || wrong == 6) && win_no_sound(obj(d,"fault").as_str())
+}
+
+priv fn winhost_flags() -> Vec<str> {
+    ["opened","foreign_class_refused","slot_checked","focus","input","drag_in_one_pump","background_ignored","resized","minimized",
+     "restored","rect_exact","scale_changed","modal_loop","overflow_state","overflow_close","overflow_destroyed","quit_reaches_all",
+     "quit_does_not_spin","closed_in_any_order","thread_awareness_restored","closed","reopened","class_released"]
+}
+priv fn winhost_valid(d:std.json.Value) -> bool {
+    let flags = winhost_flags()
+    win_count(d,"schema",1) && win_is(d,"kind","winhost.smoke") && win_flags(d,["ok","complete"],true) &&
+        num(d,"checks") >= flags.len() && win_count(d,"passed",num(d,"checks")) && win_count(d,"failed",0) &&
+        win_flags(obj(d,"lifecycle"),flags.view_of(),true) && num(d,"dpi") >= 96 && win_count(d,"pumps",600) &&
+        num(d,"pump_longest_us") > 0 && num(d,"pump_longest_us") >= rakt.host.number(d,"pump_mean_us") && obj(d,"controller").is_bool()
+}
+
+/// The CPU reference of the scene. Its digest is computed again from the text
+/// it covers, and its poses must be those of the recorded route.
+priv fn headland_valid(d:std.json.Value,route:std.json.Value) -> bool {
+    let q = obj(d,"deterministic")
+    let first = win_item(q,"replay",0)
+    let good = yes(d,"ok") && win_flags(d,["executed"],false) && win_is(d,"device_status","skipped_cpu_reference_only") &&
+        win_list(d,"faults",0) && win_is(d,"deterministic_digest",std.enc.hex_32(std.hash.blake3(q.encode()))) &&
+        win_list(q,"replay",3) && obj(route,"poses").len() == 6 && obj(first,"points").encode() == obj(route,"poses").encode() &&
+        win_count(first,"rescue_tick",390) && win_count(first,"cues",1) &&
+        win_list(q,"frames",8) && win_list(q,"instances",6) && win_list(q,"frustum",4) && win_list(q,"refusals",15) && win_list(q,"shaders",6)
+    for i in 0u64..15 {
+        let row = win_item(q,"refusals",i)
+        let want = rakt.host.string(row,"want")
+        if want.is_empty() || !win_is(row,"got",want) { good = false }
+    }
+    good
+}
+
+priv struct WinScene { name:str, tall:u64, tick:u64, night:bool }
+priv fn win_scenes() -> Vec<WinScene> {
+    [.{name:"departure",tall:180,tick:0,night:false},.{name:"approach",tall:180,tick:240,night:false},
+     .{name:"rescue",tall:180,tick:390,night:false},.{name:"night",tall:180,tick:240,night:true},
+     .{name:"aside",tall:180,tick:300,night:false},.{name:"approach",tall:720,tick:240,night:false},
+     .{name:"night",tall:720,tick:390,night:true}]
+}
+priv fn win_controls() -> Vec<str> {
+    ["graph-depth-not-loaded","graph-pass-left-out","graph-eye-5-cm-off","graph-one-bit","instances-no-planes",
+     "instances-view-of-the-light","instances-half-the-groups","instances-no-dispatch","instances-arguments-not-reset",
+     "instances-one-bit","instances-one-sign-less","instances-records-not-written","instances-next-corner",
+     "instances-background-has-depth","instances-background-not-opaque","instances-records-in-another-state",
+     "frustum-planes-turned","frustum-planes-of-the-light","frustum-no-dispatch","frustum-hole-taken"]
+}
+
+priv fn win_scene(d:std.json.Value,q:WinScene,fused:bool) -> bool {
+    let pixels = q.tall*q.tall*16/9
+    let groups:u64 = if fused { 1 } else { 3 }
+    let marks = rakt.host.string(d,"landmarks")
+    let digest = rakt.host.string(d,"device_digest")
+    win_is(d,"name",q.name) && win_count(d,"width",q.tall*16/9) && win_count(d,"height",q.tall) && win_count(d,"tick",q.tick) &&
+        win_flags(d,["night"],q.night) && win_is(d,"plan",if fused { "fused" } else { "split" }) &&
+        win_count(d,"groups",groups) && win_count(d,"submissions",groups) && win_count(d,"draws",3) && num(d,"triangles") > 0 &&
+        win_count(d,"attachment_bytes",pixels*(if fused { 4 } else { 36 })) && win_count(d,"pixels",pixels) &&
+        win_zero(d,["different","different_inside","different_by_a_hair","alpha_wrong","coverage_wrong","depth_wrong"]) &&
+        win_within(d,"max_error",0.0) && win_within(d,"depth_of_slack",1.0) && win_null(d,"first_different") &&
+        win_is(d,"contract","") && num(d,"colors") >= 20 && win_hex(digest) && win_is(d,"cpu_digest",digest) &&
+        (marks == "right" || marks.starts_with("not in view: ") || marks.starts_with("on the CPU as well: "))
+}
+priv fn win_tiers(d:std.json.Value,k:str) -> u64 { let sum = 0u64; for i in 0u64..3 { sum += win_item(d,k,i).as_u64() ?? 0 }; sum }
+
+/// Where the report of `wincheck` is incomplete or wrong, empty when nowhere.
+priv fn wincheck_fault(d:std.json.Value,c:WinCard) -> str {
+    if !win_flags(d,["ok"],true) { return "the overall result" }
+    let card = obj(d,"adapter")
+    if !win_on(card,"index",c) || c.level != "feature level ${rakt.host.string(card,"feature_level")}" ||
+       rakt.host.string(card,"shader_model").is_empty() || !obj(card,"debug_layer").is_bool() { return "the adapter" }
+    let scenes = win_scenes()
+    if !win_list(d,"scenes",scenes.len()*2) { return "the count of scenes" }
+    let seen:Vec<str> = []
+    for i in 0..scenes.len() {
+        let split = win_item(d,"scenes",i*2)
+        let fused = win_item(d,"scenes",i*2+1)
+        let digest = rakt.host.string(split,"device_digest")
+        if !win_scene(split,scenes[i],false) || !win_scene(fused,scenes[i],true) || !win_is(fused,"device_digest",digest) ||
+           seen.contains(digest) { return "scene ${scenes[i].name} ${scenes[i].tall}" }
+        seen.push(digest)
+    }
+    if !win_list(d,"instances",9) { return "the count of selections" }
+    let sizes = [(4096u64,4096u64),(3001,4096),(100000,100000)]
+    for i in 0u64..9 {
+        let q = win_item(d,"instances",i)
+        let (count,capacity) = sizes[i/3]
+        let visible = num(q,"visible")
+        if !win_is(q,"view",["camera","mirror","light"][i%3]) || !win_count(q,"count",count) || !win_count(q,"capacity",capacity) ||
+           !win_count(q,"groups",(count+63)/64) || visible == 0 || visible >= count || !win_count(q,"selected",visible) ||
+           !win_list(q,"device_tiers",3) || obj(q,"cpu_tiers").encode() != obj(q,"device_tiers").encode() || win_tiers(q,"device_tiers") != visible ||
+           !win_zero(q,["missed","false_positives","wrong_tier","repeated","garbled","overflow"]) || !win_is(q,"verify","") { return "selection $i" }
+    }
+    let p = obj(d,"instance_picture")
+    if !win_count(p,"width",320) || !win_count(p,"height",180) || !win_count(p,"pixels",57600) || !win_count(p,"draws",3) ||
+       num(p,"instances") == 0 || !win_list(p,"device_tiers",3) || win_tiers(p,"device_tiers") != num(p,"instances") ||
+       num(p,"covered") == 0 || num(p,"covered") >= 57600 || !win_is(p,"verify","") || !win_within(p,"depth_worst_relative",0.000001) ||
+       !win_zero(p,["different","max_channel","alpha_wrong","coverage_wrong","background_wrong","depth_not_finite"]) { return "the instance picture" }
+    if !win_list(d,"frustum",5) { return "the count of frustum runs" }
+    // The edge fixture has one box that float32 with its margin has to keep.
+    let culls = [("camera",1000u64,999u64,0u64),("mirror",1000,999,0),("light",1000,999,0),("camera",100000,99999,0),("edge",5,5,1)]
+    for i in 0u64..5 {
+        let q = win_item(d,"frustum",i)
+        let (name,slots,live,extra) = culls[i]
+        let visible = num(q,"visible")
+        if !win_is(q,"name",name) || !win_count(q,"slots",slots) || !win_count(q,"live",live) || num(q,"planes") == 0 ||
+           !win_count(q,"groups",(slots+63)/64) || visible == 0 || visible >= live || !win_count(q,"candidates",visible+extra) ||
+           !win_count(q,"false_positives",extra) || !win_count(q,"expected_false_positives",extra) || !win_count(q,"without_culling",live) ||
+           !win_zero(q,["missed","hole_leaks","unwritten","wrong_values"]) || !yes(q,"audit") { return "frustum run $i" }
+    }
+    let names = win_controls()
+    if !win_list(d,"controls",names.len()) { return "the count of controls" }
+    for i in 0..names.len() {
+        let q = win_item(d,"controls",i)
+        if !win_is(q,"name",names[i]) || !yes(q,"rejected") || num(q,"found") == 0 || rakt.host.string(q,"said").is_empty() { return "control ${names[i]}" }
+    }
+    if !win_count(d,"references_left",0) { return "the references left" }
+    if !win_list(d,"debug_messages",0) { return "the debug messages" }
+    if !win_list(d,"reasons",0) { return "the reasons" }
+    if !win_list(d,"files",34) { return "the files" }
+    ""
+}
+
+/// Whether the debug layer watched a run. `Unsure` covers a run that ended
+/// early and a report that contradicts itself.
+@derive(Copy,Eq)
+priv enum WinWatch { Unsure, Absent, Silent, Spoke }
+priv struct WinNotes { adapter:u64, state:WinWatch, said:std.json.Value }
+priv fn win_watch(q:WinRun,d:std.json.Value) -> WinWatch {
+    let on = obj(obj(d,"adapter"),"debug_layer").as_bool() ?? return .Unsure
+    let said = obj(d,"debug_messages")
+    if !said.is_array() { return .Unsure }
+    for i in 0..said.len() { if (said.at(i) ?? .Null).as_str() is .None { return .Unsure } }
+    if said.len() > 0 { return if on { .Spoke } else { .Unsure } }
+    // The report is only whole when the process ended in the way it announces.
+    let good = obj(d,"ok").as_bool() ?? return .Unsure
+    if !(if good { win_ok(q) } else { win_left(q,1) }) { return .Unsure }
+    if on { .Silent } else { .Absent }
+}
+priv fn win_debug(mut r:Run,all:Vec<WinNotes>) needs { std.sys.Stdio } {
+    let name = "D3D12 debug layer"
+    if all.is_empty() { report(mut r,name,"skip","Requires D3D12 scene and compute","null"); return }
+    let rows:Vec<str> = []
+    let spoke:Vec<str> = []
+    let unsure:Vec<str> = []
+    let silent = 0u64
+    let count = 0u64
+    for n in all {
+        let state = match n.state {
+            .Unsure => { unsure.push("${n.adapter}"); "unsure" }
+            .Absent => "absent"
+            .Silent => { silent += 1; "silent" }
+            .Spoke => { spoke.push("${n.adapter}"); count += n.said.len(); "spoke" }
+        }
+        rows.push("{\"adapter\":${n.adapter},\"state\":\"$state\",\"messages\":${n.said.encode()}}")
+    }
+    let data = "[${std.text.join(rows,",")}]"
+    if !spoke.is_empty() { report(mut r,name,"fail","$count messages about adapter ${std.text.join(spoke,", ")}",data) }
+    else if !unsure.is_empty() { report(mut r,name,"fail","No complete answer from adapter ${std.text.join(unsure,", ")}",data) }
+    else if silent == 0 { report(mut r,name,"skip","Not installed, so Windows validated no call",data) }
+    else { report(mut r,name,"pass","Watched scene and compute on $silent of ${all.len()} adapters · no message",data) }
+}
+
+/// The digest `wincheck` and `headland` give a picture: blue, green, red and a
+/// zero for each pixel, bottom row first.
+priv fn win_pixels(p:rakt.squash.Image) -> str {
+    let b = std.bytes.Bytes.with_capacity(p.rgba.len())
+    for row in 0..p.height { for x in 0..p.width {
+        let i = ((p.height-1-row)*p.width+x)*4
+        b.push_byte(p.rgba[i+2]); b.push_byte(p.rgba[i+1]); b.push_byte(p.rgba[i]); b.push_byte(0)
+    } }
+    std.enc.hex_32(std.hash.blake3(b.view_of()))
+}
+priv fn win_picture(dir:str,name:str,wide:u64,tall:u64) -> Option<rakt.squash.Image> needs { std.sys.Fs } {
+    let file = std.sys.Fs.read_regular_bounded_nofollow("$dir/$name.png",PICTURE_BYTES) ?? return .None
+    rgb_picture(file.view_of(),wide,tall)
+}
+/// The saved pictures tell the same story as the counters. Empty, or the first
+/// picture that does not. `signs` is the digest of the instance picture in the
+/// CPU reference, since the report of `wincheck` has none.
+priv fn wincheck_pictures(dir:str,d:std.json.Value,signs:str) -> str needs { std.sys.Fs } {
+    let scenes = win_scenes()
+    for i in 0..scenes.len() {
+        let q = scenes[i]
+        let title = "${q.name}-${q.tall}"
+        for (k,plan) in [(0u64,"split"),(1,"fused")] {
+            let row = win_item(d,"scenes",i*2+k)
+            for (name,key) in [("$title-cpu","cpu_digest"),("$title-$plan-d3d12","device_digest")] {
+                let p = win_picture(dir,name,q.tall*16/9,q.tall) ?? return "picture $name"
+                if !win_is(row,key,win_pixels(p)) { return "the pixels of $name" }
+            }
+            if !matches(dir,"$title-cpu.png","$title-$plan-d3d12.png",true) { return "the files of $title-$plan" }
+        }
+    }
+    let cpu = win_picture(dir,"instances-cpu",320,180) ?? return "picture instances-cpu"
+    let card = win_picture(dir,"instances-d3d12",320,180) ?? return "picture instances-d3d12"
+    if !win_hex(signs) || win_pixels(cpu) != signs { return "the pixels of instances-cpu" }
+    if win_pixels(card) != signs { return "the pixels of instances-d3d12" }
+    if !matches(dir,"instances-cpu.png","instances-d3d12.png",true) { return "the files of instances" }
+    // The control was drawn wrong on purpose, by as many pixels as it says.
+    let control = "control-instances-one-sign-less"
+    let less = win_picture(dir,control,320,180) ?? return "picture $control"
+    let apart = 0u64
+    for i in 0..cpu.rgba.len()/4 { if cpu.rgba.view_of()[i*4..i*4+4] != less.rgba.view_of()[i*4..i*4+4] { apart += 1 } }
+    for i in 0..obj(d,"controls").len() {
+        let q = win_item(d,"controls",i)
+        if win_is(q,"name","instances-one-sign-less") { return if apart > 0 && win_count(q,"found",apart) { "" } else { "the pixels of $control" } }
+    }
+    "the pixels of $control"
+}
+
+/// The fields that every device run of Last Light reports.
+priv fn win_player(d:std.json.Value,c:WinCard) -> bool {
+    yes(d,"ok") && win_is(d,"backend","d3d12") && win_on(d,"adapter",c) && win_count(d,"references_left",0) && obj(d,"validation").is_bool()
+}
+/// A window that never got the focus keeps silent and opens no device. Once it
+/// did, nothing may be lost, kept or refused. Only where `Windows PCM` proved
+/// that there is no device (`absent`) may opening one have failed for that.
+priv fn win_sea(d:std.json.Value,absent:bool) -> bool {
+    let frames = obj(d,"frames").as_u64() ?? return false
+    let unheard = obj(d,"unheard").as_u64() ?? return false
+    let opens = obj(d,"opens").as_u64() ?? return false
+    let quiet = win_flags(d,["fault"],false) && win_null(d,"detail")
+    let missing = absent && opens == 0 && win_flags(d,["fault"],true) && win_no_sound(obj(d,"detail").as_str())
+    win_flags(d,["muted"],true) && (quiet || missing) && obj(d,"shortages").as_u64() is .Some(_) &&
+        win_zero(d,["losses","kept","reset","unprepare","close"]) && (opens > 0) == (frames > 0) && unheard <= frames
+}
+/// The totals alone cannot show whether the session before a loss closed
+/// cleanly. Check each session, then reconcile the frame and device counts.
+priv fn win_playback(d:std.json.Value,n:u64,absent:bool) -> bool {
+    let total = obj(d,"audio")
+    if !win_sea(total,absent) || !win_list(d,"audio_sessions",n) { return false }
+    // The total keeps the last fault of any session.
+    let last = std.json.Value.Null
+    for i in 0..n {
+        let one = win_item(d,"audio_sessions",i)
+        if !win_sea(one,absent) { return false }
+        if yes(one,"fault") { last = obj(one,"detail") }
+    }
+    if obj(total,"detail").encode() != last.encode() { return false }
+    for k in ["opens","frames","unheard","shortages"] {
+        let left = num(total,k)
+        for i in 0..n {
+            let count = num(win_item(d,"audio_sessions",i),k)
+            if count > left { return false }
+            left -= count
+        }
+        if left != 0 { return false }
+    }
+    true
+}
+
+priv fn win_square(q:std.json.Value) -> bool {
+    let mean = obj(q,"mean_milli").as_u64() ?? return false
+    let far = obj(q,"far_pixels").as_u64() ?? return false
+    let control = obj(q,"stretched_far_pixels").as_u64() ?? return false
+    let stretched = obj(q,"stretched_mean_milli").as_u64() ?? return false
+    win_count(q,"width",640) && win_count(q,"height",640) && win_count(q,"frames",8) &&
+        mean <= 3000 && far <= 640*360/50 && stretched >= 12000 && stretched <= 255000 &&
+        control > 640*360/50 && control <= 640*360
+}
+
+priv fn win_window(d:std.json.Value,c:WinCard,absent:bool) -> bool {
+    win_player(d,c) && win_flags(d,["recovered"],false) && win_null(d,"removal_reason") && win_count(d,"resume_tick",0) &&
+        win_count(d,"frames",48) && win_count(d,"presented",48) && win_count(d,"ticks",48) && num(d,"resizes") >= 3 &&
+        win_flags(d,["minimized","restored"],true) && win_count(d,"rescue_tick",0) && win_playback(d,1,absent) && win_square(obj(d,"square"))
+}
+/// 24 frames before the removal, 24 on the new device, and no tick lost.
+priv fn win_loss(d:std.json.Value,c:WinCard,absent:bool) -> bool {
+    win_player(d,c) && win_flags(d,["recovered"],true) && win_is(d,"removal_reason","0x887A0005") && win_count(d,"resume_tick",24) &&
+        win_count(d,"frames",24) && win_count(d,"presented",24) && win_count(d,"ticks",48) && win_count(d,"rescue_tick",0) && win_playback(d,2,absent)
+}
+
+/// `sums` are the CRC-32 of the six files in the order in which they are drawn.
+priv fn win_capture(d:std.json.Value,c:WinCard,route:std.json.Value,sums:Vec<u32>) -> bool {
+    for i in 0..sums.len() { for j in 0..i { if sums[i] == sums[j] { return false } } }
+    win_player(d,c) && win_flags(d,["recovered"],false) && win_count(d,"width",1280) && win_count(d,"height",720) && sums.len() == 6 &&
+        obj(d,"png_crc32").encode() == std.json.encode(sums) && route.is_object() && obj(d,"route").encode() == route.encode()
+}
+
+@derive(std.Json)
+priv struct WinFilm { host_us:Vec<u64>, gpu_us:Vec<u64> }
+/// Every percentile is computed again from the raw samples of the same frames.
+priv fn win_film(d:std.json.Value,raw:str) -> bool {
+    let q = std.json.decode<WinFilm>(raw) ?? return false
+    if q.host_us.len() != 192 || q.gpu_us.len() != 192 { return false }
+    // The device works between the two host stamps. Both are rounded up.
+    for i in 0u64..192 { if q.gpu_us[i] > q.host_us[i]+1 { return false } }
+    let host = rakt.timing.pacing(q.host_us.view_of(),60,0) ?? return false
+    let gpu = rakt.timing.pacing(q.gpu_us.view_of(),60,0) ?? return false
+    obj(d,"host").encode() == parse(std.json.encode(host)).encode() && obj(d,"gpu").encode() == parse(std.json.encode(gpu)).encode()
+}
+priv fn win_timing(d:std.json.Value,c:WinCard,sunset:str,night:str) -> bool {
+    win_player(d,c) && win_flags(d,["recovered"],false) && win_count(d,"width",1280) && win_count(d,"height",720) && win_count(d,"warmup",8) &&
+        num(d,"local_bytes") > 0 && num(d,"budget_bytes") > 0 && sunset != night && win_film(obj(d,"sunset"),sunset) && win_film(obj(d,"night"),night)
+}
+priv fn win_times(d:std.json.Value) -> str { "${num(d,"p50_us")}/${num(d,"p95_us")}/${num(d,"p99_us")}" }
+
+/// What the sound of a window run did, for its row.
+priv fn win_heard(d:std.json.Value) -> str {
+    let a = obj(d,"audio")
+    if num(a,"opens") > 0 { "muted sound closed cleanly" } else if yes(a,"fault") { "no sound device" } else { "no focus, so no sound device opened" }
+}
+
+priv fn win_release_files() -> Vec<str> { ["LastLight.exe","signal-vs.dxbc","signal-ps.dxbc","shaders.json","LICENSE","THIRD_PARTY_NOTICES.md","README.md"] }
+/// The stages for `wincheck`, in the order in which the cooker reports them.
+priv fn win_shader_files() -> Vec<str> { ["graph-vs.hlsl.dxbc","graph-ps.hlsl.dxbc","instances-cs.hlsl.dxbc","instances-vs.hlsl.dxbc","instances-ps.hlsl.dxbc","frustum-cs.hlsl.dxbc"] }
+priv fn win_listed(rows:std.json.Value,k:str,names:Vec<str>) -> bool {
+    if !win_list(rows,k,names.len()) { return false }
+    for i in 0..names.len() {
+        let f = win_item(rows,k,i)
+        if !win_is(f,"file",names[i]) || num(f,"bytes") == 0 || !win_hex(rakt.host.string(f,"blake3")) { return false }
+    }
+    true
+}
+priv fn win_release_valid(d:std.json.Value) -> bool {
+    let names = win_release_files()
+    let programs = obj(obj(d,"cook"),"game")
+    if !yes(d,"ok") || !yes(obj(d,"cook"),"ok") || num(d,"archive_bytes") == 0 || !win_hex(rakt.host.string(d,"archive_blake3")) ||
+       !win_listed(d,"files",names) || !win_listed(programs,"programs",[names[1].clone(),names[2].clone()]) ||
+       !win_listed(obj(d,"cook"),"checks",win_shader_files()) { return false }
+    // The packaged stages are the ones that the cooker reported.
+    for i in 0u64..2 {
+        let f = win_item(d,"files",i+1)
+        let p = win_item(programs,"programs",i)
+        if !win_count(p,"bytes",num(f,"bytes")) || !win_is(p,"blake3",rakt.host.string(f,"blake3")) { return false }
+    }
+    true
+}
+
+priv const WIN_PLAYER:str = "./unpacked copy/LastLight/LastLight.exe"
+priv const WIN_LARGEST:u64 = 134217728
+priv fn win_hashed(bytes:[u8],row:std.json.Value,size:str,hash:str) -> bool {
+    bytes.len() > 0 && win_count(row,size,bytes.len()) && win_is(row,hash,std.enc.hex_32(std.hash.blake3(bytes)))
+}
+/// Whether a folder holds these regular files and nothing else.
+priv fn win_only(dir:str,names:Vec<str>) -> bool needs { std.sys.Fs } {
+    let all = std.sys.Fs.list_lossless(dir) ?? return false
+    if !all.invalid.is_empty() || all.entries.len() != names.len() { return false }
+    for e in all.entries { if !(e.kind is .File) || !names.contains(e.name) { return false } }
+    true
+}
+/// One line per entry: the folder and each file once. This is read before
+/// anything is unpacked, so an entry that leads elsewhere is never written.
+priv fn win_archive_lists(out:str) -> bool {
+    let want:Vec<str> = ["LastLight/"]
+    for n in win_release_files() { want.push("LastLight/$n") }
+    let got = win_lines(out)
+    if got.len() != want.len() { return false }
+    for w in want { if !got.contains(w) { return false } }
+    true
+}
+/// The receipt describes the archive and what was staged for it. Empty, or the
+/// first thing that does not agree.
+priv fn win_staged(work:str,proof:std.json.Value) -> str needs { std.sys.Fs } {
+    if !win_release_valid(proof) { return "the receipt" }
+    let zip = std.sys.Fs.read_regular_bounded_nofollow("$work/LastLight-win-x64.zip",WIN_LARGEST) ?? return "the archive"
+    if !win_hashed(zip.view_of(),proof,"archive_bytes","archive_blake3") { return "the size or hash of the archive" }
+    let shaders = win_shader_files()
+    let all = shaders.clone()
+    all.push("stages.json")
+    if !win_only("$work/cooked/LastLight",win_release_files()) || !win_only("$work/cooked/checks",all) { return "the list of staged files" }
+    for (dir,rows,names) in [("LastLight",obj(proof,"files"),win_release_files()),("checks",obj(obj(proof,"cook"),"checks"),shaders)] {
+        for i in 0..names.len() {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow("$work/cooked/$dir/${names[i]}",WIN_LARGEST) ?? return "staged ${names[i]}"
+            if !win_hashed(bytes.view_of(),rows.at(i) ?? .Null,"bytes","blake3") { return "staged ${names[i]}" }
+        }
+    }
+    ""
+}
+/// What came out of the archive is what was staged, byte for byte.
+priv fn win_unpacked(work:str) -> str needs { std.sys.Fs } {
+    let top = std.sys.Fs.list_lossless("$work/unpacked copy") ?? return "the unpacked folder"
+    if !top.invalid.is_empty() || top.entries.len() != 1 || top.entries[0].name != "LastLight" || !(top.entries[0].kind is .Dir) ||
+       !win_only("$work/unpacked copy/LastLight",win_release_files()) { return "the list of unpacked files" }
+    for n in win_release_files() {
+        let staged = std.sys.Fs.read_regular_bounded_nofollow("$work/cooked/LastLight/$n",WIN_LARGEST) ?? return "staged $n"
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$work/unpacked copy/LastLight/$n",WIN_LARGEST) ?? return "unpacked $n"
+        if bytes.view_of() != staged.view_of() { return "unpacked $n" }
+    }
+    ""
+}
+/// Unpack the archive that a player would download, into a path with a space,
+/// and require each file from the receipt and no other.
+priv fn win_unpack(work:str,proof:std.json.Value) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    let bad = win_staged(work,proof)
+    if !bad.is_empty() { return bad }
+    if !win_archive_lists(output(work,"tar.exe",["-tf","LastLight-win-x64.zip"]) ?? "") { return "the list of archived files" }
+    std.sys.Fs.create_dir("$work/unpacked copy") ?? return "the unpacked folder"
+    if output(work,"tar.exe",["-xf","LastLight-win-x64.zip","-C","unpacked copy"]) is .None { return "unpacking" }
+    win_unpacked(work)
+}
+priv fn win_refused(work:str,args:Vec<str>,code:u8,why:str) -> bool needs { std.sys.Process } {
+    let q = win_run(work,WIN_PLAYER,args,code)
+    win_ok(q) && q.out.is_empty() && q.err.contains(why)
+}
+/// One changed byte in any shader file stops the player before it opens a device.
+priv fn win_damaged(work:str) -> bool needs { std.sys.Fs,std.sys.Process } {
+    let good = win_refused(work,["--smoke","--capture","refused"],2,"LastLight [--route")
+    for (name,why) in [("signal-vs.dxbc","size or content mismatch for signal-vs.dxbc"),("signal-ps.dxbc","size or content mismatch for signal-ps.dxbc"),("shaders.json","invalid shaders.json")] {
+        let path = "$work/unpacked copy/LastLight/$name"
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,16777216) ?? return false
+        if bytes.len() == 0 { return false }
+        let bad = bytes.clone()
+        bad.set(bad.len()-1,bytes.view_of()[bytes.len()-1]^1)
+        std.sys.Fs.write_atomic(path,bad.view_of()) ?? return false
+        if !win_refused(work,["--capture","refused"],1,why) { good = false }
+        std.sys.Fs.write_atomic(path,bytes.view_of()) ?? return false
+    }
+    good && !(std.sys.Fs.exists("$work/refused") ?? true)
+}
+
+/// All checks of one hardware adapter. `ready` names the programs that were
+/// built, `signs` comes from the CPU reference and `absent` from Windows PCM.
+/// The answer is what the debug layer said, when it could be asked.
+priv fn win_adapter(mut r:Run,work:str,c:WinCard,ready:Vec<str>,signs:str,absent:bool) -> Option<WinNotes> needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let id = "${c.index}"
+    let on = "adapter $id"
+    let copies = win_run(work,"./d3d12.exe",["--adapter",id.clone()],0)
+    let ns = win_copies(copies.out,c) ?? 0
+    win_row(mut r,"D3D12 clears and copies · $on",copies,ns > 0,"${c.name} · driver ${c.driver} · color, depth, image and buffer bytes exact · $ns ns",
+        parse("{\"ok\":${ns > 0},\"adapter\":${std.json.encode(c)},\"device_ns\":$ns}"))
+
+    let notes:Option<WinNotes> = .None
+    let scene = "D3D12 scene and compute · $on"
+    if !ready.contains("wincheck") { win_skip(mut r,[scene],"Requires the wincheck build") }
+    else if signs.is_empty() { win_skip(mut r,[scene],"Requires Headland CPU reference") }
+    else {
+        let checks = win_run(work,"./wincheck.exe",["cooked/checks","evidence/scene-$id","--adapter",id.clone()],0)
+        let d = win_data(checks)
+        let fault = wincheck_fault(d,c)
+        if fault.is_empty() { fault = wincheck_pictures("$work/evidence/scene-$id",d,signs) }
+        win_judge(mut r,scene,checks,fault,
+            "14 scene pictures, 9 selections and 5 frustum runs match the CPU · saved pixels match their digests · indirect draw exact · 20 controls rejected · 0 references left",d)
+        notes = .Some(.{adapter:c.index,state:win_watch(checks,d),said:obj(d,"debug_messages")})
+    }
+
+    let window = win_run(work,WIN_PLAYER,["--smoke","--adapter",id.clone()],0)
+    let w = win_data(window)
+    win_row(mut r,"Last Light window · $on",window,win_window(w,c,absent),"48 frames presented · ${num(w,"resizes")} resizes · minimized and restored · ${win_heard(w)} · 0 references left",w)
+
+    let lost = "Last Light device loss · $on"
+    if !ready.contains("winrecovery") { win_skip(mut r,[lost],"Requires the winrecovery build"); return move notes }
+    let loss = win_run(work,"./recovery.exe",["unpacked copy/LastLight","--adapter",id.clone()],0)
+    let l = win_data(loss)
+    // The removal belongs to that process alone. Another one still works.
+    let after = win_run(work,"./d3d12.exe",["--adapter",id.clone()],0)
+    let fault = if !win_loss(l,c,absent) { "a missing or wrong field" }
+        else if after.failure is .Some(f) { "clears and copies after the loss, which ${failure_summary(f)}" }
+        else if win_copies(after.out,c) is .None { "clears and copies after the loss" } else { "" }
+    win_judge(mut r,lost,loss,fault,
+        "Removed after tick 24 with 0x887A0005 · resumed to tick 48 on a new device · 0 references left · adapter still usable",l)
+    move notes
+}
+
+/// Pictures and times come from the adapter that a player gets without asking.
+priv fn win_default(mut r:Run,work:str,cards:Vec<WinCard>,route:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let dir = "$work/evidence/pictures"
+    let shots = win_run(work,WIN_PLAYER,["--capture","evidence/pictures"],0)
+    let d = win_data(shots)
+    let c = win_chosen(cards,d)
+    let sums:Vec<u32> = []
+    for name in ["signal-0","signal-night-0","signal-390","signal-night-390","signal-off-390","signal-shore"] {
+        let png = std.sys.Fs.read_regular_bounded_nofollow("$dir/$name.png",PICTURE_BYTES) ?? continue
+        sums.push(std.hash.crc32(png.view_of()))
+    }
+    let same = !route.is_empty() && (std.sys.Fs.read_text("$dir/signal-route.json") ?? "") == route
+    win_row(mut r,"Last Light D3D12 capture",shots,same && win_capture(d,c,parse(route),sums),
+        "${c.name} · six 1280 × 720 pictures match their checksums · route file equal byte for byte",d)
+    windows_images(mut r,dir)
+
+    let film = win_run(work,WIN_PLAYER,["--bench","evidence/timing"],0)
+    let t = win_data(film)
+    let c = win_chosen(cards,t)
+    let sunset = std.sys.Fs.read_text("$work/evidence/timing/sunset.json") ?? ""
+    let night = std.sys.Fs.read_text("$work/evidence/timing/night.json") ?? ""
+    let note = "${c.name} · driver ${c.driver} · 1280 × 720 · 192 frames each after 8 warm-up frames · p50/p95/p99 µs"
+    let late = 0u64
+    for light in ["sunset","night"] {
+        let q = obj(t,light)
+        note.push(" · $light host ${win_times(obj(q,"host"))}, GPU ${win_times(obj(q,"gpu"))}")
+        late += num(obj(q,"host"),"misses")
+    }
+    note.push(" · $late over 1/60 s · ${num(t,"local_bytes")/1048576} MiB on the card")
+    // A slow card is a result. Only samples that do not hold together fail.
+    let data = parse("{\"ok\":${yes(t,"ok")},\"report\":${t.encode()},\"samples\":{\"sunset\":${parse(sunset).encode()},\"night\":${parse(night).encode()}}}")
+    win_row(mut r,"Last Light D3D12 timing",film,win_timing(t,c,sunset,night),note,data)
+}
+/// The listed hardware that a report names, or one that no report can match.
+priv fn win_chosen(cards:Vec<WinCard>,d:std.json.Value) -> WinCard {
+    for c in cards { if win_usable(c) && win_count(d,"adapter",c.index) { return c.clone() } }
+    .{index:std.u64.MAX,name:"unknown adapter",driver:"",level:"",software:true}
+}
+
+priv fn win_skip(mut r:Run,names:[str],why:str) needs { std.sys.Stdio } { for name in names { report(mut r,name,"skip",why,"null") } }
+
+priv const WIN_RELEASE:str = "Last Light release for Windows"
+priv const WIN_PACKAGES:str = "Windows packages"
+priv fn win_host_rows() -> Vec<str> { ["Last Light replay on Windows","Headland CPU reference","Win32 input and resize","Windows PCM","D3D12 adapters"] }
+priv fn win_device_rows() -> Vec<str> {
+    ["D3D12 clears and copies","D3D12 scene and compute","Last Light window","Last Light device loss",
+     "Last Light D3D12 capture","Last Light D3D12 pictures","Last Light D3D12 timing"]
+}
+/// Report the release. False stops everything that would run its files.
+priv fn win_release_row(mut r:Run,fault:str,proof:std.json.Value) -> bool needs { std.sys.Stdio } {
+    if fault.is_empty() {
+        metric(mut r,WIN_RELEASE,true,"Seven files unpacked as built · ${num(proof,"archive_bytes")} byte archive · three damaged shader files refused",proof)
+        return true
+    }
+    report(mut r,WIN_RELEASE,"fail",fault,proof.encode())
+    win_skip(mut r,win_host_rows(),"Requires a sound Windows release")
+    win_skip(mut r,win_device_rows(),"Requires a sound Windows release")
+    false
+}
+
+priv fn windows_checks(mut r:Run,desktop:bool) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    if !desktop || !(std.os.target() is .Windows) {
+        let why = if std.os.target() is .Windows { "Requires --windows on a Windows desktop" } else { "Requires Windows" }
+        win_skip(mut r,[WIN_PACKAGES,WIN_RELEASE],why)
+        win_skip(mut r,win_host_rows(),why)
+        win_skip(mut r,win_device_rows(),why)
+        return
+    }
+    let work = "${r.dir}/windows"
+    if !win_workspace(r.src,work) {
+        win_skip(mut r,[WIN_PACKAGES],"Requires the staged Windows workspace")
+        let _ = win_release_row(mut r,"could not stage the Windows workspace",.Null)
+        return
+    }
+    // Every member of the staged workspace, the cooker and the SDK included.
+    tests(mut r,work,WIN_PACKAGES)
+    let proof = match win_pack(r.src,work) {
+        .Ok(x) => parse(x)
+        .Err(why) => { let _ = win_release_row(mut r,why,.Null); return }
+    }
+    let bad = win_unpack(work,proof)
+    let fault = if !bad.is_empty() { "Look at $bad" } else if !win_damaged(work) { "A damaged shader file was not refused" } else { "" }
+    // The damage was undone. What runs from here on is the release again.
+    if fault.is_empty() { let left = win_unpacked(work); if !left.is_empty() { fault = "Look at $left after the damage" } }
+    if !win_release_row(mut r,fault,proof) { return }
+    win_desktop(mut r,work,std.sys.Fs.read_text("${r.src}/docs/evidence/signal-route.json") ?? "")
+}
+
+/// Build the check programs, then run what a sound release allows. A row whose
+/// program could not be built is skipped, and the build itself fails.
+priv fn win_desktop(mut r:Run,work:str,route:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let ready:Vec<str> = []
+    for name in ["winhost","waveout","headland","d3d12","wincheck","winrecovery"] {
+        let why = win_build(work,"$name.main",if name == "winrecovery" { "recovery.exe" } else { "$name.exe" })
+        if why.is_empty() { ready.push(name.clone()) } else { report(mut r,"Build · $name","fail",why,"null") }
+    }
+    let replay = win_run(work,WIN_PLAYER,["--route"],0)
+    win_row(mut r,"Last Light replay on Windows",replay,!route.is_empty() && replay.out == route,"480 ticks · rescue on tick 390 · equal to the reference byte for byte",win_data(replay))
+
+    let signs = ""
+    if ready.contains("headland") {
+        let cpu = win_run(work,"./headland.exe",[],0)
+        let coast = win_data(cpu)
+        let good = headland_valid(coast,parse(route))
+        win_row(mut r,"Headland CPU reference",cpu,good,"8 pictures, 6 selections, 4 frustum runs and 15 refusals · no device used",coast)
+        if win_ok(cpu) && good { signs = rakt.host.string(obj(obj(coast,"deterministic"),"instance_raster"),"digest") }
+    } else { win_skip(mut r,["Headland CPU reference"],"Requires the headland build") }
+
+    if ready.contains("winhost") {
+        let desk = win_run(work,"./winhost.exe",[],0)
+        let win = win_data(desk)
+        let good = winhost_valid(win) && !desk.out.contains("FAIL  ")
+        win_row(mut r,"Win32 input and resize",desk,good,
+            "${num(win,"passed")} checks · resize, input, minimize, restore and close · pump mean ${num(win,"pump_mean_us")} µs, longest ${num(win,"pump_longest_us")} µs",win)
+        report(mut r,"XInput controller","skip",if !win_ok(desk) || !good { "Requires Win32 input and resize" }
+            else if yes(win,"controller") { "Connected, but its sticks and buttons need a person" } else { "No controller connected" },"null")
+    } else { win_skip(mut r,["Win32 input and resize","XInput controller"],"Requires the winhost build") }
+
+    let absent = false
+    if ready.contains("waveout") {
+        let sound = win_run(work,"./waveout.exe",[],0)
+        let audio = win_data(sound)
+        absent = waveout_absent(sound,audio)
+        if absent { report(mut r,"Windows PCM","skip","No sound output device",audio.encode()) }
+        else {
+            win_row(mut r,"Windows PCM",sound,waveout_valid(audio) && waveout_closed(audio),
+                "24,000 silent frames played in ${num(audio,"played_ms")} ms, stopped and reopened",audio)
+        }
+    } else { win_skip(mut r,["Windows PCM"],"Requires the waveout build") }
+
+    if !ready.contains("d3d12") {
+        win_skip(mut r,["D3D12 adapters"],"Requires the d3d12 build")
+        win_skip(mut r,win_device_rows(),"Requires the d3d12 build")
+        return
+    }
+    let listed = win_run(work,"./d3d12.exe",["--list"],0)
+    let cards = win_cards(listed.out)
+    let usable = 0u64
+    for c in cards { if win_usable(c) { usable += 1 } }
+    let system = (output(work,"cmd.exe",["/d","/c","ver"]) ?? "").trim()
+    win_row(mut r,"D3D12 adapters",listed,usable > 0 && !system.is_empty(),"$system · $usable of ${cards.len()} adapters are D3D12 hardware",
+        parse("{\"ok\":${usable > 0},\"system\":${std.json.encode(system)},\"adapters\":${std.json.encode(cards)}}"))
+    if !win_ok(listed) || cards.is_empty() { win_skip(mut r,win_device_rows(),"Requires the list of D3D12 adapters"); return }
+    if usable == 0 { win_skip(mut r,win_device_rows(),"Requires a D3D12 hardware adapter"); return }
+    let watched:Vec<WinNotes> = []
+    for c in cards {
+        if win_usable(c) { if win_adapter(mut r,work,c,ready,signs,absent) is .Some(n) { watched.push(n) } }
+        else { report(mut r,"D3D12 · adapter ${c.index}","skip","${c.name} is ${if c.software { "software" } else { "without Direct3D 12" }}, not measured","null") }
+    }
+    win_debug(mut r,watched)
+    win_default(mut r,work,cards,route)
+}

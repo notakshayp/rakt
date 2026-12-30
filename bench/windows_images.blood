@@ -1,0 +1,408 @@
+namespace rakt.checks
+
+// These limits were set before the first D3D12 picture was taken. Raise one
+// only with a measured reason, and record that reason in the pull request.
+// Color codes run from 0 to 255.
+priv const PICTURE_MEAN:u64 = 3
+priv const PICTURE_CODE:u64 = 24
+priv const PICTURE_PERCENT:u64 = 2
+// A lost window or a moved branch vanishes in the average of a whole picture.
+// Blurring a reference by a quarter pixel moves its worst tile by 7.2 codes.
+// Sliding one by a whole pixel moves the worst tile by at least 20.7.
+priv const PICTURE_TILE:u64 = 40
+priv const TILE_MEAN:u64 = 12
+priv const TILE_PERCENT:u64 = 25
+priv const PICTURE_WIDTH:u64 = 1280
+priv const PICTURE_HEIGHT:u64 = 720
+priv const PICTURE_BYTES:u64 = 4194304
+// The buoy's lamp on tick 390, as left, top, right and bottom. The reply turns
+// it green. Without one it stays red in the same pose.
+priv const LAMP:[u64;4] = [360,350,480,450]
+
+@derive(std.Json)
+priv struct PictureGap {
+    name:str
+    ok:bool = false
+    why:str = ""
+    /// Thousandths of a color code for red, green and blue.
+    mean_milli:Vec<u64> = []
+    /// Pixels where any channel is more than 24 codes away.
+    large:u64 = 0
+    largest:u64 = 0
+    /// The worst channel of any tile, and where that tile starts.
+    tile_milli:u64 = 0
+    tile_x:u64 = 0
+    tile_y:u64 = 0
+    tile_large:u64 = 0
+}
+
+@derive(std.Json)
+priv struct PictureProof {
+    ok:bool = false
+    pictures:Vec<PictureGap> = []
+    /// Summed distance from each lamp to its own reference, then to the other.
+    lamp_on:Vec<u64> = []
+    lamp_off:Vec<u64> = []
+    /// Captures with the same pixels as an earlier one.
+    repeated:u64 = 0
+    /// Captures that equal their reference exactly. Two different GPUs are
+    /// unlikely to do this, so look for copied files when it is not zero.
+    identical:u64 = 0
+}
+
+priv fn signal_names() -> Vec<str> {
+    ["signal-0","signal-390","signal-night-0","signal-night-390","signal-off-390","signal-shore"]
+}
+
+/// An 8-bit RGB picture of the expected size. The shared reader checks every
+/// CRC, the chunk order and the filters, and stops inflating past the last row.
+priv fn rgb_picture(file:[u8],wide:u64,tall:u64) -> Option<rakt.squash.Image> {
+    if file.len() < 57 || file.len() > PICTURE_BYTES || file[24] != 8 || file[25] != 2 ||
+       std.bytes.load_u32_be(file,16).to_u64() != wide || std.bytes.load_u32_be(file,20).to_u64() != tall { return .None }
+    rakt.assets.png_pixels(file,std.num.max(wide,tall))
+}
+priv fn signal_picture(file:[u8]) -> Option<rakt.squash.Image> { rgb_picture(file,PICTURE_WIDTH,PICTURE_HEIGHT) }
+
+priv fn code_gap(a:u8,b:u8) -> u64 { if a > b { (a-b).to_u64() } else { (b-a).to_u64() } }
+
+priv fn picture_gap(name:str,want:rakt.squash.Image,got:rakt.squash.Image) -> PictureGap {
+    let g = PictureGap {name:name.clone()}
+    let w = want.width
+    let h = want.height
+    if w == 0 || h == 0 || w%PICTURE_TILE != 0 || h%PICTURE_TILE != 0 || got.width != w || got.height != h ||
+       want.rgba.len() != w*h*4 || got.rgba.len() != w*h*4 { g.why = "size"; return g }
+    let a = want.rgba.view_of()
+    let b = got.rgba.view_of()
+    let across = w/PICTURE_TILE
+    let count = across*(h/PICTURE_TILE)
+    let sums = Vec.filled<u64>(count*3,0)
+    let far = Vec.filled<u64>(count,0)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y*w+x)*4
+            let t = y/PICTURE_TILE*across+x/PICTURE_TILE
+            let most = 0u64
+            for c in 0u64..3 {
+                let d = code_gap(a[i+c],b[i+c])
+                sums[t*3+c] += d
+                most = std.num.max(most,d)
+            }
+            if most > PICTURE_CODE { far[t] += 1 }
+            g.largest = std.num.max(g.largest,most)
+        }
+    }
+    let area = PICTURE_TILE*PICTURE_TILE
+    let whole:Vec<u64> = [0,0,0]
+    let worst = 0u64
+    for t in 0..count {
+        g.large += far[t]
+        g.tile_large = std.num.max(g.tile_large,far[t])
+        for c in 0u64..3 {
+            whole[c] += sums[t*3+c]
+            if sums[t*3+c] > worst {
+                worst = sums[t*3+c]
+                g.tile_x = t%across*PICTURE_TILE
+                g.tile_y = t/across*PICTURE_TILE
+            }
+        }
+    }
+    g.tile_milli = worst*1000/area
+    // Compare whole sums, so that rounding never decides a result.
+    for c in 0u64..3 {
+        g.mean_milli.push(whole[c]*1000/(w*h))
+        if whole[c] > PICTURE_MEAN*w*h { g.why = "mean" }
+    }
+    if g.why.is_empty() && g.large*100 > PICTURE_PERCENT*w*h { g.why = "large" }
+    if g.why.is_empty() && worst > TILE_MEAN*area { g.why = "tile" }
+    if g.why.is_empty() && g.tile_large*100 > TILE_PERCENT*area { g.why = "tile_large" }
+    g.ok = g.why.is_empty()
+    g
+}
+
+priv fn lamp_gap(a:rakt.squash.Image,b:rakt.squash.Image) -> u64 {
+    let sum = 0u64
+    for y in LAMP[1]..LAMP[3] {
+        for x in LAMP[0]..LAMP[2] {
+            let i = (y*PICTURE_WIDTH+x)*4
+            for c in 0u64..3 { sum += code_gap(a.rgba[i+c],b.rgba[i+c]) }
+        }
+    }
+    sum
+}
+
+/// Compare six decoded captures with their references, both in `signal_names` order.
+priv fn signal_proof(want:Vec<rakt.squash.Image>,got:Vec<rakt.squash.Image>) -> PictureProof {
+    let p = PictureProof {}
+    let names = signal_names()
+    if want.len() != names.len() || got.len() != names.len() { return p }
+    for i in 0..names.len() {
+        if want[i].width != PICTURE_WIDTH || want[i].height != PICTURE_HEIGHT { return p }
+        let g = picture_gap(names[i],want[i],got[i])
+        if g.why == "size" { return p }
+        if g.largest == 0 { p.identical += 1 }
+        p.pictures.push(move g)
+    }
+    p.lamp_on = [lamp_gap(got[1],want[1]),lamp_gap(got[1],want[4])]
+    p.lamp_off = [lamp_gap(got[4],want[4]),lamp_gap(got[4],want[1])]
+    for i in 0..got.len() {
+        let seen = false
+        for j in 0..i { if got[i].rgba == got[j].rgba { seen = true } }
+        if seen { p.repeated += 1 }
+    }
+    let good = p.repeated == 0 && p.lamp_on[0] < p.lamp_on[1] && p.lamp_off[0] < p.lamp_off[1]
+    for g in p.pictures { if !g.ok { good = false } }
+    p.ok = good
+    p
+}
+
+/// Compare the six Last Light pictures in `dir`, drawn by the Windows player
+/// through D3D12, with the Metal references in the exported commit.
+priv fn windows_images(mut r:Run,dir:str) needs { std.sys.Fs,std.sys.Stdio } {
+    let title = "Last Light D3D12 pictures"
+    let want:Vec<rakt.squash.Image> = []
+    let got:Vec<rakt.squash.Image> = []
+    for name in signal_names() {
+        for captured in [false,true] {
+            let from = if captured { dir.clone() } else { "${r.src}/docs/evidence" }
+            let kind = if captured { "capture" } else { "reference" }
+            let file = std.sys.Fs.read_regular_bounded_nofollow("$from/$name.png",PICTURE_BYTES) ?? {
+                report(mut r,title,"fail","Missing or oversized $kind $name.png","null")
+                return
+            }
+            let image = signal_picture(file.view_of()) ?? {
+                report(mut r,title,"fail","The $kind $name.png is not a sound 1280 by 720 RGB picture","null")
+                return
+            }
+            if captured { got.push(move image) } else { want.push(move image) }
+        }
+    }
+    let p = signal_proof(want,got)
+    let bad = ""
+    let mean = 0u64
+    let large = 0u64
+    let tile = 0u64
+    for g in p.pictures {
+        if !g.ok { bad.push("${if bad.is_empty() { "" } else { ", " }}${g.name} (${g.why})") }
+        for m in g.mean_milli { mean = std.num.max(mean,m) }
+        large = std.num.max(large,g.large)
+        tile = std.num.max(tile,g.tile_milli)
+    }
+    let area = PICTURE_WIDTH*PICTURE_HEIGHT
+    let seen = "worst mean $mean and worst tile $tile thousandths of a color code, at most ${large*1000000/area} pixels per million past 24 codes, ${p.identical} identical to the reference"
+    let note = if p.ok { "Six pictures match. $seen" }
+        else if !bad.is_empty() { "Too far from the reference: $bad. $seen" }
+        else if p.repeated > 0 { "${p.repeated} captures repeat another picture" }
+        else { "The lamp on tick 390 is closer to the opposite signal" }
+    report(mut r,title,if p.ok { "pass" } else { "fail" },note,std.json.encode(p))
+}
+
+priv fn plain_picture(w:u64,h:u64,v:u8) -> rakt.squash.Image { .{width:w,height:h,rgba:Vec.filled<u8>(w*h*4,v)} }
+
+/// Brighten one channel of the first `n` pixels of a tile-wide column.
+priv fn nudge(mut p:rakt.squash.Image,n:u64,channel:u64,by:u64) {
+    for k in 0..n {
+        let i = (k/PICTURE_TILE*p.width+k%PICTURE_TILE)*4+channel
+        p.rgba[i] = (p.rgba[i].to_u64()+by).to_u8()
+    }
+}
+
+test "picture limits include their edge and refuse one step more" {
+    let want = plain_picture(400,400,100)
+    let same = picture_gap("same",want,want)
+    assert same.ok && same.largest == 0 && same.large == 0 && same.tile_milli == 0 && same.mean_milli == [0u64,0,0]
+    // Every channel has its own mean. Three codes everywhere is the last pass.
+    for c in 0u64..3 {
+        let got = plain_picture(400,400,100)
+        for i in 0u64..160000 { got.rgba[i*4+c] = 103 }
+        assert picture_gap("edge",want,got).ok
+        got.rgba[c] = 104
+        let past = picture_gap("past",want,got)
+        assert !past.ok && past.why == "mean" && past.largest == 4
+    }
+    // Two percent of 160,000 pixels, spread so that no tile is at fault.
+    let got = plain_picture(400,400,100)
+    for i in 0u64..3200 { got.rgba[i*50*4+i%3] = 125 }
+    let edge = picture_gap("edge",want,got)
+    assert edge.ok && edge.large == 3200 && edge.largest == 25
+    got.rgba[4] = 125
+    assert picture_gap("past",want,got).why == "large"
+    // 24 codes is still close.
+    got.rgba[4] = 124
+    assert picture_gap("close",want,got).ok
+}
+
+test "one damaged tile fails although the whole picture barely moves" {
+    let want = plain_picture(400,400,100)
+    // 24 codes on 800 of 1,600 pixels is a tile mean of exactly 12.
+    let got = plain_picture(400,400,100)
+    nudge(mut got,800,1,24)
+    let edge = picture_gap("edge",want,got)
+    assert edge.ok && edge.tile_milli == 12000 && edge.mean_milli == [0u64,120,0]
+    nudge(mut got,1,1,1)
+    assert picture_gap("past",want,got).why == "tile"
+    let spots = plain_picture(400,400,100)
+    nudge(mut spots,400,2,25)
+    assert picture_gap("edge",want,spots).ok
+    spots.rgba[(10*400)*4] = 125
+    let past = picture_gap("past",want,spots)
+    assert past.why == "tile_large" && past.tile_large == 401
+    // The last tile counts like the first, and the report says where it is.
+    let corner = plain_picture(400,400,100)
+    for y in 380u64..400 { for x in 360u64..400 { corner.rgba[(y*400+x)*4] = 200 } }
+    let far = picture_gap("corner",want,corner)
+    assert far.why == "tile" && far.tile_x == 360 && far.tile_y == 360
+    assert picture_gap("size",want,plain_picture(400,360,100)).why == "size"
+    assert picture_gap("size",plain_picture(410,400,1),plain_picture(410,400,1)).why == "size"
+}
+
+test "only a sound RGB picture of the right size is read" {
+    let scans = Vec.filled<u8>(720*3841,0)
+    let good = rakt.pixels.png_rgb(1280,720,scans.view_of()).view_of().to_vec()
+    let p = signal_picture(good.view_of()) ?? { assert false; return }
+    assert p.width == 1280 && p.height == 720 && p.rgba.len() == 3686400
+    // A flipped data byte breaks its CRC. A cut file and trailing bytes are refused too.
+    let torn = good.clone()
+    torn[60] = (torn[60].to_u64()^1).to_u8()
+    assert signal_picture(torn.view_of()) is .None
+    assert signal_picture(good.view_of()[0..good.len()-1]) is .None && signal_picture([]) is .None
+    let longer = good.clone(); longer.push(0)
+    assert signal_picture(longer.view_of()) is .None
+    // Rows past the declared height must not be inflated, and missing ones must not be guessed.
+    scans.push(0)
+    assert signal_picture(rakt.pixels.png_rgb(1280,720,scans.view_of()).view_of()) is .None
+    assert signal_picture(rakt.pixels.png_rgb(1280,720,scans.view_of()[0..719*3841]).view_of()) is .None
+    assert signal_picture(rakt.pixels.png_rgb(720,1280,Vec.filled<u8>(1280*2161,0).view_of()).view_of()) is .None
+    assert signal_picture(rakt.pixels.png_gray(1280,720,8,Vec.filled<u8>(720*1281,0).view_of()).view_of()) is .None
+    assert signal_picture(rakt.pixels.png_rgb(1240,720,Vec.filled<u8>(720*3721,0).view_of()).view_of()) is .None
+    // A comment chunk before the end is legal, so only the byte limit refuses the longer file.
+    for spare in [0u64,1] {
+        let note = PICTURE_BYTES+spare-good.len()-12
+        let file = std.bytes.Bytes.new()
+        file.push_bytes(good.view_of()[0..good.len()-12])
+        file.push_u32_be(note.to_u32())
+        let start = file.len()
+        file.push_bytes(b"tEXt")
+        file.push_bytes(Vec.filled<u8>(note,65).view_of())
+        let sum = std.hash.crc32(file.view_of()[start..])
+        file.push_u32_be(sum)
+        file.push_bytes(good.view_of()[good.len()-12..])
+        assert file.len() == PICTURE_BYTES+spare && (signal_picture(file.view_of()) is .Some(_)) == (spare == 0)
+    }
+}
+
+test "close lamps are told apart even when every picture is within its limits" {
+    let want:Vec<rakt.squash.Image> = []
+    let got:Vec<rakt.squash.Image> = []
+    for i in 0u64..6 {
+        for captured in [false,true] {
+            let codes = [100u8,120,140,160,120,102]
+            let p = plain_picture(PICTURE_WIDTH,PICTURE_HEIGHT,codes[i])
+            // The off lamp is ten codes brighter. The captures swap the two.
+            if (i == 4 && !captured) || (i == 1 && captured) {
+                for y in LAMP[1]..LAMP[3] { for x in LAMP[0]..LAMP[2] { for c in 0u64..3 { p.rgba[(y*PICTURE_WIDTH+x)*4+c] = 130 } } }
+            }
+            if captured { got.push(move p) } else { want.push(move p) }
+        }
+    }
+    let p = signal_proof(want,got)
+    for g in p.pictures { assert g.ok }
+    assert !p.ok && p.repeated == 0 && p.lamp_on == [360000u64,0] && p.lamp_off == [360000u64,0]
+    // One wrong lamp is enough. So is a lamp halfway between the two.
+    let on = got[1].rgba.clone()
+    got[1].rgba = got[4].rgba.clone()
+    got[1].rgba[0] = 121
+    let off = signal_proof(want,got)
+    assert !off.ok && off.repeated == 0 && off.lamp_on[0] == 0
+    got[4].rgba = on.clone()
+    assert signal_proof(want,got).ok
+    for y in LAMP[1]..LAMP[3] { for x in LAMP[0]..LAMP[2] { for c in 0u64..3 { got[1].rgba[(y*PICTURE_WIDTH+x)*4+c] = 125 } } }
+    let middle = signal_proof(want,got)
+    assert !middle.ok && middle.lamp_on[0] == middle.lamp_on[1]
+    // Two captures with the same pixels fail even when both are near enough.
+    got[1].rgba = want[1].rgba.clone()
+    assert signal_proof(want,got).ok
+    got[5].rgba = got[0].rgba.clone()
+    let twice = signal_proof(want,got)
+    assert !twice.ok && twice.repeated == 1 && twice.pictures[5].ok
+}
+
+test "Last Light references match themselves and refuse a swapped signal" {
+    provide { std.sys.SystemFs,std.sys.SystemStdio,std.sys.Clock.Live } {
+        let refs = "docs/evidence"
+        let want:Vec<rakt.squash.Image> = []
+        let got:Vec<rakt.squash.Image> = []
+        for name in signal_names() {
+            let file = std.sys.Fs.read_regular_bounded_nofollow("$refs/$name.png",PICTURE_BYTES) ?? { assert false; return }
+            let image = signal_picture(file.view_of()) ?? { assert false; return }
+            got.push(.{width:image.width,height:image.height,rgba:image.rgba.clone()})
+            want.push(move image)
+        }
+        let same = signal_proof(want,got)
+        assert same.ok && same.identical == 6 && same.repeated == 0 && same.pictures.len() == 6
+        assert same.lamp_on[0] == 0 && same.lamp_off[0] == 0 && same.lamp_on[1] > 1000000 && same.lamp_on[1] == same.lamp_off[1]
+
+        // The same pose with the opposite signal.
+        let on = got[1].rgba.clone()
+        got[1].rgba = got[4].rgba.clone()
+        let twice = signal_proof(want,got)
+        assert !twice.ok && twice.repeated == 1 && !twice.pictures[1].ok && twice.pictures[4].ok
+        assert twice.lamp_on[0] > twice.lamp_on[1] && twice.lamp_off[0] == 0
+        got[4].rgba = on.clone()
+        let swapped = signal_proof(want,got)
+        assert !swapped.ok && swapped.repeated == 0 && swapped.identical == 4
+        assert !swapped.pictures[1].ok && !swapped.pictures[4].ok
+        assert swapped.lamp_on[0] > swapped.lamp_on[1] && swapped.lamp_off[0] > swapped.lamp_off[1]
+
+        // The lamp alone is about one percent of the picture. Only its tiles can catch it.
+        got[4].rgba = want[4].rgba.clone()
+        got[1].rgba = on.clone()
+        for y in LAMP[1]..LAMP[3] { for x in LAMP[0]..LAMP[2] { for c in 0u64..3 {
+            let i = (y*PICTURE_WIDTH+x)*4+c
+            got[1].rgba[i] = want[4].rgba[i]
+        } } }
+        let red = signal_proof(want,got)
+        assert !red.ok && red.pictures[1].why == "tile" && red.lamp_on[1] == 0
+
+        // Sliding the calmest picture by one pixel passes both whole-picture limits.
+        got[1].rgba = on.clone()
+        for y in 0..PICTURE_HEIGHT { for x in 0..PICTURE_WIDTH-1 { for c in 0u64..3 {
+            let i = (y*PICTURE_WIDTH+x)*4+c
+            got[2].rgba[i] = want[2].rgba[i+4]
+        } } }
+        let slid = signal_proof(want,got)
+        assert !slid.ok && slid.pictures[2].why == "tile" && slid.pictures[2].mean_milli[0] < 3000
+        assert slid.pictures[2].large*50 < PICTURE_WIDTH*PICTURE_HEIGHT
+
+        got[2].rgba = want[2].rgba.clone()
+        assert signal_proof(want,got).ok
+        let _ = got.pop() ?? { assert false; return }
+        assert !signal_proof(want,got).ok
+    }
+}
+
+test "the Windows picture row passes the references and fails missing or swapped files" {
+    provide { std.sys.SystemFs,std.sys.SystemStdio,std.sys.Clock.Live } {
+        let r = Run {dir:"out",src:".",revision:"",platform:"",compiler:"",metal:false,desktop:false}
+        windows_images(mut r,"docs/evidence")
+        assert r.passed == 1 && r.failed == 0
+        let row = parse(r.records)
+        assert yes(obj(row,"data"),"ok") && num(obj(row,"data"),"identical") == 6 && obj(obj(row,"data"),"pictures").len() == 6
+        let dir = "out/windows-images-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir) ?? { assert false; return }
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        for name in signal_names() {
+            let from = if name == "signal-390" { "signal-off-390" } else if name == "signal-off-390" { "signal-390" } else { name.clone() }
+            let file = std.sys.Fs.read_regular_bounded_nofollow("docs/evidence/$from.png",PICTURE_BYTES) ?? { assert false; return }
+            std.sys.Fs.write_atomic("$dir/$name.png",file.view_of()) ?? { assert false; return }
+        }
+        windows_images(mut r,dir)
+        assert r.passed == 1 && r.failed == 1 && r.rows.contains("signal-390 (") && r.rows.contains("signal-off-390 (")
+        std.sys.Fs.write_atomic("$dir/signal-0.png",b"not a picture") ?? { assert false; return }
+        windows_images(mut r,dir)
+        assert r.failed == 2 && r.rows.contains("The capture signal-0.png is not a sound")
+        std.sys.Fs.remove("$dir/signal-0.png") ?? { assert false; return }
+        windows_images(mut r,dir)
+        assert r.failed == 3 && r.rows.contains("Missing or oversized capture signal-0.png")
+        assert r.passed == 1
+    }
+}
