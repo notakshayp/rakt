@@ -79,6 +79,25 @@ For the before run, export the SDK from [a33f10b](https://github.com/notakshayp/
 
 The diagnostic checks available motion for aligned samples with stable control history. Different vectors can still point to the same prior surface at the expected depth. Unavailable vectors keep their separate validity state. This offline CPU replay injects one motion value and leaves all presentation intervals null.
 
+### Catch a wrong previous depth
+
+In an exported SDK, run the [Prism regression](../examples/consumer/prism/previous_depth.blood) with Blood 0.0.19.
+
+```sh
+blood test --engine native -k 'rendered fence previous depth reaches the stable surface comparator' --show-output
+```
+
+The test draws the fence at tick 24 and draws the control and candidate independently at tick 25. At pixel 1334 it changes only the candidate's expected previous depth from the panel's 4 m to the wall's 12 m. Both X/Y motion components and the current color, surface and depth are identical.
+
+For the before run, export [fe1d4c8](https://github.com/notakshayp/rakt/commit/fe1d4c834c3f2e61d82dfdda8924eaa20a966c35) and copy the new `prism/previous_depth.blood` into that SDK. The native check on Linux x86-64 used a scoped SDK containing the test, Prism's original fence renderer and the engine declarations used by the comparison.
+
+| Revision | Stable samples | Motion faults | Native test |
+| --- | ---: | ---: | --- |
+| Before | 2,424 | 0 | Exit 1, `0 != 1` |
+| With the previous-depth check | 2,424 | 1 at pixel 1334 | Exit 0 |
+
+The clean pair still reports zero faults. The modified sample reports no current coverage, depth or light faults and fails the motion check because the previous image cannot satisfy its depth estimate. This test uses offline CPU frames and supplies no display timings.
+
 ## Measure CPU window inspection
 
 Export the standalone SDK as above and run with Blood 0.0.19.
