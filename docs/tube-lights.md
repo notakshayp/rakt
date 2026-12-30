@@ -42,7 +42,7 @@ The **Tube lights** row in the [shared suite](benchmarks.md) runs the example. I
 blood run tubecheck.main --release
 ```
 
-Each check also runs a wrong answer, which has to miss.
+The last column is a wrong answer from the same run, which has to miss. The places beside the surface and the wrong inputs have none.
 
 | Claim | Target | Result | Wrong answer |
 | --- | ---: | ---: | --- |
@@ -64,7 +64,7 @@ Each check also runs a wrong answer, which has to miss.
 
 The finished pictures are read back from their files. The first two parts must have exactly the colors that the point and the tube give. The third differs from the second by at most 0.04 of 255 steps on average, and the first by 4 or more.
 
-What is left against samples is noise in the samples. `sampled` doubles them, up to 524,288 for a pixel. On the wall close beside the tube that is still too coarse. For those 221 of 68,096 pixels the example adds up the round side itself, with most steps close to the place.
+What is left against samples is noise in the samples. The example doubles them, up to 524,288 for a pixel. On the wall close beside the tube that is still too coarse. For those 221 of the 68,074 pixels compared it adds up the round side itself, with most steps close to the place. The other 22 show the tube where it enters the wall. The place behind it lies inside the tube, so there is no light to compare.
 
 | Time to light one place | 1 light | 32 lights | 256 lights |
 | --- | ---: | ---: | ---: |
@@ -80,5 +80,6 @@ About 70% of the tubes were far enough to count as points. Times are from one co
 - `incoming` and `swift` shine through things. Shadows of a tube are open, see [#251](https://github.com/notakshayp/rakt/issues/251).
 - The ends are flat and dark, and the side is equally bright all over. Round or glowing ends are not covered.
 - No shiny reflection, light profiles or units such as lumen.
+- A point is a poor stand-in close to the axis, where there is little light. At 5 degrees from it `swift` starts up to 12% too bright, and closer to it more. For 1.2 m by 26 mm it is 2%. Straight beyond an end it still gives a little light where only the dark end shows. Use `incoming` there.
 - Light fades towards the reach from the middle, so a long tube with a short reach is dim near its ends.
 - The Metal and Vulkan renderers do not use this. Nothing was measured on a Mac.
