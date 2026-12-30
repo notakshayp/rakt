@@ -1,0 +1,399 @@
+namespace rakt.checks
+
+/// Stage a Gate fixture, then either leave, damage or publish the pending file.
+pub fn stage_gate_crash_probe() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } {
+    provide { std.sys.SystemEnv,std.sys.SystemFs,std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() < 2 || args.len() > 3 { return 2 }
+        let mode = if args.len() == 3 { args[2] } else { "" }
+        if mode != "" && mode != "--refuse-publish" && mode != "--publish" &&
+            mode != "--publish-after-input" { return 2 }
+        let .Some(t) = rakt.courtyard.gate_window_demo() else { return 3 }
+        t.inputs.push(.{})
+        t.expected.tick += 1
+        let .Ok(ticket) = rakt.host.stage_gate_crash(args[0],t) else { return 3 }
+        if mode == "--refuse-publish" {
+            std.sys.Fs.write_atomic("${args[0]}/slot-1.pending",r#"{"crc32":"#) ?? return 3
+            if !(rakt.saves.publish(mut ticket) is .Err("pending")) { return 3 }
+            std.sys.Stdio.write_out("{\"published\":false,\"error\":\"pending\"}\n") ?? return 3
+            return 0
+        }
+        std.sys.Fs.write_atomic(args[1],std.json.encode(t)) ?? return 3
+        if mode == "--publish" || mode == "--publish-after-input" {
+            let staged_path = "${args[0]}/slot-1.pending"
+            let staged = std.sys.Fs.stat(staged_path) ?? return 3
+            if mode == "--publish-after-input" {
+                std.sys.Stdio.eprintln("staged")
+                let input = std.bytes.Bytes.new()
+                let count = std.sys.Stdio.read_in_max(mut input,1) ?? return 3
+                if count != 1 { return 3 }
+            }
+            match rakt.saves.publish(mut ticket) {
+                .Ok(receipt) => {
+                    let published = std.sys.Fs.stat("${args[0]}/slot-1-${receipt.generation%2}.json") ?? return 3
+                    let same = staged.file_id() == published.file_id()
+                    std.sys.Stdio.write_out("{\"ok\":true,\"generation\":${receipt.generation},\"tick\":${t.expected.tick},\"same_file\":$same}\n") ?? return 3
+                    return 0
+                }
+                .Err(reason) => {
+                    std.sys.Stdio.write_out("{\"ok\":false,\"error\":${std.json.encode(reason)}}\n") ?? return 3
+                    return 3
+                }
+            }
+        }
+        std.sys.Stdio.write_out("{\"staged\":true,\"tick\":${t.expected.tick}}\n") ?? return 3
+        0
+    }
+}
+
+priv fn crash_recovery_matches(row:std.json.Value,generation:u64,tick:u64,reason:Option<str>) -> bool {
+    yes(row,"ok") && num(row,"generation") == generation &&
+        obj(row,"recovery").encode() == std.json.encode(reason) &&
+        num(row,"verified_inputs") == tick-3481 && num(row,"checkpoint_tick") == 3481 &&
+        num(obj(row,"state"),"tick") == tick && num(obj(row,"state"),"x") == 110 &&
+        num(obj(row,"state"),"opened_at") == 3530
+}
+
+priv fn gate_crash_store_check(mut r:Run,root:str) needs { std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    let name = "Gate crash recovery"
+    let dir = "out/gate-crash-store"
+    let file = "out/gate-crash-window.json"
+    let next = "out/gate-crash-next.json"
+    let newest_path = "$root/$dir/slot-1-0.json"
+    if !build(root,"rakt.checks.stage_gate_crash_probe","out/gate-crash-stage") {
+        report(mut r,name,"fail","Could not build the staged writer","null")
+        return
+    }
+    let first = parse(output(root,"./rakt",["crash-window","checkpoint",file,dir.clone()]) ?? "")
+    let leftover = try { std.sys.Fs.copy_file("$root/$dir/slot-1-1.json","$root/$dir/slot-1.pending")? > 0 }
+        catch { std.sys.IoError { .. } => false }
+    let committed = parse(output(root,"./rakt",["crash-window","recover",dir.clone()]) ?? "")
+    let staged = parse(output(root,"./out/gate-crash-stage",[dir.clone(),next.clone()]) ?? "")
+    let kept = parse(output(root,"./rakt",["crash-window","recover",dir.clone()]) ?? "")
+    let refused = parse(output(root,"./out/gate-crash-stage",[dir.clone(),next.clone(),"--refuse-publish"]) ?? "")
+    let after_refusal = parse(output(root,"./rakt",["crash-window","recover",dir.clone()]) ?? "")
+    let second = parse(output(root,"./out/gate-crash-stage",[dir.clone(),next.clone(),"--publish"]) ?? "")
+    let latest = parse(output(root,"./rakt",["crash-window","recover",dir.clone()]) ?? "")
+    let intact = std.sys.Fs.read_text(newest_path) ?? ""
+    let damaged = try { std.sys.Fs.write_atomic(newest_path,r#"{"crc32":"#)?; true }
+        catch { std.sys.IoError { .. } => false }
+    let recovered = parse(output(root,"./rakt",["crash-window","recover",dir.clone()]) ?? "")
+    if intact.is_empty() || intact.len() > 1048576 {
+        report(mut r,name,"fail","The second committed file is missing or invalid","null")
+        return
+    }
+    let excess = " ".repeat(1048577-intact.len())
+    let oversized = try { std.sys.Fs.write_atomic(newest_path,"$intact$excess")?; true }
+        catch { std.sys.IoError { .. } => false }
+    let after_oversize = parse(output(root,"./rakt",["crash-window","recover",dir.clone()]) ?? "")
+    let replacement = parse(output(root,"./rakt",["crash-window","checkpoint",next,dir.clone()]) ?? "")
+    let after_replacement = parse(output(root,"./rakt",["crash-window","recover",dir.clone()]) ?? "")
+    let obstructed = try {
+        std.sys.Fs.remove(newest_path)?
+        std.sys.Fs.make_dir_all(newest_path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let refusal = parse(expect(root,"./rakt",["crash-window","recover",dir],1) ?? "")
+    let valid = yes(first,"ok") && num(first,"generation") == 1 && num(first,"tick") == 3601 &&
+        leftover && crash_recovery_matches(committed,1,3601,.None) &&
+        yes(staged,"staged") && num(staged,"tick") == 3602 &&
+        yes(second,"ok") && num(second,"generation") == 2 && num(second,"tick") == 3602 &&
+        yes(second,"same_file") &&
+        crash_recovery_matches(kept,1,3601,.Some("interrupted")) &&
+        obj(refused,"published").as_bool() == .Some(false) && obj(refused,"error").as_str() == .Some("pending") &&
+        crash_recovery_matches(after_refusal,1,3601,.Some("interrupted")) &&
+        crash_recovery_matches(latest,2,3602,.None) && damaged &&
+        crash_recovery_matches(recovered,1,3601,.Some("envelope")) &&
+        oversized && crash_recovery_matches(after_oversize,1,3601,.Some("size")) &&
+        yes(replacement,"ok") && num(replacement,"generation") == 2 &&
+        crash_recovery_matches(after_replacement,2,3602,.None) &&
+        obstructed && obj(refusal,"ok").as_bool() == .Some(false) && obj(refusal,"error").as_str() == .Some("read")
+    let data = parse("{\"ok\":${std.json.encode(valid)},\"after_commit_leftover\":${committed.encode()},\"after_stage\":${kept.encode()},\"refusal\":${refused.encode()},\"after_refusal\":${after_refusal.encode()},\"publication\":${second.encode()},\"after_publish\":${latest.encode()},\"after_damage\":${recovered.encode()},\"after_oversize\":${after_oversize.encode()},\"after_replacement\":${after_replacement.encode()},\"unreadable_slot\":${refusal.encode()}}")
+    metric(mut r,name,valid,"Replay staged or refused writes · publish 3602 · recover 3601 after truncation or oversize · republish 3602 · refuse directory slot",data)
+}
+
+priv fn same_goal_timeout(a:std.json.Value,b:std.json.Value) -> bool {
+    if obj(a,"ok").as_bool() != .Some(false) || obj(a,"error").as_str() != .Some("goal_timeout") {
+        return false
+    }
+    for key in ["ok","error","expected","observed","tick","state","next"] {
+        if obj(a,key).encode() != obj(b,key).encode() { return false }
+    }
+    true
+}
+
+priv fn disconnected_gate_capture(root:str) -> std.json.Value needs { std.sys.Process,std.sys.Stdio } {
+    let folder = "out/broken-gate-timeout"
+    let normal = parse(expect(root,"./rakt",["scenario","run","broken"],1) ?? "")
+    let saved = parse(expect(root,"./rakt",["scenario","run","broken","--crash-store",folder.clone()],1) ?? "")
+    let replay = parse(output(root,"./rakt",["crash-window","recover",folder]) ?? "")
+    let state = obj(replay,"state")
+    let capture = obj(saved,"crash_capture")
+    let valid = same_goal_timeout(normal,saved) && obj(saved,"observed").as_str() == .Some("closed") &&
+        num(saved,"tick") == 40 && yes(capture,"ok") && num(capture,"generation") == 1 &&
+        yes(replay,"ok") && num(replay,"generation") == 1 && obj(replay,"checkpoint_tick").as_u64() == .Some(0) &&
+        num(replay,"verified_inputs") == 40 && num(state,"tick") == 40 && obj(state,"x").as_i64() == .Some(108) &&
+        obj(state,"opened_at").as_u64() == .Some(0)
+    parse("{\"ok\":${std.json.encode(valid)},\"failure\":${saved.encode()},\"replay\":${replay.encode()}}")
+}
+
+priv fn gate_timeout_capture_check(mut r:Run,root:str) needs { std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    let name = "Gate timeout capture"
+    let dir = "$root/out/gate-timeout"
+    let fixture = "$dir/fixtures/gate.json"
+    let ready = try {
+        std.sys.Fs.make_dir_all("$dir/fixtures")?
+        std.sys.Fs.write_atomic(fixture,r#"{"scene":"gate","seed":7,"goal":"open","steps":[{"ticks":140,"input":{}}]}"#)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ready { report(mut r,name,"fail","Could not create the Gate timeout fixture","null"); return }
+    let normal = parse(expect(dir,"../../rakt",["scenario","run","gate"],1) ?? "")
+    let saved = parse(expect(dir,"../../rakt",["scenario","run","gate","--crash-store","saved"],1) ?? "")
+    let replay = parse(output(dir,"../../rakt",["crash-window","recover","saved"]) ?? "")
+    let refused = parse(expect(dir,"../../rakt",["scenario","run","gate","--crash-store","fixtures/gate.json"],1) ?? "")
+    let ordinary_success = output(root,"./rakt",["scenario","run","gate","--record"]) ?? ""
+    let ordinary_tape = std.sys.Fs.read_text("$root/out/gate.rkt") ?? ""
+    let opted_success = output(root,"./rakt",["scenario","run","gate","--record","--crash-store","out/gate-timeout-success"]) ?? ""
+    let opted_tape = std.sys.Fs.read_text("$root/out/gate.rkt") ?? ""
+    let success = parse(opted_success)
+    let unchanged = obj(normal,"crash_capture").is_null() && yes(success,"ok") &&
+        obj(success,"crash_capture").is_null() &&
+        !(std.sys.Fs.exists("$root/out/gate-timeout-success") ?? true) &&
+        ordinary_success == opted_success && !ordinary_tape.is_empty() && ordinary_tape == opted_tape
+    let obstructed = try {
+        std.sys.Fs.write_atomic("$dir/out","blocked tape directory")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !obstructed { report(mut r,name,"fail","Could not obstruct the ordinary tape destination","null"); return }
+    let tape_refusal = parse(expect(dir,"../../rakt",["scenario","run","gate","--record","--crash-store","recorded"],3) ?? "")
+    let tape_refusal_replay = parse(output(dir,"../../rakt",["crash-window","recover","recorded"]) ?? "")
+    let record_refusal = same_goal_timeout(normal,tape_refusal) &&
+        obj(tape_refusal,"record_error").as_str() == .Some("write_failed") &&
+        obj(tape_refusal,"crash_capture").encode() == obj(saved,"crash_capture").encode() &&
+        tape_refusal_replay.encode() == replay.encode()
+    let small_fixture = try {
+        std.sys.Fs.write_atomic(fixture,r#"{"scene":"gate","seed":7,"goal":"open","steps":[{"ticks":29,"input":{}}]}"#)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !small_fixture { report(mut r,name,"fail","Could not create the short Gate timeout fixture","null"); return }
+    let small = parse(expect(dir,"../../rakt",["scenario","run","gate","--crash-store","short"],1) ?? "")
+    let short_replay = parse(output(dir,"../../rakt",["crash-window","recover","short"]) ?? "")
+    let short_state = obj(short_replay,"state")
+    let short_ok = obj(small,"error").as_str() == .Some("goal_timeout") && num(small,"tick") == 29 &&
+        yes(obj(small,"crash_capture"),"ok") && yes(short_replay,"ok") &&
+        obj(short_replay,"checkpoint_tick").as_u64() == .Some(0) && num(short_replay,"verified_inputs") == 29 &&
+        num(short_state,"tick") == 29 && obj(short_state,"x").as_i64() == .Some(32) &&
+        obj(short_state,"opened_at").as_u64() == .Some(0)
+    let winning_fixture = std.sys.Fs.read_text("$root/fixtures/gate.json") ?? ""
+    let winning_ready = try { std.sys.Fs.write_atomic(fixture,winning_fixture)?; true }
+        catch { std.sys.IoError { .. } => false }
+    let failed_recording = parse(expect(dir,"../../rakt",["scenario","run","gate","--record","--crash-store","won"],3) ?? "")
+    let won_without_tape = winning_ready && obj(failed_recording,"ok").as_bool() == .Some(false) &&
+        obj(failed_recording,"error").as_str() == .Some("record_write_failed") &&
+        obj(failed_recording,"crash_capture").is_null() && !(std.sys.Fs.exists("$dir/won") ?? true)
+    let malformed = try {
+        std.sys.Fs.write_atomic(fixture,r#"{"scene":"gate","#)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let refused_fixture = malformed && expect(dir,"../../rakt",["scenario","run","gate","--crash-store","malformed"],2) is .Some(_) &&
+        !(std.sys.Fs.exists("$dir/malformed") ?? true)
+    let blocked = obj(refused,"crash_capture")
+    let capture = obj(saved,"crash_capture")
+    let state = obj(replay,"state")
+    let disconnected = disconnected_gate_capture(root)
+    let valid = same_goal_timeout(normal,saved) && same_goal_timeout(normal,refused) &&
+        num(saved,"tick") == 140 && yes(capture,"ok") && num(capture,"generation") == 1 &&
+        obj(blocked,"ok").as_bool() == .Some(false) && !rakt.host.string(blocked,"error").is_empty() &&
+        yes(replay,"ok") && num(replay,"generation") == 1 &&
+        num(replay,"checkpoint_tick") == 20 && num(replay,"verified_inputs") == 120 &&
+        num(state,"tick") == 140 && obj(state,"x").as_i64() == .Some(32) &&
+        obj(state,"opened_at").as_u64() == .Some(0) && unchanged && short_ok && refused_fixture &&
+        record_refusal && won_without_tape && (std.sys.Fs.read_text("$dir/out") ?? "") == "blocked tape directory" &&
+        yes(disconnected,"ok")
+    let data = parse("{\"ok\":${std.json.encode(valid)},\"failure\":${saved.encode()},\"replay\":${replay.encode()},\"short_replay\":${short_replay.encode()},\"recorded_success_matches\":${std.json.encode(unchanged)},\"storage_refusal\":${blocked.encode()},\"tape_refusal\":${tape_refusal.encode()},\"tape_refusal_replay\":${tape_refusal_replay.encode()},\"won_without_tape\":${failed_recording.encode()},\"disconnected\":${disconnected.encode()}}")
+    metric(mut r,name,valid,"Replay 120 inputs through tick 140 after a goal timeout and replay 40 disconnected Gate inputs",data)
+}
+
+/// Standalone trap fixture. The worker has no filesystem service and keeps
+/// its only output to the Gate receipt pipe.
+priv fn trap_after_gate_route(args:Vec<str>,signal:i32,stall:bool,normal_exit:u8) -> u8 needs { std.sys.Stdio,std.sys.Process,std.sys.Clock } {
+    if !rakt.host.start_gate_receipts() { return 3 }
+    let gate = rakt.courtyard.Scene {}
+    for tick in 1u64..142 {
+        let keys = rakt.core.Input {right:tick <= 40,left:tick > 40 && tick <= 60}
+        if tick == 141 {
+            if gate.player.x != 72 || gate.opened_at != 30 { return 3 }
+            if stall { std.sys.Clock.sleep(.{ns:30000000000}); return 3 }
+            if signal != 0 {
+                std.sys.Process.kill(std.sys.Process.pid().to_u64(),signal) ?? return 3
+                return 3
+            }
+            if normal_exit != 0 { return normal_exit }
+            let marker:Vec<u8> = [0]
+            return marker[args.len()]
+        }
+        rakt.courtyard.step(mut gate,keys,tick)
+        if !rakt.host.send_gate_receipt(keys) { return 3 }
+    }
+    0
+}
+
+priv fn gate_probe_bus_signal() -> u8 {
+    if std.os.target() is .MacOs { 10 } else { 7 }
+}
+
+// A worker that fails early can also produce supervisor exit 3. Check the
+// actual wait status and the complete route before interpreting either case.
+priv fn gate_illegal_probe_matches(out:std.sys.BytesOutput,expected:std.sys.Exit) -> bool {
+    if out.timed_out || out.truncated || out.spawn is .Some(_) || out.status != expected { return false }
+    let receipts = std.bytes.of_str("rakt-gate-1\n${"1".repeat(40)}${"2".repeat(20)}${"0".repeat(80)}")
+    out.stdout.view_of() == receipts.view_of()
+}
+
+test "Gate SIGILL control rejects a short route and an ordinary worker error" {
+    let out = std.sys.BytesOutput {status:.Code(132),stdout:std.bytes.of_str("rakt-gate-1\n")}
+    for tick in 1u64..141 {
+        let mask = if tick <= 40 { 1u64 } else if tick <= 60 { 2 } else { 0 }
+        out.stdout.push("012".byte(mask))
+    }
+    assert gate_illegal_probe_matches(out,.Code(132))
+    assert !gate_illegal_probe_matches(out,.Signal(4))
+    out.status = .Code(3)
+    assert !gate_illegal_probe_matches(out,.Code(132))
+    out.status = .Signal(4)
+    assert gate_illegal_probe_matches(out,.Signal(4))
+    assert out.stdout.pop()? == "0".byte(0)
+    assert !gate_illegal_probe_matches(out,.Signal(4))
+    out.stdout.push("1".byte(0))
+    assert !gate_illegal_probe_matches(out,.Signal(4))
+}
+
+pub fn gate_trap_probe() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock } {
+    provide { std.sys.SystemEnv,std.sys.SystemFs,std.sys.SystemStdio,std.sys.SystemProcess,std.sys.Clock.Live } {
+        let args = std.os.args()
+        let mode = args.get(1) ?? ""
+        let fatal = mode == "--abort" || mode == "--fpe" || mode == "--segv" || mode == "--bus" || mode == "--illegal"
+        let normal_exit:u8 = if mode == "--exit-136" { 136 } else if mode == "--exit-bus" { 128+gate_probe_bus_signal() }
+            else if mode == "--exit-illegal" { 132 } else { 0 }
+        if args.is_empty() || args.len() > 2 || (args.len() == 2 && !fatal && normal_exit == 0 &&
+            mode != "--terminate" && mode != "--watchdog") { return 2 }
+        // The bare --worker control is launched directly by the suite.
+        let supervised = args[0] == "__gate-worker" || (args[0] == "--worker" && args.len() == 2)
+        if std.os.target() is .MacOs && supervised &&
+            (std.sys.Env.var("BLOOD_BACKTRACE") ?? "") != "0" { return 3 }
+        if args[0] == "__gate-worker" && args.len() == 1 { return trap_after_gate_route(args,0,true,0) }
+        let signal:i32 = if mode == "--abort" { 6 } else if mode == "--fpe" { 8 }
+            else if mode == "--segv" { 11 } else if mode == "--bus" { gate_probe_bus_signal().to_i32() }
+            else if mode == "--illegal" { 4 } else if mode == "--terminate" { 15 } else { 0 }
+        if args[0] == "--worker" { return trap_after_gate_route(args,signal,false,normal_exit) }
+        if mode == "--watchdog" {
+            let result = rakt.host.supervise_gate(args[0],false)
+            std.sys.Stdio.write_out("${result.report}\n") ?? return 3
+            return result.code
+        }
+        let out = rakt.host.collect_gate_probe_worker(mode,fatal) ?? return 3
+        if mode == "--illegal" || mode == "--exit-illegal" {
+            let expected:std.sys.Exit = if mode == "--illegal" { .Signal(4) } else { .Code(132) }
+            if !gate_illegal_probe_matches(out,expected) {
+                let status = match out.status {
+                    .Signal(value) => "signal $value",
+                    .Code(value) => "exit $value",
+                    .Unknown => "unknown status"
+                }
+                std.sys.Stdio.eprintln("Gate $mode received $status and ${out.stdout.len()} bytes")
+                return 1
+            }
+        }
+        let result = rakt.host.finish_gate_worker(args[0],out,false)
+        std.sys.Stdio.write_out("${result.report}\n") ?? return 3
+        result.code
+    }
+}
+
+priv fn gate_trap_capture_check(mut r:Run,root:str) needs { std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    let name = "Gate trap capture"
+    // The worker must reopen itself even if its path looks like an assignment.
+    let program = "./out/gate probe=trap"
+    let folder = "out/gate-trap-store"
+    if !build(root,"rakt.checks.gate_trap_probe",program) {
+        report(mut r,name,"fail","Could not build the Gate runtime trap fixture","null")
+        return
+    }
+    let raw = expect(root,program,["--worker"],101) ?? ""
+    let no_capture = !(std.sys.Fs.exists("$root/$folder") ?? true)
+    let captured = parse(expect(root,program,[folder.clone()],101) ?? "")
+    let refused = parse(expect(root,program,["package.blood"],101) ?? "")
+    let replay = parse(output(root,"./rakt",["crash-window","recover",folder]) ?? "")
+    let abort_folder = "out/gate-abort-store"
+    let aborted = parse(expect(root,program,[abort_folder.clone(),"--abort"],134) ?? "")
+    let abort_replay = parse(output(root,"./rakt",["crash-window","recover",abort_folder]) ?? "")
+    let segv_folder = "out/gate-segv-store"
+    let faulted = parse(expect(root,program,[segv_folder.clone(),"--segv"],139) ?? "")
+    let fault_replay = parse(output(root,"./rakt",["crash-window","recover",segv_folder]) ?? "")
+    let fpe_folder = "out/gate-fpe-store"
+    let arithmetic = parse(expect(root,program,[fpe_folder.clone(),"--fpe"],136) ?? "")
+    let arithmetic_replay = parse(output(root,"./rakt",["crash-window","recover",fpe_folder]) ?? "")
+    let ordinary_folder = "out/gate-ordinary-136-store"
+    let ordinary = parse(expect(root,program,[ordinary_folder.clone(),"--exit-136"],3) ?? "")
+    let plain_exit = obj(ordinary,"error").as_str() == .Some("gate_worker_io") &&
+        obj(ordinary,"crash_capture").is_null() && !(std.sys.Fs.exists("$root/$ordinary_folder") ?? true)
+    let bus_folder = "out/gate-bus-store"
+    let bus_signal = gate_probe_bus_signal()
+    let bus_error = parse(expect(root,program,[bus_folder.clone(),"--bus"],128+bus_signal) ?? "")
+    let bus_replay = parse(output(root,"./rakt",["crash-window","recover",bus_folder]) ?? "")
+    let ordinary_bus_folder = "out/gate-ordinary-bus-store"
+    let ordinary_bus = parse(expect(root,program,[ordinary_bus_folder.clone(),"--exit-bus"],3) ?? "")
+    let plain_bus_exit = obj(ordinary_bus,"error").as_str() == .Some("gate_worker_io") &&
+        obj(ordinary_bus,"crash_capture").is_null() && !(std.sys.Fs.exists("$root/$ordinary_bus_folder") ?? true)
+    let illegal_folder = "out/gate-illegal-store"
+    let illegal = parse(expect(root,program,[illegal_folder.clone(),"--illegal"],132) ?? "")
+    let illegal_replay = parse(output(root,"./rakt",["crash-window","recover",illegal_folder]) ?? "")
+    let ordinary_illegal_folder = "out/gate-ordinary-illegal-store"
+    let ordinary_illegal = parse(expect(root,program,[ordinary_illegal_folder.clone(),"--exit-illegal"],3) ?? "")
+    let plain_illegal_exit = obj(ordinary_illegal,"error").as_str() == .Some("gate_worker_io") &&
+        obj(ordinary_illegal,"crash_capture").is_null() && !(std.sys.Fs.exists("$root/$ordinary_illegal_folder") ?? true)
+    let watchdog_folder = "out/gate-watchdog-store"
+    let timed = parse(expect(root,program,[watchdog_folder.clone(),"--watchdog"],3) ?? "")
+    let timed_replay = parse(output(root,"./rakt",["crash-window","recover",watchdog_folder]) ?? "")
+    let cancelled_folder = "out/gate-terminated-store"
+    let cancelled = parse(expect(root,program,[cancelled_folder.clone(),"--terminate"],3) ?? "")
+    let exit_control = obj(cancelled,"error").as_str() == .Some("gate_worker_io") &&
+        obj(cancelled,"crash_capture").is_null() && !(std.sys.Fs.exists("$root/$cancelled_folder") ?? true)
+    let saved = obj(captured,"crash_capture")
+    let abort_saved = obj(aborted,"crash_capture")
+    let fault_saved = obj(faulted,"crash_capture")
+    let arithmetic_saved = obj(arithmetic,"crash_capture")
+    let bus_saved = obj(bus_error,"crash_capture")
+    let illegal_saved = obj(illegal,"crash_capture")
+    let timed_saved = obj(timed,"crash_capture")
+    let valid = raw.starts_with("rakt-gate-1\n") && no_capture &&
+        obj(captured,"error").as_str() == .Some("runtime_trap") && num(captured,"worker_exit") == 101 &&
+        num(captured,"tick") == 140 && yes(saved,"ok") && num(saved,"generation") == 1 &&
+        obj(refused,"error").as_str() == .Some("runtime_trap") && num(refused,"worker_exit") == 101 &&
+        obj(obj(refused,"crash_capture"),"ok").as_bool() == .Some(false) &&
+        gate_trap_replay_matches(replay) && gate_trap_replay_matches(abort_replay) && gate_trap_replay_matches(fault_replay) &&
+        obj(aborted,"error").as_str() == .Some("worker_abort") && num(aborted,"worker_signal") == 6 &&
+        num(aborted,"tick") == 140 && yes(abort_saved,"ok") && num(abort_saved,"generation") == 1 &&
+        obj(faulted,"error").as_str() == .Some("worker_segfault") && num(faulted,"worker_signal") == 11 &&
+        num(faulted,"tick") == 140 && yes(fault_saved,"ok") && num(fault_saved,"generation") == 1 &&
+        obj(arithmetic,"error").as_str() == .Some("worker_arithmetic_fault") && num(arithmetic,"worker_signal") == 8 &&
+        num(arithmetic,"tick") == 140 && yes(arithmetic_saved,"ok") && num(arithmetic_saved,"generation") == 1 &&
+        gate_trap_replay_matches(arithmetic_replay) && plain_exit &&
+        obj(bus_error,"error").as_str() == .Some("worker_bus_error") && num(bus_error,"worker_signal") == bus_signal.to_u64() &&
+        num(bus_error,"tick") == 140 && yes(bus_saved,"ok") && num(bus_saved,"generation") == 1 &&
+        gate_trap_replay_matches(bus_replay) && plain_bus_exit &&
+        obj(illegal,"error").as_str() == .Some("worker_illegal_instruction") && num(illegal,"worker_signal") == 4 &&
+        num(illegal,"tick") == 140 && yes(illegal_saved,"ok") && num(illegal_saved,"generation") == 1 &&
+        gate_trap_replay_matches(illegal_replay) && plain_illegal_exit &&
+        obj(timed,"error").as_str() == .Some("worker_timeout") && num(timed,"tick") == 140 &&
+        yes(timed_saved,"ok") && num(timed_saved,"generation") == 1 && gate_trap_replay_matches(timed_replay) && exit_control
+    let data = parse("{\"ok\":${std.json.encode(valid)},\"worker_only_no_capture\":${std.json.encode(no_capture)},\"capture\":${captured.encode()},\"storage_refusal\":${refused.encode()},\"replay\":${replay.encode()},\"abort\":${aborted.encode()},\"abort_replay\":${abort_replay.encode()},\"segv\":${faulted.encode()},\"segv_replay\":${fault_replay.encode()},\"arithmetic_fault\":${arithmetic.encode()},\"arithmetic_replay\":${arithmetic_replay.encode()},\"ordinary_exit_136_no_capture\":${std.json.encode(plain_exit)},\"bus_error\":${bus_error.encode()},\"bus_replay\":${bus_replay.encode()},\"ordinary_bus_exit_no_capture\":${std.json.encode(plain_bus_exit)},\"illegal_instruction\":${illegal.encode()},\"illegal_replay\":${illegal_replay.encode()},\"ordinary_illegal_exit_no_capture\":${std.json.encode(plain_illegal_exit)},\"watchdog\":${timed.encode()},\"watchdog_replay\":${timed_replay.encode()},\"ordinary_termination_no_capture\":${std.json.encode(exit_control)}}")
+    metric(mut r,name,valid,"Bounds trap, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV and watchdog replay 120 inputs through tick 140 · ordinary same-number exits and termination leave no capture",data)
+}
+
+priv fn gate_trap_replay_matches(replay:std.json.Value) -> bool {
+    let state = obj(replay,"state")
+    yes(replay,"ok") && num(replay,"generation") == 1 && num(replay,"checkpoint_tick") == 20 &&
+        num(replay,"verified_inputs") == 120 && num(state,"tick") == 140 &&
+        obj(state,"x").as_i64() == .Some(72) && num(state,"opened_at") == 30
+}

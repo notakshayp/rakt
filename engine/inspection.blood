@@ -31,20 +31,42 @@ pub struct Inspection {
 }
 
 pub fn inspect_probe(v:RouteView,index:u64) -> Option<Inspection> {
-    if index >= v.probes.len() || !checkable(v.image) || v.interval_us == .Some(0) ||
-       ((v.skipped || v.image.cut) && v.interval_us is .Some(_)) { return .None }
+    if index >= v.probes.len() || !checkable(v.image) || !valid_interval(v) { return .None }
     let t = v.probes[index]
     if t.pixel >= v.image.samples.len() || t.projected_px == 0 ||
        t.resident_first >= t.levels || t.sampled >= t.levels { return .None }
     let p = v.pose
     if !std.f64.is_finite(p.yaw) || !std.f64.is_finite(p.pitch) ||
        !rakt.spatial.projection_valid(rakt.spatial.projection(p,v.image.width,v.image.height)) { return .None }
+    .Some(probe_receipt(v,t))
+}
+
+/// The caller has already validated the view and selected the probe.
+priv fn probe_receipt(v:RouteView,t:TextureProbe) -> Inspection {
+    let p = v.pose
     let s = v.image.samples[t.pixel]
-    .Some(.{frame:v.frame,tick:v.tick,eye_x:p.eye.x,eye_y:p.eye.y,eye_z:p.eye.z,
+    // Keep the probe readable when the renderer cannot supply a motion vector.
+    // The same validation controls which motion the route comparator uses.
+    let motion_x = if std.f64.is_finite(s.motion_x) { s.motion_x } else { 0.0 }
+    let motion_y = if std.f64.is_finite(s.motion_y) { s.motion_y } else { 0.0 }
+    .{frame:v.frame,tick:v.tick,eye_x:p.eye.x,eye_y:p.eye.y,eye_z:p.eye.z,
         yaw:p.yaw,pitch:p.pitch,focal_px:p.focal_px,near_m:p.near_m,
         offset_x:v.image.offset.x,offset_y:v.image.offset.y,cut:v.image.cut,skipped:v.skipped,
-        interval_us:v.interval_us,id:s.surface,depth_m:s.depth_m,motion_x:s.motion_x,motion_y:s.motion_y,
-        motion_valid:s.motion_valid,opacity:s.opacity,red:s.color.r,green:s.color.g,blue:s.color.b,texture:t})
+        interval_us:v.interval_us,id:s.surface,depth_m:s.depth_m,motion_x:motion_x,motion_y:motion_y,
+        motion_valid:valid_motion(s),opacity:s.opacity,red:s.color.r,green:s.color.g,blue:s.color.b,texture:t}
+}
+
+/// The route check has already validated the order of these probe records.
+priv fn inspect_pixel(v:RouteView,pixel:u64) -> Option<Inspection> {
+    let lo = 0u64
+    let hi = v.probes.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        let key = v.probes[mid].pixel
+        if key == pixel { return .Some(probe_receipt(v,v.probes[mid])) }
+        if key < pixel { lo = mid+1 } else { hi = mid }
+    }
+    .None
 }
 
 /// The prior clean frame and current candidate are the minimal comparison
@@ -63,15 +85,19 @@ pub fn replay_window(a:RouteView,b:RouteView,c:RouteView,probe:u64,
                      drift_px:f64,depth_fraction:f64,light_error:f64) -> Option<ReplayWindow> {
     if !usable(depth_fraction) || !usable(light_error) { return .None }
     let route = check_route_pair(a,b,c,drift_px) ?? return .None
-    let prior = inspect_probe(a,probe) ?? return .None
-    let control = inspect_probe(b,probe) ?? return .None
-    let actual = inspect_probe(c,probe) ?? return .None
+    if probe >= b.probes.len() { return .None }
+    let control = probe_receipt(b,b.probes[probe])
+    // The selected ordinal belongs to the control. Other views may have
+    // additional probes before that pixel or no record at that pixel.
+    let pixel = control.texture.pixel
+    let prior = inspect_pixel(a,pixel) ?? return .None
+    let actual = inspect_pixel(c,pixel) ?? return .None
     let failed = route.replay_from is .Some(_)
     let surfaces:Option<SurfaceCheck> = .None
-    // Comparing color at mismatched sample positions would diagnose the
-    // jitter displacement itself as a lighting error.
-    if !route.jitter {
-        let s = check_surfaces(a.image,b.image,c.image,depth_fraction,light_error) ?? return .None
+    // Surface checks compare the same pixel directly and need matching
+    // projections, clipping and sample positions even within drift tolerance.
+    if matching_samples(b,c) {
+        let s = compare_surfaces(a.image,b.image,c.image,depth_fraction,light_error) ?? return .None
         if s.first_pixel is .Some(_) { failed = true }
         surfaces = .Some(s)
     }
@@ -93,4 +119,83 @@ test "stable no-change samples, cuts, skips and invalid probes have distinct evi
     assert inspect_probe(c,0) is .Some(_) && replay_window(a,b,c,0,0.1,0.01,0.1) is .None
     c.interval_us = .Some(1000)
     assert inspect_probe(c,0) is .None
+}
+
+test "unavailable motion keeps a replay window readable" {
+    let a = route_test(24)
+    let b = route_test(25)
+    let c = route_test(25)
+    c.image.samples[0].motion_x = std.f64.NAN
+    c.image.samples[0].motion_y = std.f64.INFINITY
+    let w = replay_window(a,b,c,0,0.1,0.01,0.1) ?? { assert false; return }
+    assert w.control.motion_valid && !w.actual.motion_valid && !w.failed
+    assert w.actual.motion_x == 0.0 && w.actual.motion_y == 0.0
+    let roundtrip = std.json.decode<ReplayWindow>(std.json.encode(w)) ?? { assert false; return }
+    assert !roundtrip.actual.motion_valid && roundtrip.route.stable == w.route.stable
+    c.image.samples[0].motion_x = 0.125
+    c.image.samples[0].motion_y = 0.25
+    c.image.samples[0].previous_m = 0.0
+    let no_depth = inspect_probe(c,0) ?? { assert false; return }
+    assert !no_depth.motion_valid && no_depth.motion_x == 0.125 && no_depth.motion_y == 0.25
+}
+
+test "a replay window keeps route evidence when sampling positions differ within tolerance" {
+    let a = route_test(24)
+    let b = route_test(25)
+    let c = route_test(25)
+    c.image.offset.x = 0.0625
+    let .Some(route) = check_route_pair(a,b,c,0.1) else { assert false; return }
+    assert route.drift_px == 0.0625 && !route.jitter && route.comparable == 0
+    let .Some(shifted) = replay_window(a,b,c,0,0.1,0.01,0.1) else { assert false; return }
+    assert !shifted.failed && shifted.surfaces is .None && shifted.actual.offset_x == 0.0625
+
+    c.image.offset.x = 0.0
+    c.pose.eye.x = 0.125
+    c.image.samples[0].color.r = 0.8
+    let .Some(moved) = replay_window(a,b,c,0,0.1,0.01,0.1) else { assert false; return }
+    assert moved.route.drift_px == 0.0625 && !moved.failed && moved.surfaces is .None
+
+    c.pose.eye.x = 0.0
+    c.pose.near_m += 0.125
+    let .Some(clipped) = replay_window(a,b,c,0,0.1,0.01,0.1) else { assert false; return }
+    assert clipped.route.drift_px == 0.0 && !clipped.failed && clipped.surfaces is .None
+
+    c.pose.near_m = b.pose.near_m
+    c.image.samples[0].opacity = 0.0
+    let .Some(aligned) = replay_window(a,b,c,0,0.1,0.01,0.1) else { assert false; return }
+    let .Some(surfaces) = aligned.surfaces else { assert false; return }
+    assert aligned.failed && surfaces.coverage == 1
+}
+
+test "a replay window resolves the named pixel independently of probe ordinals" {
+    let a = route_test(24)
+    let b = route_test(25)
+    let c = route_test(25)
+    let earlier = b.probes[0]
+    b.probes[0].pixel = 1
+    let named = b.probes[0]
+    a.probes = [earlier,named]
+    c.probes = [earlier,named]
+    c.image.offset.x = 0.0625
+    let shifted = replay_window(a,b,c,0,0.1,0.01,0.1) ?? { assert false; return }
+    assert shifted.prior.texture.pixel == 1 && shifted.actual.texture.pixel == 1
+    assert !shifted.failed && shifted.surfaces is .None && shifted.route.comparable == 0
+    c.probes = [earlier]
+    assert replay_window(a,b,c,0,0.1,0.01,0.1) is .None
+    let route = check_route_pair(a,b,c,0.1) ?? { assert false; return }
+    assert route.drift_px == 0.0625 && route.comparable == 0
+    c.probes = [named]
+    a.probes = [earlier]
+    assert replay_window(a,b,c,0,0.1,0.01,0.1) is .None
+}
+
+test "replay window still refuses invalid samples outside its probe" {
+    let a = route_test(24)
+    let b = route_test(25)
+    let c = route_test(25)
+    assert replay_window(a,b,c,0,0.1,0.01,0.1) is .Some(_)
+    c.image.samples[3].color.r = std.f64.NAN
+    assert inspect_probe(c,0) is .None
+    assert replay_window(a,b,c,0,0.1,0.01,0.1) is .None
+    assert check_surfaces(a.image,b.image,c.image,0.01,0.1) is .None
 }

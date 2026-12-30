@@ -1,5 +1,210 @@
 namespace prism
 
+@derive(Copy,std.Json)
+struct SubpixelControl {
+    drift_px:f64
+    jitter:bool
+    window:bool
+    failed:Option<bool>
+    surfaces:bool
+    comparable:u64
+    wrong_mip:u64
+    footprint_window:bool
+    probe_count_window:bool
+    named_prior_pixel:Option<u64> = .None
+    named_actual_pixel:Option<u64> = .None
+    missing_probe_window:bool = false
+    missing_probe_route:bool = false
+}
+
+priv fn subpixel_control(atlas:rakt.spatial.TextureAtlas) -> Option<SubpixelControl> {
+    let a = route_view(24,atlas) ?? return .None
+    let b = route_view(25,atlas) ?? return .None
+    let c = route_view(25,atlas) ?? return .None
+    a.interval_us = .None
+    b.interval_us = .None
+    c.interval_us = .None
+    let off = b.image.offset
+    off.x += if off.x < 0.0 { 0.0625 } else { -0.0625 }
+    c.image = shoot(25,1.0,off)
+    c.probes[0].sampled += 1
+    let route = rakt.temporal.check_route_pair(a,b,c,0.1) ?? return .None
+    let control = SubpixelControl {drift_px:route.drift_px,jitter:route.jitter,window:false,failed:.None,surfaces:false,
+        comparable:route.comparable,wrong_mip:route.wrong_mip,footprint_window:false,probe_count_window:false}
+    let window = rakt.temporal.replay_window(a,b,c,0,0.1,0.01,0.1)
+    if window is .Some(w) {
+        control.window = true
+        control.failed = .Some(w.failed)
+        control.surfaces = w.surfaces is .Some(_)
+    }
+    c.probes[0].projected_px -= 1
+    if rakt.temporal.replay_window(a,b,c,0,0.1,0.01,0.1) is .Some(w) {
+        control.footprint_window = !w.failed && w.route.comparable == 0 &&
+            w.control.texture.projected_px != w.actual.texture.projected_px
+    }
+    c.probes[0] = b.probes[0]
+    let extra = c.probes[0]
+    extra.pixel += 1
+    c.probes.push(extra)
+    if rakt.temporal.replay_window(a,b,c,0,0.1,0.01,0.1) is .Some(w) {
+        control.probe_count_window = !w.failed && w.route.comparable == 0
+    }
+    // Independent lists need not use the same ordinal for the named pixel.
+    let named = c.probes[0]
+    let before = a.probes[0]
+    let earlier = named
+    earlier.pixel -= 1
+    a.probes = [earlier,before]
+    c.probes = [earlier,named]
+    if rakt.temporal.replay_window(a,b,c,0,0.1,0.01,0.1) is .Some(w) {
+        control.named_prior_pixel = .Some(w.prior.texture.pixel)
+        control.named_actual_pixel = .Some(w.actual.texture.pixel)
+    }
+    c.probes = [earlier]
+    control.missing_probe_window = rakt.temporal.replay_window(a,b,c,0,0.1,0.01,0.1) is .Some(_)
+    control.missing_probe_route = rakt.temporal.check_route_pair(a,b,c,0.1) is .Some(r) && r.comparable == 0
+    .Some(control)
+}
+
+/// Render all three images independently before the pan, with no layer motion.
+priv fn stationary_phase(atlas:rakt.spatial.TextureAtlas) -> Option<rakt.temporal.ReplayWindow> {
+    let a = route_view(2,atlas) ?? return .None
+    let b = route_view(3,atlas) ?? return .None
+    let c = route_view(3,atlas) ?? return .None
+    a.interval_us = .None
+    b.interval_us = .None
+    c.interval_us = .None
+    a.image = shoot(2,0.0,.{x:0.0,y:0.0})
+    b.image = shoot(3,0.0,.{x:0.0625,y:0.0})
+    c.image = shoot(3,0.0,.{x:0.0,y:0.0})
+    rakt.temporal.replay_window(a,b,c,0,0.1,0.01,0.1)
+}
+
+@derive(Copy,std.Json)
+priv struct RailReveal {
+    changed_pixels:u64
+    revealed_pixels:u64
+    clean:bool
+    unchanged:bool
+    held:rakt.temporal.ReplayWindow
+}
+
+/// Crossing the edge of the lower rail changes only newly revealed pixels.
+priv fn rail_reveal(atlas:rakt.spatial.TextureAtlas) -> Option<RailReveal> {
+    let a = route_view(2,atlas) ?? return .None
+    let b = route_view(3,atlas) ?? return .None
+    let c = route_view(3,atlas) ?? return .None
+    let same = route_view(3,atlas) ?? return .None
+    a.interval_us = .None
+    b.interval_us = .None
+    c.interval_us = .None
+    same.interval_us = .None
+    a.image = shoot(2,0.0,.{x:0.0,y:0.0})
+    b.image = shoot(3,0.0,.{x:0.0,y:0.375})
+    c.image = shoot(3,0.0,.{x:0.0,y:0.375})
+    same.image = shoot(3,0.0,.{x:0.0,y:0.0})
+    let changed:u64 = 0
+    let revealed:u64 = 0
+    let first:Option<u64> = .None
+    for i in 0..b.image.samples.len() {
+        let old = a.image.samples[i]
+        let current = b.image.samples[i]
+        c.image.samples[i].color = old.color
+        if old.color.r == current.color.r { continue }
+        changed += 1
+        if old.surface != 2 || current.surface == old.surface { continue }
+        revealed += 1
+        if first is .None { first = .Some(i) }
+    }
+    let pixel = first ?? return .None
+    a.probes[0].pixel = pixel
+    b.probes[0].pixel = pixel
+    c.probes[0].pixel = pixel
+    same.probes[0].pixel = pixel
+    let clean = rakt.temporal.replay_window(a,b,b,0,0.1,0.01,0.1) ?? return .None
+    let unchanged = rakt.temporal.replay_window(a,same,same,0,0.1,0.01,0.1) ?? return .None
+    let held = rakt.temporal.replay_window(a,b,c,0,0.1,0.01,0.1) ?? return .None
+    .Some(.{changed_pixels:changed,revealed_pixels:revealed,clean:!clean.failed,
+        unchanged:!unchanged.failed && !unchanged.route.repeated,held:held})
+}
+
+@derive(Copy,std.Json)
+priv struct DriftOrigins {
+    local:rakt.temporal.RouteCheck
+    distant:rakt.temporal.RouteCheck
+    fault:rakt.temporal.RouteCheck
+}
+
+/// Reproject the same fence depth evidence with a supplied lens change.
+priv fn origin_drift(atlas:rakt.spatial.TextureAtlas,east:f64,zoom:f64) -> Option<rakt.temporal.RouteCheck> {
+    let a = route_view(24,atlas) ?? return .None
+    let b = route_view(25,atlas) ?? return .None
+    let c = route_view(25,atlas) ?? return .None
+    a.interval_us = .None
+    b.interval_us = .None
+    c.interval_us = .None
+    a.pose.eye.x = east
+    b.pose.eye.x = east
+    c.pose.eye.x = east
+    c.pose.focal_px += zoom
+    rakt.temporal.check_route_pair(a,b,c,0.05)
+}
+
+priv fn drift_origins(atlas:rakt.spatial.TextureAtlas) -> Option<DriftOrigins> {
+    let east = 17592186044416.0
+    let local = origin_drift(atlas,0.0,0.25) ?? return .None
+    let distant = origin_drift(atlas,east,0.25) ?? return .None
+    let fault = origin_drift(atlas,east,1.0) ?? return .None
+    .Some(.{local:local,distant:distant,fault:fault})
+}
+
+@derive(Copy,std.Json)
+priv struct MotionReceipt {
+    valid_control:bool
+    motion_valid:bool
+    motion_x:f64
+    motion_y:f64
+    roundtrip:bool
+    failed:bool
+    missing_previous_valid:bool
+    finite_values_preserved:bool
+}
+
+priv fn motion_receipt(atlas:rakt.spatial.TextureAtlas) -> Option<MotionReceipt> {
+    let a = route_view(24,atlas) ?? return .None
+    let b = route_view(25,atlas) ?? return .None
+    let c = route_view(25,atlas) ?? return .None
+    let pixel = c.probes[0].pixel
+    c.image.samples[pixel].motion_x = std.f64.NAN
+    c.image.samples[pixel].motion_y = std.f64.INFINITY
+    let w = rakt.temporal.replay_window(a,b,c,0,0.1,0.01,0.1) ?? return .None
+    let raw = std.json.encode(w)
+    let roundtrip = try {
+        let decoded = std.json.decode<rakt.temporal.ReplayWindow>(raw)?
+        std.json.encode(decoded) == raw
+    } catch { std.json.Bad { .. } => false }
+    c.image.samples[pixel].motion_x = 0.125
+    c.image.samples[pixel].motion_y = 0.25
+    c.image.samples[pixel].previous_m = 0.0
+    let no_depth = rakt.temporal.inspect_probe(c,0) ?? return .None
+    .Some(.{valid_control:w.control.motion_valid,motion_valid:w.actual.motion_valid,
+        motion_x:w.actual.motion_x,motion_y:w.actual.motion_y,roundtrip:roundtrip,failed:w.failed,
+        missing_previous_valid:no_depth.motion_valid,
+        finite_values_preserved:no_depth.motion_x == 0.125 && no_depth.motion_y == 0.25})
+}
+
+/// Inject a stale but available motion vector into the rendered pan.
+priv fn stale_motion_window(atlas:rakt.spatial.TextureAtlas) -> Option<rakt.temporal.ReplayWindow> {
+    let a = route_view(24,atlas) ?? return .None
+    let b = route_view(25,atlas) ?? return .None
+    let c = route_view(25,atlas) ?? return .None
+    a.interval_us = .None
+    b.interval_us = .None
+    c.interval_us = .None
+    c.image.samples[c.probes[0].pixel].motion_x = 0.0
+    rakt.temporal.replay_window(a,b,c,0,0.1,0.01,0.1)
+}
+
 /// Two adjacent ticks from the authored shot suffice to reproduce a fault.
 priv fn replay_seed(atlas:rakt.spatial.TextureAtlas,kind:u64) -> Option<rakt.temporal.ReplayWindow> {
     let a = route_view(24,atlas) ?? return .None
@@ -67,8 +272,75 @@ pub fn evidence_windows() -> u8 needs { std.sys.Stdio,std.sys.Fs } {
         }
         let series = std.json.encode(trace)
         std.sys.Fs.write_atomic("$folder/probes.json",series) ?? return 3
-        let data = "{\"ok\":true,\"synthetic\":true,\"checks\":$observed,\"trace\":$series,\"faults\":${std.json.encode(faults)},\"windows\":${std.json.encode(windows)}}"
+        let subpixel = subpixel_control(atlas) ?? return 1
+        let phase = stationary_phase(atlas) ?? return 1
+        let reveal = rail_reveal(atlas) ?? return 1
+        let reveal_surface = reveal.held.surfaces ?? return 1
+        let origins = drift_origins(atlas) ?? return 1
+        let motion = motion_receipt(atlas) ?? return 1
+        let stale = stale_motion_window(atlas) ?? return 1
+        let stale_json = std.json.encode(stale)
+        let repeated_stale = stale_motion_window(atlas) ?? return 1
+        if stale_json != std.json.encode(repeated_stale) { return 1 }
+        std.sys.Fs.write_atomic("$folder/motion.json",stale_json) ?? return 3
+        let stale_surface = stale.surfaces ?? return 1
+        let ok = subpixel.drift_px == 0.0625 && !subpixel.jitter && subpixel.window &&
+            subpixel.failed == .Some(false) && !subpixel.surfaces && subpixel.comparable == 0 &&
+            subpixel.wrong_mip == 0 && subpixel.footprint_window && subpixel.probe_count_window &&
+            subpixel.named_prior_pixel == .Some(1334) && subpixel.named_actual_pixel == .Some(1334) &&
+            !subpixel.missing_probe_window && subpixel.missing_probe_route &&
+            phase.actual.red == phase.prior.red && phase.control.red != phase.prior.red &&
+            phase.route.drift_px == 0.0625 && phase.route.stable == 2904 &&
+            !phase.route.jitter && !phase.route.repeated && !phase.failed && phase.surfaces is .None &&
+            phase.route.replay_from is .None &&
+            reveal.changed_pixels > 0 && reveal.changed_pixels == reveal.revealed_pixels && reveal.clean && reveal.unchanged &&
+            reveal.held.failed && reveal.held.route.repeated && reveal.held.route.replay_from == .Some(2) &&
+            reveal_surface.first_pixel is .None &&
+            origins.local.stable == 2424 && origins.distant.stable == 2424 &&
+            origins.local.drift_px == origins.distant.drift_px && !origins.local.jitter &&
+            !origins.distant.jitter && origins.distant.replay_from is .None &&
+            origins.fault.jitter && origins.fault.replay_from == .Some(24) &&
+            motion.valid_control && !motion.motion_valid && motion.motion_x == 0.0 &&
+            motion.motion_y == 0.0 && motion.roundtrip && !motion.failed &&
+            !motion.missing_previous_valid && motion.finite_values_preserved &&
+            stale.failed && stale.prior.tick == 24 && stale.actual.tick == 25 &&
+            stale.prior.id == 1 && stale.control.id == 3 && stale.actual.id == 3 &&
+            stale.control.motion_valid && stale.actual.motion_valid &&
+            std.f64.abs(stale.control.motion_x-7.98) < 0.000001 && stale.actual.motion_x == 0.0 &&
+            stale_surface.checked == 2424 && stale_surface.first_pixel == .Some(1334)
+        let data = "{\"ok\":$ok,\"synthetic\":true,\"checks\":$observed,\"trace\":$series,\"faults\":${std.json.encode(faults)},\"windows\":${std.json.encode(windows)},\"subpixel\":${std.json.encode(subpixel)},\"stationary_phase\":${std.json.encode(phase)},\"rail_reveal\":${std.json.encode(reveal)},\"drift_origins\":${std.json.encode(origins)},\"motion_receipt\":${std.json.encode(motion)},\"stale_motion\":$stale_json}"
         std.sys.Stdio.write_out("$data\n") ?? return 3
+        if ok { 0 } else { 1 }
+    }
+}
+
+/// Time only window inspection on pre-rendered CPU fence views.
+pub fn evidence_window_cost() -> u8 needs { std.sys.Clock,std.sys.Stdio,std.sys.Fs } {
+    provide { std.sys.Clock.Live,std.sys.SystemStdio,std.sys.SystemFs } {
+        let .Ok(atlas) = panel_sheet() else { return 1 }
+        let a = route_view(24,atlas) ?? return 1
+        let b = route_view(25,atlas) ?? return 1
+        let c = route_view(25,atlas) ?? return 1
+        let reps = 1000u64
+        let expected = rakt.temporal.replay_window(a,b,c,0,0.1,0.01,0.1) ?? return 1
+        let checked = (expected.surfaces ?? return 1).checked
+        let runs:Vec<u64> = []
+        for round in 0u64..7 {
+            let count = 0u64
+            let begin = std.sys.Clock.now()
+            for i in 0..reps {
+                let result = rakt.temporal.replay_window(a,b,c,0,0.1,0.01,0.1) ?? return 1
+                if result.failed { return 1 }
+                let surfaces = result.surfaces ?? return 1
+                count += surfaces.checked
+            }
+            runs.push(std.sys.Clock.now()-begin)
+            if count != checked*reps { return 1 }
+        }
+        runs.sort()
+        let payload = std.json.encode(expected)
+        let digest = std.enc.hex_32(std.hash.blake3(payload))
+        std.sys.Stdio.write_out("{\"windows\":$reps,\"pixels_per_frame\":${b.image.samples.len()},\"stable_checks\":${checked*reps},\"median_ns\":${runs[3]},\"receipt\":\"$digest\"}\n") ?? return 3
         0
     }
 }

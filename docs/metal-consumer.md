@@ -103,6 +103,8 @@ Set the flag to `yes` before signing for offscreen checks only. The app writes b
 4. Supply a `SceneViews` with `camera`, `light`, `water_y` and an optional `target_limit` in bytes. The default limit is 128 MiB. Use `unculled: true` for the reference. All three geometry lists and the reflected basis use the supplied projections. The mirror has the same size as the camera.
 5. Use `capture_scene(mut g,views,seconds)` to get a PNG and report. For live output, call `scene_window` once, then `present_scene` with the same arguments. Presentation pumps the owned window and returns an empty PNG. Stop on `closed`. Both paths submit one command buffer and wait for completion.
 
+Set `views.sky = rakt.atmosphere.scene_sky(air)` to use a frozen atmosphere in the scene resolve. Obtain `air` from `rakt.atmosphere.freeze` and use the same snapshot for other views. This drives the world-space sky, the water reflection fallback and display exposure. It adds four float4 values per lens and needs no new textures. Geometry still uses the scene's existing directional shading and supplied shadow lens. A missing sky uses the existing gradient and display curve.
+
 The default shader reads the standard packed world vertices. In the high byte set bit `0x80` for mapped color, `0x40` for alpha testing and `0x20` for the reflector. All vertices of a triangle should agree on flags. Mapped vertices encode normalized atlas U and V in bits 8–15 and 0–7. The RGBA atlas stores RGB color and linear roughness in alpha. The separate R8 chain uses the same UVs with its uploaded cutoff in all three geometry passes. Unmapped vertices use RGB from the low 24 bits. The reflector should lie at `water_y` and is omitted from the mirror and shadow passes.
 
 Use [per-material cutouts](cutout.md#per-material-scene-masks) when cards need independent textures, cutoffs or sampler addressing. The reserved high byte `0xd0` selects local UVs and the island's alpha channel. The legacy R8 slot stays bound for other materials. The `opacity_side` preflight field describes that shared R8 resource only.
@@ -168,6 +170,18 @@ cat quay-results/scene.json
 ```
 
 The preflight injects a missing roughness island for asset 601, missing albedo for 602 and invalid roughness transform for 603. Panel counts are in shadow, mirror and camera order. The mirror-only pair has `[0,1,0]` and the shadow-only pair has `[1,0,0]`. Without `live.txt` the app runs the offscreen checks only. Mac CI builds and signs this package and runs the offscreen comparison when a Metal device is available.
+
+#### Inspect typed slots
+
+Run `blood run quay.material_ids --release` from the consumer export with Blood 0.0.19. The command rasterizes Quay's front panel, rear panel and water using the CPU inspection path. All occupied pixels in each view should report the intended typed slot. The material map stores `0x980000 + slot` for typed materials, independent of vertex UV and repeat count. Legacy faces keep the high byte of the packed word. Use the owner map to identify background pixels.
+
+| Native Linux CPU inspection | Covered pixels | Before | With typed slot IDs |
+| --- | ---: | ---: | ---: |
+| Front panel | 5,184 | `0x98` | `0x980001` |
+| Rear panel | 51,840 | `0x98` | `0x980002` |
+| Water | 21,946 | `0x98` | `0x980000` |
+
+For the before control, keep the Quay fixture and use the engine from [ab75144](https://github.com/notakshayp/rakt/commit/ab75144996bdb5b430288f245bd0ffd04244ba21) in the kit. That run exits 1 because it collapses all three IDs to 152. The updated command exits 0. The shared suite reports **Quay material IDs**. This check identifies packed selectors on the CPU for [#3](https://github.com/notakshayp/rakt/issues/3). The Metal checks below cover texture sampling, alpha coverage and lighting.
 
 ### M5 scene checks
 

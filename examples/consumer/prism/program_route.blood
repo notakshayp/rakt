@@ -96,7 +96,7 @@ priv fn verify_programs(mut g:rakt.mac.Renderer,m:rakt.variants.Manifest,base:st
     true
 }
 
-priv fn program_route(base:str,material:str,relief:str,dir:str,mode:str) -> str
+priv fn program_route(base:str,material:str,relief:str,dir:str,mode:str,packaged_dir:str) -> str
        needs { rakt.mac.Cocoa,rakt.mac.ProgramMetal,std.sys.Clock,std.sys.Fs,std.tasks.Tasks } {
     let pool = rakt.mac.Cocoa.pool()
     defer rakt.mac.Cocoa.drain(pool)
@@ -108,7 +108,11 @@ priv fn program_route(base:str,material:str,relief:str,dir:str,mode:str) -> str
         .{key:m.used[1],source:relief.clone()}
     ]
     let config = rakt.mac.ProgramArchive {directory:"$dir/program-cache",compiler:1,limits:.{source_bytes:16384,disk_bytes:1048576}}
-    if mode == "cold" {
+    if mode == "packaged" {
+        config.packaged_directory = packaged_dir.clone()
+        config.directory = "$dir/program-package-cache"
+    }
+    if mode == "cold" || mode == "packaged" {
         for name in ["pipelines.bin","pipelines.id","pipelines.next"] {
             let path = "${config.directory}/$name"
             if std.sys.Fs.exists(path) ?? false { std.sys.Fs.remove(path) ?? return "clean_cache" }
@@ -158,6 +162,7 @@ priv fn program_route(base:str,material:str,relief:str,dir:str,mode:str) -> str
     let matched = verify_programs(mut g,m,fallback,dir,mode)
     let expected = if mode == "cold" { 0u64 } else { 2u64 }
     let ok = matched && info.background && info.archive_hits == expected && info.compiled == 2-expected &&
+        info.packaged_archive == (mode == "packaged") &&
         info.libraries == 2 && info.source_bytes > 0 && info.disk_bytes > 128 && info.disk_bytes <= config.limits.disk_bytes && !info.rejected
     "{\"ok\":$ok,\"mode\":\"$mode\",\"base_ns\":$base_ns,\"load_ns\":$load_ns,\"matched\":$matched,\"warmup\":${std.json.encode(info)},\"walk\":${std.json.encode(walk)}}"
 }
@@ -182,6 +187,45 @@ priv fn rebuild(mut g:rakt.mac.Renderer,m:rakt.variants.Manifest,programs:[rakt.
     let result = rakt.mac.finish_programs(mut g,move request,move prepared)
     if !busy { return .Err("competing_request") }
     result
+}
+
+priv fn guard_program_aliases(mut g:rakt.mac.Renderer,material:str,dir:str)
+       -> Option<(rakt.mac.Warmup,rakt.mac.Warmup)>
+       needs { rakt.mac.Cocoa,rakt.mac.ProgramMetal,std.sys.Clock,std.sys.Fs,std.tasks.Tasks } {
+    let a = rakt.variants.Key {material:3,pass_id:1}
+    let b = rakt.variants.Key {material:8,pass_id:1}
+    let m = rakt.variants.Manifest {build:21,slots:3,used:[a,b]}
+    let catalog:Vec<rakt.mac.Program> = [.{key:a,source:material.clone()},.{key:b,source:material.clone()}]
+    let cfg = rakt.mac.ProgramArchive {directory:"$dir/guard-alias-cache",compiler:1,
+        limits:.{source_bytes:16384,disk_bytes:1048576}}
+    for name in ["pipelines.bin","pipelines.id","pipelines.next"] {
+        let path = "${cfg.directory}/$name"
+        if std.sys.Fs.exists(path) ?? false { std.sys.Fs.remove(path) ?? return .None }
+    }
+    let .Ok(cold) = rebuild(mut g,m,catalog.view_of(),cfg,false) else { return .None }
+    let .Ok(warm) = rebuild(mut g,m,catalog.view_of(),cfg,false) else { return .None }
+    if cold.libraries != 1 || cold.compiled != 1 || cold.archive_hits != 0 || cold.disk_bytes == 0 ||
+       warm.libraries != 1 || warm.compiled != 0 || warm.archive_hits != 1 || warm.disk_bytes != cold.disk_bytes ||
+       cold.source_bytes != 2*material.len() || warm.source_bytes != cold.source_bytes ||
+       cold.rejected || warm.rejected || rakt.mac.program_stats(g).entries != 3 { return .None }
+    let cam = camera(false)
+    if rakt.mac.select_program(mut g,m.build,a) != 1 { return .None }
+    let reference = rakt.mac.capture_indexed(mut g,cam,0.0,320,180)
+    if reference.is_empty() || rakt.mac.select_program(mut g,m.build,b) != 2 ||
+       rakt.mac.capture_indexed(mut g,cam,0.0,320,180).view_of() != reference.view_of() { return .None }
+    if !(rebuild(mut g,m,catalog.view_of(),cfg,true) is .Err("renderer_changed")) { return .None }
+    if rakt.mac.program_stats(g).active != 2 ||
+       rakt.mac.capture_indexed(mut g,cam,0.0,320,180).view_of() != reference.view_of() { return .None }
+    // A failed third source must release both prepared references to the shared state.
+    let invalid = rakt.variants.Key {material:9,pass_id:1}
+    m.used.push(invalid)
+    m.slots = 4
+    catalog.push(.{key:invalid,source:""})
+    cfg.directory = "$dir/guard-alias-rejected"
+    if !(rebuild(mut g,m,catalog.view_of(),cfg,false) is .Err("variant_library")) { return .None }
+    if rakt.mac.program_stats(g).active != 2 ||
+       rakt.mac.capture_indexed(mut g,cam,0.0,320,180).view_of() != reference.view_of() { return .None }
+    .Some((cold,warm))
 }
 
 priv fn guard_programs(base:str,material:str,dir:str) -> str
@@ -220,6 +264,7 @@ priv fn guard_programs(base:str,material:str,dir:str) -> str
     catalog[0].source = ""
     if !(rebuild(mut g,m,catalog.view_of(),cfg,false) is .Err("variant_library")) ||
        rakt.mac.capture_indexed(mut g,camera(false),0.0,320,180).view_of() != reference.view_of() { return "rollback" }
+    let .Some((alias_cold,alias_warm)) = guard_program_aliases(mut g,material,dir) else { return "alias_guard" }
     if rakt.mac.program_audit(g).unexpected != 0 { return "surprise" }
     // Negative control. The synchronous load after first draw must log the offending key.
     m.build += 1
@@ -227,7 +272,8 @@ priv fn guard_programs(base:str,material:str,dir:str) -> str
     if !(rakt.mac.warm_indexed(mut g,m,catalog.view_of()) is .Ok(1)) { return "forced" }
     let events = rakt.mac.unexpected_programs(g)
     if events.len() != 1 || events[0].key != k || events[0].build != m.build { return "missing_event" }
-    "{\"ok\":true,\"source_refused\":true,\"stale_rejected\":${changed.rejected},\"corrupt_rejected\":${repair.rejected},\"cancelled\":true,\"rollback\":true,\"disk_bytes\":${small.disk_bytes},\"control\":${std.json.encode(events[0])}}"
+    let aliases = "{\"cold\":${std.json.encode(alias_cold)},\"warm\":${std.json.encode(alias_warm)},\"matched\":true}"
+    "{\"ok\":true,\"source_refused\":true,\"stale_rejected\":${changed.rejected},\"corrupt_rejected\":${repair.rejected},\"cancelled\":true,\"rollback\":true,\"disk_bytes\":${small.disk_bytes},\"aliases\":$aliases,\"control\":${std.json.encode(events[0])}}"
 }
 
 priv fn disk_plan() -> str {

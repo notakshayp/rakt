@@ -1,6 +1,6 @@
 namespace rakt.graph
 
-/// The first two executors support a stack of color and depth draws.
+/// The raster executors support a stack of color and depth draws.
 /// More general plans remain inspectable and must be rejected by a renderer
 /// that cannot implement an operation or a required shader variant.
 pub fn raster_schedule(g:Graph,caps:Capabilities,optimize:bool) -> Result<Schedule,str> {
@@ -46,6 +46,8 @@ pub struct Frame {
 }
 
 pub fn png(f:Frame) -> std.bytes.Bytes {
+    if f.width == 0 || f.height == 0 || f.width > 8192 || f.height > 8192 ||
+       f.pixels.len() != f.width*f.height { return std.bytes.Bytes.new() }
     let rows = std.bytes.Bytes.with_capacity(f.height*(1+f.width*3))
     for y in 0..f.height {
         rows.push_byte(0)
@@ -88,6 +90,60 @@ pub fn compare(a:Frame,b:Frame,tolerance:f64) -> Result<Difference,str> {
 
 pub struct Layer { pub id:u64, pub data:rakt.spatial.Indexed }
 
+/// One aligned vertex span and its UInt32 index span, in declaration order.
+/// Offsets and bytes refer to the whole immutable upload. Count is in indices.
+@derive(Copy)
+pub struct Span { pub vertices:u64, pub indices:u64, pub count:u64 }
+
+pub struct Raster {
+    pub schedule:Schedule
+    pub lens:rakt.spatial.Projection
+    pub spans:Vec<Span>
+    pub bytes:u64
+}
+
+pub const MAX_RASTER_BYTES:u64 = 128*1024*1024
+
+priv fn largest(v:rakt.spatial.Point) -> f64 {
+    std.f64.max(std.f64.abs(v.x),std.f64.max(std.f64.abs(v.y),std.f64.abs(v.z)))
+}
+
+/// All checks precede native allocation and access. Bound even the
+/// intermediate dot products and the multiplication before lens division.
+pub fn raster_plan(g:Graph,layers:[Layer],camera:rakt.spatial.Camera,caps:Capabilities,optimize:bool)
+    -> Result<Raster,str> {
+    let built = raster_schedule(g,caps,optimize)
+    if built is .Err(reason) { return .Err(reason.clone()) }
+    let .Ok(s) = built else { return .Err("schedule") }
+    let w = g.resources[0].width
+    let h = g.resources[0].height
+    let scale = h/180
+    if scale < 1 || scale > 6 || w != 320*scale || h != 180*scale { return .Err("raster_extent") }
+    let eye = largest(camera.eye)
+    let focal = std.f64.max(camera.focal_px,1.0)
+    if !std.f64.is_finite(camera.yaw) || !std.f64.is_finite(camera.pitch) ||
+       camera.near_m <= 0.0 || camera.near_m > 3.4e38 || camera.focal_px > 3.4e38 ||
+       camera.focal_px < 1.2e-38 || eye*3.0*focal > 3.4e38 { return .Err("raster_camera") }
+    let p = rakt.spatial.projection(camera,w,h)
+    if !rakt.spatial.projection_valid(p) { return .Err("raster_camera") }
+    if layers.len() != s.steps.len() { return .Err("layer_count") }
+    let spans = Vec.with_capacity<Span>(layers.len())
+    let bytes = 0u64
+    for i in 0..layers.len() {
+        if layers[i].id != g.passes[i].id { return .Err("layer_id") }
+        let data = layers[i].data
+        let at = (bytes+15)/16*16
+        if at > MAX_RASTER_BYTES || data.vertices.len() > MAX_RASTER_BYTES-at ||
+           data.indices.len() > MAX_RASTER_BYTES-at-data.vertices.len() { return .Err("layer_bytes") }
+        let .Some(m) = rakt.spatial.chunk_layout(data) else { return .Err("layer_mesh") }
+        let edge = std.f64.max(largest(m.bounds.low),largest(m.bounds.high))
+        if (edge+eye)*3.0*focal > 3.4e38 { return .Err("layer_range") }
+        spans.push(.{vertices:at,indices:at+data.vertices.len(),count:m.count})
+        bytes = at+m.bytes
+    }
+    .Ok(.{schedule:move s,lens:p,spans:move spans,bytes:bytes})
+}
+
 priv fn point(raw:[u8],i:u64) -> rakt.spatial.Point {
     rakt.spatial.v(std.f32.from_bits(std.bytes.load_u32_le(raw,i*16)).to_f64(),
         std.f32.from_bits(std.bytes.load_u32_le(raw,i*16+4)).to_f64(),
@@ -111,21 +167,13 @@ priv fn draw(mut frame:rakt.spatial.View,data:rakt.spatial.Indexed) {
 /// rasterizes directly into the previous pass's backing storage.
 pub fn capture_cpu(g:Graph,layers:[Layer],camera:rakt.spatial.Camera,optimize:bool)
     -> Result<Frame,str> needs { std.sys.Clock } {
-    let built = raster_schedule(g,.{backend:.Cpu,fusion:true},optimize)
+    let built = raster_plan(g,layers,camera,.{backend:.Cpu,fusion:true},optimize)
     if built is .Err(reason) { return .Err(reason.clone()) }
-    let .Ok(s) = built else { return .Err("schedule") }
-    let w = g.resources[0].width
-    let h = g.resources[0].height
-    let scale = h/180
-    if scale < 1 || scale > 6 || w != 320*scale || h != 180*scale ||
-       !rakt.spatial.projection_valid(rakt.spatial.projection(camera,w,h)) { return .Err("raster_extent") }
-    if layers.len() != s.steps.len() { return .Err("layer_count") }
-    for i in 0..layers.len() {
-        if layers[i].id != g.passes[i].id || rakt.spatial.chunk_layout(layers[i].data) is .None {
-            return .Err("layer_mesh")
-        }
-    }
-    let frame = rakt.spatial.scaled(camera,scale)
+    let .Ok(plan) = built else { return .Err("schedule") }
+    let w = plan.lens.width
+    let h = plan.lens.height
+    let s = move plan.schedule
+    let frame = rakt.spatial.scaled(camera,h/180)
     let times:Vec<Stamp> = []
     for i in 0..s.steps.len() {
         let step = s.steps[i]

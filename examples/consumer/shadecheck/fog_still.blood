@@ -1,0 +1,132 @@
+namespace shadecheck
+
+@derive(std.Json)
+priv struct StillFogRow {
+    origin:f64, frame:u64, cpu_thick:f64, device_thick:f64, cpu_puffs:u64=0, device_puffs:u64=0,
+    different:u64=0, light_error:f64=0.0, sums_error:f64=0.0, calls:u64=2, bytes:u64
+}
+@derive(std.Json)
+priv struct StillFog { ok:bool, device:str, software:bool, boxes:u64, rows:Vec<StillFogRow> }
+@derive(std.Json)
+priv struct StillFogCleanup { ok:bool, software:bool, allocation_refused:bool, dispatch_refused:bool }
+
+/// A narrow puff on the centre of one fog cell, then clear air. The CPU and
+/// device visit the same cell centres. Each dispatch keeps the previous
+/// output so the second frame would reveal accidental reuse.
+priv fn still_fog(mut d:vulkan.Device,mut p:vulkan.Pen,mut result:StillFog,offset:f64,legacy:bool,absolute:bool,failure:FogFailure) -> Result<bool,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs } {
+    let boxes = rakt.haze.boxes(8,8,8) ?? return .Err(.{call:"fog boxes",code:-1})
+    let zero = rakt.spatial.v(0.0,0.0,0.0)
+    let eye = rakt.lamps.Eye {eye:rakt.spatial.v(offset,0.0,0.0),forward:rakt.spatial.v(0.0,0.0,1.0),side:rakt.spatial.v(1.0,0.0,0.0),
+        up:rakt.spatial.v(0.0,1.0,0.0),wide:1.0,tall:1.0,near:1.0,far:256.0}
+    let sky = rakt.haze.Sky {way:rakt.spatial.v(0.0,-1.0,0.0),sun:zero,around:rakt.spatial.v(2.0,1.0,0.5)}
+    let sun = rakt.lamps.cast([],64,[])
+    let close = rakt.lamps.sort(eye,[]) ?? return .Err(.{call:"fog lamps",code:-1})
+    let atlas = rakt.lamps.atlas()
+    let depth = Vec.filled<f64>(64,eye.far)
+    let z = std.f64.sqrt(2.0)
+    let mist = rakt.haze.Medium {puffs:[.{place:rakt.spatial.v(offset-z/8.0,z/8.0,z),half:rakt.spatial.v(0.02,0.02,0.02),thick:0.4,edge:0.01}]}
+    let kept:Vec<vulkan.Buffer> = []
+    defer {
+        for b in move kept { vulkan.drop_buffer(d,move b) }
+    }
+    for size in [512u64*16,512*16,8*8*9*16] {
+        match vulkan.buffer(mut d,mut p,size) { .Ok(x) => { kept.push(move x) }, .Err(e) => { return .Err(move e) } }
+    }
+    let origin = if absolute { zero } else { eye.eye }
+    let focal = (4u64*8+3)*4+3
+    for tick in 0u64..2 {
+        let air = if tick == 0 { mist } else { rakt.haze.Medium {} }
+        let past:Option<rakt.lamps.Eye> = if tick == 0 { .None } else { .Some(eye) }
+        let args = (if legacy {
+            rakt.haze.fog_numbers([8,8,8],tick+1,past,eye,air,sky,sun,close)
+        } else {
+            rakt.haze.fog_frame_numbers_from([8,8,8],tick+1,past,eye,air,sky,sun,close,false,origin)
+        }) ?? return .Err(.{call:"fog numbers",code:-1})
+        rakt.haze.fill(mut boxes,eye,air,sky,sun,[],close,atlas,depth.view_of(),false)
+        let lists:Vec<vulkan.Buffer> = []
+        defer {
+            for b in move lists { vulkan.drop_buffer(d,move b) }
+        }
+        let puffs = rakt.haze.puff_rows_from(air,origin)
+        for i in 0u64..9 {
+            if i == 8 && failure is .Allocation { return .Err(.{call:"forced final frame allocation",code:-1}) }
+            let buffer = match (match i {
+                0 => room(mut d,mut p,depth.view_of()), 1 => room(mut d,mut p,puffs.view_of()),
+                5 => whole(mut d,mut p,close.first.view_of()), _ => room(mut d,mut p,[])
+            }) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+            lists.push(move buffer)
+        }
+        let before = kept[1-tick]
+        let current = kept[tick]
+        let at:Vec<u64> = []
+        for b in lists { at.push(b.address) }
+        at.push(before.address)
+        at.push(current.address)
+        if once(mut d,mut p,rakt.kernels.fog(),at.view_of(),args.view_of(),512) is .Err(e) { return .Err(move e) }
+        let rays = if failure is .Dispatch { 0 } else { 64 }
+        if once(mut d,mut p,rakt.kernels.fog_sum(),[current.address,kept[2].address],args.view_of(),rays) is .Err(e) { return .Err(move e) }
+        let glow = rakt.haze.glow_of(boxes)
+        let sums = rakt.haze.sums_of(boxes)
+        let row = StillFogRow {origin:offset,frame:tick+1,cpu_thick:glow[focal],device_thick:vulkan.getf(current,focal),bytes:args.len()*4}
+        for b in kept { row.bytes += b.size }
+        for b in lists { row.bytes += b.size }
+        for i in 0..glow.len() {
+            let got = vulkan.getf(current,i)
+            if i%4 == 3 {
+                if glow[i] > 0.0 { row.cpu_puffs += 1 }
+                if got > 0.0 { row.device_puffs += 1 }
+            }
+            let gap = std.f64.abs(glow[i]-got)
+            if !(gap <= 0.00001) { row.different += 1 }
+            row.light_error = std.f64.max(row.light_error,gap)
+        }
+        for i in 0..sums.len() {
+            let gap = std.f64.abs(sums[i]-vulkan.getf(kept[2],i))
+            if !std.f64.is_finite(gap) { result.ok = false }
+            row.sums_error = std.f64.max(row.sums_error,gap)
+        }
+        if row.different != 0 || !(row.sums_error <= 0.00001) || row.cpu_puffs != 1-tick ||
+            row.device_puffs != row.cpu_puffs || row.cpu_thick != (if tick == 0 { 0.4 } else { 0.0 }) { result.ok = false }
+        result.rows.push(move row)
+    }
+    .Ok(true)
+}
+
+priv fn fog_still_demo(mut p:vulkan.Pen,origins:[f64],legacy:bool,absolute:bool) -> u8 needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let d = match vulkan.open(mut p,"",true,[]) {
+        .Ok(x) => x, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 }
+    }
+    defer vulkan.shut(move d)
+    let result = StillFog {ok:true,device:d.name.clone(),software:d.kind == 4,boxes:512,rows:[]}
+    for offset in origins {
+        if still_fog(mut d,mut p,mut result,offset,legacy,absolute,.Clean) is .Err(e) {
+            std.sys.Stdio.eprintln("${e.call} ${e.code}")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(result)}\n") ?? return 3
+    if result.ok { 0 } else { 1 }
+}
+
+priv fn fog_still_cleanup_demo(mut p:vulkan.Pen) -> u8 needs {
+    vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio
+} {
+    let d = match vulkan.open(mut p,"",true,[]) {
+        .Ok(x) => x, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 }
+    }
+    defer vulkan.shut(move d)
+    let software = d.kind == 4
+    let result = StillFog {ok:true,device:d.name.clone(),software:software,boxes:512,rows:[]}
+    let allocation = match still_fog(mut d,mut p,mut result,0.0,false,false,.Allocation) {
+        .Ok(_) => false,
+        .Err(e) => e.call == "forced final frame allocation" && e.code == -1
+    }
+    let dispatch = match still_fog(mut d,mut p,mut result,0.0,false,false,.Dispatch) {
+        .Ok(_) => false,
+        .Err(e) => e.call == "spread" && e.code == -1
+    }
+    let ok = allocation && dispatch
+    let report = StillFogCleanup {ok:ok,software:software,allocation_refused:allocation,dispatch_refused:dispatch}
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 3
+    if ok { 0 } else { 1 }
+}

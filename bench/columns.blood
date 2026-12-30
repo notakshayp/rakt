@@ -1,0 +1,115 @@
+namespace rakt.checks
+
+/// The full 132-tick trace from the closed-form snow-check reference.
+/// Check that independent path first, then require every pool to match it.
+priv const SNOW_STATE:str = "e82626544196ca777b07a55c63be157bd631bd187c99764d9b305d4336c538ca"
+
+priv fn column_run(v:std.json.Value,available:u64) -> bool {
+    for key in ["allocations","worker_allocations","copies","worker_copies"] {
+        if obj(v,key).as_u64() != .Some(0) { return false }
+    }
+    let table = num(v,"table_bytes")
+    let field = num(v,"field_bytes")
+    let limit = 64u64*1024*1024
+    // Lower bounds use occupied rows, not reserved capacity. Each transform
+    // keeps a member, rotation, scale, three basis vectors, two rates, two
+    // pairs of positions with stamps, two indices and one edge per child.
+    let point = std.mem.size_of<rakt.spatial.Point>()
+    let index = std.mem.size_of<(u64,u64)>()
+    let row = std.mem.size_of<rakt.entities.Member>()+std.mem.size_of<rakt.motion.Q>()+10*point+2*std.mem.size_of<u64>()+2*index
+    // The live and pending snow samples each have three u64 values and a stamp.
+    let light = std.mem.size_of<rakt.entities.Handle>()+8*std.mem.size_of<u64>()
+    if table < 100000*row+1886*index || field < 100000*light || table > limit || field > limit-table { return false }
+    yes(v,"ok") && yes(v,"timed") && available > 0 && num(v,"width") == available &&
+        num(v,"rows") == 100000 && num(v,"children") == 1886 && num(v,"warm") == 12 &&
+        num(v,"measured") == 120 && num(v,"checked") == 13200000 && num(v,"control") == 1 &&
+        num(v,"legacy") == 7 && num(v,"p50_ns") > 0 && num(v,"p95_ns") >= num(v,"p50_ns") &&
+        num(v,"peak_ns") >= num(v,"p95_ns") && num(v,"field_p95_ns") > 0 &&
+        num(v,"combined_p95_ns") >= std.num.max(num(v,"p95_ns"),num(v,"field_p95_ns")) &&
+        rakt.host.string(v,"state") == SNOW_STATE
+}
+
+/// Use separate processes so the task pool really starts at each width.
+/// Machine-dependent time is an observation. The simulation and allocation
+/// invariants must hold on every machine, including a single-worker host.
+priv fn column_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio } {
+    let name = "Entity columns"
+    if output(consumer,"blood",["build","snowcheck.main","--release","-o","snow-check"]) is .None {
+        report(mut r,name,"fail","Could not build the standalone snow scene","null")
+        return
+    }
+    let reference = output(consumer,"./snow-check",["reference"]) ?? ""
+    if reference != SNOW_STATE {
+        report(mut r,name,"fail","The snow reference differs from the expected 132-tick trace",std.json.encode(reference))
+        return
+    }
+    let rows:Vec<str> = []
+    let widths:Vec<u64> = []
+    let note = ""
+    let valid = true
+    for n in ASKED {
+        let v = parse(output(consumer,"env",["BLOOD_THREADS=$n","./snow-check"]) ?? "")
+        let probe = parse(output(consumer,"env",["BLOOD_THREADS=$n","./snow-check","width"]) ?? "")
+        let available = probe.as_u64() ?? 0
+        if available > n || !column_run(v,available) { valid = false }
+        widths.push(num(v,"width"))
+        rows.push(v.encode())
+        note.push(" ${num(v,"p95_ns")}/${num(v,"combined_p95_ns")}")
+    }
+    let data = width_data(widths.view_of(),rows)
+    if valid && lone(widths.view_of()) {
+        report(mut r,name,"skip","Only one worker available for the 100,000-row comparison",data.encode())
+        return
+    }
+    metric(mut r,name,valid && spread(widths.view_of()),
+        "100,000 active · ${width_note(widths.view_of())} · move / move + field p95 ns$note",data)
+}
+
+priv fn column_fixture() -> std.json.Value {
+    parse(r#"{"ok":true,"timed":true,"width":1,"rows":100000,"children":1886,"warm":12,"measured":120,"checked":13200000,"control":1,"legacy":7,"allocations":0,"copies":0,"worker_allocations":0,"worker_copies":0,"table_bytes":42432768,"field_bytes":8800000,"p50_ns":3,"p95_ns":4,"peak_ns":5,"field_p95_ns":4,"combined_p95_ns":8,"state":"e82626544196ca777b07a55c63be157bd631bd187c99764d9b305d4336c538ca"}"#)
+}
+
+test "entity columns reject a false trace even if every pool reports the same 64 characters" {
+    let one = column_fixture()
+    let state = rakt.host.string(one,"state")
+    assert column_run(one,1)
+    // A fault in the output at tick 14, row 2048 added one to the light
+    // after all row checks. The simulation and the wrong-child test passed.
+    let altered = "a141de1e5fa29cf600420bdaa30637c6209d5d714ddc6c28892ec9d15e3bd5a8"
+    for n in ASKED {
+        let row = std.text.replace(one.encode(),"\"width\":1","\"width\":$n")
+        assert column_run(parse(row),n)
+        assert !column_run(parse(std.text.replace(row,state,altered)),n)
+    }
+    for wrong in ["zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+                  "0000000000000000000000000000000000000000000000000000000000000000",
+                  "e82626544196ca777b07a55c63be157bd631bd187c99764d9b305d4336c538cb",
+                  "", "short"] {
+        let bad = parse(std.text.replace(one.encode(),state,wrong))
+        assert !column_run(bad,1)
+    }
+    assert !column_run(parse(std.text.replace(one.encode(),"\"state\"","\"missing\"")),1)
+}
+
+test "entity columns claims need every width, all 132 steps and the bad child" {
+    let one = column_fixture()
+    assert column_run(one,1)
+    assert !column_run(.Null,1) && !column_run(parse(r#"{"ok":true,"width":1}"#),1)
+    assert !column_run(parse(std.text.replace(one.encode(),"\"control\":1","\"control\":0")),1)
+    assert !column_run(parse(std.text.replace(one.encode(),"13200000","100000")),1)
+    assert !column_run(parse(std.text.replace(one.encode(),"42432768","67108864")),1)
+    assert !column_run(parse(std.text.replace(one.encode(),"\"allocations\":0","\"allocations\":1")),1)
+    assert !column_run(parse(std.text.replace(one.encode(),"\"width\":1","\"width\":4")),1)
+}
+
+test "entity columns reject missing buffer payload or a truncated worker pool" {
+    let one = column_fixture()
+    assert column_run(one,1)
+    assert !column_run(parse(std.text.replace(one.encode(),"42432768","1")),1)
+    assert !column_run(parse(std.text.replace(one.encode(),"8800000","1")),1)
+    // A two-worker measurement can be valid on a capped host, but cannot
+    // document a run where the independent process started four workers.
+    let two = parse(std.text.replace(one.encode(),"\"width\":1","\"width\":2"))
+    assert column_run(two,2)
+    assert !column_run(two,4)
+}

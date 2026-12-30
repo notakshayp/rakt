@@ -1,5 +1,7 @@
 # World streaming
 
+For authored placement pages, story links, layer changes and persistent edits, see [Placed worlds](cell-worlds.md).
+
 Use [rakt.streaming](../engine/streaming.blood) for a finite grid of square cells. The game supplies assets, floor heights, source positions and worker code. The engine owns request priority, staging, proxy selection, handle lifetime and publication. [Yard](../examples/consumer/yard/stream.blood) is a complete standalone game package consumer.
 
 ## Owner loop

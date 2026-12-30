@@ -40,6 +40,8 @@ pub fn submit_probe(mut f:GeometryInspection,m:Indexed,owner:u32,tier:u32,swatch
         let b = inspection_vertex(verts,std.bytes.load_u32_le(ids,i*12+4).to_u64()*16)
         let c = inspection_vertex(verts,std.bytes.load_u32_le(ids,i*12+8).to_u64()*16)
         let w = std.bytes.load_u32_le(verts,ia+12)
+        let tag = w>>24
+        let material = if tag == 0x98 { (tag<<16)|scene_selector_slot(w>>16) } else { tag }
         let mapped = (w & 0x80000000) != 0
         let paint = if mapped { swatch } else { w & 0xffffff }
         let normal = cross(minus(b,a),minus(c,a))
@@ -48,7 +50,7 @@ pub fn submit_probe(mut f:GeometryInspection,m:Indexed,owner:u32,tier:u32,swatch
         let sign = if dot(normal,minus(f.camera.camera.eye,a)) < 0.0 { -1.0 } else { 1.0 }
         let k = sign/length
         let direction = v(normal.x*k,normal.y*k,normal.z*k)
-        f.faces.push(.{normal:direction,owner:owner,material:w>>24,tier:tier,mapped:mapped})
+        f.faces.push(.{normal:direction,owner:owner,material:material,tier:tier,mapped:mapped})
         let index = f.faces.len().to_u32()
         if main_view { triangle(mut f.camera,a,b,c,paint,index) }
         if light_view && (w & 0x20000000) == 0 { triangle(mut f.light,a,b,c,paint,index) }
@@ -73,16 +75,36 @@ priv fn normal_code(x:f64) -> u32 {
     std.f64.clamp(127.5+127.5*x,0.0,255.0).to_u32()
 }
 
-priv fn inspection_shadow(f:View,point:Point) -> bool {
+priv fn inspection_shadow(f:View,point:Point,normal:Point) -> bool {
     let q = camera_space(f,point)
-    if q.z < std.f64.max(0.001,f.camera.near_m) { return false }
-    let px = screen(q,f.camera.focal_px,1.0)
-    if px.x < 0.0 || px.x >= 320.0 || px.y < 0.0 || px.y >= 180.0 { return false }
-    f.depth[px.y.to_u64()*320+px.x.to_u64()] > px.z*1.008
+    let near = std.f64.max(0.001,f.camera.near_m)
+    if q.z < near { return false }
+    let focal = f.camera.focal_px
+    let px = screen(q,focal,1.0)
+    if !(px.x >= 0.0 && px.x < 320.0 && px.y >= 0.0 && px.y < 180.0) { return false }
+    let x = px.x.to_u64()
+    let y = px.y.to_u64()
+    let stored = f.depth[y*320+x]
+    if stored <= 0.0 { return false }
+    // Reciprocal depth is affine across the projected receiver plane. Compare
+    // at the sampled texel's center, where the light view rasterized depth.
+    let plane = dot(normal,minus(point,f.camera.eye))
+    let wanted = px.z
+    if std.f64.abs(plane) > 0.00000001 {
+        let dx = x.to_f64()+0.5-px.x
+        let dy = y.to_f64()+0.5-px.y
+        let tap = px.z+(dx*dot(normal,f.side)+dy*dot(normal,f.up))/(focal*plane)
+        // At a grazing angle the tap can intersect behind the light or before
+        // its near plane. Retain the receiver depth for those taps.
+        if tap > 0.0 && tap <= 1.0/near { wanted = tap }
+    }
+    stored > wanted*1.008
 }
 
 /// The depth preview is linear from white at the eye to black at far_m.
-/// Material and object maps retain exact IDs in RGB, with zero for empty.
+/// The material map keeps the high byte for legacy faces. Typed materials
+/// encode 0x980000 plus their zero-based table slot. Use the object map to
+/// identify the background, since a legacy face can have material byte zero.
 /// Detail encodes tier+1, leaving zero for the background.
 pub fn inspection_maps(f:GeometryInspection,far_m:f64,sky:u32) -> Option<InspectionMaps> {
     lit_inspection(f,far_m,sky,.None)
@@ -106,7 +128,7 @@ pub fn lit_inspection(f:GeometryInspection,far_m:f64,sky:u32,source:Option<rakt.
         let p = face.normal
         let distance = 1.0/f.camera.depth[j]
         let world = position(f.camera,j%320,j/320,distance)
-        let lit = !inspection_shadow(f.light,world)
+        let lit = !inspection_shadow(f.light,world,p)
         let direction = minus(f.light.camera.eye,world)
         let cosine = std.f64.abs(dot(direction,p))/std.f64.max(0.001,std.f64.sqrt(dot(direction,direction)))
         let amount = (if lit { 138.0+114.0*cosine } else { 95.0 }).to_u32()
@@ -144,4 +166,50 @@ test "inspection reads indexed geometry and never labels empty pixels as fine ge
             assert proof.owners.rgb[i] == 7 && proof.detail.rgb[i] == 3 && proof.normals.rgb[i] != 0
         } else { assert proof.detail.rgb[i] == 0 && proof.color.rgb[i] == 0x33cc77 }
     }
+}
+
+priv fn sloped_inspection(blocker:bool) -> Option<InspectionMaps> {
+    let camera = Camera {eye:v(0.0,0.0,0.0),focal_px:140.0,near_m:0.43}
+    let light = Camera {eye:v(0.03,-0.01,0.02),focal_px:80.0,near_m:0.43}
+    let probe = inspect_geometry(camera,light)
+    // A single receiver plane crosses the near plane and the left view edge.
+    let a = v(-0.56,-0.7,0.20)
+    let b = v(0.35,-0.7,4.75)
+    let c = v(0.35,0.7,4.75)
+    let d = v(-0.56,0.7,0.20)
+    let receiver = std.bytes.Bytes.new()
+    for p in [a,b,c,a,c,d] { append_world(mut receiver,p,0x998866) }
+    if !submit_probe(mut probe,indexed(receiver),7,1,0,true,true) { return .None }
+    if blocker {
+        let caster = std.bytes.Bytes.new()
+        for p in [v(-0.20,-0.20,1.2),v(0.20,-0.20,1.2),v(0.0,0.22,1.2)] {
+            append_world(mut caster,p,0xffffff)
+        }
+        if !submit_probe(mut probe,indexed(caster),8,1,0,false,true) { return .None }
+    }
+    inspection_maps(probe,20.0,0x9bc2cb)
+}
+
+test "geometry inspection keeps a clipped sloped receiver lit without hiding its occluder" {
+    let clear = sloped_inspection(false) ?? { assert false; return }
+    let covered = sloped_inspection(true) ?? { assert false; return }
+    let edge = 90*320
+    let center = edge+160
+    assert clear.occupied > 10000 && clear.shaded == 0
+    assert covered.occupied == clear.occupied && covered.shaded > 100
+    assert covered.owners.rgb.view_of() == clear.owners.rgb.view_of()
+    assert covered.depth.rgb.view_of() == clear.depth.rgb.view_of()
+    assert clear.owners.rgb[edge] == 7 && covered.shadow.rgb[edge] == 0xffffff
+    assert clear.shadow.rgb[center] == 0xffffff && covered.shadow.rgb[center] == 0x202020
+}
+
+test "inspection shadow keeps a grazing blocker and skips points outside the light view" {
+    let light = begin(.{eye:v(0.0,0.0,0.0),focal_px:80.0,near_m:0.43})
+    triangle(mut light,v(-0.20,-0.20,1.2),v(0.20,-0.20,1.2),v(0.0,0.22,1.2),0xffffff,1)
+    // This ray lies in the receiver plane, so a slope at the tap is undefined.
+    assert inspection_shadow(light,v(0.0,0.0,2.0),v(1.0,0.0,0.0))
+    // The tap lies in front of the near plane after a millimetre of motion.
+    assert inspection_shadow(light,v(0.001,0.0,2.0),v(1.0,0.0,0.0))
+    assert !inspection_shadow(light,v(0.0,0.0,0.42),v(0.0,0.0,1.0))
+    assert !inspection_shadow(light,v(-6.0,0.0,2.0),v(0.0,0.0,1.0))
 }

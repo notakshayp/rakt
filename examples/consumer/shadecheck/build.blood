@@ -1,5 +1,56 @@
 namespace shadecheck
 
+/// Two new columns between much older ones. The cubic weights of -1/16
+/// on each outer tap would make age negative at the half-pixel step.
+@derive(std.Json)
+priv struct EdgeRow { pixels:u64, age:f64, bad_age:u64, bad_motion:u64, moving:u64, parameters:u64 }
+priv fn edge_ok(q:EdgeRow) -> bool { q.pixels == 64 && q.age == 1.0 && q.bad_age == 0 && q.bad_motion == 0 && q.moving == 16 && q.parameters >= 28 }
+priv fn edge_history(mut p:vulkan.Pen) -> Result<EdgeRow,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+    let b = rakt.upscale.build(8,8) ?? return .Err(.{call:"edge",code:-1})
+    let f = rakt.upscale.Frame {wide:8,tall:8,shift_x:0.0,shift_y:0.0,dots:Vec.filled<rakt.upscale.Dot>(64,.{r:0.0,g:0.0,b:0.0,depth:1.0})}
+    let _ = rakt.upscale.rows(mut b,f,24.0) ?? return .Err(.{call:"edge start",code:-1})
+    for i in 0u64..64 {
+        // The other axis holds the two adjacent singles just below and
+        // exactly at half the smallest positive half. Only the tie rounds up.
+        if i%8 == 4 { f.dots[i].move_x = 0.0625; f.dots[i].move_y = std.f32.from_bits(0x32ffffff).to_f64() }
+        if i%8 == 1 { f.dots[i].move_y = -0.03125; f.dots[i].move_x = std.f32.from_bits(0x33000000).to_f64() }
+    }
+    let s = rakt.upscale.rows(mut b,f,24.0) ?? return .Err(.{call:"edge step",code:-1})
+    let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    let lists:Vec<vulkan.Buffer> = []
+    for j in 0u64..5 {
+        match (match j {
+            0 => floats(mut d,mut p,s.colors.view_of()), 1 => floats(mut d,mut p,s.moves.view_of()),
+            2 => room(mut d,mut p,s.falls.view_of()), _ => vulkan.buffer(mut d,mut p,64*20)
+        }) { .Ok(x) => { lists.push(move x) }, .Err(e) => { return .Err(move e) } }
+    }
+    // Seed black pixels with only age and depth. Independent constants for
+    // binary16 1 and 24 make this a check of both reading and writing.
+    for i in 0u64..64 {
+        let age = if i%8 == 3 || i%8 == 4 { 0x3c00u32 } else { 0x4e00u32 }
+        let _ = vulkan.put32(lists[3],i*5,age<<17)
+        for j in 1u64..4 { let _ = vulkan.put32(lists[3],i*5+j,0) }
+        let _ = vulkan.putf(lists[3],i*5+4,1.0)
+    }
+    let at:Vec<u64> = []
+    for list in lists { at.push(list.address) }
+    let before = d.allocated
+    if once(mut d,mut p,rakt.kernels.rebuild(),at.view_of(),s.numbers.view_of(),64) is .Err(e) { return .Err(move e) }
+    let r = EdgeRow {pixels:64,age:0.0,bad_age:0,bad_motion:0,moving:0,parameters:d.allocated-before}
+    for i in 0u64..64 {
+        let got = rakt.upscale.halves(vulkan.get32(lists[4],i*5)>>17)[0]
+        if i == 4 { r.age = got }
+        if got != (if i%8 == 4 { 1.0 } else if i%8 == 3 { 2.0 } else { 24.0 }) { r.bad_age += 1 }
+        let want = if i%8 == 4 { 0x2c00u32 } else if i%8 == 1 { 0xa8000001u32 } else { 0u32 }
+        let motion = vulkan.get32(lists[4],i*5+3)
+        if motion != want { r.bad_motion += 1 }
+        if motion != 0 { r.moving += 1 }
+    }
+    for list in move lists { vulkan.drop_buffer(d,move list) }
+    vulkan.shut(move d)
+    .Ok(move r)
+}
+
 /// A full picture built from few pixels, one row for each frame that reached
 /// the device. Every row compares all pixels with the CPU, the past included:
 /// `off` is the difference in light as a part of its mean, `far` counts pixels
@@ -8,10 +59,12 @@ namespace shadecheck
 /// and the depth that are not finite. `wrong` is the difference in light when
 /// the device believes that nothing moves, with sparks still marked, or -1
 /// where that was not tried, and `wrong_bad` its numbers that are not finite.
-/// `bytes` is all that the example holds at once.
+/// `motion` and `wrong_motion` count packed motion pairs different from the
+/// CPU half conversion. `bytes` counts simultaneous Vulkan buffer allocations
+/// including any alignment and one parameter block at a time.
 @derive(std.Json)
-priv struct BuildRow { wide:u64, tall:u64, frame:u64, small:u64, pixels:u64, mean:f64, off:f64, worst:f64, far:u64, age:f64, usual:f64, deep:f64, wrong:f64, wrong_bad:u64, bad:u64, across:u64, down:u64, calls:u64, bytes:u64, device_ns:u64, cpu_ns:u64 }
-priv fn build_off(color:vulkan.Buffer,usual:vulkan.Buffer,depth:vulkan.Buffer,q:prism.ShadeBuild,mut r:BuildRow) -> f64 needs { vulkan.Heap } {
+priv struct BuildRow { calm:bool, wide:u64, tall:u64, frame:u64, small:u64, pixels:u64, mean:f64, off:f64, worst:f64, far:u64, age:f64, usual:f64, deep:f64, motion:u64 = 0, wrong:f64, wrong_bad:u64, wrong_motion:u64 = 0, bad:u64, across:u64, down:u64, calls:u64, bytes:u64, device_ns:u64, cpu_ns:u64 }
+priv fn build_off(past:vulkan.Buffer,q:prism.ShadeBuild,mut r:BuildRow) -> f64 needs { vulkan.Heap } {
     let sum = 0.0
     let off = 0.0
     r.worst = 0.0
@@ -20,11 +73,13 @@ priv fn build_off(color:vulkan.Buffer,usual:vulkan.Buffer,depth:vulkan.Buffer,q:
     r.age = 0.0
     r.usual = 0.0
     r.deep = 0.0
+    r.motion = 0
     for i in 0..r.pixels {
         let k = rakt.upscale.kept_at(q.a,i) ?? { r.bad += 1; continue }
-        let v = [0.0f64;9]
-        for c in 0u64..4 { v[c] = vulkan.getf(color,i*4+c); v[4+c] = vulkan.getf(usual,i*4+c) }
-        v[8] = vulkan.getf(depth,i)
+        let motion = vulkan.get32(past,i*5+3)
+        let v = rakt.upscale.unpacked([vulkan.get32(past,i*5),vulkan.get32(past,i*5+1),vulkan.get32(past,i*5+2),motion,vulkan.get32(past,i*5+4)])
+        let want_motion = rakt.upscale.to_half(k[6].to_f32())|(rakt.upscale.to_half(k[7].to_f32())<<16)
+        if motion != want_motion { r.motion += 1 }
         for c in 0u64..9 { if !std.f64.is_finite(v[c]) { r.bad += 1 } }
         r.age = std.f64.max(r.age,std.f64.abs(v[3]-k[3]))
         for c in 4u64..8 { r.usual = std.f64.max(r.usual,std.f64.abs(v[c]-k[c])) }
@@ -39,44 +94,72 @@ priv fn build_off(color:vulkan.Buffer,usual:vulkan.Buffer,depth:vulkan.Buffer,q:
     r.mean = sum/(r.pixels*3).to_f64()
     off/std.f64.max(sum,0.000001)
 }
-/// `most` frames at one size.
-priv fn builds(mut p:vulkan.Pen,mut r:Report,wide:u64,tall:u64,most:u64) -> Result<bool,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+/// `most` frames at one size. Two past frames take 40 bytes for each pixel.
+priv fn builds(mut p:vulkan.Pen,mut r:Report,wide:u64,tall:u64,most:u64,calm:bool) -> Result<bool,vulkan.Fault> needs { std.sys.Env, vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
-    let q = prism.shade_build(wide,tall) ?? return .Err(.{call:"build",code:-1})
+    let q = prism.shade_build(wide,tall,calm) ?? return .Err(.{call:"build",code:-1})
     let n = wide*tall
-    // Colors, usual and depth of two frames, then those of a wrong one.
+    // The past of two frames, then that of a wrong one.
     let past:Vec<vulkan.Buffer> = []
-    for i in 0u64..9 { match vulkan.buffer(mut d,mut p,n*(if i%3 == 2 { 4 } else { 16 })) { .Ok(x) => { past.push(move x) }, .Err(e) => { return .Err(move e) } } }
+    let start = d.allocated
+    for _ in 0u64..3 { match vulkan.buffer(mut d,mut p,n*20) { .Ok(x) => { past.push(move x) }, .Err(e) => { return .Err(move e) } } }
+    let kept_bytes = d.allocated-start
     let sent = 0u64
     for t in 0..most {
         let s = prism.shade_build_step(mut q) ?? return .Err(.{call:"build step",code:-1})
         // This one gets lost on its way.
-        if t == 21 { continue }
-        let now = (sent%2)*3
-        let was = 3-now
+        if t == 21 && !calm { continue }
+        let now = sent%2
+        let was = 1-now
         sent += 1
         let still:Vec<f32> = Vec.with_capacity(s.moves.len())
         for i in 0..s.moves.len() { still.push(if i%4 < 2 { 0.0 } else { s.moves[i] }) }
+        let before = d.allocated
         let lists:Vec<vulkan.Buffer> = []
         for i in 0u64..4 { match (match i { 0 => floats(mut d,mut p,s.colors.view_of()), 1 => floats(mut d,mut p,s.moves.view_of()), 2 => room(mut d,mut p,s.falls.view_of()), _ => floats(mut d,mut p,still.view_of()) }) { .Ok(x) => { lists.push(move x) }, .Err(e) => { return .Err(move e) } } }
-        let at:Vec<u64> = [lists[0].address,lists[1].address,lists[2].address,past[was].address,past[was+1].address,past[was+2].address,past[now].address,past[now+1].address,past[now+2].address]
+        let at:Vec<u64> = [lists[0].address,lists[1].address,lists[2].address,past[was].address,past[now].address]
         let ns = match once(mut d,mut p,rakt.kernels.rebuild(),at.view_of(),s.numbers.view_of(),n) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
         let (across,down) = rakt.shade.spread(rakt.kernels.rebuild(),n) ?? return .Err(.{call:"spread",code:-1})
-        let row = BuildRow {wide:wide,tall:tall,frame:t,small:s.colors.len()/4,pixels:n,mean:0.0,off:0.0,worst:0.0,far:0,age:0.0,usual:0.0,deep:0.0,wrong:-1.0,wrong_bad:0,bad:0,across:across,down:down,calls:1,bytes:s.numbers.len()*8,device_ns:ns,cpu_ns:q.cpu_ns}
-        for b in lists { row.bytes += b.size }
-        for b in past { row.bytes += b.size }
-        if t%3 == 2 || t == 12 || t == 18 || t == 22 || t+1 == most {
+        // once frees the parameter buffer before the control reuses the lists.
+        let row = BuildRow {calm:calm,wide:wide,tall:tall,frame:t,small:s.colors.len()/4,pixels:n,mean:0.0,off:0.0,worst:0.0,far:0,age:0.0,usual:0.0,deep:0.0,wrong:-1.0,wrong_bad:0,bad:0,across:across,down:down,calls:1,bytes:kept_bytes+(d.allocated-before),device_ns:ns,cpu_ns:q.cpu_ns}
+        if calm {} else if t%3 == 2 || t == 12 || t == 18 || t == 22 || t+1 == most {
             at[1] = lists[3].address
-            for i in 0u64..3 { at[6+i] = past[6+i].address }
+            at[4] = past[2].address
             if once(mut d,mut p,rakt.kernels.rebuild(),at.view_of(),s.numbers.view_of(),n) is .Err(e) { return .Err(move e) }
-            row.wrong = build_off(past[6],past[7],past[8],q,mut row)
+            row.wrong = build_off(past[2],q,mut row)
             row.wrong_bad = row.bad
+            row.wrong_motion = row.motion
         }
-        row.off = build_off(past[now],past[now+1],past[now+2],q,mut row)
+        row.off = build_off(past[now],q,mut row)
+        if wide == 2560 && tall == 1664 && t == 1 && !calm && std.os.args().contains("--pictures") {
+            if !build_picture(past[now],q,"reference") || !build_picture(past[now],q,"packed") || !build_picture(past[2],q,"no-motion") {
+                return .Err(.{call:"history pictures",code:-1})
+            }
+        }
         r.build.push(move row)
         for b in move lists { vulkan.drop_buffer(d,move b) }
     }
     for b in move past { vulkan.drop_buffer(d,move b) }
     vulkan.shut(move d)
     .Ok(true)
+}
+
+/// Optional matched readbacks. A central 1280 by 720 crop keeps one pixel
+/// per sample. Only the history source changes between the three pictures.
+priv fn build_picture(past:vulkan.Buffer,q:prism.ShadeBuild,name:str) -> bool needs { vulkan.Heap,std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(720*3841)
+    for y in 0u64..720 {
+        out.push_byte(0)
+        for x in 0u64..1280 {
+            let i = (1191-y)*2560+640+x
+            let v = if name == "reference" { rakt.upscale.kept_at(q.a,i) ?? return false }
+                else { rakt.upscale.unpacked([vulkan.get32(past,i*5),vulkan.get32(past,i*5+1),vulkan.get32(past,i*5+2),vulkan.get32(past,i*5+3),vulkan.get32(past,i*5+4)]) }
+            for c in rakt.upscale.light_of(v[0],v[1],v[2]) {
+                if !std.f64.is_finite(c) { return false }
+                out.push_byte((std.f64.pow(std.num.clamp<f64>(c,0.0,1.0),1.0/2.2)*255.0).to_u8())
+            }
+        }
+    }
+    std.sys.Fs.write_atomic("prism-results/shade/history-$name.png",rakt.pixels.png_rgb(1280,720,out.view_of())) ?? return false
+    true
 }

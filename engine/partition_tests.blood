@@ -1,0 +1,719 @@
+namespace rakt.partition
+
+priv fn strip() -> Grid { .{key:7,columns:4,rows:1,edge_mm:10000,layers:7} }
+
+priv fn parts() -> Parts { .{ground:2,collision:3,route:4,lamp:5,sound:6,floor_mm:-40,ambient:2} }
+
+priv fn traveller(x:f64) -> Player { .{id:1,x:x,z:5.0,radius:0} }
+
+priv fn small_grid(edge:u64) -> Option<World> {
+    let g = Grid {key:2,columns:4,rows:4,edge_mm:edge,layers:7}
+    let pack = std.bytes.Bytes.new()
+    let pages:Vec<Page> = []
+    for i in 0u64..16 {
+        let part = parts()
+        part.floor_mm = i.to_i64()
+        pages.push(append(mut pack,g,i,part,[]) ?? return .None)
+    }
+    let raw = directory(g,pages.view_of(),[],pack.view_of()) ?? return .None
+    open(raw.view_of(),.{pages:16,reads:1,edits:0})
+}
+
+test "placed world locates decimal metre boundaries on both sides of each edge" {
+    // At 1.001 m the old scaled index rounds below one. At the previous
+    // float before 1.122 m the same calculation rounds up to one.
+    for edge in [1001u64,1122,13719,1000000] {
+        let w = small_grid(edge) ?? { assert false; return }
+        for i in 1u64..5 {
+            let seam = (edge*i).to_f64()/1000.0
+            let before = std.f64.from_bits(std.f64.to_bits(seam)-1)
+            let after = std.f64.from_bits(std.f64.to_bits(seam)+1)
+            assert cell(w,before,0.0) == .Some(i-1)
+            assert cell(w,0.0,before) == .Some(4*(i-1))
+            assert cell(w,before,before) == .Some(5*(i-1))
+            for x in [seam,after] {
+                if i == 4 {
+                    assert cell(w,x,0.0) is .None && cell(w,0.0,x) is .None
+                    assert ground(w,x,x) is .None
+                } else {
+                    assert cell(w,x,0.0) == .Some(i) && cell(w,0.0,x) == .Some(4*i)
+                    assert ground(w,x,x) == .Some(5*i.to_i64())
+                }
+            }
+        }
+    }
+}
+
+test "placed world rejects either axis outside the origin and the far boundary without moving" {
+    let w = small_grid(1001) ?? { assert false; return }
+    assert cell(w,-0.0,0.0) == .Some(0)
+    let p = Player {id:2,x:1.001,z:2.002,radius:0,vx:1.001}
+    assert advance(mut w,1,[p],0)
+    assert selected(w).len() == 2
+    assert selected(w)[0].cell == 9 && selected(w)[1].cell == 10
+    for x in [-0.001f64,std.f64.from_bits(0x8000000000000001),4.004,1.0e308,
+              -f64.INFINITY,f64.INFINITY,f64.NAN] {
+        assert cell(w,0.0,x) is .None && cell(w,x,0.0) is .None
+        assert !advance(mut w,2,[.{id:2,x:x,z:0.0}],0)
+        assert !advance(mut w,2,[.{id:2,x:0.0,z:x}],0)
+        assert stats(w).tick == 1 && selected(w).len() == 2 && selected(w)[0].cell == 9
+    }
+}
+
+test "placed world classifies every seam of a maximum length axis" {
+    // Compute each boundary independently from its integer millimetres. A
+    // sequence of additions in metres would accumulate rounding errors.
+    for edge in [1000u64,1001,1122,999999,1000000] {
+        for i in 1u64..65537 {
+            let m = (i*edge).to_f64()/1000.0
+            let lower = std.f64.from_bits(std.f64.to_bits(m)-1)
+            let upper = std.f64.from_bits(std.f64.to_bits(m)+1)
+            assert interval(lower,edge,65536) == .Some(i-1)
+            if i < 65536 {
+                assert interval(m,edge,65536) == .Some(i)
+                assert interval(upper,edge,65536) == .Some(i)
+            } else {
+                assert interval(m,edge,65536) is .None
+                assert interval(upper,edge,65536) is .None
+            }
+        }
+    }
+}
+
+/// One object in cell zero crosses into cell one, the other stays at home.
+priv fn sample_strip() -> (Vec<Page>,std.bytes.Bytes) { sample_for(strip()) }
+
+priv fn sample_for(g:Grid) -> (Vec<Page>,std.bytes.Bytes) {
+    let data = std.bytes.Bytes.new()
+    let pages:Vec<Page> = []
+    for i in 0u64..4 {
+        let row = Thing {asset:1,x_mm:if i==0 { 9900 } else { 5000 },z_mm:5000,radius_mm:200,value:9}
+        let p = append(mut data,g,i,parts(),[row,.{asset:2,x_mm:100,z_mm:100,layers:5}]) ?? { assert false; return ([],std.bytes.Bytes.new()) }
+        pages.push(p)
+    }
+    (move pages,move data)
+}
+
+test "placed world refuses pages with a stale grid before publishing a neighbour" {
+    let g = Grid {key:273,columns:2,rows:1,edge_mm:1000,layers:7}
+    let wide = g
+    wide.edge_mm = 2000
+    let item = Thing {asset:5,x_mm:900,z_mm:500,radius_mm:200}
+    let pack = std.bytes.Bytes.new()
+    let stale = append(mut pack,wide,0,parts(),[item]) ?? { assert false; return }
+    let east = append(mut pack,g,1,parts(),[]) ?? { assert false; return }
+    // The same bytes touch only cell 0 on the wider grid. Neither the
+    // offset nor the page checksum detects the missing east dependency.
+    assert directory(g,[stale,east],[],pack.view_of()) is .None
+    let fresh = std.bytes.Bytes.new()
+    let west = append(mut fresh,g,0,parts(),[item]) ?? { assert false; return }
+    let raw = directory(g,[west,east],[],pack.view_of()) ?? { assert false; return }
+    let w = open(raw.view_of(),.{pages:2}) ?? { assert false; return }
+    let p = Player {id:1,x:1.5,z:0.5,radius:0}
+    assert audit(w,pack.view_of()) && advance(mut w,1,[p],0)
+    assert !active(w,1) && reads(w).len()==1 && reads(w)[0].cell==0
+    let job = reads(w)[0]
+    assert answer(mut w,job,pack.view_of()) && advance(mut w,2,[p],0)
+    assert active(w,1) && !active(w,0) && thing(w,0,0)==.Some(item)
+}
+
+test "placed world refuses pages from another grid even with identical placement bytes" {
+    let (pages,data) = sample_strip()
+    let g = strip()
+    for i in 0u64..4 {
+        let other = g
+        if i==0 { other.key += 1 }
+        else if i==1 { other.columns = 2; other.rows = 2 }
+        else if i==2 { other.edge_mm += 1 }
+        else { other.layers = 15 }
+        let (alternate,pack) = sample_for(other)
+        assert pack.len()==data.len()
+        for k in 0..data.len() { assert pack.view_of()[k]==data.view_of()[k] }
+        assert directory(other,alternate.view_of(),[],pack.view_of()) is .Some(_)
+        // Only the last page came from a different authoring pass.
+        alternate[3] = pages[3]
+        assert directory(other,alternate.view_of(),[],pack.view_of()) is .None
+    }
+}
+
+test "placed world refuses pages paired with a stale value or boundary in the final pack" {
+    let g = Grid {key:7,columns:2,rows:1,edge_mm:10000,layers:7}
+    let first = Thing {asset:1,x_mm:100,z_mm:3000}
+    let last = Thing {asset:2,x_mm:5000,z_mm:5000,radius_mm:200,value:55}
+    let pack = std.bytes.Bytes.new()
+    let west = append(mut pack,g,0,parts(),[first]) ?? { assert false; return }
+    let east = append(mut pack,g,1,parts(),[last]) ?? { assert false; return }
+    let original = directory(g,[west,east],[],pack.view_of()) ?? { assert false; return }
+    for i in 0u64..2 {
+        let fresh = std.bytes.Bytes.new()
+        let next = last
+        if i==0 { next.value += 1 } else { next.x_mm = 100 }
+        let a = append(mut fresh,g,0,parts(),[first]) ?? { assert false; return }
+        let b = append(mut fresh,g,1,parts(),[next]) ?? { assert false; return }
+        assert fresh.len()==pack.len()
+        assert directory(g,[a,b],[],fresh.view_of()) is .Some(_)
+        assert directory(g,[a,east],[],fresh.view_of()) is .None
+        assert directory(g,[west,b],[],pack.view_of()) is .None
+        let w = open(original.view_of(),.{}) ?? { assert false; return }
+        assert !audit(w,fresh.view_of()) && audit(w,pack.view_of())
+    }
+    assert directory(g,[west,east],[],[]) is .None
+    assert directory(g,[west,east],[],pack.view_of()[0..pack.len()-1]) is .None
+    pack.push_byte(0)
+    assert directory(g,[west,east],[],pack.view_of()) is .None
+}
+
+test "placed world refuses malformed links, short directories and broken page data" {
+    let (pages,data) = sample_strip()
+    let g = strip()
+    assert directory(g,pages.view_of(),[.{from:0,to:4}],data.view_of()) is .None
+    assert directory(g,pages.view_of(),[.{from:2,to:2}],data.view_of()) is .None
+    assert directory(g,pages.view_of(),[.{from:1,to:2},.{from:1,to:2}],data.view_of()) is .None
+    assert directory(g,pages.view_of(),[.{from:0,to:1,layers:8}],data.view_of()) is .None
+    assert directory(g,pages[0..3],[],data.view_of()) is .None
+    let file = directory(g,pages.view_of(),[],data.view_of()) ?? { assert false; return }
+    assert open(file.view_of()[0..file.len()-1],.{}) is .None
+    let w = open(file.view_of(),.{}) ?? { assert false; return }
+    assert advance(mut w,1,[traveller(5.0)],7)
+    let job = reads(w)[0]
+    assert !answer(mut w,job,data.view_of()[0..job.bytes-1])
+    assert advance(mut w,2,[traveller(5.0)],7) && reads(w).len()==1
+    let again = reads(w)[0]
+    assert !answer(mut w,again,data.view_of()[job.bytes..job.bytes*2])
+    assert thing(w,0,0) is .None && stats(w).corrupt==2
+}
+
+test "placed world keeps an object whole across a boundary and replays edits on return" {
+    let (pages,data) = sample_strip()
+    let file = directory(strip(),pages.view_of(),[],data.view_of()) ?? { assert false; return }
+    let w = open(file.view_of(),.{}) ?? { assert false; return }
+    assert advance(mut w,1,[traveller(10.0)],7)
+    assert reads(w).len()==2
+    for j in 0u64..2 {
+        let r = reads(w)[j]
+        assert answer(mut w,r,data.view_of()[r.offset..r.offset+r.bytes])
+    }
+    assert advance(mut w,2,[traveller(10.0)],7)
+    assert thing(w,0,0) is .Some(t) && t.value==9 && thing(w,0,1) is .None
+    assert change(mut w,.{cell:0,item:0,value:42})
+    assert advance(mut w,3,[traveller(35.0)],0)
+    assert thing(w,0,0) is .None
+    assert advance(mut w,4,[traveller(5.0)],0)
+    assert reads(w).len()==1
+    let r = reads(w)[0]
+    assert answer(mut w,r,data.view_of()[r.offset..r.offset+r.bytes])
+    assert advance(mut w,5,[traveller(5.0)],0)
+    assert thing(w,0,0) is .Some(t) && t.value==42
+    assert thing(w,0,1) is .None
+    assert advance(mut w,6,[traveller(5.0)],5)
+    assert thing(w,0,1) is .Some(_)
+}
+
+test "placed world rejects non-finite coordinates and overflow before changing the frame" {
+    let (pages,data) = sample_strip()
+    let g = strip()
+    let q = g
+    q.rows = 1u64<<48
+    q.columns = 1u64<<32
+    assert directory(q,pages.view_of(),[],data.view_of()) is .None
+    let bad = std.bytes.Bytes.new()
+    let item = Thing {asset:1,x_mm:5,z_mm:7}
+    for k in 0u64..5 {
+        let t = item
+        if k == 0 { t.asset = 1u64<<32 }
+        else if k == 1 { t.layers = 1u64<<48 }
+        else if k == 2 { t.radius_mm = 10001 }
+        else if k == 3 { t.y_mm = -1000000001 }
+        else { t.x_mm = g.edge_mm }
+        assert append(mut bad,g,0,parts(),[item,t]) is .None && bad.len() == 0
+    }
+    let file = directory(g,pages.view_of(),[],data.view_of()) ?? { assert false; return }
+    assert open(file.view_of(),.{reads:9}) is .None && open(file.view_of(),.{pages:0}) is .None
+    assert open(file.view_of(),.{bytes:200}) is .None && open(file.view_of(),.{edits:4097}) is .None
+    let w = open(file.view_of(),.{}) ?? { assert false; return }
+    let p = traveller(2.0)
+    assert advance(mut w,1,[p],1)
+    let job = reads(w)[0]
+    for k in 0u64..9 {
+        let t = p
+        if k == 0 { t.x = std.f64.NAN }
+        else if k == 1 { t.z = std.f64.INFINITY }
+        else if k == 2 { t.vx = 1.0e100 }
+        else if k == 3 { t.vz = std.f64.NAN }
+        else if k == 4 { t.look_x = std.f64.NAN }
+        else if k == 5 { t.look_z = std.f64.INFINITY }
+        else if k == 6 { t.lead_s = std.f64.NAN }
+        else if k == 7 { t.radius = 1u64<<40 }
+        else { t.x = 40.0 }
+        assert !advance(mut w,2,[t],1)
+    }
+    assert !advance(mut w,2,[p,p],1) && !advance(mut w,1,[],1) && !advance(mut w,2,[],8)
+    assert reads(w)[0] == job && stats(w).tick == 1 && !revoked(w,job)
+    assert !change(mut w,.{cell:0,item:1u64<<32,value:0})
+    assert !change(mut w,.{cell:1u64<<63,item:0,value:0})
+}
+
+test "placed world saves a bounded journal and refuses the wrong world without a partial restore" {
+    let (pages,data) = sample_strip()
+    let file = directory(strip(),pages.view_of(),[],data.view_of()) ?? { assert false; return }
+    let a = open(file.view_of(),.{edits:2}) ?? { assert false; return }
+    assert audit(a,data.view_of()) && !audit(a,data.view_of()[0..data.len()-1])
+    assert change(mut a,.{cell:0,item:1,value:11,removed:true})
+    assert change(mut a,.{cell:0,item:0,value:91})
+    assert change(mut a,.{cell:0,item:0,value:-17})
+    assert !change(mut a,.{cell:1,item:0,value:0}) && stats(a).edits==2
+    let raw = save(a)
+    let b = open(file.view_of(),.{edits:2}) ?? { assert false; return }
+    assert !restore(mut b,raw.view_of()[0..raw.len()-1])
+    let corrupted = raw.view_of().to_vec()
+    corrupted[32] ^= 1
+    assert !restore(mut b,corrupted.view_of()) && stats(b).edits==0
+    let q = strip()
+    q.key += 1
+    let (new_pages,new_pack) = sample_for(q)
+    let other = directory(q,new_pages.view_of(),[],new_pack.view_of()) ?? { assert false; return }
+    let c = open(other.view_of(),.{}) ?? { assert false; return }
+    assert !restore(mut c,raw.view_of()) && stats(c).edits==0
+    assert restore(mut b,raw.view_of()) && !restore(mut b,raw.view_of())
+    assert advance(mut b,1,[traveller(1.0)],7)
+    let r = reads(b)[0]
+    assert answer(mut b,r,data.view_of()[0..r.bytes])
+    assert advance(mut b,2,[traveller(1.0)],7)
+    assert thing(b,0,0) is .Some(t) && t.value == -17 && thing(b,0,1) is .None
+    assert change(mut b,.{cell:0,item:1,value:5}) && thing(b,0,1) is .Some(t) && t.value == 5
+}
+
+test "placed world withholds a whole group while late reads hold their quota" {
+    let (pages,data) = sample_strip()
+    let file = directory(strip(),pages.view_of(),[],data.view_of()) ?? { assert false; return }
+    let w = open(file.view_of(),.{reads:1}) ?? { assert false; return }
+    let p = traveller(15.0)
+    assert advance(mut w,1,[p],7) && reads(w).len()==1
+    let a = reads(w)[0]
+    assert a.cell == 1 && answer(mut w,a,data.view_of()[a.offset..a.offset+a.bytes])
+    assert advance(mut w,2,[p],7) && !active(w,1)
+    assert thing(w,1,0) is .None && resources(w,1) is .None && ground(w,15.0,0.0) == .Some(-40)
+    let b = reads(w)[0]
+    assert b.cell == 0 && advance(mut w,3,[traveller(35.0)],7)
+    assert revoked(w,b) && reads(w).is_empty() && stats(w).outstanding==1
+    let fake = b
+    fake.cell = 1u64<<63
+    assert !answer(mut w,fake,[]) && stats(w).outstanding==1
+    assert !answer(mut w,b,[]) && stats(w).outstanding==0 && stats(w).late==1
+    assert advance(mut w,4,[traveller(35.0)],7)
+    let last = reads(w)[0]
+    assert !answer(mut w,b,[]) && !revoked(w,last)
+    assert answer(mut w,last,data.view_of()[last.offset..last.offset+last.bytes])
+    assert advance(mut w,5,[traveller(35.0)],0)
+    assert active(w,3) && resources(w,3) is .Some(r) && r.lamp == 0 && r.sound == 0 && r.collision == 3
+    assert advance(mut w,6,[traveller(35.0)],2)
+    assert resources(w,3) == .Some(parts()) && reads(w).is_empty()
+}
+
+test "placed world ranks motion, view and story links in either player order" {
+    let (pages,data) = sample_strip()
+    let file = directory(strip(),pages.view_of(),[.{from:1,to:3,layers:2}],data.view_of()) ?? { assert false; return }
+    let w = open(file.view_of(),.{}) ?? { assert false; return }
+    let p = traveller(15.0)
+    p.vx = -10.0
+    p.radius = 1
+    assert advance(mut w,1,[p],2) && selected(w).len()==4
+    let a = selected(w)
+    assert a[0].cell == 1 && a[0].why == .Here && a[1].cell == 0 && a[1].why == .Predicted
+    assert a[2].cell == 2 && a[2].why == .Facing && a[3].cell == 3 && a[3].why == .Linked
+    p.vx = 0.0
+    p.look_x = -1.0
+    assert advance(mut w,2,[p],0) && selected(w).len()==3
+    assert selected(w)[1].cell==0 && selected(w)[1].why == .Facing && selected(w)[2].why == .Nearby
+    let q = traveller(35.0)
+    q.id = 2
+    assert advance(mut w,3,[p,q],0)
+    let order = selected(w).to_vec()
+    assert advance(mut w,4,[q,p],0) && selected(w).len() == order.len()
+    for i in 0..order.len() { assert selected(w)[i] == order[i] }
+}
+
+/// Keep the envelope intact so each parser has to check the fields.
+priv fn modified(bytes:[u8],at:u64,n:u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes[0..at])
+    out.push_u64_le(n)
+    out.push_bytes(bytes[at+8..bytes.len()-8])
+    let sum = std.hash.xxh64(out.view_of(),std.bytes.load_u64_le(bytes,0))
+    out.push_u64_le(sum)
+    move out
+}
+
+test "placed world refuses checksum-correct malformed fields without publishing partial data" {
+    let (pages,data) = sample_strip()
+    let raw = directory(strip(),pages.view_of(),[.{from:0,to:1}],data.view_of()) ?? { assert false; return }
+    for i in [8u64,16,24,32,40,48,56,64,72,80,96,144,152,448,456,464] {
+        let broken = modified(raw.view_of(),i,if i==8 { 0 } else { 0xffffffffffffffff })
+        assert open(broken.view_of(),.{}) is .None
+    }
+    let p = data.view_of().to_vec()
+    p[0] = 0
+    let altered = modified(raw.view_of(),88,std.hash.xxh64(p[0..64],0))
+    let a = open(altered.view_of(),.{}) ?? { assert false; return }
+    assert !audit(a,p.view_of())
+    assert advance(mut a,1,[traveller(0.0)],7)
+    let job = reads(a)[0]
+    assert !answer(mut a,job,p[0..64]) && stats(a).corrupt == 1 && !active(a,0)
+    let w = open(raw.view_of(),.{}) ?? { assert false; return }
+    assert change(mut w,.{cell:1,item:0,value:12}) && change(mut w,.{cell:1,item:1,value:13})
+    let journal = save(w)
+    let r = open(raw.view_of(),.{}) ?? { assert false; return }
+    for i in [16u64,56,64,72,80] {
+        let bad = modified(journal.view_of(),i,0xffffffffffffffff)
+        assert !restore(mut r,bad.view_of()) && stats(r).edits==0
+    }
+    let dupe = modified(journal.view_of(),64,0)
+    assert !restore(mut r,dupe.view_of()) && stats(r).edits==0
+    assert restore(mut r,journal.view_of()) && stats(r).edits==2
+}
+
+test "placed world covers a diagonal corner, permits empty pages and enforces its measured allocation" {
+    let g = Grid {key:8,columns:3,rows:3,edge_mm:10000,layers:7}
+    let data = std.bytes.Bytes.new()
+    let pages:Vec<Page> = []
+    let tree = Thing {asset:5,x_mm:9500,z_mm:9500,radius_mm:500}
+    for i in 0u64..9 {
+        let p = if i==0 { append(mut data,g,i,parts(),[tree]) } else { append(mut data,g,i,parts(),[]) }
+        pages.push(p ?? { assert false; return })
+    }
+    let raw = directory(g,pages.view_of(),[],data.view_of()) ?? { assert false; return }
+    let w = open(raw.view_of(),.{pages:9}) ?? { assert false; return }
+    let n = stats(w).reserved_bytes
+    assert open(raw.view_of(),.{pages:9,bytes:n-1}) is .None && open(raw.view_of(),.{pages:9,bytes:n}) is .Some(_)
+    assert advance(mut w,1,[.{id:1,x:10.0,z:10.0,radius:0}],0)
+    assert !active(w,4) && reads(w).len()==1 && owners(w).len()==2
+    let job = reads(w)[0]
+    assert job.cell==0 && answer(mut w,job,data.view_of())
+    assert advance(mut w,2,[.{id:1,x:10.0,z:10.0,radius:0}],0)
+    assert active(w,4) && resources(w,4) is .Some(_) && !active(w,0) && thing(w,0,0)==.Some(tree)
+    assert advance(mut w,3,[.{id:1,x:20.0,z:20.0,radius:0}],0)
+    assert active(w,8) && stats(w).resident==0 && thing(w,0,0) is .None
+}
+
+test "placed world ranks 112 requests from eight separated players within 96 owner slots" {
+    let g = Grid {key:9,columns:40,rows:6,edge_mm:1000,layers:7}
+    let data = std.bytes.Bytes.new()
+    let pages:Vec<Page> = []
+    let links:Vec<Link> = []
+    let viewers:Vec<Player> = []
+    let items = [Thing {asset:1,x_mm:999,z_mm:500,radius_mm:1};256]
+    for i in 0u64..240 {
+        pages.push(append(mut data,g,i,parts(),items) ?? { assert false; return })
+        if i/40==1 && i%5==2 {
+            viewers.push(.{id:i,x:(i%40).to_f64()+0.5,z:1.5,vz:3.0})
+            for j in 0u64..4 { links.push(.{from:i,to:200+i%40-2+j}) }
+        }
+    }
+    let raw = directory(g,pages.view_of(),links.view_of(),data.view_of()) ?? { assert false; return }
+    let w = open(raw.view_of(),.{}) ?? { assert false; return }
+    assert advance(mut w,1,viewers.view_of(),7)
+    let s = stats(w)
+    assert s.peak_choices==112 && s.denied>0 && s.peak_owners<=96
+    assert s.outstanding==8 && s.flight_bytes==65536
+    for i in 0u64..8 { assert selected(w)[i].why == .Here && selected(w)[i].cell == viewers[i].id }
+    assert advance(mut w,2,[],0) && stats(w).cancelled==8
+    assert advance(mut w,3,viewers.view_of(),7) && reads(w).len()==0
+    viewers.push(.{id:9,x:1.0,z:1.0})
+    assert !advance(mut w,4,viewers.view_of(),7)
+}
+
+test "placed world audits understated overlap and refuses a healthy payload under a false directory" {
+    let (pages,data) = sample_strip()
+    let raw = directory(strip(),pages.view_of(),[],data.view_of()) ?? { assert false; return }
+    // Remove only the east overhang. The payload checksums still agree.
+    pages[0].row.cover = 16
+    assert directory(strip(),pages.view_of(),[],data.view_of()) is .None
+    let understated = modified(raw.view_of(),96,16)
+    let w = open(understated.view_of(),.{}) ?? { assert false; return }
+    assert !audit(w,data.view_of())
+    assert advance(mut w,1,[traveller(5.0)],7)
+    let job = reads(w)[0]
+    assert !answer(mut w,job,data.view_of()[job.offset..job.offset+job.bytes])
+    assert stats(w).corrupt == 1 && !active(w,0) && thing(w,0,0) is .None
+}
+
+test "placed world applies a full page of changes before publication and keeps slot edits separate" {
+    let g = Grid {key:15,columns:10,rows:1,edge_mm:1000,layers:1}
+    let data = std.bytes.Bytes.new()
+    let pages:Vec<Page> = []
+    let p = Parts {ground:1,collision:2,route:3,lamp:0,sound:0,floor_mm:5}
+    let items = [Thing {asset:1,x_mm:500,z_mm:500};256]
+    for id in 0u64..10 {
+        pages.push(append(mut data,g,id,p,items) ?? { assert false; return })
+    }
+    let raw = directory(g,pages.view_of(),[],data.view_of()) ?? { assert false; return }
+    let w = open(raw.view_of(),.{edits:256,pages:9,reads:1}) ?? { assert false; return }
+    for i in 0u64..256 {
+        assert change(mut w,.{cell:0,item:i,value:1000000000-i.to_i64(),removed:i%7==0})
+    }
+    assert !change(mut w,.{cell:9,item:0,value:7}) && !change(mut w,.{cell:0,item:256,value:7})
+    assert !change(mut w,.{cell:0,item:1,value:1000000001})
+    for t in 0u64..3 {
+        let id = if t==1 { 9u64 } else { 0u64 }
+        let a = Player {id:1,x:id.to_f64()+0.25,z:0.125,radius:0}
+        assert advance(mut w,t*2+1,[a],0)
+        let job = reads(w)[0]
+        assert answer(mut w,job,data.view_of()[job.offset..job.offset+job.bytes])
+        assert !active(w,id) && thing(w,id,13) is .None
+        assert advance(mut w,t*2+2,[a],0)
+        for i in 0u64..256 {
+            if t==1 { assert thing(w,id,i)==.Some(items[i]) }
+            else if i%7==0 { assert thing(w,id,i) is .None }
+            else { assert thing(w,id,i) is .Some(a) && a.value==1000000000-i.to_i64() }
+        }
+    }
+}
+
+test "placed world ignores a late reply when the same owner has a new request" {
+    let (pages,pack) = sample_strip()
+    let file = directory(strip(),pages.view_of(),[],pack.view_of()) ?? { assert false; return }
+    let w = open(file.view_of(),.{reads:2}) ?? { assert false; return }
+    let here = [traveller(5.0)]
+    assert advance(mut w,1,here,7)
+    let old = reads(w)[0]
+    assert advance(mut w,2,[],7) && revoked(w,old)
+    assert advance(mut w,3,here,7) && reads(w).len()==1
+    let fresh = reads(w)[0]
+    assert old.cell==fresh.cell && old.slot!=fresh.slot && old.ticket!=fresh.ticket
+    assert stats(w).outstanding==2 && !revoked(w,fresh)
+    assert change(mut w,.{cell:fresh.cell,item:0,value:41})
+    assert change(mut w,.{cell:fresh.cell,item:1,value:0,removed:true})
+    assert answer(mut w,fresh,pack.view_of()[0..fresh.bytes])
+    assert !answer(mut w,old,pack.view_of()[0..old.bytes])
+    assert !answer(mut w,old,[]) && stats(w).late==1 && stats(w).outstanding==0
+    assert advance(mut w,4,here,7) && active(w,0) && reads(w).is_empty()
+    assert thing(w,0,0) is .Some(t) && t.value==41 && thing(w,0,1) is .None
+}
+
+test "placed world reservation covers heap, owner object and every external reply slot" {
+    let (pages,data) = sample_strip()
+    let file = directory(strip(),pages.view_of(),[.{from:0,to:3}],data.view_of()) ?? { assert false; return }
+    let before = std.perf.heap_bytes()
+    let w = open(file.view_of(),.{}) ?? { assert false; return }
+    let heap = std.perf.heap_bytes()-before
+    let held = heap+std.mem.size_of<World>()+8*(8192+std.mem.size_of<Read>())
+    assert stats(w).reserved_bytes >= held
+}
+
+test "placed world bounds repeat failures so a healthy player cannot starve on one reader" {
+    let (pages,data) = sample_strip()
+    let raw = directory(strip(),pages.view_of(),[],data.view_of()) ?? { assert false; return }
+    let w = open(raw.view_of(),.{reads:1}) ?? { assert false; return }
+    let players = [traveller(5.0),traveller(25.0),traveller(35.0)]
+    players[1].id = 2
+    players[2].id = 3
+    // Two cells fail repeatedly. Each gets one immediate retry. The
+    // healthy centre must be published while the bad cells keep trying.
+    let expected = [0u64,0,2,2,3,0,2,0,2]
+    for i in 0..expected.len() {
+        assert advance(mut w,i+1,players,0) && reads(w).len()==1
+        let r = reads(w)[0]
+        assert r.cell==expected[i]
+        if i>=5 { assert active(w,3) && thing(w,3,0) is .Some(_) }
+        if r.cell==3 || i>=7 { assert answer(mut w,r,data.view_of()[r.offset..r.offset+r.bytes]) }
+        else { assert !answer(mut w,r,[]) }
+    }
+    assert advance(mut w,10,players,0)
+    assert reads(w).is_empty() && active(w,0) && active(w,2) && active(w,3)
+}
+
+/// A flyer keeps replacing its low-numbered centre while the second player
+/// waits in cell 3. With a two-tick delay the first request is cancelled.
+priv fn moving_pair(reverse:bool,delay:u64) -> bool {
+    let (pages,data) = sample_strip()
+    let raw = directory(strip(),pages.view_of(),[],data.view_of()) ?? return false
+    let w = open(raw.view_of(),.{reads:1}) ?? return false
+    let fixed = traveller(35.0)
+    fixed.id = 2
+    let pending:Option<Read> = .None
+    let due = 0u64
+    for t in 1u64..10 {
+        if pending is .Some(r) && t==due {
+            let valid = !revoked(w,r)
+            if answer(mut w,r,data.view_of()[r.offset..r.offset+r.bytes])!=valid { return false }
+            pending = .None
+        }
+        let flyer = traveller(if t%2==1 { 5.0 } else { 25.0 })
+        let players = if reverse { [fixed,flyer] } else { [flyer,fixed] }
+        if !advance(mut w,t,players,0) || selected(w).len()!=2 || selected(w)[1].cell!=3 { return false }
+        if t>=1+2*delay && (!active(w,3) || thing(w,3,0) is .None) { return false }
+        for r in reads(w) {
+            if pending is .Some(_) { return false }
+            pending = .Some(r)
+            due = t+delay
+        }
+    }
+    if !advance(mut w,10,[],0) { return false }
+    if pending is .Some(r) && answer(mut w,r,[]) { return false }
+    let s = stats(w)
+    s.outstanding==0 && s.flight_bytes==0 && s.peak_reads==1 && s.late==s.cancelled &&
+        (delay==1 || s.late>0) && s.corrupt==0
+}
+
+test "placed world serves a waiting centre behind a moving player" { assert moving_pair(false,1) }
+test "placed world serves a waiting centre first in the player list" { assert moving_pair(true,1) }
+test "placed world serves a waiting centre after a late reply" { assert moving_pair(false,2) }
+test "placed world serves a waiting centre after a late reply in reverse order" { assert moving_pair(true,2) }
+
+test "placed world keeps a waiting neighbour in the same queue as its centre" {
+    let data = std.bytes.Bytes.new()
+    let pages:Vec<Page> = []
+    for id in 0u64..4 {
+        let t = Thing {asset:1,x_mm:if id==2 { 9900 } else { 5000 },z_mm:5000,radius_mm:200}
+        pages.push(append(mut data,strip(),id,parts(),[t]) ?? { assert false; return })
+    }
+    let raw = directory(strip(),pages.view_of(),[],data.view_of()) ?? { assert false; return }
+    let w = open(raw.view_of(),.{reads:1}) ?? { assert false; return }
+    let fixed = traveller(35.0)
+    fixed.id = 2
+    let order = [0u64,3,2,1]
+    for i in 0..order.len() {
+        let flyer = traveller(if i%2==0 { 5.0 } else { 15.0 })
+        assert advance(mut w,i+1,[flyer,fixed],0) && reads(w).len()==1
+        assert active(w,3)==(i==3) && !active(w,2)
+        let r = reads(w)[0]
+        assert r.cell==order[i] && answer(mut w,r,data.view_of()[r.offset..r.offset+r.bytes])
+    }
+    assert thing(w,2,0) is .Some(_) && thing(w,3,0) is .Some(_)
+}
+
+test "placed world retries a recovering centre while fresh reads keep arriving" {
+    let (pages,data) = sample_strip()
+    let raw = directory(strip(),pages.view_of(),[],data.view_of()) ?? { assert false; return }
+    for reverse in [false,true] {
+        let w = open(raw.view_of(),.{reads:1}) ?? { assert false; return }
+        let fixed = traveller(35.0)
+        fixed.id = 2
+        // Two empty replies, then the page is readable. Tick jumps must
+        // not skip a retry turn. The player on the left changes cells forever.
+        for turn in 1u64..17 {
+            let flyer = traveller(if turn%2==1 { 5.0 } else { 25.0 })
+            let players = if reverse { [fixed,flyer] } else { [flyer,fixed] }
+            let tick = turn*8+1
+            if turn<=2 { assert advance(mut w,tick,[fixed],0) }
+            else {
+                assert advance(mut w,tick,players,0)
+                assert selected(w)[0].cell!=3 && selected(w)[1].cell==3
+            }
+            assert reads(w).len()==1
+            let r = reads(w)[0]
+            assert active(w,3)==(turn>=9)
+            assert (r.cell==3)==(turn<=2 || turn==8)
+            if turn<=2 { assert !answer(mut w,r,[]) }
+            else { assert answer(mut w,r,data.view_of()[r.offset..r.offset+r.bytes]) }
+        }
+        assert stats(w).corrupt==2 && stats(w).accepted==14 && thing(w,3,0) is .Some(_)
+    }
+}
+
+priv fn retry_world(n:u64,workers:u64,mut data:std.bytes.Bytes) -> Option<World> {
+    let g = strip()
+    g.columns = n
+    let pages:Vec<Page> = []
+    for id in 0..n {
+        let t = Thing {asset:1,x_mm:5000,z_mm:5000,radius_mm:200}
+        pages.push(append(mut data,g,id,parts(),[t]) ?? return .None)
+    }
+    let raw = directory(g,pages.view_of(),[],data.view_of()) ?? return .None
+    open(raw.view_of(),.{reads:workers})
+}
+
+test "placed world rotates a cancelled retry behind another recovering player" {
+    let data = std.bytes.Bytes.new()
+    let w = retry_world(4,1,mut data) ?? { assert false; return }
+    let a = traveller(25.0)
+    let b = traveller(35.0)
+    a.id = 2
+    b.id = 3
+    let cancelled:Option<Read> = .None
+    for tick in 1u64..19 {
+        let flyer = traveller(if tick%2==1 { 5.0 } else { 15.0 })
+        if tick==9 {
+            // The oldest retry loses its player before its reply arrives.
+            assert advance(mut w,tick,[flyer,b],0) && reads(w).is_empty()
+            let old = cancelled ?? { assert false; return }
+            assert revoked(w,old) && !answer(mut w,old,[])
+            continue
+        }
+        if tick<=4 { assert advance(mut w,tick,[a,b],0) }
+        else { assert advance(mut w,tick,[flyer,a,b],0) }
+        assert reads(w).len()==1
+        let r = reads(w)[0]
+        if tick<=4 { assert r.cell>=2 && !answer(mut w,r,[]) }
+        else if tick==8 { assert r.cell==2; cancelled = .Some(r) }
+        else {
+            if tick==17 { assert r.cell==3 } else { assert r.cell<2 }
+            assert answer(mut w,r,data.view_of()[r.offset..r.offset+r.bytes])
+        }
+    }
+    assert active(w,3) && stats(w).corrupt==4 && stats(w).cancelled==1 && stats(w).late==1
+}
+
+test "placed world counts each worker request in a batch toward a retry" {
+    let data = std.bytes.Bytes.new()
+    let w = retry_world(8,3,mut data) ?? { assert false; return }
+    let fixed = traveller(75.0)
+    for tick in 1u64..3 {
+        assert advance(mut w,tick,[fixed],0) && reads(w).len()==1
+        let r = reads(w)[0]
+        assert r.cell==7 && !answer(mut w,r,[])
+    }
+    let players = [fixed,traveller(5.0),traveller(15.0),traveller(25.0)]
+    for i in 1u64..4 { players[i].id = i+1 }
+    for tick in 3u64..5 {
+        assert advance(mut w,tick,players,0) && reads(w).len()==3
+        let expected = if tick==3 { [0u64,1,2] } else { [3u64,4,7] }
+        // Return the replies in reverse order.
+        for j in 0u64..3 {
+            let r = reads(w)[2-j]
+            assert r.cell==expected[2-j] && answer(mut w,r,data.view_of()[r.offset..r.offset+r.bytes])
+        }
+        if tick==3 { for i in 1u64..4 { players[i].x += 30.0 } }
+    }
+    assert advance(mut w,5,players,0) && active(w,7)
+    assert reads(w).len()==1 && reads(w)[0].cell==5 && stats(w).requested==9
+}
+
+/// The player moves from a damaged page into a cell with a tree rooted
+/// next door. Keep predicting a return to the old cell while a second
+/// traveller consumes all unreserved reads.
+test "placed world retries a blocked crossing before an older prediction" {
+    let g = strip()
+    g.columns = 6
+    let data = std.bytes.Bytes.new()
+    let pages:Vec<Page> = []
+    for id in 0u64..6 {
+        let t = Thing {asset:1,x_mm:if id==4 { 9900 } else { 5000 },z_mm:5000,radius_mm:200}
+        pages.push(append(mut data,g,id,parts(),[t]) ?? { assert false; return })
+    }
+    let raw = directory(g,pages.view_of(),[],data.view_of()) ?? { assert false; return }
+    for blocked in [false,true] {
+        let w = open(raw.view_of(),.{pages:6,reads:1}) ?? { assert false; return }
+        let camp = traveller(25.0)
+        camp.id = 2
+        for tick in 1u64..26 {
+            if tick==3 { camp.x = 55.0; camp.vx = -30.0 }
+            let flyer = traveller(if tick%2==0 { 5.0 } else { 15.0 })
+            if tick<=5 { assert advance(mut w,tick,[camp],0) }
+            else { assert advance(mut w,tick,[flyer,camp],0) }
+            let ready = tick >= (if blocked { 25u64 } else { 9u64 })
+            assert active(w,5)==ready && (thing(w,4,0) is .Some(_))==ready
+            assert active(w,2)==(tick>=17)
+            assert reads(w).len()==1
+            let r = reads(w)[0]
+            if tick==8 { assert r.cell==4 }
+            if tick==16 { assert r.cell==2 }
+            if tick<=2 || tick==4 || tick==5 || (tick==8 && blocked) {
+                assert !answer(mut w,r,[])
+            } else {
+                assert answer(mut w,r,data.view_of()[r.offset..r.offset+r.bytes])
+            }
+        }
+        assert stats(w).peak_reads==1 && stats(w).outstanding==0 && stats(w).requested==25
+    }
+}

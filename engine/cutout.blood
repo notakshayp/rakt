@@ -134,13 +134,37 @@ pub fn cutout_word(island:u64,tiles:u8,u:u8,v:u8) -> Option<u32> {
 
 /// Called after chunk_layout has validated the stream. Reject a triangle
 /// mixing two material selectors rather than trusting the provoking vertex.
-pub fn cutout_slots(mesh:Indexed) -> Option<u64> { tagged_slots(mesh,0xd0) }
+pub fn cutout_slots(mesh:Indexed) -> Option<u64> {
+    let result = scan_scene_slots(mesh,true,false,false) ?? return .None
+    result.cutouts
+}
 
-priv fn tagged_slots(mesh:Indexed,tag:u32) -> Option<u64> {
+@derive(Copy)
+pub struct SceneMeshSlots {
+    pub cutouts:Option<u64> = .None
+    pub materials:Option<u64> = .None
+    /// Counts from scene_chunk_layout. Direct selector queries leave them zero.
+    pub vertex_tag_reads:u64 = 0
+    pub corner_word_reads:u64 = 0
+}
+
+/// Check both flat selectors with one triangle traversal. A conflict
+/// invalidates its selector class. An invalid index invalidates both.
+pub fn scene_mesh_slots(mesh:Indexed) -> SceneMeshSlots {
+    scan_scene_slots(mesh,true,true,false) ?? .{}
+}
+
+// The high half of a packed vertex word holds the tag, slot and repeat count.
+priv fn scene_selector_slot(key:u32) -> u32 { (key>>2)&63 }
+
+priv fn scan_scene_slots(mesh:Indexed,want_cutouts:bool,want_materials:bool,check_all_indices:bool) -> Option<SceneMeshSlots> {
     let ids = mesh.indices.view_of()
     let vertices = mesh.vertices.view_of()
     if ids.len()%12 != 0 { return .None }
-    let slots:u64 = 0
+    let cutouts = want_cutouts
+    let materials = want_materials
+    let cutout_mask:u64 = 0
+    let material_mask:u64 = 0
     for i in 0..ids.len()/12 {
         let first:u32 = 0
         for j in 0u64..3 {
@@ -148,11 +172,21 @@ priv fn tagged_slots(mesh:Indexed,tag:u32) -> Option<u64> {
             if at+16 > vertices.len() { return .None }
             let key = std.bytes.load_u32_le(vertices,at+12)>>16
             if j == 0 { first = key }
-            if first != key && (first>>8 == tag || key>>8 == tag) { return .None }
+            if first != key {
+                let a = first>>8
+                let b = key>>8
+                if a == 0xd0 || b == 0xd0 { cutouts = false }
+                if a == 0x98 || b == 0x98 { materials = false }
+                // Mesh admission still needs the bounds of every later index.
+                if !cutouts && !materials && !check_all_indices { return .Some(.{}) }
+            }
         }
-        if first>>8 == tag { slots |= 1u64<<((first>>2)&63).to_u64() }
+        let tag = first>>8
+        if tag == 0xd0 { cutout_mask |= 1u64<<scene_selector_slot(first).to_u64() }
+        if tag == 0x98 { material_mask |= 1u64<<scene_selector_slot(first).to_u64() }
     }
-    .Some(slots)
+    .Some(.{cutouts:if cutouts { .Some(cutout_mask) } else { .None },
+        materials:if materials { .Some(material_mask) } else { .None }})
 }
 
 test "scene cutout slots check island, tiling, bounds and flat triangle IDs" {
@@ -171,4 +205,81 @@ test "scene cutout slots check island, tiling, bounds and flat triangle IDs" {
     assert cutout_slots(a) is .None
     a.indices.set(4,4)
     assert cutout_slots(a) is .None
+}
+
+test "scene slot scanning keeps both selector classes and rejects each conflict independently" {
+    let mesh = Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+    let words = [0x01201000u32,0xd0ff0000,0x98040000]
+    for triangle in 0u64..3 {
+        for corner in 0u32..3 {
+            append_world(mut mesh.vertices,v(0.0,0.0,1.0),words[triangle]|corner)
+            mesh.indices.push_u32_le(triangle.to_u32()*3+corner)
+        }
+    }
+    let valid = scene_mesh_slots(mesh)
+    assert valid.cutouts == .Some(0x8000000000000000) && valid.materials == .Some(2)
+    let .Some((layout,slots)) = scene_chunk_layout(mesh) else { assert false; return }
+    assert layout.count == 9 && layout.bytes == 180
+    assert slots.cutouts == valid.cutouts && slots.materials == valid.materials
+    // Change one corner's repeat count. The second selector still has a result.
+    mesh.vertices.set(78,0xfe)
+    let cutout = scene_mesh_slots(mesh)
+    assert cutout.cutouts is .None && cutout.materials == .Some(2)
+    assert scene_slots(mesh) == cutout.materials
+    mesh.vertices.set(78,0xff)
+    mesh.vertices.set(126,0x05)
+    let material = scene_mesh_slots(mesh)
+    assert material.cutouts == valid.cutouts && material.materials is .None
+    assert cutout_slots(mesh) == material.cutouts
+    // A triangle cannot switch between selector classes.
+    mesh.vertices.set(127,0xd0)
+    let both = scene_mesh_slots(mesh)
+    assert both.cutouts is .None && both.materials is .None
+    mesh.vertices.set(126,0x04)
+    mesh.vertices.set(127,0x98)
+    mesh.indices.set(32,9)
+    let bad_index = scene_mesh_slots(mesh)
+    assert bad_index.cutouts is .None && bad_index.materials is .None
+}
+
+test "scene chunk layout refuses invalid geometry before mixed selector errors" {
+    let mesh = Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+    let tags = [0xd0000000u32,0x98000000,0,0,0,0]
+    for i in 0..tags.len() {
+        append_world(mut mesh.vertices,v(0.0,0.0,1.0),tags[i])
+        mesh.indices.push_u32_le(i.to_u32())
+    }
+    let .Some((_,mixed)) = scene_chunk_layout(mesh) else { assert false; return }
+    assert mixed.cutouts is .None && mixed.materials is .None
+    mesh.indices.set(20,6)
+    assert chunk_layout(mesh) is .None && scene_chunk_layout(mesh) is .None
+    mesh.indices.set(20,5)
+    mesh.vertices.set(82,0x80)
+    mesh.vertices.set(83,0x7f)
+    assert chunk_layout(mesh) is .None && scene_chunk_layout(mesh) is .None
+}
+
+test "scene chunk layout finds atlas tags after ordinary vertices" {
+    let mesh = Indexed {vertices:std.bytes.Bytes.new(),indices:std.bytes.Bytes.new()}
+    for i in 0u64..9 {
+        let word = if i < 3 { 0x01102030u32 } else if i < 6 { 0xd0080000u32 } else { 0x980c0000u32 }
+        append_world(mut mesh.vertices,v(i.to_f64(),0.0,1.0),word)
+    }
+    for _ in 0u64..2 { for i in 0u32..9 { mesh.indices.push_u32_le(i) } }
+    let .Some((_,tagged)) = scene_chunk_layout(mesh) else { assert false; return }
+    assert tagged.cutouts == .Some(4) && tagged.materials == .Some(8)
+    assert tagged.vertex_tag_reads == 4 && tagged.corner_word_reads == 18
+    // The indexed geometry is unchanged; remove just the reserved tags.
+    for i in 3u64..9 { mesh.vertices.set(i*16+15,1) }
+    let .Some((layout,plain)) = scene_chunk_layout(mesh) else { assert false; return }
+    assert layout.count == 18 && plain.cutouts == .Some(0) && plain.materials == .Some(0)
+    assert plain.vertex_tag_reads == 9 && plain.corner_word_reads == 0
+    mesh.indices.set(68,9)
+    assert scene_chunk_layout(mesh) is .None
+    // Even an unused packed position is part of the conservative bounds.
+    mesh.indices.set(32,7)
+    mesh.indices.set(68,7)
+    mesh.vertices.set(130,0x80)
+    mesh.vertices.set(131,0x7f)
+    assert scene_chunk_layout(mesh) is .None
 }

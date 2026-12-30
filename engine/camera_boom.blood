@@ -1,0 +1,130 @@
+namespace rakt.camera
+
+@derive(Copy)
+pub struct Boom {
+    pub radius_m:f64 = 0.25
+    /// Maximum outward travel in one simulation step.
+    pub extend_m:f64 = 0.08
+    pub filter:rakt.physics.Filter = .{}
+    pub ignore:u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct BoomPose {
+    pub eye:rakt.physics.V
+    pub distance_m:f64
+    /// First obstruction on the full desired segment, if any.
+    pub blocker:Option<u64> = .None
+}
+
+/// Resolve the shoulder-to-camera segment against the last physics tick.
+/// Pass no previous distance after a cut. An unsafe pivot returns no pose.
+pub fn boom(world:rakt.physics.World, pivot:rakt.physics.V, desired:rakt.physics.V,
+            settings:Boom, previous_m:Option<f64>) -> Option<BoomPose> {
+    let delta = rakt.physics.sub(desired,pivot)
+    let length = rakt.physics.length(delta)
+    let previous = previous_m ?? length
+    if !std.f64.is_finite(length) || !std.f64.is_finite(previous) || previous < 0.0 ||
+       !std.f64.is_finite(settings.radius_m) || settings.radius_m <= 0.0 ||
+       !std.f64.is_finite(settings.extend_m) || settings.extend_m < 0.0 { return .None }
+    let lens = rakt.physics.Capsule {center:pivot,radius:settings.radius_m}
+    if rakt.physics.penetrates(world,lens,settings.filter,settings.ignore) { return .None }
+    if length == 0.0 { return .Some(.{eye:pivot,distance_m:0.0}) }
+    let hit = rakt.physics.sweep(world,lens,delta,settings.filter,settings.ignore).hit
+    let safe = if hit is .Some(h) { std.num.max(0.0,length*h.fraction-0.001) } else { length }
+    let distance = if safe-previous > settings.extend_m { previous+settings.extend_m } else { safe }
+    let eye = if distance == length { desired } else { rakt.physics.add(pivot,rakt.physics.mul(delta,distance/length)) }
+    .Some(.{eye:eye,distance_m:distance,blocker:if hit is .Some(h) { .Some(h.id) } else { .None }})
+}
+
+/// Sweep a sphere large enough for the eye and the entire visible near plane.
+/// The supplied radius remains the minimum, including when the viewport changes.
+pub fn boom_projection(world:rakt.physics.World, pivot:rakt.physics.V, lens:rakt.spatial.Projection,
+                       settings:Boom, previous_m:Option<f64>) -> Option<BoomPose> {
+    if !rakt.spatial.projection_valid(lens) || lens.camera.near_m <= 0.0 ||
+       !std.f64.is_finite(settings.radius_m) || settings.radius_m <= 0.0 { return .None }
+    let near = std.num.max(0.001,lens.camera.near_m)
+    let half_x = 90.0*lens.width.to_f64()/lens.height.to_f64()
+    let x = near*(half_x/lens.camera.focal_px+std.f64.abs(lens.shift_x))
+    let y = near*(90.0/lens.camera.focal_px+std.f64.abs(lens.shift_y))
+    // Account for the small basis error allowed by projection_valid.
+    let radius = rakt.physics.length(.{x:x,y:y,z:near})*1.00002
+    if !std.f64.is_finite(radius) { return .None }
+    let fitted = settings
+    fitted.radius_m = std.num.max(settings.radius_m,radius)
+    let eye = lens.camera.eye
+    boom(world,pivot,.{x:eye.x,y:eye.y,z:eye.z},fitted,previous_m)
+}
+
+test "shoulder boom rejects invalid distances and an unsafe pivot" {
+    let w = rakt.physics.World {}
+    let eye = rakt.physics.V {z:-4.0}
+    assert boom(w,.{},eye,.{radius_m:0.0},.None) is .None
+    assert boom(w,.{},eye,.{extend_m:-1.0},.None) is .None
+    assert boom(w,.{},eye,.{},.Some(-1.0)) is .None
+    let huge = std.f64.from_bits(0x7ff0000000000000)
+    let nan = std.f64.from_bits(0x7ff8000000000000)
+    assert boom(w,.{},eye,.{radius_m:huge},.None) is .None
+    assert boom(w,.{},eye,.{extend_m:nan},.None) is .None
+    assert boom(w,.{},eye,.{},.Some(huge)) is .None
+    assert boom(w,.{y:nan},eye,.{},.None) is .None
+    assert boom(w,.{},.{z:1.0e308},.{},.None) is .None
+    assert rakt.physics.insert(mut w,[.{id:1,center:.{},radius:0.5}])
+    assert boom(w,.{},eye,.{},.None) is .None
+    let .Some(ignored) = boom(w,.{},eye,.{ignore:1},.None) else { assert false; return }
+    assert ignored.eye.z == -4.0 && ignored.distance_m == 4.0 && ignored.blocker is .None
+}
+
+test "shoulder boom contracts immediately and returns at the requested speed" {
+    let w = rakt.physics.World {}
+    let eye = rakt.physics.V {z:-4.0}
+    let settings = Boom {extend_m:0.125}
+    assert rakt.physics.insert(mut w,[.{id:1,center:.{z:-2.0},half:.{x:1.0,y:1.0,z:0.25}}])
+    let .Some(close) = boom(w,.{},eye,settings,.Some(4.0)) else { assert false; return }
+    assert close.blocker == .Some(1) && close.distance_m > 1.498 && close.distance_m < 1.5
+    assert rakt.physics.remove(mut w,1)
+    let .Some(recover) = boom(w,.{},eye,settings,.Some(close.distance_m)) else { assert false; return }
+    assert recover.distance_m == close.distance_m+0.125 && recover.blocker is .None
+    let .Some(cut) = boom(w,.{},eye,settings,.None) else { assert false; return }
+    assert cut.distance_m == 4.0
+    let .Some(still) = boom(w,.{},.{},settings,.Some(4.0)) else { assert false; return }
+    assert still.distance_m == 0.0 && still.eye.z == 0.0 && still.blocker is .None
+}
+
+test "projection boom guards the shifted wide lens and preserves a minimum clearance" {
+    let world = rakt.physics.World {}
+    assert rakt.physics.insert(mut world,[.{id:1,center:.{x:0.55,y:1.0,z:-1.0},half:.{x:0.2,y:0.5,z:1.0}}])
+    let pivot = rakt.physics.V {x:-0.8,y:1.0,z:1.0}
+    let camera = rakt.spatial.Camera {eye:.{x:0.0,y:1.0,z:-1.8},focal_px:90.0,near_m:0.25}
+    let lens = rakt.spatial.projection(camera,320,180)
+    let normal = boom_projection(world,pivot,lens,.{},.None) ?? { assert false; return }
+    lens.shift_x = -0.12
+    let shifted = boom_projection(world,pivot,lens,.{},.None) ?? { assert false; return }
+    lens.width = 640
+    let wide = boom_projection(world,pivot,lens,.{},.None) ?? { assert false; return }
+    assert normal.blocker == .Some(1) && shifted.blocker == .Some(1) && wide.blocker == .Some(1)
+    assert wide.distance_m < shifted.distance_m && shifted.distance_m < normal.distance_m
+    let narrow = rakt.spatial.projection(.{eye:camera.eye},320,180)
+    let minimum = Boom {radius_m:0.5}
+    let plain = boom(world,pivot,.{y:1.0,z:-1.8},minimum,.None) ?? { assert false; return }
+    let fitted = boom_projection(world,pivot,narrow,minimum,.None) ?? { assert false; return }
+    assert std.json.encode(plain) == std.json.encode(fitted)
+}
+
+test "projection boom refuses invalid size and lens before querying physics" {
+    let world = rakt.physics.World {}
+    let lens = rakt.spatial.projection(.{eye:.{x:0.0,y:0.0,z:-2.0}},320,180)
+    let broken = lens
+    broken.width = 0
+    assert boom_projection(world,.{},broken,.{},.None) is .None
+    broken = lens
+    broken.camera.near_m = 0.0
+    assert boom_projection(world,.{},broken,.{},.None) is .None
+    broken = lens
+    broken.camera.focal_px = std.f64.from_bits(1)
+    assert boom_projection(world,.{},broken,.{},.None) is .None
+    broken = lens
+    broken.shift_y = std.f64.from_bits(0x7ff8000000000000)
+    assert boom_projection(world,.{},broken,.{},.None) is .None
+    assert boom_projection(world,.{},lens,.{radius_m:0.0},.None) is .None
+}

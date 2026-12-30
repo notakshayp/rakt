@@ -1,5 +1,7 @@
 # Drive a scene from data
 
+For many moving objects, see [entity columns](entity-columns.md). The same handles and existing levels feed the 100,000-row path.
+
 [Public entity API](../engine/entities.blood) · [Switchyard levels](../examples/consumer/prism/switchyard.json) · [Prism rules](../examples/consumer/prism/switchyard.blood) · [Suite check](../bench/entities.blood)
 
 Switchyard is a headless game in the independent Prism package. Walk to a switch, open a gate and board the station. Both levels, prefab values, parent references, switch wiring and camera targets come from JSON. No root game registration or renderer is involved.

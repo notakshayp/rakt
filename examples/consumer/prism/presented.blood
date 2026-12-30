@@ -30,11 +30,267 @@ test "presentation gaps and a camera cut do not hide the real hitch" {
     assert input.count == 5 && input.p50_us == 6000 && input.p95_us == 56000
 }
 
+@derive(std.Json)
+priv struct InputClock {
+    clean_complete:bool
+    reversed:str
+    reversed_warmup:str
+    early_presentation:str
+    early_presentation_warmup:str
+}
+
+priv fn capture_verdict(result:Option<rakt.trials.ResultSet>) -> str {
+    let s = result ?? return "rejected"
+    if s.complete { "complete" } else { "incomplete" }
+}
+
+priv fn input_clock_case() -> InputClock {
+    let frames:Vec<rakt.trials.Observation> = []
+    for i in 0u64..3 {
+        let input = if i == 2 { 40000u64 } else { 10000 }
+        frames.push(.{stamp:.{frame:i+1,tick:i,input_us:.Some(input),presented_us:.Some(15000+i*16000)},
+            focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
+    }
+    // Equal samples after quantization and queued input from before the
+    // previous presentation belong to a valid continuous capture.
+    let accepted = rakt.trials.after_warmup(frames.view_of(),1,.Some(1024))
+    frames[1].stamp.input_us = .Some(9500)
+    let backwards = rakt.trials.analyze(frames.view_of(),0,.Some(1024))
+    let backwards_warmup = rakt.trials.after_warmup(frames.view_of(),1,.Some(1024))
+    frames[1].stamp.input_us = .Some(10000)
+    // Move only the first presentation before its input. Both timestamp
+    // streams still increase across the warmup boundary.
+    frames[0].stamp.presented_us = .Some(9999)
+    let early = rakt.trials.analyze(frames.view_of(),0,.Some(1024))
+    .{clean_complete:accepted is .Some(s) && s.complete,
+      reversed:capture_verdict(if backwards is .Some(b) { .Some(b.summary) } else { .None }),
+      reversed_warmup:capture_verdict(backwards_warmup),
+      early_presentation:capture_verdict(if early is .Some(b) { .Some(b.summary) } else { .None }),
+      early_presentation_warmup:capture_verdict(rakt.trials.after_warmup(frames.view_of(),1,.Some(1024)))}
+}
+
+test "input samples cannot run backwards across the warmup boundary" {
+    let proof = input_clock_case()
+    assert proof.clean_complete && proof.reversed == "rejected" && proof.reversed_warmup == "rejected"
+}
+
+test "a discarded warmup presentation cannot precede its own input" {
+    let proof = input_clock_case()
+    assert proof.clean_complete && proof.early_presentation == "rejected" &&
+        proof.early_presentation_warmup == "rejected"
+}
+
+@derive(std.Json)
+priv struct TickSegments {
+    unmarked:Option<rakt.timing.DisplayRoute>
+    marked:Option<rakt.timing.DisplayRoute>
+    repeated_tick:Option<rakt.timing.DisplayRoute>
+    unmarked_skip:Option<rakt.timing.DisplayRoute>
+    marked_skip:Option<rakt.timing.DisplayRoute>
+}
+
+priv fn tick_segments() -> TickSegments {
+    let rows:Vec<rakt.timing.Presentation> = [
+        .{frame:1,tick:18,presented_us:.Some(20000)},
+        .{frame:2,tick:19,presented_us:.Some(36000)},
+        .{frame:3,tick:3,presented_us:.Some(100000)},
+        .{frame:4,tick:4,presented_us:.Some(116000)}
+    ]
+    let unmarked = rakt.timing.presented_route(rows.view_of(),60)
+    rows[2].cut = true
+    let marked = rakt.timing.presented_route(rows.view_of(),60)
+    rows[2].presented_us = .None
+    let marked_skip = rakt.timing.presented_route(rows.view_of(),60)
+    rows[2].cut = false
+    let unmarked_skip = rakt.timing.presented_route(rows.view_of(),60)
+    rows[2].tick = 19
+    rows[2].presented_us = .Some(52000)
+    rows[3].tick = 20
+    rows[3].presented_us = .Some(68000)
+    let repeated_tick = rakt.timing.presented_route(rows.view_of(),60)
+    .{unmarked:move unmarked,marked:move marked,repeated_tick:move repeated_tick,
+        unmarked_skip:move unmarked_skip,marked_skip:move marked_skip}
+}
+
+test "a playback tick reset needs a cut even if its drawable was skipped" {
+    let q = tick_segments()
+    assert q.unmarked is .None && q.unmarked_skip is .None
+    let marked = q.marked ?? { assert false; return }
+    let repeated = q.repeated_tick ?? { assert false; return }
+    let skipped = q.marked_skip ?? { assert false; return }
+    assert marked.misses == 0 && marked.intervals.count == 2 && marked.samples[2].interval_us is .None
+    assert repeated.misses == 0 && repeated.intervals.count == 3 && repeated.samples[2].tick == 19
+    assert skipped.skipped == 1 && skipped.intervals.count == 1
+}
+
+@derive(std.Json)
+priv struct Cadence {
+    hz:u64
+    nominal_misses:u64
+    peak_us:u64
+    late_misses:u64
+    trial_missed_30:u64
+    trial_missed_60:u64
+    target_30:bool
+    stretch_60:bool
+}
+
+priv fn cadence_case(hz:u64) -> Option<Cadence> {
+    let frames:Vec<rakt.trials.Observation> = []
+    let stamps:Vec<rakt.timing.Presentation> = []
+    for i in 0u64..7 {
+        let time = 10000+i*1000000/hz
+        let stamp = rakt.timing.Presentation {frame:i+1,tick:i,input_us:.Some(time-500),presented_us:.Some(time)}
+        frames.push(.{stamp:stamp,focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
+        stamps.push(stamp)
+    }
+    let nominal = rakt.timing.presented_route(stamps.view_of(),hz) ?? return .None
+    let capture = rakt.trials.analyze(frames.view_of(),0,.Some(1024)) ?? return .None
+    let period = (1000000+hz-1)/hz
+    stamps[6].presented_us = .Some(10000+5*1000000/hz+period+1)
+    let late = rakt.timing.presented_route(stamps.view_of(),hz) ?? return .None
+    let a = capture.summary
+    .Some(.{hz:hz,nominal_misses:nominal.misses,peak_us:nominal.intervals.peak_us,late_misses:late.misses,
+        trial_missed_30:a.missed_30,trial_missed_60:a.missed_60,target_30:a.target_30,stretch_60:a.stretch_60})
+}
+
+test "quantized nominal presentation periods pass while the next microsecond misses" {
+    let a = cadence_case(30) ?? { assert false; return }
+    let b = cadence_case(60) ?? { assert false; return }
+    let exact = cadence_case(50) ?? { assert false; return }
+    assert a.peak_us == 33334 && a.nominal_misses == 0 && a.late_misses == 1
+    assert a.target_30 && a.trial_missed_30 == 0 && !a.stretch_60
+    assert b.peak_us == 16667 && b.nominal_misses == 0 && b.late_misses == 1
+    assert b.stretch_60 && b.trial_missed_60 == 0
+    assert exact.peak_us == 20000 && exact.nominal_misses == 0 && exact.late_misses == 1
+}
+
+@derive(std.Json)
+priv struct DisplayEndpoints {
+    whole:rakt.trials.ResultSet
+    skipped_edges:rakt.trials.ResultSet
+    cut:rakt.trials.ResultSet
+    no_pair_rejected:bool
+}
+
+priv fn display_endpoints() -> Option<DisplayEndpoints> {
+    let rows:Vec<rakt.trials.Observation> = []
+    for i in 0u64..5 {
+        let t = 5000+i*16000
+        rows.push(.{stamp:.{frame:i+1,tick:i,presented_us:.Some(t),input_us:.Some(t-500),cut:i == 0},
+            focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
+    }
+    let whole = rakt.trials.analyze(rows.view_of(),1000,.Some(1024)) ?? return .None
+    rows[0].stamp.presented_us = .None
+    rows[4].stamp.presented_us = .None
+    let edges = rakt.trials.analyze(rows.view_of(),1000,.Some(1024)) ?? return .None
+    rows[2].stamp.cut = true
+    let cut = rakt.trials.analyze(rows.view_of(),1000,.Some(1024)) ?? return .None
+    rows[2].stamp.presented_us = .None
+    let rejected = rakt.trials.analyze(rows.view_of(),1000,.Some(1024)) is .None
+    .Some(.{whole:whole.summary,skipped_edges:edges.summary,cut:cut.summary,no_pair_rejected:rejected})
+}
+
+@derive(std.Json)
+priv struct GpuEvidence {
+    control:rakt.trials.ResultSet
+    zero:rakt.trials.ResultSet
+    missing:rakt.trials.ResultSet
+}
+
+priv fn gpu_evidence() -> Option<GpuEvidence> {
+    let rows:Vec<rakt.trials.Observation> = []
+    for i in 0u64..4 {
+        let t = 5000+i*16000
+        rows.push(.{stamp:.{frame:i+1,tick:i,input_us:.Some(t-1000),presented_us:.Some(t)},
+            focused:true,submit_us:300,acquire_us:50,wait_us:0,gpu_us:.Some(200)})
+    }
+    let control = rakt.trials.analyze(rows.view_of(),1000,.Some(1024)) ?? return .None
+    rows[1].gpu_us = .Some(0)
+    let zero = rakt.trials.analyze(rows.view_of(),1000,.Some(1024)) ?? return .None
+    rows[1].gpu_us = .None
+    let missing = rakt.trials.analyze(rows.view_of(),1000,.Some(1024)) ?? return .None
+    .Some(.{control:control.summary,zero:zero.summary,missing:missing.summary})
+}
+
+test "zero GPU time cannot satisfy the presentation evidence gate" {
+    let r = gpu_evidence() ?? { assert false; return }
+    assert r.control.complete && r.control.target_30 && r.control.stretch_60 &&
+        r.control.missing_gpu == 0 && r.control.interval.count == 3
+    let measured = r.control.gpu ?? { assert false; return }
+    let available = r.zero.gpu ?? { assert false; return }
+    assert measured.count == 4 && measured.p95_us == 200
+    assert !r.zero.complete && !r.zero.target_30 && !r.zero.stretch_60 && r.zero.missing_gpu == 1
+    assert available.count == 3 && available.p95_us == 200 && r.zero.interval.count == 3
+    assert std.json.encode(r.zero) == std.json.encode(r.missing)
+}
+
+@derive(std.Json)
+priv struct TrialCuts {
+    steady:Option<rakt.trials.ResultSet>
+    marked:Option<rakt.trials.ResultSet>
+    warmed:Option<rakt.trials.ResultSet>
+    after_cut:Option<rakt.trials.ResultSet>
+    unmarked_rejected:bool
+    repeated_rejected:bool
+}
+
+priv fn trial_cuts() -> TrialCuts {
+    let rows:Vec<rakt.trials.Observation> = []
+    for i in 0u64..5 {
+        let t = 5000+i*16000
+        rows.push(.{stamp:.{frame:i+1,tick:18+i,input_us:.Some(t-500),presented_us:.Some(t)},
+            focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
+    }
+    let control = rakt.trials.analyze(rows.view_of(),1000,.Some(1024))
+    for i in 2u64..5 {
+        let t = 53000+i*16000
+        rows[i].stamp.tick = i+1
+        rows[i].stamp.input_us = .Some(t-500)
+        rows[i].stamp.presented_us = .Some(t)
+    }
+    let unmarked = rakt.trials.analyze(rows.view_of(),1000,.Some(1024)) is .None &&
+        rakt.trials.after_warmup(rows.view_of(),1,.Some(1024)) is .None
+    rows[2].stamp.cut = true
+    let reset = rakt.trials.analyze(rows.view_of(),1000,.Some(1024))
+    let warm = rakt.trials.after_warmup(rows.view_of(),1,.Some(1024))
+    let after = rakt.trials.after_warmup(rows.view_of(),3,.Some(1024))
+    rows[2].stamp.tick = 19
+    let repeated = rakt.trials.analyze(rows.view_of(),1000,.Some(1024)) is .None &&
+        rakt.trials.after_warmup(rows.view_of(),1,.Some(1024)) is .None
+    .{steady:if control is .Some(t) { .Some(t.summary) } else { .None },
+        marked:if reset is .Some(t) { .Some(t.summary) } else { .None },warmed:warm,
+        after_cut:after,unmarked_rejected:unmarked,repeated_rejected:repeated}
+}
+
+test "marked trial restarts retain only within-segment intervals" {
+    let cases = trial_cuts()
+    let steady = cases.steady ?? { assert false; return }
+    let marked = cases.marked ?? { assert false; return }
+    let warmed = cases.warmed ?? { assert false; return }
+    let after = cases.after_cut ?? { assert false; return }
+    assert cases.unmarked_rejected && cases.repeated_rejected
+    assert steady.complete && steady.target_30 && steady.stretch_60 && steady.interval.count == 4
+    assert !marked.complete && !marked.target_30 && !marked.stretch_60 && marked.interval.count == 3
+    assert !warmed.complete && !warmed.target_30 && !warmed.stretch_60 && warmed.interval.count == 2
+    assert marked.interval.peak_us == 16000 && warmed.interval.peak_us == 16000
+    assert after.complete && after.target_30 && after.stretch_60 && after.interval.count == 1
+}
+
 pub fn presented() -> u8 needs { std.sys.Stdio } {
     provide { std.sys.SystemStdio } {
         let .Some(a) = display_case(0) else { return 1 }
         let .Some(b) = display_case(48000) else { return 1 }
-        let result = "{\"synthetic\":true,\"clean_misses\":${a.misses},\"hitch\":${std.json.encode(b)}}"
+        let clock = input_clock_case()
+        let ticks = tick_segments()
+        let cadence:Vec<Cadence> = []
+        for hz in [30u64,60,50] {
+            let sample = cadence_case(hz) ?? return 1
+            cadence.push(move sample)
+        }
+        let endpoints = display_endpoints() ?? return 1
+        let gpu = gpu_evidence() ?? return 1
+        let result = "{\"synthetic\":true,\"clean_misses\":${a.misses},\"hitch\":${std.json.encode(b)},\"input_clock\":${std.json.encode(clock)},\"tick_segments\":${std.json.encode(ticks)},\"cadence\":${std.json.encode(cadence)},\"display_endpoints\":${std.json.encode(endpoints)},\"gpu_evidence\":${std.json.encode(gpu)},\"trial_cuts\":${std.json.encode(trial_cuts())}}"
         std.sys.Stdio.write_out("$result\n") ?? return 3
         0
     }
