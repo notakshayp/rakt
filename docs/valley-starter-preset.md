@@ -25,3 +25,26 @@ blood run prism.valley_start --release
 The selected preset's preflight estimate matches the combined RGB, reciprocal depth and object buffers actually allocated for the camera and shadow draws. The shared benchmark archives `valley-start.png` alongside the reference `quality-30-fixed-0.png`. The separate [640-frame reference and adaptive comparison](valley.md) still exercises the original first-frame pressure.
 
 This startup example checks CPU target memory for one scene. Device speed, native GPU timing, interactive settings and the timed startup test remain open in #328.
+
+## Reach a third authored starter preset
+
+A port can add a middle preset that reduces the effects while keeping the same camera and shadow target sizes. In the three-tier Valley control, the first two presets each need 7,372,800 B against a 5,500,000 B cap. The third needs 1,843,200 B. Startup checks the paired render and detail tiers in order until one fits or the authored pairs end.
+
+Run both checks in the exported consumer with Blood 0.0.19.
+
+```sh
+blood run prism.valley_start --release
+blood run prism.valley_starter_ladder --release
+cmp prism-results/valley-start/first.png prism-results/valley-start/ladder.png
+```
+
+For the baseline, export the consumer at [f850faa](https://github.com/notakshayp/rakt/commit/f850faa94afe6d95674f062e87113f22441c0320). Append `valley_three_tiers` and `valley_starter_ladder` from the updated `prism/valley_start.blood` to the baseline copy of that file. Keep the baseline `valley_start_preset` and run the ladder command.
+
+| Native Linux x86-64, three authored presets | Original selector | Current selector |
+| --- | --- | --- |
+| Exit and first frame | 1, no first frame | 0, first frame at tick 0 |
+| Render and detail tiers | — | 2 and 2 |
+| Camera width and measured targets | — | 320 px and 1,843,200 B |
+| Collision object and fraction | — | 2 at 0.5875 |
+
+The current run still refuses a budget one byte below the minimum target demand. The two-tier startup JSON and PNG matched the baseline byte for byte, and the three-tier startup wrote the same [CPU PNG](evidence/valley-start-after.png). The shared **Valley starter ladder** row checks that match and the identical collision. The probe measures first-frame target memory with the software renderer.
