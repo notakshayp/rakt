@@ -292,3 +292,27 @@ The 120-tick CPU route compares the original group fit followed by projection-bo
 | Wall contacts against the lens clearance sphere | 0 | 0 |
 
 The corrected route restored the authored eye and focal length when the actors reunited. A second pass matched all 120 poses and actor ID counts. The **Group camera at a wall** benchmark checks the same scene. Framing checks the bounds against the lens. Occlusion between the camera and a target, arbitrary wall layouts, foreground input and Metal timing require separate checks.
+
+## Check group sight lines before selecting a view
+
+For [#295](https://github.com/notakshayp/rakt/issues/295), call [`rakt.camera.group_centers_visible`](../engine/camera_group.blood) for each candidate lens after resolving the eye against walls. It checks the existing group inset and traces a segment from the eye to each actor's center. Use a physics filter for the world's blockers. Put the actor colliders on a layer outside that filter. A view with invalid inputs, an out-of-frame group or a blocked center returns `false`. The call makes at most one ray per target and accepts up to 32 targets. A game can try another authored view or keep a fallback when all candidates are refused.
+
+In the [standalone Prism export](metal-consumer.md#check-assets-before-opening-metal), run with Blood 0.0.19:
+
+```sh
+blood run prism.camera_occlusion --release -- --captures
+```
+
+The same partner crosses behind a concrete pillar and returns in both passes. The original pass selects the preferred view by `frame_group`. The second pass checks sight lines and can step to the alternate view. Both images are actual 320 × 180 CPU output at tick 60. The orange block is the second actor.
+
+| Frustum selection | Sight-line selection |
+| --- | --- |
+| ![Pillar hides the orange actor](evidence/camera-occlusion-frustum-60.png) | ![Both actors are visible from the alternate view](evidence/camera-occlusion-clear-60.png) |
+
+| Native Linux x86-64 result | Frustum | Sight lines |
+| --- | ---: | ---: |
+| Ticks with zero partner pixels | 37 | 0 |
+| Partner pixels at tick 60 | 0 | 564 |
+| Ticks using the alternate | 0 | 63 |
+
+All 120 selected eyes and both actor pixel counts matched their replay. The view returned to the preferred camera. The separate SDK test puts both sight lines behind a wide wall and confirms the selection reports no eligible view. The **Group camera target occlusion** benchmark runs the same fixture without writing captures. The reported time covers CPU drawing, checking both candidates and counting actor pixels. The fixture uses at most four rays per tick across both views. The sight test uses target centers, and the fixture changes between two fixed eyes. Partial-coverage checks, transitions and foreground Metal timing remain open.

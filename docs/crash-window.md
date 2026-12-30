@@ -61,6 +61,75 @@ printf '%s' '{"crc32":' > "$dir/store/slot-1-0.json"
 
 Each replay confirms position 110 and the gate opening at tick 3,530. With Blood 0.0.19 on Linux, [a0eabb8](https://github.com/notakshayp/rakt/commit/a0eabb84327e9ce5e80db1ab79ef571b3d8f7989) reported `"recovery":"interrupted"` for the already committed bytes, while the revised reader reports `"recovery":null` and replays the same 120 inputs. The recovery command leaves the pending file intact. The writer probe exercises a separate interruption before publication. Truncation is injected into the disposable test store. Power loss and a physical full disk still need verification.
 
+### Publish when a second payload write is refused
+
+The **Gate crash recovery** row checks that the published file has the same filesystem identity as the validated pending file. The writer renames it within the store directory. A failed rename leaves the previous committed generation available.
+
+On Linux with Blood 0.0.19, use the headless and staged-writer builds above. For the before result, copy only the updated `bench/crash_store.blood` into [4d06510](https://github.com/notakshayp/rakt/commit/4d065107c133e3bdb11963ca51ce2e245c0deae4) before building. This probe saves generation 1, pauses generation 2 after staging, sets a zero-byte file-size limit on the paused writer and then resumes it. The limit is applied only to the writer process.
+
+```sh
+python3 - <<'PY'
+import pathlib, resource, signal, subprocess, tempfile
+
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+with tempfile.TemporaryDirectory(dir="out") as scratch:
+    directory = pathlib.Path(scratch)
+    first = directory / "first.json"
+    store = directory / "store"
+    subprocess.run(["./rakt", "crash-window", "demo", first], check=True)
+    subprocess.run(["./rakt", "crash-window", "checkpoint", first, store], check=True)
+    with subprocess.Popen(
+        ["./out/gate-crash-stage", store, directory / "next.json", "--publish-after-input"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, restore_signals=False,
+    ) as writer:
+        assert writer.stderr.readline().strip() == "staged"
+        resource.prlimit(writer.pid, resource.RLIMIT_FSIZE, (0, 0))
+        report, _ = writer.communicate("p", timeout=10)
+        print(writer.returncode, report.strip())
+    subprocess.run(["./rakt", "crash-window", "recover", store], check=True)
+PY
+```
+
+| Result under the limit | Previous writer | Current writer |
+| --- | --- | --- |
+| Publish exit | 3, `publish` error | 0, `same_file: true` |
+| Fresh process recovers | Generation 1, tick 3,601, `interrupted` | Generation 2, tick 3,602 |
+| Inputs verified | 120 | 121 |
+
+Generation 1 stayed byte-identical in both runs. The process limit exercises a real rejected payload write. Disk exhaustion, directory metadata exhaustion and power-loss durability remain open.
+
+### Recover past an oversized generation
+
+An oversized regular file now counts as a damaged generation. The reader checks the 1 MiB limit before loading its contents. If the other generation passes validation, a fresh process can replay it and the next checkpoint can replace the damaged side.
+
+With the same headless and staged-writer builds used above, run each version in a fresh directory. These commands extend only the second committed file to 1,048,577 bytes.
+
+```sh
+dir=$(mktemp -d out/gate-oversized.XXXXXX)
+./rakt crash-window demo "$dir/first.json"
+./rakt crash-window checkpoint "$dir/first.json" "$dir/store"
+./out/gate-crash-stage "$dir/store" "$dir/next.json" --publish
+./rakt crash-window recover "$dir/store"
+python3 - "$dir/store/slot-1-0.json" <<'PY'
+import pathlib, sys
+
+path = pathlib.Path(sys.argv[1])
+with path.open("ab") as file:
+    file.write(b" " * (1048577 - path.stat().st_size))
+PY
+./rakt crash-window recover "$dir/store"
+printf 'recovery exit=%s\n' "$?"
+```
+
+On Linux x86-64 with Blood 0.0.19, both runs initially replayed 121 inputs through tick 3,602. After the append, [423bfef](https://github.com/notakshayp/rakt/commit/423bfefb346bc445d48df9cdc464e6252c7b8f2d) exited 1 with `{"ok":false,"error":"size"}`. The revised reader exits 0 and reports:
+
+```text
+{"ok":true,"generation":1,"recovery":"size","checkpoint_tick":3481,"verified_inputs":120,"state":{"tick":3601,"x":110,"opened_at":3530}}
+```
+
+Run `./rakt crash-window checkpoint "$dir/next.json" "$dir/store"` and recover again to verify generation 2 and all 121 inputs. The shared **Gate crash recovery** row also replaces the slot with a directory and verifies that recovery reports `read` and exits 1. This test models file damage in a disposable store.
+
 ## Capture a Gate goal timeout
 
 Opt in with `scenario run gate --crash-store DIR` to save the final inputs when the Gate scenario finishes without meeting its goal. The command keeps exit status 1 and the ordinary `goal_timeout` diagnostic. Its `crash_capture` field gives the committed generation or the storage error. Successful scenarios, invalid fixtures and runs without the flag do not write a crash capture.
