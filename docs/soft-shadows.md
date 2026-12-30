@@ -24,7 +24,7 @@ The floor below the edge of a sheet, seen from above, for lights 0.5, 1 and 2 m 
 let e = rakt.panels.lit(light,trees,place,normal,16,pixel) ?? return .None
 ```
 
-`None` means the same as for `incoming`, or a number of rays outside 1 to 1,024.
+`None` means the same as for `incoming`, a number of rays outside 1 to 1,024, or a [tube](tube-lights.md), whose soft shadows are still open. A tube gives `None` everywhere, also where `incoming` is 0.
 
 **Rays.** Take 16 for speed and 256 for a still picture. One ray gives a hard shadow: it goes to the middle of the light, or to one place in its part above the horizon.
 
