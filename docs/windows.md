@@ -329,6 +329,10 @@ blood build wincheck.main --release -o wincheck.exe
 
 `d3d12.exe` ends with `PASS` when every byte matches. `wincheck.exe` prints a JSON report and saves its pictures in `evidence\scene`.
 
+For your own device checks, drop the window, buffers and images, then call [`d3d12.shut_strict(move d)`](../examples/consumer/d3d12/strict.blood). Require no `fault` and `left == .Some(0)`. Inspect `d3d12.said(end.heard)` for messages and `d3d12.doubt(end.heard)` for a failure to read the log. `.Absent` means there was no validation. A device that timed out may still use its objects, so its reference count is unknown.
+
+Last Light retries once when device loss interrupts live play. A loss discovered only at shutdown fails the run without opening another window. A successful restart preserves any diagnostic failure from the first device.
+
 ## What works elsewhere only
 
 The following features use macOS.
