@@ -113,11 +113,11 @@ Choose at most one of the first five. `--route` takes no other option. The progr
 Get-Content out\signal\signal-route.json
 ```
 
-Look for the red light to turn green on tick 390. The [route](evidence/signal-route.json) records six checkpoints over 480 simulation ticks at 60 Hz. The [eight-second clip](evidence/windows-signal.mp4) shows the automatic pilot on a Radeon RX 9060 XT. The recording captured every second tick off screen at 1280 ? 720 and encoded the 240 frames at 960 ? 540, 30 fps, without sound. Its raw rescue frame matched the player's sunset capture byte for byte. Use the benchmark for timings.
+Look for the red light to turn green on tick 390. The [route](evidence/signal-route.json) records six checkpoints over 480 simulation ticks at 60 Hz. The [eight-second clip](evidence/windows-signal.mp4) shows the automatic pilot on a Radeon RX 9060 XT. The recording captured every second tick off screen at 1280 × 720 and encoded the 240 frames at 960 × 540, 30 fps, without sound. Its raw rescue frame matched the player's sunset capture byte for byte. Use the benchmark for timings.
 
 ![The green buoy at tick 390. Metal on the left and Direct3D 12 on the right, with sunset above night.](evidence/windows-pair.png)
 
-The left column shows the repository's [Metal references](last-light.md#one-course-two-skies). The right shows the Windows player. Both columns are half size. The [image checks](../bench/windows_images.blood) use the six full-size images, including the red buoy without a rescue and a view of the shore. For each RGB channel, mean absolute error must stay at or below 3 codes overall and 12 per 40 ? 40 tile. At most 2% of all pixels and 25% of any tile may differ by more than 24 codes in any channel. Each view must be distinct, and both buoy states must match their own lamp reference more closely than the other.
+The left column shows the repository's [Metal references](last-light.md#one-course-two-skies). The right shows the Windows player. Both columns are half size. The [image checks](../bench/windows_images.blood) use the six full-size images, including the red buoy without a rescue and a view of the shore. For each RGB channel, mean absolute error must stay at or below 3 codes overall and 12 per 40 × 40 tile. At most 2% of all pixels and 25% of any tile may differ by more than 24 codes in any channel. Each view must be distinct, and both buoy states must match their own lamp reference more closely than the other.
 
 ## What ships
 

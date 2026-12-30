@@ -37,14 +37,27 @@ priv fn win_ok(q:WinRun) -> bool { q.failure is .None }
 priv fn win_left(q:WinRun,code:u8) -> bool { if q.failure is .Some(f) { f.exit_code == .Some(code) } else { false } }
 /// The report is the last line. Some programs tell a person more before it.
 priv fn win_data(q:WinRun) -> std.json.Value { let all = win_lines(q.out); parse(all[all.len()-1]) }
-/// The player says on stderr why it gave up. That is an answer of its own.
-priv fn win_error(q:WinRun) -> std.json.Value { let all = win_lines(q.err); obj(parse(all[all.len()-1]),"error") }
+/// The player prints JSON on stderr. The D3D12 probe prints its device
+/// fault on stdout. Preserve that line even when the process returned 1.
+priv fn win_error(q:WinRun) -> std.json.Value {
+    let all = win_lines(q.err)
+    let player = obj(parse(all[all.len()-1]),"error")
+    if !player.is_null() { return player }
+    let lines = win_lines(if q.err.trim().is_empty() { q.out } else { q.err })
+    let last = lines[lines.len()-1]
+    if last.is_empty() || !parse(last).is_null() { return .Null }
+    let start = if last.len() > 1024 { last.len()-1024 } else { 0u64 }
+    // Do not split a UTF-8 character at the start of a long diagnostic.
+    while start < last.len() && (std.text.byte(last,start)&192) == 128 { start += 1 }
+    parse(std.json.encode(last[start..last.len()]))
+}
 /// `fault` names what is wrong with the report, empty when nothing is. A failed
 /// row says how the process ended, which its report alone cannot tell.
 priv fn win_judge(mut r:Run,name:str,q:WinRun,fault:str,note:str,data:std.json.Value) needs { std.sys.Stdio } {
     let bad = if fault.is_empty() && !yes(data,"ok") { "the overall result" } else { fault.clone() }
     if win_ok(q) && bad.is_empty() { metric(mut r,name,true,note,data); return }
     if !q.err.is_empty() { std.sys.Stdio.eprintln(q.err) }
+    if !q.out.is_empty() && win_data(q).is_null() { std.sys.Stdio.eprintln(q.out) }
     let ended = if q.failure is .Some(f) { "The program ${failure_summary(f)}" } else { "" }
     let why = if data.is_null() { "It left no report" } else if bad.is_empty() { "" } else { "Look at $bad" }
     let gap = if ended.is_empty() || why.is_empty() { "" } else { ". " }
@@ -105,7 +118,8 @@ priv fn win_copies(out:str,c:WinCard) -> Option<u64> {
 priv fn waveout_valid(d:std.json.Value) -> bool {
     yes(d,"ok") && yes(d,"opened") && num(d,"devices") > 0 &&
         num(d,"asked") == 24000 && num(d,"sent") == 24000 && num(d,"done") == 24000 &&
-        num(d,"position") == 24000 && num(d,"played_ms") >= 400 &&
+        // Driver positions are rounded on some devices and absent on others.
+        (win_null(d,"position") || obj(d,"position").as_u64() is .Some(_)) && num(d,"played_ms") >= 400 &&
         num(d,"most_waiting") > 0 && num(d,"most_waiting") <= 2880 &&
         num(d,"full") > 0 && yes(d,"stopped_clean") && yes(d,"again") &&
         obj(d,"unheard").as_u64() == .Some(0) && obj(d,"kept").as_bool() == .Some(false)
@@ -154,6 +168,7 @@ priv fn headland_valid(d:std.json.Value,route:std.json.Value) -> bool {
         win_list(d,"faults",0) && win_is(d,"deterministic_digest",std.enc.hex_32(std.hash.blake3(q.encode()))) &&
         win_list(q,"replay",3) && obj(route,"poses").len() == 6 && obj(first,"points").encode() == obj(route,"poses").encode() &&
         win_count(first,"rescue_tick",390) && win_count(first,"cues",1) &&
+        win_hex(rakt.host.string(obj(q,"instance_raster"),"digest")) &&
         win_list(q,"frames",8) && win_list(q,"instances",6) && win_list(q,"frustum",4) && win_list(q,"refusals",15) && win_list(q,"shaders",6)
     for i in 0u64..15 {
         let row = win_item(q,"refusals",i)
@@ -248,7 +263,16 @@ priv fn wincheck_fault(d:std.json.Value,c:WinCard) -> str {
     if !win_count(d,"references_left",0) { return "the references left" }
     if !win_list(d,"debug_messages",0) { return "the debug messages" }
     if !win_list(d,"reasons",0) { return "the reasons" }
-    if !win_list(d,"files",34) { return "the files" }
+    let names_on_disk:Vec<str> = []
+    for q in win_scenes() {
+        for name in ["split-d3d12","fused-d3d12","cpu","depth"] { names_on_disk.push("${q.name}-${q.tall}-$name.png") }
+    }
+    for i in 0u64..3 { names_on_disk.push("control-${names[i]}.png") }
+    for name in ["instances-cpu.png","instances-d3d12.png","control-instances-one-sign-less.png"] { names_on_disk.push(name.clone()) }
+    if !win_list(d,"files",names_on_disk.len()) { return "the files" }
+    for i in 0..names_on_disk.len() {
+        if win_item(d,"files",i).as_str() != .Some(names_on_disk[i].clone()) { return "the files" }
+    }
     ""
 }
 
@@ -306,6 +330,32 @@ priv fn win_picture(dir:str,name:str,wide:u64,tall:u64) -> Option<rakt.squash.Im
     let file = std.sys.Fs.read_regular_bounded_nofollow("$dir/$name.png",PICTURE_BYTES) ?? return .None
     rgb_picture(file.view_of(),wide,tall)
 }
+/// wincheck normalizes depth by the nearest sample. This coast has both
+/// near and far geometry, so a solid image cannot be its depth picture.
+priv fn win_depth(p:rakt.squash.Image) -> bool {
+    let white = false
+    let darker = false
+    for i in 0..p.rgba.len()/4 {
+        let g = p.rgba[4*i]
+        if g != p.rgba[4*i+1] || g != p.rgba[4*i+2] { return false }
+        if g == 255 { white = true } else { darker = true }
+    }
+    white && darker
+}
+
+/// Deliberate graph errors appear as red pixels on a darkened capture.
+priv fn win_marks(p:rakt.squash.Image,row:std.json.Value) -> bool {
+    let marks = 0u64
+    for i in 0..p.rgba.len()/4 {
+        let red = p.rgba[4*i]
+        let green = p.rgba[4*i+1]
+        let blue = p.rgba[4*i+2]
+        if red == 255 && green == 32 && blue == 32 { marks += 1 }
+        else if red > 63 || green > 63 || blue > 63 { return false }
+    }
+    marks > 0 && win_count(row,"found",marks)
+}
+
 /// The saved pictures tell the same story as the counters. Empty, or the first
 /// picture that does not. `signs` is the digest of the instance picture in the
 /// CPU reference, since the report of `wincheck` has none.
@@ -322,6 +372,15 @@ priv fn wincheck_pictures(dir:str,d:std.json.Value,signs:str) -> str needs { std
             }
             if !matches(dir,"$title-cpu.png","$title-$plan-d3d12.png",true) { return "the files of $title-$plan" }
         }
+        let depth = win_picture(dir,"$title-depth",q.tall*16/9,q.tall) ?? return "picture $title-depth"
+        if !win_depth(depth) { return "the pixels of $title-depth" }
+    }
+    let names = win_controls()
+    for i in 0u64..3 {
+        let name = "control-${names[i]}"
+        let marks = win_picture(dir,name,320,180) ?? return "picture $name"
+        let row = win_item(d,"controls",i)
+        if !win_is(row,"name",names[i]) || !win_marks(marks,row) { return "the pixels of $name" }
     }
     let cpu = win_picture(dir,"instances-cpu",320,180) ?? return "picture instances-cpu"
     let card = win_picture(dir,"instances-d3d12",320,180) ?? return "picture instances-d3d12"
@@ -576,9 +635,14 @@ priv fn win_adapter(mut r:Run,work:str,c:WinCard,ready:Vec<str>,signs:str,absent
     let l = win_data(loss)
     // The removal belongs to that process alone. Another one still works.
     let after = win_run(work,"./d3d12.exe",["--adapter",id.clone()],0)
-    let fault = if !win_loss(l,c,absent) { "a missing or wrong field" }
+    let resumed = win_ok(loss) && win_loss(l,c,absent)
+    let fault = if !resumed { "a missing or wrong field" }
         else if after.failure is .Some(f) { "clears and copies after the loss, which ${failure_summary(f)}" }
         else if win_copies(after.out,c) is .None { "clears and copies after the loss" } else { "" }
+    if !fault.is_empty() && resumed {
+        win_judge(mut r,lost,after,fault,"",l)
+        return move notes
+    }
     win_judge(mut r,lost,loss,fault,
         "Removed after tick 24 with 0x887A0005 · resumed to tick 48 on a new device · 0 references left · adapter still usable",l)
     move notes
