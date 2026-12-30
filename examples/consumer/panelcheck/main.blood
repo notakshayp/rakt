@@ -15,14 +15,22 @@ const NAMES:[str;3] = ["rectangle","disc","ball"]
 @derive(std.Json)
 priv struct Shape { name:str, pixels:u64, near_horizon_pixels:u64, mean_error_pct:f64, worst_error_pct:f64, point_mean_error_pct:f64, point_worst_error_pct:f64, samples_mean:f64, samples_most:u64, unsteady_pixels:u64 }
 /// Nanoseconds to light one place by all the lights, the middle of five runs.
-/// `far_share_pct` is the part that `swift` treats as points.
+/// `far_share_pct` is the part that `swift` treats as points. The last three
+/// show that the loops did the work: how far a timed sum is from the same sum
+/// taken backwards, how many lights were refused, and how much of the sum is
+/// not zero for the kind of light with the least.
 @derive(std.Json)
-priv struct Cost { lights:u64, lamp_ns:f64, rectangle_ns:f64, disc_ns:f64, ball_ns:f64, swift_rectangle_ns:f64, swift_disc_ns:f64, swift_ball_ns:f64, far_share_pct:f64 }
+priv struct Cost { lights:u64, lamp_ns:f64, rectangle_ns:f64, disc_ns:f64, ball_ns:f64, swift_rectangle_ns:f64, swift_disc_ns:f64, swift_ball_ns:f64, far_share_pct:f64, sum_error:f64, sums_refused:u64, lit_share_pct:f64 }
+/// `wrong_pixels` counts the pixels of the files that are not what was painted.
+/// For its control, each file is compared with the picture of the next light.
 @derive(std.Json)
-priv struct Report { ok:bool, reason:str, repeat:bool, seed:u64, shapes:Vec<Shape>, values:u64, value_error:f64, far_half_sizes:f64, far_places:u64, far_error_pct:f64, refused:u64, refusals:u64, costs:Vec<Cost> }
+priv struct Report { ok:bool, reason:str, repeat:bool, seed:u64, shapes:Vec<Shape>, file_pixels:u64, wrong_pixels:u64, control_wrong_pixels:u64, short_refused:bool, clear_refused:bool, values:u64, value_error:f64, far_half_sizes:f64, far_places:u64, far_error_pct:f64, refused:u64, refusals:u64, costs:Vec<Cost>, control:Option<Cost> }
 
 priv fn v(x:f64,y:f64,z:f64) -> rakt.spatial.Point { rakt.spatial.v(x,y,z) }
 priv fn long(a:rakt.spatial.Point) -> f64 { std.f64.sqrt(rakt.spatial.dot(a,a)) }
+/// The larger one, or not a number if either is none. `std.f64.max` would
+/// drop it, and a broken result would look exact.
+priv fn most(a:f64,b:f64) -> f64 { if a != a || b <= a { a } else { b } }
 
 /// Light in the room at chosen places, integrated with SciPy 1.18.1 from the
 /// definition: which light, the place, its normal, the light for a power of 1.
@@ -124,7 +132,7 @@ priv fn reference(l:rakt.panels.Panel,p:rakt.spatial.Point,n:rakt.spatial.Point,
 }
 
 /// One row of three pictures: a point, the shape, and many samples.
-priv fn picture(i:u64) -> Option<(Shape,Vec<u32>)> {
+priv fn picture(i:u64) -> Option<(Shape,rakt.ui.Picture)> {
     let l = light(i) ?? return .None
     let eye = v(0.3,1.7,-1.6)
     let view = rakt.spatial.scaled(.{eye:eye,yaw:0.0,pitch:-0.16},1)
@@ -148,9 +156,9 @@ priv fn picture(i:u64) -> Option<(Shape,Vec<u32>)> {
         if std.f64.abs(rakt.spatial.dot(c,h.normal)) < rakt.panels.half(l) { r.near_horizon_pixels += 1 }
         sum += many
         r.mean_error_pct += std.f64.abs(real-many)
-        r.worst_error_pct = std.f64.max(r.worst_error_pct,std.f64.abs(real-many))
+        r.worst_error_pct = most(r.worst_error_pct,std.f64.abs(real-many))
         r.point_mean_error_pct += std.f64.abs(one-many)
-        r.point_worst_error_pct = std.f64.max(r.point_worst_error_pct,std.f64.abs(one-many))
+        r.point_worst_error_pct = most(r.point_worst_error_pct,std.f64.abs(one-many))
         let at = y*across+x
         out[at] = if glows(i,true,eye,way,h.far) { 0xfff8e8 } else { paint(one,h,power(i)) }
         let lit = glows(i,false,eye,way,h.far)
@@ -163,13 +171,71 @@ priv fn picture(i:u64) -> Option<(Shape,Vec<u32>)> {
     r.point_mean_error_pct = r.point_mean_error_pct/sum*100.0
     r.worst_error_pct = r.worst_error_pct/mean*100.0
     r.point_worst_error_pct = r.point_worst_error_pct/mean*100.0
-    .Some((move r,move out))
+    .Some((move r,.{width:across,height:TALL,rgb:move out}))
 }
-priv fn png(dots:[u32]) -> std.bytes.Bytes {
-    let across = WIDE*3+GAP*2
-    let rows = std.bytes.Bytes.with_capacity(TALL*(1+across*3))
-    for y in 0..TALL { rows.push_byte(0); for x in 0..across { rows.push_u24_be(dots[y*across+x]) } }
-    rakt.pixels.png_rgb(across.to_u32(),TALL.to_u32(),rows)
+priv fn path(name:str) -> str { "panel-results/$name.png" }
+priv fn save(name:str,p:rakt.ui.Picture) -> Option<bool> needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic(path(name),rakt.pixels.png_picture(p) ?? return .None) ?? return .None
+    .Some(true)
+}
+/// The colors of a finished file, or nothing if it has another size, so that no
+/// place is looked up outside of it, or if any pixel can be seen through.
+priv fn opened(name:str,wide:u64,tall:u64) -> Option<Vec<u32>> needs { std.sys.Fs } {
+    let file = std.sys.Fs.read(path(name)) ?? return .None
+    let q = rakt.assets.png_pixels(file,1024) ?? return .None
+    if q.width != wide || q.height != tall { return .None }
+    let out = Vec<u32>.with_capacity(wide*tall)
+    for i in 0..wide*tall {
+        if q.rgba[i*4+3] != 255 { return .None }
+        out.push((q.rgba[i*4].to_u32()<<16)|(q.rgba[i*4+1].to_u32()<<8)|q.rgba[i*4+2].to_u32())
+    }
+    .Some(move out)
+}
+/// The same picture with an alpha for each pixel. All are solid but the last.
+priv fn clear_png(p:rakt.ui.Picture,last:u8) -> std.bytes.Bytes {
+    let rows = std.bytes.Bytes.new()
+    for y in 0..p.height { rows.push_byte(0); for x in 0..p.width { rows.push_u24_be(p.rgb[y*p.width+x]); rows.push_byte(if (y+1)*(x+1) == p.height*p.width { last } else { 255 }) } }
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(p.width.to_u32())
+    head.push_u32_be(p.height.to_u32())
+    head.push_byte(8)
+    head.push_byte(6)
+    head.push_u24_be(0)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x89504e47)
+    out.push_u32_be(0x0d0a1a0a)
+    part(mut out,b"IHDR",head)
+    part(mut out,b"IDAT",std.compress.deflate.deflate_zlib(rows))
+    part(mut out,b"IEND",b"")
+    out
+}
+priv fn part(mut out:std.bytes.Bytes,tag:[u8],data:[u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let from = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(data)
+    out.push_u32_be(std.hash.crc32(out.view_of()[from..]))
+}
+/// Judges the finished files. A blank, cut or swapped one must not pass.
+priv fn files(pictures:[rakt.ui.Picture],mut r:Report) -> Option<bool> needs { std.sys.Fs } {
+    for i in 0..pictures.len() {
+        let next = pictures[(i+1)%pictures.len()].rgb.view_of()
+        let seen = opened(NAMES[i],pictures[i].width,pictures[i].height) ?? return .None
+        for j in 0..seen.len() {
+            r.file_pixels += 1
+            if seen[j] != pictures[i].rgb[j] { r.wrong_pixels += 1 }
+            if seen[j] != next[j] { r.control_wrong_pixels += 1 }
+        }
+    }
+    // A good file with one row too few must be refused for its size alone.
+    let p = pictures[0]
+    let _ = save("short",.{width:p.width,height:TALL-1,rgb:p.rgb.view_of()[..p.width*(TALL-1)].to_vec()}) ?? return .None
+    r.short_refused = opened("short",p.width,TALL-1) is .Some(_) && opened("short",p.width,TALL) is .None
+    // So must one whose last pixel cannot be seen, with every color right.
+    std.sys.Fs.write_atomic(path("solid"),clear_png(p,255)) ?? return .None
+    std.sys.Fs.write_atomic(path("clear"),clear_png(p,0)) ?? return .None
+    r.clear_refused = opened("solid",p.width,TALL) is .Some(_) && opened("clear",p.width,TALL) is .None
+    .Some(true)
 }
 
 // ---- Far lights, refusals and time
@@ -192,7 +258,7 @@ priv fn far_check() -> Option<(u64,f64)> {
             if !rakt.panels.far(l,p,n) { continue }
             count += 1
             let e = (rakt.panels.as_point(l,p,n) ?? return .None)-(rakt.panels.incoming(l,p,n) ?? return .None)
-            worst = std.f64.max(worst,std.f64.abs(e)*m*m*100.0)
+            worst = most(worst,std.f64.abs(e)*m*m*100.0)
         } }
     }
     .Some((count,worst))
@@ -220,8 +286,15 @@ priv fn refused() -> (u64,u64) {
 }
 
 priv fn middle(mut a:Vec<u64>,each:u64) -> f64 { a.sort(); a[a.len()/2].to_f64()/each.to_f64() }
-/// Lights under a ceiling of 24 by 24 metres over uneven ground.
-priv fn cost(many:u64) -> Option<Cost> needs { std.sys.Clock } {
+/// A place on uneven ground and its normal. With `lost` it is too far out, so
+/// that every light refuses it.
+priv fn ground(j:u64,lost:bool) -> (rakt.spatial.Point,rakt.spatial.Point) {
+    let p = v((j.to_f64()*0.6180339887498949)%1.0*20.0-10.0,(j%7).to_f64()*0.1,(j.to_f64()*0.7320508075688772)%1.0*20.0-10.0)
+    if lost { p.x += 2000000.0 }
+    (p,v((j%3).to_f64()*0.3-0.3,1.0,(j%4).to_f64()*0.2-0.3))
+}
+/// Lights under a ceiling of 24 by 24 metres over that ground.
+priv fn cost(many:u64,lost:bool) -> Option<Cost> needs { std.sys.Clock } {
     let lamps:Vec<rakt.lamps.Lamp> = []
     let kinds:[Vec<rakt.panels.Panel>;3] = [[],[],[]]
     for i in 0..many {
@@ -237,12 +310,12 @@ priv fn cost(many:u64) -> Option<Cost> needs { std.sys.Clock } {
     let places = 65536/many
     let far = 0u64
     let took:[Vec<u64>;7] = [[],[],[],[],[],[],[]]
-    let sink:f64 = 0.0
+    let sums:[Vec<f64>;7] = [[],[],[],[],[],[],[]]
     for turn in 0u64..5 { for kind in 0u64..7 {
+        let sink:f64 = 0.0
         let start = std.sys.Clock.now()
         for j in 0..places {
-            let p = v((j.to_f64()*0.6180339887498949)%1.0*20.0-10.0,(j%7).to_f64()*0.1,(j.to_f64()*0.7320508075688772)%1.0*20.0-10.0)
-            let n = v((j%3).to_f64()*0.3-0.3,1.0,(j%4).to_f64()*0.2-0.3)
+            let (p,n) = ground(j,lost)
             if kind == 0 {
                 // A lamp needs a normal of length one, as the shapes make.
                 let m = rakt.motion.scale(n,1.0/long(n))
@@ -250,28 +323,57 @@ priv fn cost(many:u64) -> Option<Cost> needs { std.sys.Clock } {
             } else if kind < 4 { for l in kinds[kind-1] { sink += rakt.panels.incoming(l,p,n) ?? 0.0 } } else { for l in kinds[kind-4] { sink += rakt.panels.swift(l,p,n) ?? 0.0 } }
         }
         took[kind].push(std.sys.Clock.now()-start)
+        sums[kind].push(sink)
     } }
+    // A sum that was never kept would count as a perfect one.
+    for kind in 0u64..7 { if sums[kind].len() != 5 || took[kind].len() != 5 { return .None } }
+    // The same sums backwards and without the clock. A refused light adds 0 to
+    // the loops above and would only make them faster.
+    let error = 0.0
+    let none = 0u64
+    let share = 100.0
+    for kind in 0u64..7 {
+        let back = 0.0
+        let lit = 0u64
+        for j in 1..places+1 {
+            let (p,n) = ground(places-j,lost)
+            for i in 1..many+1 {
+                let at = many-i
+                let e:Option<f64> = if kind == 0 { let (k,to) = rakt.lamps.incoming(lamps[at],p); .Some(k*std.f64.max(0.0,rakt.spatial.dot(to,n))/long(n)) } else if kind < 4 { rakt.panels.incoming(kinds[kind-1][at],p,n) } else { rakt.panels.swift(kinds[kind-4][at],p,n) }
+                if e is .Some(k) { back += k; if k > 0.0 { lit += 1 } } else { none += 1 }
+            }
+        }
+        for s in sums[kind] { error = std.f64.max(error,if back > 0.0 && std.f64.is_finite(s) { std.f64.abs(s/back-1.0) } else { 1.0 }) }
+        share = std.f64.min(share,lit.to_f64()*100.0/(places*many).to_f64())
+    }
     for j in 0..places {
-        let p = v((j.to_f64()*0.6180339887498949)%1.0*20.0-10.0,(j%7).to_f64()*0.1,(j.to_f64()*0.7320508075688772)%1.0*20.0-10.0)
-        let n = v((j%3).to_f64()*0.3-0.3,1.0,(j%4).to_f64()*0.2-0.3)
+        let (p,n) = ground(j,lost)
         for k in 0u64..3 { for l in kinds[k] { if rakt.panels.far(l,p,n) { far += 1 } } }
     }
-    if !std.f64.is_finite(sink.black_box()) { return .None }
-    .Some(.{lights:many,lamp_ns:middle(mut took[0],places),rectangle_ns:middle(mut took[1],places),disc_ns:middle(mut took[2],places),ball_ns:middle(mut took[3],places),swift_rectangle_ns:middle(mut took[4],places),swift_disc_ns:middle(mut took[5],places),swift_ball_ns:middle(mut took[6],places),far_share_pct:far.to_f64()*100.0/(places*many*3).to_f64()})
+    .Some(.{lights:many,lamp_ns:middle(mut took[0],places),rectangle_ns:middle(mut took[1],places),disc_ns:middle(mut took[2],places),ball_ns:middle(mut took[3],places),swift_rectangle_ns:middle(mut took[4],places),swift_disc_ns:middle(mut took[5],places),swift_ball_ns:middle(mut took[6],places),far_share_pct:far.to_f64()*100.0/(places*many*3).to_f64(),sum_error:error,sums_refused:none,lit_share_pct:share})
+}
+/// Whether the timed loops really lit something. No light takes less than half
+/// a nanosecond, so a quicker one was not timed.
+priv fn worked(c:Cost) -> bool {
+    for ns in [c.lamp_ns,c.rectangle_ns,c.disc_ns,c.ball_ns,c.swift_rectangle_ns,c.swift_disc_ns,c.swift_ball_ns] { if !(ns >= 0.5*c.lights.to_f64()) { return false } }
+    c.sum_error <= 0.000000001 && c.sums_refused == 0 && c.lit_share_pct > 10.0
 }
 
 /// The first claim that does not hold, or nothing.
 priv fn check(mut r:Report) -> str needs { std.sys.Fs,std.sys.Clock } {
     let _ = std.sys.Fs.make_dir_all("panel-results") ?? return "folder"
+    let pictures:Vec<rakt.ui.Picture> = []
     for i in 0u64..3 {
-        let (s,dots) = picture(i) ?? return "light"
-        std.sys.Fs.write_atomic("panel-results/${NAMES[i]}.png",png(dots.view_of())) ?? return "picture"
-        if i == 0 { let (_,again) = picture(0) ?? return "light"; r.repeat = again == dots }
+        let (s,p) = picture(i) ?? return "light"
+        let _ = save(NAMES[i],p) ?? return "pictures"
+        if i == 0 { let (_,again) = picture(0) ?? return "light"; r.repeat = again.rgb == p.rgb }
         r.shapes.push(move s)
+        pictures.push(move p)
     }
+    let _ = files(pictures.view_of(),mut r) ?? return "pictures"
     for k in KNOWN {
         let l = light(k.0) ?? return "light"
-        r.value_error = std.f64.max(r.value_error,std.f64.abs((rakt.panels.incoming(l,k.1,k.2) ?? return "light")/k.3-1.0))
+        r.value_error = most(r.value_error,std.f64.abs((rakt.panels.incoming(l,k.1,k.2) ?? return "light")/k.3-1.0))
         r.values += 1
     }
     let (count,worst) = far_check() ?? return "far"
@@ -280,17 +382,23 @@ priv fn check(mut r:Report) -> str needs { std.sys.Fs,std.sys.Clock } {
     let (all,no) = refused()
     r.refusals = all
     r.refused = no
-    for n in [1u64,32,256] { r.costs.push(cost(n) ?? return "cost") }
+    for n in [1u64,32,256] { r.costs.push(cost(n,false) ?? return "cost") }
+    let lost = cost(32,true) ?? return "cost"
+    let caught = !worked(lost)
+    r.control = .Some(move lost)
     if !r.repeat { return "repeat" }
-    if r.value_error > 0.000001 { return "values" }
-    for s in r.shapes { if s.mean_error_pct > 0.5 || s.worst_error_pct > 3.0 { return "samples" }; if s.unsteady_pixels != 0 { return "reference" }; if s.near_horizon_pixels == 0 { return "horizon" } }
-    if r.far_places == 0 || r.far_error_pct > 1.0 { return "far" }
+    if r.wrong_pixels != 0 || r.control_wrong_pixels < 200000 || !r.short_refused || !r.clear_refused { return "pictures" }
+    if !(r.value_error <= 0.000001) { return "values" }
+    for s in r.shapes { if !(s.mean_error_pct <= 0.5) || !(s.worst_error_pct <= 3.0) { return "samples" }; if s.unsteady_pixels != 0 { return "reference" }; if s.near_horizon_pixels == 0 { return "horizon" } }
+    if r.far_places == 0 || !(r.far_error_pct <= 1.0) { return "far" }
     if r.refused != r.refusals { return "refusals" }
+    for c in r.costs { if !worked(c) { return "timing" } }
+    if !caught { return "timing control" }
     ""
 }
 
 pub fn main() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
-    let r = Report {ok:false,reason:"",repeat:false,seed:SEED,shapes:[],values:0,value_error:0.0,far_half_sizes:rakt.panels.FAR,far_places:0,far_error_pct:0.0,refused:0,refusals:0,costs:[]}
+    let r = Report {ok:false,reason:"",repeat:false,seed:SEED,shapes:[],file_pixels:0,wrong_pixels:0,control_wrong_pixels:0,short_refused:false,clear_refused:false,values:0,value_error:0.0,far_half_sizes:rakt.panels.FAR,far_places:0,far_error_pct:0.0,refused:0,refusals:0,costs:[],control:.None}
     let why = check(mut r)
     r.ok = why == ""
     r.reason = move why
