@@ -347,6 +347,10 @@ The `--terminate` control sends SIGTERM after the same route. It returns exit 3 
 
 For [#219](https://github.com/notakshayp/rakt/issues/219), the native probe sends itself SIGILL after 140 completed Gate steps. It does this without executing an illegal instruction and disables core files. The companion worker returns the same number through ordinary process exit.
 
+On macOS, [the release check](https://github.com/notakshayp/rakt/actions/runs/52739237324/job/163228076652) printed a SIGILL backtrace, returned `gate_worker_io` and left no replay. Darwin can re-enter [Blood's signal handler](https://github.com/anomalyco/blood/blob/v0.0.19/compiler/llvm/llvm_crash_unwind.blood#L401-L459) and produce an ordinary exit 132. Gate cannot infer a crash from that exit code.
+
+The supervisor launches the macOS worker directly with a one-entry environment, `BLOOD_BACKTRACE=0`. The fixed Gate worker reads its fixtures from the working directory and takes its settings from arguments. It does not inherit other environment variables on macOS. This trades the worker's native backtrace for the original signal status. The parent keeps its settings. Run the commands below with `BLOOD_BACKTRACE=1` in the parent to check that a real SIGILL still creates a replay and an ordinary exit 132 leaves no store.
+
 ```sh
 mkdir -p out
 dir=$(mktemp -d out/gate-illegal.XXXXXX)
