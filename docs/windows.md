@@ -113,6 +113,8 @@ Choose at most one of the first five. `--route` takes no other option. The progr
 Get-Content out\signal\signal-route.json
 ```
 
+Let the muted `--demo` finish. Its report must show `"ticks":480`, `"rescue_tick":390`, `"frames":480` and `"presented":480`. Run it again and press **Esc** or close the window early. It exits with code 1 and reports `demo cancelled` with the counts so far. A run that draws all 480 frames but misses a presentation also exits with code 1 and reports `incomplete demo presentation`. In ordinary play you can quit at any time.
+
 Look for the red light to turn green on tick 390. The [route](evidence/signal-route.json) records six checkpoints over 480 simulation ticks at 60 Hz. The [eight-second clip](evidence/windows-signal.mp4) shows the automatic pilot on a Radeon RX 9060 XT. The recording captured every second tick off screen at 1280 × 720 and encoded the 240 frames at 960 × 540, 30 fps, without sound. Its raw rescue frame matched the player's sunset capture byte for byte. Use the benchmark for timings.
 
 ![The green buoy at tick 390. Metal on the left and Direct3D 12 on the right, with sunset above night.](evidence/windows-pair.png)
@@ -172,6 +174,10 @@ blood build wincheck.main --release -o wincheck.exe
 ```
 
 `d3d12.exe` ends with `PASS` when every byte matches. `wincheck.exe` prints a JSON report and saves its pictures in `evidence\scene`.
+
+For your own device checks, drop the window, buffers and images, then call [`d3d12.shut_strict(move d)`](../examples/consumer/d3d12/strict.blood). Require no `fault` and `left == .Some(0)`. Inspect `d3d12.said(end.heard)` for messages and `d3d12.doubt(end.heard)` for a failure to read the log. `.Absent` means there was no validation. A device that timed out may still use its objects, so its reference count is unknown.
+
+Last Light retries once when device loss interrupts live play. A loss discovered only at shutdown fails the run without opening another window. A successful restart preserves any diagnostic failure from the first device.
 
 ## What works elsewhere only
 

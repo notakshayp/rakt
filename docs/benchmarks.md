@@ -36,6 +36,7 @@ Run one desktop benchmark at a time. Keep the desktop unlocked and the test wind
 | Win32 input and resize, Windows PCM | Exercise window events and resizing, drain a muted stereo stream and check cleanup. A missing audio device and untested physical controller input appear as skips. |
 | D3D12 adapters, clears and copies, scene and compute | Inspect results for each usable hardware adapter, including readbacks, indirect draws and compute. Software adapters and an unavailable debug layer have separate skip rows. |
 | Last Light window and device loss | Resize and restore the window and verify that removing the device and rebuilding resources preserves the simulation. |
+| Last Light demo | Let the unpacked player finish the muted rescue. Require 480 ticks, rescue at tick 390, 480 draws, 480 presentations and a clean shutdown. Closing early fails this check. |
 | Last Light D3D12 capture, pictures and timing | Check six [reference images](windows.md#check-the-rescue), report per-frame timing and memory, and inspect the measured percentiles and misses. |
 
 ### Reproduce a compiler process failure

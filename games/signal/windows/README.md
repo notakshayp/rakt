@@ -23,6 +23,9 @@ rescue.
 Switching to another window pauses the boat and sound. If there is no audio
 device, the game continues silently.
 
-Run `LastLight.exe --demo` for a muted automatic rescue. Use
-`LastLight.exe --capture pictures` to save six reference images, the route
+Run `LastLight.exe --demo` for a muted automatic rescue. It exits with code 0
+after 480 ticks, 480 presented frames and a rescue at tick 390. Closing the
+window or pressing Esc early exits with code 1 and reports `demo cancelled`.
+
+Use `LastLight.exe --capture pictures` to save six reference images, the route
 and device report. Add `--adapter 1` to request the second DXGI adapter.
