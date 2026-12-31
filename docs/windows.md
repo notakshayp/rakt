@@ -168,6 +168,8 @@ Expect `"verified_ticks":145` and, at the end, `True`. The sound is in `out/embe
 
 Give your MCP client the full path of the executable and of the checkout. Leave out `--visible` for the same server without a window.
 
+Some clients hide the console when they start the server. With `--visible`, Rakt still shows the game window. If you start it minimized, it stays minimized until you restore it. You can minimize it again while the agent plays.
+
 ```json
 {"mcpServers":{"rakt":{"command":"C:\\src\\rakt\\rakt.exe","args":["mcp","--project","C:\\src\\rakt","--visible"]}}}
 ```
@@ -365,7 +367,7 @@ The following features use macOS.
 - The Direct3D 12 debug layer was unavailable on the test machine. Install the optional Windows feature **Graphics Tools** to include it. The suite reports it as skipped otherwise.
 - The CPU games ran in short automated window checks. The [host record](platforms.md#windows-x64--2026-12-30) describes their coverage.
 - Last Light has no recording, `watch` or interactive MCP session. `signal_inspect` replays its fixed course.
-- Visible MCP was driven by a test client. No third-party MCP client has been checked.
+- Visible MCP was tested with Rakt’s client and the TypeScript MCP SDK 1.32.3 over stdio. Other launchers may handle windows and pipes differently.
 - No controller was connected. The suite always skips the sticks and buttons, which need a person.
 - The shared benchmark uses silent audio. The [rescue call](#hear-the-rescue) comes from a separate play session.
 - The device-loss check removes the device of its own process. A driver reset or an unplugged card was not tried.
