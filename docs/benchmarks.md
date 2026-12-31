@@ -8,10 +8,10 @@
 | --- | --- |
 | Review a pull request | Check that the quick **Blood** workflow passes on Linux. macOS runs after the merge. Then read the full suite and speed results that the author posted for the revision. |
 | Check main or a release | Open the [**Nightly** workflow](#when-each-suite-runs) and read the Linux and macOS job summaries. Each one lists passes, failures and skips. Check the packaging step separately. |
-| Check a commit locally | Run `blood run rakt.bench` from the repository root. This is the same portable suite as the nightly run. |
-| Compare visuals, GPU cost or pacing | Run `blood run rakt.bench -- --metal` in an Apple Silicon Mac desktop session. It includes the portable suite. |
-| Check the [Windows release](windows.md) | Run `blood run rakt.bench -- --windows` on an x64 Windows desktop. This includes the portable suite, the root command and its windows, Last Light, Win32, audio and Direct3D 12. |
-| Repeat Depot startup | Run `blood run rakt.bench -- --depot` on an Apple Silicon desktop for [20 alternating launches](bundles.md#repeating-the-depot-startup-trial) and the release checks alone. The repeated Mac measurements are pending. |
+| Check a commit locally | Run `blood run rakt.run.bench.main` from the repository root. This is the same portable suite as the nightly run. |
+| Compare visuals, GPU cost or pacing | Run `blood run rakt.run.bench.main -- --metal` in an Apple Silicon Mac desktop session. It includes the portable suite. |
+| Check the [Windows release](windows.md) | Run `blood run rakt.run.bench.main -- --windows` on an x64 Windows desktop. This includes the portable suite, the root command and its windows, Last Light, Win32, audio and Direct3D 12. |
+| Repeat Depot startup | Run `blood run rakt.run.bench.main -- --depot` on an Apple Silicon desktop for [20 alternating launches](bundles.md#repeating-the-depot-startup-trial) and the release checks alone. The repeated Mac measurements are pending. |
 | Inspect a single item | Open the [JSON report](evidence/benchmarks.json) and find its name in `checks`. Follow the guides below for individual debugging commands. |
 
 Use Git and [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) on Linux x86-64, macOS arm64 or [Windows x64](windows.md). Keep the compiler's support files beside it and put its directory on `PATH`. On macOS install the command line developer tools. Only one checkout is needed. The [runner](../bench/checks.blood) exports the current commit into a fresh directory under `out/benchmarks` or `out/b` on Windows. It never looks up other contributors' worktrees. Run from a clean checkout so the runner itself matches the commit. Uncommitted game and engine edits are excluded.
@@ -23,7 +23,7 @@ The latest report is `out/benchmarks/report.md` with data in `out/benchmarks/rep
 Start in [a configured PowerShell session](windows.md). Use a short checkout such as `C:\src\rakt`. The runner reserves space for nested builds by checking that the absolute path through `out/b/<short-commit>-<run>/src` fits in 70 UTF-16 code units. It keeps the full commit ID in each report. The Windows desktop profile records `windows_requested` in the JSON report.
 
 ```powershell
-blood run rakt.bench -- --windows
+blood run rakt.run.bench.main -- --windows
 Get-Content out\benchmarks\report.md
 ```
 
@@ -65,7 +65,7 @@ On Linux or macOS with Blood 0.0.19, build the row probe once and use a fixture 
 
 ```sh
 mkdir -p out
-blood build rakt.checks.benchmark_process_probe --release -o out/benchmark-process-probe
+blood build rakt.run.benchmark_process_probe.main --release -o out/benchmark-process-probe
 fixture=$(mktemp -d out/bench-command.XXXXXX)
 cat > "$fixture/blood" <<'SH'
 #!/bin/sh
@@ -94,7 +94,7 @@ Copy only `bench/command_probe.blood` to [f850faa](https://github.com/notakshayp
 
 The native `benchmark command reports a deadline` test also checks that an expired deadline is recorded as `timeout`. A signal number by itself gives no cause for the termination.
 
-Hardware checks are **skipped** in portable mode. An explicit Metal request fails if Metal is unavailable. In a restricted terminal that cannot launch apps, use `blood run rakt.bench -- --desktop` and open each local bundle as its path appears. This runs the same measurements and waits up to five minutes per launch. Keep the machine awake, do one hardware run at a time and avoid competing workloads. The normal `--metal` path opens and closes the apps automatically.
+Hardware checks are **skipped** in portable mode. An explicit Metal request fails if Metal is unavailable. In a restricted terminal that cannot launch apps, use `blood run rakt.run.bench.main -- --desktop` and open each local bundle as its path appears. This runs the same measurements and waits up to five minutes per launch. Keep the machine awake, do one hardware run at a time and avoid competing workloads. The normal `--metal` path opens and closes the apps automatically.
 
 ## When each suite runs
 
@@ -112,9 +112,9 @@ Hardware checks are **skipped** in portable mode. An explicit Metal request fail
 Nightly splits the suite over six Linux and three macOS machines. Each machine runs `--part`, and a last job joins the reports. Every group of checks belongs to exactly one part. The join refuses a missing part or one from another commit, platform or split, then checks the [reviewed counters](../bench/baselines.json) that span parts. To do the same by hand, use one clean checkout per part.
 
 ```sh
-blood run rakt.bench -- --part 1/3   # also 2/3 and 3/3, on any machine of the same kind
+blood run rakt.run.bench.main -- --part 1/3   # also 2/3 and 3/3, on any machine of the same kind
 # collect each out/benchmarks/part-K.json in one checkout, then
-blood run rakt.bench -- --join 3
+blood run rakt.run.bench.main -- --join 3
 ```
 
 Only portable runs can be split. Run `--windows` or `--metal` separately. Part 1 records the skipped desktop checks. The join checks the baselines once, including when you use `--part 1/1` followed by `--join 1`.
@@ -125,7 +125,7 @@ GitHub runs only a few macOS jobs at a time for the whole repository. A full Mac
 
 Each passing run on main publishes a pre-release named `nightly-<date>-<commit>`. Each `v` tag publishes its own. Both carry the Mac apps, the Linux command line with the Buoy sample, the SDK and checksums. If a release for the tag already exists, the workflow adds only missing files and leaves its text alone. The Mac apps have a local signature and are not notarized.
 
-Pull requests don't run the full suite in CI. Authors run `blood run rakt.bench` and `blood run rakt.compare -- HEAD^1` on the committed revision, on Linux, macOS or Windows, and post the results. Before a release, push its commit to a `release/` branch and tag it only after both platforms pass. To run the full suite on any other branch, start **Nightly** by hand from the Actions page.
+Pull requests don't run the full suite in CI. Authors run `blood run rakt.run.bench.main` and `blood run rakt.run.compare.main -- HEAD^1` on the committed revision, on Linux, macOS or Windows, and post the results. Before a release, push its commit to a `release/` branch and tag it only after both platforms pass. To run the full suite on any other branch, start **Nightly** by hand from the Actions page.
 
 ### Verify a version tag
 
@@ -326,7 +326,7 @@ GitHub cancels a macOS job when no runner is free, with the message "The job was
 | Agent | The MCP project probe tests the former 4 KiB boundary, the 64 KiB limit and a wrong package name. The independent [wire client](../qa/client.blood) compares three CLI and MCP transcripts. It checks the Last Light route and [inspects a disappearing instance](agent.md#inspect-mesh-detail) without starting a game. |
 | [Mesh detail](detail.md) | A 300-pose warmup and four measured laps over 10,000 bounds. Timing in ns covers one entire selection call. All 12 million classifications must be accounted for with zero selection allocations. History setup is separate. The approach and retreat must match the published sweep. |
 | [Vegetation](vegetation.md) | Walk from grass to the summit and reverse tile arrivals. Verify 32 placement hashes, 27 paired CPU poses, ground contacts, hand placements, collisions, bend and wind. Measure silhouette loss, draw batches, memory and p95 draw time. |
-| [Visible indices](detail.md#submit-visible-triangles) | Run `blood run rakt.measure_visibility` on the same 10,000 bounds. Look forward from (0, 12, 270) and turn 180° at 1920 × 1080. Each coarse, medium or fine marker has 1, 2 or 4 triangles. Resident, culled and adaptive byte counts must match the selector totals in both views, with zero allocations for pre-sized appends. The reversed view must submit fewer markers. Counts measure CPU submission work, not frame time. |
+| [Visible indices](detail.md#submit-visible-triangles) | Run `blood run rakt.run.measure_visibility.main` on the same 10,000 bounds. Look forward from (0, 12, 270) and turn 180° at 1920 × 1080. Each coarse, medium or fine marker has 1, 2 or 4 triangles. Resident, culled and adaptive byte counts must match the selector totals in both views, with zero allocations for pre-sized appends. The reversed view must submit fewer markers. Counts measure CPU submission work, not frame time. |
 | [Presentation clock](#presentation-clock) | Synthetic timestamps in an independent consumer. A cut and a skipped presentation break the timeline. Only the injected hitch exceeds one 60 Hz period. A backwards input sample disqualifies both the full and warmed trial. A marked backwards simulation tick preserves within-segment intervals. Zero and absent GPU counters give identical incomplete reports. |
 | [Look graph](looks.md) | Three presets over seven frames. Require 561,600 identical off pixels, twelve independent node disables, editor persistence, HDR, cuts, resize and distinct captures. Record passes, targets, bytes and elapsed ns. On Metal compare display channels against the portable reference and report available GPU µs. |
 | [Frame attribution](frame-attribution.md) | Compare traced and untraced frames in 100 matched rounds. Recompute p50, p95, p99 and raw and wait-adjusted rankings from two saved Metal runs. Check the timeline, CLI and MCP. With `--metal`, repeat with a large upload, full-resolution reflection and 600 GPU intervals. |
@@ -397,7 +397,7 @@ The terrain and materials are procedural. Tier switches can pop and the river us
 
 ## Play the standalone example
 
-On an Apple Silicon Mac, run `blood run rakt.bench`. Copy the **Play with** command printed by the runner or open **Alpine.app** beside the run's report. It is a locally signed build of the [standalone consumer](../examples/consumer/alpine/package.blood). No separate project setup or downloaded scene assets are needed.
+On an Apple Silicon Mac, run `blood run rakt.run.bench.main`. Copy the **Play with** command printed by the runner or open **Alpine.app** beside the run's report. It is a locally signed build of the [standalone consumer](../examples/consumer/alpine/package.blood). No separate project setup or downloaded scene assets are needed.
 
 1. Follow the 30-second river flight. Read the triangle count, tier counts and GPU time in the window title.
 2. Press **P** to enter free flight. Move with **WASD**, descend with **Q**, rise with **E**, and look by dragging or using the arrow keys.
@@ -412,7 +412,7 @@ Extend the [portable checks](../bench/portable.blood), [fixtures](../bench/fixtu
 
 The [Valley route](valley.md) compares 640 live software frames, 16 paired captures, gameplay probes and target memory with the controller enabled and disabled. See **Measured quality** in the shared report. The [graphics preview](valley-graphics-preview.md) checks both tier choices, rollback, memory admission and collision independently at the same pose. It requires zero heap allocations for a preview above the target budget and keeps the confirmed tiers and capture after 24 quiet samples. **Valley starter preset** checks [first-frame target demand](valley-starter-preset.md) against the actual camera and light buffers, plus a budget that cannot admit even the smallest preset. **Valley starter ladder** verifies that startup reaches a third authored preset and renders the same first image and collision as the original two-tier example.
 
-Run `blood run prism.quality_route` in the standalone export or `blood run rakt.bench` at the root. The [fixture](../examples/consumer/prism/quality.blood) replays the same 360 ticks with fixed and adaptive settings at both 30 and 60 Hz. It models 60 frames of shading pressure, 60 light frames, then the same pattern for CPU work and for a 48 MiB streaming burst.
+Run `blood run prism.quality_route` in the standalone export or `blood run rakt.run.bench.main` at the root. The [fixture](../examples/consumer/prism/quality.blood) replays the same 360 ticks with fixed and adaptive settings at both 30 and 60 Hz. It models 60 frames of shading pressure, 60 light frames, then the same pattern for CPU work and for a 48 MiB streaming burst.
 
 These are deterministic **model predictions**. Neither duration nor residency comes from the host. Use the fixed mode for a reference and compare matched device captures before picking a shipping profile.
 
@@ -446,7 +446,7 @@ The CPU spikes are isolated and the GPU never exceeds the frame period. The cont
 
 ## Presentation clock
 
-Run `blood run rakt.bench` or `blood run prism.presented --release` in the [exported SDK](visibility.md). The [eight-frame control](../examples/consumer/prism/presented.blood) has zero misses. Delaying only frame 38 by 48,000 µs leaves four usable intervals, one miss and a 64,000 µs peak at tick 4. Input delay p95 is 56,000 µs across five known samples. These are synthetic checks for [#67](https://github.com/notakshayp/rakt/issues/67). The recorded courtyard reports measure completion and cannot supply these clocks.
+Run `blood run rakt.run.bench.main` or `blood run prism.presented --release` in the [exported SDK](visibility.md). The [eight-frame control](../examples/consumer/prism/presented.blood) has zero misses. Delaying only frame 38 by 48,000 µs leaves four usable intervals, one miss and a 64,000 µs peak at tick 4. Input delay p95 is 56,000 µs across five known samples. These are synthetic checks for [#67](https://github.com/notakshayp/rakt/issues/67). The recorded courtyard reports measure completion and cannot supply these clocks.
 
 Pass consecutive, positive frame IDs to [`rakt.timing.presented_route`](../engine/presentation.blood). Include a row for every attempt. Use actual presentation times and the corresponding input sampling times in microseconds on the same monotonic clock. Mark the first frame after a cut. Use `.None` for a skipped presentation or unknown input. Input delay measures sample to display, excluding any delay before sampling.
 
@@ -517,7 +517,7 @@ Copy only the revised `prism/presented.blood` into an SDK exported from [a100993
 
 ## Check stable surfaces
 
-Run `blood run prism.surface_route` in the [standalone export](visibility.md) or `blood run rakt.bench` at the repository root. The [Prism fixture](../examples/consumer/prism/surface_route.blood) checks 55 adjacent pairs of the 64 × 48 fence sequence for [#67](https://github.com/notakshayp/rakt/issues/67). The clean run compares 141,281 eligible pixels with zero defects. For a minimal replay use frames 24 and 25, fast motion at rate 1 and 16-phase jitter. On frame 25 the fixture changes the surface ID, doubles depth and raises green at x = 54, 55 and 56 respectively on row 20. Expect 2,424 eligible pixels, one defect of each kind and first index 1,334. Coordinates and frame IDs start at zero.
+Run `blood run prism.surface_route` in the [standalone export](visibility.md) or `blood run rakt.run.bench.main` at the repository root. The [Prism fixture](../examples/consumer/prism/surface_route.blood) checks 55 adjacent pairs of the 64 × 48 fence sequence for [#67](https://github.com/notakshayp/rakt/issues/67). The clean run compares 141,281 eligible pixels with zero defects. For a minimal replay use frames 24 and 25, fast motion at rate 1 and 16-phase jitter. On frame 25 the fixture changes the surface ID, doubles depth and raises green at x = 54, 55 and 56 respectively on row 20. Expect 2,424 eligible pixels, one defect of each kind and first index 1,334. Coordinates and frame IDs start at zero.
 
 Call [`rakt.temporal.check_surfaces`](../engine/surface_check.blood) with two adjacent clean frames and the candidate at the second pose and jitter. Split at skips. The control supplies motion and previous depth so a broken candidate cannot hide a hole. The nearest reprojected opaque sample must match the control ID and expected previous depth within 5%. Each eligible pixel counts once, testing ID or opacity first, then relative depth error (here 1%), then absolute error per linear RGB channel (0.1). A value exactly at the tolerance passes. Use a different ID or zero opacity with finite positive depth for missing coverage.
 

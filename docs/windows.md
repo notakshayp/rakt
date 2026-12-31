@@ -10,7 +10,7 @@ Rakt runs natively on Windows x64. Blood bindings provide windows, input, sound 
 | Step through a recording | [`rakt watch`](#replay-and-capture) |
 | Follow an agent and take over | [`rakt mcp --visible`](#let-an-agent-play-in-a-window) |
 | Build the CPU games or a viewer as programs | [`arcade`, `lookout_game` and `viewer`](#build-the-cpu-games-as-programs) |
-| Package Last Light for another PC | [`blood run rakt.windows`](#build-and-play-last-light) |
+| Package Last Light for another PC | [`blood run rakt.run.windows.main`](#build-and-play-last-light) |
 
 ## What you need
 
@@ -99,7 +99,7 @@ Start `rakt.exe` from the root of the checkout. It reads the shader, the scenari
 
 These windows return 0 on success, 2 for wrong arguments, 3 when a capture cannot be written and 4 when the window fails. `watch` returns 1 for a recording that does not verify. `d3d12` and Last Light report a failure as JSON with `"ok":false` and return 1.
 
-Replays, captures, audio export and `mcp --project .` work without a window, as on Linux. `blood build rakt.headless -o out\rakt-headless.exe` builds only those commands and leaves out Direct3D, the window and sound. Keep every executable except `rakt.exe` under `out`, or `policy` refuses it.
+Replays, captures, audio export and `mcp --project .` work without a window, as on Linux. `blood build rakt.run.headless.main -o out\rakt-headless.exe` builds only those commands and leaves out Direct3D, the window and sound. Keep every executable except `rakt.exe` under `out`, or `policy` refuses it.
 
 The root has a [workspace](../workspace.blood) because `rakt.main` uses four of the [packages below](#packages-for-your-own-game). `blood check` and `blood test` cover all of them, on every system.
 
@@ -201,9 +201,9 @@ Three entries build a single game or a viewer without the commands above. Keep t
 
 ```powershell
 New-Item -ItemType Directory -Force out\players | Out-Null
-blood build rakt.arcade -o out\players\arcade.exe
-blood build rakt.lookout_game -o out\players\lookout_game.exe
-blood build rakt.viewer -o out\players\viewer.exe
+blood build rakt.run.arcade.main -o out\players\arcade.exe
+blood build rakt.run.lookout_game.main -o out\players\lookout_game.exe
+blood build rakt.run.viewer.main -o out\players\viewer.exe
 Copy-Item fixtures\ember.rkt out\players\demo.rkt
 .\out\players\viewer.exe
 ```
@@ -222,7 +222,7 @@ They start from any folder and never write captures, so **C** does nothing. They
 
 ```powershell
 cd C:\src\rakt
-blood run rakt.windows
+blood run rakt.run.windows.main
 if ($LASTEXITCODE -ne 0) { throw 'The Windows build failed.' }
 $release = Get-Content out\windows\latest.json -Raw | ConvertFrom-Json
 & $release.player
@@ -320,8 +320,8 @@ The flag covers the whole pump and clears at the start of the next one. Buttons 
 Commit first. The suite tests the committed `HEAD`, not your edits.
 
 ```powershell
-blood run rakt.bench                 # portable checks, no window
-blood run rakt.bench -- --windows    # adds the release and hardware checks
+blood run rakt.run.bench.main                 # portable checks, no window
+blood run rakt.run.bench.main -- --windows    # adds the release and hardware checks
 ```
 
 The second command opens windows and takes the focus. Leave the desktop alone, run nothing else on the graphics card and do one hardware run at a time. Sound checks send silence. The [benchmark guide](benchmarks.md#windows-desktop) explains how to read the reports.

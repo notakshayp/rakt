@@ -27,7 +27,7 @@ blood test
 | Platform | Build | Run |
 | --- | --- | --- |
 | Apple Silicon | `blood build -o rakt` | `./rakt play` |
-| Linux x86-64 | `blood build rakt.headless -o rakt` | `./rakt scenario run signal --json` |
+| Linux x86-64 | `blood build rakt.run.headless.main -o rakt` | `./rakt scenario run signal --json` |
 | Windows x64 | `blood build -o rakt.exe` | `.\rakt.exe play` |
 
 In Last Light, steer with **WASD**. Press **Space** within six metres of the buoy and watch the red light turn green. **N** switches between sunset and night.
@@ -40,6 +40,6 @@ On a Mac or Windows, also try the following. In PowerShell write `.\rakt.exe` fo
 ./rakt mcp --project . --visible    # show an agent's game in a window
 ```
 
-The last command waits for an [MCP client](docs/agent.md). On Windows, `blood run rakt.windows` packages [Last Light as a separate player](docs/windows.md#build-and-play-last-light).
+The last command waits for an [MCP client](docs/agent.md). On Windows, `blood run rakt.run.windows.main` packages [Last Light as a separate player](docs/windows.md#build-and-play-last-light).
 
 [Scene guide](docs/scene-tour.md) · [Build a game](docs/metal-consumer.md) · [Windows](docs/windows.md) · [Agent controls](docs/agent.md) · [Benchmarks](docs/benchmarks.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Notices](THIRD_PARTY_NOTICES.md)
