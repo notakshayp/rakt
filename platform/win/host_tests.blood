@@ -1,0 +1,319 @@
+namespace rakt.win
+
+/// A window that follows a list. An event comes at its pass.
+priv struct Stage {
+    script:Vec<Cue> = [], pass:u64 = 0, shown:Vec<u64> = [], titles:Vec<str> = [], rests:Vec<u32> = [],
+    wide:u64 = 960, tall:u64 = 540, fixed:bool = false, hidden:bool = false, focused:bool = true,
+    // Pictures that fail, counted from the first.
+    bad_from:u64 = 1000000, bad_to:u64 = 0, asked:u64 = 0, close_at:u64 = 1000000
+}
+@derive(Copy)
+priv struct Cue { at:u64, e:winhost.Event }
+priv fn key_at(at:u64,code:u32) -> Cue { .{at:at,e:.Key {code:code,down:true,again:false}} }
+
+priv fn act(mut s:Stage,order:Order) -> Reply needs { std.sys.Clock.TestControl } {
+    match order {
+        .Look => {
+            s.pass += 1
+            let events:Vec<winhost.Event> = [c.e for c in s.script if c.at == s.pass]
+            for e in events { match e { .Minimized {on} => { s.hidden = on }, _ => {} } }
+            .{events:move events,closing:s.pass >= s.close_at,drawable:!s.hidden,focused:s.focused,wide:s.wide,tall:s.tall}
+        }
+        .Show {shot,title} => {
+            s.asked += 1
+            if s.asked >= s.bad_from && s.asked < s.bad_to || shot.rgb.len() != shot.wide*shot.tall { return .{ok:false} }
+            s.shown.push(shot.wide)
+            s.titles.push(title.clone())
+            .{}
+        }
+        .Size {wide,tall} => { if !s.fixed { s.wide = wide; s.tall = tall }; .{} }
+        .Rest {ms} => { s.rests.push(ms); std.sys.Clock.Test.advance(.{ns:ms.to_i64()*1000000}); .{} }
+    }
+}
+
+/// One whole run. The answer is the exit code and what went to standard error,
+/// then "files" for a whole capture. Codes from 90 are faults of the run.
+priv fn perform(mut s:Stage,mut d:Desk,smoke:bool) -> (u8,str) { converse(mut s,mut d,smoke,"",1000000) }
+/// The same with an agent. It sends `lines`, one in each pass, and is gone at `leaves`.
+priv fn converse(mut s:Stage,mut d:Desk,smoke:bool,lines:str,leaves:u64) -> (u8,str) {
+    let box = std.sync.Mutex.new(Speaker {})
+    let code = 90u8
+    let said = ""
+    provide { std.sys.MemFs,std.sys.Clock.Test,std.sys.Stdio.Capture,OnSpeaker(box) } {
+        match mixer(smoke) {
+            .None => {}
+            .Some(m) => {
+                let calls = 0u64
+                let proto = rakt.host.protocol()
+                let parts = lines.split("\n")
+                code = turn(mut d,mut m,smoke,{ mut who =>
+                    calls += 1
+                    if calls <= parts.len() && !parts[calls-1].is_empty() {
+                        let line = std.bytes.Bytes.new()
+                        line.push_str("${parts[calls-1]}\n")
+                        rakt.host.process(mut proto,mut who,line,false) ?? { code = 94 }
+                    }
+                    calls < leaves
+                },{ order => act(mut s,order) })
+                if !quiet_end(hush(move m,0)) { code = 91 }
+            }
+        }
+        said = std.sys.Stdio.Capture.stderr_text() ?? "malformed"
+        // Standard output belongs to the protocol.
+        let answers = std.sys.Stdio.Capture.stdout_text() ?? "malformed"
+        if lines.is_empty() { if answers != "" { code = 92 } } else { said.push(answers) }
+        let t = std.json.decode<rakt.host.Tape>(std.sys.Fs.read_text("out/live.rkt") ?? "") ?? blank_tape()
+        if rakt.host.verify(t).contains("verified_ticks") && (std.sys.Fs.exists("out/live.png") ?? false) { said.push("files\n") }
+    }
+    if !returned(box.into_inner()) { code = 93 }
+    (code,said)
+}
+
+test "a smoke run shows sixty pictures, changes size twice and ends by itself" {
+    for scene in ["ember","gate","broken"] {
+        let s = Stage {}
+        let d = desk(scene,false,true,blank_tape(),true,.{})
+        let (code,said) = perform(mut s,mut d,true)
+        assert code == 0 && s.shown.len() == 60 && s.wide == 960 && s.tall == 540
+        assert said.contains("Presented 60 frames") && said.contains("focus true")
+        for w in s.shown { assert w == 320 }
+    }
+    let s = Stage {}
+    let d = desk("gate",false,true,walk_tape(),true,.{})
+    let (code,_) = perform(mut s,mut d,true)
+    assert code == 0 && d.s.world.tick > 0 && !d.s.human
+}
+
+test "a smoke run fails when the window does not do what it should" {
+    let stiff = Stage {fixed:true}
+    let d = desk("gate",false,true,blank_tape(),true,.{})
+    let (code,said) = perform(mut stiff,mut d,true)
+    assert code == 4 && said.contains("did not resize")
+    let blind = Stage {hidden:true}
+    let d2 = desk("gate",false,true,blank_tape(),true,.{})
+    let (code2,said2) = perform(mut blind,mut d2,true)
+    assert code2 == 4 && said2.contains("did not draw") && blind.shown.is_empty()
+    let torn = Stage {bad_from:30,bad_to:31}
+    let d3 = desk("gate",false,true,blank_tape(),true,.{})
+    let (code3,_) = perform(mut torn,mut d3,true)
+    assert code3 == 4
+    let shut = Stage {close_at:9}
+    let d4 = desk("gate",false,true,blank_tape(),true,.{})
+    let (code4,said4) = perform(mut shut,mut d4,true)
+    assert code4 == 4 && said4.contains("closed early")
+}
+
+test "a person quits with a key or with the frame" {
+    for cue in [key_at(5,27),key_at(5,'Q'),Cue {at:5,e:.Close}] {
+        let s = Stage {script:[cue]}
+        let d = desk("ember",false,false,blank_tape(),false,.{})
+        let (code,said) = perform(mut s,mut d,false)
+        assert code == 0 && s.pass == 5 && said == ""
+    }
+    let s = Stage {close_at:4}
+    let d = desk("ember",false,false,blank_tape(),false,.{})
+    let (code,_) = perform(mut s,mut d,false)
+    assert code == 0 && s.pass == 4
+}
+
+test "the game runs in real time and a paused one hardly wakes" {
+    let s = Stage {close_at:400}
+    let d = desk("gate",false,false,blank_tape(),false,.{})
+    let (code,_) = perform(mut s,mut d,false)
+    let ms = 0u64
+    for r in s.rests { ms += r.to_u64() }
+    let due = ms*60/1000
+    assert code == 0 && d.s.world.tick >= due-1 && d.s.world.tick <= due+1
+    assert s.shown.len() >= due-2 && s.shown.len() <= due+2
+    let still = Stage {script:[key_at(3,'P')],close_at:50}
+    let d2 = desk("gate",false,false,blank_tape(),false,.{})
+    let _ = perform(mut still,mut d2,false)
+    assert still.shown.len() <= 3 && still.rests[40] == 100
+    assert still.titles[still.titles.len()-1].contains("resume")
+}
+
+test "a refused picture is tried again, and a window that never draws ends the game" {
+    let s = Stage {bad_from:2,bad_to:40,close_at:900}
+    let d = desk("gate",false,false,blank_tape(),false,.{})
+    let (code,_) = perform(mut s,mut d,false)
+    assert code == 0 && s.shown.len() > 100
+    let gone = Stage {bad_from:2,bad_to:100000,close_at:100000}
+    let d2 = desk("gate",false,false,blank_tape(),false,.{})
+    let (code2,said) = perform(mut gone,mut d2,false)
+    assert code2 == 4 && gone.asked == 121 && said.contains("refused the picture")
+}
+
+test "a player who starts minimized or without focus gets the first tick" {
+    for hidden in [true,false] {
+        let s = Stage {hidden:hidden,focused:hidden,close_at:660}
+        let d = desk("gate",false,false,blank_tape(),true,.{})
+        let (code,_) = perform(mut s,mut d,false)
+        assert code == 0 && d.paused && d.s.world.tick == 0 && d.s.tape.frames.is_empty()
+        let back = Stage {script:[Cue {at:1,e:.Focus {on:true}},key_at(2,'P')],close_at:16}
+        let (again,_) = perform(mut back,mut d,false)
+        assert again == 0 && !d.paused && d.s.world.tick > 0
+    }
+    let s = Stage {focused:false}
+    let d = desk("gate",false,true,blank_tape(),true,.{})
+    let (code,_) = perform(mut s,mut d,true)
+    assert code == 0 && s.shown.len() == 60 && d.s.world.tick > 0
+}
+
+test "a hidden window draws nothing and one picture when it is back" {
+    let s = Stage {script:[Cue {at:4,e:.Minimized {on:true}}],hidden:true,close_at:20}
+    let d = desk("gate",false,false,blank_tape(),false,.{})
+    let _ = perform(mut s,mut d,false)
+    assert s.shown.is_empty() && d.paused && d.changed()
+    s.hidden = false
+    s.pass = 0
+    s.script = [Cue {at:1,e:.Minimized {on:false}}]
+    let _ = perform(mut s,mut d,false)
+    assert s.shown.len() == 1
+}
+
+test "a capture is written in a checkout only and the game goes on" {
+    let s = Stage {script:[key_at(30,'C')],close_at:60}
+    let d = desk("gate",false,false,blank_tape(),true,.{})
+    let (code,said) = perform(mut s,mut d,false)
+    assert code == 0 && said.contains("Captured tick ") && said.contains("files") && s.pass == 60
+    let s2 = Stage {script:[key_at(30,'C')],close_at:60}
+    let d2 = desk("gate",false,false,blank_tape(),false,.{})
+    let (_,said2) = perform(mut s2,mut d2,false)
+    assert said2 == ""
+}
+
+test "an empty capture preserves the last replay and picture" {
+    let earlier = desk("gate",false,false,blank_tape(),true,.{})
+    rakt.host.human_step(mut earlier.s,.{right:true},1)
+    let start = desk("ember",false,false,blank_tape(),true,.{})
+    let rewound = desk("gate",false,false,earlier.s.tape,true,.{})
+    provide { std.sys.MemFs,std.sys.Stdio.Capture } {
+        assert capture(earlier)
+        let recording = std.sys.Fs.read_text("out/live.rkt") ?? ""
+        let picture = std.sys.Fs.read("out/live.png") ?? { assert false; return }
+        assert !recording.is_empty() && !picture.is_empty()
+        assert capture(start) && capture(rewound)
+        assert (std.sys.Fs.read_text("out/live.rkt") ?? "") == recording
+        let kept = std.sys.Fs.read("out/live.png") ?? { assert false; return }
+        assert kept == picture
+        let said = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert !said.contains("Captured tick 0")
+    }
+}
+
+test "capturing part of the recording being watched keeps the original pair" {
+    let earlier = desk("gate",false,false,blank_tape(),true,.{})
+    rakt.host.human_step(mut earlier.s,.{right:true},4)
+    let watch = desk("gate",false,false,earlier.s.tape,true,.{})
+    watch.watched_file = "out/live.rkt"
+    rakt.host.playback(mut watch.s,earlier.s.tape,1)
+    assert watch.s.world.tick == 1 && watch.s.tape.frames.len() == 1
+    provide { std.sys.MemFs,std.sys.Stdio.Capture } {
+        assert capture(earlier)
+        let tape = std.sys.Fs.read_text("out/live.rkt") ?? ""
+        let image = std.sys.Fs.read("out/live.png") ?? { assert false; return }
+        std.sys.Fs.make_dir_all("out/watch-0") ?? { assert false; return }
+        assert capture(watch)
+        assert (std.sys.Fs.read_text("out/live.rkt") ?? "") == tape
+        let kept = std.sys.Fs.read("out/live.png") ?? { assert false; return }
+        assert kept == image
+        assert (std.sys.Fs.read_text("out/watch-1/live.rkt") ?? "") == std.json.encode(watch.s.tape)
+        assert (std.sys.Fs.exists("out/watch-1/live.png") ?? false)
+        assert !(std.sys.Fs.exists("out/watch-0/live.rkt") ?? true)
+    }
+}
+
+test "visible server captures never write to the client's streams" {
+    let d = desk("gate",true,false,blank_tape(),true,.{})
+    d.s.human = true
+    d.s.live = true
+    provide { std.sys.MemFs,std.sys.Stdio.Capture } {
+        assert capture(d)
+        rakt.host.human_step(mut d.s,.{right:true},2)
+        assert capture(d)
+        assert (std.sys.Fs.exists("out/live.rkt") ?? false)
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "malformed") == ""
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "malformed") == ""
+    }
+}
+
+test "a dense screen gets a window of whole pixels" {
+    assert enlarge(96) == 3 && enlarge(120) == 3 && enlarge(144) == 4 && enlarge(192) == 6 && enlarge(288) == 6 && enlarge(0) == 3
+}
+
+test "a server that waits draws once and keeps turning quickly" {
+    let s = Stage {close_at:200}
+    let d = desk("gate",true,false,blank_tape(),true,.{})
+    let (code,_) = perform(mut s,mut d,false)
+    assert code == 0 && s.shown.len() == 1
+    for r in s.rests { assert r <= 8 }
+    assert s.titles[0].contains("Waiting for an agent")
+}
+
+priv const VISIT:str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"t","version":"1"},"capabilities":{}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_start","arguments":{"scene":"gate","expected_revision":0,"request_id":"open"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"input_send","arguments":{"action":"right","expected_revision":1,"request_id":"hold"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sim_step","arguments":{"ticks":38,"expected_revision":2,"request_id":"go"}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"input_release","arguments":{"expected_revision":3,"request_id":"release"}}}
+{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sim_step","arguments":{"ticks":2,"expected_revision":4,"request_id":"wait"}}}"#
+
+test "an agent plays in the window, also behind another one, and its end is a good end" {
+    let s = Stage {script:[Cue {at:4,e:.Focus {on:false}}]}
+    let d = desk("gate",true,false,blank_tape(),true,.{})
+    let (code,said) = converse(mut s,mut d,false,VISIT,30)
+    assert code == 0 && s.pass == 30 && !d.paused && !d.s.human
+    assert d.s.world.tick == 40 && d.s.world.yard.open && !said.contains("\"error\"")
+    let hidden = Stage {script:[Cue {at:4,e:.Minimized {on:true}}],hidden:true}
+    let d2 = desk("gate",true,false,blank_tape(),true,.{})
+    let (code2,_) = converse(mut hidden,mut d2,false,VISIT,30)
+    assert code2 == 0 && d2.s.world.tick == 40 && hidden.shown.is_empty()
+}
+
+test "only a visible server insists on its window" {
+    assert open_style(desk("gate",true,false,blank_tape(),true,.{})) == .Visible
+    // Play, smoke and watch.
+    assert open_style(desk("ember",false,false,blank_tape(),true,.{})) == .Ordinary
+    assert open_style(desk("gate",false,true,blank_tape(),true,.{})) == .Ordinary
+    assert open_style(desk("gate",false,false,walk_tape(),false,.{})) == .Ordinary
+}
+
+test "a window that does not open ends with 4, and a server says nothing" {
+    provide { std.sys.Stdio.Capture } {
+        assert open_failed(true,.{call:"SetWindowPos",code:5}) == 4
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "malformed") == ""
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "malformed") == ""
+    }
+    provide { std.sys.Stdio.Capture } {
+        assert open_failed(false,.{call:"CreateWindowExW",code:8}) == 4
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "malformed").trim() == "No window: CreateWindowExW (code 8)"
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "malformed") == ""
+    }
+}
+
+test "a server that comes up visible without the focus shows the whole visit" {
+    let s = Stage {focused:false}
+    let d = desk("gate",true,false,blank_tape(),true,.{})
+    let (code,said) = converse(mut s,mut d,false,VISIT,30)
+    assert code == 0 && s.pass == 30 && !d.paused && !d.s.human
+    assert d.s.world.tick == 40 && d.s.world.yard.open && !said.contains("\"error\"")
+    // One while it waits, then one for each of the five calls.
+    assert s.shown.len() == 6 && s.titles.len() == 6
+    assert s.titles[0].contains("Waiting for an agent") && s.titles[5].contains("T take over")
+    // Someone minimizes it in the middle of the visit. It stays that way, and
+    // the agent goes on.
+    let small = Stage {script:[Cue {at:4,e:.Minimized {on:true}}],focused:false}
+    let d2 = desk("gate",true,false,blank_tape(),true,.{})
+    let (code2,said2) = converse(mut small,mut d2,false,VISIT,30)
+    assert code2 == 0 && small.pass == 30 && d2.s.world.tick == 40 && !said2.contains("\"error\"")
+    assert small.hidden && small.shown.len() == 2
+}
+
+test "a person takes over from an agent, plays and gives back" {
+    let s = Stage {script:[key_at(10,'T'),key_at(11,'P'),key_at(12,'D'),key_at(60,'T')]}
+    let d = desk("gate",true,false,blank_tape(),true,.{})
+    let (code,_) = converse(mut s,mut d,false,VISIT,90)
+    assert code == 0 && !d.s.human && d.s.world.tick > 45
+    let t = d.s.world.tick
+    assert d.s.tape.frames.len() == t && d.s.tape.frames[t-1].keys.right
+}

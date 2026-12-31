@@ -20,9 +20,9 @@ The optional [Alpine Scans demo](docs/alpine-scans.md) uses [Poly Haven assets](
 
 The Windows packages call system libraries directly: d3d12, dxgi, user32, gdi32, imm32, winmm, xinput and kernel32. The Blood runtime also uses ws2_32, bcrypt and the Universal C Runtime. Windows supplies all of them under Microsoft's terms.
 
-LastLight.exe needs the Microsoft Visual C++ x64 runtime. It is installed separately and is not part of the archive. The Windows SDK, the Visual C++ build tools and LLVM are external build tools.
+LastLight.exe, the root command and the CPU game programs need the Microsoft Visual C++ x64 runtime. It is installed separately and is not part of the Last Light archive. The Windows SDK, the Visual C++ build tools and LLVM are external build tools.
 
-The packaging step compiles shaders with d3dcompiler_47 from Windows. The game neither ships nor loads that compiler. The shaders in games/signal/signal.hlsl and examples/windows/headland/shaders.blood are original and covered by the project MIT license, as are the compiled signal-vs.dxbc and signal-ps.dxbc.
+The packaging step and the root command compile shaders with d3dcompiler_47 from Windows. LastLight.exe neither ships nor loads that compiler. The shaders in games/signal/signal.hlsl and examples/windows/headland/shaders.blood are original and covered by the project MIT license, as are the compiled signal-vs.dxbc and signal-ps.dxbc.
 
 ## Unicode CLDR
 

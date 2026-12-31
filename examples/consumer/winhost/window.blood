@@ -22,17 +22,29 @@ priv const CLASS_PROCEDURE:i32 = -24
 /// windows can go in any order and other code on the thread is left alone.
 priv const PER_MONITOR:i64 = -4
 
+// The build drops foreign calls one function at a time, and only for the plain
+// number: 2 is Windows. So every function that calls Windows asks by itself.
+// Elsewhere `open` fails, and no window exists that the others could get.
+
 /// Open a window whose inside is `wide` by `tall` real pixels, and show it. The
-/// desktop may give less than asked for, so read `view`.
-pub fn open(title:str,wide:u64,tall:u64) -> Result<Window,Fault> needs { Win32 } {
+/// desktop may give less than asked for, so read `view`. Windows can hide or
+/// minimize the first window if the launcher asks it to.
+pub fn open(title:str,wide:u64,tall:u64) -> Result<Window,Fault> needs { Win32 } { open_with(title,wide,tall,false) }
+/// Like `open`, but if the launcher hid the window, show it once without
+/// taking focus. Leave a minimized window alone. Return a fault if the
+/// window is still hidden.
+pub fn open_visible(title:str,wide:u64,tall:u64) -> Result<Window,Fault> needs { Win32 } { open_with(title,wide,tall,true) }
+priv fn open_with(title:str,wide:u64,tall:u64,reveal_hidden:bool) -> Result<Window,Fault> needs { Win32 } {
+    if std.os.target_os() != 2u8 { return .Err(.{call:"winhost needs Windows",code:50}) }
     if wide < 16 || tall < 16 || wide > 16384 || tall > 16384 { return .Err(.{call:"window size",code:87}) }
     let before = Win32.awareness(PER_MONITOR)
     if before == 0 { return .Err(fault("SetThreadDpiAwarenessContext")) }
-    let made = build(title,wide,tall)
+    let made = build(title,wide,tall,reveal_hidden)
     let _ = Win32.awareness(before)
     made
 }
-priv fn build(title:str,wide:u64,tall:u64) -> Result<Window,Fault> needs { Win32 } {
+priv fn build(title:str,wide:u64,tall:u64,reveal_hidden:bool) -> Result<Window,Fault> needs { Win32 } {
+    if std.os.target_os() != 2u8 { return .Err(.{call:"winhost needs Windows",code:50}) }
     let module = Win32.module(0)
     let name = wide_text(NAME)
     let box = Win32.take(Win32.heap(),8,(ROOM+1)*RAW+64)
@@ -53,18 +65,56 @@ priv fn build(title:str,wide:u64,tall:u64) -> Result<Window,Fault> needs { Win32
     let _ = Win32.compose(h,0)
     let w = Window {handle:h,box:box,module:module,state:State {wide:wide,tall:tall,dpi:Win32.dpi(h),focused:false,minimized:false}}
     if !set_size(mut w,wide,tall) { let e = fault("SetWindowPos"); let _ = shut(move w); return .Err(move e) }
-    let _ = Win32.show(h,5)
-    let _ = Win32.to_front(h)
+    if appear(h,reveal_hidden) is .Some(e) { let _ = shut(move w); return .Err(e) }
     // The program that starts us may ask for a minimized window.
     let first:Vec<Event> = []
     drain(mut w,mut first)
     measure(mut w,mut first)
     .Ok(move w)
 }
+
+/// What the first showing asks of Windows. A test can put its own in place.
+priv service Startup {
+    fn show(h:u64,how:i32)
+    fn to_front(h:u64)
+    fn visible(h:u64) -> bool
+    fn iconic(h:u64) -> bool
+    /// Only the flags count. Place, size and order are left out.
+    fn place(h:u64,flags:u32) -> bool
+    fn set_error(code:u32)
+    fn error() -> u32
+}
+priv layer OnStartup: Startup needs { Win32 } {
+    fn show(h:u64,how:i32) { if std.os.target_os() == 2u8 { let _ = Win32.show(h,how) } }
+    fn to_front(h:u64) { if std.os.target_os() == 2u8 { let _ = Win32.to_front(h) } }
+    fn visible(h:u64) -> bool { if std.os.target_os() == 2u8 { Win32.visible(h) != 0 } else { false } }
+    fn iconic(h:u64) -> bool { if std.os.target_os() == 2u8 { Win32.iconic(h) != 0 } else { false } }
+    fn place(h:u64,flags:u32) -> bool { if std.os.target_os() == 2u8 { Win32.place(h,0,0,0,0,0,flags) != 0 } else { false } }
+    fn set_error(code:u32) { if std.os.target_os() == 2u8 { Win32.set_error(code) } }
+    fn error() -> u32 { if std.os.target_os() == 2u8 { Win32.error() } else { 0 } }
+}
+/// Show it, but neither resize, move, reorder nor activate it
+/// (SWP_NOSIZE|SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW = 1|2|4|16|64).
+priv const SHOW_IN_PLACE:u32 = 0x57
+priv fn appear(h:u64,reveal_hidden:bool) -> Option<Fault> needs { Win32 } { provide { OnStartup } { present_startup(h,reveal_hidden) } }
+/// The first ShowWindow honors STARTUPINFO. A client that hides the console
+/// can also hide our window. Check once here so the user can still minimize
+/// the window or hide it later.
+priv fn present_startup(h:u64,reveal_hidden:bool) -> Option<Fault> needs { Startup } {
+    Startup.show(h,5)
+    if !reveal_hidden { Startup.to_front(h); return .None }
+    if Startup.iconic(h) { return .None }
+    if Startup.visible(h) { Startup.to_front(h); return .None }
+    Startup.set_error(0)
+    if !Startup.place(h,SHOW_IN_PLACE) { return .Some(.{call:"SetWindowPos",code:Startup.error()}) }
+    if !Startup.visible(h) && !Startup.iconic(h) { return .Some(.{call:"IsWindowVisible",code:0}) }
+    .None
+}
 /// Register the class, or use the one of an earlier window of ours. One of the same
 /// name with another procedure is not ours: its windows would never fill a box.
 /// `at` has room for the name while Windows reads it.
 priv fn enlist(name:Vec<u16>,module:u64,at:u64) -> Option<Fault> needs { Win32 } {
+    if std.os.target_os() != 2u8 { return .None }
     Win32.save_text(at,name.view_of(),name.len()*2)
     let ours = Win32.procedure().raw()
     let class = Class {size:80,style:0,procedure:ours,class_extra:0,window_extra:0,module:module,icon:0,cursor:Win32.cursor(0,32512),brush:Win32.stock(4),menu:0,name:at,small_icon:0}
@@ -81,16 +131,36 @@ priv const TAKEN:u32 = 1410
 /// Give the window its box. Zero is both an answer and a failure here, so clear the
 /// error first, and read back what the window holds.
 priv fn attach(h:u64,box:u64) -> Option<Fault> needs { Win32 } {
+    if std.os.target_os() != 2u8 { return .None }
     Win32.set_error(0)
     let old = Win32.set_slot(h,BOX,box)
     let code = Win32.error()
     if (old == 0 && code != 0) || Win32.slot(h,BOX) != box { return .Some(.{call:"SetWindowLongPtrW",code:code}) }
     .None
 }
-priv fn drop_box(box:u64) needs { Win32 } { let _ = Win32.give(Win32.heap(),0,box) }
-priv fn fault(call:str) -> Fault needs { Win32 } { let code = Win32.error(); .{call:call.clone(),code:code} }
+priv fn drop_box(box:u64) needs { Win32 } { if std.os.target_os() != 2u8 { return }; let _ = Win32.give(Win32.heap(),0,box) }
+priv fn fault(call:str) -> Fault needs { Win32 } { if std.os.target_os() != 2u8 { return .{call:call.clone(),code:50} }; let code = Win32.error(); .{call:call.clone(),code:code} }
 /// Windows reads text up to the first zero.
 priv fn wide_text(s:str) -> Vec<u16> { let v = [c for c in std.utf16.utf8_to_utf16(s) if c != 0]; v.push(0); v }
+
+/// Whether the given process is showing one of our windows with this caption.
+/// A visible style does not say how much of the window is on screen.
+pub fn showing(pid:u32,title:str) -> bool needs { Win32 } {
+    if std.os.target_os() != 2u8 { return false }
+    if pid == 0 || title.is_empty() { return false }
+    let name = wide_text(NAME)
+    let text = wide_text(title)
+    let after = 0u64
+    // A change of stacking order can bring the same window round again.
+    for _ in 0u64..64 {
+        let h = Win32.find(0,after,name.view_of(),text.view_of())
+        if h == 0 || h == after { return false }
+        let owner = 0u32
+        if Win32.owner(h,mut owner) != 0 && owner == pid && Win32.visible(h) != 0 && Win32.iconic(h) == 0 { return true }
+        after = h
+    }
+    false
+}
 
 /// The HWND, for a swap chain. Zero once the window is gone. Do not destroy it
 /// and do not replace its procedure.
@@ -104,11 +174,15 @@ pub fn closing(w:Window) -> bool { w.state.closing }
 /// Call it once per frame. While a person drags the frame or has a menu open,
 /// Windows keeps the call until they let go: `Held` tells about it, so that a
 /// game can leave that time out. Anything may have changed meanwhile. Look at
-/// `closing` and `view` after the call and before the next picture.
+/// `closing` and `view` after the call and before the next picture. When Windows
+/// refused to draw a picture of `present` at its last request, this draws it
+/// again: up to 20 times in half a minute, then after its next request.
 pub fn pump(mut w:Window) -> Vec<Event> needs { Win32 } {
+    if std.os.target_os() != 2u8 { return [] }
     let out:Vec<Event> = []
     let before = Win32.awareness(PER_MONITOR)
     turn(mut w.state)
+    if !w.state.gone { provide { OnScreen } { mend(w.handle,w.box) } }
     drain(mut w,mut out)
     let m = Msg {window:0,message:0,wp:0,lp:0,time:0,x:0,y:0,hidden:0}
     let left = 1000u64
@@ -134,11 +208,12 @@ pub fn pump(mut w:Window) -> Vec<Event> needs { Win32 } {
 }
 /// Sleep until something happens or the time is over. For a window that has
 /// nothing to draw.
-pub fn rest(ms:u32) needs { Win32 } { let _ = Win32.wait(0,0,ms,0x4FF,4) }
+pub fn rest(ms:u32) needs { Win32 } { if std.os.target_os() != 2u8 { return }; let _ = Win32.wait(0,0,ms,0x4FF,4) }
 
 /// Ask for an inside of this many real pixels. The answer comes with the next
 /// pump as `Size`.
 pub fn set_size(mut w:Window,wide:u64,tall:u64) -> bool needs { Win32 } {
+    if std.os.target_os() != 2u8 { return false }
     if w.state.gone || wide < 16 || tall < 16 || wide > 16384 || tall > 16384 { return false }
     let r = Rect {left:0,top:0,right:wide.to_i32(),bottom:tall.to_i32()}
     if Win32.frame(mut r,STYLE,0,0,Win32.dpi(w.handle)) == 0 { return false }
@@ -149,14 +224,15 @@ pub fn set_size(mut w:Window,wide:u64,tall:u64) -> bool needs { Win32 } {
     if before != 0 { let _ = Win32.awareness(before) }
     true
 }
-pub fn set_title(mut w:Window,title:str) -> bool needs { Win32 } { if w.state.gone { return false }; let t = wide_text(title); Win32.title(w.handle,t.view_of()) != 0 }
-pub fn minimize(mut w:Window) needs { Win32 } { if !w.state.gone { let _ = Win32.show(w.handle,6) } }
-pub fn restore(mut w:Window) needs { Win32 } { if !w.state.gone { let _ = Win32.show(w.handle,9) } }
+pub fn set_title(mut w:Window,title:str) -> bool needs { Win32 } { if std.os.target_os() != 2u8 { return false }; if w.state.gone { return false }; let t = wide_text(title); Win32.title(w.handle,t.view_of()) != 0 }
+pub fn minimize(mut w:Window) needs { Win32 } { if std.os.target_os() != 2u8 { return }; if !w.state.gone { let _ = Win32.show(w.handle,6) } }
+pub fn restore(mut w:Window) needs { Win32 } { if std.os.target_os() != 2u8 { return }; if !w.state.gone { let _ = Win32.show(w.handle,9) } }
 
 /// Close the window and give everything back. Release the swap chain first, and
 /// use `retain` when that did not work.
 /// False means that Windows refused, for example on another thread.
 pub fn shut(move w:Window) -> bool needs { Win32 } {
+    if std.os.target_os() != 2u8 { retain(move w); return false }
     let Window {handle,box,module,state} = move w
     // The procedure forgets the box when the window goes. If it stays, so does the box.
     let gone = state.gone || Win32.destroy(handle) != 0 || Win32.exists(handle) == 0
@@ -188,6 +264,7 @@ test "a window is given up without asking Windows" {
 /// How it is, whatever the messages said. Only while the thread draws per monitor,
 /// or the size comes scaled.
 priv fn live(w:Window) -> Live needs { Win32 } {
+    if std.os.target_os() != 2u8 { return .{wide:0,tall:0,dpi:96,focused:false,minimized:true} }
     let r = Rect {left:0,top:0,right:0,bottom:0}
     let _ = Win32.client(w.handle,mut r)
     Live {wide:r.right.to_u64(),tall:r.bottom.to_u64(),dpi:Win32.dpi(w.handle),focused:Win32.focused() == w.handle,minimized:Win32.iconic(w.handle) != 0}

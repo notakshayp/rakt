@@ -138,7 +138,7 @@ The initial outdoor target in [#3](https://github.com/notakshayp/rakt/issues/3) 
 | M3 | A 3D courtyard, camera, collision, bell and gate repair | [Playable](docs/evidence/lookout.mp4). Mono distance gain and roof attenuation only |
 | M4 | The Fourth Bell, a monsoon walk with delayed footsteps and an unseen reply | Planned |
 | M5 | Independent package consumer and shipping tools | [Prism](docs/metal-consumer.md) builds separately. Shipping tools pending |
-| M6 | Linux, then Windows, web and mobile probes | Linux headless passed. Web linker blocked |
+| M6 | Linux, then Windows, web and mobile probes | Linux headless passed. [Windows x64](docs/windows.md) plays Last Light and the CPU games. Web linker blocked |
 | M7 | Create, edit, reopen and ship a level | Planned |
 
 The next M1 test is a second local observer attaching to an existing visible session and surviving a disconnect during a held input. Preserve single-writer ownership, scope the transport to the user and clear held inputs on transfer.
@@ -150,7 +150,7 @@ A checked item names a specific working path. Open items describe the next missi
 | Subsystem | ✓ Working today | ☐ Still to build or verify |
 | --- | --- | --- |
 | Clock and app | Fixed 60 Hz ticks, bounded catch-up, pause, step, restart, resize and exit | Sleep recovery, interpolation, focused-window pacing follow-up |
-| Platform and input | Apple Silicon window, keyboard actions, drag and arrow free look, release on blur | Pointer picking, gamepads, remapping, touch and haptics |
+| Platform and input | Apple Silicon and Windows x64 windows, keyboard actions, drag and arrow free look, release on blur | Pointer picking, gamepads, remapping, touch and haptics |
 | Math and memory | 2D boxes, 3D vectors, camera transforms and bounded recordings | General transforms, rays, lifetime counters, jobs and cancellation |
 | Scenes and entities | Compiled games, surface IDs, events and reversible mask and gate edits | Dynamic entities, hierarchy, prefabs, scene serialization and persistent edits |
 | 2D graphics | CPU pixels, shapes, rain, particles, text, PNG capture | Texture atlas, spritesheets, tilemaps, layers and batching |

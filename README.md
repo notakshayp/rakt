@@ -12,7 +12,7 @@ Rakt is an open-source 3D game engine written in [Blood](https://github.com/anom
 
 **Last Light** · [Sunset with sound](https://github.com/notakshayp/rakt/raw/main/docs/evidence/last-light.mp4) · [Night with sound](https://github.com/notakshayp/rakt/raw/main/docs/evidence/last-light-night.mp4)
 
-**Pre-alpha.** Last Light runs on Metal on Apple Silicon and on [Direct3D 12 on Windows x64](docs/windows.md). Linux x86-64 supports headless replay and [Vulkan checks](docs/linux-vulkan.md). The [report](https://rakt-engine.notakshayp554218.chatgpt.site/progress/) labels hardware captures, offline renders and work still in testing.
+**Pre-alpha.** Last Light runs on Metal on Apple Silicon and on [Direct3D 12 on Windows x64](docs/windows.md). The CPU games, replay viewer and visible agent sessions open native windows on both. Linux x86-64 supports headless replay and [Vulkan checks](docs/linux-vulkan.md). The [report](https://rakt-engine.notakshayp554218.chatgpt.site/progress/) labels hardware captures, offline renders and work still in testing.
 
 ## Try it
 
@@ -28,8 +28,18 @@ blood test
 | --- | --- | --- |
 | Apple Silicon | `blood build -o rakt` | `./rakt play` |
 | Linux x86-64 | `blood build rakt.headless -o rakt` | `./rakt scenario run signal --json` |
-| Windows x64 | `blood run rakt.windows` | `LastLight.exe` from the [printed folder](docs/windows.md#build-and-play-last-light) |
+| Windows x64 | `blood build -o rakt.exe` | `.\rakt.exe play` |
 
 In Last Light, steer with **WASD**. Press **Space** within six metres of the buoy and watch the red light turn green. **N** switches between sunset and night.
+
+On a Mac or Windows, also try the following. In PowerShell write `.\rakt.exe` for `./rakt`.
+
+```sh
+./rakt play bell                    # walk through a courtyard
+./rakt watch fixtures/ember.rkt     # step through a recording and take over
+./rakt mcp --project . --visible    # show an agent's game in a window
+```
+
+The last command waits for an [MCP client](docs/agent.md). On Windows, `blood run rakt.windows` packages [Last Light as a separate player](docs/windows.md#build-and-play-last-light).
 
 [Scene guide](docs/scene-tour.md) · [Build a game](docs/metal-consumer.md) · [Windows](docs/windows.md) · [Agent controls](docs/agent.md) · [Benchmarks](docs/benchmarks.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Notices](THIRD_PARTY_NOTICES.md)

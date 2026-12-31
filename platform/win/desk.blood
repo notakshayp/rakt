@@ -1,0 +1,351 @@
+namespace rakt.win
+
+priv const DESK_SECOND:u64 = 1000000000
+/// A longer pass than this is not caught up.
+priv const DESK_BEHIND:u64 = 100000000
+/// A session ends here, as everywhere in Rakt.
+priv const DESK_TICKS:u64 = 3600
+priv const KEY_BACK:u32 = 8
+priv const KEY_ENTER:u32 = 13
+priv const KEY_ESCAPE:u32 = 27
+
+/// What a window of one of the CPU games does, without the window: keys, notes,
+/// the clock, what is to be heard and what is to be seen. The rules are those of
+/// `platform/mac.blood`. `host.blood` feeds it from Windows, a test from a list.
+pub struct Desk {
+    pub s:rakt.host.Session
+    pub paused:bool = false
+    pub editing:bool = false
+    pub draft:str = ""
+    /// `H` in the courtyard: 640 by 360 instead of 320 by 180.
+    pub detail:bool = false
+    /// `F` in the courtyard: one still through a lens, with the game stopped.
+    pub photo:bool = false
+    /// Pictures shown so far.
+    pub frames:u64 = 0
+    priv source:rakt.host.Tape
+    priv server:bool = false
+    priv smoke:bool = false
+    priv dev:bool = false
+    priv watched_file:str = ""
+    // Letters and arrows apart, so that one can come up while the other is down.
+    priv letters:rakt.core.Input = .{}
+    priv arrows:rakt.core.Input = .{}
+    // Space went down and no tick has seen it yet.
+    priv press:bool = false
+    priv single:bool = false
+    // Go on after the still.
+    priv resume:bool = false
+    // The last key went down just now and belongs to the note.
+    priv typing:bool = false
+    // Sixty times nanoseconds, so that a tick is a whole second of it.
+    priv debt:u64 = 0
+    priv last:u64 = 0
+    priv restart:bool = true
+    // The last pass left the game standing. The time since then is no game time,
+    // whatever lets it go on.
+    priv stood:bool = false
+    // What the last picture and the last sound were about.
+    priv stale:bool = true
+    priv shown:Seen = .{}
+    priv heard:Heard = .{}
+}
+@derive(Copy,Eq)
+priv struct Seen { tick:u64 = 0, revision:u64 = 0, generation:u64 = 0, paused:bool = false }
+@derive(Copy)
+priv struct Heard { tick:u64 = 0, generation:u64 = 0, score:u64 = 0, open:bool = false, ringing:bool = false, foot:i64 = 0 }
+
+/// What the loop has to do at once for a key.
+@derive(Copy,Eq)
+pub enum Ask { Nothing, Quit, Capture }
+
+/// What is new to hear after a pass.
+@derive(Copy,Eq)
+pub struct Sound {
+    /// The game jumped: a restart, a step back, another session. Drop what still sounds.
+    pub cut:bool = false
+    pub ticks:u64 = 0
+    pub chime:Option<u64> = .None
+    pub step:bool = false
+    pub gate:bool = false
+    /// Start the bell this many ticks after its stroke.
+    pub ring:Option<u64> = .None
+    /// False once there is no stroke to hear.
+    pub bell:bool = false
+    pub gain:f64 = 1.0
+}
+
+/// One picture for `winhost.present`, lowest row first.
+pub struct Shot { pub rgb:Vec<u32>, pub wide:u64, pub tall:u64 }
+
+/// `source` has frames only for a recording to watch. A server waits for its
+/// agent, a player starts at once.
+pub fn desk(scene:str,server:bool,smoke:bool,source:rakt.host.Tape,dev:bool,traces:rakt.host.Recordings) -> Desk {
+    let d = Desk {s:rakt.host.session(),source:source.clone(),server:server,smoke:smoke,dev:dev}
+    d.s.traces = traces.clone()
+    if d.watching() { rakt.host.seek(mut d.s,source,0); d.paused = !smoke }
+    else if !server { d.begin(scene) }
+    d.heard.generation = d.s.generation
+    d.heard.foot = rakt.lookout.foot(d.s.world.hill)
+    d
+}
+
+pub fn Desk.watching(d:Desk) -> bool { !d.source.frames.is_empty() }
+priv fn Desk.hill(d:Desk) -> bool { d.s.world.game is .Lookout }
+/// An agent has the controls, or may take them.
+priv fn Desk.agent(d:Desk) -> bool { d.server && !d.watching() && !d.s.human }
+
+/// A fresh game for a person, with a tape of its own.
+priv fn Desk.begin(mut d:Desk,scene:str) {
+    d.s.world = rakt.host.fresh(scene,7)
+    d.s.live = true
+    d.s.human = true
+    d.s.tape = rakt.host.record(d.s.world)
+    d.s.saved = .None
+    d.s.undo = .None
+    d.s.notes = []
+    d.s.generation += 1
+    d.s.revision += 1
+}
+
+/// Forget every key that is down and a press that no tick has seen.
+priv fn Desk.let_go(mut d:Desk) {
+    d.letters = .{}
+    d.arrows = .{}
+    d.press = false
+}
+
+/// The player looks elsewhere, at another window, a menu, or the frame in their
+/// hand, or comes back. An agent that plays goes on.
+priv fn Desk.away(mut d:Desk,gone:bool) {
+    d.restart = true
+    d.stale = true
+    if !gone { return }
+    d.let_go()
+    d.typing = false
+    if !d.s.human && !d.watching() { return }
+    d.s.world.keys = .{}
+    // A muted smoke test has its own short course. No player is needed
+    // to unpause it if another window has the focus.
+    if d.smoke { return }
+    d.resume = false
+    d.single = false
+    d.paused = true
+}
+
+priv fn Desk.steer(mut d:Desk,code:u32,down:bool) {
+    match code {
+        'A' => d.letters.left = down
+        'D' => d.letters.right = down
+        'W' => d.letters.up = down
+        'S' => d.letters.down = down
+        37 => d.arrows.left = down
+        39 => d.arrows.right = down
+        38 => d.arrows.up = down
+        40 => d.arrows.down = down
+        ' ' => d.letters.start = down
+        _ => {}
+    }
+}
+
+/// One key of the note. Its letters come as text.
+priv fn Desk.edit(mut d:Desk,code:u32) {
+    if code == KEY_ESCAPE { d.editing = false }
+    else if code == KEY_ENTER {
+        let body = if d.draft.trim().is_empty() { "Bookmark" } else { d.draft.clone() }
+        let _ = rakt.host.note(mut d.s,body,true)
+        d.editing = false
+    } else if code == KEY_BACK { rakt.hud.draft_backspace(mut d.draft) }
+    else { return }
+    d.stale = true
+}
+
+/// Take in one event of `winhost.pump`, in order. Do what it asks before the
+/// next one.
+pub fn Desk.hear(mut d:Desk,e:winhost.Event) -> Ask {
+    match e {
+        // A repeat, or a key that was down before the window had the focus.
+        .Key {code,down,again} => {
+            if again { d.typing = false; return .Nothing }
+            if down { d.typing = d.editing }
+            return d.key(code,down)
+        }
+        .Text {unit,..} => { if d.editing && d.typing { rakt.hud.draft_push(mut d.draft,unit); d.stale = true } }
+        .Focus {on} => d.away(!on)
+        .Minimized {on} | .Held {on} => d.away(on)
+        .Close => { return .Quit }
+        .Size {..} | .Scale {..} | .Relative {..} | .Move {..} | .Button {..} | .Wheel {..} | .Pad {..} => {}
+    }
+    .Nothing
+}
+
+priv fn Desk.key(mut d:Desk,code:u32,down:bool) -> Ask {
+    // The still knows only its own key and the two that quit.
+    if d.photo && (!down || (code != 'F' && code != 'Q' && code != KEY_ESCAPE)) { return .Nothing }
+    if d.editing { if down { d.edit(code) }; return .Nothing }
+    if !down { if d.s.human { d.steer(code,false) }; return .Nothing }
+    if code == KEY_ESCAPE || code == 'Q' { return .Quit }
+    if code == 'F' && !d.server && d.hill() {
+        if d.photo { d.paused = !d.resume } else { d.resume = !d.paused; d.paused = true }
+        d.photo = !d.photo
+        d.let_go()
+        d.single = false
+        d.stale = true
+        return .Nothing
+    }
+    if code == 'B' && (d.dev || d.watching()) && d.s.live {
+        if d.server && !d.s.human { rakt.host.transfer(mut d.s) }
+        d.let_go()
+        d.single = false
+        d.paused = true
+        d.editing = true
+        d.draft = ""
+        d.stale = true
+        return .Nothing
+    }
+    if code == 'H' && !d.server && d.hill() { d.detail = !d.detail; d.stale = true }
+    if d.watching() {
+        if code == 'R' { d.rewind(0); return .Nothing }
+        if !d.s.human {
+            match code {
+                'T' => { rakt.host.transfer(mut d.s); d.let_go(); d.single = false; d.paused = true }
+                ' ' | 'P' => d.paused = !d.paused
+                'N' | 39 => { d.single = true; d.paused = true }
+                37 => { if d.s.world.tick > 0 { let t = d.s.world.tick-1; d.rewind(t) } }
+                _ => {}
+            }
+            // The key that took over does not play as well.
+            return d.capture(code)
+        }
+    }
+    if code == 'T' && d.server && d.s.live {
+        rakt.host.transfer(mut d.s)
+        d.let_go()
+        d.single = false
+        d.paused = d.s.human
+    }
+    if d.s.human {
+        d.steer(code,true)
+        match code {
+            ' ' => d.press = true
+            'P' => d.paused = !d.paused
+            'N' => { d.single = true; d.paused = true }
+            'R' => {
+                let name = rakt.host.scene(d.s.world)
+                d.begin(name)
+                d.let_go()
+                d.single = false
+                d.paused = false
+                // The time before belongs to the old game.
+                d.restart = true
+                d.debt = 0
+            }
+            _ => {}
+        }
+    }
+    d.capture(code)
+}
+/// Only a checkout writes files.
+priv fn Desk.capture(d:Desk,code:u32) -> Ask { if code == 'C' && d.s.live && d.dev { .Capture } else { .Nothing } }
+priv fn Desk.rewind(mut d:Desk,tick:u64) {
+    rakt.host.seek(mut d.s,d.source,tick)
+    d.let_go()
+    d.single = false
+    d.paused = true
+}
+
+/// Run the 60 Hz ticks that are due. `now` is any clock in nanoseconds that only
+/// goes forward.
+pub fn Desk.advance(mut d:Desk,now:u64) {
+    let passed = if d.restart || d.stood || now < d.last { 0 } else { std.num.min<u64>(now-d.last,DESK_BEHIND) }
+    d.last = now
+    d.restart = false
+    d.debt = if d.paused { 0 } else { d.debt+passed*60 }
+    let count = if d.single { 1 } else { d.debt/DESK_SECOND }
+    d.debt %= DESK_SECOND
+    d.single = false
+    if d.watching() && !d.s.human {
+        rakt.host.playback(mut d.s,d.source,count)
+        if d.s.world.tick == d.source.frames.len() { d.paused = true }
+    } else {
+        rakt.host.human_step(mut d.s,.{
+            left:d.letters.left || d.arrows.left,
+            right:d.letters.right || d.arrows.right,
+            up:d.letters.up || d.arrows.up,
+            down:d.letters.down || d.arrows.down,
+            start:d.letters.start || (d.press && !d.paused)
+        },count)
+    }
+    if count > 0 || !d.s.human || d.paused { d.press = false }
+    // An agent has no pause of its own. Its window stands still at the end only,
+    // and a restore or another session leaves the end. The pause of a person
+    // stays: while they have the controls no agent can do either.
+    let over = d.s.world.tick >= DESK_TICKS
+    if over || d.agent() { d.paused = over }
+    d.stood = d.paused
+}
+
+/// Milliseconds until something is due. Half of the time that is left, because
+/// Windows likes to sleep too long. A server has to look at its input.
+pub fn Desk.wait_ms(d:Desk) -> u32 {
+    if d.server { return 8 }
+    if d.paused { return 100 }
+    std.num.max<u64>((DESK_SECOND-d.debt)/60/2000000,1).to_u32()
+}
+
+/// What this pass gave to hear. Call it once after `advance`.
+pub fn Desk.listen(mut d:Desk) -> Sound {
+    let w = d.s.world
+    let h = w.hill
+    let old = d.heard
+    let hill = d.hill()
+    let now = Heard {tick:w.tick,generation:d.s.generation,score:w.spark.score,open:w.yard.open,
+        ringing:hill && h.rung > 0,foot:rakt.lookout.foot(h)}
+    d.heard = now
+    let cut = now.generation != old.generation || now.tick < old.tick
+    let sound = Sound {cut:cut,ticks:if cut { 0 } else { now.tick-old.tick },bell:now.ringing,gain:if hill { rakt.lookout.gain(h) } else { 1.0 }}
+    if cut {
+        // The tail of a stroke that this place in the recording still has.
+        if now.ringing && w.tick >= h.rung { sound.ring = .Some(w.tick-h.rung) }
+        return sound
+    }
+    if now.ringing && !old.ringing { sound.ring = .Some(0) }
+    if now.score > old.score || (now.open && !old.open) { sound.chime = .Some(now.score) }
+    if hill && now.tick > old.tick {
+        sound.step = now.foot != old.foot
+        sound.gate = h.opened > old.tick
+    }
+    sound
+}
+/// Whether the game runs, and its sound with it.
+pub fn Desk.sounding(d:Desk) -> bool { !d.paused }
+
+/// Whether the last picture is out of date.
+pub fn Desk.changed(d:Desk) -> bool { d.frames == 0 || d.smoke || d.stale || d.shown != d.seen() }
+priv fn Desk.seen(d:Desk) -> Seen { .{tick:d.s.world.tick,revision:d.s.revision,generation:d.s.generation,paused:d.paused} }
+
+fn Desk.lens(d:Desk) -> bool { d.photo || (d.smoke && d.hill() && d.frames == 12) }
+fn Desk.large(d:Desk) -> bool { d.hill() && !d.server && (d.detail || (d.smoke && d.frames >= 30)) }
+
+/// The title for the picture that comes next.
+pub fn Desk.title(d:Desk) -> str {
+    let lens = d.lens()
+    let backend = if lens { "CPU lens" } else if d.large() { "CPU 360p" } else { "CPU 180p" }
+    rakt.hud.window_title(d.s,d.paused,d.watching(),d.server,d.editing,lens,backend,false)
+}
+
+/// Draw what is to be seen now. The courtyard takes a while, the still longest.
+pub fn Desk.draw(d:Desk) -> Shot {
+    let w = d.s.world
+    if d.lens() { let print = rakt.lookout.portrait(w.hill,w.tick); return .{rgb:move print.rgb,wide:640,tall:360} }
+    let large = d.large()
+    let frame = if large { rakt.pixels.blank() } else { rakt.host.draw(w) }
+    if d.hill() && d.s.human { rakt.lookout.caption(mut frame,w.hill,w.tick) }
+    rakt.hud.strip(mut frame,d.s,d.paused,d.editing,d.draft,d.source.frames.len(),d.server,d.dev)
+    if !large { return .{rgb:move frame.rgb,wide:320,tall:180} }
+    let full = rakt.lookout.picture(w.hill,w.tick,2)
+    rakt.hud.overlay(mut full.canvas,frame)
+    .{rgb:move full.canvas.rgb,wide:640,tall:360}
+}
+/// The picture reached the window.
+pub fn Desk.done(mut d:Desk) { d.shown = d.seen(); d.stale = false; d.frames += 1 }

@@ -1,0 +1,219 @@
+namespace rakt.checks
+
+// A whole comparison with pretend programs and an in-memory disk. No game code
+// runs and nothing is timed.
+priv const COMPARE_OLD:str = "1111111111111111111111111111111111111111"
+priv const COMPARE_NEW:str = "2222222222222222222222222222222222222222"
+
+/// `lost` names an omitted file, a missing benchmark or its missing counter.
+/// `broken` names a failing program or Git subcommand.
+priv struct ComparePlay { lost:str = "", broken:str = "" }
+
+priv fn compare_exported() -> Vec<str> {
+    ["LICENSE","engine/deep/body.blood","platform/cocoa.blood","platform/device.blood","platform/window.blood",
+     "platform/scene.blood","platform/scene.metal","examples/consumer/kit/package.blood"]
+}
+priv fn compare_ran() -> Vec<str> needs { std.sys.Fs } {
+    let all:Vec<str> = []
+    for s in std.text.split(std.sys.Fs.read_text("/ran") ?? "","\n") { if !s.is_empty() { all.push(s.clone()) } }
+    all
+}
+priv fn compare_done(code:u8,out:str) -> std.sys.Output { .{status:.Code {code:code},stdout:out.clone(),stderr:""} }
+
+/// Two systems. The planted faults change the second one, as in the real program.
+priv fn compare_sample(args:Vec<str>) -> str {
+    let plant = if args.len() > 1 { args[1].clone() } else { "" }
+    if args[0] != "0" && args[0] != "1" { return "{\"ok\":true,\"rows\":[]}\n" }
+    let second = args[0] == "1"
+    let name = if second { "Skinning" } else { "Spheres" }
+    let work:u64 = if second { 21504 } else { 400 }
+    let time:u64 = if second && plant == "slow" { 1200 } else { 1000 }
+    let heap:u64 = if second && plant == "alloc" { 1 } else { 0 }
+    "{\"ok\":true,\"rows\":[{\"name\":\"$name\",\"work\":$work,\"frames\":240,\"p10_ns\":$time,\"allocations\":$heap,\"bytes\":${heap*40}}]}\n"
+}
+
+priv layer CompareActors(play:ComparePlay): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd:std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let cwd = cmd.cwd.clone()
+        let args = cmd.args.clone()
+        let line = "$cwd: ${cmd.program} ${std.text.join(args," ")}"
+        std.sys.Fs.write_atomic("/ran","${std.sys.Fs.read_text("/ran") ?? ""}$line\n")?
+        if cmd.program == play.broken { return compare_done(1,"") }
+        if cmd.program == "git" && args[0] == "rev-parse" {
+            return compare_done(0,if args[2] == "HEAD" { "$COMPARE_NEW\n" } else { "$COMPARE_OLD\n" })
+        }
+        if cmd.program == "git" {
+            if args[0] == play.broken { return compare_done(1,"") }
+            if args[0] == "ls-tree" {
+                let absent = args[2] == COMPARE_OLD && play.lost == "hotpaths.blood"
+                return compare_done(0,if absent { "" } else { args[4].clone() })
+            }
+            if args[0] == "show" {
+                let earlier = args[1].starts_with(COMPARE_OLD) && play.lost == "p10_ns"
+                return compare_done(0,if earlier { "p50_ns" } else { "p10_ns" })
+            }
+            if args.len() != 18 || args[4] != "archive" { return compare_done(1,"") }
+            std.sys.Fs.write_atomic(args[7],args[8])?
+            return compare_done(0,"")
+        }
+        if cmd.program == "tar" {
+            let to = args[3].clone()
+            for name in compare_exported() {
+                if name == play.lost { continue }
+                std.sys.Fs.make_dir_all(std.path.parent_in(.Posix,"$to/$name") ?? to)?
+                std.sys.Fs.write_atomic("$to/$name",name)?
+            }
+            std.sys.Fs.make_dir_all("$to/examples/consumer/prism")?
+            std.sys.Fs.write_atomic("$to/examples/consumer/prism/hotpaths.blood","p10_ns")?
+            return compare_done(0,"")
+        }
+        if cmd.program == "blood" {
+            // The SDK has to be complete before its first build.
+            for name in ["LICENSE","engine/deep/body.blood","platform/cocoa.blood","platform/device.blood","platform/window.blood",
+                "platform/scene.blood","platform/scene.metal"] {
+                if (std.sys.Fs.read_text("$cwd/kit/$name") ?? "") != name { return compare_done(1,"") }
+            }
+            std.sys.Fs.write_atomic("$cwd/${args[args.len()-1]}","program")?
+            return compare_done(0,"")
+        }
+        if cmd.program == exe("./hot") && std.sys.Fs.exists("$cwd/${exe("hot")}")? { return compare_done(0,compare_sample(args)) }
+        // Only POSIX hosts have these.
+        if !(std.os.target() is .Windows) {
+            if cmd.program == "mktemp" { std.sys.Fs.create_dir("out/compare/run-test")?; return compare_done(0,"out/compare/run-test\n") }
+            if cmd.program == "cp" {
+                let ok = if args[0] == "-R" { copy_folder(cwd,args[1],args[2],0) } else { copy_plain(cwd,args[0],args[1]) }
+                return compare_done(if ok { 0 } else { 1 },"")
+            }
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound,cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound,"") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid:u64,_sig:i32) fails { std.os.Errno } { fail std.os.Errno {code:std.os.ESRCH} }
+    fn ignore_sigpipe() {}
+    fn exit(_code:u8) {}
+}
+
+priv fn compare_dir() -> str { if std.os.target() is .Windows { "out/c/0" } else { "out/compare/run-test" } }
+
+priv struct ComparePast { code:u8 = 99, report:str = "", ran:Vec<str> = [], left:bool = true }
+priv fn compare_play(args:Vec<str>) -> ComparePast needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let code = versus(args)
+    .{code:code,report:std.sys.Fs.read_text("out/compare/report.md") ?? "",ran:compare_ran(),
+        left:std.sys.Fs.exists(compare_dir()) ?? true}
+}
+
+test "the speed comparison stages, builds, alternates and cleans up on every host" {
+    let past = ComparePast {}
+    provide { std.sys.MemFs,std.sys.SystemStdio } { provide { CompareActors(ComparePlay {}) } { past = compare_play(["HEAD^1"]) } }
+    assert past.code == 0 && !past.left
+    assert past.report.contains("`$COMPARE_OLD` to `$COMPARE_NEW`") && !past.report.contains("Incomplete")
+    assert past.report.contains("| Spheres | steady | 1.0 | 1000 | 1000 | 0 → 0 | 0 → 0 |\n| Skinning | steady | 1.0 |")
+    let dir = compare_dir()
+    let want:Vec<str> = [".: git rev-parse --verify HEAD^1^{commit}",".: git rev-parse --verify HEAD"]
+    let posix = !(std.os.target() is .Windows)
+    if posix { want.push(".: mktemp -d out/compare/run-XXXXXX") }
+    for (side,rev) in [("old",COMPARE_OLD),("new",COMPARE_NEW)] {
+        let root = "$dir/$side/src"
+        want.push(".: git ls-tree --name-only $rev -- examples/consumer/prism/hotpaths.blood")
+        want.push(".: git show $rev:examples/consumer/prism/hotpaths.blood")
+        want.push(".: git -c core.autocrlf=false -c core.eol=lf archive --format=tar -o $dir/$side/source.tar $rev -- LICENSE engine examples/consumer platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal")
+        want.push(".: tar -xf $dir/$side/source.tar -C $root")
+        if posix {
+            want.push("$root: cp LICENSE examples/consumer/kit/LICENSE")
+            want.push("$root: cp -R engine examples/consumer/kit/engine")
+            for name in ["cocoa.blood","device.blood","window.blood","scene.blood","scene.metal"] {
+                want.push("$root: cp platform/$name examples/consumer/kit/platform/$name")
+            }
+        }
+        want.push("$root/examples/consumer: blood build prism.hotpaths --release --lto full -o ${exe("hot")}")
+    }
+    let old = "$dir/old/src/examples/consumer: ${exe("./hot")}"
+    let new = "$dir/new/src/examples/consumer: ${exe("./hot")}"
+    for s in 0u64..3 {
+        want.push("$new $s")
+        want.push("$old $s")
+        if s == 2 { break }
+        for i in 0..PAIRS {
+            want.push("${if i%2 == 0 { old } else { new }} $s")
+            want.push("${if i%2 == 0 { new } else { old }} $s")
+        }
+    }
+    assert past.ran.len() == want.len()
+    for i in 0..want.len() { assert past.ran[i] == want[i] }
+}
+
+test "the speed comparison still raises every planted alarm on every host" {
+    for (plant,text) in [("slow","| Skinning | **slower** | 1.2 |"),("alloc","| Skinning | **allocates** | 1.0 | 1000 | 1000 | 0 → 1 | 0 → 40 |"),
+        ("missing","**Incomplete.** Missing or invalid new result for Spheres in pair 12")] {
+        provide { std.sys.MemFs,std.sys.SystemStdio } { provide { CompareActors(ComparePlay {}) } {
+            let past = compare_play(["HEAD","--plant",plant.clone()])
+            assert past.code == 1 && past.report.contains(text) && !past.left
+            if plant == "missing" { assert !past.report.contains("| Spheres |") }
+        } }
+    }
+    provide { std.sys.MemFs,std.sys.SystemStdio } { provide { CompareActors(ComparePlay {}) } {
+        let past = compare_play(["HEAD","--plant","other"])
+        assert past.code == 2 && past.report.is_empty() && past.ran.is_empty()
+    } }
+}
+
+test "the speed comparison never builds a partial SDK or passes a failed step" {
+    for lost in ["LICENSE","engine/deep/body.blood","platform/cocoa.blood","platform/scene.metal"] {
+        let play = ComparePlay {lost:lost.clone()}
+        provide { std.sys.MemFs,std.sys.SystemStdio } { provide { CompareActors(play) } {
+            let past = compare_play(["HEAD"])
+            assert past.code == 2 && !past.left && past.report.contains("**Incomplete.** No verdict yet.")
+            for line in past.ran { assert !line.contains("blood build") }
+        } }
+    }
+    for (tool,code,text) in [("git",2u8,""),("ls-tree",2u8,"No verdict yet."),("show",2u8,"No verdict yet."),
+        ("tar",2u8,"No verdict yet."),("blood",2u8,"No verdict yet."),(exe("./hot"),1u8,"Missing, invalid or changed result at system 0")] {
+        let play = ComparePlay {broken:tool.clone()}
+        provide { std.sys.MemFs,std.sys.SystemStdio } { provide { CompareActors(play) } {
+            let past = compare_play(["HEAD"])
+            assert past.code == code && !past.left && past.report.contains(text) && !past.report.contains("| Spheres |")
+        } }
+    }
+}
+
+test "the speed comparison skips a base without the benchmark" {
+    for lost in ["hotpaths.blood","p10_ns"] {
+        let play = ComparePlay {lost:lost.clone()}
+        provide { std.sys.MemFs,std.sys.SystemStdio } { provide { CompareActors(play) } {
+            let past = compare_play(["HEAD^1"])
+            assert past.code == 0 && !past.left && past.report.contains("**Skipped.** The base revision has no comparable benchmark.")
+            for line in past.ran {
+                assert !line.contains(exe("./hot")) && !line.contains("/old/source.tar")
+                if lost == "hotpaths.blood" { assert !line.contains("git show $COMPARE_OLD:") }
+            }
+        } }
+    }
+}
+
+test "the speed comparison marks the report incomplete before claiming a work folder" {
+    provide { std.sys.MemFs,std.sys.SystemStdio } { provide { CompareActors(ComparePlay {broken:"mktemp"}) } {
+        std.sys.Fs.make_dir_all("out/compare") ?? { assert false; return }
+        std.sys.Fs.write_atomic("out/compare/report.md","previous verdict") ?? { assert false; return }
+        // A file blocks the short Windows folder. On POSIX mktemp fails instead.
+        std.sys.Fs.write_atomic("out/c","kept") ?? { assert false; return }
+        let past = compare_play(["HEAD"])
+        assert past.code == 3 && past.report.contains("`$COMPARE_OLD` to `$COMPARE_NEW`")
+        assert past.report.contains("**Incomplete.** No verdict yet.") && !past.report.contains("previous verdict")
+        assert (std.sys.Fs.read_text("out/c") ?? "") == "kept"
+        for line in past.ran { assert !line.contains("ls-tree") }
+    } }
+}
+
+test "a Windows comparison takes the next free folder and keeps the others" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.MemFs,std.sys.SystemStdio } { provide { CompareActors(ComparePlay {}) } {
+        std.sys.Fs.make_dir_all("out/c/0") ?? { assert false; return }
+        std.sys.Fs.write_atomic("out/c/0/keep","kept") ?? { assert false; return }
+        std.sys.Fs.make_dir_all("out/c/1") ?? { assert false; return }
+        assert versus(["HEAD"]) == 0
+        assert (std.sys.Fs.read_text("out/c/0/keep") ?? "") == "kept"
+        assert !(std.sys.Fs.exists("out/c/2") ?? true)
+        for line in compare_ran() { if line.contains("out/c/") { assert line.contains("out/c/2/") } }
+    } }
+}

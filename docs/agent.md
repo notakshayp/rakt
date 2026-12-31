@@ -10,6 +10,18 @@ Build the project you trust first. The command and argument array below use abso
 {"mcpServers":{"rakt":{"command":"/path/to/rakt/rakt","args":["mcp","--project","/path/to/rakt"]}}}
 ```
 
+On Windows use the full path of `rakt.exe` and double each backslash.
+
+```json
+{"mcpServers":{"rakt":{"command":"C:\\src\\rakt\\rakt.exe","args":["mcp","--project","C:\\src\\rakt"]}}}
+```
+
+The commands in this guide are for a POSIX shell. In PowerShell, write `.\rakt.exe` for `./rakt`. PowerShell has no `<` input redirection. Use `cmd` to pass a file to the executable.
+
+```powershell
+cmd /c '.\rakt.exe session --json < fixtures\investigate.jsonl'
+```
+
 The compiled scenes live in the executable. The server checks the project marker and snapshots two optional [timing reports](#query-a-recording-over-mcp). No project scripts are loaded. Each process owns one isolated simulation. IDs are process-local. EOF ends it. No sockets, accounts, model, external writes or capture permissions are required. Start a fresh server for a different build. Developer inspection and temporary mask and connection edits are available to the launching client. Never expose this development server to untrusted callers.
 
 Use [MCP over stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio). UTF-8, one JSON-RPC message per line, at most 65,536 bytes, nesting capped at 32. Only tools are advertised. For 2026-07-28 pass protocolVersion, clientInfo and clientCapabilities in params._meta under io.modelcontextprotocol/ on every request. Start with server/discover. For [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) send initialize, wait for the answer, send notifications/initialized and call tools/list. No subscriptions, background jobs or unsolicited chat delivery. The QA package is an independent native client for the legacy flow. Modern discovery is unit tested. Inspector and third-party host configuration remain unverified.
@@ -205,13 +217,13 @@ For a focused still, send the same pixel to `photo_capture`, for example `{"pixe
 
 ## Watch the MCP session
 
-Pass `--visible` after the project path to open the same host’s native window. Issue session_start, then hold and step. Use frame_capture for the game-only PNG at the reported tick. MCP returns an image block and a metadata object. The JSON session returns png_base64. The window adds an ownership strip. T takes human control, clears held actions and pauses. P resumes, N steps once and T returns control. Other writers receive human_control. Re-read project_describe after a handoff.
+Pass `--visible` after the project path to open the same host’s native window on macOS or Windows. The `rakt.headless` build has no window. Issue session_start, then hold and step. Use frame_capture for the game-only PNG at the reported tick. MCP returns an image block and a metadata object. The JSON session returns png_base64. The window adds an ownership strip. T takes human control, clears held actions and pauses. P resumes, N steps once and T returns control. Other writers receive human_control. Re-read project_describe after a handoff.
 
-Only the launching client can address a host. No attach socket, persistence or cross-process reconnect is implemented. The protocol is a bounded tools-only subset, without deferred jobs, MCP resources or subscriptions. Keep stdout draining while the window is open. The local inspector has no reach into arbitrary user files.
+Only the launching client can address a host. No attach socket, persistence or cross-process reconnect is implemented. The protocol is a bounded tools-only subset, without deferred jobs, MCP resources or subscriptions. Keep stdout draining while the window is open. On Windows, the host finishes the pending reply before checking for the end of input. [Windows](windows.md#let-an-agent-play-in-a-window) has a complete PowerShell example and the limits there. The local inspector has no reach into arbitrary user files.
 
 ## Replay and ask about a frame
 
-Use `./rakt watch fixtures/ember.rkt` to verify a tape and open it paused. Press Space or P to play, Left or Right to move one tick, T then P to fly your own branch and R to return to the beginning of the recording. The source stays unchanged. C in the development window writes the current prefix and game-only image to out/live.rkt and out/live.png. A prefix at tick zero is empty.
+On macOS or Windows, use `./rakt watch fixtures/ember.rkt` to verify a tape and open it paused. Press Space or P to play, Left or Right to move one tick, T then P to fly your own branch and R to return to the beginning of the recording. The source stays unchanged. C in the development window writes the current prefix and game-only image to out/live.rkt and out/live.png. At tick zero the prefix is empty, so Windows leaves the last capture intact. If you watch out/live.rkt itself on Windows, the new pair goes to a folder such as out/watch-0.
 
 B pauses and opens a note. Return pins it, Escape cancels it. A blank note becomes a bookmark. Use up to 48 ASCII letters, digits, spaces or `?!.,/-`. A visible MCP session hands controls to the human on B. Read `feedback_read` and reply with `chat_post` using the latest revision. The agent may reply while the human owns movement. T explicitly gives control back. Only the most recent note is displayed. Replies use the frame current when posted.
 

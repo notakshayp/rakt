@@ -24,6 +24,36 @@ priv fn read(path: str, limit: u64) -> str needs { std.sys.Fs } {
     if ok { buf.to_str() ?? "" } else { "" }
 }
 
+/// A minute of Lookout can exceed 1 MiB. Even at 512 bytes per frame,
+/// 3,600 frames and the recording header fit in 2 MiB. Other inputs keep
+/// their own limits.
+priv const RECORDING_BYTES:u64 = 2097152
+priv fn read_recording(path:str) -> Option<rakt.host.Tape> needs { std.sys.Fs } {
+    let tape = std.json.decode<rakt.host.Tape>(read(path,RECORDING_BYTES)) ?? return .None
+    .Some(move tape)
+}
+
+test "a complete Lookout recording reopens after passing one MiB" {
+    let w = rakt.host.fresh("bell",7)
+    let tape = rakt.host.record(w)
+    rakt.host.step(mut w,mut tape,.{left:true},45)
+    rakt.host.step(mut w,mut tape,.{up:true},40)
+    rakt.host.step(mut w,mut tape,.{},3515)
+    let data = std.json.encode(tape)
+    assert data.len() > 1048576
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("live.rkt",data)?
+        let saved = read_recording("live.rkt") ?? rakt.host.record(w)
+        assert saved.frames.len() == 3600
+        assert rakt.host.verify(saved).contains("verified_ticks")
+        // Trailing whitespace leaves valid JSON. Only the size should refuse it.
+        let padded = data.clone()
+        while padded.len() <= RECORDING_BYTES { padded.push("                                                                ") }
+        std.sys.Fs.write_atomic("too-big.rkt",padded)?
+        assert read_recording("too-big.rkt") is .None
+    }
+}
+
 /// A locally built CLI can check its own checkout. Keep the exception at
 /// the root and specific to the target executable.
 priv fn local_cli(path:str) -> bool {
@@ -66,43 +96,124 @@ priv fn game_shader(scene:str, args:Vec<str>) -> str needs { std.sys.Fs } {
     } else { "" }
 }
 
+// Each system's calls stay behind a plain number in the function that makes
+// them: 1 is macOS and 2 is Windows. The build drops the other branch only then.
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let args = std.os.args()
+    if std.os.target_os() == 1u8 { provide { rakt.mac.Cocoa } { return mac_main(args) } }
+    if std.os.target_os() == 2u8 {
+        provide { std.Unsafe } { provide { d3d12.Real } { provide { d3d12.RealPipes,dxcook.Real } {
+            provide { winhost.Win32,waveout.Winmm,waveout.System,d3d12.NoRemoval,rakt.win.Stdin } { return windows_main(args) }
+        } } }
+    }
+    cli(args,"")
+}
+
+priv fn mac_main(args:Vec<str>) -> u8 needs { rakt.mac.Cocoa, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let command = args.get(0) ?? "help"
     let arg = args.get(1) ?? ""
     if command == "doctor" {
-        provide { rakt.mac.Cocoa } { return doctor(rakt.mac.device_status()) }
+        return doctor(rakt.mac.device_status())
     }
     if command == "metal" {
         let program = read("platform/probe.metal",4096)
-        provide { rakt.mac.Cocoa } {
-            return emit(rakt.mac.check_gpu(program))
-        }
+        return emit(rakt.mac.check_gpu(program))
     }
     if command == "watch" {
         let path = if arg.is_empty() { "fixtures/ember.rkt" } else { arg.clone() }
-        let tape = std.json.decode<rakt.host.Tape>(read(path,1048576)) ?? return invalid("Missing or malformed recording $path")
+        let tape = read_recording(path) ?? return invalid("Missing or malformed recording $path")
         let check = rakt.host.verify(tape)
         if !check.contains("verified_ticks") { return emit(check) }
-        provide { rakt.mac.Cocoa } { return rakt.mac.launch(tape.scene,false,args.contains("--smoke"),tape,true,game_shader(tape.scene,args)) }
+        return rakt.mac.launch(tape.scene,false,args.contains("--smoke"),tape,true,game_shader(tape.scene,args))
     }
     if command == "play" {
         if arg == "signal" || args.len() == 1 {
             if args.len() > 2 { return invalid("Last Light needs Metal. Use play signal without flags.") }
             let shader = read("games/signal/signal.metal",65536)
-            let reason = provide { rakt.mac.Cocoa } { rakt.signal.run(shader,"",false,false) }
+            let reason = rakt.signal.run(shader,"",false,false)
             if reason.is_empty() { return 0 }
             return emit("{\"ok\":false,\"error\":${std.json.encode(reason)},\"next\":\"rakt play bell --cpu\"}")
         }
         let name = if arg == "--cpu" || arg == "--smoke" { "ember" } else { arg.clone() }
         if !rakt.host.valid_scene(name) { return invalid("Expected signal, ember, gate, broken, bell or silent") }
-        provide { rakt.mac.Cocoa } { return rakt.mac.launch(name,false,args.contains("--smoke"),rakt.host.record(.{}),true,game_shader(name,args)) }
+        return rakt.mac.launch(name,false,args.contains("--smoke"),rakt.host.record(.{}),true,game_shader(name,args))
     }
     if command == "mcp" && args.len() == 4 && args[3] == "--visible" {
         if !project(args) { return invalid_project() }
-        provide { rakt.mac.Cocoa } { return rakt.mac.launch_with_traces("gate",true,false,rakt.host.record(.{}),true,"",recordings(args[2])) }
+        return rakt.mac.launch_with_traces("gate",true,false,rakt.host.record(.{}),true,"",recordings(args[2]))
     }
-    cli(args,true)
+    cli(args,MAC_COMMANDS)
+}
+
+priv const MAC_COMMANDS:str = r#""metal --json","play [signal]","play NAME [--cpu]","watch [FILE] [--cpu]","mcp --project ROOT --visible","#
+
+/// What `capabilities` adds on Windows. Only what works is named.
+priv fn windows_commands(games:bool,visible:bool) -> str {
+    let all = r#""d3d12 --json","play [signal]","#
+    if games { all.push(r#""play NAME [--cpu]","watch [FILE] [--cpu]","#) }
+    if visible { all.push(r#""mcp --project ROOT --visible","#) }
+    all
+}
+
+test "Windows offers its own probe and only the windows that exist" {
+    let now = windows_commands(false,false)
+    assert now == r#""d3d12 --json","play [signal]","#
+    let all = windows_commands(true,true)
+    assert all.contains("play NAME") && all.contains("watch [FILE]") && all.contains("--visible") && !all.contains("metal")
+}
+
+/// The flags that the CPU games take. `--cpu` is what Windows does anyway.
+priv fn windows_flags(args:Vec<str>,from:u64) -> bool {
+    for i in from..args.len() { if args[i] != "--cpu" && args[i] != "--smoke" { return false } }
+    true
+}
+
+priv fn windows_main(args:Vec<str>) -> u8 needs { d3d12.Direct, d3d12.Pipes, d3d12.RecoveryTest, dxcook.Compiler, winhost.Win32, waveout.Wave, rakt.win.Stdin, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let command = args.get(0) ?? "help"
+    let arg = args.get(1) ?? ""
+    if command == "doctor" {
+        return doctor(rakt.win.device_status())
+    }
+    if command == "metal" { return invalid("Metal needs a Mac. Use d3d12 --json") }
+    if command == "d3d12" {
+        if args.len() > 2 || (args.len() == 2 && arg != "--json") { return invalid("Expected d3d12 --json") }
+        return emit(rakt.win.check_gpu())
+    }
+    if command == "play" && (arg == "signal" || args.len() == 1) {
+        if args.len() > 2 { return invalid("Last Light takes no flags here. Use play signal") }
+        let source = read("games/signal/signal.hlsl",65536)
+        match rakt.signal.play_checkout(source) {
+            .Ok(text) => { return emit(text) }
+            .Err(why) => { return emit("{\"ok\":false,\"error\":${std.json.encode(why)},\"next\":\"rakt d3d12 --json\"}") }
+        }
+    }
+    if command == "play" {
+        let flag = arg.starts_with("--")
+        let name = if flag { "ember" } else { arg.clone() }
+        if !rakt.host.valid_scene(name) || !windows_flags(args,if flag { 1 } else { 2 }) { return invalid("Expected signal, ember, gate, broken, bell or silent") }
+        if !rakt.win.GAMES { return invalid("Only play signal has a window on Windows") }
+        return rakt.win.launch_game(name,args.contains("--smoke"),rakt.host.record(.{}),true,"")
+    }
+    if command == "watch" {
+        if !rakt.win.GAMES { return invalid("watch has no window on Windows yet. Use replay FILE --verify") }
+        let flag = arg.is_empty() || arg.starts_with("--")
+        let path = if flag { "fixtures/ember.rkt" } else { arg.clone() }
+        if !windows_flags(args,if flag { 1 } else { 2 }) { return invalid("Expected watch [FILE] [--cpu]") }
+        let tape = read_recording(path) ?? return invalid("Missing or malformed recording $path")
+        let check = rakt.host.verify(tape)
+        if !check.contains("verified_ticks") { return emit(check) }
+        return rakt.win.launch_game(tape.scene,args.contains("--smoke"),tape,true,path)
+    }
+    if command == "mcp" && args.len() == 4 && args[3] == "--visible" {
+        if !project(args) { return invalid_project() }
+        if !rakt.win.VISIBLE {
+            std.sys.Stdio.eprintln("mcp --visible has no window on Windows yet. Use mcp --project ROOT")
+            return 2
+        }
+        return rakt.win.launch_server(recordings(args[2]))
+    }
+    cli(args,windows_commands(rakt.win.GAMES,rakt.win.VISIBLE))
 }
 
 priv fn recordings(root:str) -> rakt.host.Recordings needs { std.sys.Fs } {
@@ -125,7 +236,7 @@ priv fn invalid_project() -> u8 needs { std.sys.Stdio } {
 /// Portable entry. Nothing in this call graph opens a window.
 pub fn headless() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess } {
-        cli(std.os.args(),false)
+        cli(std.os.args(),"")
     }
 }
 
@@ -209,7 +320,8 @@ priv fn run_scenario(name:str,spec:rakt.host.Scenario,write_tape:bool,worker:Opt
     if worker is .Some(_) { emit("\n$report") } else { emit(report) }
 }
 
-priv fn cli(args: Vec<str>, native: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+/// `windowed` names the commands of this build that open a window or a device.
+priv fn cli(args: Vec<str>, windowed: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let command = args.get(0) ?? "help"
     let arg = args.get(1) ?? ""
     if command == "demo" { return emit(rakt.host.demo(arg)) }
@@ -247,7 +359,7 @@ priv fn cli(args: Vec<str>, native: bool) -> u8 needs { std.sys.Fs, std.sys.Stdi
         return emit(result)
     }
     if command == "audio" {
-        let tape = std.json.decode<rakt.host.Tape>(read(arg,1048576)) ?? return invalid("Missing or malformed recording $arg")
+        let tape = read_recording(arg) ?? return invalid("Missing or malformed recording $arg")
         let report = rakt.host.verify(tape)
         if !report.contains("verified_ticks") { return emit(report) }
         let mix = rakt.host.soundtrack(tape)
@@ -256,7 +368,7 @@ priv fn cli(args: Vec<str>, native: bool) -> u8 needs { std.sys.Fs, std.sys.Stdi
         return emit("{\"ok\":true,\"rate\":24000,\"samples\":${mix.samples.len()},\"path\":\"out/${tape.scene}.wav\"}")
     }
     if command == "photo" {
-        let t = std.json.decode<rakt.host.Tape>(read(arg,1048576)) ?? return invalid("Invalid tape")
+        let t = read_recording(arg) ?? return invalid("Invalid tape")
         let tick = std.num.parse_u64(args.get(2) ?? "") ?? return invalid("Expected tick")
         let x = std.num.parse_u64(args.get(3) ?? "") ?? return invalid("Expected x pixel")
         let y = std.num.parse_u64(args.get(4) ?? "") ?? return invalid("Expected y pixel")
@@ -278,7 +390,7 @@ priv fn cli(args: Vec<str>, native: bool) -> u8 needs { std.sys.Fs, std.sys.Stdi
         return emit("{\"ok\":true,\"renderer\":\"cpu\",\"tick\":$tick,\"path\":\"$path\"}")
     }
     if command == "capture" {
-        let t = std.json.decode<rakt.host.Tape>(read(arg,1048576)) ?? return invalid("Invalid tape")
+        let t = read_recording(arg) ?? return invalid("Invalid tape")
         let tick = std.num.parse_u64(args.get(2) ?? "") ?? return invalid("Expected tick")
         let hd = args.contains("--hd")
         let layer = if (args.get(3) ?? "") == "--pass" { args.get(4) ?? "" } else { "" }
@@ -293,7 +405,6 @@ priv fn cli(args: Vec<str>, native: bool) -> u8 needs { std.sys.Fs, std.sys.Stdi
         return emit(r#"{"ok":true,"policy":"Blood"}"#)
     }
     if command == "capabilities" || command == "help" || command == "--help" {
-        let windowed = if native { r#""metal --json","play [signal]","play NAME [--cpu]","watch [FILE] [--cpu]","mcp --project ROOT --visible","# } else { "" }
         return emit("{\"schema\":1,\"commands\":[$windowed\"demo bounce|contacts\",\"audio FILE\",\"trace FILE [FRAME]\",\"profile FILE [QUERY]\",\"timeline FILE\",\"pace FILE HZ MAX_MISSES [WINDOW_FRAMES]\",\"photo FILE TICK X Y [--hd|--pinhole]\",\"capture FILE TICK [--film] [--hd] | [--pass ids|depth|albedo|normals|shadow]\",\"doctor\",\"scenario run NAME\",\"scenario run gate --crash-store DIR\",\"scenario run broken --crash-store DIR\",\"replay FILE --verify\",\"crash-window demo|replay FILE\",\"crash-window checkpoint FILE DIR\",\"crash-window recover DIR\",\"mcp --project ROOT\",\"session --json\",\"policy\"],\"tools\":${rakt.host.catalogue()}}")
     }
     if command == "mcp" || command == "session" {
@@ -341,40 +452,64 @@ priv fn cli(args: Vec<str>, native: bool) -> u8 needs { std.sys.Fs, std.sys.Stdi
         return run_scenario(name,spec,args.contains("--record"),.None)
     }
     if command == "replay" && args.contains("--verify") {
-        let tape = std.json.decode<rakt.host.Tape>(read(arg,1048576)) ?? return invalid("Missing or malformed recording $arg")
+        let tape = read_recording(arg) ?? return invalid("Missing or malformed recording $arg")
         return emit(rakt.host.verify(tape))
     }
     invalid("Unknown command")
 }
 
+// The packaged games. Windows keeps their files beside the executable, a Mac in
+// the bundle. They cannot reach a tool, a compiler or the commands above.
+
 /// No tool or project command dispatcher is reachable from this entry.
-pub fn arcade() -> u8 needs { rakt.mac.Cocoa, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
-    provide { rakt.mac.Cocoa, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
-        rakt.mac.launch("ember",false,false,rakt.host.record(.{}),false,"")
+pub fn arcade() -> u8 needs { rakt.mac.Cocoa, winhost.Win32, waveout.Winmm, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
+        if std.os.target_os() == 2u8 {
+            provide { waveout.System } { return rakt.win.launch_game("ember",false,rakt.host.record(.{}),false,"") }
+        }
+        if std.os.target_os() == 1u8 { provide { rakt.mac.Cocoa } { return rakt.mac.launch("ember",false,false,rakt.host.record(.{}),false,"") } }
+        2
     }
 }
 
-pub fn lookout_game() -> u8 needs { rakt.mac.Cocoa, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
-    provide { rakt.mac.Cocoa, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
+pub fn lookout_game() -> u8 needs { rakt.mac.Cocoa, winhost.Win32, waveout.Winmm, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
+        if std.os.target_os() == 2u8 {
+            provide { waveout.System } { return rakt.win.launch_game("bell",false,rakt.host.record(.{}),false,"") }
+        }
         let .Some(bytes) = std.os.argv0_bytes() else { return 2 }
         let dir = std.path.parent(bytes.to_str() ?? return 2) ?? return 2
-        rakt.mac.launch("bell",false,false,rakt.host.record(.{}),false,read("$dir/../Resources/ridge.metal",65536))
+        if std.os.target_os() == 1u8 { provide { rakt.mac.Cocoa } { return rakt.mac.launch("bell",false,false,rakt.host.record(.{}),false,read("$dir/../Resources/ridge.metal",65536)) } }
+        2
     }
 }
 
 /// The offline viewer reads a single replay packaged next to its executable.
-pub fn viewer() -> u8 needs { rakt.mac.Cocoa, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
-    provide { rakt.mac.Cocoa, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
+pub fn viewer() -> u8 needs { rakt.mac.Cocoa, winhost.Win32, waveout.Winmm, rakt.signal.Module, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
+        if std.os.target_os() == 2u8 {
+            let .Ok(base) = rakt.signal.directory() else { return 2 }
+            let tape = read_recording(std.path.join(base,"demo.rkt")) ?? return 2
+            if !rakt.host.verify(tape).contains("verified_ticks") { return 1 }
+            provide { waveout.System } { return rakt.win.launch_game(tape.scene,false,tape,false,"") }
+        }
         let .Some(bytes) = std.os.argv0_bytes() else { return 2 }
         let exe = bytes.to_str() ?? return 2
         let dir = std.path.parent(exe) ?? return 2
-        let tape = std.json.decode<rakt.host.Tape>(read("$dir/../Resources/demo.rkt",1048576)) ?? return 2
+        let tape = read_recording("$dir/../Resources/demo.rkt") ?? return 2
         if !rakt.host.verify(tape).contains("verified_ticks") { return 1 }
-        rakt.mac.launch(tape.scene,false,false,tape,false,read("$dir/../Resources/ridge.metal",65536))
+        if std.os.target_os() == 1u8 { provide { rakt.mac.Cocoa } { return rakt.mac.launch(tape.scene,false,false,tape,false,read("$dir/../Resources/ridge.metal",65536)) } }
+        2
     }
 }
 
 /// Packaged Last Light uses its own resources independently of the working directory.
-pub fn signal_game() -> u8 needs { rakt.mac.Cocoa,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
-    provide { rakt.mac.Cocoa,std.sys.SystemEnv,std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemStdio } { rakt.signal.bundle() }
+/// On Windows that player is the package in games/signal/windows: only a package's
+/// own `main` may open Direct3D, and this package's is `rakt.main`.
+pub fn signal_game() -> u8 needs { rakt.mac.Cocoa, std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    provide { std.sys.SystemEnv,std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemStdio } {
+        if std.os.target_os() == 1u8 { provide { rakt.mac.Cocoa } { return rakt.signal.bundle() } }
+        std.sys.Stdio.eprintln("rakt.signal_game is the Mac app. On Windows use rakt play signal in a checkout, or the LastLight player")
+        2
+    }
 }

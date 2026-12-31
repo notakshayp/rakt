@@ -1,0 +1,361 @@
+namespace rakt.win
+
+/// A sound device made of numbers. Time only passes when a test says so.
+priv const SPEAKER:u64 = 4096
+priv struct Speaker {
+    clock:u64 = 1000, memory:Vec<u8> = [], heard:Vec<i32> = [], queue:Vec<u64> = [], left:u64 = 0,
+    opens:u64 = 0, closes:u64 = 0, takes:u64 = 0, gives:u64 = 0, events:i64 = 0, dry:u64 = 0,
+    absent:bool = false, broken:bool = false,
+    // So many writes find no memory, and how many did.
+    refuse:u64 = 0, refused:u64 = 0
+}
+priv fn spot(s:Speaker,at:u64) -> u64 { std.bytes.load_u32_le(s.memory.view_of(),at-SPEAKER).to_u64() }
+priv fn flags(mut s:Speaker,header:u64,v:u8) { s.memory[header+24-SPEAKER] = v }
+priv fn over(mut s:Speaker) { let h = s.queue[0]; flags(mut s,h,3); s.queue = s.queue.slice(1,s.queue.len()); s.left = if s.queue.is_empty() { 0 } else { spot(s,s.queue[0]+8)/4 } }
+/// 24 frames for each millisecond.
+priv fn pass_time(m:view std.sync.Mutex<Speaker>,ms:u64) { m.with { mut s =>
+    s.clock += ms
+    let n = ms*24
+    while n > 0 && !s.queue.is_empty() { let k = std.num.min<u64>(n,s.left); s.left -= k; n -= k; if s.left == 0 { over(mut s) } }
+    if n > 0 { s.dry += 1 }
+} }
+priv layer OnSpeaker(m:view std.sync.Mutex<Speaker>): waveout.Wave {
+    fn here() -> bool { true }
+    fn count() -> u32 { 1 }
+    fn open(mut handle:u64,_device:u32,_format:u64,_event:u64) -> u32 { let ok = m.with { mut s => if s.absent { false } else { s.opens += 1; true } }; if ok { handle = 5; 0 } else { 2 } }
+    fn close(_handle:u64) -> u32 { m.with { mut s => s.closes += 1; 0 } }
+    fn prepare(_handle:u64,header:u64) -> u32 { m.with { mut s => flags(mut s,header,2); 0 } }
+    fn unprepare(_handle:u64,header:u64) -> u32 { m.with { mut s => flags(mut s,header,1); 0 } }
+    fn write(_handle:u64,header:u64) -> u32 { m.with { mut s =>
+        if s.broken { return 6 }
+        if s.refuse > 0 { s.refuse -= 1; s.refused += 1; return 7 }
+        let data = spot(s,header)
+        let frames = spot(s,header+8)/4
+        for i in 0..frames*2 { let v = std.bytes.load_u16_le(s.memory.view_of(),data-SPEAKER+i*2).to_i32(); s.heard.push(if v > 32767 { v-65536 } else { v }) }
+        if s.queue.is_empty() { s.left = frames }
+        s.queue.push(header)
+        flags(mut s,header,18)
+        0
+    } }
+    fn reset(_handle:u64) -> u32 { m.with { mut s => while !s.queue.is_empty() { over(mut s) }; 0 } }
+    fn position(_handle:u64,_at:u64) -> u32 { 1 }
+    fn event() -> u64 { m.with { mut s => s.events += 1; 7 } }
+    fn drop_event(_event:u64) { m.with { mut s => s.events -= 1 } }
+    fn wait(_event:u64,ms:u32) -> u32 { pass_time(m,ms.to_u64()); 258 }
+    fn now() -> u64 { m.with { mut s => s.clock } }
+    fn take(bytes:u64) -> u64 { m.with { mut s => s.takes += 1; s.memory = Vec.filled<u8>(bytes,0); SPEAKER } }
+    fn give(_at:u64) { m.with { mut s => s.gives += 1 } }
+    fn put(at:u64,data:[u8]) { m.with { mut s => for i in 0..data.len() { s.memory[at-SPEAKER+i] = data[i] } } }
+    fn peek(at:u64) -> u32 { m.with { mut s => spot(s,at).to_u32() } }
+}
+priv fn size(v:i32) -> i32 { if v < 0 { -v } else { v } }
+priv fn one(chime:Option<u64>) -> Sound { .{ticks:1,chime:chime} }
+/// A pass every `ms`.
+priv fn passes(mut m:Mixer,box:view std.sync.Mutex<Speaker>,count:u64,ms:u64,running:bool) needs { waveout.Wave } { for _ in 0..count { feed(mut m,running); pass_time(box,ms) } }
+priv fn loudest(v:Vec<i32>,from:u64,to:u64) -> i32 { let n = 0i32; for i in from..std.num.min<u64>(to,v.len()) { n = std.num.max<i32>(n,size(v[i])) }; n }
+/// The biggest jump between two frames of one side. A click is a big one.
+priv fn jump(v:Vec<i32>) -> i32 { let n = 0i32; let i = 2u64; while i < v.len() { n = std.num.max<i32>(n,size(v[i]-v[i-2])); i += 2 }; n }
+priv fn taken(box:view std.sync.Mutex<Speaker>) -> Vec<i32> { box.with { mut s => s.heard.clone() } }
+/// The device was closed, and its memory and event were given back.
+priv fn returned(s:Speaker) -> bool { s.opens == s.closes && s.takes == s.gives && s.events == 0 && s.queue.is_empty() }
+
+test "a chime is the offline one on both sides, and silence sends nothing" {
+    let box = std.sync.Mutex.new(Speaker {})
+    provide { OnSpeaker(box) } {
+        let .Some(m) = mixer(false) else { assert false; return }
+        passes(mut m,box,5,16,true)
+        assert taken(box).is_empty()
+        hear(mut m,one(.Some(2)))
+        passes(mut m,box,60,16,true)
+        let heard = taken(box)
+        let mix = rakt.audio.silence(30)
+        rakt.audio.strike(mut mix,0,2)
+        assert heard.len() >= 24000 && heard.len() < 24000+960
+        for i in 0..mix.samples.len() {
+            assert size(heard[i*2]-mix.samples[i]) <= 1 && heard[i*2] == heard[i*2+1]
+        }
+        assert box.with { mut s => s.dry > 0 }
+        let c = hush(move m,0)
+        assert quiet_end(c)
+    }
+    assert returned(box.into_inner())
+}
+
+test "a slow game keeps enough sound waiting" {
+    assert depth(0) == 2 && depth(16) == 3 && depth(66) == 8 && depth(5000) == 15
+    for ms in [8u64,16,28,66,130] {
+        let box = std.sync.Mutex.new(Speaker {})
+        provide { OnSpeaker(box) } {
+            let .Some(m) = mixer(false) else { assert false; return }
+            passes(mut m,box,10,ms,true)
+            let before = box.with { mut s => s.dry }
+            hear(mut m,.{ticks:1,ring:.Some(0),bell:true})
+            passes(mut m,box,2000/ms,ms,true)
+            assert box.with { mut s => s.dry } == before
+            let c = hush(move m,0)
+            assert quiet_end(c)
+        }
+        assert returned(box.into_inner())
+    }
+}
+
+test "many sounds at once stay inside the range" {
+    let box = std.sync.Mutex.new(Speaker {})
+    provide { OnSpeaker(box) } {
+        let .Some(m) = mixer(false) else { assert false; return }
+        for v in 0u64..6 { hear(mut m,one(.Some(v))) }
+        hear(mut m,.{ticks:1,step:true,gate:true,ring:.Some(0),bell:true})
+        assert m.playing.len() == 9
+        // The same one twice counts once.
+        hear(mut m,one(.Some(3)))
+        assert m.playing.len() == 9
+        passes(mut m,box,30,16,true)
+        assert loudest(taken(box),0,20000) == 32767
+        let _ = hush(move m,0)
+    }
+    assert returned(box.into_inner())
+}
+
+test "the bell follows the walk without a step in its loudness" {
+    let box = std.sync.Mutex.new(Speaker {})
+    provide { OnSpeaker(box) } {
+        let .Some(m) = mixer(false) else { assert false; return }
+        hear(mut m,.{ticks:1,ring:.Some(0),bell:true,gain:1.0})
+        assert m.gain == 1.0
+        let _ = blend(mut m,true)
+        hear(mut m,.{ticks:1,bell:true,gain:0.25})
+        let at = m.playing[0].at
+        let v = blend(mut m,true)
+        let whole = m.bank[BELL][at].to_f64()
+        let last = m.bank[BELL][at+BLOCK-1].to_f64()
+        assert std.f64.abs(v[0].to_f64()-whole*(1.0-0.75/480.0)) < 0.0001
+        assert std.f64.abs(v[BLOCK*2-2].to_f64()-last*0.25) < 0.0001 && m.gain == 0.25
+        // No stroke any more: it fades and is gone.
+        hear(mut m,.{ticks:1})
+        let _ = blend(mut m,true)
+        assert m.playing.is_empty()
+        let _ = hush(move m,0)
+    }
+    assert returned(box.into_inner())
+}
+
+test "a pause holds the bell, resuming goes on, and neither clicks" {
+    let box = std.sync.Mutex.new(Speaker {})
+    provide { OnSpeaker(box) } {
+        let .Some(m) = mixer(false) else { assert false; return }
+        hear(mut m,.{ticks:1,ring:.Some(0),bell:true})
+        passes(mut m,box,30,16,true)
+        let usual = jump(taken(box))
+        passes(mut m,box,5,100,false)
+        let at = m.playing[0].at
+        let count = taken(box).len()
+        assert m.open == 0.0
+        passes(mut m,box,5,100,false)
+        assert m.playing[0].at == at && taken(box).len() == count
+        // Steps move the bell along without a sound.
+        hear(mut m,.{ticks:3,bell:true})
+        assert m.playing[0].at == at+1200 && taken(box).len() == count
+        passes(mut m,box,30,16,true)
+        assert m.playing[0].at > at+1200 && loudest(taken(box),count,count+20000) > 500
+        assert jump(taken(box)) <= usual+usual/4
+        let _ = hush(move m,0)
+    }
+    assert returned(box.into_inner())
+}
+
+test "rewinding in silence cannot bring back the latch from a discarded step" {
+    let box = std.sync.Mutex.new(Speaker {})
+    provide { OnSpeaker(box) } {
+        let .Some(m) = mixer(false) else { assert false; return }
+        let _ = blend(mut m,false)
+        assert m.open == 0.0
+        hear(mut m,.{ticks:1,gate:true})
+        assert m.playing.len() == 1 && m.playing[0].voice == LATCH
+        hear(mut m,.{cut:true})
+        let resumed = blend(mut m,true)
+        for sample in resumed { assert sample == 0.0 }
+        assert m.playing.is_empty()
+        // A stroke in the restored scene still starts at the requested tick.
+        let _ = blend(mut m,false)
+        hear(mut m,.{ticks:1,gate:true})
+        hear(mut m,.{cut:true,ring:.Some(3),bell:true})
+        assert m.playing.len() == 1 && m.playing[0].voice == BELL && m.playing[0].at == 3*TICK_FRAMES
+        let _ = hush(move m,0)
+    }
+    assert returned(box.into_inner())
+}
+
+test "a restart fades what sounds and a new sound starts beside it" {
+    let box = std.sync.Mutex.new(Speaker {})
+    provide { OnSpeaker(box) } {
+        let .Some(m) = mixer(false) else { assert false; return }
+        hear(mut m,.{ticks:1,ring:.Some(0),bell:true})
+        passes(mut m,box,10,16,true)
+        hear(mut m,.{cut:true})
+        hear(mut m,.{ticks:1,ring:.Some(0),bell:true})
+        assert m.playing.len() == 2
+        let _ = blend(mut m,true)
+        assert m.playing.len() == 1 && m.playing[0].at == BLOCK
+        // Back into the tail of a stroke, and not past its end.
+        hear(mut m,.{cut:true,ring:.Some(39),bell:true})
+        assert m.playing[1].at == 15600 && m.playing[1].level == 0.0
+        hear(mut m,.{cut:true,ring:.Some(217),bell:true})
+        assert m.playing.len() == 2
+        let _ = hush(move m,0)
+    }
+    assert returned(box.into_inner())
+}
+
+test "a muted game sends silence and hands everything back" {
+    let box = std.sync.Mutex.new(Speaker {})
+    provide { OnSpeaker(box) } {
+        let .Some(m) = mixer(true) else { assert false; return }
+        hear(mut m,one(.Some(0)))
+        passes(mut m,box,30,16,true)
+        assert taken(box).len() > 10000 && loudest(taken(box),0,100000) == 0
+        let c = hush(move m,500)
+        assert quiet_end(c) && c.sent == c.done
+    }
+    assert returned(box.into_inner())
+}
+
+test "without a device the game is silent, and an old sound does not come late" {
+    let box = std.sync.Mutex.new(Speaker {absent:true})
+    provide { OnSpeaker(box) } {
+        let .Some(m) = mixer(false) else { assert false; return }
+        hear(mut m,one(.Some(0)))
+        passes(mut m,box,60,16,true)
+        assert m.playing.is_empty() && taken(box).is_empty()
+        box.with { mut s => s.absent = false }
+        passes(mut m,box,300,16,true)
+        assert taken(box).is_empty() && box.with { mut s => s.opens == 1 }
+        hear(mut m,one(.Some(0)))
+        passes(mut m,box,3,16,true)
+        assert !taken(box).is_empty()
+        assert quiet_end(hush(move m,0))
+        let .Some(none) = mixer(false) else { assert false; return }
+        box.with { mut s => s.absent = true }
+        passes(mut none,box,3,16,true)
+        assert quiet_end(hush(move none,0))
+    }
+    assert returned(box.into_inner())
+}
+
+test "a lost device is told at the end and does not stop the game" {
+    let box = std.sync.Mutex.new(Speaker {broken:true})
+    provide { OnSpeaker(box) } {
+        let .Some(m) = mixer(false) else { assert false; return }
+        hear(mut m,one(.Some(0)))
+        passes(mut m,box,3,16,true)
+        let c = hush(move m,0)
+        assert c.losses > 0 && !quiet_end(c)
+    }
+    assert returned(box.into_inner())
+}
+
+test "a played bell passes from the desk to the device" {
+    let box = std.sync.Mutex.new(Speaker {})
+    provide { OnSpeaker(box) } {
+        let .Some(m) = mixer(false) else { assert false; return }
+        let d = desk("bell",false,false,.{scene:"gate",seed:7},false,.{})
+        d.advance(1)
+        let _ = d.hear(.Key {code:'W',down:true,again:false})
+        for t in 1u64..76 {
+            if t == 75 { let _ = d.hear(.Key {code:' ',down:true,again:false}) }
+            d.advance(1+t*16666667)
+            hear(mut m,d.listen())
+            feed(mut m,d.sounding())
+            pass_time(box,16)
+        }
+        assert m.playing.len() > 0 && m.playing[m.playing.len()-1].voice == BELL
+        assert loudest(taken(box),0,1000000) > 500
+        let _ = hush(move m,0)
+    }
+    assert returned(box.into_inner())
+}
+
+priv fn refuse(box:view std.sync.Mutex<Speaker>,writes:u64) { box.with { mut s => s.refuse = writes } }
+/// A bell over 60 passes. At some of them Windows starts to refuse writes.
+priv fn rung(refusals:Vec<(u64,u64)>) -> Vec<i32> {
+    let box = std.sync.Mutex.new(Speaker {})
+    let total = 0u64
+    let clean = false
+    provide { OnSpeaker(box) } {
+        match mixer(false) {
+            .None => {}
+            .Some(m) => {
+                hear(mut m,.{ticks:1,chime:.Some(1),ring:.Some(0),bell:true})
+                for i in 0u64..60 {
+                    for (at,n) in refusals { if at == i { refuse(box,n); total += n } }
+                    passes(mut m,box,1,16,true)
+                }
+                clean = quiet_end(hush(move m,0))
+            }
+        }
+    }
+    let s = box.into_inner()
+    assert clean && returned(s) && s.refused == total && s.refuse == 0
+    s.heard
+}
+
+test "what Windows refuses for a moment is offered again, without a gap or a repeat" {
+    let whole = rung([])
+    // The first block, one in the middle, and the most that a device survives.
+    let cases:Vec<Vec<(u64,u64)>> = [[(0,1)],[(9,1)],[(20,7)],[(0,2),(5,1),(12,3),(30,7)]]
+    for refusals in cases {
+        let heard = rung(refusals)
+        assert heard.len() > 30000
+        for i in 0..std.num.min<u64>(heard.len(),whole.len()) { assert heard[i] == whole[i] }
+    }
+}
+
+test "a refusal moves no sound, and a pause or a restart after it still fades" {
+    for cut in [false,true] {
+        let box = std.sync.Mutex.new(Speaker {})
+        provide { OnSpeaker(box) } {
+            let .Some(m) = mixer(false) else { assert false; return }
+            hear(mut m,.{ticks:1,ring:.Some(0),bell:true})
+            passes(mut m,box,30,16,true)
+            let usual = jump(taken(box))
+            let count = taken(box).len()
+            let at = m.playing[0].at
+            assert at*2 == count
+            if cut { hear(mut m,.{cut:true}) }
+            refuse(box,2)
+            passes(mut m,box,2,16,cut)
+            assert m.playing.len() == 1 && m.playing[0].at == at && m.playing[0].level == 1.0 && m.open == 1.0 && taken(box).len() == count
+            passes(mut m,box,5,100,cut)
+            let heard = taken(box)
+            assert heard.len() > count && heard[heard.len()-1] == 0 && jump(heard) <= usual+usual/4
+            assert m.playing.is_empty() == cut
+            assert quiet_end(hush(move m,0))
+        }
+        assert returned(box.into_inner())
+    }
+}
+
+test "refusals that do not end lose the device, and the bell comes back where it would be" {
+    let box = std.sync.Mutex.new(Speaker {})
+    provide { OnSpeaker(box) } {
+        let .Some(m) = mixer(false) else { assert false; return }
+        hear(mut m,.{ticks:1,ring:.Some(0),bell:true})
+        passes(mut m,box,30,16,true)
+        let count = taken(box).len()
+        let at = m.playing[0].at
+        refuse(box,8)
+        passes(mut m,box,8,16,true)
+        assert m.playing[0].at == at && taken(box).len() == count && box.with { mut s => s.opens == 1 && s.refuse == 0 }
+        // Nothing old waits for the next device.
+        let quiet = 0u64
+        while taken(box).len() == count && quiet < 100 { passes(mut m,box,1,16,true); quiet += 1 }
+        let heard = taken(box)
+        let blocks = (heard.len()-count)/960
+        assert quiet < 100 && box.with { mut s => s.opens == 2 && s.closes == 1 }
+        assert m.playing[0].at == at+quiet*384-384+blocks*BLOCK
+        let from = m.playing[0].at-BLOCK
+        for i in 0..BLOCK { assert size(heard[heard.len()-960+i*2]-(m.bank[BELL][from+i].to_f64()*32767.0).to_i32()) <= 1 }
+        let c = hush(move m,0)
+        assert c.losses == 1 && !c.kept && !quiet_end(c)
+    }
+    assert returned(box.into_inner())
+}

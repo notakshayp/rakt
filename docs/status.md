@@ -122,7 +122,7 @@ cmp out/gate-40.png docs/evidence/gate-40.png
 
 The separate client launches both transports, initializes, lists the tools and compares 19 Gate and 41 Ember replies. Gate opens on tick 30. Ember wins on tick 138 in a 145-tick recording. Negative control `./rakt scenario run broken --record --json` must exit 1 at tick 40 with the gate closed. Run `./rakt capture out/broken.rkt 40` and open [the local comparison](evidence/compare.html). Altering tick 9 is covered by a unit test. Blood lint has style advice about copy sizes, capability declarations and flags.
 
-For live PNG verification on macOS use the commands below. The window exits at EOF. The final response contains a game image. jq and base64 are optional verification tools.
+For live PNG verification on macOS use the commands below. [Windows](windows.md#let-an-agent-play-in-a-window) has the PowerShell version. The window exits at EOF. The final response contains a game image. jq and base64 are optional verification tools.
 
 ```sh
 ./rakt mcp --project . --visible < fixtures/visible.jsonl > out/replies
@@ -157,7 +157,7 @@ codesign --verify --strict out/Lookout.app
 open out/Lookout.app
 ```
 
-This local build uses ad-hoc signing. No distribution signature or notarization. Run `open out/Watch.app` for offline playback. All three bundles omit developer capture writes. The development CLI is separate. An attachable observer and durable frame references remain open. [Limitations and tests](platforms.md) · [Roadmap](../ROADMAP.md)
+On Windows the same three entries [build as unsigned executables](windows.md#build-the-cpu-games-as-programs). The local Mac build uses ad-hoc signing and has no distribution signature or notarization. Run `open out/Watch.app` for offline playback. All three bundles omit developer capture writes. The development CLI is separate. An attachable observer and durable frame references remain open. [Limitations and tests](platforms.md) · [Roadmap](../ROADMAP.md)
 
 ## Last Light and sustained Metal runs
 
@@ -166,3 +166,30 @@ The [paired capture](last-light.md) completed 192 frames per lighting mode at 12
 ## Standalone scene rendering · 2026-12-24
 
 On Apple Silicon with Blood 0.0.19 the [resident chunk probe](visibility.md#resident-chunks) at [2328dff](https://github.com/notakshayp/rakt/commit/2328dff5bc614482fa684b9d802fe34484c113f3) matched 40 full-draw references. The [Prism lake](metal-consumer.md#render-a-scene-with-shadows-and-a-reflection) adds an engine-managed resolve. Its [desktop run](evidence/prism-lake.json) matched nine selected and full image pairs, moved a reflected gem without a shadow contribution, presented three frames and restored the capture after resizing. Run `blood run rakt.bench` for portable selection and budget checks. Use `blood run rakt.bench -- --metal` on a Mac desktop for the graphical checks. The targeted scene run leaves sustained pacing and queued submission unmeasured.
+
+## Windows desktop commands · 2026-12-30
+
+Windows 11 x64 with a Radeon RX 9060 XT and Blood 0.0.19. A development build of `rakt.main` passed 22 command checks. The [shared benchmark](benchmarks.md#windows-desktop) adds desktop checks to the portable suite.
+
+| Check | Outcome |
+| --- | --- |
+| `policy`, `doctor --json`, `d3d12 --json` | Exit 0. Three triangles read back on hardware with no device reference left |
+| `replay --verify` for Ember, The Fourth Bell and Gate | Every tick matched |
+| `capture` of Gate at tick 40, Ember at 65 and 145 | Equal to the [stored](evidence/gate-40.png) [reference](evidence/ember-65.png) [pictures](evidence/ember-145.png) byte for byte |
+| `play` with `--smoke` for `gate`, `ember`, `broken`, `bell` and `silent` | 60 pictures each, both window sizes, exit 0. Ember waited on its title at tick 0 |
+| `watch` with `--smoke` for the same three recordings | 60 pictures each, exit 0, recordings unchanged |
+| Five wrong requests | Exit 2 with a reason |
+
+Repeat one of each in PowerShell from the root of a checkout, after the [Windows setup](windows.md#what-you-need).
+
+```powershell
+blood build -o rakt.exe
+.\rakt.exe policy
+.\rakt.exe d3d12 --json
+.\rakt.exe replay fixtures/gate.rkt --verify
+.\rakt.exe capture fixtures/gate.rkt 40
+.\rakt.exe play gate --smoke
+.\rakt.exe watch fixtures/gate.rkt --smoke
+```
+
+The smoke runs are muted and send no keys. They measure no frame rate and compare no pixels on the screen. The debug layer was not installed. The [host record](platforms.md#windows-x64--2026-12-30) lists what these checks leave out.

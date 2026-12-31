@@ -10,7 +10,7 @@
 | Check main or a release | Open the [**Nightly** workflow](#when-each-suite-runs) and read the Linux and macOS job summaries. Each one lists passes, failures and skips. Check the packaging step separately. |
 | Check a commit locally | Run `blood run rakt.bench` from the repository root. This is the same portable suite as the nightly run. |
 | Compare visuals, GPU cost or pacing | Run `blood run rakt.bench -- --metal` in an Apple Silicon Mac desktop session. It includes the portable suite. |
-| Check the [Windows release](windows.md) | Run `blood run rakt.bench -- --windows` on an x64 Windows desktop. This includes the portable suite, Last Light, Win32, audio and Direct3D 12. |
+| Check the [Windows release](windows.md) | Run `blood run rakt.bench -- --windows` on an x64 Windows desktop. This includes the portable suite, the root command and its windows, Last Light, Win32, audio and Direct3D 12. |
 | Repeat Depot startup | Run `blood run rakt.bench -- --depot` on an Apple Silicon desktop for [20 alternating launches](bundles.md#repeating-the-depot-startup-trial) and the release checks alone. The repeated Mac measurements are pending. |
 | Inspect a single item | Open the [JSON report](evidence/benchmarks.json) and find its name in `checks`. Follow the guides below for individual debugging commands. |
 
@@ -27,10 +27,15 @@ blood run rakt.bench -- --windows
 Get-Content out\benchmarks\report.md
 ```
 
-Run one desktop benchmark at a time. Keep the desktop unlocked and the test window visible. The runner builds the [release](../bench/windows_release.blood) from the exported commit and keeps the Windows files in the printed run folder under `windows`. Use these [checks](../bench/windows.blood) to distinguish a failed build from an unavailable device.
+Run one desktop benchmark at a time. Keep the desktop unlocked and the test window visible. The runner builds the [release](../bench/windows_release.blood) from the exported commit and keeps the Windows files in the printed run folder under `windows`. Use the checks of the [root command](../bench/windows_root.blood) and of the [release](../bench/windows.blood) to distinguish a failed build from an unavailable device.
 
 | Check | What to look for |
 | --- | --- |
+| Windows headless | Build `rakt.headless` separately and run `policy`. This check runs on Windows even without `--windows`. **Build and policy** uses `rakt.main` on Windows. |
+| Rakt doctor, Rakt D3D12 probe | Run `doctor --json` and `d3d12 --json`. Require every field, three triangles read back exactly, no device reference left and the kind of adapter that doctor named. A software adapter is named as such. A computer without any adapter skips the probe, and only if doctor found none as well. |
+| Rakt refusals | Send nine invalid requests covering commands, game names, options, missing or damaged recordings and visible MCP without a project. Each must give its own exit code and reason and nothing else. |
+| Rakt play, one row each for ember, gate, broken, bell and silent, and Rakt watch | Run `play NAME --smoke` and `watch fixtures/ember.rkt --smoke`. Require exit 0, exactly 60 presented pictures, both window sizes and a game clock in range. Ember has to wait on its title at tick 0. A window or sound device that is not given back fails the row. |
+| Rakt visible MCP | Play Gate through open pipes, one request at a time, first without a window and then with `--visible`. Require a visible, restored window belonging to the child with its live caption after a successful presentation, seven matching JSON-RPC replies to the [fixed requests](../fixtures/visible.jsonl), the expected revisions and ticks, and the exact 320 × 180 [recorded picture](evidence/gate-40.png) at tick 40. The program must wait for more requests with its input open and exit 0 within five seconds after it closes. |
 | Windows packages | Check and test the staged SDK, platform packages, game and cooker. |
 | Last Light release, replay and Headland CPU reference | Unpack and verify the seven files, refuse damaged shaders, compare the six checkpoints of the 480-tick route byte for byte and check scene selection and clipping without a GPU. |
 | Win32 input and resize, Windows PCM | Exercise window events and resizing, drain a muted stereo stream and check cleanup. A missing audio device and untested physical controller input appear as skips. |
@@ -38,6 +43,19 @@ Run one desktop benchmark at a time. Keep the desktop unlocked and the test wind
 | Last Light window and device loss | Resize and restore the window and verify that removing the device and rebuilding resources preserves the simulation. |
 | Last Light demo | Let the unpacked player finish the muted rescue. Require 480 ticks, rescue at tick 390, 480 draws, 480 presentations and a clean shutdown. Closing early fails this check. |
 | Last Light D3D12 capture, pictures and timing | Check six [reference images](windows.md#check-the-rescue), report per-frame timing and memory, and inspect the measured percentiles and misses. |
+
+The MCP check gives each session 60 seconds and each reply ten seconds from the start of its request. A partial line does not restart the clock. The runner rejects output already waiting before the next request. After the last reply it checks that the process and its response pipe stay open for 200 ms. It then closes the input and reads both streams through EOF. Each reply, all trailing output and all diagnostics have separate 1 MiB limits. The operating system and the process library can buffer additional data between reads.
+
+The root rows use the `rakt.exe` from **Build and policy** and are skipped without it. They run before the release, so a broken release does not hide them. To repeat one, build the [root command](windows.md#the-root-command) and run it with the same arguments.
+
+```powershell
+.\rakt.exe doctor --json
+.\rakt.exe d3d12 --json
+.\rakt.exe play gate --smoke
+.\rakt.exe watch fixtures\ember.rkt --smoke
+```
+
+A smoke run ends by itself after a line such as `Presented 60 frames, tick 49, focus true` on standard error. It exits 4 with a reason if the window missed a size, refused a picture, closed early or was not given back. The tick depends on speed. These rows measure no frame rate, compare no pixels on the screen and play silence. The MCP row compares the picture in the reply. It uses pipes only. Input redirected from a file, and a person who takes over with **T**, need a separate check. On other systems or without `--windows`, the 24 desktop checks appear as skips.
 
 ### Reproduce a compiler process failure
 
@@ -107,7 +125,7 @@ GitHub runs only a few macOS jobs at a time for the whole repository. A full Mac
 
 Each passing run on main publishes a pre-release named `nightly-<date>-<commit>`. Each `v` tag publishes its own. Both carry the Mac apps, the Linux command line with the Buoy sample, the SDK and checksums. If a release for the tag already exists, the workflow adds only missing files and leaves its text alone. The Mac apps have a local signature and are not notarized.
 
-Pull requests don't run the full suite in CI. Authors run `blood run rakt.bench` and `blood run rakt.compare -- HEAD^1` on the committed revision and post the results. Before a release, push its commit to a `release/` branch and tag it only after both platforms pass. To run the full suite on any other branch, start **Nightly** by hand from the Actions page.
+Pull requests don't run the full suite in CI. Authors run `blood run rakt.bench` and `blood run rakt.compare -- HEAD^1` on the committed revision, on Linux, macOS or Windows, and post the results. Before a release, push its commit to a `release/` branch and tag it only after both platforms pass. To run the full suite on any other branch, start **Nightly** by hand from the Actions page.
 
 ### Verify a version tag
 
