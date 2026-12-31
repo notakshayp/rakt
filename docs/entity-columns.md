@@ -54,6 +54,28 @@ e82626544196ca777b07a55c63be157bd631bd187c99764d9b305d4336c538ca
 
 For a negative control, add one to the light written to the engine trace at tick 14, row index 2048, after the value checks. This changes the digest to `a141de1e…5a8` while all 13.2 million row comparisons still pass. The standalone verifier reports `ok: false` and exits 1. The [benchmark test](../bench/columns.blood) also rejects this digest, a non-hex string of the correct length and a one-digit error.
 
+### Check a dense hierarchy
+
+The **Dense entity hierarchy** row uses the same step, light rule, 4 ms motion p95 target, measurement window and memory ceiling. Here all 100,000 objects form one 17-level binary tree. There are 99,999 parent links. Children have lower IDs than parents. Each local frame maps a displacement $(x,y,z)$ to $(z,2x,y/2)$. The rotation and unequal scales cancel after three levels.
+
+From the exported package above, run
+
+```sh
+./snow-check dense-reference
+BLOOD_THREADS=1 ./snow-check dense-verify
+for n in 1 2 4 8; do
+  BLOOD_THREADS=$n ./snow-check dense
+done
+```
+
+The [independent reference](../examples/consumer/snowcheck/dense.blood) starts at the root and adds each transformed local position at the requested tick. The verifier walks from each leaf or branch to the root once to derive its initial position and velocity. It checks every row of every tick, including the motion and field stamps. Both calculations are exact for these binary fractions. The digest of the 132 ordered frames is
+
+```text
+c8e20a90c67dce7d56de0cbcb1dea27384103d1c729e07e33ec2ebba0e2f206a
+```
+
+After timing, turn the root, move it to cell 700 and restore both values. The leaf at the other end must follow the known permutation and return to its original position. The game checks both cell queries against the existing light column, 200,000 changes across the two edits, and zero heap allocations and managed copies during each edit. The optional pose buffer is included in the 64 MiB limit.
+
 ### Release result
 
 The target machine is a MacBook Air. These measurements are from an isolated Linux x86-64 run on AMD EPYC 9V45, with 16 GiB of memory, five visible logical CPUs and a quota of four. Blood 0.0.19 built the exported consumer at `42f0e7a`. Run each pool size separately using the commands above.
@@ -100,6 +122,23 @@ Importing a world copies the current tick and poses. Past events stay with the o
 6. Use `motion_job` and `field_job` with [the crew planner](frame-crew.md). Resource 0 is the layout and 1 is current motion. A field job reads both and writes its own column. Declare additional dependencies if a rule reads other data. The example checks that motion precedes light, then runs each system across disjoint blocks of 2,048 rows. The engine resolves parent links in precomputed order after the workers finish.
 7. Use `select_field` with `since` from `field_revision` for component changes. This clock is independent of `row_tick`. For a save or peer copy, take `table_snapshot` and `field_snapshot(t,c)` at the same boundary. A field from another level, epoch or set of handles returns `.None`. Rebuild a detached table and use `restore_field` on each field. It checks the table tick, level, epoch, count, every handle, every stamp and the component validator. Publish the restored game after all its parts pass.
 
+### Change a pose or cell at runtime
+
+For repeated edits, keep a [pose buffer](../engine/entity_poses.blood) with the table. It holds three axes per entity and costs 7,200,000 bytes for 100,000 rows. Games that only integrate velocities can omit it.
+
+```blood
+let scratch = rakt.entities.pose_buffer(t)
+let root = rakt.entities.row_at(t,0) ?? return false
+let edit = rakt.entities.PoseEdit {handle:root.key.handle,local:root.local,cell:.Some(700)}
+edit.local.rotation = .{x:0.5,y:0.5,z:0.5,w:0.5}
+edit.local.scale = .{x:2.0,y:0.5,z:1.0}
+if !rakt.entities.pose_rows(mut t,[edit],mut scratch) { return false }
+```
+
+Supply a nonempty batch in strictly increasing handle ID order. Omitting the cell preserves the previous assignment. The operation takes one tick, preserves velocities and component bindings, and updates descendants in parent order. It stamps an inherited change even if only the axes changed. Repeating identical edits advances the tick without emitting new events. An invalid local pose, world frame, handle, cell, order or buffer size leaves the table unchanged. Reuse the same buffer after a rejection.
+
+Give this operation its own tick. Declare `pose_job()` when planning it against readers of the layout or motion. The serial edit visits the rows and links, and sorts the cell index only when an assignment changes. The 4 ms target covers the motion update. The turn and regroup checks run separately.
+
 ### Copy a field with its table
 
 Version 2 of the typed field packet includes the table tick at capture.
@@ -116,13 +155,13 @@ that keep alternative histories must also pair the saves by history.
 
 ### Read motion changes
 
-`Row.changed` records the latest tick that changed the local position, world position or local velocity. On that tick, `row_event` returns a `place` event for the handle. Look up `row_at` to read the current velocity.
+`Row.changed` records the latest tick that changed a local pose, world frame, cell or local velocity. On that tick, `row_event` returns a `place` event for the handle. Look up `row_at` to read the current velocity.
 
 For example, steering a moving parent to zero velocity leaves its position fixed and produces one `place` event. Its stationary children have no change. A rejected step preserves the tick and event. Repeating the stop on the next valid tick advances the clock and clears the event. A `since` query from before the first stop still finds the parent. Save each tick's events in the game if you need a history.
 
 ## Limits
 
-- The hot path updates translation, velocity and typed fields. Structural changes, orientation, scale and [cell](../engine/cells.blood) assignments require a new table. There is no automatic cell crossing or streaming here. The old JSON loader keeps its existing limits.
+- Adding, removing or reparenting entities requires a new table. [Cell](../engine/cells.blood) assignments are explicit. Moving a parent does not reassign its children to a different cell. The old JSON loader keeps its existing limits.
 - Position and velocity components and transformed axes are bounded by 1 billion in magnitude. Axes must retain at least 10⁻¹² metres of length. The game owns its field validation, resource numbers and save schema. Rules must be deterministic and free of side effects. An update is atomic per system.
 - Snapshots are complete data copies. Use the game's size and schema checks when decoding them. They do not change save slot limits or implement packet transport, deltas or prediction.
 - No MacBook Air or physical graphics card was used. The timed route measures simulation. The film adds per-tick wind commands, smoke, ripples, depth testing and PNG writing. It gives no evidence of live frame rate.
