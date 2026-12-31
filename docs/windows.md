@@ -309,6 +309,12 @@ If you invoke `cook.exe` directly, use a new destination and wait for exit code 
 
 They are members of the [Windows workspace](../examples/winrelease/workspace.blood), not of the shared consumer workspace. The first four are also members of the [root workspace](../workspace.blood). `rakt.windows` stages all of them beside the SDK.
 
+### Mouse clicks in menus
+
+When Windows takes mouse capture away, `winhost.pump` releases held buttons so a drag can end. For a menu that acts on release, check `winhost.mouse_cancelled(w, 1)` after each pump. If true, cancel the pending left click and ignore left button events from that pump. A release can arrive while the window still has focus and the pointer is still over **Quit**.
+
+The flag covers the whole pump and clears at the start of the next one. Buttons 1 through 5 use the same numbers as `Event.Button`. A normal button up followed by the end of capture leaves the flag clear for that button.
+
 ## Check it
 
 Commit first. The suite tests the committed `HEAD`, not your edits.
