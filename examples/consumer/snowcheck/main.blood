@@ -21,10 +21,7 @@ priv fn snow(n:u64) -> rakt.entities.TableSnapshot {
     let rows:Vec<rakt.entities.Row> = Vec.with_capacity(n)
     for i in 0..n {
         let k = i*7
-        let near = i%6 == 0
-        let at = if near { rakt.spatial.v(26.0*unit(k)-16.0,25.0*unit(k+1)-4.0,0.75+14.0*unit(k+2)) }
-                 else { rakt.spatial.v(94.0*unit(k)-52.0,54.0*unit(k+1)-13.0,3.0+72.0*unit(k+2)) }
-        let v = rakt.spatial.v(0.25+unit(k+3),-0.625-unit(k+4),0.25*unit(k+5)-0.125)
+        let (at,v) = trajectory(i)
         let q = rakt.entities.Row {key:.{handle:.{id:BASE+i+1,epoch:7,serial:i+1},cell:i/1000,components:if i%8 == 0 { 3 } else { 1 }},
                                    local:.{at:at},velocity:v}
         if i%53 == 51 {
@@ -102,8 +99,8 @@ priv fn mark(mut b:std.bytes.Bytes,p:rakt.spatial.Point) {
 /// Reconstruct the ordered bytes using only the starting rows and tick number.
 /// The velocities and 1/32 s step are binary fractions. This route stays small
 /// enough for initial + velocity * elapsed to be exact at every sampled tick.
-priv fn reference_trace() -> str {
-    let start = snow(COUNT)
+priv fn reference_trace(dense:bool) -> str {
+    let start = if dense { dense_snow(COUNT) } else { snow(COUNT) }
     let digest = std.hash.Blake3.new()
     let bytes = std.bytes.Bytes.with_capacity(COUNT*64)
     for k in 0..WARM+SAMPLES {
@@ -115,7 +112,7 @@ priv fn reference_trace() -> str {
             let p = start.rows[i].local.at
             let v = start.rows[i].velocity
             let local = rakt.spatial.v(p.x+elapsed*v.x,p.y+elapsed*v.y,p.z+elapsed*v.z)
-            let world = if (i+1)%53 == 0 {
+            let world = if dense { drift_at(i,tick) } else if (i+1)%53 == 0 {
                 rakt.spatial.v(previous.x+local.x*2.0,previous.y-local.y,previous.z-local.z/2.0)
             } else { local }
             previous = local
@@ -138,6 +135,7 @@ priv struct Report {
     ok:bool = false
     rows:u64 = COUNT
     children:u64
+    dense:bool
     warm:u64 = WARM
     measured:u64 = SAMPLES
     width:u64
@@ -160,8 +158,8 @@ priv struct Report {
     state:str = ""
 }
 
-/// This route has one known child transform. Recompute it from first
-/// principles and keep advancing the reference independently of the engine.
+/// Advance expected local positions independently. For the dense tree,
+/// compare each world position directly to its original trajectory.
 priv fn inspect(t:rakt.entities.Table,c:rakt.entities.Column<Flake>,mut rows:[rakt.entities.Row],tick:u64,
                 mut trace:std.bytes.Bytes,mut hits:Vec<rakt.entities.Handle>,mut report:Report) -> bool {
     if rakt.entities.row_tick(t) != tick || rakt.entities.field_revision(c) != tick ||
@@ -174,11 +172,20 @@ priv fn inspect(t:rakt.entities.Table,c:rakt.entities.Column<Flake>,mut rows:[ra
         rows[i].local.at.z += v.z/32.0
         let local = rows[i].local.at
         let expected = local
-        if i%53 == 52 {
+        if report.dense { expected = drift_at(i,tick) }
+        else if i%53 == 52 {
             let parent = rows[i-1].local.at
             expected = rakt.spatial.v(parent.x+2.0*local.x,parent.y-local.y,parent.z-0.5*local.z)
         }
         let actual = rakt.entities.row_at(t,i) ?? return false
+        if tick == 1 {
+            let slot = COUNT-i
+            let parent = if report.dense {
+                if slot == 1 { 0u64 } else { BASE+COUNT-slot/2+1 }
+            } else if i%53 == 52 { BASE+i } else { 0u64 }
+            if actual.key.parent != parent { return false }
+            if parent != 0 { report.children += 1 }
+        }
         let place = rakt.entities.position_at(t,i) ?? return false
         let field = rakt.entities.field_at(c,i) ?? return false
         let phase = (i+tick)%64
@@ -187,7 +194,7 @@ priv fn inspect(t:rakt.entities.Table,c:rakt.entities.Column<Flake>,mut rows:[ra
            !equal(actual.local.at,local) || !equal(actual.velocity,v) || !equal(place,expected) ||
            field.changed != tick || field.value.phase != phase || field.value.light != light ||
            field.value.radius_um != 1000+hash(i*7+6)%5400 { return false }
-        if tick == WARM+1 && i == COUNT/53*53-1 {
+        if tick == WARM+1 && i == (if report.dense { 0 } else { COUNT/53*53-1 }) {
             let wrong = expected
             wrong.z += 0.125
             if !equal(place,wrong) { report.control += 1 }
@@ -201,9 +208,9 @@ priv fn inspect(t:rakt.entities.Table,c:rakt.entities.Column<Flake>,mut rows:[ra
     true
 }
 
-priv fn route(timed:bool) -> Option<Report> needs { std.sys.Clock,std.sys.Fs,std.tasks.Tasks } {
-    let report = Report {timed:timed,children:COUNT/53,width:std.tasks.Tasks.width(),legacy:original_levels() ?? return .None}
-    let input = snow(COUNT)
+priv fn route(timed:bool,dense:bool) -> Option<Report> needs { std.sys.Clock,std.sys.Fs,std.tasks.Tasks } {
+    let report = Report {timed:timed,dense:dense,children:0,width:std.tasks.Tasks.width(),legacy:original_levels() ?? return .None}
+    let input = if dense { dense_snow(COUNT) } else { snow(COUNT) }
     let .Ok(t) = rakt.entities.table(input) else { return .None }
     let c = flakes(t) ?? return .None
     report.table_bytes = rakt.entities.table_bytes(t)
@@ -249,7 +256,7 @@ priv fn route(timed:bool) -> Option<Report> needs { std.sys.Clock,std.sys.Fs,std
     report.combined_p95_ns = both[p95]
     report.state = std.enc.hex_32(digest.finish())
     report.peak_rss_bytes = std.perf.peak_rss_bytes() ?? 0
-    report.ok = report.control == 1 && report.legacy == 7 && report.checked == COUNT*(WARM+SAMPLES) &&
+    report.ok = report.children == (if dense { COUNT-1 } else { COUNT/53 }) && report.control == 1 && report.legacy == 7 && report.checked == COUNT*(WARM+SAMPLES) &&
         report.table_bytes+report.field_bytes <= 64*1024*1024 &&
         report.allocations == 0 && report.copies == 0 && report.worker_allocations == 0 && report.worker_copies == 0
     .Some(move report)
@@ -261,15 +268,17 @@ priv fn entry() -> u8 needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks,std.sys.S
         std.sys.Stdio.write_out("${std.tasks.Tasks.width()}\n") ?? return 3
         return 0
     }
-    if args.len() == 1 && args[0] == "reference" {
-        std.sys.Stdio.write_out("${reference_trace()}\n") ?? return 3
+    if args.len() == 1 && (args[0] == "reference" || args[0] == "dense-reference") {
+        std.sys.Stdio.write_out("${reference_trace(args[0] == "dense-reference")}\n") ?? return 3
         return 0
     }
     if args.len() == 1 && (args[0] == "still" || args[0] == "film") { return if capture(args[0] == "film") is .Some(true) { 0 } else { 1 } }
-    if args.len() > 1 || args.len() == 1 && args[0] != "verify" { return 2 }
-    let report = route(args.is_empty()) ?? { std.sys.Stdio.eprintln("snow: reference mismatch or invalid setup"); return 1 }
+    if args.len() == 1 && args[0] == "dense-film" { return if dense_film() is .Some(true) { 0 } else { 1 } }
+    let dense = args.len() == 1 && (args[0] == "dense" || args[0] == "dense-verify")
+    if args.len() > 1 || args.len() == 1 && !dense && args[0] != "verify" { return 2 }
+    let report = route(args.is_empty() || args[0] == "dense",dense) ?? { std.sys.Stdio.eprintln("snow: reference mismatch or invalid setup"); return 1 }
     // In the timed suite the driver runs the reference once for all widths.
-    if !report.timed && report.state != reference_trace() {
+    if !report.timed && report.state != reference_trace(dense) {
         std.sys.Stdio.eprintln("snow: trace differs from the closed-form reference")
         report.ok = false
     }

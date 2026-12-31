@@ -5,6 +5,7 @@ namespace rakt.entities
 /// next load, including when the game chooses to stream a cell in or out.
 pub const MAX_ROWS:u64 = 262144
 priv const BLOCK:u64 = 2048
+priv const PARENT_NONE:u32 = 4294967295
 priv const ZERO:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}
 priv const ONE:rakt.spatial.Point = .{x:1.0,y:1.0,z:1.0}
 
@@ -82,6 +83,9 @@ pub struct Table {
     by_cell:Vec<(u64,u64)>
     /// Parent then child row indices in topological order. Roots omitted.
     edges:Vec<(u64,u64)>
+    /// Only dense hierarchies need a reverse lookup on the hot path.
+    /// The ordered edge list is still the authority for publication.
+    parents:Vec<u32> = []
 }
 
 pub fn row_count(t:Table) -> u64 { t.keys.len() }
@@ -92,7 +96,7 @@ pub fn table_bytes(t:Table) -> u64 {
     t.keys.cap()*std.mem.size_of<Member>()+t.shapes.cap()*std.mem.size_of<Shape>()+
     t.axes.cap()*std.mem.size_of<Basis>()+(t.rates.cap()+t.proposed.cap())*std.mem.size_of<rakt.spatial.Point>()+
     (t.live.cap()+t.draft.cap())*std.mem.size_of<Site>()+
-    (t.by_parent.cap()+t.by_cell.cap()+t.edges.cap())*std.mem.size_of<(u64,u64)>()
+    (t.by_parent.cap()+t.by_cell.cap()+t.edges.cap())*std.mem.size_of<(u64,u64)>()+t.parents.cap()*std.mem.size_of<u32>()
 }
 
 priv fn member_index(keys:[Member],id:u64) -> Option<u64> {
@@ -206,6 +210,9 @@ priv fn topology(mut t:Table) -> str {
         if p == 0 { queue.push(i) }
         else if member_index(t.keys.view_of(),p) is .None { return "parent" }
     }
+    let links = n-queue.len()
+    t.edges = Vec.with_capacity(links)
+    if links >= BLOCK && links*3 >= n { t.parents = Vec.filled<u32>(n,PARENT_NONE) }
     let next = 0u64
     while next < queue.len() {
         let i = queue[next]
@@ -221,6 +228,7 @@ priv fn topology(mut t:Table) -> str {
             t.axes[child] = c
             t.live[child].world = p
             t.edges.push((i,child))
+            if !t.parents.is_empty() { t.parents[child] = i.to_u32() }
             queue.push(child)
         }
     }
@@ -344,7 +352,7 @@ pub struct Work {
 /// Use these declarations with rakt.crew.plan before a run.
 pub fn motion_job() -> rakt.crew.Job { .{reads:[0],writes:[1]} }
 
-priv fn stage_motion(keys:[Member],old:[Site],rates:[rakt.spatial.Point],mut draft:[Site],
+priv fn stage_motion(keys:[Member],old:[Site],rates:[rakt.spatial.Point],axes:[Basis],parents:[u32],mut draft:[Site],
                      f:Filter,tick:u64,dt:f64) -> Option<Work> needs { std.tasks.Tasks } {
     let all = f.required == 0 && f.excluded == 0 && f.since is .None && f.parent is .None && f.cell is .None
     let valid = std.sync.Atomic.new(true)
@@ -358,12 +366,21 @@ priv fn stage_motion(keys:[Member],old:[Site],rates:[rakt.spatial.Point],mut dra
         for j in 0..part.len() {
             let i = block*BLOCK+j
             let q = old[i]
-            if !all && !selected(keys[i],q.changed,f) { part[j] = q; continue }
-            let p = rakt.motion.plus(q.local,rakt.motion.scale(rates[i],dt))
-            if !bounded(p) { valid.store(false,.Relaxed); break }
-            let moved = p.x != q.local.x || p.y != q.local.y || p.z != q.local.z
-            part[j] = .{local:p,world:p,changed:if moved { tick } else { q.changed }}
-            count += 1
+            let p = q.local
+            let changed = q.changed
+            if all || selected(keys[i],q.changed,f) {
+                p = rakt.motion.plus(q.local,rakt.motion.scale(rates[i],dt))
+                if !bounded(p) { valid.store(false,.Relaxed); break }
+                if p.x != q.local.x || p.y != q.local.y || p.z != q.local.z { changed = tick }
+                count += 1
+            }
+            // Axes are immutable for the lifetime of a table. Transform
+            // the local vector here, even for a filtered child whose
+            // parent might have moved. Only the origin depends on order.
+            let offset = if !parents.is_empty() && parents[i] != PARENT_NONE {
+                offset_axis(axes[parents[i].to_u64()],p)
+            } else { p }
+            part[j] = .{local:p,world:offset,changed:changed}
         }
         let _ = total.fetch_add(count,.Relaxed)
         let _ = heaps.fetch_add(std.perf.heap_allocs()-heap,.Relaxed)
@@ -378,13 +395,17 @@ priv fn stage_motion(keys:[Member],old:[Site],rates:[rakt.spatial.Point],mut dra
 pub fn advance_rows(mut t:Table,f:Filter,seconds:f64) -> Option<Work> needs { std.tasks.Tasks } {
     if !valid_filter(f,t.tick) || t.tick == std.u64.MAX || !(seconds > 0.0 && seconds <= 1.0) { return .None }
     let next = t.tick+1
-    let done = stage_motion(t.keys.view_of(),t.live.view_of(),t.rates.view_of(),mut t.draft.view_of_mut(),f,next,seconds) ?? return .None
+    let done = stage_motion(t.keys.view_of(),t.live.view_of(),t.rates.view_of(),
+        t.axes.view_of(),t.parents.view_of(),mut t.draft.view_of_mut(),f,next,seconds) ?? return .None
     for edge in t.edges {
         let i = edge.1
-        let p = rakt.motion.plus(t.draft[edge.0].world,offset_axis(t.axes[edge.0],t.draft[i].local))
+        let offset = if t.parents.is_empty() { offset_axis(t.axes[edge.0],t.draft[i].local) } else { t.draft[i].world }
+        let p = rakt.motion.plus(t.draft[edge.0].world,offset)
         if !bounded(p) { return .None }
-        let before = t.live[i].world
-        if p.x != before.x || p.y != before.y || p.z != before.z { t.draft[i].changed = next }
+        if t.draft[i].changed != next {
+            let before = t.live[i].world
+            if p.x != before.x || p.y != before.y || p.z != before.z { t.draft[i].changed = next }
+        }
         t.draft[i].world = p
     }
     std.mem.swap(mut t.live,mut t.draft)

@@ -4,7 +4,12 @@ namespace rakt.checks
 /// Check that independent path first, then require every pool to match it.
 priv const SNOW_STATE:str = "e82626544196ca777b07a55c63be157bd631bd187c99764d9b305d4336c538ca"
 
-priv fn column_run(v:std.json.Value,available:u64) -> bool {
+priv const DENSE_STATE:str = "856be5da85773cd548246425d63110938810aa3d8cef2597839de6a07ac77a18"
+priv const DENSE_CHECK:str = "Dense entity hierarchy"
+
+priv fn column_run(v:std.json.Value,available:u64) -> bool { hierarchy_run(v,available,false) }
+
+priv fn hierarchy_run(v:std.json.Value,available:u64,dense:bool) -> bool {
     for key in ["allocations","worker_allocations","copies","worker_copies"] {
         if obj(v,key).as_u64() != .Some(0) { return false }
     }
@@ -19,14 +24,17 @@ priv fn column_run(v:std.json.Value,available:u64) -> bool {
     let row = std.mem.size_of<rakt.entities.Member>()+std.mem.size_of<rakt.motion.Q>()+10*point+2*std.mem.size_of<u64>()+2*index
     // The live and pending snow samples each have three u64 values and a stamp.
     let light = std.mem.size_of<rakt.entities.Handle>()+8*std.mem.size_of<u64>()
-    if table < 100000*row+1886*index || field < 100000*light || table > limit || field > limit-table { return false }
+    let children = if dense { 99999u64 } else { 1886u64 }
+    let parent_bytes = if dense { 100000*std.mem.size_of<u32>() } else { 0u64 }
+    if table < 100000*row+children*index+parent_bytes || field < 100000*light ||
+       table > limit || field > limit-table || obj(v,"dense").as_bool() != .Some(dense) { return false }
     yes(v,"ok") && yes(v,"timed") && available > 0 && num(v,"width") == available &&
-        num(v,"rows") == 100000 && num(v,"children") == 1886 && num(v,"warm") == 12 &&
+        num(v,"rows") == 100000 && num(v,"children") == children && num(v,"warm") == 12 &&
         num(v,"measured") == 120 && num(v,"checked") == 13200000 && num(v,"control") == 1 &&
         num(v,"legacy") == 7 && num(v,"p50_ns") > 0 && num(v,"p95_ns") >= num(v,"p50_ns") &&
         num(v,"peak_ns") >= num(v,"p95_ns") && num(v,"field_p95_ns") > 0 &&
         num(v,"combined_p95_ns") >= std.num.max(num(v,"p95_ns"),num(v,"field_p95_ns")) &&
-        rakt.host.string(v,"state") == SNOW_STATE
+        rakt.host.string(v,"state") == (if dense { DENSE_STATE } else { SNOW_STATE })
 }
 
 /// Use separate processes so the task pool really starts at each width.
@@ -35,11 +43,16 @@ priv fn column_run(v:std.json.Value,available:u64) -> bool {
 priv fn column_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Env } {
     let name = "Entity columns"
     if output(consumer,"blood",["build","snowcheck.main","--release","-o",exe("snow-check")]) is .None {
-        report(mut r,name,"fail","Could not build the standalone snow scene","null")
+        for label in [name,DENSE_CHECK] { report(mut r,label,"fail","Could not build the standalone snow scene","null") }
         return
     }
-    let reference = output(consumer,"./snow-check",["reference"]) ?? ""
-    if reference != SNOW_STATE {
+    column_scene(mut r,consumer,name,false)
+    column_scene(mut r,consumer,DENSE_CHECK,true)
+}
+
+priv fn column_scene(mut r:Run,consumer:str,name:str,dense:bool) needs { std.sys.Process,std.sys.Stdio,std.sys.Env } {
+    let reference = output(consumer,"./snow-check",[if dense { "dense-reference" } else { "reference" }]) ?? ""
+    if reference != (if dense { DENSE_STATE } else { SNOW_STATE }) {
         report(mut r,name,"fail","The snow reference differs from the expected 132-tick trace",std.json.encode(reference))
         return
     }
@@ -48,13 +61,17 @@ priv fn column_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.St
     let note = ""
     let valid = true
     for n in ASKED {
-        let v = parse(with_threads(consumer,n,"./snow-check",[]) ?? "")
+        let args:Vec<str> = if dense { ["dense"] } else { [] }
+        let v = parse(with_threads(consumer,n,"./snow-check",args) ?? "")
         let probe = parse(with_threads(consumer,n,"./snow-check",["width"]) ?? "")
         let available = probe.as_u64() ?? 0
-        if available > n || !column_run(v,available) { valid = false }
+        if available > n || !hierarchy_run(v,available,dense) { valid = false }
         widths.push(num(v,"width"))
         rows.push(v.encode())
         note.push(" ${num(v,"p95_ns")}/${num(v,"combined_p95_ns")}")
+        if n == 4 && available == 4 {
+            note.push(if num(v,"combined_p95_ns") <= 4000000 { " (within 4 ms)" } else { " (over 4 ms)" })
+        }
     }
     let data = width_data(widths.view_of(),rows)
     if valid && lone(widths.view_of()) {
@@ -62,11 +79,11 @@ priv fn column_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.St
         return
     }
     metric(mut r,name,valid && spread(widths.view_of()),
-        "100,000 active · ${width_note(widths.view_of())} · move / move + field p95 ns$note",data)
+        "100,000 active · ${if dense { "99,999" } else { "1,886" }} links · ${width_note(widths.view_of())} · move / move + field p95 ns$note",data)
 }
 
 priv fn column_fixture() -> std.json.Value {
-    parse(r#"{"ok":true,"timed":true,"width":1,"rows":100000,"children":1886,"warm":12,"measured":120,"checked":13200000,"control":1,"legacy":7,"allocations":0,"copies":0,"worker_allocations":0,"worker_copies":0,"table_bytes":42432768,"field_bytes":8800000,"p50_ns":3,"p95_ns":4,"peak_ns":5,"field_p95_ns":4,"combined_p95_ns":8,"state":"e82626544196ca777b07a55c63be157bd631bd187c99764d9b305d4336c538ca"}"#)
+    parse(r#"{"ok":true,"timed":true,"width":1,"rows":100000,"children":1886,"dense":false,"warm":12,"measured":120,"checked":13200000,"control":1,"legacy":7,"allocations":0,"copies":0,"worker_allocations":0,"worker_copies":0,"table_bytes":42432768,"field_bytes":8800000,"p50_ns":3,"p95_ns":4,"peak_ns":5,"field_p95_ns":4,"combined_p95_ns":8,"state":"e82626544196ca777b07a55c63be157bd631bd187c99764d9b305d4336c538ca"}"#)
 }
 
 test "entity columns reject a false trace even if every pool reports the same 64 characters" {
@@ -112,4 +129,16 @@ test "entity columns reject missing buffer payload or a truncated worker pool" {
     let two = parse(std.text.replace(one.encode(),"\"width\":1","\"width\":2"))
     assert column_run(two,2)
     assert !column_run(two,4)
+}
+
+test "dense timings require every edge, the parent index and the independent tree trace" {
+    let ordinary = column_fixture()
+    let row = ordinary.encode().replace(SNOW_STATE,DENSE_STATE).replace("1886","99999")
+        .replace("\"dense\":false","\"dense\":true").replace("42432768","44399984")
+    assert hierarchy_run(parse(row),1,true) && !column_run(parse(row),1)
+    assert !hierarchy_run(ordinary,1,true)
+    assert !hierarchy_run(parse(row.replace(DENSE_STATE,SNOW_STATE)),1,true)
+    assert !hierarchy_run(parse(row.replace("99999","99998")),1,true)
+    assert !hierarchy_run(parse(row.replace("44399984","43999984")),1,true)
+    assert !hierarchy_run(parse(row.replace("\"worker_copies\":0","\"worker_copies\":1")),1,true)
 }

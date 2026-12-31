@@ -16,7 +16,7 @@ Allow 64 MiB total buffer capacity for the table and the light column, including
 
 ## Run it
 
-With Blood 0.0.19 in a committed checkout, run `blood run rakt.bench` and find **Entity columns** in the [shared report](benchmarks.md). To run the independent package by itself, export a fresh SDK and build once.
+With Blood 0.0.19 in a committed checkout, run `blood run rakt.bench` and find **Entity columns** and **Dense entity hierarchy** in the [shared report](benchmarks.md). To run the independent package by itself, export a fresh SDK and build once.
 
 ```sh
 stage=$(mktemp -d)
@@ -69,7 +69,41 @@ The second number is the pool width reported by the runtime. The test does not c
 
 All four widths produced the same digest across 13.2 million checked rows each. Each run recorded zero allocations and zero managed copies on the caller and workers over 120 measured ticks after 12 warm-ups. The four-worker combined p95 was 1.071 ms. At the widest pool one motion update took 12.640 ms. The earlier run at `d046fad` measured 2.412 ms for the four-worker combined p95. The runs were made separately on a virtual machine, so the difference does not establish a speedup.
 
-### Capture the film
+## Dense entity hierarchy
+
+The [second fixture](../examples/consumer/snowcheck/dense.blood) connects the same 100,000 active rows into a binary tree with 99,999 parent links over 17 levels. The last ID is the root. Every child has a smaller ID than its parent. A single flake can inherit 16 levels of motion. Each parent scales by (2, ½, 1) and turns 120° around (1, 1, 1).
+
+Run from the same exported consumer as above.
+
+```sh
+./snow-check dense-reference
+BLOOD_THREADS=1 ./snow-check dense-verify
+for n in 1 2 4 8; do
+  BLOOD_THREADS=$n ./snow-check width
+  BLOOD_THREADS=$n ./snow-check dense
+done
+```
+
+The demo chooses the starting position and velocity in world space. It then computes the local inputs in the parent frame. The transform of a direction is `(z, 2x, y/2)`, so applying it three times gives back the original direction. The reference can check each world position directly from its trajectory without visiting the parents. All inputs and steps are binary fractions. The first tick also checks every parent ID. On tick 13 the negative control offsets the deepest leaf at row 0 by 0.125 m.
+
+The reference and every worker count must agree on the full 132-tick digest.
+
+```text
+856be5da85773cd548246425d63110938810aa3d8cef2597839de6a07ac77a18
+```
+
+Dense tables with at least 2,048 links and at least one link per three rows store one 32-bit parent index per row. On each update the workers transform local offsets using the immutable world axes, including for children outside the movement filter. A pass in parent order adds the new origins, validates bounds and stamps inherited changes. Both local and inherited motion stay in the draft until all rows pass. Sparse tables keep the edge walk alone. Loading a snapshot rebuilds these indices without changing the packet or the original JSON levels.
+
+The dense table and field reserve 44,399,984 and 8,800,000 bytes respectively on Linux x86-64 with Blood 0.0.19. The sum includes the parent index, edge list and both publication buffers. The shared row records whether the combined p95 met 4 ms on four workers. Machine timing stays separate from deterministic checks.
+
+[Watch the dense hierarchy](evidence/entity-dense.mp4) in an offline CPU render of ticks 1–132, at 32 ticks per second. Timing starts after the first 12 ticks in the benchmark. The film checks every world position before drawing it. To reproduce the frames and silent clip, use these commands.
+
+```sh
+BLOOD_THREADS=4 ./snow-check dense-film
+ffmpeg -framerate 32 -start_number 1 -i snow-results/dense-%d.png -frames:v 132 -an -c:v libx264 -pix_fmt yuv420p -crf 21 -movflags +faststart dense.mp4
+```
+
+## Capture the film
 
 ```sh
 BLOOD_THREADS=4 ./snow-check film
@@ -97,7 +131,7 @@ Importing a world copies the current tick and poses. Past events stay with the o
 3. Call `row_handle` for an ID or `row_at` for a checked row in ascending ID order. `position_at` reads just the world position. Keep row numbers only for this table. Use `select_rows` with required and excluded masks, a direct parent, a cell key or a strictly newer tick. Parent 0 selects roots. Pass a reusable result vector with room for the whole table.
 4. Give `advance_rows` a filter and a step in (0, 1] seconds. Children inherit motion even outside the filter. To steer, use `steer_rows` with velocity changes in strictly increasing handle ID order. Every row advances and unmentioned velocities persist. A stale handle, bad step, non-finite input or out-of-range child rejects the entire motion tick. A successful call publishes the new buffers by swapping their roles.
 5. Define one copyable record per extra component. Implement `Field.valid_field` for input and result checks, and `Rule.apply_row` for the game rule. Return `None` to cancel the column update. Use `column` with one value for each ascending ID and a distinct resource number of at least 2. A rule reads the handle, world position, previous component and immutable inputs. A failed rule leaves the whole column and its revision unchanged.
-6. Use `motion_job` and `field_job` with [the crew planner](frame-crew.md). Resource 0 is the layout and 1 is current motion. A field job reads both and writes its own column. Declare additional dependencies if a rule reads other data. The example checks that motion precedes light, then runs each system across disjoint blocks of 2,048 rows. The engine resolves parent links in precomputed order after the workers finish.
+6. Use `motion_job` and `field_job` with [the crew planner](frame-crew.md). Resource 0 is the layout and 1 is current motion. A field job reads both and writes its own column. Declare additional dependencies if a rule reads other data. The example checks that motion precedes light, then runs each system across disjoint blocks of 2,048 rows. For dense tables the workers also prepare local offsets. The engine adds parent origins in precomputed order after the workers finish.
 7. Use `select_field` with `since` from `field_revision` for component changes. This clock is independent of `row_tick`. For a save or peer copy, take `table_snapshot` and `field_snapshot(t,c)` at the same boundary. A field from another level, epoch or set of handles returns `.None`. Rebuild a detached table and use `restore_field` on each field. It checks the table tick, level, epoch, count, every handle, every stamp and the component validator. Publish the restored game after all its parts pass.
 
 ### Copy a field with its table
