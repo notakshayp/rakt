@@ -26,8 +26,20 @@ A piece’s direction (`way`) and minimum cosine (`cut`) describe a cone around 
 
 - `turn` spins a thing around the vertical axis. `lean` first turns it in any direction.
 - `blend` above 0 mixes two meshes while a thing passes from one to the other. Draw a pixel only when `shows` says so for the `show` of the item.
-- `adapt` rests the test for hidden things when it saves less than it costs, and looks again after 60 frames. The picture is the same either way.
-- `begin_shared`, `finish_shared` and `remember_shared` use every core and return exactly the same lists.
+- `adapt` draws the first view without depth rejection and checks up to 512 boxes against the finished depth. A sample can only enable full tests on the next frame. It cannot hide a thing. If full tests cost more than they save for eight frames, they rest. While resting, the next survey runs every 12 frames. The sampled slot rotates within each interval.
+- `testing(work)` and `surveying(work)` describe this frame. `idle(past)` describes the next decision. The cost model uses triangles saved per box tested, including the work of remembering drawn objects. It makes the same decision on every worker count without reading a clock.
+- `refresh_shared` refits the dirty cells in parallel for dense edits. A moved or removed interior object does not require shrinking its old cell. An invalid scale, rotation or transformed box fails before the slot or cell changes.
+- `begin_shared`, `finish_shared` and `remember_shared` produce the same ordered lists as their serial counterparts. To keep output and group capacity across frames, allocate one `scratch()` and one `empty()` list per view. Use `begin_into` in place of `begin_shared` as in [the example](../examples/consumer/prism/traffic.blood).
+
+```blood
+let work = rakt.drawlist.begin_into(w,lens,.{adapt:true,blend:0.25},past,mut buffers,mut first)
+// Draw first and supply its current depth.
+let extra = rakt.drawlist.finish_shared(w,mut work,depth.view_of())
+// Draw extra and supply the complete depth.
+rakt.drawlist.remember_shared(w,mut work,depth.view_of(),mut past)
+```
+
+When no full depth test is due, workers can select and group in a single walk through the cells. A wholly visible cell needs no individual plane tests. Only a conservative bound on projected error can select the coarsest mesh for an entire cell. A six-plane shortcut requires six verified, exactly aligned cones in model space. Other geometry keeps the general facing test. The grouping path needs at least 2,048 live things and 32 cells, at most 256 total pieces, and at most 64 pieces per level. Smaller or more varied scenes use the general path. Both orders are stable by model, level, piece and input range.
 
 `reasons` holds one entry for each thing: `Outside`, `Hidden`, `Seen` or `New`. `Steps` turns each saving on or off.
 
@@ -71,29 +83,28 @@ blood run boroughcheck.main --release
 | Pixels that show another thing because of simpler meshes, most | 4.8% |
 | Memory for 1,000 and 100,000 things | 0.4 and 26.4 MB |
 
-The **Moving draw list** row moves 5,000 of the 100,000 things in every frame. 100 more leave and arrive.
+The tables above are historical single-core Linux measurements. The current moving route keeps a copy of the common upright transform in cell order. This trades about 6 MB per 100,000 slots for fewer scattered reads.
+
+## Moving draw list
+
+The [shared benchmark](benchmarks.md) runs the original street and hill replays on 1, 2, 4 and 8 requested workers, then a harder route on four. The original route requests 100 replacements but skips houses. It completes 3,607 replacements per view in 40 frames. The stress route moves 5,000 objects and replaces 5,000 **other** objects in every frame. It keeps 100,000 live slots throughout.
+
+After [exporting the SDK](motion.md#reproduce), run in its root with Blood 0.0.19.
 
 ```sh
 blood build trafficcheck.main --release -o traffic-check
 BLOOD_THREADS=4 ./traffic-check
+BLOOD_THREADS=4 ./traffic-check --stress
+BLOOD_THREADS=4 ./traffic-check --stress --verify
 ```
 
-| Choosing while things move | 1 worker | 2 workers | 4 workers |
-| --- | ---: | ---: | ---: |
-| Street, p50 and p95 | 2.3 and 3.4 ms | 1.7 and 4.0 ms | 1.4 and 1.9 ms |
-| Hill, p50 and p95 | 8.7 and 14.7 ms | 5.3 and 9.4 ms | 3.5 and 6.2 ms |
+`--stress` first checks the parallel lists against the serial code, including group ranges, masks, reasons and work counts. Both views start at tick 0. The street tests hidden objects after its first survey. The hill takes four surveys and omits the full test on all 40 ticks. Drawing everything at the same level of detail must give identical color and object ID and depth within 1e-9. The default comparison checks ticks 0, 13, 26 and 39 of each view. The stress run repeats both routes without the serial reference in the loop. Its decisions and sampled PNGs must give the same digest as the proof.
 
-| Measured | Result |
-| --- | ---: |
-| Moving 5,000 things and swapping up to 100, p95 on one core | 3.7 ms |
-| Wrong pixels in 8 pictures compared with drawing everything | 0 |
-| Frames from the hill in which the hidden test rested | 33 of 40 |
-| Most pixels that change in one small step towards a tree, switching at once | 56 |
-| The same with mixed meshes | 12 |
+`--verify` compares all 80 frames and saves them under `prism-results/traffic`. This is a correctness check. For timing use the run without `--verify`. The `play_p95_ns` target is under 5,000,000 on four workers in **each** view. This includes the first selection, the second selection after the opaque draw, and the update of visibility history. It excludes drawing and editing. `change_p95_ns` measures edits and cell refits separately. The report sorts 40 samples and takes indices 20 and 38, as on the original route. It reports misses on shared hosts without changing game decisions or the correctness verdict.
 
-The slow frames from the hill are those that run the test to see whether it pays.
+On Linux x86-64 with Blood 0.0.19 in release mode, the stress route with four workers compared 4,608,000 pixels across both views in `--verify`. No pixel differed. The independent replay and the serial proof gave the same digest, `fd9eda61fa22016ba66101051cebc085cf9db237734b7e500869a669e73704be`. The largest change on approaching the tree fell from 56 pixels to 12 when mixing meshes. The stress world used an estimated 32,454,968 bytes.
 
-Times in the first two tables are single measurements from one core of a shared Linux x86-64 virtual machine, with the CPU renderer. That renderer gains nothing from fewer draws, unlike graphics hardware.
+[Watch the CPU reference replay](evidence/traffic-210.mp4) at 10 recorded frames per second. Street starts at 0 s and hill at 4 s. These are the two 320 × 180 cameras in the stress replay. Playback speed does not measure rendering speed.
 
 ## Device frustum candidates
 
@@ -124,4 +135,4 @@ Occlusion, LOD, batching and indirect draws stay in the existing paths. The Meta
 - The Metal renderer does not use this yet. Selection on the GPU, indirect draws and GPU time are open.
 - Mixed meshes cost the triangles of both.
 - A thing may not bend. Characters need their own bounds.
-- Lists are made anew in every frame, which takes new memory.
+- The world byte count estimates occupied records. It excludes spare vector capacity, the output list and temporary work. The caller can reuse group and item storage. Visibility history, transient lists and the depth hierarchy can still allocate.
