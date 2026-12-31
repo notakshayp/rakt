@@ -1,0 +1,658 @@
+namespace rakt.checks
+
+// Small reports in the exact shape of the real ones. Each test takes a good
+// one, then renames or changes one field at a time. A renamed field is absent.
+priv const WIN_DIGEST:str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab"
+priv fn win_test_card() -> WinCard { .{index:1,name:"Card, Pro",driver:"32.0.1.2",level:"feature level 12_1",software:false} }
+priv fn win_changed(text:str,from:str,to:str) -> std.json.Value {
+    assert text.contains(from)
+    let d = parse(std.text.replace(text,from,to))
+    assert !d.is_null()
+    d
+}
+priv fn win_without(text:str,key:str) -> std.json.Value { win_changed(text,"\"$key\":","\"gone\":") }
+
+test "an adapter list is read from the right and refused whole" {
+    let good = "0: Card, Pro, hardware, 16304 MiB of its own, driver 32.0.1.2, feature level 12_2\r\n1: Old, hardware, 0 MiB of its own, driver unknown, no Direct3D 12\r\n2: Basic, software, 0 MiB of its own, driver 10.0, feature level 12_1\r\n"
+    let all = win_cards(good)
+    assert all.len() == 3 && all[0].name == "Card, Pro" && all[0].driver == "32.0.1.2" && all[0].level == "feature level 12_2"
+    assert win_usable(all[0]) && !win_usable(all[1]) && all[1].driver.is_empty() && !win_usable(all[2]) && all[2].software
+    for (from,to) in [("1: Old","2: Old"),("0: Card","x: Card"),("0: Card","0 Card"),(", software",", virtual"),(" MiB of its own",""),
+        ("driver 10.0","10.0"),("feature level 12_1","level 12_1"),("2: Basic, ","2: "),("1: Old","DXGI lists no adapter.\n1: Old")] {
+        assert good.contains(from)
+        assert win_cards(std.text.replace(good,from,to)).is_empty()
+    }
+    assert win_cards("").is_empty() && win_cards("DXGI lists no adapter.").is_empty()
+    let d = parse(r#"{"adapter":0,"name":"Card, Pro","driver":"32.0.1.2"}"#)
+    assert win_chosen(all,d).name == "Card, Pro"
+    for text in ["{}",r#"{"adapter":1}"#,r#"{"adapter":2}"#,r#"{"adapter":3}"#] { assert !win_usable(win_chosen(all,parse(text))) }
+}
+
+test "clears and copies need every line, exact bytes and a device time" {
+    let c = win_test_card()
+    let good = "0: Other\n1: Card, Pro\nOpened 1: Card, Pro, shader model 6.8, debug layer off\nReferences to the device after closing: 0\nCleared 257 x 131: 0 pixels wrong. Depth: 0 wrong. Filled image: 0 bytes wrong. Buffer on the card: 0 bytes wrong. Device time 24160 ns.\nPASS\n"
+    assert win_copies(good,c) == .Some(24160)
+    for (from,to) in [("PASS","FAIL"),("closing: 0","closing: 1"),("Opened 1","Opened 0"),(": 0 pixels",": 1 pixels"),("Depth: 0","Depth: 2"),
+        ("image: 0","image: 4"),("card: 0","card: 8"),("24160 ns","0 ns"),("24160 ns","ns"),("257 x 131","256 x 131"),
+        ("References to the device after closing: 0\n",""),("debug layer off\n","debug layer on\nD3D12 ERROR\n")] {
+        assert good.contains(from)
+        assert win_copies(std.text.replace(good,from,to),c) is .None
+    }
+    assert win_copies("PASS",c) is .None && win_copies("",c) is .None
+}
+
+test "Windows playback evidence needs completed samples and a bounded queue" {
+    let fields = r#""ok":true,"opened":true,"devices":1,"asked":24000,"sent":24000,"done":24000,"full":2,"played_ms":500,"most_waiting":2880,"stopped_clean":true,"again":true,"unheard":0,"kept":false"#
+    assert waveout_valid(parse("{${fields},\"position\":24000}"))
+    assert waveout_valid(parse("{${fields},\"position\":23520}"))
+    assert waveout_valid(parse("{${fields},\"position\":null}"))
+    assert !waveout_valid(parse("{${fields},\"position\":false}"))
+    assert !waveout_valid(win_changed("{${fields},\"position\":24000}","\"done\":24000","\"done\":23520"))
+    assert !waveout_valid(parse("{${fields}}")) && !waveout_valid(.Null)
+}
+
+test "a device error printed to stdout survives in the benchmark report" {
+    let q = win_test_exit(1)
+    q.out = "Adapter 0\nID3D12Device.CreateCommandQueue: 0x887A0005\n"
+    assert win_error(q).as_str() == .Some("ID3D12Device.CreateCommandQueue: 0x887A0005")
+    q.out = ""
+    for _ in 0u64..600 { q.out.push("\u{6d77}") }
+    q.out.push(" 0x887A0005")
+    let tail = win_error(q).as_str() ?? ""
+    assert tail.len() == 1022 && tail.ends_with("0x887A0005")
+    q.err = "{\"error\":\"from player\"}"
+    assert win_error(q).as_str() == .Some("from player")
+}
+
+test "a sound device closed while it plays accounts for every frame" {
+    let good = r#"{"wrong_device_code":2,"wrong_settings_code":11,"again_sent":2880,"again_done":480,"again_unheard":2400,"fault":""}"#
+    assert waveout_closed(parse(good)) && !waveout_closed(.Null)
+    for key in ["wrong_device_code","wrong_settings_code","again_sent","again_done","again_unheard","fault"] { assert !waveout_closed(win_without(good,key)) }
+    for (from,to) in [("2400","2399"),("480","3000"),(":11",":0"),("\"fault\":\"\"","\"fault\":\"waveOutReset\"")] { assert !waveout_closed(win_changed(good,from,to)) }
+}
+
+test "a window run must name every part of the lifecycle" {
+    let flags = ""
+    for f in winhost_flags() { flags.push("${if flags.is_empty() { "" } else { "," }}\"$f\":true") }
+    let good = "{\"schema\":1,\"kind\":\"winhost.smoke\",\"ok\":true,\"complete\":true,\"checks\":41,\"passed\":41,\"failed\":0,\"lifecycle\":{$flags},\"dpi\":96,\"foreground\":true,\"controller\":false,\"pumps\":600,\"pump_mean_us\":0,\"pump_longest_us\":1759}"
+    assert winhost_valid(parse(good)) && !winhost_valid(.Null)
+    for f in winhost_flags() {
+        assert !winhost_valid(win_without(good,f)) && !winhost_valid(win_changed(good,"\"$f\":true","\"$f\":false"))
+    }
+    for key in ["schema","kind","ok","complete","checks","passed","failed","lifecycle","dpi","controller","pumps","pump_mean_us","pump_longest_us"] { assert !winhost_valid(win_without(good,key)) }
+    for (from,to) in [("\"passed\":41","\"passed\":40"),("\"failed\":0","\"failed\":1"),(":41",":3"),(":600",":60"),("1759","0")] { assert !winhost_valid(win_changed(good,from,to)) }
+}
+
+priv fn win_test_reference() -> str {
+    let four = "[0,0,0,0]"
+    let six = "[0,0,0,0,0,0]"
+    let row = r#"{"name":"a","want":"no","got":"no"}"#
+    let refused = row.clone()
+    for _ in 0u64..14 { refused.push(",$row") }
+    "{\"replay\":[{\"points\":[1,2,3,4,5,6],\"rescue_tick\":390,\"cues\":1},0,0],\"frames\":[0,0,0,0,0,0,0,0],\"instances\":$six,\"frustum\":$four,\"refusals\":[$refused],\"shaders\":$six,\"instance_raster\":{\"digest\":\"${WIN_DIGEST}aaaa\"},\"scale\":0.250}"
+}
+priv fn win_test_headland(inner:str) -> str {
+    "{\"ok\":true,\"executed\":false,\"device_status\":\"skipped_cpu_reference_only\",\"faults\":[],\"deterministic_digest\":\"${std.enc.hex_32(std.hash.blake3(inner))}\",\"deterministic\":$inner}"
+}
+test "the CPU reference needs its own digest, the route and every refusal" {
+    let route = parse(r#"{"poses":[1,2,3,4,5,6]}"#)
+    let inner = win_test_reference()
+    let good = win_test_headland(inner)
+    assert headland_valid(parse(good),route) && !headland_valid(.Null,route)
+    assert !headland_valid(parse(good),.Null) && !headland_valid(parse(good),parse(r#"{"poses":[1,2,3,4,5,7]}"#))
+    // The digest catches a change that nothing else reads.
+    assert !headland_valid(win_changed(good,"0.250","0.25"),route)
+    for key in ["ok","executed","device_status","faults","deterministic_digest","deterministic"] { assert !headland_valid(win_without(good,key),route) }
+    // With a fresh digest the fields themselves have to be right.
+    for (from,to) in [("\"instance_raster\"","\"gone\""),("${WIN_DIGEST}aaaa","bad"),("\"rescue_tick\":390","\"rescue_tick\":0"),("\"cues\":1","\"cues\":2"),("\"got\":\"no\"","\"got\":\"accepted\""),
+        ("\"want\":\"no\",\"got\":\"no\"","\"want\":\"\",\"got\":\"\""),("\"shaders\"","\"gone\""),("\"frames\":[0,","\"frames\":["),("\"cues\"","\"gone\"")] {
+        assert inner.contains(from)
+        assert !headland_valid(parse(win_test_headland(std.text.replace(inner,from,to))),route)
+    }
+}
+
+priv fn win_test_scene(q:WinScene,i:u64,fused:bool) -> str {
+    let pixels = q.tall*q.tall*16/9
+    let groups = if fused { 1u64 } else { 3 }
+    let digest = "$WIN_DIGEST${i+1000}"
+    "{\"name\":\"${q.name}\",\"width\":${q.tall*16/9},\"height\":${q.tall},\"tick\":${q.tick},\"night\":${q.night},\"plan\":\"${if fused { "fused" } else { "split" }}\",\"groups\":$groups,\"submissions\":$groups,\"draws\":3,\"triangles\":5487,\"attachment_bytes\":${pixels*(if fused { 4 } else { 36 })},\"pixels\":$pixels,\"different\":0,\"different_inside\":0,\"different_by_a_hair\":0,\"max_error\":0.0,\"alpha_wrong\":0,\"coverage_wrong\":0,\"depth_wrong\":0,\"depth_of_slack\":0.15,\"first_different\":null,\"landmarks\":\"right\",\"colors\":697,\"contract\":\"\",\"cpu_digest\":\"$digest\",\"device_digest\":\"$digest\"}"
+}
+priv fn win_test_graph() -> str {
+    let scenes:Vec<str> = []
+    let all = win_scenes()
+    for i in 0..all.len() { scenes.push(win_test_scene(all[i],i,false)); scenes.push(win_test_scene(all[i],i,true)) }
+    let picks:Vec<str> = []
+    for (count,capacity) in [(4096u64,4096u64),(3001,4096),(100000,100000)] { for view in ["camera","mirror","light"] {
+        picks.push("{\"view\":\"$view\",\"count\":$count,\"capacity\":$capacity,\"groups\":${(count+63)/64},\"visible\":750,\"selected\":750,\"cpu_tiers\":[700,48,2],\"device_tiers\":[700,48,2],\"missed\":0,\"false_positives\":0,\"wrong_tier\":0,\"repeated\":0,\"garbled\":0,\"overflow\":0,\"verify\":\"\"}")
+    } }
+    let culls:Vec<str> = []
+    for (name,slots,live,extra) in [("camera",1000u64,999u64,0u64),("mirror",1000,999,0),("light",1000,999,0),("camera",100000,99999,0),("edge",5,5,1)] {
+        culls.push("{\"name\":\"$name\",\"slots\":$slots,\"live\":$live,\"planes\":5,\"groups\":${(slots+63)/64},\"visible\":2,\"candidates\":${2+extra},\"missed\":0,\"false_positives\":$extra,\"expected_false_positives\":$extra,\"hole_leaks\":0,\"unwritten\":0,\"wrong_values\":0,\"without_culling\":$live,\"audit\":true}")
+    }
+    let controls:Vec<str> = []
+    for name in win_controls() { controls.push("{\"name\":\"$name\",\"rejected\":true,\"found\":7,\"said\":\"seen\"}") }
+    let files:Vec<str> = []
+    for q in win_scenes() {
+        for name in ["split-d3d12","fused-d3d12","cpu","depth"] { files.push("\"${q.name}-${q.tall}-$name.png\"") }
+    }
+    for name in ["control-graph-depth-not-loaded","control-graph-pass-left-out","control-graph-eye-5-cm-off",
+        "instances-cpu","instances-d3d12","control-instances-one-sign-less"] { files.push("\"$name.png\"") }
+    "{\"ok\":true,\"adapter\":{\"index\":1,\"name\":\"Card, Pro\",\"driver\":\"32.0.1.2\",\"software\":false,\"feature_level\":\"12_1\",\"shader_model\":\"6.8\",\"debug_layer\":false},\"scenes\":[${std.text.join(scenes,",")}],\"instances\":[${std.text.join(picks,",")}],\"instance_picture\":{\"width\":320,\"height\":180,\"instances\":44,\"draws\":3,\"device_tiers\":[32,8,4],\"verify\":\"\",\"pixels\":57600,\"covered\":1496,\"different\":0,\"max_channel\":0,\"alpha_wrong\":0,\"coverage_wrong\":0,\"background_wrong\":0,\"depth_not_finite\":0,\"depth_worst_relative\":1.49e-8},\"frustum\":[${std.text.join(culls,",")}],\"controls\":[${std.text.join(controls,",")}],\"references_left\":0,\"debug_messages\":[],\"files\":[${std.text.join(files,",")}],\"reasons\":[]}"
+}
+test "a device report with one absent or wrong field names the place" {
+    let c = win_test_card()
+    let good = win_test_graph()
+    assert wincheck_fault(parse(good),c) == "" && !wincheck_fault(.Null,c).is_empty()
+    // `edge_pixels` and the like are for the reader. These all count.
+    let unread:Vec<str> = []
+    for key in ["ok","adapter","index","name","driver","software","feature_level","shader_model","debug_layer","scenes","width","height","tick","night","plan",
+        "groups","submissions","draws","triangles","attachment_bytes","pixels","different","different_inside","different_by_a_hair","max_error","alpha_wrong",
+        "coverage_wrong","depth_wrong","depth_of_slack","first_different","landmarks","colors","contract","cpu_digest","device_digest","instances","view","count",
+        "capacity","visible","selected","cpu_tiers","device_tiers","missed","false_positives","wrong_tier","repeated","garbled","overflow","verify",
+        "instance_picture","covered","max_channel","background_wrong","depth_not_finite","depth_worst_relative","frustum","slots","live","planes","candidates",
+        "expected_false_positives","hole_leaks","unwritten","wrong_values","without_culling","audit","controls","rejected","found","said","references_left",
+        "debug_messages","files","reasons"] {
+        if wincheck_fault(win_without(good,key),c).is_empty() { unread.push(key.clone()) }
+    }
+    assert unread.is_empty()
+    for (from,to,place) in [("\"software\":false","\"software\":true","the adapter"),("12_1","12_2","the adapter"),("Card, Pro","Card","the adapter"),
+        ("\"width\":1280,\"height\":720,\"tick\":390","\"width\":1280,\"height\":720,\"tick\":240","scene night 720"),
+        ("${WIN_DIGEST}1002","${WIN_DIGEST}1001","scene rescue 180"),("\"max_error\":0.0","\"max_error\":0.004","scene departure 180"),
+        ("\"depth_of_slack\":0.15","\"depth_of_slack\":1.01","scene departure 180"),("\"landmarks\":\"right\"","\"landmarks\":\"probe_lamp\"","scene departure 180"),
+        ("\"first_different\":null","\"first_different\":{}","scene departure 180"),("\"count\":3001","\"count\":3000","selection 3"),
+        ("\"device_tiers\":[700,48,2]","\"device_tiers\":[700,47,3]","selection 0"),("[700,48,2]","[700,48,1]","selection 0"),
+        ("\"device_tiers\":[32,8,4]","\"device_tiers\":[32,8,3]","the instance picture"),("\"covered\":1496","\"covered\":57600","the instance picture"),
+        ("1.49e-8","1.49e-5","the instance picture"),("\"without_culling\":99999","\"without_culling\":99998","frustum run 3"),
+        ("\"expected_false_positives\":1","\"expected_false_positives\":0","frustum run 4"),("\"said\":\"seen\"","\"said\":\"\"","control graph-depth-not-loaded"),
+        ("frustum-hole-taken","frustum-hole","control frustum-hole-taken"),("\"references_left\":0","\"references_left\":1","the references left"),
+        ("\"references_left\":0","\"references_left\":null","the references left"),("\"debug_messages\":[]","\"debug_messages\":[\"leak\"]","the debug messages"),
+        ("\"reasons\":[]","\"reasons\":[\"x\"]","the reasons"),(",\"control-instances-one-sign-less.png\"]","]","the files"),
+        ("approach-720-depth.png","night-720-depth.png","the files"),("instances-d3d12.png","other.png","the files")] {
+        assert wincheck_fault(win_changed(good,from,to),c) == place
+    }
+}
+
+priv fn win_test_player(rest:str) -> str { "{\"ok\":true,\"backend\":\"d3d12\",\"adapter\":1,\"name\":\"Card, Pro\",\"driver\":\"32.0.1.2\",\"software\":false,\"validation\":false,\"references_left\":0,$rest}" }
+priv const WIN_SOUND:str = r#"{"muted":true,"opens":2,"frames":20160,"unheard":1680,"losses":0,"shortages":1,"kept":0,"fault":false,"detail":null,"reset":0,"unprepare":0,"close":0}"#
+priv const WIN_QUIET:str = r#"{"muted":true,"opens":0,"frames":0,"unheard":0,"losses":0,"shortages":0,"kept":0,"fault":false,"detail":null,"reset":0,"unprepare":0,"close":0}"#
+priv const WIN_SQUARE:str = r#"{"width":640,"height":640,"frames":8,"mean_milli":207,"far_pixels":146,"stretched_mean_milli":31000,"stretched_far_pixels":16924}"#
+test "the Windows demo reports its whole course and presentations, including the rescue" {
+    let c = win_test_card()
+    let demo = win_test_player("\"recovered\":false,\"removal_reason\":null,\"resume_tick\":0,\"frames\":480,\"presented\":480,\"ticks\":480,\"rescue_tick\":390,\"audio\":$WIN_QUIET,\"audio_sessions\":[$WIN_QUIET]")
+    assert win_demo(parse(demo),c,false)
+    assert !win_demo(.Null,c,false) && !win_demo(parse("{\"ok\":false,\"error\":\"demo cancelled\"}"),c,false)
+    for key in ["ok","adapter","driver","references_left","recovered","resume_tick","removal_reason","frames","presented","ticks","rescue_tick","audio","audio_sessions"] {
+        assert !win_demo(win_without(demo,key),c,false)
+    }
+    for (from,to) in [("\"presented\":480","\"presented\":479"),("\"frames\":480","\"frames\":481"),("\"ticks\":480","\"ticks\":479"),
+        ("\"rescue_tick\":390","\"rescue_tick\":389"),("\"muted\":true","\"muted\":false"),("\"recovered\":false","\"recovered\":true")] {
+        assert !win_demo(win_changed(demo,from,to),c,false)
+    }
+}
+test "window and device loss runs keep their own evidence apart" {
+    let c = win_test_card()
+    let window = win_test_player("\"recovered\":false,\"removal_reason\":null,\"resume_tick\":0,\"frames\":48,\"presented\":48,\"resizes\":3,\"minimized\":true,\"restored\":true,\"ticks\":48,\"rescue_tick\":0,\"square\":$WIN_SQUARE,\"audio\":$WIN_SOUND,\"audio_sessions\":[$WIN_SOUND]")
+    let loss = win_test_player("\"recovered\":true,\"removal_reason\":\"0x887A0005\",\"resume_tick\":24,\"frames\":24,\"presented\":24,\"resizes\":0,\"minimized\":false,\"restored\":false,\"ticks\":48,\"rescue_tick\":0,\"audio\":$WIN_SOUND,\"audio_sessions\":[$WIN_QUIET,$WIN_SOUND]")
+    assert win_window(parse(window),c,false) && win_loss(parse(loss),c,false)
+    assert !win_loss(parse(window),c,false) && !win_window(parse(loss),c,false) && !win_window(.Null,c,false) && !win_loss(.Null,c,false)
+    for key in ["ok","backend","adapter","name","driver","software","validation","references_left","recovered","removal_reason","resume_tick","frames","presented","ticks",
+        "rescue_tick","audio","muted","opens","unheard","losses","shortages","kept","fault","detail","reset","unprepare","close"] {
+        assert !win_window(win_without(window,key),c,false) && !win_loss(win_without(loss,key),c,false)
+    }
+    for key in ["resizes","minimized","restored","square","width","height","mean_milli","far_pixels","stretched_mean_milli","stretched_far_pixels"] {
+        assert !win_window(win_without(window,key),c,false)
+    }
+    assert !win_window(win_changed(window,"\"mean_milli\":207","\"mean_milli\":3001"),c,false)
+    assert !win_window(win_changed(window,"\"stretched_mean_milli\":31000","\"stretched_mean_milli\":11999"),c,false)
+    assert !win_loss(win_changed(loss,"[$WIN_QUIET,$WIN_SOUND]","[$WIN_SOUND]"),c,false)
+    assert !win_loss(win_changed(loss,"[$WIN_QUIET,$WIN_SOUND]","[$WIN_SOUND,$WIN_SOUND]"),c,false)
+    assert !win_loss(win_changed(loss,WIN_QUIET,WIN_QUIET.replace("\"close\":0","\"close\":7")),c,false)
+    for (from,to) in [("\"references_left\":0","\"references_left\":1"),("\"adapter\":1","\"adapter\":0"),("\"software\":false","\"software\":true"),
+        ("\"losses\":0","\"losses\":1"),("\"kept\":0","\"kept\":1"),("\"fault\":false","\"fault\":true"),("\"opens\":2","\"opens\":0"),("1680","20161")] {
+        assert !win_window(win_changed(window,from,to),c,false) && !win_loss(win_changed(loss,from,to),c,false)
+    }
+    for (from,to) in [("\"presented\":48","\"presented\":47"),("\"resizes\":3","\"resizes\":2"),("\"restored\":true","\"restored\":false")] { assert !win_window(win_changed(window,from,to),c,false) }
+    for (from,to) in [("0x887A0005","0x887A0006"),("\"resume_tick\":24","\"resume_tick\":0"),("\"ticks\":48","\"ticks\":24"),("\"presented\":24","\"presented\":0")] { assert !win_loss(win_changed(loss,from,to),c,false) }
+    // The total has to keep the last fault, and there is none to keep here.
+    assert !win_loss(win_changed(loss,"\"audio\":$WIN_SOUND","\"audio\":${WIN_SOUND.replace("\"detail\":null","\"detail\":\"x\"")}"),c,false)
+    // Without the focus the player is silent, which is no fault of the window.
+    assert win_window(win_changed(window,"\"opens\":2,\"frames\":20160,\"unheard\":1680","\"opens\":0,\"frames\":0,\"unheard\":0"),c,false)
+}
+
+test "a capture belongs to its six files and to the recorded route" {
+    let c = win_test_card()
+    let route = parse(r#"{"ticks":480}"#)
+    let good = win_test_player("\"recovered\":false,\"width\":1280,\"height\":720,\"png_crc32\":[1,2,3,4,5,6],\"route\":{\"ticks\":480}")
+    let sums:Vec<u32> = [1,2,3,4,5,6]
+    assert win_capture(parse(good),c,route,sums) && !win_capture(.Null,c,route,sums)
+    assert !win_capture(parse(good),c,parse(r#"{"ticks":481}"#),sums) && !win_capture(win_without(good,"route"),c,.Null,sums)
+    assert !win_capture(parse(good),c,route,[1,2,3,4,5]) && !win_capture(parse(good),c,route,[2,1,3,4,5,6]) && !win_capture(parse(good),c,route,[])
+    for key in ["recovered","width","height","png_crc32","route","references_left"] { assert !win_capture(win_without(good,key),c,route,sums) }
+    assert !win_capture(win_changed(good,"5,6]","5,5]"),c,route,[1,2,3,4,5,5])
+}
+
+/// The numbers 1 to 192 in another order, so that each rank is known.
+priv fn win_test_samples(step:u64,more:u64) -> Vec<u64> { let v:Vec<u64> = []; for i in 0u64..192 { v.push((i*step+7)%192+1+more) }; v }
+priv fn win_test_film(host:Vec<u64>,gpu:Vec<u64>) -> str {
+    let a = rakt.timing.pacing(host.view_of(),60,0) ?? { assert false; return "" }
+    let b = rakt.timing.pacing(gpu.view_of(),60,0) ?? { assert false; return "" }
+    "{\"host\":${std.json.encode(a)},\"gpu\":${std.json.encode(b)}}"
+}
+test "percentiles come from 192 raw samples of each lighting" {
+    let c = win_test_card()
+    let host = win_test_samples(5,0)
+    let film = win_test_film(host,host)
+    for text in ["\"p50_us\":96","\"p95_us\":183","\"p99_us\":191","\"peak_us\":192","\"frames\":192"] { assert film.contains(text) }
+    let sunset = "{\"host_us\":${std.json.encode(host)},\"gpu_us\":${std.json.encode(host)}}"
+    let late = win_test_samples(7,20000)
+    let night = "{\"host_us\":${std.json.encode(late)},\"gpu_us\":${std.json.encode(host)}}"
+    // The night host samples are above 1/60 s. Slow is a result, not a failure.
+    let good = win_test_player("\"recovered\":false,\"width\":1280,\"height\":720,\"warmup\":8,\"local_bytes\":9,\"budget_bytes\":10,\"sunset\":$film,\"night\":${win_test_film(late,host)}")
+    // The GPU cannot be slower than the host that waits for it.
+    let quick = win_test_film(host,late)
+    assert !win_film(parse(quick),"{\"host_us\":${std.json.encode(host)},\"gpu_us\":${std.json.encode(late)}}")
+    assert win_timing(parse(good),c,sunset,night) && good.contains("\"misses\":192")
+    assert !win_timing(parse(good),c,night,sunset) && !win_timing(parse(good),c,sunset,sunset) && !win_timing(parse(good),c,"",night) && !win_timing(.Null,c,sunset,night)
+    for key in ["warmup","width","height","local_bytes","budget_bytes","sunset","night","host","gpu","p50_us","p95_us","p99_us","peak_us","misses","worst_frame","references_left"] { assert !win_timing(win_without(good,key),c,sunset,night) }
+    for (from,to) in [("\"warmup\":8","\"warmup\":0"),("\"p50_us\":96","\"p50_us\":95"),("\"p95_us\":183","\"p95_us\":182"),("\"p99_us\":191","\"p99_us\":192"),("\"local_bytes\":9","\"local_bytes\":0")] { assert !win_timing(win_changed(good,from,to),c,sunset,night) }
+    let _ = host.pop() ?? { assert false; return }
+    assert !win_film(parse(film),"{\"host_us\":${std.json.encode(host)},\"gpu_us\":${std.json.encode(host)}}")
+    assert !win_film(parse(film),"{\"host_us\":[],\"gpu_us\":[]}") && !win_film(parse(film),"{}")
+}
+
+priv fn win_test_row(file:str,bytes:[u8]) -> str { "{\"file\":\"$file\",\"bytes\":${bytes.len()},\"blake3\":\"${std.enc.hex_32(std.hash.blake3(bytes))}\"}" }
+priv const WIN_TEST_ZIP:str = "PK stands for the archive"
+/// Each test file holds its own name.
+priv fn win_test_receipt() -> str {
+    let files:Vec<str> = []
+    for name in win_release_files() { files.push(win_test_row(name,name)) }
+    let checks:Vec<str> = []
+    for name in win_shader_files() { checks.push(win_test_row(name,name)) }
+    "{\"ok\":true,\"files\":[${std.text.join(files,",")}],\"archive_bytes\":${WIN_TEST_ZIP.len()},\"archive_blake3\":\"${std.enc.hex_32(std.hash.blake3(WIN_TEST_ZIP))}\",\"cook\":{\"ok\":true,\"game\":{\"programs\":[${files[1]},${files[2]}]},\"checks\":[${std.text.join(checks,",")}]}}"
+}
+test "a release receipt lists seven hashed files and every cooked stage" {
+    let good = win_test_receipt()
+    assert win_release_valid(parse(good)) && !win_release_valid(.Null)
+    for key in ["ok","files","file","bytes","blake3","archive_bytes","archive_blake3","cook","game","programs","checks"] { assert !win_release_valid(win_without(good,key)) }
+    let vs = win_test_row("signal-vs.dxbc","signal-vs.dxbc")
+    let ps = win_test_row("signal-ps.dxbc","signal-ps.dxbc")
+    let last = win_test_row("frustum-cs.hlsl.dxbc","frustum-cs.hlsl.dxbc")
+    for (from,to) in [("LICENSE","notes.txt"),("\"bytes\":7","\"bytes\":0"),(std.enc.hex_32(std.hash.blake3("LICENSE")),"abc"),
+        ("[$vs,$ps]","[$ps,$vs]"),(",$last",""),(last.clone(),"$last,$last"),(last.clone(),"6"),("graph-ps.hlsl","graph-vs.hlsl"),
+        // A stage that differs from what the cooker wrote.
+        ("\"programs\":[{\"file\":\"signal-vs.dxbc\",\"bytes\":14","\"programs\":[{\"file\":\"signal-vs.dxbc\",\"bytes\":15")] {
+        assert !win_release_valid(win_changed(good,from,to))
+    }
+}
+
+test "an archive lists its folder and seven files once" {
+    let good = "LastLight/\r\n"
+    for n in win_release_files() { good.push("LastLight/$n\r\n") }
+    assert win_archive_lists(good) && !win_archive_lists("")
+    for more in ["extra.txt","LastLight/extra.txt","LastLight/LICENSE","../extra.txt","LastLight/","C:/extra.txt"] { assert !win_archive_lists("$good$more\r\n") }
+    for (from,to) in [("LastLight/LICENSE","LICENSE"),("LastLight/LICENSE","LastLight/README.md"),("LastLight/LICENSE\r\n",""),("LastLight/\r\n",""),("LICENSE","license")] {
+        assert good.contains(from)
+        assert !win_archive_lists(std.text.replace(good,from,to))
+    }
+}
+
+/// Stands in for every program. It notes in `/ran` what was started, writes
+/// what a build or `tar` would, and answers with a prepared line and exit.
+priv struct WinAct { program:str, exit:std.sys.Exit = .Code {code:0}, out:str = "", err:str = "", late:bool = false }
+/// `broken` is one build that fails, or leaves a missing or empty program. `stray` is a file that unpacking adds and
+/// `bent` one that it changes.
+priv struct WinPlay { broken:str = "", acts:Vec<WinAct> = [], stray:str = "", bent:str = "" }
+priv fn win_test_ran() -> Vec<str> needs { std.sys.Fs } { let all:Vec<str> = []; for s in std.text.split(std.sys.Fs.read_text("/ran") ?? "","
+") { if !s.is_empty() { all.push(s.clone()) } }; all }
+priv fn win_test_output(code:u8,out:str) -> std.sys.Output { .{status:.Code {code:code},stdout:out.clone(),stderr:""} }
+priv layer WinActors(play:WinPlay): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd:std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let tool = cmd.program == "blood" || cmd.program == "tar.exe"
+        let name = cmd.program.clone()
+        if tool { name.push(" ${cmd.args[0]}"); if cmd.args.len() > 1 && cmd.args[0] == "build" { name.push(" ${cmd.args[1]}") } }
+        std.sys.Fs.write_atomic("/ran","${std.sys.Fs.read_text("/ran") ?? ""}$name
+")?
+        let cwd = cmd.cwd.clone()
+        if cmd.program == "blood" {
+            if name == "blood ${play.broken}" { return win_test_output(1,"") }
+            if cmd.args[0] == "build" && name != "blood ${play.broken.replace("missing ","")}" {
+                std.sys.Fs.write_atomic("$cwd/${cmd.args[4]}",if name == "blood ${play.broken.replace("empty ","")}" { "" } else { "program" })?
+            }
+            return win_test_output(0,"")
+        }
+        if cmd.program == "cmd.exe" { return win_test_output(0,"Windows") }
+        if cmd.program == "tar.exe" && cmd.args[0] == "-tf" {
+            let all = "LastLight/
+"
+            for n in win_release_files() { all.push("LastLight/$n
+") }
+            return win_test_output(0,all)
+        }
+        if cmd.program == "tar.exe" {
+            std.sys.Fs.create_dir("$cwd/unpacked copy/LastLight")?
+            for n in win_release_files() { std.sys.Fs.write_atomic("$cwd/unpacked copy/LastLight/$n",if n == play.bent { "X${n[1..n.len()]}" } else { n.clone() })? }
+            if !play.stray.is_empty() { std.sys.Fs.write_atomic("$cwd/unpacked copy/${play.stray}","more")? }
+            return win_test_output(0,"")
+        }
+        for a in play.acts { if a.program == cmd.program { return .{status:a.exit,stdout:a.out.clone(),stderr:a.err.clone(),timed_out:a.late} } }
+        fail std.sys.io(std.sys.IoKind.NotFound,cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound,"") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid:u64,_sig:i32) fails { std.os.Errno } { fail std.os.Errno {code:std.os.ESRCH} }
+    fn ignore_sigpipe() {}
+    fn exit(_code:u8) {}
+}
+
+priv fn win_test_staged(work:str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("$work/cooked/LastLight") ?? return false
+    std.sys.Fs.make_dir_all("$work/cooked/checks") ?? return false
+    for n in win_release_files() { std.sys.Fs.write_atomic("$work/cooked/LastLight/$n",n) ?? return false }
+    for n in win_shader_files() { std.sys.Fs.write_atomic("$work/cooked/checks/$n",n) ?? return false }
+    std.sys.Fs.write_atomic("$work/cooked/checks/stages.json","[]") ?? return false
+    std.sys.Fs.write_atomic("$work/LastLight-win-x64.zip",WIN_TEST_ZIP) ?? return false
+    true
+}
+test "a release is sound only when receipt, archive, staged and unpacked files agree" {
+    let good = win_test_receipt()
+    // What is changed on disk before unpacking, or by unpacking, and what it is called.
+    for (file,stray,bent,want) in [("","","",""),("LastLight-win-x64.zip","","","the size or hash of the archive"),
+        ("cooked/LastLight/LICENSE","","","staged LICENSE"),("cooked/LastLight/more.txt","","","the list of staged files"),
+        ("cooked/checks/frustum-cs.hlsl.dxbc","","","staged frustum-cs.hlsl.dxbc"),("cooked/checks/more.dxbc","","","the list of staged files"),
+        ("","extra.txt","","the list of unpacked files"),("","LastLight/extra.txt","","the list of unpacked files"),
+        ("","","README.md","unpacked README.md"),("","","LastLight.exe","unpacked LastLight.exe")] {
+        let play = WinPlay {stray:stray.clone(),bent:bent.clone()}
+        provide { std.sys.MemFs,std.sys.SystemStdio } { provide { WinActors(play) } {
+            assert win_test_staged("/w")
+            if !file.is_empty() { std.sys.Fs.write_atomic("/w/$file","other") ?? { assert false; return } }
+            assert win_unpack("/w",parse(good)) == want
+            // Nothing is unpacked from an archive that is not the one in the receipt.
+            assert win_test_ran().len() == (if file.is_empty() { 2 } else { 0 })
+        } }
+    }
+    // The receipt itself is off by one byte or one digit.
+    for (from,to,want) in [("\"archive_bytes\":25","\"archive_bytes\":26","the size or hash of the archive"),
+        ("\"archive_blake3\":\"","\"archive_blake3\":\"0","the receipt"),(std.enc.hex_32(std.hash.blake3("LICENSE")),std.enc.hex_32(std.hash.blake3("other")),"staged LICENSE"),
+        ("\"file\":\"LICENSE\",\"bytes\":7","\"file\":\"LICENSE\",\"bytes\":8","staged LICENSE")] {
+        let play = WinPlay {}
+        provide { std.sys.MemFs,std.sys.SystemStdio } { provide { WinActors(play) } {
+            assert win_test_staged("/w") && win_unpack("/w",win_changed(good,from,to)) == want && win_test_ran().is_empty()
+        } }
+    }
+}
+
+priv fn win_test_run() -> Run { .{dir:"/w",src:"/src",revision:"",platform:"",compiler:"",metal:false,desktop:false} }
+priv fn win_test_status(r:Run,name:str) -> str {
+    let rows = parse("[${r.records}]")
+    for i in 0..rows.len() { let row = rows.at(i) ?? .Null; if win_is(row,"name",name) { return "${rakt.host.string(row,"status")}: ${rakt.host.string(row,"summary")}" } }
+    ""
+}
+test "a release that is not sound or not staged starts nothing" {
+    let play = WinPlay {}
+    provide { std.sys.MemFs,std.sys.SystemStdio } { provide { WinActors(play) } {
+        let r = win_test_run()
+        assert !win_release_row(mut r,"Look at unpacked LICENSE",parse(win_test_receipt()))
+        assert r.failed == 1 && r.skipped == 13 && r.passed == 0 && r.rows.contains("| fail | Look at unpacked LICENSE |")
+        if std.os.target() is .Windows {
+            let r = win_test_run()
+            windows_checks(mut r,true)
+            assert r.failed == 1 && r.skipped == 14 && r.passed == 0
+        }
+        assert win_test_ran().is_empty()
+    } }
+}
+
+test "a program that was not built is not run, and what needs it is skipped" {
+    let list = "0: Card, hardware, 1 MiB of its own, driver 1, feature level 12_1\n"
+    for (broken,gone,skipped,kept) in [("build winhost.main","./winhost.exe","Win32 input and resize","./waveout.exe"),
+        ("build waveout.main","./waveout.exe","Windows PCM","./winhost.exe"),("build headland.main","./headland.exe","Headland CPU reference","./d3d12.exe"),
+        ("build headland.main","./wincheck.exe","D3D12 scene and compute · adapter 0","./recovery.exe"),
+        ("build wincheck.main","./wincheck.exe","D3D12 scene and compute · adapter 0","./recovery.exe"),
+        ("build winrecovery.main","./recovery.exe","Last Light device loss · adapter 0","./d3d12.exe"),
+        ("build d3d12.main","./d3d12.exe","Last Light D3D12 timing","./headland.exe"),("build d3d12.main","./recovery.exe","Last Light device loss","./winhost.exe"),
+        ("missing build waveout.main","./waveout.exe","Windows PCM","./winhost.exe"),("empty build waveout.main","./waveout.exe","Windows PCM","./winhost.exe")] {
+        let play = WinPlay {broken:broken.clone(),acts:[.{program:"./d3d12.exe",out:list.clone()}]}
+        let r = win_test_run()
+        let ran:Vec<str> = []
+        provide { std.sys.MemFs,std.sys.SystemStdio } { provide { WinActors(play) } {
+            std.sys.Fs.make_dir_all("/w") ?? { assert false; return }
+            win_desktop(mut r,"/w","")
+            ran = win_test_ran()
+        } }
+        let part = std.text.split(std.text.split(broken,"build ")[1],".main")[0].clone()
+        assert !ran.contains(gone) && ran.contains(kept) && r.passed <= 1
+        assert win_test_status(r,"Build · $part") == (if !broken.starts_with("build") { "fail: Blood build wrote no program" } else { "fail: Blood build exited 1" })
+        assert win_test_status(r,skipped).starts_with("skip: Requires ")
+        if part == "d3d12" { assert !ran.contains(WIN_PLAYER) || r.rows.contains("Requires the d3d12 build") }
+    }
+    // A list that did not end well names no adapter to run on.
+    let play = WinPlay {acts:[.{program:"./d3d12.exe",exit:.Code {code:1},out:list.clone()}]}
+    let r = win_test_run()
+    let ran:Vec<str> = []
+    provide { std.sys.MemFs,std.sys.SystemStdio } { provide { WinActors(play) } {
+        std.sys.Fs.make_dir_all("/w") ?? { assert false; return }
+        win_desktop(mut r,"/w","")
+        ran = win_test_ran()
+    } }
+    assert !ran.contains("./wincheck.exe") && !ran.contains("./recovery.exe")
+    assert win_test_status(r,"D3D12 adapters") == "fail: The program exited 1" && win_test_status(r,"Last Light window") == "skip: Requires the list of D3D12 adapters"
+    // A crashed window check knows nothing about a controller.
+    assert win_test_status(r,"XInput controller") == "skip: Requires Win32 input and resize"
+}
+
+test "a failed row says how the process ended and keeps its report" {
+    let acts:Vec<WinAct> = [.{program:"good",out:"{\"ok\":true}"},.{program:"one",exit:.Code {code:1},out:"{\"ok\":false}",err:"{\"ok\":false,\"error\":\"no luck\"}"},
+        .{program:"late",exit:.Signal {number:9},late:true},.{program:"dead",exit:.Signal {number:11}},.{program:"odd",exit:.Unknown},.{program:"liar",exit:.Code {code:3},out:"{\"ok\":true}"}]
+    let play = WinPlay {acts:move acts}
+    provide { std.sys.MemFs,std.sys.SystemStdio } { provide { WinActors(play) } {
+        for (program,note,kind,exit,signal) in [("one","The program exited 1. Look at the overall result","exit","1","null"),("late","The program timed out. It left no report","timeout","null","null"),
+            ("dead","The program killed by signal 11. It left no report","signal","null","11"),("odd","The program ended with an unknown status. It left no report","unknown","null","null"),
+            ("liar","The program exited 3","exit","3","null"),("none","The program could not run or collect the process. It left no report","process_io","null","null")] {
+            let r = win_test_run()
+            let q = win_run("/",program,["x"],0)
+            win_row(mut r,"Row",q,true,"fine",win_data(q))
+            assert r.failed == 1 && win_test_status(r,"Row") == "fail: $note"
+            let f = obj(obj(parse(r.records),"data"),"failure")
+            assert win_is(f,"kind",kind) && obj(f,"exit_code").encode() == exit && obj(f,"signal").encode() == signal
+            if program == "one" { assert win_is(obj(parse(r.records),"data"),"error","no luck") && win_flags(obj(obj(parse(r.records),"data"),"report"),["ok"],false) }
+        }
+        let r = win_test_run()
+        let q = win_run("/","good",["x"],0)
+        assert win_ok(q) && !win_ok(win_run("/","good",["x"],2)) && win_ok(win_run("/","one",["x"],1))
+        win_row(mut r,"Row",q,true,"fine",win_data(q))
+        assert r.passed == 1 && win_test_status(r,"Row") == "pass: fine"
+        win_judge(mut r,"Bad",q,"the adapter","fine",win_data(q))
+        assert win_test_status(r,"Bad") == "fail: Look at the adapter" && obj(obj(parse("[${r.records}]").at(1) ?? .Null,"data"),"failure").is_null()
+    } }
+}
+
+priv const WIN_NO_SOUND:str = r#"{"ok":false,"devices":0,"opened":false,"open_ms":0,"asked":0,"sent":0,"done":0,"full":0,"most_waiting":0,"played_ms":0,"position":null,"breaks":0,"stopped_clean":false,"position_after_stop":null,"unheard":0,"kept":false,"wrong_device_code":2,"wrong_settings_code":11,"again":false,"again_sent":0,"again_done":0,"again_unheard":0,"fault":"waveOutOpen: no such device (code 2)"}"#
+priv fn win_test_exit(code:u8) -> WinRun { .{failure:.Some(.{kind:"exit",exit_code:.Some(code)})} }
+test "only a computer that proves to have no sound device skips the sound" {
+    let good = parse(WIN_NO_SOUND)
+    assert waveout_absent(win_test_exit(2),good)
+    assert waveout_absent(win_test_exit(2),win_changed(WIN_NO_SOUND,"no such device (code 2)","no driver or no device (code 6)"))
+    assert !waveout_absent(win_test_exit(1),good) && !waveout_absent(win_test_exit(0),good) && !waveout_absent(.{},good)
+    for kind in ["timeout","process_io","unknown"] { assert !waveout_absent(.{failure:.Some(.{kind:kind.clone()})},good) }
+    assert !waveout_absent(.{failure:.Some(.{kind:"signal",signal:.Some(2)})},good) && !waveout_absent(win_test_exit(2),.Null)
+    for key in ["ok","devices","opened","asked","sent","done","full","most_waiting","played_ms","breaks","stopped_clean","unheard","kept","wrong_device_code",
+        "wrong_settings_code","again","again_sent","again_done","again_unheard","fault"] { assert !waveout_absent(win_test_exit(2),win_without(WIN_NO_SOUND,key)) }
+    for (from,to) in [("\"devices\":0","\"devices\":1"),("waveOutOpen: no such device (code 2)","HeapAlloc: no memory (code 7)"),("waveOutOpen: no such device (code 2)","waveOutOpen: device is taken (code 4)"),
+        ("waveOutOpen: no such device (code 2)","waveOutWrite: no driver or no device (code 6)"),("waveOutOpen: no such device (code 2)",""),("\"sent\":0","\"sent\":480"),
+        ("\"wrong_device_code\":2","\"wrong_device_code\":0"),("\"opened\":false","\"opened\":true"),("\"kept\":false","\"kept\":true")] {
+        assert !waveout_absent(win_test_exit(2),win_changed(WIN_NO_SOUND,from,to))
+    }
+    // The row itself: a skip for the proof, a failure for anything else.
+    for (exit,out,want) in [(2u8,WIN_NO_SOUND.clone(),"skip: No sound output device"),(1,WIN_NO_SOUND.clone(),"fail: The program exited 1. Look at a missing or wrong field"),
+        (2,WIN_NO_SOUND.replace("no such device (code 2)","refused (code 1)"),"fail: The program exited 2. Look at a missing or wrong field"),(2,"","fail: The program exited 2. It left no report")] {
+        let play = WinPlay {acts:[.{program:"./waveout.exe",exit:.Code {code:exit},out:out.clone()}]}
+        let r = win_test_run()
+        provide { std.sys.MemFs,std.sys.SystemStdio } { provide { WinActors(play) } {
+            std.sys.Fs.make_dir_all("/w") ?? { assert false; return }
+            win_desktop(mut r,"/w","")
+        } }
+        assert win_test_status(r,"Windows PCM") == want
+    }
+}
+test "a window without any sound device passes only after the sound check proved it" {
+    let c = win_test_card()
+    let none = WIN_QUIET.replace("\"fault\":false,\"detail\":null","\"fault\":true,\"detail\":\"waveOutOpen: no such device (code 2)\"")
+    let window = win_test_player("\"recovered\":false,\"removal_reason\":null,\"resume_tick\":0,\"frames\":48,\"presented\":48,\"resizes\":3,\"minimized\":true,\"restored\":true,\"ticks\":48,\"rescue_tick\":0,\"square\":$WIN_SQUARE,\"audio\":$none,\"audio_sessions\":[$none]")
+    // The second session never got the focus. The total keeps the fault of the first.
+    let loss = win_test_player("\"recovered\":true,\"removal_reason\":\"0x887A0005\",\"resume_tick\":24,\"frames\":24,\"presented\":24,\"ticks\":48,\"rescue_tick\":0,\"audio\":$none,\"audio_sessions\":[$none,$WIN_QUIET]")
+    assert win_window(parse(window),c,true) && win_loss(parse(loss),c,true) && win_heard(parse(window)) == "no sound device"
+    assert !win_window(parse(window),c,false) && !win_loss(parse(loss),c,false)
+    for (from,to) in [("no such device (code 2)","device is taken (code 4)"),("waveOutOpen","waveOutWrite"),("\"opens\":0,\"frames\":0","\"opens\":1,\"frames\":480"),
+        ("\"losses\":0","\"losses\":1"),("\"kept\":0","\"kept\":1"),("\"close\":0","\"close\":6"),("\"fault\":true","\"fault\":false")] {
+        assert !win_window(win_changed(window,from,to),c,true) && !win_loss(win_changed(loss,from,to),c,true)
+    }
+    // A fault that only one of session and total knows.
+    assert !win_loss(win_changed(loss,"[$none,$WIN_QUIET]","[$WIN_QUIET,$WIN_QUIET]"),c,true)
+    assert !win_loss(win_changed(loss,"\"audio\":$none","\"audio\":$WIN_QUIET"),c,true)
+}
+
+test "the debug layer is absent, silent, unsure or complains, and only absence is skipped" {
+    let done = WinRun {}
+    let off = "{\"ok\":true,\"adapter\":{\"debug_layer\":false},\"debug_messages\":[],\"reasons\":[],\"references_left\":0}"
+    let on = off.replace("\"debug_layer\":false","\"debug_layer\":true")
+    let told = on.replace("\"debug_messages\":[]","\"debug_messages\":[\"leak\",\"state\"]").replace("\"ok\":true","\"ok\":false")
+    assert win_watch(done,parse(off)) == .Absent && win_watch(done,parse(on)) == .Silent && win_watch(win_test_exit(1),parse(told)) == .Spoke
+    // A run that failed for another reason still knows about the layer.
+    assert win_watch(win_test_exit(1),win_changed(off,"\"ok\":true","\"ok\":false")) == .Absent
+    assert win_watch(done,.Null) == .Unsure && win_watch(win_test_exit(1),parse(off)) == .Unsure && win_watch(win_test_exit(3),win_changed(on,"\"ok\":true","\"ok\":false")) == .Unsure
+    for key in ["ok","adapter","debug_layer","debug_messages","reasons","references_left"] { assert win_watch(done,win_without(on,key)) == .Unsure }
+    // The device did not stop. No complete log can attest to its final work.
+    let hung = on.replace("\"ok\":true","\"ok\":false").replace("\"references_left\":0","\"references_left\":null")
+    assert win_watch(win_test_exit(1),parse(hung)) == .Unsure
+    assert win_watch(win_test_exit(1),parse(hung.replace("null","1"))) == .Unsure
+    assert win_watch(done,win_changed(on,"\"debug_layer\":true","\"debug_layer\":null")) == .Unsure
+    for to in ["null","[7]","{}"] { assert win_watch(done,win_changed(on,"\"debug_messages\":[]","\"debug_messages\":$to")) == .Unsure }
+    assert win_watch(done,win_changed(off,"\"debug_messages\":[]","\"debug_messages\":[\"leak\"]")) == .Unsure
+    // No message proves nothing when the layer was not heard. Other reasons say
+    // nothing about it, and a message that was read counts whatever follows.
+    for text in [off.clone(),on.clone()] {
+        assert win_watch(done,win_changed(text,"\"reasons\":[]","\"reasons\":[\"shut: Signal\"]")) == .Unsure
+        let bad = text.replace("\"ok\":true","\"ok\":false")
+        for (reasons,want) in [("[\"shut: Signal\",\"${WIN_UNHEARD}GetMessage: 0x80004005 failed\"]",WinWatch.Unsure),
+            ("[\"shut: Signal\"]",if text == on { .Silent } else { .Absent }),
+            ("null",.Unsure),("{}",.Unsure),("[\"shut\",7]",.Unsure),("[false]",.Unsure)] {
+            assert win_watch(win_test_exit(1),win_changed(bad,"\"reasons\":[]","\"reasons\":$reasons")) == want
+        }
+    }
+    assert win_watch(win_test_exit(1),win_changed(told,"\"reasons\":[]","\"reasons\":[\"${WIN_UNHEARD}GetMessage\"]")) == .Spoke
+    provide { std.sys.SystemStdio } {
+        for (states,want) in [([WinWatch.Absent,.Absent],"skip: Not installed, so Windows validated no call"),([.Silent,.Absent],"pass: Watched scene and compute on 1 of 2 adapters · no message"),
+            ([.Absent,.Unsure],"fail: No complete answer from adapter 1"),([.Spoke,.Unsure],"fail: 2 messages about adapter 0"),([.Unsure,.Unsure],"fail: No complete answer from adapter 0, 1")] {
+            let r = win_test_run()
+            let all:Vec<WinNotes> = []
+            for i in 0u64..2 { all.push(.{adapter:i,state:states[i],said:obj(parse(if states[i] == .Spoke { told } else { off }),"debug_messages")}) }
+            win_debug(mut r,all)
+            assert win_test_status(r,"D3D12 debug layer") == want && obj(parse(r.records),"data").len() == 2
+        }
+        let r = win_test_run()
+        win_debug(mut r,[])
+        assert win_test_status(r,"D3D12 debug layer") == "skip: Requires D3D12 scene and compute"
+    }
+}
+
+/// A plain picture with one pixel of another color, as the bottom row first
+/// words that the digest is made of and as a PNG with the top row first.
+priv fn win_test_picture(wide:u64,tall:u64,seed:u32,marks:u64) -> (str,std.bytes.Bytes) {
+    let words = std.bytes.Bytes.new()
+    let rows = std.bytes.Bytes.new()
+    for y in 0..tall { for x in 0..wide { words.push_u32_le(if y == 0 && x < marks { 0x102030 } else { 0x405060+seed }) } }
+    for y in 0..tall { rows.push_byte(0); for x in 0..wide { rows.push_u24_be(if y == tall-1 && x < marks { 0x102030 } else { 0x405060+seed }) } }
+    (std.enc.hex_32(std.hash.blake3(words.view_of())),rakt.pixels.png_rgb(wide.to_u32(),tall.to_u32(),rows))
+}
+priv fn win_test_layer(wide:u64,tall:u64,control:bool) -> std.bytes.Bytes {
+    let rows = std.bytes.Bytes.new()
+    for y in 0..tall {
+        rows.push_byte(0)
+        for x in 0..wide {
+            rows.push_u24_be(if control { if y == 0 && x < 7 { 0xff2020 } else { 0x101418 } }
+                else if x > 0 { 0xffffff } else { 0 })
+        }
+    }
+    rakt.pixels.png_rgb(wide.to_u32(),tall.to_u32(),rows)
+}
+
+test "saved device pictures are decoded and match the digests in the report" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p") ?? { assert false; return }
+        let rows:Vec<str> = []
+        let scenes = win_scenes()
+        for i in 0..scenes.len() {
+            let q = scenes[i]
+            let (digest,png) = win_test_picture(q.tall*16/9,q.tall,i.to_u32(),1)
+            for name in ["cpu","split-d3d12","fused-d3d12"] { std.sys.Fs.write_atomic("/p/${q.name}-${q.tall}-$name.png",png.view_of()) ?? { assert false; return } }
+            let depth = win_test_layer(q.tall*16/9,q.tall,false)
+            std.sys.Fs.write_atomic("/p/${q.name}-${q.tall}-depth.png",depth.view_of()) ?? { assert false; return }
+            for _ in 0u64..2 { rows.push("{\"cpu_digest\":\"$digest\",\"device_digest\":\"$digest\"}") }
+        }
+        let (signs,png) = win_test_picture(320,180,99,3)
+        let (_,less) = win_test_picture(320,180,99,1)
+        for (name,data) in [("instances-cpu",png.view_of()),("instances-d3d12",png.view_of()),("control-instances-one-sign-less",less.view_of())] { std.sys.Fs.write_atomic("/p/$name.png",data) ?? { assert false; return } }
+        let marks = win_test_layer(320,180,true)
+        let controls:Vec<str> = []
+        for name in ["graph-depth-not-loaded","graph-pass-left-out","graph-eye-5-cm-off"] {
+            std.sys.Fs.write_atomic("/p/control-$name.png",marks.view_of()) ?? { assert false; return }
+            controls.push("{\"name\":\"$name\",\"found\":7}")
+        }
+        let good = "{\"scenes\":[${std.text.join(rows,",")}],\"controls\":[${std.text.join(controls,",")},{\"name\":\"instances-one-sign-less\",\"found\":2}]}"
+        assert wincheck_pictures("/p",parse(good),signs) == ""
+        // Right files with a report about something else.
+        assert wincheck_pictures("/p",.Null,signs) == "the pixels of departure-180-cpu" && win_instance_files("/p",parse(good),"") == "the pixels of instances-cpu"
+        assert win_instance_files("/p",parse(good),"${WIN_DIGEST}1000") == "the pixels of instances-cpu"
+        assert wincheck_pictures("/p",win_without(good,"device_digest"),signs) == "the pixels of departure-180-split-d3d12"
+        for (from,to) in [("\"found\":2","\"found\":3"),("instances-one-sign-less","gone")] { assert win_instance_files("/p",win_changed(good,from,to),signs) == "the pixels of control-instances-one-sign-less" }
+        // Files that are no pictures, of another size, or of another scene.
+        let (_,small) = win_test_picture(160,90,0,1)
+        let (_,other) = win_test_picture(320,180,50,1)
+        let (_,upside) = win_test_picture(320,180,0,2)
+        let text:[u8] = "x"
+        for (name,data,want) in [("departure-180-cpu",text,"picture departure-180-cpu"),("rescue-180-fused-d3d12",small.view_of(),"picture rescue-180-fused-d3d12"),
+            ("night-720-depth",text,"picture night-720-depth"),("rescue-180-depth",other.view_of(),"the pixels of rescue-180-depth"),
+            ("control-graph-depth-not-loaded",text,"picture control-graph-depth-not-loaded"),
+            ("control-graph-pass-left-out",small.view_of(),"picture control-graph-pass-left-out"),
+            ("control-graph-eye-5-cm-off",other.view_of(),"the pixels of control-graph-eye-5-cm-off"),
+            ("departure-180-split-d3d12",upside.view_of(),"the pixels of departure-180-split-d3d12"),("night-720-cpu",other.view_of(),"picture night-720-cpu"),
+            ("instances-cpu",other.view_of(),"the pixels of instances-cpu"),("instances-d3d12",less.view_of(),"the pixels of instances-d3d12"),("instances-d3d12",text,"picture instances-d3d12"),
+            ("control-instances-one-sign-less",png.view_of(),"the pixels of control-instances-one-sign-less"),("control-instances-one-sign-less",small.view_of(),"picture control-instances-one-sign-less"),
+            ("control-instances-one-sign-less",text,"picture control-instances-one-sign-less")] {
+            let path = "/p/$name.png"
+            let kept = std.sys.Fs.read(path) ?? { assert false; return }
+            std.sys.Fs.write_atomic(path,data) ?? { assert false; return }
+            // Check the affected group only. Rechecking every 720p image
+            // for each mutation can exceed the per-test timeout on Linux.
+            let report = parse(good)
+            let actual = if name.starts_with("control-graph-") { win_graph_controls("/p",report) }
+                else if name.contains("instances-") { win_instance_files("/p",report,signs) }
+                else {
+                    let i = if name.starts_with("night-720-") { 6u64 } else if name.starts_with("rescue-") { 2 } else { 0 }
+                    win_scene_files("/p",report,scenes[i],i)
+                }
+            assert actual == want
+            std.sys.Fs.write_atomic(path,kept.view_of()) ?? { assert false; return }
+        }
+        assert wincheck_pictures("/p",parse(good),signs) == ""
+        // Everything replaced by the same text used to pass.
+        for q in scenes { for name in ["cpu","split-d3d12","fused-d3d12"] { std.sys.Fs.write_atomic("/p/${q.name}-${q.tall}-$name.png","x") ?? { assert false; return } } }
+        assert wincheck_pictures("/p",parse(good),signs) == "picture departure-180-cpu"
+    }
+}
+
+test "every Windows row is skipped by name without a Windows desktop" {
+    provide { std.sys.SystemFs,std.sys.SystemStdio,std.sys.SystemProcess } {
+        let r = Run {dir:"out/none",src:".",revision:"",platform:"",compiler:"",metal:false,desktop:false}
+        windows_checks(mut r,false)
+        assert r.skipped == 15 && r.passed == 0 && r.failed == 0
+        assert win_test_status(r,"Last Light demo").starts_with("skip: Requires ")
+        let rows = parse("[${r.records}]")
+        for i in 0..rows.len() {
+            let row = rows.at(i) ?? .Null
+            assert win_is(row,"status","skip") && rakt.host.string(row,"summary").starts_with("Requires ")
+            for j in 0..i { assert rakt.host.string(rows.at(j) ?? .Null,"name") != rakt.host.string(row,"name") }
+        }
+        assert !(std.sys.Fs.exists("out/none/windows") ?? true)
+    }
+}

@@ -1,0 +1,168 @@
+namespace d3d12
+
+/// What a window shows: a few images that Windows turns over. `hidden` is set
+/// while the window has no size, as when it is minimized. `images` are for
+/// drawing: the device keeps its own list of them, so an image that was taken
+/// out, moved or put in is refused and spoils nothing. A frame can use only the
+/// one that `next` names, also through a copy. `sync` may be changed.
+pub struct Window { priv tag:Tag = Tag {}, priv handle:u64, priv chain:u64, priv count:u32, pub images:Vec<Image>, priv wide:u64, priv tall:u64, pub sync:bool, priv hidden:bool, priv tearing:bool, priv shown:u64 = 0 }
+const BACKS:u32 = 3
+
+/// Show pictures in a window that the game made: `handle` is its HWND. With
+/// `sync` each picture waits for the screen. The window never goes fullscreen
+/// by itself. One window handle takes one of these at a time. Not inside of a
+/// frame. When it fails nothing is left of it.
+pub fn window(mut d:Device,handle:u64,wide:u64,tall:u64,sync:bool) -> Result<Window,Fault> needs { Direct } {
+    window_with_buffers(mut d,handle,wide,tall,sync,BACKS)
+}
+
+/// Like `window`, with a choice of two to sixteen flip buffers instead of three.
+/// More images can reduce waits for the desktop compositor at the cost of
+/// memory and possible input latency. Resizing keeps the same count.
+pub fn window_with_buffers(mut d:Device,handle:u64,wide:u64,tall:u64,sync:bool,count:u32) -> Result<Window,Fault> needs { Direct } {
+    if d.lost { return over(d,"window") }
+    if count < 2 || count > 16 { return misuse("a flip window needs two to sixteen images") }
+    if d.recording { return misuse("window inside of a frame") }
+    if handle == 0 || wide > 16384 || tall > 16384 { return misuse("window without a handle or too large") }
+    let allowed = [0u32;1]
+    let tearing = !failed(Direct.factory_feature(d.factory,0,mut allowed)) && allowed[0] != 0
+    let w = Window {handle:handle,chain:0,count:count,images:[],wide:std.num.max<u64>(wide,1),tall:std.num.max<u64>(tall,1),sync:sync,hidden:wide == 0 || tall == 0,tearing:tearing}
+    // Flip and discard, without stretching, and without looking through.
+    let desc = ChainDesc {wide:w.wide.to_u32(),tall:w.tall.to_u32(),format:RGBA8,usage:32,count:count,scaling:1,effect:4,alpha:3,flags:chain_flags(tearing)}
+    let first = [0u64;1]
+    check(mut d,"CreateSwapChainForHwnd",Direct.chain(d.factory,d.queue,handle,desc,mut first))?
+    let full = [0u64;1]
+    let code = Direct.ask(first[0],id_chain3(),mut full)
+    let_go(first[0])
+    check(mut d,"IDXGISwapChain1.QueryInterface",code)?
+    w.chain = full[0]
+    w.tag = enroll(mut d,.{object:w.chain})
+    // 2 keeps Alt and Enter from making it fullscreen.
+    let _ = Direct.bind_window(d.factory,handle,2)
+    // No frame can yet refer to this chain. Other work on the queue is unrelated.
+    if backs(mut d,mut w) is .Err(e) {
+        unback(mut d,mut w)
+        let_go(w.chain)
+        forget(mut d,w.tag)
+        return .Err(move e)
+    }
+    .Ok(move w)
+}
+priv fn chain_flags(tearing:bool) -> u32 { if tearing { 2048 } else { 0 } }
+/// Take hold of the images that Windows made.
+priv fn backs(mut d:Device,mut w:Window) -> Result<bool,Fault> needs { Direct } {
+    for i in 0..w.count {
+        let out = [0u64;1]
+        check(mut d,"IDXGISwapChain.GetBuffer",Direct.back(w.chain,i,id_resource(),mut out))?
+        let tag = enroll(mut d,.{object:out[0],format:RGBA8,wide:w.wide,tall:w.tall,window:w.tag.id,chain:w.chain,nth:i.to_u64()})
+        let m = Image {tag:tag,resource:out[0],wide:w.wide,tall:w.tall,format:RGBA8,uses:TARGET}
+        let good = look(mut d,mut m)
+        if m.target_slot is .Some(slot) { d.known[tag.place].slot = slot }
+        w.images.push(move m)
+        if !good { return .Err(.{call:"no place left for a view",code:0x8007000E}) }
+    }
+    .Ok(true)
+}
+/// Release unused images before first use or after the queue comes to rest.
+priv fn unback(mut d:Device,mut w:Window) needs { Direct } {
+    for i in 0..d.known.len() {
+        let k = d.known[i]
+        if k.window != w.tag.id { continue }
+        let_go(k.object)
+        if k.target != 0 { d.targets.free.push(k.slot) }
+        forget(mut d,.{owner:d.owner,place:i,id:k.id})
+    }
+    w.images.clear()
+}
+/// Whether `images` still has its own image at this place.
+priv fn is_back(d:Device,w:Window,i:u64) -> bool { if i >= w.images.len() || !knows(d,w.images[i].tag) { return false }; let k = d.known[w.images[i].tag.place]; k.window == w.tag.id && k.nth == i }
+/// Whether `images` is what the device has for this window, all of it and in
+/// order. After a `fit` that failed both have none.
+priv fn intact(d:Device,w:Window) -> bool {
+    let n = 0u64
+    for k in d.known { if k.window == w.tag.id { n += 1 } }
+    if w.images.len() != n { return false }
+    for i in 0..n { if !is_back(d,w,i) { return false } }
+    true
+}
+
+/// Follow the size of the window, between frames. A size of 0 hides it, and the
+/// old images stay until it comes back. Returns whether there are new images.
+/// After a fault that is no loss it can be called again.
+pub fn fit(mut d:Device,mut w:Window,wide:u64,tall:u64) -> Result<bool,Fault> needs { Direct } {
+    if !knows(d,w.tag) { return stranger("window") }
+    if d.recording { return misuse("fit inside of a frame") }
+    if wide > 16384 || tall > 16384 { return misuse("fit to a size that is too large") }
+    if wide == 0 || tall == 0 { w.hidden = true; return .Ok(false) }
+    if wide == w.wide && tall == w.tall && !w.images.is_empty() { w.hidden = false; return .Ok(false) }
+    idle(mut d)?
+    unback(mut d,mut w)
+    check(mut d,"IDXGISwapChain.ResizeBuffers",Direct.resize(w.chain,0,wide.to_u32(),tall.to_u32(),0,chain_flags(w.tearing)))?
+    w.wide = wide
+    w.tall = tall
+    if backs(mut d,mut w) is .Err(e) { unback(mut d,mut w); return .Err(move e) }
+    w.hidden = false
+    .Ok(true)
+}
+/// The place in `images` of the one to draw next. `.None` when it is hidden, not
+/// of this device, or when `images` is not as this package has left it.
+pub fn next(d:Device,w:Window) -> Option<u64> needs { Direct } { if !knows(d,w.tag) || w.hidden || !intact(d,w) { return .None }; let i = Direct.turn(w.chain).to_u64(); if is_back(d,w,i) { .Some(i) } else { .None } }
+/// Clear the next image and draw into it from now on, with an optional depth
+/// image that was cleared before. `.None` when there is nothing to draw to.
+pub fn picture(mut d:Device,mut w:Window,color:[f64;4],depth:u64) -> Option<u64> needs { Direct } {
+    let i = next(d,w) ?? return .None
+    if depth != 0 && !depth_ready(d,depth,w.wide,w.tall) { return .None }
+    if !clear_color(mut d,mut w.images[i],color) { return .None }
+    let to = w.images[i].target
+    if aim(mut d,[to],depth,w.wide,w.tall) { .Some(i) } else { .None }
+}
+/// Put a finished image of the same size and format into the next one.
+pub fn reveal(mut d:Device,mut w:Window,mut m:Image) -> bool needs { Direct } { let i = next(d,w) ?? return false; copy_image(mut d,mut w.images[i],mut m) }
+/// Submit the frame and show it. Returns whether it was shown: false for a
+/// hidden or covered window, whose frame is still submitted. A window that is of
+/// another device, or whose `images` were tampered with or emptied, hidden or
+/// not, leaves the frame as it is. After any other fault the frame is over.
+pub fn show(mut d:Device,mut w:Window) -> Result<bool,Fault> needs { Direct } {
+    if !knows(d,w.tag) { return stranger("window") }
+    if !d.recording { return misuse("show without begin") }
+    let turn = next(d,w)
+    if !intact(d,w) || (turn is .None && !w.hidden && !w.images.is_empty()) { return misuse("show with images that are not those of the window") }
+    if turn is .Some(i) { let _ = change(mut d,mut w.images[i],COMMON) }
+    submit(mut d)?
+    if turn is .None { return .Ok(false) }
+    let code = Direct.present(w.chain,if w.sync { 1 } else { 0 },if w.tearing && !w.sync { 512 } else { 0 })
+    check(mut d,"IDXGISwapChain.Present",code)?
+    // Windows says so when nothing of the window can be seen.
+    if code == 0x087A0001 { return .Ok(false) }
+    w.shown += 1
+    .Ok(true)
+}
+/// Let go of what a window shows. The window itself stays with the game, which
+/// destroys it only afterwards. A frame that is being recorded is given up, since
+/// it may draw into the window. A known loss does not prevent release. A loss
+/// discovered here is reported after releasing the chain. Keep the window
+/// until the device releases it. If the wait expires, the next `idle`, frame
+/// or `shut` that sees the device at rest finishes the release.
+pub fn drop_window(mut d:Device,move w:Window) -> Result<bool,Fault> needs { Direct } {
+    if !knows(d,w.tag) { return stranger("window") }
+    let known = d.lost
+    let closed = discard(mut d)
+    let rest:Result<bool,Fault> = if known { .Ok(true) } else if d.lost { move closed } else { idle(mut d) }
+    if rest is .Err(_) && !d.lost {
+        // What was shown last may have come after the last ticket, so wait for
+        // the next one. The images go before what they belong to.
+        for i in 0..d.known.len() {
+            let k = d.known[i]
+            if k.window != w.tag.id { continue }
+            d.gone.push(.{ticket:d.ticket+1,object:k.object,shelf:if k.target != 0 { 2 } else { 0 },slot:k.slot})
+            forget(mut d,.{owner:d.owner,place:i,id:k.id})
+        }
+        d.gone.push(.{ticket:d.ticket+1,object:w.chain})
+        forget(mut d,w.tag)
+        return move rest
+    }
+    unback(mut d,mut w)
+    let_go(w.chain)
+    forget(mut d,w.tag)
+    move rest
+}

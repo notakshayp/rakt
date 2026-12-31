@@ -1,0 +1,361 @@
+namespace winhost
+
+/// Try the package on a real desktop. It opens its own windows, sends messages
+/// only to them and ends by itself after a few seconds. The last line of its output
+/// is one JSON object for the benchmark.
+/// `winhost live` keeps one window open for a person, for at most a minute.
+pub fn main() -> u8 needs { std.sys.Stdio,std.sys.Clock,std.sys.Env } {
+    let args = std.os.args()
+    let live = false
+    for a in args { if a == "live" { live = true } }
+    provide { Win32 } { if live { watch() } else { smoke() } }
+}
+
+/// What the run has shown. A flag stays false until its check has passed, so a run
+/// that ends early cannot claim it. `stages` counts the parts that ran to the end.
+priv struct Tally { good:u64 = 0, bad:u64 = 0, stages:u64 = 0, dpi:u32 = 0, foreground:bool = false, controller:bool = false, pumps:u64 = 0, mean_us:u64 = 0, longest_us:u64 = 0, loop_ms:u64 = 0,
+    opened:bool = false, foreign_class:bool = false, slot_checked:bool = false, focus:bool = false, input:bool = false, drag:bool = false, background_ignored:bool = false, resized:bool = false, minimized:bool = false, restored:bool = false,
+    rect:bool = false, scaled:bool = false, modal:bool = false, overflow_state:bool = false, overflow_close:bool = false, overflow_destroyed:bool = false, quit_all:bool = false, quit_idle:bool = false, any_order:bool = false, awareness:bool = false, closed:bool = false, reopened:bool = false, class_released:bool = false }
+priv fn report(t:Tally) -> str {
+    let complete = t.stages == 3
+    let ok = complete && t.bad == 0
+    let flags = "\"opened\":${t.opened},\"foreign_class_refused\":${t.foreign_class},\"slot_checked\":${t.slot_checked},\"focus\":${t.focus},\"input\":${t.input},\"drag_in_one_pump\":${t.drag},\"background_ignored\":${t.background_ignored},\"resized\":${t.resized},\"minimized\":${t.minimized},\"restored\":${t.restored},\"rect_exact\":${t.rect},\"scale_changed\":${t.scaled},\"modal_loop\":${t.modal},\"overflow_state\":${t.overflow_state},\"overflow_close\":${t.overflow_close},\"overflow_destroyed\":${t.overflow_destroyed},\"quit_reaches_all\":${t.quit_all},\"quit_does_not_spin\":${t.quit_idle},\"closed_in_any_order\":${t.any_order},\"thread_awareness_restored\":${t.awareness},\"closed\":${t.closed},\"reopened\":${t.reopened},\"class_released\":${t.class_released}"
+    "{\"schema\":1,\"kind\":\"winhost.smoke\",\"ok\":$ok,\"complete\":$complete,\"checks\":${t.good+t.bad},\"passed\":${t.good},\"failed\":${t.bad},\"lifecycle\":{$flags},\"dpi\":${t.dpi},\"foreground\":${t.foreground},\"controller\":${t.controller},\"pumps\":${t.pumps},\"pump_mean_us\":${t.mean_us},\"pump_longest_us\":${t.longest_us},\"modal_ms\":${t.loop_ms}}"
+}
+priv fn say(line:str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }
+priv fn expect(mut t:Tally,what:str,ok:bool) -> bool needs { std.sys.Stdio } {
+    if ok { t.good += 1; say("ok    $what") } else { t.bad += 1; say("FAIL  $what") }
+    ok
+}
+/// Pump for a while, as a game would, and keep what came.
+priv fn run(mut w:Window,ms:u64) -> Vec<Event> needs { Win32 } {
+    let all:Vec<Event> = []
+    let end = Win32.ticks()+ms
+    while Win32.ticks() < end { for e in pump(mut w) { all.push(e) }; rest(10) }
+    all
+}
+priv fn key(w:Window,code:u64,down:bool) needs { Win32 } { let _ = Win32.post(w.handle,if down { WM_KEYDOWN } else { WM_KEYUP },code,if down { 1 } else { 3221225473 }) }
+/// Straight into our procedure. Windows does not pass on every message that a
+/// program makes up, a change of scale for one.
+/// Windows calls it with the setting of the window, so do the same.
+priv fn send(w:Window,msg:u32,wp:u64,lp:i64) needs { Win32 } { let b = Win32.awareness(PER_MONITOR); let _ = receive(w.handle,msg,wp,lp); let _ = Win32.awareness(b) }
+/// Setting it is the only way to learn it: the answer is the old one.
+priv fn awareness_now() -> i64 needs { Win32 } { let was = Win32.awareness(PER_MONITOR); let _ = Win32.awareness(was); was }
+priv fn class_exists() -> bool needs { Win32 } {
+    let name = wide_text(NAME)
+    let c = blank()
+    Win32.class_info(Win32.module(0),name.view_of(),mut c) != 0
+}
+priv fn blank() -> Class { Class {size:80,style:0,procedure:0,class_extra:0,window_extra:0,module:0,icon:0,cursor:0,brush:0,menu:0,name:0,small_icon:0} }
+/// More than the box can hold, so that what follows finds no room.
+priv fn stuff(w:Window) needs { Win32 } { for i in 0..ROOM/2+50 { send(w,WM_KEYDOWN,65+i%26,1); send(w,WM_KEYUP,65+i%26,1) } }
+/// Another program may be in front, for instance when someone else works on the
+/// same desktop. Then the focus only moves between our own windows.
+priv fn settle(mut w:Window) needs { Win32,std.sys.Stdio } {
+    let _ = run(mut w,300)
+    say("note  in front of the desktop: ${Win32.front() == w.handle}")
+    if !view(w).focused { let _ = Win32.focus(w.handle); let _ = run(mut w,100) }
+}
+
+priv fn smoke() -> u8 needs { Win32,std.sys.Stdio,std.sys.Clock } {
+    let t = Tally {}
+    let own = awareness_now()
+    refusals(mut t,own)
+    single(mut t,own)
+    pairs(mut t,own)
+    t.class_released = expect(mut t,"leaves no class behind",!class_exists())
+    t.awareness = expect(mut t,"leaves the thread as it was",awareness_now() == own) && t.awareness
+    say("${t.good} good, ${t.bad} bad")
+    say(report(t))
+    if t.stages == 3 && t.bad == 0 { 0 } else { 1 }
+}
+/// Ways to fail, and that each cleans up.
+priv fn refusals(mut t:Tally,own:i64) needs { Win32,std.sys.Stdio } {
+    // Someone else has the name of our class. No window of it is ever made.
+    let name = wide_text(NAME)
+    let at = Win32.take(Win32.heap(),8,64)
+    Win32.save_text(at,name.view_of(),name.len()*2)
+    let c = blank()
+    c.procedure = Win32.visitor().raw()
+    c.module = Win32.module(0)
+    c.name = at
+    let there = Win32.register(mut c) != 0
+    let refused = match open("winhost",320,200) { .Ok(w) => { let _ = shut(move w); false }, .Err(e) => e.code == TAKEN && e.call != "RegisterClassExW" }
+    let kept = class_exists()
+    let gone = Win32.unregister(name.view_of(),Win32.module(0)) != 0
+    let _ = Win32.give(Win32.heap(),0,at)
+    t.foreign_class = expect(mut t,"refuses a class with another procedure and leaves it alone",there && refused && kept && gone && awareness_now() == own)
+    // No such window: the slot cannot be set, and that is noticed.
+    t.slot_checked = expect(mut t,"notices a slot that was not set",attach(0,8) is .Some(e) && e.call == "SetWindowLongPtrW" && e.code == 1400)
+    // 24 bytes with a pattern after the first 16. A read that is too long would
+    // reach the guard.
+    let at = Win32.take(Win32.heap(),8,RAW)
+    save(at,Raw {msg:0xEEEEEEEE,extra:0xEEEEEEEE,wp:0xEEEEEEEEEEEEEEEE,lp:-1})
+    let r = Rect {left:-1920,top:-37,right:-620,bottom:863}
+    Win32.save_rect(at,mut r,RECT)
+    let g = Guarded {r:Rect {left:0,top:0,right:0,bottom:0},guard:0x1122334455667788}
+    Win32.load_rect(mut g.r,at,RECT)
+    let after = load(at)
+    let _ = Win32.give(Win32.heap(),0,at)
+    t.rect = expect(mut t,"reads 16 bytes of a RECT, with signs",g.r == r && g.guard == 0x1122334455667788 && after.lp == -1)
+    t.stages += 1
+}
+@repr(C) @derive(Copy)
+priv struct Guarded { r:Rect, guard:u64 }
+
+priv fn single(mut t:Tally,own:i64) needs { Win32,std.sys.Stdio,std.sys.Clock } {
+    let w = match open("winhost",640,360) { .Ok(x) => move x, .Err(e) => { let _ = expect(mut t,"opens: ${e.call} code ${e.code}",false); return } }
+    let v = view(w)
+    let h = handle(w)
+    t.dpi = v.dpi
+    say("window ${v.wide}x${v.tall} at ${v.dpi} dpi, handle $h")
+    let sized = expect(mut t,"opens with the size asked for",v.wide == 640 && v.tall == 360 && v.drawable)
+    t.opened = expect(mut t,"has a handle",h != 0 && Win32.exists(h) != 0) && sized
+    t.awareness = expect(mut t,"gives the thread its setting back at once",awareness_now() == own)
+    settle(mut w)
+    t.foreground = Win32.front() == h
+    t.focus = expect(mut t,"has the focus",view(w).focused && Win32.focused() == h)
+
+    let all:Vec<u64> = [87,65,83,68,67,38,37,40,39,32,78,82,27]
+    for k in all { key(w,k,true) }
+    let _ = pump(mut w)
+    let full = Keys {w:true,a:true,s:true,d:true,c:true,up:true,down:true,left:true,right:true,space:true,n:true,r:true,escape:true}
+    let a = expect(mut t,"takes WASD, arrows, C, Space, N, R and Escape",input(w).held == full && input(w).pressed == full)
+    let _ = pump(mut w)
+    let b = expect(mut t,"holds without pressing again",input(w).held == full && input(w).pressed == Keys {})
+    for k in all { key(w,k,false) }
+    let _ = pump(mut w)
+    let c = expect(mut t,"lets go",input(w).held == Keys {})
+    key(w,32,true)
+    key(w,32,false)
+    let tap = pump(mut w)
+    let _ = expect(mut t,"translates a space to text",tap.contains(.Text {unit:32,repeats:1}))
+    let d = expect(mut t,"sees a short tap",input(w).pressed.space && !input(w).held.space)
+    key(w,87,true)
+    key(w,39,true)
+    let _ = pump(mut w)
+    let e = expect(mut t,"goes ahead with W while the right arrow looks",steer(input(w)) == (0.0,1.0) && look(input(w)) == (1.0,0.0))
+    key(w,87,false)
+    key(w,39,false)
+    let _ = pump(mut w)
+
+    let _ = Win32.post(h,0x201,1,(80i64<<16)|120)
+    let got = pump(mut w)
+    let f = expect(mut t,"takes a click with its place",got.contains(.Button {which:1,down:true,x:120,y:80}) && input(w).mouse_pressed.left)
+    let _ = Win32.post(h,0x202,0,(80i64<<16)|121)
+    let got = pump(mut w)
+    let g = expect(mut t,"takes its release",got.contains(.Button {which:1,down:false,x:121,y:80}) && !input(w).mouse_held.left)
+    t.input = a && b && c && d && e && f && g
+    // Straight in, so that the real mouse cannot come between.
+    send(w,0x201,1,(100i64<<16)|100)
+    send(w,WM_MOUSEMOVE,1,(90i64<<16)|130)
+    send(w,0x202,0,(90i64<<16)|140)
+    let _ = pump(mut w)
+    t.drag = expect(mut t,"keeps a drag that starts and ends in one pump",input(w).drag_x == 40 && input(w).drag_y == -10 && !input(w).mouse_held.left)
+    send(w,0x201,1,0)
+    send(w,0x204,3,0)
+    let _ = pump(mut w)
+    let _ = expect(mut t,"holds two buttons",input(w).mouse_held == Buttons {left:true,right:true})
+    send(w,0x202,2,0)
+    send(w,0x205,0,0)
+    let _ = pump(mut w)
+
+    // Alt alone. Windows would open the menu here and keep us.
+    let _ = Win32.post(h,WM_SYSKEYDOWN,18,0x20000001)
+    let _ = Win32.post(h,WM_SYSKEYUP,18,0xC0000001)
+    let got = run(mut w,100)
+    let _ = expect(mut t,"goes on after Alt",got.contains(.Key {code:18,down:false,again:false}) && !got.contains(.Held {on:true}))
+
+    let asked = set_size(mut w,800,450)
+    let got = run(mut w,300)
+    t.resized = expect(mut t,"changes its size",asked && got.contains(.Size {wide:800,tall:450}) && view(w).wide == 800 && view(w).tall == 450)
+
+    // The real loop of Windows for moving a window, ended by Escape. Both wait in
+    // the queue before it starts, so it cannot keep us.
+    key(w,87,true)
+    let _ = pump(mut w)
+    let had = input(w).held.w
+    let _ = Win32.post(h,WM_SYSCOMMAND,0xF010,0)
+    key(w,27,true)
+    key(w,27,true)
+    let began = Win32.ticks()
+    let got = pump(mut w)
+    t.loop_ms = Win32.ticks()-began
+    let clear = input(w).held.w
+    t.modal = expect(mut t,"comes back from a loop of Windows with W let go",had && !clear && got.contains(.Held {on:true}) && got.contains(.Held {on:false}) && active(w.state))
+    key(w,27,false)
+    let _ = pump(mut w)
+
+    key(w,68,true)
+    let _ = pump(mut w)
+    let had = input(w).held.d
+    minimize(mut w)
+    let got = run(mut w,400)
+    let v = view(w)
+    if !had || v.wide != 800 || v.tall != 450 { say("note  D was held: $had, ${told_all(got)}, now ${v.wide}x${v.tall}") }
+    t.minimized = expect(mut t,"minimizes, lets go and keeps its size",had && got.contains(.Minimized {on:true}) && v.minimized && !v.drawable && v.wide == 800 && v.tall == 450 && input(w).held == Keys {} && Win32.iconic(h) != 0)
+    send(w,WM_KEYDOWN,78,1)
+    let _ = pump(mut w)
+    let _ = expect(mut t,"takes no key while minimized",input(w).pressed == Keys {})
+    restore(mut w)
+    let got = run(mut w,400)
+    if !view(w).drawable || view(w).wide != 800 { say("note  ${told_all(got)}, now ${view(w).wide}x${view(w).tall}, focus ${view(w).focused}") }
+    t.restored = expect(mut t,"comes back",got.contains(.Minimized {on:false}) && view(w).drawable && view(w).wide == 800 && view(w).tall == 450)
+
+    let pad = input(w).pad
+    t.controller = pad.on
+    say(if pad.on { "note  controller in slot ${pad.slot}, stick ${pad.left_x} ${pad.left_y}" } else { "note  no controller" })
+    let most = 0u64
+    let sum = 0u64
+    for _ in 0u64..600 { let a = std.sys.Clock.now(); let got = pump(mut w); let n = std.sys.Clock.now()-a; if n > 100000000 { say("note  a pump took ${n/1000000} ms: ${told_all(got)}") }; sum += n; if n > most { most = n }; rest(1) }
+    t.pumps = 600
+    t.mean_us = sum/600000
+    t.longest_us = most/1000
+    say("note  600 pumps, mean ${t.mean_us} us, longest ${t.longest_us} us")
+    let _ = expect(mut t,"never waits in a pump",most < 100000000)
+    let a = Win32.ticks()
+    rest(50)
+    let _ = expect(mut t,"rests no longer than told",Win32.ticks()-a < 500)
+
+    let _ = Win32.post(h,WM_CLOSE,0,0)
+    let got = pump(mut w)
+    let asks = expect(mut t,"asks before it closes",got.contains(.Close) && closing(w) && Win32.exists(h) != 0)
+    send(w,WM_KEYDOWN,87,1)
+    let _ = pump(mut w)
+    let deaf = expect(mut t,"takes no key while closing",input(w).held == Keys {})
+    t.closed = expect(mut t,"shuts",shut(move w) && Win32.exists(h) == 0) && asks && deaf
+    match open("winhost, again",320,200) { .Ok(o) => { let had = handle(o) != 0; let went = shut(move o); t.reopened = expect(mut t,"opens again",had && went) }, .Err(_) => { let _ = expect(mut t,"opens again",false) } }
+    t.stages += 1
+}
+priv fn two(mut t:Tally) -> Option<(Window,Window)> needs { Win32,std.sys.Stdio } {
+    match open("winhost, first",400,300) {
+        .Err(e) => { let _ = expect(mut t,"opens the first: ${e.call} code ${e.code}",false); .None }
+        .Ok(a) => match open("winhost, second",320,200) {
+            .Err(e) => { let _ = shut(move a); let _ = expect(mut t,"opens the second: ${e.call} code ${e.code}",false); .None }
+            .Ok(b) => .Some((move a,move b))
+        }
+    }
+}
+priv fn pairs(mut t:Tally,own:i64) needs { Win32,std.sys.Stdio } {
+    let .Some(both) = two(mut t) else { return }
+    let (w,o) = move both
+    focus_on(mut w)
+    let _ = pump(mut o)
+    key(w,87,true)
+    let _ = pump(mut w)
+    let had = input(w).held.w
+    send(w,0x201,1,0)
+    let captured = Win32.captured() == w.handle
+    focus_on(mut o)
+    let _ = pump(mut w)
+    let released = Win32.captured() != w.handle
+    let left = expect(mut t,"lets go of W when another window takes the focus",had && !view(w).focused && input(w).held == Keys {} && view(o).focused)
+    send(w,WM_KEYDOWN,87,1)
+    send(w,0x201,1,(5i64<<16)|5)
+    let stayed = Win32.captured() != w.handle
+    send(w,WM_MOUSEMOVE,1,(9i64<<16)|9)
+    send(w,0x202,0,(9i64<<16)|9)
+    let got = pump(mut w)
+    t.background_ignored = expect(mut t,"takes neither key nor mouse in the background",input(w).held == Keys {} && input(w).mouse_pressed == Buttons {} && input(w).drag_x == 0 && !got.contains(.Move {x:9,y:9}) && captured && released && stayed) && left
+
+    // Another screen with a larger scale, left of the first, proposes a place.
+    let at = Win32.take(Win32.heap(),8,RECT)
+    let r = Rect {left:-60,top:40,right:640,bottom:540}
+    Win32.save_rect(at,mut r,RECT)
+    let other = if view(o).dpi == 144 { 192u32 } else { 144 }
+    send(o,WM_DPICHANGED,other.to_u64()*65537,at.to_i64())
+    let _ = Win32.give(Win32.heap(),0,at)
+    let got = pump(mut o)
+    t.scaled = expect(mut t,"follows another scale",got.contains(.Scale {dpi:other}) && view(o).wide > 320 && view(o).wide < 700 && view(o).tall > 200)
+
+    // No room for any of this: a new size, the focus gone, and a close.
+    let _ = pump(mut o)
+    stuff(o)
+    let _ = set_size(mut o,500,260)
+    let _ = Win32.focus(w.handle)
+    send(o,WM_CLOSE,0,0)
+    let got = pump(mut o)
+    let v = view(o)
+    let live = Win32.focused() == w.handle && Win32.dpi(o.handle) == v.dpi
+    t.overflow_state = expect(mut t,"knows size, scale and focus after a full box",live && v.wide == 500 && v.tall == 260 && !v.focused && got.contains(.Focus {on:false}) && got.contains(.Scale {dpi:v.dpi}) && input(o).held == Keys {})
+    t.overflow_close = expect(mut t,"keeps a close that had no room",closing(o) && got.contains(.Close) && Win32.exists(o.handle) != 0)
+    // Destroyed from outside, with a full box as well.
+    let old = o.handle
+    stuff(o)
+    let gone = Win32.destroy(old) != 0
+    let _ = pump(mut o)
+    let known = gone && handle(o) == 0 && !view(o).drawable && closing(o)
+    let known = expect(mut t,"keeps the end of a window that had no room",known)
+    t.overflow_destroyed = expect(mut t,"shuts a window that is gone",shut(move o)) && known
+    // The second went first. The class and the setting must serve the one that stays.
+    let asked = set_size(mut w,420,310)
+    let _ = run(mut w,100)
+    let last = asked && view(w).wide == 420 && view(w).tall == 310 && awareness_now() == own && class_exists()
+    let last = shut(move w) && last && awareness_now() == own && !class_exists()
+
+    let .Some(both) = two(mut t) else { return }
+    let (w,o) = move both
+    let first = shut(move w) && awareness_now() == own && class_exists()
+    let asked = set_size(mut o,360,240)
+    let _ = run(mut o,100)
+    let first = first && asked && view(o).wide == 360 && view(o).tall == 240
+    let first = shut(move o) && first && awareness_now() == own && !class_exists()
+    t.any_order = expect(mut t,"two windows close in either order",first && last)
+
+    let .Some(both) = two(mut t) else { return }
+    let (w,o) = move both
+    let _ = run(mut w,100)
+    let _ = pump(mut o)
+    let before = !closing(w) && !closing(o)
+    // Quit for this thread, as PostQuitMessage would say it.
+    let _ = Win32.post(0,WM_QUIT,0,0)
+    let a = pump(mut w)
+    let b = pump(mut o)
+    t.quit_all = expect(mut t,"tells every window to quit",before && a.contains(.Close) && b.contains(.Close) && closing(w) && closing(o))
+    let began = Win32.ticks()
+    let more = 0u64
+    for _ in 0u64..10 { for e in pump(mut w) { if e is .Close { more += 1 } }; for e in pump(mut o) { if e is .Close { more += 1 } }; rest(20) }
+    let took = Win32.ticks()-began
+    t.quit_idle = expect(mut t,"sleeps after a quit and says it once",more == 0 && took >= 80)
+    let a = shut(move o)
+    let b = shut(move w)
+    let _ = expect(mut t,"shuts both after a quit",a && b)
+    t.stages += 1
+}
+/// The focus of this thread only. Which program is in front does not matter.
+priv fn focus_on(mut w:Window) needs { Win32 } { let _ = Win32.focus(w.handle); let _ = run(mut w,60) }
+
+/// For a person: the title shows what is held, the output what happened.
+priv fn watch() -> u8 needs { Win32,std.sys.Stdio } {
+    let w = match open("winhost",960,540) { .Ok(x) => move x, .Err(e) => { say("${e.call} code ${e.code}"); return 1 } }
+    say("Move, press, resize, minimize, change the window. Close it or press Escape to end.")
+    let end = Win32.ticks()+60000
+    while Win32.ticks() < end && !closing(w) && !input(w).pressed.escape {
+        for e in pump(mut w) { match e { .Move { .. } => {}, .Key { again:true, .. } => {}, _ => say(told(e)) } }
+        let i = input(w)
+        let v = view(w)
+        let (x,y) = steer(i)
+        let (a,b) = look(i)
+        let _ = set_title(mut w,"${v.wide}x${v.tall} ${v.dpi} dpi · steer $x $y · look $a $b · mouse ${i.mouse_x} ${i.mouse_y} · pad ${i.pad.on} ${i.pad.held}")
+        rest(if v.drawable { 16 } else { 250 })
+    }
+    if shut(move w) { 0 } else { 1 }
+}
+priv fn told_all(v:Vec<Event>) -> str { let s = ""; for e in v { s = "$s[${told(e)}]" }; s }
+priv fn told(e:Event) -> str {
+    match e {
+        .Key { code,down,again } => "key $code down $down again $again"
+        .Text { unit,repeats } => "UTF-16 unit $unit repeated $repeats"
+        .Relative { dx,dy } => "mouse delta $dx $dy"
+        .Move { x,y } => "mouse $x $y"
+        .Button { which,down,x,y } => "button $which down $down at $x $y"
+        .Wheel { by } => "wheel $by"
+        .Size { wide,tall } => "size ${wide}x$tall"
+        .Scale { dpi } => "scale $dpi dpi"
+        .Focus { on } => "focus $on"
+        .Minimized { on } => "minimized $on"
+        .Held { on } => "held by the desktop $on"
+        .Pad { slot,on } => "controller $slot on $on"
+        .Close => "close"
+    }
+}

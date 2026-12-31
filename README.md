@@ -12,11 +12,11 @@ Rakt is an open-source 3D game engine written in [Blood](https://github.com/anom
 
 **Last Light** · [Sunset with sound](https://github.com/notakshayp/rakt/raw/main/docs/evidence/last-light.mp4) · [Night with sound](https://github.com/notakshayp/rakt/raw/main/docs/evidence/last-light-night.mp4)
 
-**Pre-alpha.** Last Light runs on Metal on Apple Silicon. Linux x86-64 supports headless replay and [Vulkan checks](docs/linux-vulkan.md). The [report](https://rakt-engine.notakshayp554218.chatgpt.site/progress/) labels hardware captures, offline renders and work still in testing.
+**Pre-alpha.** Last Light runs on Metal on Apple Silicon and on [Direct3D 12 on Windows x64](docs/windows.md). Linux x86-64 supports headless replay and [Vulkan checks](docs/linux-vulkan.md). The [report](https://rakt-engine.notakshayp554218.chatgpt.site/progress/) labels hardware captures, offline renders and work still in testing.
 
 ## Try it
 
-Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) with its standard library. On a Mac, install Xcode Command Line Tools.
+Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) with its standard library. On a Mac, install Xcode Command Line Tools. On Windows, [build the compiler from source](docs/windows.md#build-blood-0019) first. That release has no Windows archive.
 
 ```sh
 git clone https://github.com/notakshayp/rakt.git
@@ -28,7 +28,8 @@ blood test
 | --- | --- | --- |
 | Apple Silicon | `blood build -o rakt` | `./rakt play` |
 | Linux x86-64 | `blood build rakt.headless -o rakt` | `./rakt scenario run signal --json` |
+| Windows x64 | `blood run rakt.windows` | `LastLight.exe` from the [printed folder](docs/windows.md#build-and-play-last-light) |
 
 In Last Light, steer with **WASD**. Press **Space** within six metres of the buoy and watch the red light turn green. **N** switches between sunset and night.
 
-[Scene guide](docs/scene-tour.md) · [Build a game](docs/metal-consumer.md) · [Agent controls](docs/agent.md) · [Benchmarks](docs/benchmarks.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Notices](THIRD_PARTY_NOTICES.md)
+[Scene guide](docs/scene-tour.md) · [Build a game](docs/metal-consumer.md) · [Windows](docs/windows.md) · [Agent controls](docs/agent.md) · [Benchmarks](docs/benchmarks.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Notices](THIRD_PARTY_NOTICES.md)

@@ -1,0 +1,688 @@
+namespace headland
+
+priv fn quiet() -> rakt.core.Input { .{} }
+
+/// The encoder of a device copy: top row first, padded rows, opaque alpha.
+priv fn device_copy(width:u64,height:u64,pixels:[u32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.resize(row_pitch(width)*height,0xcd)
+    for y in 0..height { for x in 0..width {
+        put_word(mut b,(height-1-y)*row_pitch(width)+x*4,(pixels[y*width+x]|0xff000000).to_u64())
+    } }
+    b
+}
+
+/// The tests below break one buffer in many ways. Start from a good one.
+priv fn full_output(w:InstanceWorkload) -> std.bytes.Bytes {
+    match instance_cpu_buffer(w,false) { .Ok(b) => b, .Err(_) => std.bytes.Bytes.new() }
+}
+
+priv fn copy_range(mut b:std.bytes.Bytes,from:u64,to:u64,n:u64) { for i in 0..n { b.set(to+i,b.view_of()[from+i]) } }
+
+test "the recorded route reaches all six checkpoints and cues the rescue once" {
+    let r = replay_course(.Signal)
+    assert r.points == signal_route() && r.rescue_tick == 390 && r.cues == 1
+    assert std.json.encode(r.points) == r#"[{"tick":0,"x_cm":0,"z_cm":0,"range_cm":3354,"rescued":false},{"tick":240,"x_cm":420,"z_cm":1958,"range_cm":1354,"rescued":false},{"tick":389,"x_cm":613,"z_cm":2850,"range_cm":450,"rescued":false},{"tick":390,"x_cm":613,"z_cm":2850,"range_cm":450,"rescued":true},{"tick":420,"x_cm":613,"z_cm":2850,"range_cm":450,"rescued":true},{"tick":480,"x_cm":613,"z_cm":2850,"range_cm":450,"rescued":true}]"#
+    let s = route_state(480,false)
+    assert std.f64.abs(s.x-6.13236) < 0.001 && std.f64.abs(s.z-28.50195) < 0.001 && std.f64.abs(s.yaw-0.2132) < 0.0001
+}
+
+test "a replay repeats exactly and its digest notices other controls" {
+    let a = replay_course(.Signal)
+    assert a.digest == replay_course(.Signal).digest && a.digest.len() == 64
+    let silent = replay_course(.Unanswered)
+    assert silent.rescue_tick == 0 && silent.cues == 0 && silent.digest != a.digest
+    assert !silent.points[5].rescued && silent.points[5].range_cm == 450
+    let straight = replay_course(.Unsteered)
+    assert straight.rescue_tick == 0 && straight.points[2].range_cm > 600 && straight.digest != a.digest
+}
+
+test "a rescue needs a fresh press within six metres" {
+    let s = State {x:6.0,z:20.0}
+    let held = rakt.core.Input {start:true}
+    assert !step(mut s,held,false,false).rescued_now
+    // Drift into range with the key still down. The old press must not count.
+    s.z = 28.0
+    for _ in 0u64..5 { assert !step(mut s,held,false,false).rescued_now && !rescued(s) }
+    let _ = step(mut s,quiet(),false,false)
+    let e = step(mut s,held,false,false)
+    assert e.rescued_now && s.rescue_tick == s.tick && e.range_cm == 500
+    // One rescue only, however often the key goes down again.
+    let _ = step(mut s,quiet(),false,false)
+    assert !step(mut s,held,false,false).rescued_now
+    let far = State {x:6.0,z:26.99}
+    assert !step(mut far,held,false,false).rescued_now
+}
+
+test "the light switches once per press and never moves the boat" {
+    let s = new_state()
+    assert step(mut s,quiet(),true,false).night_toggled && s.night
+    for _ in 0u64..4 { assert !step(mut s,quiet(),true,false).night_toggled && s.night }
+    let _ = step(mut s,quiet(),false,false)
+    assert step(mut s,quiet(),true,false).night_toggled && !s.night
+    assert s.x == 0.0 && s.z == 0.0 && s.yaw == 0.0
+    let day = route_state(390,false)
+    let dark = route_state(390,true)
+    assert dark.night && !day.night && dark.x == day.x && dark.rescue_tick == 390
+}
+
+test "reset clears pose, look, held controls, rescue and light in one press" {
+    let s = route_state(420,true)
+    look(mut s,1.2,-0.4)
+    s.held = .{up:true,right:true}
+    let keys = rakt.core.Input {up:true,start:true}
+    let e = step(mut s,keys,true,true)
+    assert e.reset_done && !e.rescued_now && !e.night_toggled && e.range_cm == 3354
+    assert s.x == 0.0 && s.z == 0.0 && s.yaw == 0.0 && s.speed == 0.0 && s.turn == 0.0 && s.tick == 0
+    assert !rescued(s) && !s.night && s.look_yaw == 0.0 && s.look_pitch == 0.0
+    assert !s.held.up && !s.held.right && !s.held.start
+    // The same key press does not reset again, and held keys stay spent.
+    let next = step(mut s,keys,true,true)
+    assert !next.reset_done && !next.night_toggled && s.tick == 1 && !s.night
+    s.x = 6.0
+    s.z = 28.0
+    s.speed = 0.0
+    assert !step(mut s,keys,false,false).rescued_now
+    // After a reset the route plays as from a new start.
+    let _ = step(mut s,quiet(),false,false)
+    let _ = step(mut s,quiet(),false,true)
+    for i in 0..TICKS { let _ = step(mut s,pilot(i),false,false) }
+    assert checkpoint(s) == signal_route()[5]
+}
+
+test "look turns only the camera, wraps, clamps and recenters" {
+    let s = new_state()
+    let plain = camera(s,s.look_yaw,s.look_pitch)
+    look(mut s,0.5,0.25)
+    let turned = camera(s,s.look_yaw,s.look_pitch)
+    assert turned.yaw == plain.yaw+0.5 && turned.pitch == plain.pitch+0.25 && s.yaw == 0.0
+    look(mut s,9.0,99.0)
+    assert s.look_pitch == 1.4 && std.f64.abs(s.look_yaw) <= std.f64.PI
+    look(mut s,std.f64.NAN,0.0)
+    look(mut s,0.0,-99.0)
+    assert s.look_pitch == -1.4 && std.f64.is_finite(s.look_yaw)
+    recenter(mut s)
+    assert camera(s,s.look_yaw,s.look_pitch).yaw == plain.yaw && camera(s,0.0,99.0).pitch == plain.pitch+1.4
+    assert plain.focal_px == 190.0 && plain.near_m == 0.25 && std.f64.abs(plain.eye.y-2.3) < 0.000001
+}
+
+test "losing the focus forgets held keys, and the boat stays in bounds" {
+    let s = new_state()
+    let _ = step(mut s,.{up:true,start:true},true,false)
+    release(mut s)
+    assert !s.held.up && !s.held.start && s.night && s.tick == 1
+    for heading in [0.0f64,1.57079632679,3.14159265359,-1.57079632679] {
+        let b = State {yaw:heading}
+        for _ in 0u64..550 {
+            let _ = step(mut b,.{up:true},false,false)
+            assert b.x >= -14.0 && b.x <= 14.0 && b.z >= -16.0 && b.z <= 35.0 && range_m(b) >= 4.499999
+        }
+    }
+    let edge = State {x:1.96,z:35.0,yaw:1.57079632679,speed:6.5}
+    let _ = step(mut edge,.{up:true},false,false)
+    assert edge.z <= 35.0 && range_m(edge) >= 4.499999
+}
+
+test "split and fused pictures match at every checkpoint of both sizes" {
+    provide { std.sys.Clock.Live,std.sys.SystemFs } {
+        let digests:Vec<str> = []
+        for scale in [1u64,4] { for q in [("departure",0u64,false),("pre-rescue",389,false),("rescued",390,false),("night",390,true)] {
+            let f = scene_frame(route_state(q.1,q.2),scale,0.0,0.0) ?? { assert false; return }
+            let made = frame_report(q.0,f,.None)
+            assert made is .Ok(_)
+            let .Ok(r) = made else { return }
+            assert r.difference.pixels == 57600*scale*scale && r.difference.outside == 0 && r.difference.max_error == 0.0
+            assert r.split_attachment_bytes == 9*r.fused_attachment_bytes && r.triangles <= MOST_TRIANGLES && r.upload_bytes <= MOST_UPLOAD
+            assert r.probes[0].rgb == (if r.rescued { "0x22d668" } else { "0xe5392f" })
+            for d in digests { assert d != r.digest }
+            digests.push(r.digest.clone())
+        } }
+    }
+}
+
+test "without the signal the buoy keeps its red lamp" {
+    provide { std.sys.Clock.Live } {
+        let s = new_state()
+        for i in 0u64..420 { let keys = pilot(i); keys.start = false; let _ = step(mut s,keys,false,false) }
+        let f = scene_frame(s,1,0.0,0.0) ?? { assert false; return }
+        let .Ok(p) = rakt.graph.capture_cpu(f.graph,f.layers.view_of(),f.camera,true) else { assert false; return }
+        let (x,y) = landmark(f,lamp_point(420)) ?? { assert false; return }
+        assert !f.rescued && p.pixels[y*320+x] == LAMP_RED
+        let green = 0u64
+        for c in p.pixels { if c == LAMP_GREEN { green += 1 } }
+        assert green == 0
+    }
+}
+
+test "the scene fills the picture in every direction and refuses bad requests" {
+    provide { std.sys.Clock.Live } {
+        let s = route_state(300,false)
+        for q in [(0.0f64,1.4f64),(0.0,-1.4),(1.57,0.0),(3.1,0.3),(-2.0,-0.7)] {
+            let f = scene_frame(s,1,q.0,q.1) ?? { assert false; return }
+            let .Ok(p) = rakt.graph.capture_cpu(f.graph,f.layers.view_of(),f.camera,true) else { assert false; return }
+            let a = audit_graph(f,p.pixels.view_of())
+            assert coverage_sound(a) && a.bare == 0
+        }
+    }
+    let s = new_state()
+    assert scene_frame(s,0,0.0,0.0) is .None && scene_frame(s,7,0.0,0.0) is .None
+    assert scene_frame(s,1,std.f64.NAN,0.0) is .None && render_graph(4294967300) is .None
+}
+
+test "the coverage audit notices ties, wrong colors and touching surfaces" {
+    let blank = Vec.filled<u32>(64,0)
+    // A corner on a pixel center.
+    let a = cover(8,8)
+    let one:f32 = 1.0
+    let near:f32 = 0.25
+    let p = [Clip {x:-0.875,y:-0.875,z:near,w:one},.{x:0.875,y:-0.875,z:near,w:one},.{x:-0.875,y:0.875,z:near,w:one}]
+    cover_triangle(mut a,p[..],0x102030)
+    let first = settle_cover(a,blank.view_of())
+    assert first.ties > 0 && first.different > 0 && !coverage_sound(first)
+    // Two colors at one depth.
+    cover_triangle(mut a,p[..],0x405060)
+    assert settle_cover(a,blank.view_of()).depth_step == 0.0
+}
+
+/// The same triangle for a device that cuts at the border of the picture and
+/// rounds the new corners to 1/256 pixel, as WARP does. Others cut far outside.
+priv fn cut_at_border(p:[Clip;3],w:f64,h:f64) -> Vec<[Clip;3]> {
+    let points:Vec<[f64;3]> = []
+    for c in p { points.push([(c.x.to_f64()+1.0)*0.5*w,(c.y.to_f64()+1.0)*0.5*h,c.z.to_f64()]) }
+    for side in 0u64..4 {
+        let kept:Vec<[f64;3]> = []
+        for i in 0..points.len() {
+            let a = points[i]
+            let b = points[(i+1)%points.len()]
+            let from = [a[0],w-a[0],a[1],h-a[1]][side]
+            let to = [b[0],w-b[0],b[1],h-b[1]][side]
+            if from >= 0.0 { kept.push(a) }
+            if (from >= 0.0) != (to >= 0.0) {
+                let t = from/(from-to)
+                kept.push([std.f64.round((a[0]+(b[0]-a[0])*t)*256.0)/256.0,std.f64.round((a[1]+(b[1]-a[1])*t)*256.0)/256.0,a[2]+(b[2]-a[2])*t])
+            }
+        }
+        points = move kept
+    }
+    let out:Vec<[Clip;3]> = []
+    let one:f32 = 1.0
+    for i in 2..points.len() {
+        let q = [Clip {x:0.0,y:0.0,z:0.0,w:one};3]
+        for k in 0u64..3 {
+            let a = points[[0u64,i-1,i][k]]
+            q[k] = .{x:(a[0]/w*2.0-1.0).to_f32(),y:(a[1]/h*2.0-1.0).to_f32(),z:a[2].to_f32(),w:one}
+        }
+        out.push(q)
+    }
+    out
+}
+
+priv fn drawn(s:Shot,m:rakt.spatial.Indexed,cuts:bool) -> Cover {
+    let a = cover(s.lens.width,s.lens.height)
+    let w = s.lens.width.to_f64()
+    let h = s.lens.height.to_f64()
+    let v = m.vertices.view_of()
+    let ids = m.indices.view_of()
+    for t in 0..ids.len()/12 {
+        let p = [Clip {x:0.0,y:0.0,z:0.0,w:1.0};3]
+        for k in 0u64..3 {
+            let at = std.bytes.load_u32_le(ids,t*12+k*4).to_u64()*16
+            let q = project(s,rakt.spatial.v(real(v,at).to_f64(),real(v,at+4).to_f64(),real(v,at+8).to_f64()))
+            p[k].x = (q.x/w*2.0-1.0).to_f32()
+            p[k].y = (q.y/h*2.0-1.0).to_f32()
+            p[k].z = (0.25/q.z).to_f32()
+        }
+        if cuts { for q in cut_at_border(p,w,h) { cover_triangle(mut a,q[..],0xffb07a) } }
+        else { cover_triangle(mut a,p[..],0xffb07a) }
+    }
+    a
+}
+
+test "the border moved a cloud edge across a pixel center until meshes ended inside it" {
+    let s = shot(scene_eye(390),1,6.5,false)
+    let p = [settle(s,-5.875,124.0,740.0),settle(s,91.125,120.625,740.0),settle(s,91.125,121.875,740.0)]
+    let i = 123*320+8u64
+    // As it was: the edge passes 0.00016 pixel below the center of (8,123).
+    let raw = mesh(1)
+    append(mut raw,p,0xffb07a)
+    let whole = drawn(s,raw,false)
+    let cut = drawn(s,raw,true)
+    assert whole.colors[i] == 0xffb07a && cut.colors[i] == 0
+    let old = settle_cover(whole,whole.colors.view_of())
+    assert old.ties == 0 && old.clipped == 1 && !coverage_sound(old)
+    // As it is: both kinds of device cover the same pixels.
+    let m = mesh(1)
+    face(mut m,s,p[0],p[1],p[2],0xffb07a)
+    let whole = drawn(s,m,false)
+    assert whole.colors == drawn(s,m,true).colors && coverage_sound(settle_cover(whole,whole.colors.view_of()))
+    // A triangle wholly beyond one side is dropped and needs no cut.
+    let away = drawn(s,sealed(s,mesh(1)),false)
+    assert away.audit.triangles == 1 && away.audit.clipped == 0
+}
+
+priv fn scene_eye(tick:u64) -> rakt.spatial.Camera { camera(route_state(tick,false),0.0,0.0) }
+
+test "triangles across every side and corner lose only their part outside" {
+    let s = shot(scene_eye(0),1,0.0,false)
+    let moved = 0u64
+    let sides = [0u64;4]
+    for n in 0u64..240 {
+        // Corners around a point of the border, up to 160 pixels away.
+        let t = chance(n*9+1)
+        let (x,y) = [(0.0f64,180.0*t),(320.0,180.0*t),(320.0*t,0.0),(320.0*t,180.0)][n%4]
+        let p = [Spot {at:v(0.0,0.0,0.0),x:0.0,y:0.0,z:0.0};3]
+        for k in 0u64..3 {
+            let r = ((n/4+k)&3).to_f64()*0.125
+            p[k] = settle(s,snap(x+(chance(n*9+k*2+2)-0.5)*320.0,0.125),snap(y+(chance(n*9+k*2+3)-0.5)*170.0,r),20.0+100.0*chance(n*9+k+7000))
+        }
+        if area(p[0],p[1],p[2]) < 0.0 { let q = p[1]; p[1] = p[2]; p[2] = q }
+        let raw = mesh(1)
+        append(mut raw,p,1)
+        let m = mesh(1)
+        face(mut m,s,p[0],p[1],p[2],1)
+        let before = drawn(s,raw,false)
+        if before.colors != drawn(s,raw,true).colors { moved += 1 }
+        let after = drawn(s,m,false)
+        assert after.colors == drawn(s,m,true).colors && after.audit.clipped == 0 && after.audit.ties == 0
+        if before.audit.clipped == 1 && after.audit.triangles > 0 { sides[n%4] += 1 }
+        // A cut edge moves by less than half a pixel.
+        for i in 0..before.colors.len() { if before.colors[i] != after.colors[i] {
+            let c = Spot {at:v(0.0,0.0,0.0),x:(i%320).to_f64()+0.5,y:(i/320).to_f64()+0.5,z:0.0}
+            let near = std.f64.INFINITY
+            for k in 0u64..3 {
+                let a = p[k]
+                let b = p[(k+1)%3]
+                near = std.f64.min(near,std.f64.abs(area(a,b,c))/std.f64.sqrt((b.x-a.x)*(b.x-a.x)+(b.y-a.y)*(b.y-a.y)))
+            }
+            assert near < 0.5
+        } }
+    }
+    // The untouched triangles must show the fault that this prevents.
+    assert moved > 0
+    for n in sides { assert n > 25 }
+}
+
+test "cut neighbours never overlap at one depth" {
+    provide { std.sys.Clock.Live } {
+        // Sky cells whose shared corner lies just above the picture. Corners on
+        // two heights would cross over and leave two colors at one depth.
+        let f = scene_frame(route_state(407,false),1,0.933529052734375,0.48594970703125) ?? { assert false; return }
+        let .Ok(p) = rakt.graph.capture_cpu(f.graph,f.layers.view_of(),f.camera,true) else { assert false; return }
+        let a = audit_graph(f,p.pixels.view_of())
+        assert coverage_sound(a) && a.bare == 0
+    }
+}
+
+test "no picture that WARP drew differently reaches the border any more" {
+    // Tick, scale and look of pictures whose sky, sea, rocks or coast lost a pixel.
+    for q in [(60u64,1u64,0.0f64,0.0f64),(160,1,0.0,0.0),(200,1,0.0,0.0),(360,1,0.0,0.0),(390,1,0.0,0.0),(400,1,0.0,0.0),(480,1,0.0,0.0),
+              (0,3,0.0,0.0),(240,3,0.0,0.0),(390,3,0.0,0.0),(0,4,0.0,0.0),(390,4,0.0,0.0),(390,4,-1.2,0.1),(390,4,0.6,-0.15),(390,4,0.3,-0.7),
+              (0,6,0.0,0.0),(390,6,0.0,0.0)] {
+        let f = scene_frame(route_state(q.0,false),q.1,q.2,q.3) ?? { assert false; return }
+        let blank = Vec.filled<u32>(57600*q.1*q.1,0)
+        let a = audit_graph(f,blank.view_of())
+        assert a.triangles > 1000 && a.clipped == 0 && a.ties == 0 && a.bare == 0 && a.drift_px < 0.001953125
+    }
+}
+
+test "one color code and another pass ID fail the exact comparison" {
+    provide { std.sys.Clock.Live } {
+        let f = scene_frame(new_state(),1,0.0,0.0) ?? { assert false; return }
+        let .Ok(a) = rakt.graph.capture_cpu(f.graph,f.layers.view_of(),f.camera,false) else { assert false; return }
+        let .Ok(b) = rakt.graph.capture_cpu(f.graph,f.layers.view_of(),f.camera,true) else { assert false; return }
+        assert verify_graph_readback(a,b) is .Ok(_)
+        b.pixels[777] = b.pixels[777]^0x000100
+        let .Ok(d) = rakt.graph.compare(a,b,0.0) else { assert false; return }
+        assert d.outside == 1 && d.max_error == 1.0/255.0
+        assert verify_graph_readback(a,b) is .Err("pixel_mismatch")
+        b.pixels[777] = a.pixels[777]
+        b.trace.schedule.steps[2].id = 83
+        assert rakt.graph.compare(a,b,0.0) is .Err("pass_order") && verify_graph_readback(a,b) is .Err("pass_order")
+    }
+}
+
+test "a BGRA8 readback restores the frame, and a flip or a channel swap fails the probes" {
+    provide { std.sys.Clock.Live } {
+        let f = scene_frame(route_state(390,false),1,0.0,0.0) ?? { assert false; return }
+        let .Ok(p) = rakt.graph.capture_cpu(f.graph,f.layers.view_of(),f.camera,true) else { assert false; return }
+        let copy = device_copy(320,180,p.pixels.view_of())
+        assert copy.len() == 230400 && row_pitch(320) == 1280 && row_pitch(1280) == 5120 && row_pitch(257) == 1280
+        let back = readback_pixels(320,180,copy.view_of()) ?? { assert false; return }
+        assert back == p.pixels && landmark_probes(f,back.view_of()) is .Ok(_)
+        assert readback_pixels(320,180,copy.view_of()[4..]) is .None && readback_pixels(0,180,[]) is .None
+        let flipped:Vec<u32> = []
+        let swapped:Vec<u32> = []
+        for i in 0..back.len() {
+            let c = back[i]
+            flipped.push(back[(179-i/320)*320+i%320])
+            swapped.push(((c&255)<<16)|(c&0xff00)|((c>>16)&255))
+        }
+        assert landmark_probes(f,flipped.view_of()) is .Err(_) && landmark_probes(f,swapped.view_of()) is .Err(_)
+        assert landmark_probes(f,[]) is .Err("image_extent")
+    }
+}
+
+test "an odd width keeps its rows apart in the padded copy" {
+    let pixels:Vec<u32> = []
+    for i in 0u32..(257*3) { pixels.push(i*7919&0xffffff) }
+    let copy = device_copy(257,3,pixels.view_of())
+    assert copy.len() == 3840 && readback_pixels(257,3,copy.view_of()) == .Some(pixels.clone())
+}
+
+test "the ridge draws last and stays behind the buoy and the lighthouse" {
+    provide { std.sys.Clock.Live } {
+        let f = scene_frame(route_state(390,false),1,0.0,0.0) ?? { assert false; return }
+        let g = f.graph
+        assert g.passes[0].id == 82 && g.passes[1].id == 47 && g.passes[2].id == 13
+        assert f.layers[0].id == 82 && f.layers[2].id == 13
+        let .Ok(n) = hidden_ridge(f) else { assert false; return }
+        assert n > 1000
+    }
+}
+
+test "a baseline profile replaces features and refuses to require them" {
+    let caps = d3d12_capabilities()
+    assert caps.backend == .D3D12 && caps.fusion && !(caps.tile || caps.hdr || caps.msaa4 || caps.fetch || caps.indirect || caps.arrays)
+    for scale in [1u64,4] {
+        let f = scene_frame(new_state(),scale,0.0,0.0) ?? { assert false; return }
+        let .Ok(p) = profile_inspection(f) else { assert false; return }
+        assert p.pass == 47 && p.fetch == .Snapshot && p.indirect == .Direct && p.arrays == .SplitSlices
+        assert p.snapshot_bytes == 230400*scale*scale && p.groups == 2
+        assert p.required == "unsupported_fetch" && p.cleared == "fetch_source" &&
+               p.extra_resource == "raster_resources" && p.raster == "raster_operation"
+    }
+}
+
+test "every refused request gives its documented reason" {
+    provide { std.sys.Clock.Live } {
+        let f = scene_frame(new_state(),1,0.0,0.0) ?? { assert false; return }
+        let list = refusals(f)
+        assert list.len() == 15
+        for q in list { assert q.want == q.got }
+    }
+}
+
+test "scene preflight holds the exact budget and names each bad asset" {
+    let f = scene_frame(new_state(),1,0.0,0.0) ?? { assert false; return }
+    let .Ok(p) = scene_preflight(f) else { assert false; return }
+    assert p.target_bytes == (2*320*180+128*128)*8 && p.refused == "target_budget" && p.camera_draws == 3
+    assert p.gaps.len() == 3
+    assert p.gaps[0].asset_id == 47 && p.gaps[0].feature == "shared_opacity_side"
+    assert p.gaps[1].asset_id == 13 && p.gaps[1].feature == "target_extent"
+    assert p.gaps[2].asset_id == 14 && p.gaps[2].feature == "opacity_side"
+}
+
+test "the graph camera fills 80 bytes and pads the rest with zeros" {
+    let f = scene_frame(route_state(240,false),4,0.0,0.0) ?? { assert false; return }
+    let lens = rakt.spatial.projection(f.camera,1280,720)
+    let b = camera_cbv_fixture(lens)
+    let raw = b.view_of()
+    assert b.len() == 256 && real(raw,0).to_f64() == f.camera.eye.x && real(raw,12) == 0.0
+    assert real(raw,16) == lens.side.x.to_f32() && real(raw,28) == 190.0 && real(raw,44) == 1.0
+    assert real(raw,48) == lens.forward.x.to_f32() && real(raw,60) == 0.25 && real(raw,72) == 160.0 && real(raw,76) == 0.0
+    for i in 80u64..256 { assert raw[i] == 0 }
+}
+
+test "packed instances select the same members as the CPU in all three views" {
+    for k in 0u64..3 {
+        let .Ok(w) = instance_workload(4096,4096,k) else { assert false; return }
+        assert w.groups == 64 && w.rows_bytes.len() == 196608 && w.indirect_init_bytes.len() == 200704
+        assert w.view_cbv_bytes.len() == 256 && w.camera_cbv_bytes.len() == 256 && rakt.instances.stats(w.pool).overflow == 0
+        assert rakt.instances.valid_tiers(w.tiers.view_of()) && w.index_counts[0] < w.index_counts[1] && w.index_counts[1] < w.index_counts[2]
+        for g in w.selection.groups { assert g.len() > 0 }
+        for i in 160u64..256 { assert w.view_cbv_bytes.view_of()[i] == 0 }
+        for i in 96u64..256 { assert w.camera_cbv_bytes.view_of()[i] == 0 }
+        let .Ok(r) = instance_report(w) else { assert false; return }
+        assert r.audit.is_empty() && r.audit_reordered.is_empty() && r.audit_tampered == "instance_identity"
+    }
+    assert rakt.instances.indirect_bytes(100000) == 4800512
+}
+
+test "the mirror camera is reflected and keeps what lies above the water" {
+    let .Ok(a) = instance_workload(64,64,0) else { assert false; return }
+    let .Ok(b) = instance_workload(64,64,1) else { assert false; return }
+    let x = a.camera_cbv_bytes.view_of()
+    let y = b.camera_cbv_bytes.view_of()
+    assert real(x,4) == 2.5 && real(y,4) == -4.5 && real(x,44) == 1.0 && real(y,44) == -1.0
+    assert real(x,80) == 0.0 && real(x,84) == 0.0 && real(y,80) == -1.0 && real(y,84) == 1.0
+    assert real(x,28) == 160.0 && real(x,60) == 0.25 && real(x,72) == 160.0
+}
+
+test "an output with room to spare keeps its regions at the capacity" {
+    let .Ok(w) = instance_workload(1000,4096,0) else { assert false; return }
+    assert w.count == 1000 && w.capacity == 4096 && w.groups == 16
+    let b = full_output(w)
+    assert b.len() == 200704 && verify_instances_readback(w,b.view_of()).is_empty()
+    let n = w.selection.groups[2].len()
+    assert n > 1 && word(b.view_of(),64+4).to_u64() == n
+    let first:u64 = 96+2*4096*16
+    assert word(b.view_of(),first+8) == 1 && word(b.view_of(),first+12) == 2
+}
+
+test "one instance leaves two tiers empty and draws nothing in them" {
+    let .Ok(w) = instance_workload(1,8,0) else { assert false; return }
+    let b = full_output(w)
+    assert w.selection.draws == 1 && w.selection.visible == 1 && verify_instances_readback(w,b.view_of()).is_empty()
+    assert word(b.view_of(),4) == 0 && word(b.view_of(),36) == 0 && word(b.view_of(),68) == 1
+    // The lamp looks the other way and sees none.
+    let .Ok(away) = instance_workload(1,8,2) else { assert false; return }
+    assert away.selection.visible == 0 && verify_instances_readback(away,full_output(away).view_of()).is_empty()
+}
+
+test "the instance audit names each kind of damage" {
+    let .Ok(w) = instance_workload(4096,4096,0) else { assert false; return }
+    let good = full_output(w)
+    let first:u64 = 96+2*4096*16
+    assert w.selection.groups[2].len() > 2 && verify_instances_readback(w,good.view_of()).is_empty()
+    for bit in [first,first+4,first+8,first+12] {
+        let b = good.clone()
+        b.set(bit,b.view_of()[bit]^1)
+        assert verify_instances_readback(w,b.view_of()) == "instance_identity"
+    }
+    // An ID without its upper half.
+    let b = good.clone()
+    put_word(mut b,first+8,0)
+    assert verify_instances_readback(w,b.view_of()) == "instance_identity"
+    // The first member twice.
+    let b = good.clone()
+    copy_range(mut b,first,first+16,16)
+    assert verify_instances_readback(w,b.view_of()) == "instance_identity"
+    let b = good.clone()
+    put_word(mut b,64,w.index_counts[2]+3)
+    assert verify_instances_readback(w,b.view_of()) == "indirect_arguments"
+    let b = good.clone()
+    put_word(mut b,68,w.selection.groups[2].len()-1)
+    assert verify_instances_readback(w,b.view_of()) == "indirect_arguments"
+    let b = good.clone()
+    put_word(mut b,20,1)
+    assert verify_instances_readback(w,b.view_of()) == "instance_overflow"
+    let b = good.clone()
+    b.resize(good.len()-4,0)
+    assert verify_instances_readback(w,b.view_of()) == "result_size"
+    assert verify_instances_readback(w,[]) == "result_size"
+    // The pool moves on while the picture is in flight.
+    let gone = w.selection.groups[2][0].id
+    assert rakt.instances.remove(mut w.pool,gone).is_empty()
+    assert verify_instances_readback(w,good.view_of()) == "stale_reference"
+}
+
+test "a full tier counts the overflow instead of writing past its region" {
+    let .Ok(w) = instance_workload(64,64,0) else { assert false; return }
+    // Start with a count that already fills the finest tier.
+    put_word(mut w.indirect_init_bytes,68,64)
+    let b = full_output(w)
+    assert word(b.view_of(),68) == 64 && word(b.view_of(),84).to_u64() == w.selection.groups[2].len()
+    assert verify_instances_readback(w,b.view_of()) == "instance_overflow"
+    let (e,n) = overflow_control(4)
+    assert e == "instance_overflow" && n == 1
+}
+
+test "instance requests outside the limits are refused" {
+    for q in [(0u64,8u64,0u64),(9,8,0),(1,100001,0)] { assert instance_workload(q.0,q.1,q.2) is .Err("instance_count") }
+    assert instance_workload(1,1,3) is .Err("view_index")
+}
+
+test "short constants and values outside the shader integer range fail before arithmetic" {
+    let .Ok(w) = instance_workload(1,8,0) else { assert false; return }
+    let previous = w.rows_bytes.clone()
+    put_word(mut w.rows_bytes,12,0xffffffff)
+    assert instance_cpu_buffer(w,false) is .Err("int32_range")
+    w.rows_bytes = move previous
+    put_word(mut w.view_cbv_bytes,32,0xffffffff)
+    assert instance_cpu_buffer(w,false) is .Err("int32_range")
+    w.view_cbv_bytes = std.bytes.Bytes.new()
+    w.view_cbv_bytes.push_u32_le(1)
+    assert instance_cpu_buffer(w,false) is .Err("result_size")
+}
+
+test "the instanced picture covers the same pixels under D3D12 rules" {
+    let .Ok(r) = instance_raster_reference() else { assert false; return }
+    let w = r.workload
+    assert w.selection.groups[0].len() == 32 && w.selection.groups[1].len() == 8 && w.selection.groups[2].len() == 4
+    let pixels = r.picture.canvas.rgb.view_of()
+    for backwards in [false,true] {
+        let .Ok(b) = instance_cpu_buffer(w,backwards) else { assert false; return }
+        assert coverage_sound(audit_instances(w,b.view_of(),pixels))
+    }
+    let lit = 0u64
+    for c in pixels { if c != 0 { lit += 1 } }
+    assert lit > 1000 && lit < 57600
+}
+
+test "the pixel shader rounds every color and shade like the CPU" {
+    for c in 0u32..256 { for s in 0u32..256 { assert tint(c,s) == (c*s+127)/255 } }
+}
+
+test "a shift divides by 1024 toward zero as the CPU does" {
+    // The compute shader avoids a signed division with this form.
+    for x in [-2147483648i64,-1049600,-1025,-1024,-1023,-1,0,1,1023,1024,1025,2147483647] {
+        let bias = if x < 0 { 1023i64 } else { 0 }
+        assert (x+bias)>>10 == x/1024
+    }
+}
+
+test "the culled field keeps all that the CPU sees and nothing else" {
+    for k in 0u64..3 {
+        let .Ok(w) = frustum_standard_workload(1000,k) else { assert false; return }
+        assert w.slots == 1000 && w.live == 999 && !w.live_mask[500] && w.groups_x == 16 && w.groups_y == 1
+        assert w.packet.bounds.len() == 32000 && w.packet.planes.len() == 160 && w.packet.plane_count == 5
+        assert w.numbers_cbv_bytes.len() == 256 && word(w.numbers_cbv_bytes.view_of(),4) == 5 && word(w.zero_plane_cbv_bytes.view_of(),4) == 0
+        let a = simulate_frustum_gpu_mask(w,false)
+        let b = simulate_frustum_gpu_mask(w,true)
+        let r = verify_frustum_readback(w,a.view_of(),b.view_of())
+        assert r.ok && r.extra == 0 && r.without_culling == 999 && r.cpu_visible > 0 && r.candidates == r.cpu_visible && r.candidates < 999
+    }
+    assert frustum_standard_workload(1,0) is .Err("slot_count") && frustum_standard_workload(8,3) is .Err("view_index")
+}
+
+test "five boxes on the planes keep the one that float32 cannot separate" {
+    let .Ok(w) = frustum_edge_workload() else { assert false; return }
+    assert w.slots == 5 && w.live == 5 && w.packet.plane_count == 6 && w.packet.planes.len() == 192 && w.groups_x == 1
+    assert w.expected_visible == [false,true,true,false,false]
+    assert w.expected_candidates == [false,true,true,true,false]
+    let a = simulate_frustum_gpu_mask(w,false)
+    let b = simulate_frustum_gpu_mask(w,true)
+    let want = [0i64,1,1,1,0]
+    for i in 0u64..5 { assert word(a.view_of(),i*4) == want[i] && word(b.view_of(),i*4) == 1 }
+    let r = verify_frustum_readback(w,a.view_of(),b.view_of())
+    assert r.ok && r.cpu_visible == 2 && r.candidates == 3 && r.extra == 1 && r.unexpected_extra == 0 && r.missed == 0 && r.without_culling == 5
+    // Keeping the wrong boundary slot (slot 0 or slot 4 instead of slot 3)
+    // still has extra == 1 and missed == 0, so identity must be checked.
+    for wrong_slot in [0u64,4u64] {
+        let bad = a.clone()
+        put_word(mut bad,3*4,0)
+        put_word(mut bad,wrong_slot*4,1)
+        let check = verify_frustum_readback(w,bad.view_of(),b.view_of())
+        assert !check.ok && check.missed == 0 && check.extra == 1 && check.unexpected_extra == 1
+    }
+}
+
+test "the frustum audit catches unwritten, missed, leaked and extra slots" {
+    let .Ok(w) = frustum_standard_workload(1000,0) else { assert false; return }
+    let good = simulate_frustum_gpu_mask(w,false)
+    let all = simulate_frustum_gpu_mask(w,true)
+    let seen = 0u64
+    let hidden = 0u64
+    for i in 0..w.slots { if w.live_mask[i] { if w.expected_visible[i] { seen = i } else { hidden = i } } }
+    let b = good.clone()
+    put_word(mut b,seen*4,2)
+    let r = verify_frustum_readback(w,b.view_of(),all.view_of())
+    assert !r.ok && r.wrong_values == 1 && r.missed == 1
+    put_word(mut b,seen*4,0)
+    let r = verify_frustum_readback(w,b.view_of(),all.view_of())
+    assert !r.ok && r.wrong_values == 0 && r.missed == 1
+    let b = good.clone()
+    put_word(mut b,500*4,1)
+    assert verify_frustum_readback(w,b.view_of(),all.view_of()).hole_leaks == 1
+    let b = good.clone()
+    put_word(mut b,hidden*4,1)
+    let r = verify_frustum_readback(w,b.view_of(),all.view_of())
+    assert !r.ok && r.extra == 1
+    // The control without planes has faults of its own.
+    let c = all.clone()
+    put_word(mut c,hidden*4,0)
+    let r = verify_frustum_readback(w,good.view_of(),c.view_of())
+    assert !r.ok && r.without_culling == 998 && r.wrong_values == 1
+    let c = all.clone()
+    put_word(mut c,500*4,1)
+    assert verify_frustum_readback(w,good.view_of(),c.view_of()).hole_leaks == 1
+    assert !verify_frustum_readback(w,good.view_of(),good.view_of()).ok
+    assert !verify_frustum_readback(w,[],all.view_of()).ok && !verify_frustum_readback(w,good.view_of(),[]).ok
+}
+
+test "shader numbers and dispatch sizes refuse what a device cannot take" {
+    let k = rakt.drawlist.frustum_kernel()
+    for bad in [std.f64.NAN,-1.0,0.5,4294967296.0] { assert rakt.shade.pack(k,[bad,1.0]) is .None }
+    assert rakt.shade.pack(k,[1.0]) is .None && rakt.shade.pack(k,[1000.0,5.0]) is .Some(_)
+    assert rakt.shade.spread(k,0) is .None && rakt.shade.spread(k,1000) == .Some((16,1))
+}
+
+test "all six shaders have one main and the registers of the contract" {
+    let .Ok(list) = hlsl_sources() else { assert false; return }
+    let names:Vec<str> = []
+    for q in list { names.push(q.file.clone()); assert shader_fault(q).is_empty() }
+    assert names == ["graph-vs.hlsl","graph-ps.hlsl","instances-cs.hlsl","instances-vs.hlsl","instances-ps.hlsl","frustum-cs.hlsl"]
+    let graph = rakt.graph.draw_stages(.Hlsl)
+    assert list[0].text == graph.vertex && list[1].text == graph.fragment
+    for part in ["StructuredBuffer<InstanceRow> rows : register(t0)","cbuffer InstanceView : register(b0)","RWByteAddressBuffer output : register(u0)",
+                 "InterlockedCompareExchange(head + 4u, at, at + 1u, was)","InterlockedAdd(head + 20u, 1u","96u + 16u * (tier * capacity + at)"] {
+        assert list[2].text.contains(part)
+    }
+    for part in ["cbuffer InstanceCamera : register(b0)","vertices : register(t0)","rows : register(t1)","selected : register(t2)","vertices[id]"] {
+        assert list[3].text.contains(part)
+    }
+    assert list[4].text.contains("(c * v.shade + 127u) / 255u") && list[4].text.contains("/ 255.0f") && list[4].text.contains("discard")
+    for part in ["bounds : register(t0)","planes : register(t1)","candidates : register(u0)","cbuffer Numbers : register(b0)"] {
+        assert list[5].text.contains(part)
+    }
+    let broken = ShaderSource {file:"x",stage:"pixel",text:"float4 main() { return 0;"}
+    assert shader_fault(broken) == "brackets"
+}
+
+test "workload sizes agree with what the builders allocate" {
+    let list = workload_specs()
+    assert list.len() == 6 && list[0].readback_bytes == 230400 && list[1].readback_bytes == 3686400
+    assert list[0].output_bytes == 460800 && list[1].output_bytes == 7372800
+    assert list[2].input_bytes == 196608 && list[2].output_bytes == 200704 && list[2].calls == [64,1,1]
+    assert list[3].input_bytes == 4800000 && list[3].output_bytes == 4800512 && list[3].calls == [1563,1,1]
+    assert list[4].input_bytes == 32160 && list[5].input_bytes == 352
+}
+
+test "the options accept directories and refuse everything else" {
+    let none:Vec<str> = []
+    let plain = options(none.view_of()) ?? { assert false; return }
+    assert plain.fixtures is .None && plain.shaders is .None && !plain.scale_check
+    let all = options(["--fixtures","a","--scale-check","--emit-shaders","b"]) ?? { assert false; return }
+    assert all.fixtures == .Some("a") && all.shaders == .Some("b") && all.scale_check
+    assert options(["--fixtures"]) is .None && options(["--fixtures","--scale-check"]) is .None && options(["--gpu"]) is .None
+}
+
+test "the reference holds, repeats and says that no device ran" {
+    provide { std.sys.Clock.Live,std.sys.SystemFs } {
+        let a = reference(.{})
+        assert a.ok && a.faults.is_empty() && !a.executed && a.device_status == "skipped_cpu_reference_only"
+        let b = reference(.{})
+        assert a.deterministic_digest == b.deterministic_digest
+        assert std.json.encode(a.deterministic) == std.json.encode(b.deterministic)
+    }
+}

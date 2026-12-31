@@ -1,0 +1,71 @@
+namespace rakt.signal
+
+// argv[0] can be just "LastLight". Read assets beside the running executable
+// even when the player was launched through PATH or from another directory.
+@target(os: "windows")
+priv extern service Module {
+    fn filename(module:u64,@ptr mut path:[u16],room:u32) -> u32 = "GetModuleFileNameW"
+}
+
+priv fn directory() -> Result<str,str> needs { Module } {
+    let wide = Vec.filled<u16>(32768,0)
+    let room = wide.len().to_u32()
+    let n = Module.filename(0,mut wide,room).to_u64()
+    if n == 0 || n >= wide.len() { return .Err("cannot locate the player") }
+    let path = std.utf16.utf16_to_utf8_strict(wide.view_of()[0..n]) ?? return .Err("player path is not Unicode")
+    let exe = std.path.OsPath.from_str(path)
+    let base = exe.parent_in(.Windows) ?? return .Err("no parent for the player")
+    .Ok(std.text.from_utf8_lossy(base))
+}
+
+@derive(std.Json)
+priv struct Program { file:str, entry:str, target:str, bytes:u64, blake3:str }
+@derive(std.Json)
+priv struct Manifest { schema:u64, programs:Vec<Program> }
+priv struct Shaders { vs:std.bytes.Bytes, ps:std.bytes.Bytes }
+
+priv fn stage_matches(p:Program,name:str,entry:str,profile:str) -> bool {
+    p.file == name && p.entry == entry && p.target == profile &&
+        p.bytes >= 32 && p.bytes <= 4194304 && p.blake3.len() == 64
+}
+
+priv fn manifest(text:str) -> Result<Manifest,str> {
+    let m = std.json.decode<Manifest>(text) ?? return .Err("invalid shaders.json")
+    if m.schema != 1 || m.programs.len() != 2 ||
+        !stage_matches(m.programs[0],"signal-vs.dxbc","drawWorld","vs_5_1") ||
+        !stage_matches(m.programs[1],"signal-ps.dxbc","shadeWorld","ps_5_1") {
+        return .Err("expected the two Last Light shader stages")
+    }
+    .Ok(move m)
+}
+
+priv fn load_code(base:str,p:Program,stage:u32) -> Result<std.bytes.Bytes,str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(std.path.join(base,p.file),p.bytes) ?? return .Err("cannot read ${p.file}")
+    if bytes.len() != p.bytes || std.enc.hex_32(std.hash.blake3(bytes.view_of())) != p.blake3 {
+        return .Err("size or content mismatch for ${p.file}")
+    }
+    let kind = d3d12.inspect(bytes.view_of())?
+    if kind.stage != stage || kind.model != 0x51 { return .Err("wrong stage in ${p.file}") }
+    .Ok(move bytes)
+}
+
+/// Detect packaging mistakes and damaged files before opening a device.
+/// The manifest travels with the package and is not a digital signature.
+priv fn shaders(base:str) -> Result<Shaders,str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(std.path.join(base,"shaders.json"),4096) ?? return .Err("cannot read shaders.json")
+    let m = manifest(raw.to_str() ?? return .Err("invalid shader manifest encoding"))?
+    let vs = load_code(base,m.programs[0],d3d12.VERTEX)?
+    let ps = load_code(base,m.programs[1],d3d12.PIXEL)?
+    .Ok(.{vs:move vs,ps:move ps})
+}
+
+test "the shader manifest cannot select a different file, stage or oversized read" {
+    let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let p = Program {file:"signal-vs.dxbc",entry:"drawWorld",target:"vs_5_1",bytes:2048,blake3:h}
+    assert stage_matches(p,"signal-vs.dxbc","drawWorld","vs_5_1")
+    assert !stage_matches(p,"../signal-vs.dxbc","drawWorld","vs_5_1")
+    assert !stage_matches(p,"signal-vs.dxbc","drawWorld","ps_5_1")
+    p.bytes = 4194305
+    assert !stage_matches(p,"signal-vs.dxbc","drawWorld","vs_5_1")
+    assert manifest(r#"{"schema":1,"programs":[]}"#) is .Err(_)
+}

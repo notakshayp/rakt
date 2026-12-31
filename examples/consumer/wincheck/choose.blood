@@ -1,0 +1,333 @@
+namespace wincheck
+
+/// One selection on the device against `rakt.instances.select`.
+@derive(std.Json)
+pub struct SelectRow {
+    pub view:str, pub count:u64, pub capacity:u64, pub groups:u64
+    /// Rows that the CPU and the device keep, and how many go to each detail.
+    pub visible:u64, pub selected:u64, pub cpu_tiers:Vec<u64>, pub device_tiers:Vec<u64>
+    /// Rows the device left out, rows it kept although the CPU does not, rows in
+    /// another detail, rows twice, and members with a wrong slot, ID or tier word.
+    pub missed:u64, pub false_positives:u64, pub wrong_tier:u64, pub repeated:u64, pub garbled:u64, pub overflow:u64
+    /// What `rakt.instances.verify` says, empty when all is right.
+    pub verify:str
+}
+/// The instances of one selection, drawn by the device from the records that its
+/// own dispatch wrote, against the CPU picture.
+@derive(std.Json)
+pub struct PictureRow {
+    pub width:u64, pub height:u64
+    /// Rows that the CPU keeps, records handed to ExecuteIndirect, and how many
+    /// instances each of them asked for. The last are read back after the draw.
+    pub instances:u64, pub draws:u64, pub device_tiers:Vec<u64>
+    /// What `rakt.instances.verify` says to the buffer that the draw used.
+    pub verify:str
+    pub pixels:u64, pub covered:u64, pub different:u64, pub max_channel:u64
+    pub alpha_wrong:u64
+    /// Pixels that only one side covers, those of them that the CPU leaves empty
+    /// though the device has a depth there, and depths that are no number.
+    pub coverage_wrong:u64, pub background_wrong:u64, pub depth_not_finite:u64
+    pub depth_worst_relative:f64
+}
+
+/// Count what the device answered, member by member, without `verify`.
+pub fn count_members(w:headland.InstanceWorkload,name:str,b:[u8]) -> SelectRow {
+    let out = SelectRow {view:name.clone(),count:w.count,capacity:w.capacity,groups:w.groups,visible:w.selection.visible,selected:0,cpu_tiers:[],device_tiers:[],
+        missed:0,false_positives:0,wrong_tier:0,repeated:0,garbled:0,overflow:0,verify:headland.verify_instances_readback(w,b)}
+    if b.len() != rakt.instances.indirect_bytes(w.capacity) { out.garbled = 1; return out }
+    let want = Vec.filled<u64>(w.count,3)
+    let got = Vec.filled<u64>(w.count,3)
+    for k in 0u64..3 { out.cpu_tiers.push(w.selection.groups[k].len()); for m in w.selection.groups[k] { want[m.slot] = k } }
+    for k in 0u64..3 {
+        let n = word(b,k*32+4).to_u64()
+        out.device_tiers.push(n)
+        out.overflow += word(b,k*32+20).to_u64()
+        for j in 0..std.num.min<u64>(n,w.capacity) {
+            let at = 96+(k*w.capacity+j)*16
+            let slot = word(b,at).to_u64()
+            out.selected += 1
+            let right = match rakt.instances.at(w.pool,slot) { .Some(a) => a.id == std.bytes.load_u64_le(b,at+4) && word(b,at+12).to_u64() == k, .None => false }
+            if !right { out.garbled += 1; continue }
+            if got[slot] != 3 { out.repeated += 1; continue }
+            got[slot] = k
+            if want[slot] == 3 { out.false_positives += 1 } else if want[slot] != k { out.wrong_tier += 1 }
+        }
+    }
+    for i in 0..w.count { if want[i] != 3 && got[i] == 3 { out.missed += 1 } }
+    out
+}
+priv fn right(q:SelectRow) -> bool { q.verify.is_empty() && q.missed+q.false_positives+q.wrong_tier+q.repeated+q.garbled+q.overflow == 0 && q.selected == q.visible }
+
+/// The buffers of one workload: rows and answer on the card, and the way back.
+priv fn set_up(mut d:d3d12.Device,mut g:Goods,w:headland.InstanceWorkload) -> Result<bool,d3d12.Fault> needs { d3d12.Direct } {
+    let size = w.indirect_init_bytes.len()
+    g.card.push(d3d12.buffer(mut d,w.rows_bytes.len(),.Default,false)?)
+    g.card.push(d3d12.buffer(mut d,size,.Default,true)?)
+    g.back.push(d3d12.buffer(mut d,size,.Readback,false)?)
+    d3d12.begin(mut d)?
+    d3d12.fill_buffer(mut d,mut g.card[ROWS],0,w.rows_bytes.view_of())?
+    d3d12.submit(mut d)?
+    .Ok(true)
+}
+priv const ROWS:u64 = 0
+priv const ANSWER:u64 = 1
+
+/// Reset the arguments, dispatch `times` times and bring the whole buffer back.
+priv fn choose(mut d:d3d12.Device,p:d3d12.Pipeline,mut g:Goods,w:headland.InstanceWorkload,view:[u8],groups:u64,times:u64) -> Result<Vec<u8>,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes } {
+    let size = w.indirect_init_bytes.len()
+    d3d12.begin(mut d)?
+    d3d12.fill_buffer(mut d,mut g.card[ANSWER],0,w.indirect_init_bytes.view_of())?
+    did(d3d12.change_buffer(mut d,mut g.card[ROWS],d3d12.READ) && d3d12.change_buffer(mut d,mut g.card[ANSWER],d3d12.WRITE),"change for the selection")?
+    let c = constants(mut d,view)?
+    for i in 0..times {
+        if i > 0 { did(d3d12.order(mut d,g.card[ANSWER].resource),"order of two selections")? }
+        d3d12.dispatch(mut d,p,.Some(d3d12.lent(c)),[d3d12.all_of(g.card[ROWS])],.Some(d3d12.all_of(g.card[ANSWER])),groups,1,1)?
+    }
+    did(d3d12.copy_buffer(mut d,mut g.back[0],0,mut g.card[ANSWER],0,size),"copy of the selection")?
+    d3d12.finish(mut d)?
+    let all = Vec.filled<u8>(size,0)
+    did(d3d12.read(d,g.back[0],0,mut all),"reading the selection")?
+    .Ok(move all)
+}
+
+priv fn instances(mut d:d3d12.Device,c:Codes,dir:str,mut r:Report) -> Result<bool,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes, d3d12.Indirect, std.sys.Fs } {
+    let p = d3d12.compute_pipeline(mut d,c.choose_cs,.{constants:160,reads:[48,0,0,0],writes:4})?
+    let done = selected(mut d,p,c,dir,mut r)
+    retire_pipeline(mut d,move p,move done)
+}
+priv fn selected(mut d:d3d12.Device,p:d3d12.Pipeline,c:Codes,dir:str,mut r:Report) -> Result<bool,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes, d3d12.Indirect, std.sys.Fs } {
+    selections(mut d,p,mut r)?
+    muddled(mut d,p,mut r)?
+    picture(mut d,p,c,dir,mut r)
+}
+/// One selection with buffers of its own.
+priv fn select_once(mut d:d3d12.Device,p:d3d12.Pipeline,w:headland.InstanceWorkload) -> Result<Vec<u8>,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes } {
+    let g = Goods {}
+    let got:Result<Vec<u8>,d3d12.Fault> = match set_up(mut d,mut g,w) { .Ok(_) => choose(mut d,p,mut g,w,w.view_cbv_bytes.view_of(),w.groups,1), .Err(e) => .Err(move e) }
+    give_back(mut d,move g,move got)
+}
+priv fn selections(mut d:d3d12.Device,p:d3d12.Pipeline,mut r:Report) -> Result<bool,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes } {
+    for q in [(4096u64,4096u64),(3001,4096),(100000,100000)] {
+        for view in 0u64..3 {
+            let w = need("instance_workload",headland.instance_workload(q.0,q.1,view))?
+            let row = count_members(w,["camera","mirror","light"][view],select_once(mut d,p,w)?.view_of())
+            let name = "instances ${row.view} ${row.count}/${row.capacity}"
+            if !right(row) { r.reasons.push("$name: missed ${row.missed}, false ${row.false_positives}, other tier ${row.wrong_tier}, twice ${row.repeated}, garbled ${row.garbled}, ${row.verify}") }
+            if row.visible == 0 || row.visible == row.count { r.reasons.push("$name: the view tests nothing") }
+            r.instances.push(move row)
+        }
+    }
+    .Ok(true)
+}
+
+/// The same dispatch with one thing wrong each time.
+priv fn muddled(mut d:d3d12.Device,p:d3d12.Pipeline,mut r:Report) -> Result<bool,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes } {
+    let w = need("instance_workload",headland.instance_workload(4096,4096,0))?
+    let other = need("instance_workload",headland.instance_workload(4096,4096,2))?
+    let g = Goods {}
+    let done:Result<bool,d3d12.Fault> = match set_up(mut d,mut g,w) { .Ok(_) => muddle(mut d,p,mut g,w,other,mut r), .Err(e) => .Err(move e) }
+    give_back(mut d,move g,move done)
+}
+priv fn muddle(mut d:d3d12.Device,p:d3d12.Pipeline,mut g:Goods,w:headland.InstanceWorkload,other:headland.InstanceWorkload,mut r:Report) -> Result<bool,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes } {
+    let view = w.view_cbv_bytes.view_of()
+    // The number of planes is the third word. Without planes nothing is culled.
+    let open = w.view_cbv_bytes.clone()
+    for k in 8u64..12 { open.set(k,0) }
+    let a = count_members(w,"unculled",choose(mut d,p,mut g,w,open.view_of(),w.groups,1)?.view_of())
+    control(mut r,"instances-no-planes",!a.verify.is_empty() && a.missed == 0 && a.selected == w.count && a.false_positives == w.count-w.selection.visible,a.false_positives,a.verify)
+    let a = count_members(w,"other",choose(mut d,p,mut g,w,other.view_cbv_bytes.view_of(),w.groups,1)?.view_of())
+    control(mut r,"instances-view-of-the-light",!a.verify.is_empty() && a.missed > 0 && a.false_positives > 0,a.missed+a.false_positives,a.verify)
+    let a = count_members(w,"half",choose(mut d,p,mut g,w,view,w.groups/2,1)?.view_of())
+    control(mut r,"instances-half-the-groups",!a.verify.is_empty() && a.false_positives == 0,a.missed,a.verify)
+    let a = count_members(w,"none",choose(mut d,p,mut g,w,view,w.groups,0)?.view_of())
+    control(mut r,"instances-no-dispatch",!a.verify.is_empty() && a.missed == w.selection.visible,a.missed,a.verify)
+    let a = count_members(w,"twice",choose(mut d,p,mut g,w,view,w.groups,2)?.view_of())
+    control(mut r,"instances-arguments-not-reset",!a.verify.is_empty() && a.missed == 0,a.repeated,a.verify)
+    // One bit of the high half of an ID, in the first tier that has members.
+    let good = choose(mut d,p,mut g,w,view,w.groups,1)?
+    let k = 0u64
+    while k < 2 && w.selection.groups[k].is_empty() { k += 1 }
+    let at = 96+k*w.capacity*16+8
+    good[at] = good[at]^1
+    let a = count_members(w,"bit",good.view_of())
+    control(mut r,"instances-one-bit",a.verify == "instance_identity",a.garbled,a.verify)
+    .Ok(true)
+}
+
+/// What to break in a control of the picture. All but `Nothing` leave the picture
+/// or the bytes behind it wrong, and each in a way of its own.
+@derive(Copy,Eq) priv enum Twist {
+    Nothing
+    /// The CPU writes one instance less into each record, after the dispatch.
+    OneLess
+    /// No dispatch, so that the records ask for nothing.
+    NoDispatch
+    /// Every index names the corner after the right one.
+    NextCorner
+    /// The empty background is cleared to a depth, or to no opacity.
+    Behind
+    Clear
+    /// The buffer is left in the state for shaders only.
+    NotRecords
+}
+/// The meshes of the tiers behind one another, and where each begins.
+priv struct Meshes { points:std.bytes.Bytes, ids:std.bytes.Bytes, points_at:[u64;3], ids_at:[u64;3] }
+priv fn meshes(w:headland.InstanceWorkload,twist:Twist) -> Meshes {
+    let m = Meshes {points:std.bytes.Bytes.new(),ids:std.bytes.Bytes.new(),points_at:[0;3],ids_at:[0;3]}
+    for k in 0u64..3 {
+        m.points_at[k] = m.points.len()
+        m.ids_at[k] = m.ids.len()
+        let ids = w.tiers[k].indices.view_of()
+        m.points.push_bytes(w.tiers[k].vertices.view_of())
+        if twist != .NextCorner { m.ids.push_bytes(ids); continue }
+        let corners = (w.tiers[k].vertices.len()/16).to_u32()
+        for i in 0..ids.len()/4 { m.ids.push_u32_le((word(ids,i*4)+1)%corners) }
+    }
+    m
+}
+
+/// Select on the device, then draw from what it wrote.
+priv fn picture(mut d:d3d12.Device,p:d3d12.Pipeline,c:Codes,dir:str,mut r:Report) -> Result<bool,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes, d3d12.Indirect, std.sys.Fs } {
+    let q = need("instance_raster_reference",headland.instance_raster_reference())?
+    let many = d3d12.draw_pipeline(mut d,c.many_vs,c.many_ps,MANY)?
+    let done = pictured(mut d,p,many,q,dir,mut r)
+    retire_pipeline(mut d,move many,move done)
+}
+priv const MANY:d3d12.DrawWish = d3d12.DrawWish {binds:.{constants:96,reads:[16,48,16,0],seen:.Vertex},format:d3d12.BGRA8,depth:.Reverse}
+/// The bytes from one record to the next in the header of `rakt.instances`.
+priv const RECORD:u64 = 32
+priv fn pictured(mut d:d3d12.Device,p:d3d12.Pipeline,many:d3d12.Pipeline,q:headland.InstanceRaster,dir:str,mut r:Report) -> Result<bool,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes, d3d12.Indirect, std.sys.Fs } {
+    let records = d3d12.indexed_draws(mut d,RECORD)?
+    let done = pictures(mut d,p,many,records,q,dir,mut r)
+    let gone = d3d12.drop_draws(mut d,move records)
+    if done is .Ok(_) { gone? }
+    move done
+}
+priv fn pictures(mut d:d3d12.Device,p:d3d12.Pipeline,many:d3d12.Pipeline,records:d3d12.Draws,q:headland.InstanceRaster,dir:str,mut r:Report) -> Result<bool,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes, d3d12.Indirect, std.sys.Fs } {
+    let (row,shown) = signs(mut d,p,many,records,q,.Nothing)?
+    if !picture_right(row) { r.reasons.push("instance picture: ${row.different} of ${row.pixels} pixels differ, by up to ${row.max_channel} of 255, coverage at ${row.coverage_wrong}, ${row.background_wrong} of them in the background, ${row.depth_not_finite} depths are no number, depth by ${row.depth_worst_relative}, ${row.alpha_wrong} not opaque, ${row.verify}") }
+    if row.covered == 0 || row.covered == row.pixels || row.draws != 3 { r.reasons.push("instance picture: covers ${row.covered} pixels with ${row.draws} draws") }
+    keep(mut r,dir,"instances-cpu.png",rakt.spatial.png(q.picture).view_of())
+    keep(mut r,dir,"instances-d3d12.png",colored(row.width,row.height,shown).view_of())
+    r.instance_picture = .Some(move row)
+    let (a,missing) = signs(mut d,p,many,records,q,.OneLess)?
+    control(mut r,"instances-one-sign-less",!picture_right(a) && a.different > 0 && a.verify == "indirect_arguments",a.different,"pixel_mismatch")
+    keep(mut r,dir,"control-instances-one-sign-less.png",colored(a.width,a.height,missing).view_of())
+    // Were a count to come from the CPU, this would still draw something.
+    let (a,_) = signs(mut d,p,many,records,q,.NoDispatch)?
+    control(mut r,"instances-records-not-written",!picture_right(a) && a.covered == 0 && a.different > 0,a.coverage_wrong,a.verify)
+    // The records and members are right here, so only the index buffer can show.
+    let (a,_) = signs(mut d,p,many,records,q,.NextCorner)?
+    control(mut r,"instances-next-corner",!picture_right(a) && a.different > 0 && a.verify.is_empty(),a.different,"pixel_mismatch")
+    // The colors are all right in these two.
+    let (a,_) = signs(mut d,p,many,records,q,.Behind)?
+    control(mut r,"instances-background-has-depth",!picture_right(a) && a.different == 0 && a.verify.is_empty() && a.background_wrong == a.coverage_wrong,a.background_wrong,"background_depth")
+    let (a,_) = signs(mut d,p,many,records,q,.Clear)?
+    control(mut r,"instances-background-not-opaque",!picture_right(a) && a.different == 0 && a.verify.is_empty() && a.coverage_wrong == 0,a.alpha_wrong,"alpha")
+    match signs(mut d,p,many,records,q,.NotRecords) {
+        .Ok(_) => control(mut r,"instances-records-in-another-state",false,0,""),
+        .Err(e) => { if d.lost { return .Err(move e) }; control(mut r,"instances-records-in-another-state",e.call.contains("records is in the wrong state"),1,e.call) }
+    }
+    .Ok(true)
+}
+priv fn apart(a:u32,b:u32) -> u64 { if a > b { (a-b).to_u64() } else { (b-a).to_u64() } }
+priv fn colored(wide:u64,tall:u64,pixels:[u32]) -> std.bytes.Bytes {
+    let rows = std.bytes.Bytes.with_capacity(tall*(1+wide*3))
+    for y in 0..tall { rows.push_byte(0); for x in 0..wide { rows.push_u24_be(pixels[(tall-1-y)*wide+x]) } }
+    rakt.pixels.png_rgb(wide.to_u32(),tall.to_u32(),rows)
+}
+priv fn signs(mut d:d3d12.Device,p:d3d12.Pipeline,many:d3d12.Pipeline,records:d3d12.Draws,q:headland.InstanceRaster,twist:Twist) -> Result<(PictureRow,Vec<u32>),d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes, d3d12.Indirect } {
+    let g = Goods {}
+    let got = draw_signs(mut d,mut g,p,many,records,q,twist)
+    give_back(mut d,move g,move got)
+}
+priv const POINTS:u64 = 2
+priv const CORNERS:u64 = 3
+/// Select, draw and read back in one submission. What the draws take from the
+/// answer of the dispatch has not been to the CPU before.
+priv fn draw_signs(mut d:d3d12.Device,mut g:Goods,p:d3d12.Pipeline,many:d3d12.Pipeline,records:d3d12.Draws,q:headland.InstanceRaster,twist:Twist) -> Result<(PictureRow,Vec<u32>),d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes, d3d12.Indirect } {
+    let w = q.workload
+    let (wide,tall) = (q.picture.width,q.picture.height)
+    let size = w.indirect_init_bytes.len()
+    let m = meshes(w,twist)
+    set_up(mut d,mut g,w)?
+    g.card.push(d3d12.buffer(mut d,m.points.len(),.Default,false)?)
+    g.card.push(d3d12.buffer(mut d,m.ids.len(),.Default,false)?)
+    // Farther away than every sign, yet not nothing.
+    let empty = if twist == .Behind { 0.001 } else { 0.0 }
+    let paint:[f64;4] = [0.0,0.0,0.0,if twist == .Clear { 0.0 } else { 1.0 }]
+    g.color.push(d3d12.image(mut d,.{wide:wide,tall:tall,format:d3d12.BGRA8,uses:d3d12.TARGET,clear:paint})?)
+    g.depth.push(d3d12.image(mut d,.{wide:wide,tall:tall,format:d3d12.DEPTH32,uses:d3d12.DEPTH,clear:[empty,0.0,0.0,0.0]})?)
+    let room = d3d12.room_for(g.color[0])
+    for _ in 0u64..2 { g.back.push(d3d12.buffer(mut d,room,.Readback,false)?) }
+
+    d3d12.begin(mut d)?
+    d3d12.fill_buffer(mut d,mut g.card[POINTS],0,m.points.view_of())?
+    d3d12.fill_buffer(mut d,mut g.card[CORNERS],0,m.ids.view_of())?
+    d3d12.fill_buffer(mut d,mut g.card[ANSWER],0,w.indirect_init_bytes.view_of())?
+    for (i,state) in [(ROWS,d3d12.READ),(POINTS,d3d12.READ),(CORNERS,d3d12.INDEX),(ANSWER,d3d12.WRITE)] { did(d3d12.change_buffer(mut d,mut g.card[i],state),"change for the picture")? }
+    let view = constants(mut d,w.view_cbv_bytes.view_of())?
+    let eye = constants(mut d,w.camera_cbv_bytes.view_of())?
+    if twist != .NoDispatch { d3d12.dispatch(mut d,p,.Some(d3d12.lent(view)),[d3d12.all_of(g.card[ROWS])],.Some(d3d12.all_of(g.card[ANSWER])),w.groups,1,1)? }
+    did(d3d12.order(mut d,g.card[ANSWER].resource),"order of selection and draw")?
+    if twist == .OneLess {
+        for k in 0u64..3 {
+            let less = std.bytes.Bytes.new()
+            less.push_u32_le(std.num.max<u64>(w.selection.groups[k].len(),1).to_u32()-1)
+            d3d12.fill_buffer(mut d,mut g.card[ANSWER],k*RECORD+4,less.view_of())?
+        }
+    }
+    did(d3d12.change_buffer(mut d,mut g.card[ANSWER],if twist == .NotRecords { d3d12.READ } else { d3d12.READ|d3d12.INDIRECT }),"change for the draw")?
+    did(d3d12.clear_color(mut d,mut g.color[0],paint) && d3d12.clear_depth(mut d,mut g.depth[0],empty),"clear")?
+    d3d12.aim_deep(mut d,many,mut g.color[0],mut g.depth[0])?
+    let draws = 0u64
+    for k in 0u64..3 {
+        // Every tier has its record, whether anything was selected for it or not.
+        let mine = d3d12.part_of(g.card[ANSWER],96+k*w.capacity*16,w.capacity*16)
+        let points = d3d12.part_of(g.card[POINTS],m.points_at[k],w.tiers[k].vertices.len())
+        let corners = d3d12.part_of(g.card[CORNERS],m.ids_at[k],w.tiers[k].indices.len())
+        d3d12.draw_from(mut d,many,records,.Some(d3d12.lent(eye)),[points,d3d12.all_of(g.card[ROWS]),mine],corners,d3d12.part_of(g.card[ANSWER],k*RECORD,RECORD))?
+        draws += 1
+    }
+    did(d3d12.copy_buffer(mut d,mut g.back[0],0,mut g.card[ANSWER],0,size),"copy of the selection")?
+    did(d3d12.copy_out(mut d,mut g.color[0],mut g.back[1],0) && d3d12.copy_out(mut d,mut g.depth[0],mut g.back[2],0),"copy of the picture")?
+    d3d12.finish(mut d)?
+    let answer = Vec.filled<u8>(size,0)
+    did(d3d12.read(d,g.back[0],0,mut answer),"reading the selection")?
+    let raw = d3d12.pixels(d,g.color[0],g.back[1],0) ?? return fault("no picture came back")
+    let far = d3d12.pixels(d,g.depth[0],g.back[2],0) ?? return fault("no depth came back")
+    .Ok(judge_signs(q,draws,answer.view_of(),raw.view_of(),far.view_of()))
+}
+
+/// Compare a picture, top row first and without gaps, and the buffer it was drawn
+/// from with the CPU. The pixels come back bottom row first.
+pub fn judge_signs(q:headland.InstanceRaster,draws:u64,answer:[u8],raw:[u8],far:[u8]) -> (PictureRow,Vec<u32>) {
+    let w = q.workload
+    let (wide,tall) = (q.picture.width,q.picture.height)
+    let row = PictureRow {width:wide,height:tall,instances:w.selection.visible,draws:draws,device_tiers:[],verify:headland.verify_instances_readback(w,answer),pixels:wide*tall,
+        covered:0,different:0,max_channel:0,alpha_wrong:0,coverage_wrong:0,background_wrong:0,depth_not_finite:0,depth_worst_relative:0.0}
+    if answer.len() >= 96 { for k in 0u64..3 { row.device_tiers.push(word(answer,k*RECORD+4).to_u64()) } }
+    if raw.len() != wide*tall*4 || far.len() != raw.len() { row.different = row.pixels; row.coverage_wrong = row.pixels; return (move row,[]) }
+    let near = std.f64.max(0.001,w.view.lens.camera.near_m)
+    let pixels:Vec<u32> = Vec.with_capacity(wide*tall)
+    for y in 0..tall { for x in 0..wide {
+        let at = ((tall-1-y)*wide+x)*4
+        let have = word(raw,at)&0xffffff
+        let want = q.picture.canvas.rgb[y*wide+x]&0xffffff
+        let z = q.picture.depth[y*wide+x]*near
+        let shown = number(far,at)
+        pixels.push(have)
+        if raw[at+3] != 255 { row.alpha_wrong += 1 }
+        if have != want { row.different += 1; for k in [0u32,8,16] { row.max_channel = std.num.max<u64>(row.max_channel,apart((have>>k)&255,(want>>k)&255)) } }
+        if !std.f64.is_finite(shown) { row.depth_not_finite += 1 }
+        if shown > 0.0 { row.covered += 1 }
+        if !same_cover(z,shown) { row.coverage_wrong += 1; if z == 0.0 { row.background_wrong += 1 }; continue }
+        // At a pixel of another surface the depth is another one too.
+        if have == want && z > 0.0 { row.depth_worst_relative = std.f64.max(row.depth_worst_relative,std.f64.abs(shown-z)/z) }
+    } }
+    (move row,move pixels)
+}
+/// Whether a depth from the device says the same as the CPU about being covered.
+/// The background is exactly 0, and what is no number is never right.
+pub fn same_cover(want:f64,have:f64) -> bool { std.f64.is_finite(have) && (if want > 0.0 { have > 0.0 } else { have == 0.0 }) }
+pub fn picture_right(q:PictureRow) -> bool { q.verify.is_empty() && q.different+q.alpha_wrong+q.coverage_wrong+q.background_wrong+q.depth_not_finite == 0 && q.depth_worst_relative <= FLOAT_SLACK }

@@ -1,0 +1,289 @@
+namespace wincheck
+
+/// One execution of the scene on the device against `rakt.graph` on the CPU.
+/// Pixels count from the bottom left. Depth is reversed: near over distance.
+@derive(std.Json)
+pub struct SceneRow {
+    pub name:str, pub width:u64, pub height:u64, pub tick:u64, pub night:bool
+    pub plan:str, pub groups:u64, pub submissions:u64, pub draws:u64, pub triangles:u64, pub attachment_bytes:u64
+    pub pixels:u64
+    /// Pixels where the CPU shows a neighbour of another color or layer.
+    pub edge_pixels:u64
+    /// Pixels of another color, those of them that lie on no edge, and those
+    /// whose middle is within 1/512 pixel of the edge of the triangle that the
+    /// CPU shows. A device may move an edge that far. All of them count as wrong.
+    pub different:u64, pub different_inside:u64, pub different_by_a_hair:u64, pub max_error:f64
+    pub alpha_wrong:u64
+    /// Pixels that only one side covers, and pixels of the right color whose
+    /// depth is further off than `slack` allows. The worst one of these is
+    /// `depth_of_slack` times what is allowed.
+    pub coverage_wrong:u64, pub depth_wrong:u64, pub depth_worst:f64, pub depth_of_slack:f64
+    pub first_different:Option<Spot>
+    /// What `landmarks` says: `right`, or why a probe cannot be used here.
+    pub landmarks:str
+    pub colors:u64
+    /// What headland says to the same two pictures, empty when they are equal.
+    pub contract:str
+    pub cpu_digest:str, pub device_digest:str
+}
+
+/// One pixel that differs, with the pass that the CPU shows there.
+@derive(Copy,std.Json)
+pub struct Spot { pub x:u64, pub y:u64, pub pass:u64, pub cpu:u32, pub device:u32, pub cpu_depth:f64, pub device_depth:f64 }
+
+/// What to break in a control.
+@derive(Copy,Eq) priv enum Break { Nothing, ForgetDepth, SkipLast, MoveEye }
+/// A picture from the device: the graph frame, its raw rows and its depth,
+/// bottom row first.
+priv struct Shot { frame:rakt.graph.Frame, raw:Vec<u8>, depth:Vec<f64>, submissions:u64, draws:u64 }
+
+/// The CPU picture again, with depth. An object is the number of a triangle,
+/// from 1. The lists belong to these numbers. Corners are in pixels.
+priv struct Reference { view:rakt.spatial.View, passes:Vec<u64>, slack:Vec<f64>, corners:Vec<[rakt.spatial.Point;3]> }
+/// How far a depth may be off. D3D12 moves a corner to the next of 256 steps in
+/// a pixel, so by 1/512 at most, and the depth goes along with the slope of the
+/// triangle. Float32 adds a millionth of the nearest corner.
+pub fn slack(a:rakt.spatial.Point,b:rakt.spatial.Point,c:rakt.spatial.Point) -> f64 {
+    let ab = rakt.spatial.minus(b,a)
+    let ac = rakt.spatial.minus(c,a)
+    let area = ab.x*ac.y-ab.y*ac.x
+    let float = FLOAT_SLACK*std.f64.max(a.z,std.f64.max(b.z,c.z))
+    if area == 0.0 { return float }
+    (std.f64.abs((ab.z*ac.y-ac.z*ab.y)/area)+std.f64.abs((ac.z*ab.x-ab.z*ac.x)/area))/512.0+float
+}
+pub const FLOAT_SLACK:f64 = 0.000001
+/// How far a point is from the nearest edge of a triangle, in pixels.
+pub fn margin(q:[rakt.spatial.Point],x:f64,y:f64) -> f64 {
+    let least = std.f64.INFINITY
+    for k in 0u64..3 {
+        let a = q[k]
+        let b = rakt.spatial.minus(q[(k+1)%3],a)
+        let long = std.f64.sqrt(b.x*b.x+b.y*b.y)
+        if long > 0.0 { least = std.f64.min(least,std.f64.abs(b.x*(y-a.y)-b.y*(x-a.x))/long) }
+    }
+    least
+}
+
+/// In the order of the plan.
+priv fn reference(f:headland.SceneFrame,plan:rakt.graph.Raster) -> Reference {
+    let scale = plan.lens.height/180
+    let r = Reference {view:rakt.spatial.scaled(f.camera,scale),passes:[0],slack:[0.0],corners:[[rakt.spatial.v(0.0,0.0,0.0);3]]}
+    let near = std.f64.max(0.001,f.camera.near_m)
+    for step in plan.schedule.steps {
+        let points = f.layers[step.source].data.vertices.view_of()
+        let ids = f.layers[step.source].data.indices.view_of()
+        for t in 0..ids.len()/12 {
+            let first = word(ids,t*12).to_u64()*16
+            let p = [place(points,first),place(points,word(ids,t*12+4).to_u64()*16),place(points,word(ids,t*12+8).to_u64()*16)]
+            let q = [rakt.spatial.v(0.0,0.0,0.0);3]
+            for k in 0u64..3 { q[k] = rakt.spatial.screen(rakt.spatial.camera_space(r.view,p[k]),f.camera.focal_px,scale.to_f64()); q[k].z = q[k].z*near }
+            rakt.spatial.triangle(mut r.view,p[0],p[1],p[2],word(points,first+12)&0xffffff,r.passes.len().to_u32())
+            r.passes.push(step.id)
+            r.slack.push(slack(q[0],q[1],q[2]))
+            r.corners.push(q)
+        }
+    }
+    r
+}
+priv fn number(b:[u8],at:u64) -> f64 { std.f32.from_bits(word(b,at)).to_f64() }
+priv fn place(b:[u8],at:u64) -> rakt.spatial.Point { rakt.spatial.v(number(b,at),number(b,at+4),number(b,at+8)) }
+
+/// Draw the plan. Each group of it is a submission of its own, so what a later
+/// group loads has really been stored. The last depth stays readable, which is
+/// the only difference to the plan: it lets go of it there.
+priv fn shoot(mut d:d3d12.Device,p:d3d12.Pipeline,f:headland.SceneFrame,optimize:bool,wrong:Break) -> Result<Shot,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes } {
+    let plan = need("raster_plan",rakt.graph.raster_plan(f.graph,f.layers.view_of(),f.camera,headland.d3d12_capabilities(),optimize))?
+    let g = Goods {}
+    let got = expose(mut d,mut g,p,f,move plan,wrong)
+    give_back(mut d,move g,move got)
+}
+priv fn expose(mut d:d3d12.Device,mut g:Goods,p:d3d12.Pipeline,f:headland.SceneFrame,move plan:rakt.graph.Raster,wrong:Break) -> Result<Shot,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes } {
+    let (wide,tall) = (plan.lens.width,plan.lens.height)
+    let eye = headland.camera_cbv_fixture(plan.lens)
+    if wrong == .MoveEye { let x = std.f32.to_bits((f.camera.eye.x+0.05).to_f32()); for k in 0u64..4 { eye.set(k,((x>>(8*k).to_u32())&255).to_u8()) } }
+    g.card.push(d3d12.buffer(mut d,plan.bytes,.Default,false)?)
+    g.color.push(d3d12.image(mut d,.{wide:wide,tall:tall,format:d3d12.BGRA8,uses:d3d12.TARGET,clear:[0.0,0.0,0.0,1.0]})?)
+    g.depth.push(d3d12.image(mut d,.{wide:wide,tall:tall,format:d3d12.DEPTH32,uses:d3d12.DEPTH})?)
+    let size = d3d12.room_for(g.color[0])
+    for _ in 0u64..2 { g.back.push(d3d12.buffer(mut d,size,.Readback,false)?) }
+    let submissions = 1u64
+    let draws = 0u64
+    d3d12.begin(mut d)?
+    for i in 0..plan.spans.len() {
+        d3d12.fill_buffer(mut d,mut g.card[0],plan.spans[i].vertices,f.layers[i].data.vertices.view_of())?
+        d3d12.fill_buffer(mut d,mut g.card[0],plan.spans[i].indices,f.layers[i].data.indices.view_of())?
+    }
+    did(d3d12.clear_color(mut d,mut g.color[0],[0.0,0.0,0.0,1.0]) && d3d12.clear_depth(mut d,mut g.depth[0],0.0),"clear")?
+    let steps = plan.schedule.steps.len()
+    for i in 0..steps {
+        let step = plan.schedule.steps[i]
+        if i > 0 && step.group != plan.schedule.steps[i-1].group {
+            d3d12.submit(mut d)?
+            submissions += 1
+            d3d12.begin(mut d)?
+            if wrong == .ForgetDepth { did(d3d12.clear_depth(mut d,mut g.depth[0],0.0),"clear")? }
+        }
+        if wrong == .SkipLast && i+1 == steps { break }
+        let s = plan.spans[step.source]
+        did(d3d12.change_buffer(mut d,mut g.card[0],d3d12.READ),"change for the scene")?
+        let c = constants(mut d,eye.view_of())?
+        d3d12.aim_deep(mut d,p,mut g.color[0],mut g.depth[0])?
+        d3d12.draw(mut d,p,.Some(d3d12.lent(c)),[d3d12.part_of(g.card[0],s.vertices,s.indices-s.vertices),d3d12.part_of(g.card[0],s.indices,s.count*4)],s.count,1)?
+        draws += 1
+    }
+    did(d3d12.copy_out(mut d,mut g.color[0],mut g.back[0],0) && d3d12.copy_out(mut d,mut g.depth[0],mut g.back[1],0),"copy of the picture")?
+    d3d12.finish(mut d)?
+    let raw = Vec.filled<u8>(size,0)
+    let far = Vec.filled<u8>(size,0)
+    did(d3d12.read(d,g.back[0],0,mut raw) && d3d12.read(d,g.back[1],0,mut far),"reading the picture")?
+    let row = d3d12.pitch(wide,d3d12.DEPTH32)
+    let pixels = headland.readback_pixels(wide,tall,raw.view_of()) ?? return fault("readback of another size")
+    let z:Vec<f64> = Vec.with_capacity(wide*tall)
+    for y in 0..tall { for x in 0..wide { z.push(number(far.view_of(),(tall-1-y)*row+x*4)) } }
+    .Ok(.{frame:.{width:wide,height:tall,pixels:move pixels,trace:.{schedule:move plan.schedule,timestamps:[]}},raw:move raw,depth:move z,submissions:submissions,draws:draws})
+}
+
+/// Whether a neighbour shows another color or layer. The rim counts as well.
+priv fn edge(q:Reference,i:u64) -> bool {
+    let v = q.view
+    let x = i%v.width
+    let y = i/v.width
+    if x == 0 || y == 0 || x+1 == v.width || y+1 == v.height { return true }
+    for k in [i-1,i+1,i-v.width,i+v.width] { if q.passes[v.objects[k].to_u64()] != q.passes[v.objects[i].to_u64()] || v.canvas.rgb[k] != v.canvas.rgb[i] { return true } }
+    false
+}
+/// Fill in all that the pictures say.
+priv fn judge(mut q:SceneRow,r:Reference,s:Shot) {
+    let v = r.view
+    let near = std.f64.max(0.001,v.camera.near_m)
+    let seen:Set<u32> = Set.new()
+    let row = headland.row_pitch(v.width)
+    for i in 0..v.canvas.rgb.len() {
+        let at = (v.height-1-i/v.width)*row+(i%v.width)*4
+        if s.raw[at+3] != 255 { q.alpha_wrong += 1 }
+        let border = edge(r,i)
+        if border { q.edge_pixels += 1 }
+        let _ = seen.insert(s.frame.pixels[i])
+        let same = s.frame.pixels[i] == v.canvas.rgb[i]&0xffffff
+        if !same { q.different += 1; if !border { q.different_inside += 1 }; if margin(r.corners[v.objects[i].to_u64()][..],(i%v.width).to_f64()+0.5,(i/v.width).to_f64()+0.5) < 1.0/512.0 { q.different_by_a_hair += 1 } }
+        let want = v.depth[i]*near
+        let owner = v.objects[i].to_u64()
+        if !same && q.first_different is .None { q.first_different = .Some(.{x:i%v.width,y:i/v.width,pass:r.passes[owner],cpu:v.canvas.rgb[i],device:s.frame.pixels[i],cpu_depth:want,device_depth:s.depth[i]}) }
+        if !same_cover(want,s.depth[i]) { q.coverage_wrong += 1; continue }
+        // At a pixel of another surface the depth is another one too.
+        if want == 0.0 || !same { continue }
+        let miss = std.f64.abs(s.depth[i]-want)
+        q.depth_worst = std.f64.max(q.depth_worst,miss)
+        q.depth_of_slack = std.f64.max(q.depth_of_slack,miss/r.slack[owner])
+        if miss > r.slack[owner] { q.depth_wrong += 1 }
+    }
+    q.pixels = v.canvas.rgb.len()
+    q.colors = seen.len()
+}
+priv fn difference(cpu:rakt.graph.Frame,s:Shot) -> (u64,f64) { match rakt.graph.compare(cpu,s.frame,0.0) { .Ok(x) => (x.outside,x.max_error), .Err(_) => (cpu.pixels.len(),1.0) } }
+priv fn contract(cpu:rakt.graph.Frame,s:Shot) -> str { match headland.verify_graph_readback(cpu,s.frame) { .Ok(_) => "", .Err(e) => e } }
+
+/// The CPU picture darkened, with every pixel that differs in red.
+priv fn marked(cpu:rakt.graph.Frame,s:Shot) -> std.bytes.Bytes {
+    let rows = std.bytes.Bytes.with_capacity(cpu.height*(1+cpu.width*3))
+    for y in 0..cpu.height {
+        rows.push_byte(0)
+        for x in 0..cpu.width { let i = (cpu.height-1-y)*cpu.width+x; rows.push_u24_be(if cpu.pixels[i]&0xffffff != s.frame.pixels[i] { 0xff2020 } else { (cpu.pixels[i]>>2)&0x3f3f3f }) }
+    }
+    rakt.pixels.png_rgb(cpu.width.to_u32(),cpu.height.to_u32(),rows)
+}
+/// Depth as gray. The root makes what is far away visible.
+priv fn gray(s:Shot) -> std.bytes.Bytes {
+    let most = 0.0f64
+    for z in s.depth { most = std.f64.max(most,z) }
+    let rows = std.bytes.Bytes.with_capacity(s.frame.height*(1+s.frame.width*3))
+    for y in 0..s.frame.height {
+        rows.push_byte(0)
+        for x in 0..s.frame.width {
+            let g = if most > 0.0 { (std.f64.sqrt(s.depth[(s.frame.height-1-y)*s.frame.width+x]/most)*255.0).to_u32() } else { 0 }
+            rows.push_u24_be(g*65793)
+        }
+    }
+    rakt.pixels.png_rgb(s.frame.width.to_u32(),s.frame.height.to_u32(),rows)
+}
+
+/// What the probes of headland say to both pictures, and whether they agree. A
+/// probe that already fails on the CPU picture says nothing about the device, so
+/// its own words stay: `lamp_view` and the like for a landmark outside of the
+/// picture, `probe_sky_0x986d88` for one that is in it with another color. The
+/// device has to fail in the very same way.
+pub fn landmarks(cpu:Result<Vec<headland.Probe>,str>,device:Result<Vec<headland.Probe>,str>) -> (str,bool) {
+    let on_card = match device { .Ok(_) => "right", .Err(e) => e.clone() }
+    match cpu {
+        .Ok(_) => (on_card.clone(),device is .Ok(_)),
+        .Err(e) => if device is .Err(x) && x == e { (if e.ends_with("_view") { "not in view: $e" } else { "on the CPU as well: $e" },true) } else { ("$on_card, on the CPU $e",false) }
+    }
+}
+
+priv struct Case { name:str, scale:u64, tick:u64, night:bool, yaw:f64 = 0.0, pitch:f64 = 0.0 }
+priv fn cases() -> Vec<Case> {
+    [.{name:"departure",scale:1,tick:0,night:false},.{name:"approach",scale:1,tick:240,night:false},.{name:"rescue",scale:1,tick:390,night:false},
+     .{name:"night",scale:1,tick:240,night:true},.{name:"aside",scale:1,tick:300,night:false,yaw:0.6,pitch:-0.15},
+     .{name:"approach",scale:4,tick:240,night:false},.{name:"night",scale:4,tick:390,night:true}]
+}
+
+priv fn graph(mut d:d3d12.Device,c:Codes,dir:str,mut r:Report) -> Result<bool,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes, std.sys.Fs, std.sys.Clock } {
+    let binds = d3d12.Binds {constants:80,reads:[16,4,0,0],seen:.Vertex}
+    let p = d3d12.draw_pipeline(mut d,c.graph_vs,c.graph_ps,.{binds:binds,format:d3d12.BGRA8,depth:.Reverse,indexed:true})?
+    let done = scenes(mut d,p,dir,mut r)
+    retire_pipeline(mut d,move p,move done)
+}
+priv fn scenes(mut d:d3d12.Device,p:d3d12.Pipeline,dir:str,mut r:Report) -> Result<bool,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes, std.sys.Fs, std.sys.Clock } {
+    for q in cases() {
+        let f = headland.scene_frame(headland.route_state(q.tick,q.night),q.scale,q.yaw,q.pitch) ?? return fault("scene_frame")
+        let title = "${q.name}-${180*q.scale}"
+        let kept:Vec<Shot> = []
+        for fused in [false,true] {
+            let plan = need("raster_plan",rakt.graph.raster_plan(f.graph,f.layers.view_of(),f.camera,headland.d3d12_capabilities(),fused))?
+            let cpu = need("capture_cpu",rakt.graph.capture_cpu(f.graph,f.layers.view_of(),f.camera,fused))?
+            let known = reference(f,plan)
+            let s = shoot(mut d,p,f,fused,.Nothing)?
+            let (outside,worst) = difference(cpu,s)
+            let row = SceneRow {name:q.name.clone(),width:cpu.width,height:cpu.height,tick:q.tick,night:q.night,plan:if fused { "fused" } else { "split" },
+                groups:plan.schedule.groups,submissions:s.submissions,draws:s.draws,triangles:headland.scene_triangles(f),attachment_bytes:plan.schedule.attachment_bytes,
+                pixels:0,edge_pixels:0,different:0,different_inside:0,different_by_a_hair:0,max_error:worst,alpha_wrong:0,coverage_wrong:0,depth_wrong:0,depth_worst:0.0,depth_of_slack:0.0,first_different:.None,landmarks:"",colors:0,
+                contract:contract(cpu,s),cpu_digest:headland.pixel_digest(cpu.pixels.view_of()),device_digest:headland.pixel_digest(s.frame.pixels.view_of())}
+            judge(mut row,known,s)
+            let name = "$title-${row.plan}"
+            if headland.pixel_digest(known.view.canvas.rgb.view_of()) != row.cpu_digest { r.reasons.push("$name: two CPU pictures differ") }
+            if row.groups != (if fused { 1 } else { 3 }) || row.submissions != row.groups || row.draws != 3 { r.reasons.push("$name: ran another plan") }
+            if outside != 0 || row.different != 0 || !row.contract.is_empty() { r.reasons.push("$name: ${row.different} of ${row.pixels} pixels differ, ${row.different_inside} of them on no edge and ${row.different_by_a_hair} within 1/512 pixel of one, by up to ${row.max_error}") }
+            if row.alpha_wrong != 0 { r.reasons.push("$name: ${row.alpha_wrong} pixels are not opaque") }
+            if row.coverage_wrong != 0 || row.depth_wrong != 0 { r.reasons.push("$name: depth is wrong at ${row.depth_wrong} pixels, coverage at ${row.coverage_wrong}") }
+            if row.colors < 20 { r.reasons.push("$name: only ${row.colors} colors") }
+            let (said,agreed) = landmarks(headland.landmark_probes(f,cpu.pixels.view_of()),headland.landmark_probes(f,s.frame.pixels.view_of()))
+            if !agreed { r.reasons.push("$name: landmark $said") }
+            row.landmarks = said
+            keep(mut r,dir,"$name-d3d12.png",rakt.graph.png(s.frame).view_of())
+            if fused { keep(mut r,dir,"$title-cpu.png",rakt.graph.png(cpu).view_of()); keep(mut r,dir,"$title-depth.png",gray(s).view_of()) }
+            if row.different != 0 { keep(mut r,dir,"$name-difference.png",marked(cpu,s).view_of()) }
+            r.scenes.push(move row)
+            kept.push(move s)
+        }
+        if kept[0].raw != kept[1].raw || kept[0].depth != kept[1].depth { r.reasons.push("$title: split and fused differ on the device") }
+    }
+    broken(mut d,p,dir,mut r)
+}
+
+/// Break one thing at a time on the device. The comparison has to notice.
+priv fn broken(mut d:d3d12.Device,p:d3d12.Pipeline,dir:str,mut r:Report) -> Result<bool,d3d12.Fault> needs { d3d12.Direct, d3d12.Pipes, std.sys.Fs, std.sys.Clock } {
+    let f = headland.scene_frame(headland.route_state(240,false),1,0.0,0.0) ?? return fault("scene_frame")
+    let cpu = need("capture_cpu",rakt.graph.capture_cpu(f.graph,f.layers.view_of(),f.camera,false))?
+    for q in [(Break.ForgetDepth,"graph-depth-not-loaded"),(.SkipLast,"graph-pass-left-out"),(.MoveEye,"graph-eye-5-cm-off")] {
+        let s = shoot(mut d,p,f,false,q.0)?
+        let (n,_) = difference(cpu,s)
+        control(mut r,q.1,contract(cpu,s) == "pixel_mismatch",n,contract(cpu,s))
+        keep(mut r,dir,"control-${q.1}.png",marked(cpu,s).view_of())
+    }
+    // One code of one channel in one pixel of a good picture.
+    let s = shoot(mut d,p,f,false,.Nothing)?
+    s.frame.pixels[31337] = s.frame.pixels[31337]^1
+    let (n,worst) = difference(cpu,s)
+    control(mut r,"graph-one-bit",n == 1 && worst == 1.0/255.0,n,contract(cpu,s))
+    .Ok(true)
+}

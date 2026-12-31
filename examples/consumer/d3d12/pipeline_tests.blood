@@ -1,0 +1,293 @@
+namespace d3d12
+
+/// A container as fxc and dxc write it, with one part.
+priv fn pipe_box(name:u32,stage:u32,model:u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x43425844)
+    for i in 0u32..4 { b.push_u32_le(i+1) }
+    b.push_u32_le(1)
+    b.push_u32_le(52)
+    b.push_u32_le(1)
+    b.push_u32_le(36)
+    b.push_u32_le(name)
+    b.push_u32_le(8)
+    b.push_u32_le((stage<<16)|model)
+    b.push_u32_le(2)
+    b.into_vec()
+}
+priv const PIPE_DXIL:u32 = 0x4C495844
+priv const PIPE_SHEX:u32 = 0x58454853
+priv fn pipe_no(r:Result<ShaderKind,str>,why:str) -> bool { match r { .Err(e) => e == why, .Ok(_) => false } }
+test "a compiled shader tells its stage and model" {
+    assert inspect(pipe_box(PIPE_SHEX,1,0x51)) is .Ok(k) && k == ShaderKind {stage:VERTEX,model:0x51}
+    assert inspect(pipe_box(0x52444853,0,0x40)) is .Ok(k) && k == ShaderKind {stage:PIXEL,model:0x40}
+    assert inspect(pipe_box(PIPE_DXIL,5,0x60)) is .Ok(k) && k == ShaderKind {stage:COMPUTE,model:0x60}
+}
+test "broken containers are refused at every length and offset" {
+    let good = pipe_box(PIPE_DXIL,5,0x60)
+    for n in 0..good.len() { assert inspect(good.view_of()[0..n]) is .Err(_) }
+    let longer = good.clone()
+    longer.push(0)
+    assert pipe_no(inspect(longer),"shader is not as long as it says")
+    let plain = good.clone()
+    for i in 4u64..20 { plain[i] = 0 }
+    assert pipe_no(inspect(plain),"shader is not signed")
+    // The table, an offset and a size that point past the end, or wrap around.
+    for (at,value,why) in [(28u64,255u8,"shader has a broken table"),(32,200,"shader has a broken table"),(32,33,"shader has a broken table"),(35,255,"shader has a broken table"),(40,9,"shader has a broken part"),(43,255,"shader has a broken part"),(40,4,"shader has a broken part"),(36,0,"container without a shader")] {
+        let b = good.clone()
+        b[at] = value
+        assert pipe_no(inspect(b),why)
+    }
+}
+
+priv fn pipe_card() -> Device {
+    let d = Device {adapter:no_adapter(),limit_ms:1000}
+    d.owner = PIPE_OWNER
+    d.serial = 3
+    d.handle = 0x1000
+    d.list = 0x2000
+    d.model = 0x60
+    d.ticket = 6
+    d.recording = true
+    d.frames.push(.{allocator:1,block:0x5000,address:0x100000,size:65536,used:4096})
+    d
+}
+const PIPE_OWNER:Owner = Owner {queue:0x9000,born:5}
+/// A device is never forgotten. This one has nothing to close.
+priv fn pipe_bin(move d:Device) { let Device {..} = move d }
+priv fn pipe_line(mut d:Device,b:Binds,compute:bool) -> Pipeline { .{tag:enroll(mut d,.{object:0x4000}),root:0x3000,state:0x4000,wish:.{binds:b},compute:compute} }
+priv fn pipe_buffer(mut d:Device,kind:Kind,state:u32) -> Buffer { .{tag:enroll(mut d,.{object:0x6000,state:state,era:d.serial,decays:kind == .Default}),resource:0x6000,address:0x200000,size:4096,kind:kind,writable:kind == .Default} }
+priv fn pipe_span(offset:u64,size:u64) -> Span { .{owner:PIPE_OWNER,serial:3,resource:0x5000,offset:offset,address:0x100000+offset,size:size,at:0} }
+priv fn pipe_image(mut d:Device,format:u32,uses:u32,handle:u64) -> Image {
+    let deep = uses&DEPTH != 0
+    let tag = enroll(mut d,.{object:handle+1,format:format,wide:4,tall:4,target:if deep { 0 } else { handle },depth:if deep { handle } else { 0 }})
+    .{tag:tag,resource:handle+1,wide:4,tall:4,format:format,uses:uses,target:if deep { 0 } else { handle },depth:if deep { handle } else { 0 }}
+}
+priv fn pipe_says(r:Result<Bound,Fault>,why:str) -> bool { match r { .Err(e) => e.call == why && e.code == MISUSED, .Ok(_) => false } }
+const PIPE_GRAPH:Binds = Binds {constants:80,reads:[16,4,0,0],seen:.Vertex}
+const PIPE_CULL:Binds = Binds {constants:8,reads:[16,16,0,0],writes:4}
+
+test "shapes that Direct3D lacks are refused" {
+    assert sound(PIPE_GRAPH) is .Ok(_) && sound(PIPE_CULL) is .Ok(_) && sound(.{}) is .Ok(_) && sound(.{reads:[48,16,4,2048]}) is .Ok(_)
+    for b in [Binds {constants:65537},Binds {reads:[6,0,0,0]},Binds {reads:[2052,0,0,0]},Binds {reads:[0,4,0,0]},Binds {reads:[4,0,4,0]},Binds {writes:2},Binds {writes:4096}] { assert sound(b) is .Err(_) }
+}
+test "root rows are b0, t0 and on, u0" {
+    let r = root_rows(PIPE_GRAPH)
+    assert r.len() == 3 && r[0].kind == 2 && r[1].kind == 3 && r[2].kind == 3
+    assert r[0].register == 0 && r[1].register == 0 && r[2].register == 1
+    for x in r { assert x.seen == 1 && x.space == 0 && x.rest == 0 }
+    let c = root_rows(.{constants:160,reads:[48,4,4,4],writes:4})
+    assert c.len() == 6 && c[4].kind == 3 && c[4].register == 3 && c[5].kind == 4 && c[5].register == 0 && c[5].seen == 0
+    assert root_rows(.{constants:256,seen:.Pixel})[0].seen == 5
+    assert root_rows(.{}).len() == 0
+    assert root_flags(PIPE_GRAPH,false) == 0x3C && root_flags(.{seen:.Pixel},false) == 0x1E && root_flags(.{},false) == 0x1C && root_flags(PIPE_CULL,true) == 0
+}
+
+test "a draw binds what fits" {
+    let d = pipe_card()
+    let p = pipe_line(mut d,PIPE_GRAPH,false)
+    let mesh = pipe_buffer(mut d,.Upload,2755)
+    let eye = pipe_span(256,256)
+    let r = gather(d,p,false,.Some(lent(eye)),[part_of(mesh,64,160),part_of(mesh,236,24)],.None)
+    assert r is .Ok(b) && b.constants == 0x100100 && b.reads[0] == 0x200040 && b.reads[1] == 0x2000EC && b.reads[2] == 0 && b.writes == 0 && b.indices == 6
+    pipe_bin(move d)
+}
+test "a part must lie in its buffer, whole and aligned" {
+    let d = pipe_card()
+    let p = pipe_line(mut d,.{reads:[16,4,0,0]},false)
+    let m = pipe_buffer(mut d,.Upload,2755)
+    for (at,size,why) in [(0u64,0u64,"t0 lies outside of its buffer"),(4096,16,"t0 lies outside of its buffer"),(4080,32,"t0 lies outside of its buffer"),(18446744073709551600,32,"t0 lies outside of its buffer"),(0,18446744073709551615,"t0 lies outside of its buffer"),(8,32,"t0 is not aligned to 16 bytes"),(0,24,"t0 ends within an element")] {
+        assert pipe_says(gather(d,p,false,.None,[part_of(m,at,size),part_of(m,0,4)],.None),why)
+    }
+    assert pipe_says(gather(d,p,false,.None,[part_of(m,0,16),part_of(m,2,4)],.None),"t1 is not aligned to 4 bytes")
+    assert align_of(4) == 4 && align_of(12) == 4 && align_of(8) == 8 && align_of(16) == 16 && align_of(48) == 16 && align_of(256) == 16
+    pipe_bin(move d)
+}
+test "constants are whole blocks and long enough" {
+    let d = pipe_card()
+    let p = pipe_line(mut d,.{constants:300},false)
+    for (offset,size,good) in [(0u64,512u64,true),(256,256,false),(0,300,false),(128,512,false)] {
+        let s = pipe_span(offset,size)
+        assert (gather(d,p,false,.Some(lent(s)),[],.None) is .Ok(_)) == good
+    }
+    pipe_bin(move d)
+}
+test "every buffer is bound, and no other" {
+    let d = pipe_card()
+    let p = pipe_line(mut d,PIPE_GRAPH,false)
+    let m = pipe_buffer(mut d,.Upload,2755)
+    let why = "bind exactly what the pipeline asks for"
+    assert pipe_says(gather(d,p,false,.None,[all_of(m),all_of(m)],.None),why)
+    assert pipe_says(gather(d,p,false,.Some(all_of(m)),[all_of(m)],.None),why)
+    assert pipe_says(gather(d,p,false,.Some(all_of(m)),[all_of(m),all_of(m),all_of(m)],.None),why)
+    assert pipe_says(gather(d,p,false,.Some(all_of(m)),[all_of(m),all_of(m)],.Some(all_of(m))),why)
+    assert gather(d,p,false,.Some(all_of(m)),[all_of(m),all_of(m)],.None) is .Ok(_)
+    let c = pipe_line(mut d,PIPE_CULL,true)
+    assert pipe_says(gather(d,c,true,.Some(all_of(m)),[all_of(m),all_of(m)],.None),why)
+    pipe_bin(move d)
+}
+test "states are those of this submission" {
+    let d = pipe_card()
+    let p = pipe_line(mut d,.{reads:[4,0,0,0],writes:4},true)
+    let up = pipe_buffer(mut d,.Upload,2755)
+    let out = pipe_buffer(mut d,.Default,WRITE)
+    assert gather(d,p,true,.None,[all_of(up)],.Some(all_of(out))) is .Ok(b) && b.reads[0] == 0x200000 && b.writes == 0x200000
+    // One buffer cannot be both at once.
+    assert pipe_says(gather(d,p,true,.None,[all_of(out)],.Some(all_of(out))),"t0 is in the wrong state, see change_buffer")
+    assert pipe_says(gather(d,p,true,.None,[all_of(up)],.Some(all_of(up))),"u0 is in the wrong state, see change_buffer")
+    // Only half of the readers.
+    let half = pipe_buffer(mut d,.Default,64)
+    assert pipe_says(gather(d,p,true,.None,[all_of(half)],.Some(all_of(out))),"t0 is in the wrong state, see change_buffer")
+    // It was made to be written, or it is not, whatever its state is.
+    out.writable = false
+    assert pipe_says(gather(d,p,true,.None,[all_of(up)],.Some(all_of(out))),"u0 is a buffer that was not made writable")
+    out.writable = true
+    // Changed in the frame before.
+    d.serial += 1
+    assert pipe_says(gather(d,p,true,.None,[all_of(up)],.Some(all_of(out))),"u0 is in the wrong state, see change_buffer")
+    let back = pipe_buffer(mut d,.Readback,COPY_TO)
+    assert pipe_says(gather(d,p,true,.None,[all_of(back)],.Some(all_of(up))),"t0 is in the wrong state, see change_buffer")
+    pipe_bin(move d)
+}
+test "lent memory is that of this frame" {
+    let d = pipe_card()
+    let p = pipe_line(mut d,.{constants:16},false)
+    let why = "b0 was lent for another frame or by another device"
+    let late = pipe_span(4096,256)
+    assert pipe_says(gather(d,p,false,.Some(lent(late)),[],.None),why)
+    let old = Span {owner:PIPE_OWNER,serial:3,resource:0x7000,offset:0,address:0x300000,size:256,at:0}
+    assert pipe_says(gather(d,p,false,.Some(lent(old)),[],.None),why)
+    // The frame outgrew this block a moment ago, so it is still good.
+    d.gone.push(.{ticket:7,object:0x7000})
+    assert gather(d,p,false,.Some(lent(old)),[],.None) is .Ok(b) && b.constants == 0x300000
+    // A frame that was given up and the next one have the same ticket.
+    d.serial = 4
+    assert pipe_says(gather(d,p,false,.Some(lent(old)),[],.None),why)
+    d.serial = 3
+    d.gone[0].ticket = 6
+    assert pipe_says(gather(d,p,false,.Some(lent(old)),[],.None),why)
+    // The ring lends the same bytes again, and only the new span has them.
+    let first = pipe_span(0,256)
+    assert gather(d,p,false,.Some(lent(first)),[],.None) is .Ok(_)
+    d.serial = 4
+    d.ticket += 1
+    d.frames[0].used = 256
+    let second = Span {owner:PIPE_OWNER,serial:4,resource:0x5000,offset:0,address:0x100000,size:256,at:0}
+    assert pipe_says(gather(d,p,false,.Some(lent(first)),[],.None),why) && gather(d,p,false,.Some(lent(second)),[],.None) is .Ok(_)
+    // Both in one call, on either side.
+    let two = pipe_line(mut d,.{constants:16,reads:[16,0,0,0]},false)
+    assert pipe_says(gather(d,two,false,.Some(lent(second)),[lent(first)],.None),"t0 was lent for another frame or by another device") && pipe_says(gather(d,two,false,.Some(lent(first)),[lent(second)],.None),why)
+    d.serial = 3
+    let w = pipe_line(mut d,.{writes:4},true)
+    let here = pipe_span(0,256)
+    assert pipe_says(gather(d,w,true,.None,[],.Some(lent(here))),"u0 is memory that shaders only read")
+    pipe_bin(move d)
+}
+test "pipelines stay with their device, their kind and a frame" {
+    let d = pipe_card()
+    let p = pipe_line(mut d,.{},false)
+    assert gather(d,p,false,.None,[],.None) is .Ok(_)
+    assert pipe_says(gather(d,p,true,.None,[],.None),"draw takes a drawing pipeline and dispatch a computing one")
+    // The same card, but another queue, or a queue of another time.
+    for o in [Owner {queue:0x9001,born:5},Owner {queue:0x9000,born:6}] {
+        d.owner = o
+        assert pipe_says(gather(d,p,false,.None,[],.None),"pipeline of another device, or one that was dropped")
+    }
+    d.owner = PIPE_OWNER
+    d.recording = false
+    assert pipe_says(gather(d,p,false,.None,[],.None),"draw or dispatch outside of a frame")
+    d.lost = true
+    assert gather(d,p,false,.None,[],.None) is .Err(e) && e.code == REMOVED
+    pipe_bin(move d)
+}
+test "a target has the format of the pipeline" {
+    let d = pipe_card()
+    let p = pipe_line(mut d,.{},false)
+    let m = pipe_image(mut d,RGBA8,TARGET,9)
+    assert aims(d,p,m) is .Ok(_)
+    p.wish.format = BGRA8
+    assert aims(d,p,m) is .Err(_)
+    m.format = BGRA8
+    assert aims(d,p,m) is .Ok(_)
+    m.target = 0
+    assert aims(d,p,m) is .Err(_)
+    m.target = 9
+    let c = pipe_line(mut d,.{},true)
+    assert aims(d,c,m) is .Err(_) && aims(d,p,m) is .Ok(_)
+    d.owner = Owner {queue:0x9001,born:5}
+    assert aims(d,p,m) is .Err(_)
+    pipe_bin(move d)
+}
+test "shader models newer than the device are named" {
+    let d = pipe_card()
+    assert fits(d,pipe_box(PIPE_DXIL,5,0x60),COMPUTE,"x") is .Ok(_)
+    assert fits(d,pipe_box(PIPE_DXIL,5,0x61),COMPUTE,"x") is .Err(e) && e.code == 0x887A0004
+    assert fits(d,pipe_box(PIPE_SHEX,1,0x51),PIXEL,"x") is .Err(e) && e.call == "x: shader of another stage"
+    d.model = 0
+    assert fits(d,pipe_box(PIPE_SHEX,1,0x51),VERTEX,"x") is .Ok(_)
+    assert fits(d,pipe_box(PIPE_DXIL,1,0x60),VERTEX,"x") is .Err(_)
+    pipe_bin(move d)
+}
+
+test "buffers and lent memory of another device, or that were dropped, are not bound" {
+    let d = pipe_card()
+    let p = pipe_line(mut d,.{reads:[16,0,0,0]},false)
+    let c = pipe_line(mut d,.{writes:4},true)
+    let m = pipe_buffer(mut d,.Default,READ)
+    let w = pipe_buffer(mut d,.Default,WRITE)
+    let s = pipe_span(0,256)
+    assert gather(d,p,false,.None,[all_of(m)],.None) is .Ok(_) && gather(d,p,false,.None,[lent(s)],.None) is .Ok(_) && gather(d,c,true,.None,[],.Some(all_of(w))) is .Ok(_)
+    let why = " is a buffer of another device, or one that was dropped"
+    let (m2,w2,s2) = (m.clone(),w.clone(),s)
+    m2.tag.owner = Owner {queue:0x9001,born:5}
+    w2.tag.owner = Owner {queue:0x9000,born:6}
+    s2.owner = Owner {queue:0x9001,born:5}
+    assert pipe_says(gather(d,p,false,.None,[all_of(m2)],.None),"t0$why") && pipe_says(gather(d,c,true,.None,[],.Some(all_of(w2))),"u0$why") && pipe_says(gather(d,p,false,.None,[lent(s2)],.None),"t0 was lent for another frame or by another device")
+    // A copy of what was dropped, with its place free and taken again.
+    let past = m.clone()
+    assert drop_buffer(mut d,move m) is .Ok(_)
+    assert pipe_says(gather(d,p,false,.None,[all_of(past)],.None),"t0$why")
+    let next = pipe_buffer(mut d,.Default,READ)
+    assert next.tag.place == past.tag.place && gather(d,p,false,.None,[all_of(next)],.None) is .Ok(_)
+    assert pipe_says(gather(d,p,false,.None,[all_of(past)],.None),"t0$why")
+    pipe_bin(move d)
+}
+
+/// The bytes of a record as C would read them.
+priv extern service PipeBytes {
+    fn of_draw(@ptr mut out:[u8],@ptr from:[DrawDesc],size:u64) = "memcpy"
+    fn of_compute(@ptr mut out:[u8],@ptr from:[ComputeDesc],size:u64) = "memcpy"
+    fn of_root(@ptr mut out:[u8],@ptr from:[RootDesc],size:u64) = "memcpy"
+    fn of_row(@ptr mut out:[u8],@ptr from:[RootRow],size:u64) = "memcpy"
+}
+priv fn pipe_words(b:[u8],list:[(u64,u32)]) -> bool { for (at,v) in list { if word(b,at) != v { return false } }; true }
+test "records have the size of the SDK" {
+    assert std.mem.size_of<DrawDesc>() == 656 && std.mem.size_of<ComputeDesc>() == 56 && std.mem.size_of<RootDesc>() == 40 && std.mem.size_of<RootRow>() == 32
+    assert std.mem.size_of<BlendDesc>() == 328 && std.mem.size_of<BlendRow>() == 40 && std.mem.size_of<RasterDesc>() == 44 && std.mem.size_of<DepthTest>() == 52 && std.mem.size_of<StencilOp>() == 16 && std.mem.size_of<StreamDesc>() == 32 && std.mem.size_of<Code>() == 16
+    assert std.mem.align_of<DrawDesc>() == 8 && std.mem.align_of<RootRow>() == 8
+}
+test "every field lies where the SDK has it" {
+    provide { PipeBytes } {
+        let b = Vec.filled<u8>(656,170)
+        let desc = draw_desc(0x1122334455667788,.{at:0x10,size:0x20},.{at:0x30,size:0x40},.{format:BGRA8,depth:.Reverse})
+        PipeBytes.of_draw(mut b,[desc],656)
+        // Offsets proven against d3d12.h with clang: root, shaders, sample mask,
+        // raster, depth, strip, shape, targets, depth format, samples, cached, flags.
+        assert pipe_words(b,[(0,0x55667788),(4,0x11223344),(8,0x10),(16,0x20),(24,0x30),(32,0x40),(40,0),(56,0),(72,0),(88,0),(120,0),(124,0),(448,4294967295),(452,3),(456,1),(460,0),(476,1),(492,0),(496,1),(500,1),(504,5),(508,0),(552,0),(560,0),(568,0),(572,3),(576,1),(580,87),(584,0),(608,0),(612,40),(616,1),(620,0),(624,0),(632,0),(640,0),(648,0)])
+        for i in 0u64..8 { assert pipe_words(b,[(128+i*40,0),(136+i*40,2),(140+i*40,1),(144+i*40,1),(160+i*40,4)]) && b[164+i*40] == 15 }
+        for at in [516u64,532] { assert pipe_words(b,[(at,1),(at+4,1),(at+8,1),(at+12,8)]) }
+        assert b[512] == 255 && b[513] == 255
+        // Last Light: no depth at all.
+        PipeBytes.of_draw(mut b,[draw_desc(1,.{},.{},.{})],656)
+        assert pipe_words(b,[(496,0),(500,0),(504,8),(580,28),(612,0)])
+        let c = Vec.filled<u8>(56,170)
+        PipeBytes.of_compute(mut c,[.{root:7,code:.{at:8,size:9}}],56)
+        assert pipe_words(c,[(0,7),(8,8),(16,9),(24,0),(32,0),(40,0),(48,0)])
+        let r = Vec.filled<u8>(40,170)
+        PipeBytes.of_root(mut r,[.{count:3,rows:0xABCD,flags:0x3C}],40)
+        assert pipe_words(r,[(0,3),(8,0xABCD),(12,0),(16,0),(24,0),(32,0x3C)])
+        let w = Vec.filled<u8>(32,170)
+        PipeBytes.of_row(mut w,[.{kind:3,register:1,seen:5}],32)
+        assert pipe_words(w,[(0,3),(8,1),(12,0),(16,0),(24,5)])
+    }
+}

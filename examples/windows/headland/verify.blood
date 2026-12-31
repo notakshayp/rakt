@@ -1,0 +1,368 @@
+namespace headland
+
+/// Require every pixel of a device picture to equal the CPU picture.
+pub fn verify_graph_readback(cpu_frame:rakt.graph.Frame,gpu_frame:rakt.graph.Frame) -> Result<rakt.graph.Difference,str> {
+    match rakt.graph.compare(cpu_frame,gpu_frame,0.0) {
+        .Ok(d) => {
+            if d.pixels != cpu_frame.width*cpu_frame.height { return .Err("pixel_count") }
+            if d.outside != 0 || d.max_error != 0.0 { return .Err("pixel_mismatch") }
+            .Ok(d)
+        }
+        .Err(e) => .Err(move e)
+    }
+}
+
+/// Bytes per row of a placed BGRA8 copy.
+pub fn row_pitch(width:u64) -> u64 { (width*4+255)/256*256 }
+
+/// Turn a BGRA8 readback, top row first, into the pixels of a Frame.
+pub fn readback_pixels(width:u64,height:u64,readback:[u8]) -> Option<Vec<u32>> {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || readback.len() != row_pitch(width)*height { return .None }
+    let out:Vec<u32> = Vec.with_capacity(width*height)
+    for y in 0..height { for x in 0..width {
+        out.push(std.bytes.load_u32_le(readback,(height-1-y)*row_pitch(width)+x*4)&0xffffff)
+    } }
+    .Some(move out)
+}
+
+/// Empty when the device wrote exactly the members the CPU selected.
+pub fn verify_instances_readback(w:InstanceWorkload,readback:[u8]) -> str {
+    rakt.instances.verify(w.pool,w.selection,w.index_counts[..],readback)
+}
+
+@derive(std.Json)
+pub struct FrustumAudit {
+    pub ok:bool = false
+    pub slots:u64
+    pub live:u64
+    pub cpu_visible:u64 = 0
+    pub candidates:u64 = 0
+    pub missed:u64 = 0
+    pub extra:u64 = 0
+    pub expected_extra:u64
+    /// Extra slots kept outside `expected_candidates`.
+    pub unexpected_extra:u64 = 0
+    pub without_culling:u64 = 0
+    /// Values other than 0 and 1, and live slots that the control left out.
+    pub wrong_values:u64 = 0
+    /// Removed slots that either pass kept.
+    pub hole_leaks:u64 = 0
+}
+
+/// Audit a culled mask and the control without planes. A buffer of the wrong
+/// size fails before any value is read.
+pub fn verify_frustum_readback(w:FrustumWorkload,readback:[u8],unculled_readback:[u8]) -> FrustumAudit {
+    let a = FrustumAudit {slots:w.slots,live:w.live,expected_extra:w.expected_extra}
+    if readback.len() != w.slots*4 || unculled_readback.len() != w.slots*4 ||
+       w.expected_visible.len() != w.slots || w.expected_candidates.len() != w.slots ||
+       w.live_mask.len() != w.slots { return a }
+    for i in 0..w.slots {
+        let x = std.bytes.load_u32_le(readback,i*4)
+        let y = std.bytes.load_u32_le(unculled_readback,i*4)
+        let seen = w.expected_visible[i]
+        if seen { a.cpu_visible += 1 }
+        if x > 1 { a.wrong_values += 1 }
+        if y > 1 { a.wrong_values += 1 }
+        if x == 1 { a.candidates += 1 }
+        if y == 1 { a.without_culling += 1 }
+        if seen && x != 1 { a.missed += 1 }
+        if !w.live_mask[i] {
+            if x == 1 { a.hole_leaks += 1 }
+            if y == 1 { a.hole_leaks += 1 }
+            continue
+        }
+        if !seen && x == 1 {
+            a.extra += 1
+            if !w.expected_candidates[i] { a.unexpected_extra += 1 }
+        }
+        if y == 0 { a.wrong_values += 1 }
+    }
+    a.ok = a.missed == 0 && a.wrong_values == 0 && a.hole_leaks == 0 &&
+        a.extra == a.expected_extra && a.unexpected_extra == 0 && a.without_culling == a.live
+    a
+}
+
+/// How safely a picture meets the exact comparison. This follows the vertex
+/// shader in float32 and the D3D12 rules for 8-bit subpixels and top-left
+/// edges. It is arithmetic on the CPU and says nothing about a real device.
+@derive(Copy,std.Json)
+pub struct CoverageAudit {
+    pub triangles:u64 = 0
+    /// Triangles that reach the border of the picture. A device may cut them
+    /// there and round the new corners, which moves their edges.
+    pub clipped:u64 = 0
+    /// Pixels that no triangle covers.
+    pub bare:u64 = 0
+    /// Pixels whose color differs from the CPU picture.
+    pub different:u64 = 0
+    /// Pixel centers that lie exactly on an edge.
+    pub ties:u64 = 0
+    /// Largest distance of a corner from its eighth of a pixel.
+    pub drift_px:f64 = 0.0
+    /// Smallest relative depth step between two colors at one pixel.
+    pub depth_step:f64 = 1.0
+}
+
+/// A corner may move 1/512 pixel before D3D12 rounds it elsewhere. A depth
+/// step of 1/100000 is far above float32 rounding.
+pub fn coverage_sound(a:CoverageAudit) -> bool {
+    a.triangles > 0 && a.clipped == 0 && a.different == 0 && a.ties == 0 && a.drift_px < 0.001953125 && a.depth_step > 0.00001
+}
+
+priv struct Cover {
+    width:u64
+    height:u64
+    best:Vec<f64>
+    second:Vec<f64>
+    colors:Vec<u32>
+    audit:CoverageAudit = .{}
+}
+
+priv fn cover(width:u64,height:u64) -> Cover {
+    let n = width*height
+    .{width:width,height:height,best:Vec.filled<f64>(n,0.0),second:Vec.filled<f64>(n,0.0),colors:Vec.filled<u32>(n,0)}
+}
+
+@derive(Copy)
+priv struct Clip { x:f32, y:f32, z:f32, w:f32 }
+@derive(Copy)
+priv struct Fixed { x:i64, y:i64, depth:f64 }
+
+/// Does this triangle need the border? One that lies wholly beyond a side
+/// is dropped and never cut.
+priv fn reaches(p:[Fixed;3],w:i64,h:i64) -> bool {
+    let past = [0u64;4]
+    for q in p {
+        if q.x <= 0 { past[0] += 1 }
+        if q.x >= w { past[1] += 1 }
+        if q.y <= 0 { past[2] += 1 }
+        if q.y >= h { past[3] += 1 }
+    }
+    let any = false
+    for n in past { if n == 3 { return false }; if n > 0 { any = true } }
+    any
+}
+
+priv fn cover_triangle(mut a:Cover,corners:[Clip],color:u32) {
+    let p = [Fixed {x:0,y:0,depth:0.0};3]
+    let half:f32 = 0.5
+    for i in 0u64..3 {
+        let c = corners[i]
+        // Nothing in these scenes reaches the near plane.
+        if !(c.w > c.z) { a.audit.different += 1; return }
+        let x = ((c.x/c.w*half+half)*a.width.to_f64().to_f32()).to_f64()
+        let y = ((half-c.y/c.w*half)*a.height.to_f64().to_f32()).to_f64()
+        for q in [x,y] { a.audit.drift_px = std.f64.max(a.audit.drift_px,std.f64.abs(q*8.0-std.f64.round(q*8.0))/8.0) }
+        p[i] = .{x:std.f64.round(x*256.0).to_i64(),y:std.f64.round(y*256.0).to_i64(),depth:(c.z/c.w).to_f64()}
+    }
+    a.audit.triangles += 1
+    if reaches(p,a.width.to_i64()*256,a.height.to_i64()*256) { a.audit.clipped += 1 }
+    let size = (p[1].x-p[0].x)*(p[2].y-p[0].y)-(p[1].y-p[0].y)*(p[2].x-p[0].x)
+    if size == 0 { return }
+    if size < 0 { let q = p[1]; p[1] = p[2]; p[2] = q; size = -size }
+    let w = a.width.to_i64()
+    let h = a.height.to_i64()
+    let x0 = std.num.max<i64>(std.num.min<i64>(p[0].x,std.num.min<i64>(p[1].x,p[2].x)),0)/256
+    let y0 = std.num.max<i64>(std.num.min<i64>(p[0].y,std.num.min<i64>(p[1].y,p[2].y)),0)/256
+    let x1 = std.num.min<i64>(std.num.max<i64>(std.num.max<i64>(p[0].x,std.num.max<i64>(p[1].x,p[2].x)),0)/256+1,w)
+    let y1 = std.num.min<i64>(std.num.max<i64>(std.num.max<i64>(p[0].y,std.num.max<i64>(p[1].y,p[2].y)),0)/256+1,h)
+    for y in y0..y1 { for x in x0..x1 {
+        let e = [0i64;3]
+        let inside = true
+        let tied = false
+        for k in 0u64..3 {
+            let s = p[(k+1)%3]
+            let t = p[(k+2)%3]
+            e[k] = (t.x-s.x)*(y*256+128-s.y)-(t.y-s.y)*(x*256+128-s.x)
+            if e[k] < 0 { inside = false; break }
+            if e[k] == 0 {
+                tied = true
+                // Rows grow downward here. A left edge then runs up and a top
+                // edge runs right.
+                if !(t.y < s.y || t.y == s.y && t.x > s.x) { inside = false }
+            }
+        }
+        if tied && e[0] >= 0 && e[1] >= 0 && e[2] >= 0 { a.audit.ties += 1 }
+        if !inside { continue }
+        let i = (h-1-y).to_u64()*a.width+x.to_u64()
+        let d = (e[0].to_f64()*p[0].depth+e[1].to_f64()*p[1].depth+e[2].to_f64()*p[2].depth)/size.to_f64()
+        if a.best[i] > 0.0 && a.colors[i] == color { a.best[i] = std.f64.max(a.best[i],d) }
+        else if d > a.best[i] { a.second[i] = a.best[i]; a.best[i] = d; a.colors[i] = color }
+        else { a.second[i] = std.f64.max(a.second[i],d) }
+    } }
+}
+
+priv fn settle_cover(a:Cover,pixels:[u32]) -> CoverageAudit {
+    let out = a.audit
+    for i in 0..a.colors.len() {
+        if a.best[i] == 0.0 { out.bare += 1 }
+        if a.colors[i] != pixels[i]&0xffffff { out.different += 1 }
+        if a.second[i] > 0.0 { out.depth_step = std.f64.min(out.depth_step,(a.best[i]-a.second[i])/a.best[i]) }
+    }
+    out
+}
+
+priv fn dot3(a:[f32],b:[f32]) -> f32 { a[0]*b[0]+a[1]*b[1]+a[2]*b[2] }
+/// `count` float4 rows of a constant buffer.
+priv fn floats(b:[u8],count:u64) -> Vec<f32> { let out:Vec<f32> = []; for i in 0..count*4 { out.push(real(b,i*4)) }; out }
+
+/// Follow graph-vs.hlsl over the constant buffer and the uploaded meshes in
+/// compiled schedule order.
+pub fn audit_graph(f:SceneFrame,pixels:[u32]) -> CoverageAudit {
+    let r = f.graph.resources[0]
+    let a = cover(r.width,r.height)
+    if pixels.len() != r.width*r.height { return a.audit }
+    let .Ok(schedule) = rakt.graph.raster_schedule(f.graph,d3d12_capabilities(),true) else { return a.audit }
+    let bytes = camera_cbv_fixture(rakt.spatial.projection(f.camera,r.width,r.height))
+    let c = floats(bytes.view_of(),5)
+    let m = c.view_of()
+    let tall:f32 = 90.0
+    for step in schedule.steps {
+        let l = f.layers[step.source]
+        let points = l.data.vertices.view_of()
+        let ids = l.data.indices.view_of()
+        for t in 0..ids.len()/12 {
+            let p = [Clip {x:0.0,y:0.0,z:0.0,w:0.0};3]
+            for k in 0u64..3 {
+                let at = std.bytes.load_u32_le(ids,t*12+k*4).to_u64()*16
+                let q = [real(points,at)-m[0],real(points,at+4)-m[1],real(points,at+8)-m[2]]
+                p[k] = .{x:dot3(q[..],m[4..7])*m[7]/m[18],y:dot3(q[..],m[8..11])*m[7]/tall,z:m[15],w:dot3(q[..],m[12..15])}
+            }
+            let first = std.bytes.load_u32_le(ids,t*12).to_u64()*16
+            cover_triangle(mut a,p[..],std.bytes.load_u32_le(points,first+12)&0xffffff)
+        }
+    }
+    settle_cover(a,pixels)
+}
+
+/// The byte a UNORM8 target stores for one channel of instances-ps.hlsl.
+/// The shader rounds in integer arithmetic `(c * shade + 127u) / 255u` before
+/// dividing by 255.0f so D3D12's 0.6 ULP float-to-UNORM8 tolerance lands on
+/// the exact CPU byte.
+priv fn tint(channel:u32,shade:u32) -> u32 {
+    let whole:f32 = 255.0
+    let rounded = (channel*shade+127)/255
+    let c = rounded.to_f64().to_f32()/whole
+    std.f64.floor(c.to_f64()*255.0+0.5).to_u32()
+}
+
+/// Follow instances-vs.hlsl and instances-ps.hlsl over the indirect output.
+pub fn audit_instances(w:InstanceWorkload,output:[u8],pixels:[u32]) -> CoverageAudit {
+    let lens = w.view.lens
+    let a = cover(lens.width,lens.height)
+    if pixels.len() != lens.width*lens.height || !verify_instances_readback(w,output).is_empty() { return a.audit }
+    let c = floats(w.camera_cbv_bytes.view_of(),6)
+    let m = c.view_of()
+    let rows = w.rows_bytes.view_of()
+    let tall:f32 = 90.0
+    let step:f32 = 256.0
+    let middle:f32 = 512.0
+    for k in 0u64..3 {
+        let points = w.tiers[k].vertices.view_of()
+        let ids = w.tiers[k].indices.view_of()
+        for n in 0..word(output,k*32+4).to_u64() {
+            let row = word(output,96+(k*w.capacity+n)*16).to_u64()*48
+            let ink = std.bytes.load_u32_le(rows,row+40)
+            let mx = real(rows,row+16)
+            let my = real(rows,row+20)
+            let mz = real(rows,row+24)
+            let box = [word(rows,row).to_f64().to_f32()/step-middle,word(rows,row+4).to_f64().to_f32()/step-middle,
+                word(rows,row+8).to_f64().to_f32()/step-middle]
+            for t in 0..ids.len()/12 {
+                let p = [Clip {x:0.0,y:0.0,z:0.0,w:0.0};3]
+                for j in 0u64..3 {
+                    let at = std.bytes.load_u32_le(ids,t*12+j*4).to_u64()*16
+                    let x = real(points,at)
+                    let z = real(points,at+8)
+                    let q = [box[0]+(mx*x-my*z)-m[0],box[1]+mz*real(points,at+4)-m[1],box[2]+(my*x+mx*z)-m[2]]
+                    let depth = dot3(q[..],m[12..15])
+                    p[j] = .{x:(dot3(q[..],m[4..7])+depth*m[16])*m[7]/m[18],y:(dot3(q[..],m[8..11])+depth*m[17])*m[7]/tall,z:m[15],w:depth}
+                }
+                let shade = std.bytes.load_u32_le(points,std.bytes.load_u32_le(ids,t*12).to_u64()*16+12)&255
+                let color = (tint((ink>>16)&255,shade)<<16)|(tint((ink>>8)&255,shade)<<8)|tint(ink&255,shade)
+                cover_triangle(mut a,p[..],color)
+            }
+        }
+    }
+    settle_cover(a,pixels)
+}
+
+/// One pixel from the bottom left whose color a device picture must repeat.
+@derive(std.Json)
+pub struct Probe { pub name:str, pub x:u64, pub y:u64, pub rgb:str }
+
+priv fn hex(color:u32) -> str {
+    let s = "0x"
+    for k in [20u32,16,12,8,4,0] {
+        let n = ((color>>k)&15).to_u64()
+        s.push("0123456789abcdef"[n..n+1])
+    }
+    s
+}
+
+/// The pixel that shows a world point, if the picture holds it.
+pub fn landmark(f:SceneFrame,p:rakt.spatial.Point) -> Option<(u64,u64)> {
+    let r = f.graph.resources[0]
+    let q = project(shot(f.camera,r.height/180,0.0,false),p)
+    if q.z < CLOSE_M || q.x < 0.0 || q.y < 0.0 || q.x >= r.width.to_f64() || q.y >= r.height.to_f64() { return .None }
+    .Some((q.x.to_u64(),q.y.to_u64()))
+}
+
+/// Landmarks whose hues catch exchanged channels and whose places catch an
+/// upside-down picture. Err names the first one that is wrong.
+pub fn landmark_probes(f:SceneFrame,pixels:[u32]) -> Result<Vec<Probe>,str> {
+    let r = f.graph.resources[0]
+    if pixels.len() != r.width*r.height { return .Err("image_extent") }
+    let lamp = landmark(f,lamp_point(f.tick)) ?? return .Err("lamp_view")
+    let stripe = landmark(f,stripe_point()) ?? return .Err("stripe_view")
+    let lantern = landmark(f,lantern_point()) ?? return .Err("lantern_view")
+    let out:Vec<Probe> = []
+    for q in [("lamp",lamp),("stripe",stripe),("lantern",lantern),("sky",(r.width*15/16,r.height*31/32)),("sea",(r.width*15/16,r.height/32))] {
+        let (x,y) = q.1
+        let c = pixels[y*r.width+x]
+        let red = (c>>16)&255
+        let green = (c>>8)&255
+        let blue = c&255
+        let good = if q.0 == "lamp" { c == (if f.rescued { LAMP_GREEN } else { LAMP_RED }) }
+            else if q.0 == "lantern" { c == LANTERN }
+            else if q.0 == "stripe" { red > green+20 && red > blue+8 }
+            else { blue > red+12 && blue > green }
+        if !good { return .Err("probe_${q.0}_${hex(c)}") }
+        out.push(.{name:q.0.clone(),x:x,y:y,rgb:hex(c)})
+    }
+    .Ok(move out)
+}
+
+/// Pixels of the buoy, lighthouse and rocks that the ridge would repaint if
+/// the last pass ignored the depth it loads.
+pub fn hidden_ridge(f:SceneFrame) -> Result<u64,str> needs { std.sys.Clock } {
+    let view = shot(f.camera,f.graph.resources[0].height/180,0.0,false)
+    let pictures:Vec<Vec<u32>> = []
+    for k in 0u64..3 {
+        let list:Vec<rakt.graph.Layer> = []
+        for l in f.layers {
+            let gone = l.id == 47 && k > 0 || l.id == 82 && k == 2
+            list.push(.{id:l.id,data:if gone { sealed(view,mesh(1)) } else { copy_mesh(l.data) }})
+        }
+        match rakt.graph.capture_cpu(f.graph,list.view_of(),f.camera,true) {
+            .Ok(p) => { pictures.push(move p.pixels) }
+            .Err(e) => { return .Err(move e) }
+        }
+    }
+    let n = 0u64
+    // Near objects changed this pixel, and so does the ridge without them.
+    for i in 0..pictures[0].len() {
+        if pictures[0][i] != pictures[1][i] && pictures[1][i] != pictures[2][i] { n += 1 }
+    }
+    .Ok(n)
+}
+
+priv fn copy_mesh(m:rakt.spatial.Indexed) -> rakt.spatial.Indexed { .{vertices:m.vertices.clone(),indices:m.indices.clone()} }
+
+/// BLAKE3 of the pixels as little-endian words, bottom row first.
+pub fn pixel_digest(pixels:[u32]) -> str {
+    let b = std.bytes.Bytes.with_capacity(pixels.len()*4)
+    for c in pixels { b.push_u32_le(c&0xffffff) }
+    byte_digest(b.view_of())
+}
+pub fn byte_digest(b:[u8]) -> str { std.enc.hex_32(std.hash.blake3(b)) }

@@ -1,0 +1,264 @@
+namespace wincook
+
+// # What a successful cook promises
+//
+// The output holds exactly the files and folders that this cook made, with the
+// bytes it wrote, and it never replaced anything. This was true at one moment
+// after the final rename: every file was then open in a way that lets nobody
+// write, rename or delete it, while its bytes and the folders were compared.
+//
+// The staging folder itself stays open from its creation to that moment, so
+// no one can move it away or put another in its place, and the rename acts on
+// the open folder instead of on a name.
+//
+// # What Windows does not offer
+//
+// - A folder cannot be renamed while a file in it is open. The files are let
+//   go for the rename, so a change in that instant is found afterwards. The
+//   cook then fails, but the output name existed for a moment, and a file that
+//   was changed stays there. Take the output only after the cook succeeded.
+// - Adding a file to a folder cannot be prevented, and folders are listed one
+//   after the other. A file added after its folder was listed is not seen.
+// - Nothing protects the output after the cook.
+// - A program that mapped a file for writing and closed it can still change it
+//   through the mapping. Alternate data streams, attributes, times and
+//   permissions are not compared.
+// - Creating a folder and opening it are two steps. An empty folder put in its
+//   place between them would be taken for this cook's own.
+// - Network and non-NTFS volumes must honor share modes and give each file a
+//   lasting identity. Without an identity the cook fails.
+// - Nothing is flushed for a power failure. A cook that is killed leaves its
+//   `.cooking` folder, and the next one refuses to start until it is removed.
+
+/// Blood 0.0.19 has no public call that opens a file against writers, or that
+/// renames without replacing. Paths end with a zero.
+@target(os: "windows")
+priv shareable extern service Kernel {
+    fn open(@ptr path:[u16],access:u32,share:u32,security:u64,how:u32,flags:u32,template:u64) -> u64 = "CreateFileW"
+    fn set(file:u64,what:u32,@ptr data:[u64],size:u32) -> i32 = "SetFileInformationByHandle"
+    fn close(file:u64) -> i32 = "CloseHandle"
+    fn error() -> u32 = "GetLastError"
+}
+priv const READ:u32 = 0x80000000
+priv const READ_DELETE:u32 = 0x80010000
+/// Who else may have it open: readers only, or for folders also writers, which
+/// can add files. Nobody else may delete or rename.
+priv const READERS:u32 = 1
+priv const WRITERS:u32 = 3
+/// FileRenameInfo, FileDispositionInfo and FileDispositionInfoEx
+priv const RENAME:u32 = 3
+priv const REMOVE:u32 = 4
+priv const REMOVE_NOW:u32 = 21
+
+/// A private folder beside the output, held open as `root`. `path` is where it
+/// is now: the staging name, then `dest`. `made` lists what this cook created,
+/// parents first. Cleanup removes exactly these and nothing else.
+priv linear struct Stage { root:u64, path:str, dest:str, made:Vec<Made> }
+/// `name` is relative and has forward slashes. The root has none. A file that
+/// was written completely has `sum`, the BLAKE3 hash of what was written.
+priv struct Made { name:str, folder:bool, id:std.sys.FileId, len:u64, sum:Option<[u8;32]> }
+/// `Busy` may pass: another program has the file open for writing.
+@derive(Copy,std.Eq)
+priv enum Look { Same, Busy, Changed }
+
+/// One new name that Windows keeps as it is written: no streams, wildcards,
+/// devices, or endings that Win32 would drop.
+priv fn output_name(name:str) -> bool {
+    if name.is_empty() || name.ends_with(".") || name.ends_with(" ") { return false }
+    let held:[u8] = name
+    let banned = b"<>:\"|?*/\\"
+    for c in held { if c < 32 || std.bytes.find_byte(banned,0,banned.len(),c) < banned.len() { return false } }
+    let base = (std.text.split(std.text.ascii_lower_str(name),".")[0]).trim().clone()
+    if base == "con" || base == "prn" || base == "aux" || base == "nul" { return false }
+    !(base.len() == 4 && (base.starts_with("com") || base.starts_with("lpt")) && base.byte(3) >= '0' && base.byte(3) <= '9')
+}
+
+/// Whether nothing at all has this name. A link counts, and so does a doubt.
+priv fn unused(path:str) -> bool needs { std.sys.Fs } { !(std.sys.Fs.exists(path) ?? true) }
+
+/// Open a file or folder so that its name keeps leading to it. While it is
+/// held, `std.sys.Fs` calls with the same path reach the very same thing. A
+/// link is opened itself, not followed.
+priv fn hold(path:str,access:u32,share:u32) -> Result<u64,Look> needs { Kernel } {
+    if std.os.target_os() != 2u8 { return .Err(.Changed) }
+    let name = wide(path)
+    // OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    let file = Kernel.open(name,access,share,0,3,0x02200000,0)
+    if file != 0xffffffffffffffff { return .Ok(file) }
+    // ERROR_SHARING_VIOLATION
+    .Err(if Kernel.error() == 32 { .Busy } else { .Changed })
+}
+priv fn let_go(file:u64) needs { Kernel } { if std.os.target_os() == 2u8 { let _ = Kernel.close(file) } }
+
+priv fn place(s:view Stage,name:str) -> str { if name.is_empty() { s.path.clone() } else { "${s.path}/$name" } }
+/// The folder of a relative name.
+priv fn above(name:str) -> str { let i = std.text.rfind(name,"/") ?? return ""; name[0..i].clone() }
+
+/// Compare a held file or folder with what this cook made.
+priv fn look(path:str,m:Made) -> Look needs { std.sys.Fs } {
+    let now = std.sys.Fs.lstat(path) ?? return .Changed
+    if now.file_id() != .Some(m.id) { return .Changed }
+    if m.folder { return if now.kind is .Dir { .Same } else { .Changed } }
+    if !(now.kind is .File) { return .Changed }
+    let .Some(sum) = m.sum else { return .Same }
+    if now.len != m.len { return .Changed }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,m.len) ?? return .Busy
+    if std.hash.blake3(data.view_of()) == sum { .Same } else { .Changed }
+}
+/// Whether a held folder lists exactly what this cook put in it.
+priv fn complete(s:view Stage,folder:str) -> bool needs { std.sys.Fs } {
+    let rows = std.sys.Fs.list(place(s,folder)) ?? return false
+    let want = 0u64
+    for m in s.made {
+        if m.name.is_empty() || above(m.name) != folder { continue }
+        want += 1
+        let found = false
+        for e in rows { if (if folder.is_empty() { e.name.clone() } else { "$folder/${e.name}" }) == m.name { found = if m.folder { e.kind is .Dir } else { e.kind is .File } } }
+        if !found { return false }
+    }
+    rows.len() == want
+}
+/// Hold every file and folder at once, then compare all of them. What `held`
+/// receives stays open, so the answer remains true until the caller lets go,
+/// except that someone may add a file.
+priv fn check(s:view Stage,mut held:Vec<u64>) -> Look needs { Kernel,std.sys.Fs } {
+    for m in s.made {
+        if m.name.is_empty() { continue }
+        match hold(place(s,m.name),READ,if m.folder { WRITERS } else { READERS }) {
+            .Ok(file) => { held.push(file) }
+            .Err(why) => { return why }
+        }
+    }
+    for m in s.made {
+        let now = look(place(s,m.name),m)
+        if now != .Same { return now }
+    }
+    for m in s.made { if m.folder && !complete(s,m.name) { return .Changed } }
+    .Same
+}
+priv fn inspect(s:view Stage) -> Look needs { Kernel,std.sys.Fs } {
+    let held:Vec<u64> = []
+    let now = check(s,mut held)
+    for file in held { let_go(file) }
+    now
+}
+
+priv fn add_folder(mut s:Stage,name:str) -> bool needs { std.sys.Fs } {
+    let path = place(s,name)
+    std.sys.Fs.create_dir_mode(path,448) ?? return false
+    note_folder(mut s,name,path)
+}
+priv fn note_folder(mut s:Stage,name:str,path:str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? return false
+    let id = info.file_id() ?? return false
+    s.made.push(.{name:name.clone(),folder:true,id,len:0,sum:.None})
+    true
+}
+
+/// Write one new file. A file that is already there is refused.
+priv fn add_file(mut s:Stage,name:str,data:[u8]) -> bool needs { std.sys.Fs } {
+    let file = std.sys.Fs.open(place(s,name),.CreateNew) ?? return false
+    let info:Option<std.sys.Stat> = try std.sys.Fs.stat_fd(file)
+    let wrote:Option<()> = try std.sys.Fs.write_all(file,data)
+    let closed:Option<()> = try std.sys.Fs.close(move file)
+    let .Some(st) = info else { return false }
+    let id = st.file_id() ?? return false
+    let whole = wrote is .Some(_) && closed is .Some(_)
+    s.made.push(.{name:name.clone(),folder:false,id,len:data.len(),sum:if whole { .Some(std.hash.blake3(data)) } else { .None }})
+    whole
+}
+
+/// Reserve the staging folder and hold it. The parent is resolved once, so
+/// later steps do not depend on links or the working directory. Of several
+/// cooks with one output, only one can create the folder.
+priv fn reserve(output:str) -> Result<Stage,str> needs { Kernel,std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    // `C:name` depends on a hidden current folder of that drive.
+    if output.len() > 1 && output.byte(1) == ':' && (output.len() == 2 || (output.byte(2) != '/' && output.byte(2) != '\\')) { return .Err("output needs a plain directory name") }
+    let name = std.path.file_name_in(flavor,output) ?? return .Err("output needs a plain directory name")
+    if !output_name(name) { return .Err("output needs a plain directory name") }
+    let up = std.path.parent_in(flavor,output) ?? ""
+    let parent = std.sys.Fs.resolve(if up.is_empty() { "." } else { up }) ?? return .Err("cannot find the parent of the output directory")
+    let dest = std.path.join(parent,name)
+    if !unused(dest) { return .Err("output must be a new directory") }
+    let path = "$dest.cooking"
+    let made:Option<()> = try std.sys.Fs.create_dir_mode(path,448)
+    if made is .None { return .Err("cannot create shader staging directory") }
+    let .Ok(root) = hold(path,READ_DELETE,WRITERS) else { return .Err("cannot hold shader staging directory (staging files retained)") }
+    let s = Stage {root,path:path.clone(),dest:move dest,made:[]}
+    if !note_folder(mut s,"",path) { return .Err(abandon(move s,"cannot identify shader staging directory")) }
+    .Ok(move s)
+}
+
+/// Remove a held file or empty folder. It loses its name at once where the
+/// volume can do that, otherwise when the last program closes it.
+priv fn erase(file:u64) -> bool needs { Kernel } {
+    if std.os.target_os() == 2u8 {
+        // FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
+        Kernel.set(file,REMOVE_NOW,[3u64],4) != 0 || Kernel.set(file,REMOVE,[1u64],1) != 0
+    } else { false }
+}
+priv fn discard(path:str,m:Made) -> bool needs { Kernel,std.sys.Fs } {
+    let .Ok(file) = hold(path,READ_DELETE,if m.folder { WRITERS } else { READERS }) else { return false }
+    let gone = look(path,m) == .Same && erase(file)
+    let_go(file)
+    gone
+}
+/// Remove what this cook made, newest first, and explain what stopped it.
+/// Each is compared and removed through one open file, so nothing can take its
+/// place in between. A file that was edited or replaced is kept, and folders go
+/// only when empty, so anything from elsewhere keeps its folder.
+priv fn abandon(move s:Stage,why:str) -> str needs { Kernel,std.sys.Fs } {
+    let clean = !s.made.is_empty()
+    for i in 0..s.made.len() {
+        let m = s.made[s.made.len()-1-i]
+        if !(if m.name.is_empty() { erase(s.root) } else { discard(place(s,m.name),m) }) { clean = false }
+    }
+    let kept = if s.path == s.dest { "output" } else { "staging" }
+    finish(move s)
+    if clean { why.clone() } else { "$why ($kept files retained)" }
+}
+priv fn finish(move s:Stage) needs { Kernel } {
+    let Stage {root,path:_,dest:_,made:_} = move s
+    let_go(root)
+}
+
+/// The path as the kernel takes it: absolute, of any length, ending in a zero.
+priv fn wide(path:str) -> Vec<u16> {
+    let p = path.replace("/","\\")
+    std.sys.utf8_to_utf16_nul(if p.starts_with("\\\\?\\") { p } else if p.starts_with("\\\\") { "\\\\?\\UNC${p[1..]}" } else { "\\\\?\\$p" })
+}
+
+/// Rename an open file or folder within one volume. Nothing allows a
+/// replacement or a copy, so the file system refuses any file, folder or link
+/// at `to` in the same step.
+priv fn move_new(file:u64,to:str) -> bool needs { Kernel } {
+    let name = wide(to)
+    // FILE_RENAME_INFO: no flags, no root folder, the length in bytes without
+    // the final zero, then the name from byte 20.
+    let data = Vec.filled<u64>(4+name.len()/4,0)
+    data[2] = (name.len()-1)*2
+    for i in 0..name.len() { let at = i+10; data[at/4] = data[at/4] | (name[i].to_u64() << (at%4*16)) }
+    if std.os.target_os() == 2u8 { Kernel.set(file,RENAME,data,(data.len()*8).to_u32()) != 0 } else { false }
+}
+
+/// Give the complete folder its final name, then read it back. A scanner that
+/// still reads a new file can hold the folder for a moment, so each half tries
+/// for about a quarter second. Anything may happen while it waits, so every
+/// attempt starts with a new comparison of all files.
+priv fn publish(move s:Stage) -> Result<(),str> needs { Kernel,std.sys.Fs,std.sys.Clock } {
+    let wait = 1i64
+    loop {
+        let out = s.path == s.dest
+        let now = inspect(s)
+        if now == .Changed { return .Err(abandon(move s,if out { "published shaders were changed by another program" } else { "shader staging files were changed by another program" })) }
+        if now == .Same {
+            if out { finish(move s); return .Ok(()) }
+            if move_new(s.root,s.dest) { s.path = s.dest.clone(); wait = 1; continue }
+            if !unused(s.dest) { return .Err(abandon(move s,"output appeared while cooking and was left alone")) }
+        }
+        if wait > 128 { return .Err(abandon(move s,if out { "cannot confirm published shaders" } else { "cannot publish shaders" })) }
+        std.sys.Clock.sleep(std.time.millis(wait))
+        wait *= 2
+    }
+}

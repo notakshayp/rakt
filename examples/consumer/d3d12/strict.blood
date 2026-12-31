@@ -1,0 +1,92 @@
+namespace d3d12
+
+/// What the debug layer has said. `Absent`: nobody watched, so silence proves
+/// nothing. `code` is what Windows answered, 0x887A002D when Graphics Tools is not
+/// installed, or 0 when `open` was not asked to validate. `Said` has every message.
+/// `Unread`: there was more than could be read, and `lines` is only a part of it.
+pub enum Heard { Absent { code:u32 }, Said { lines:Vec<str> }, Unread { fault:Fault, lines:Vec<str> } }
+
+/// How a device ended. `fault` is the first thing that went wrong, also when all
+/// was given back after it. `left` counts references to the device, and is nothing
+/// when its objects were kept because it may still use them.
+pub struct End { pub fault:Option<Fault>, pub left:Option<u32>, pub heard:Heard }
+
+/// The log holds this many messages unless told otherwise, and drops the others.
+const LOG:u64 = 1024
+
+/// Graphics Tools, an optional part of Windows, is not installed.
+const NO_LAYER:u32 = 0x887A002D
+/// How every `doubt` begins.
+pub const UNHEARD:str = "the debug layer was not heard: "
+/// Why a check cannot rely on what was heard, in words. A layer that nobody asked
+/// for or that is not installed is no reason. Messages are none either: see `said`.
+pub fn doubt(h:Heard) -> Option<str> {
+    match h {
+        .Absent {code} => if code == 0 || code == NO_LAYER { .None } else { .Some("$UNHEARD${explain(.{call:"D3D12GetDebugInterface",code:code})}") },
+        .Said {..} => .None,
+        .Unread {fault,..} => .Some("$UNHEARD${explain(fault)}")
+    }
+}
+/// Every message that was read, also when there were more.
+pub fn said(h:Heard) -> Vec<str> { match h { .Absent {..} => [], .Said {lines} => lines.clone(), .Unread {lines,..} => lines.clone() } }
+
+/// Everything in the log of the debug layer. Nothing is forgotten by it. Unlike
+/// `notes` it says so when a message cannot be read or when some may be missing.
+pub fn listen(d:Device) -> Heard needs { Direct } {
+    if d.deaf != 0 { return .Unread {fault:.{call:"ID3D12Device.QueryInterface(ID3D12InfoQueue)",code:d.deaf},lines:[]} }
+    if !d.validated || d.notes == 0 { return .Absent {code:d.unwatched} }
+    let lines:Vec<str> = []
+    let count = Direct.messages(d.notes)
+    for i in 0..std.num.min<u64>(count,LOG) {
+        match message_at(d.notes,i) { .Ok(l) => lines.push(move l), .Err(e) => { return .Unread {fault:move e,lines:move lines} } }
+    }
+    if count >= LOG { return .Unread {fault:.{call:"the log of the debug layer is full",code:0x80004005},lines:move lines} }
+    .Said {lines:move lines}
+}
+priv fn message_at(log:u64,i:u64) -> Result<str,Fault> needs { Direct } {
+    let size = [0u64;1]
+    let code = Direct.message(log,i,0,mut size)
+    if failed(code) { return .Err(.{call:"ID3D12InfoQueue.GetMessage: size of message $i",code:code}) }
+    if size[0] < 32 || size[0] > 1048576 { return .Err(.{call:"message $i has ${size[0]} bytes",code:0x80004005}) }
+    let whole = size[0]
+    let room = Direct.take(whole)
+    if room == 0 { return .Err(.{call:"room for message $i",code:NO_MEMORY}) }
+    let r = message_in(log,i,room,whole)
+    Direct.give(room)
+    move r
+}
+/// Kind and weight, then number, then where the text is and how long. The text
+/// ends with a zero and lies in the same block.
+priv fn message_in(log:u64,i:u64,room:u64,whole:u64) -> Result<str,Fault> needs { Direct } {
+    let size = [whole;1]
+    let code = Direct.message(log,i,room,mut size)
+    if failed(code) { return .Err(.{call:"ID3D12InfoQueue.GetMessage: message $i",code:code}) }
+    let w = [0u64;4]
+    Direct.get64(room,mut w)
+    if w[3] == 0 || w[2] < room+32 || !within(w[2]-room,w[3],whole) { return .Err(.{call:"message $i has its text elsewhere",code:0x80004005}) }
+    let letters = Vec.filled<u8>(w[3]-1,0)
+    if !letters.is_empty() { Direct.get(w[2],mut letters) }
+    .Ok("${["corruption","error","warning","info","message"][std.num.min<u64>(w[0]>>32,4)]} ${w[1]&4294967295}: ${std.text.from_utf8_lossy(letters.view_of())}")
+}
+
+/// `shut` for a check that must not miss anything. It waits until the device has
+/// come to rest, lets go of all that was dropped and of all that the device made,
+/// and only then reads the log, so that it holds what the last work and the last
+/// releases have caused. A device that is gone, before or during that wait, is a
+/// fault here, and everything is given back all the same. When the device is
+/// there but does not come to rest, its objects stay, for it may still use them.
+pub fn shut_strict(move d:Device) -> End needs { Direct } {
+    let _ = abandon(mut d)
+    let fault:Option<Fault> = match rest(mut d) { .Ok(_) => .None, .Err(e) => .Some(move e) }
+    let free = fault is .None || d.lost
+    if free { empty(mut d) }
+    let heard = listen(d)
+    let left:Option<u32> = if free { .Some(leave(mut d)) } else { .None }
+    let Device {..} = move d
+    .{fault:move fault,left:left,heard:move heard}
+}
+priv fn rest(mut d:Device) -> Result<bool,Fault> needs { Direct } {
+    idle(mut d)?
+    // It has done all its work. It may have gone since.
+    alive(mut d)
+}

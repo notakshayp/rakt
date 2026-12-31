@@ -1,0 +1,204 @@
+namespace headland
+
+/// Metres, radians and seconds. Positive yaw turns the bow to starboard.
+/// The motion matches games/signal, so both games share one recorded route.
+@derive(Copy)
+pub struct State {
+    pub x:f64 = 0.0
+    pub z:f64 = 0.0
+    pub yaw:f64 = 0.0
+    pub speed:f64 = 0.0
+    pub turn:f64 = 0.0
+    pub tick:u64 = 0
+    /// The tick of the rescue. Zero while the buoy still waits.
+    pub rescue_tick:u64 = 0
+    pub night:bool = false
+    /// View angles relative to the bow. They never steer the boat.
+    pub look_yaw:f64 = 0.0
+    pub look_pitch:f64 = 0.0
+    /// Controls applied on the last tick.
+    pub held:rakt.core.Input = .{}
+    /// Key levels on the last tick. A press counts only when a level rises.
+    priv start_down:bool = false
+    priv night_down:bool = false
+    priv reset_down:bool = false
+}
+
+@derive(Copy,std.Json)
+pub struct Events {
+    pub rescued_now:bool = false
+    pub night_toggled:bool = false
+    pub reset_done:bool = false
+    pub range_cm:i64 = 0
+}
+
+pub const TICKS:u64 = 480
+priv const BUOY_X:f64 = 6.0
+priv const BUOY_Z:f64 = 33.0
+priv const SAFE_M:f64 = 4.5
+priv const REACH_M:f64 = 6.0
+
+pub fn new_state() -> State { .{} }
+pub fn rescued(s:State) -> bool { s.rescue_tick != 0 }
+
+/// Distance from the boat to the buoy in metres.
+pub fn range_m(s:State) -> f64 {
+    let dx = s.x-BUOY_X
+    let dz = s.z-BUOY_Z
+    std.f64.sqrt(dx*dx+dz*dz)
+}
+
+priv fn hundredths(x:f64) -> i64 { std.f64.round(x*100.0).to_i64() }
+
+priv fn sail(mut s:State,keys:rakt.core.Input,signal:bool) {
+    s.tick += 1
+    if rescued(s) { return }
+    let throttle = rakt.core.axis(keys.up,keys.down).to_f64()
+    let steer = rakt.core.axis(keys.right,keys.left).to_f64()
+    s.turn += (steer*0.984-s.turn)*0.14
+    s.yaw += s.turn/60.0
+    let thrust = if throttle < 0.0 { 3.6 } else { 6.6 }
+    let drag = if throttle == 0.0 { 1.4 } else { 1.0 }
+    s.speed += (throttle*thrust-drag*s.speed)/60.0
+    let last_x = s.x
+    let last_z = s.z
+    s.x = std.f64.clamp(last_x+std.f64.sin(s.yaw)*s.speed/60.0,-14.0,14.0)
+    s.z = std.f64.clamp(last_z+std.f64.cos(s.yaw)*s.speed/60.0,-16.0,35.0)
+    // The hull stays outside the safety ring even under full thrust.
+    let range = range_m(s)
+    if range < SAFE_M {
+        let push = SAFE_M/std.f64.max(range,0.0001)
+        s.x = BUOY_X+(s.x-BUOY_X)*push
+        s.z = BUOY_Z+(s.z-BUOY_Z)*push
+        // At the north edge the correction itself can leave the play area.
+        if s.z > 35.0 { s.x = last_x; s.z = last_z }
+        s.speed = 0.0
+    }
+    if signal && range <= REACH_M {
+        s.rescue_tick = s.tick
+        s.speed = 0.0
+        s.turn = 0.0
+    }
+}
+
+/// Advance one tick of 1/60 s. `keys.start`, `toggle_night` and `reset` act
+/// once per press, however many ticks the key stays down. A reset restores
+/// tick zero and takes no step. Keys held through it have to be released
+/// before they count as a fresh press.
+pub fn step(mut s:State,keys:rakt.core.Input,toggle_night:bool,reset:bool) -> Events {
+    if reset && !s.reset_down {
+        s = .{start_down:keys.start,night_down:toggle_night,reset_down:true}
+        return .{reset_done:true,range_cm:hundredths(range_m(s))}
+    }
+    let signal = keys.start && !s.start_down
+    let dusk = toggle_night && !s.night_down
+    let before = rescued(s)
+    if dusk { s.night = !s.night }
+    sail(mut s,keys,signal)
+    s.held = keys
+    s.start_down = keys.start
+    s.night_down = toggle_night
+    s.reset_down = reset
+    .{rescued_now:!before && rescued(s),night_toggled:dusk,range_cm:hundredths(range_m(s))}
+}
+
+/// Forget every held control when the window loses focus.
+pub fn release(mut s:State) {
+    s.held = .{}
+    s.start_down = false
+    s.night_down = false
+    s.reset_down = false
+}
+
+/// Turn the view without steering. The yaw wraps and the pitch stops at 1.4.
+pub fn look(mut s:State,dx:f64,dy:f64) {
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) { return }
+    let yaw = s.look_yaw+dx
+    s.look_yaw = yaw-std.f64.TAU*std.f64.floor((yaw+std.f64.PI)/std.f64.TAU)
+    s.look_pitch = std.f64.clamp(s.look_pitch+dy,-1.4,1.4)
+}
+
+pub fn recenter(mut s:State) { s.look_yaw = 0.0; s.look_pitch = 0.0 }
+
+/// The recorded route uses the controls of a player and never writes a pose.
+pub fn pilot(tick:u64) -> rakt.core.Input {
+    .{up:tick < 289,right:tick < 13,start:tick == 389}
+}
+
+priv fn single(x:f64) -> f64 { x.to_f32().to_f64() }
+
+/// The deck camera rides the swell. Its eye is an exact float32 position, so
+/// the constant buffer holds the same eye as the CPU.
+pub fn camera(s:State,look_yaw:f64,look_pitch:f64) -> rakt.spatial.Camera {
+    let t = s.tick.to_f64()/60.0
+    let heave = 0.078*std.f64.sin(2.14*t)+0.039*std.f64.sin(4.65*t)
+    let pitch = -0.075+0.009*std.f64.sin(2.61*t)-0.003*s.speed
+    .{eye:rakt.spatial.v(single(s.x),single(2.30+heave),single(s.z)),yaw:s.yaw+look_yaw,
+      pitch:pitch+std.f64.clamp(look_pitch,-1.4,1.4),focal_px:190.0,near_m:0.25}
+}
+
+@derive(Copy,Eq,std.Json)
+pub struct Checkpoint {
+    pub tick:u64
+    pub x_cm:i64
+    pub z_cm:i64
+    pub range_cm:i64
+    pub rescued:bool
+}
+
+/// The six poses in docs/evidence/signal-route.json.
+pub fn signal_route() -> Vec<Checkpoint> {
+    [.{tick:0,x_cm:0,z_cm:0,range_cm:3354,rescued:false},
+     .{tick:240,x_cm:420,z_cm:1958,range_cm:1354,rescued:false},
+     .{tick:389,x_cm:613,z_cm:2850,range_cm:450,rescued:false},
+     .{tick:390,x_cm:613,z_cm:2850,range_cm:450,rescued:true},
+     .{tick:420,x_cm:613,z_cm:2850,range_cm:450,rescued:true},
+     .{tick:480,x_cm:613,z_cm:2850,range_cm:450,rescued:true}]
+}
+
+/// The recorded route and two controls that must not complete it.
+@derive(Copy,Eq,std.Json)
+pub enum Course { Signal, Unanswered, Unsteered }
+
+@derive(std.Json)
+pub struct Replay {
+    pub points:Vec<Checkpoint>
+    pub rescue_tick:u64
+    /// How often step reported the rescue.
+    pub cues:u64
+    /// BLAKE3 of the rounded pose on every tick.
+    pub digest:str
+}
+
+pub fn checkpoint(s:State) -> Checkpoint {
+    .{tick:s.tick,x_cm:hundredths(s.x),z_cm:hundredths(s.z),range_cm:hundredths(range_m(s)),rescued:rescued(s)}
+}
+
+pub fn replay_course(course:Course) -> Replay {
+    let s = new_state()
+    let log = std.bytes.Bytes.with_capacity((TICKS+1)*40)
+    let out = Replay {points:[],rescue_tick:0,cues:0,digest:""}
+    for tick in 0..TICKS+1 {
+        let c = checkpoint(s)
+        for n in [c.x_cm,c.z_cm,c.range_cm,std.f64.round(s.yaw*10000.0).to_i64(),s.rescue_tick.to_i64()] {
+            log.push_i64(n)
+        }
+        for p in signal_route() { if p.tick == tick { out.points.push(c) } }
+        if tick == TICKS { break }
+        let keys = pilot(tick)
+        if course == .Unanswered { keys.start = false }
+        if course == .Unsteered { keys.right = false }
+        if step(mut s,keys,false,false).rescued_now { out.cues += 1 }
+    }
+    out.rescue_tick = s.rescue_tick
+    out.digest = std.enc.hex_32(std.hash.blake3(log.view_of()))
+    out
+}
+
+/// The state after `tick` steps of the recorded route. With `night`, the last
+/// step also switches the light.
+pub fn route_state(tick:u64,night:bool) -> State {
+    let s = new_state()
+    for i in 0..tick { let _ = step(mut s,pilot(i),night && i+1 == tick,false) }
+    s
+}

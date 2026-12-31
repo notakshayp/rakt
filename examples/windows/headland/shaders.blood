@@ -1,0 +1,175 @@
+namespace headland
+
+/// One reviewed HLSL stage. Every entry point is named main. The repository
+/// keeps no .hlsl files, so a build writes these where its compiler reads them.
+@derive(std.Json)
+pub struct ShaderSource { pub file:str, pub stage:str, pub text:str }
+
+priv const ROWS:str = "struct InstanceRow {
+    uint4 box;
+    float4 rotation;
+    uint4 identity;
+};
+"
+
+/// The whole-number selection of platform/instances.metal. Output holds three
+/// 32-byte argument records, then three equal regions of 16-byte members.
+priv const SELECT:str = "StructuredBuffer<InstanceRow> rows : register(t0);
+cbuffer InstanceView : register(b0) {
+    uint4 limits;
+    uint4 thresholds;
+    uint4 forward;
+    uint4 planes[7];
+};
+RWByteAddressBuffer output : register(u0);
+
+int planeDistance(int3 center, int4 plane) {
+    int3 t = center * plane.xyz;
+    return t.x + t.y + t.z + plane.w;
+}
+
+// Signed division by 1024 that rounds toward zero, as the CPU does.
+int overKilo(int value) {
+    return (value + ((value >> 31) & 1023)) >> 10;
+}
+
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint i = id.x;
+    uint capacity = limits.y;
+    if (i >= limits.x || i >= capacity) return;
+    InstanceRow row = rows[i];
+    int3 center = int3(row.box.xyz) - 131072;
+    int radius = int(row.box.w);
+    for (uint j = 0u; j < limits.z; ++j) {
+        int4 p = int4(planes[j]) - 536870912;
+        int reach = radius * (abs(p.x) + abs(p.y) + abs(p.z));
+        if (planeDistance(center, p) + reach < 0) return;
+    }
+    int z = overKilo(planeDistance(center, int4(forward) - 536870912));
+    int diameter = 2 * radius * int(limits.w);
+    uint tier = 0u;
+    if (diameter >= z * int(thresholds.x)) tier = 1u;
+    if (z <= radius + int(thresholds.z) || diameter >= z * int(thresholds.y)) tier = 2u;
+
+    // Reserve one member. The count never passes the capacity, so an
+    // indirect draw stays inside its region.
+    uint head = 32u * tier;
+    uint at = output.Load(head + 4u);
+    while (at < capacity) {
+        uint was = at;
+        output.InterlockedCompareExchange(head + 4u, at, at + 1u, was);
+        if (was == at) {
+            output.Store4(96u + 16u * (tier * capacity + at),
+                          uint4(i, row.identity.x, row.identity.y, tier));
+            return;
+        }
+        at = was;
+    }
+    uint before = 0u;
+    output.InterlockedAdd(head + 20u, 1u, before);
+}
+"
+
+priv const CUTS:str = "struct InstanceVertex {
+    float4 clip : SV_Position;
+    float2 cuts : TEXCOORD1;
+    nointerpolation uint color : COLOR0;
+    nointerpolation uint shade : TEXCOORD0;
+};
+"
+
+/// The input assembler resolves the index buffer, so SV_VertexID is already
+/// the position in `vertices`.
+priv const PLACE:str = "cbuffer InstanceCamera : register(b0) {
+    float4 eye;
+    float4 side;
+    float4 up;
+    float4 forward;
+    float4 lens;
+    float4 water;
+};
+StructuredBuffer<uint4> vertices : register(t0);
+StructuredBuffer<InstanceRow> rows : register(t1);
+StructuredBuffer<uint4> selected : register(t2);
+
+InstanceVertex main(uint id : SV_VertexID, uint instance : SV_InstanceID) {
+    InstanceRow row = rows[selected[instance].x];
+    uint4 raw = vertices[id];
+    float3 p = asfloat(raw.xyz);
+    float3 m = row.rotation.xyz;
+    float3 world = float3(row.box.xyz) / 256.0f - 512.0f
+        + float3(m.x * p.x - m.y * p.z, m.z * p.y, m.y * p.x + m.x * p.z);
+    float3 q = world - eye.xyz;
+    float z = dot(q, forward.xyz);
+    float2 xy = float2(dot(q, side.xyz), dot(q, up.xyz)) + z * lens.xy;
+    InstanceVertex v;
+    v.clip = float4(xy * side.w / float2(lens.z, 90.0f), forward.w, z);
+    v.cuts = float2((world.y - water.x) * water.y, lens.w > 0.0f ? lens.w - z : 1.0f);
+    v.color = row.identity.z;
+    v.shade = raw.w & 255u;
+    return v;
+}
+"
+
+/// Perform the CPU's integer rounding before dividing by 255.0f. Leaving the
+/// division at 65025.0f lets D3D12 hardware UNORM8 conversion (0.6 ULP
+/// tolerance) round fractional values off by one code from the CPU reference.
+priv const TINT:str = "float4 main(InstanceVertex v) : SV_Target0 {
+    if (any(v.cuts < 0.0f)) discard;
+    uint3 c = uint3(v.color >> 16, v.color >> 8, v.color) & 255u;
+    return float4(float3((c * v.shade + 127u) / 255u) / 255.0f, 1.0f);
+}
+"
+
+/// All six stages. The graph pair and the frustum kernel come from the engine.
+pub fn hlsl_sources() -> Result<Vec<ShaderSource>,str> {
+    let graph = rakt.graph.draw_stages(.Hlsl)
+    let cull = match rakt.shade.write(rakt.drawlist.frustum_kernel(),.Hlsl) {
+        .Ok(text) => text,
+        .Err(e) => { return .Err(move e) }
+    }
+    .Ok([.{file:"graph-vs.hlsl",stage:"vertex",text:move graph.vertex},
+         .{file:"graph-ps.hlsl",stage:"pixel",text:move graph.fragment},
+         .{file:"instances-cs.hlsl",stage:"compute",text:"$ROWS$SELECT"},
+         .{file:"instances-vs.hlsl",stage:"vertex",text:"$ROWS$CUTS$PLACE"},
+         .{file:"instances-ps.hlsl",stage:"pixel",text:"$CUTS$TINT"},
+         .{file:"frustum-cs.hlsl",stage:"compute",text:move cull}])
+}
+
+/// Write every stage into `dir` and return the number of bytes written.
+pub fn write_shaders(dir:str) -> Result<u64,str> needs { std.sys.Fs } {
+    let list = match hlsl_sources() { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    std.sys.Fs.make_dir_all(dir) ?? return .Err("shader_directory")
+    let n = 0u64
+    for q in list {
+        std.sys.Fs.write_atomic(std.path.join(dir,q.file),q.text) ?? return .Err("shader_write")
+        n += q.text.len()
+    }
+    .Ok(n)
+}
+
+/// A shallow check before any compiler sees the text: plain ASCII, balanced
+/// brackets and one entry point named main.
+pub fn shader_fault(q:ShaderSource) -> str {
+    let round = 0i64
+    let curly = 0i64
+    let square = 0i64
+    for i in 0..q.text.len() {
+        let c = q.text.byte(i)
+        if c > 126 || c < 32 && c != '\n' { return "ascii" }
+        if c == '(' { round += 1 }
+        if c == ')' { round -= 1 }
+        if c == '{' { curly += 1 }
+        if c == '}' { curly -= 1 }
+        if c == '[' { square += 1 }
+        if c == ']' { square -= 1 }
+        if round < 0 || curly < 0 || square < 0 { return "brackets" }
+    }
+    if round != 0 || curly != 0 || square != 0 { return "brackets" }
+    let entries = 0u64
+    for line in q.text.split("\n") { if line.contains(" main(") { entries += 1 } }
+    if entries != 1 { return "entry" }
+    if (q.stage == "compute") != q.text.contains("[numthreads(64,") { return "stage" }
+    ""
+}

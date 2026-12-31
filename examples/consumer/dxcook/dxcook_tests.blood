@@ -1,0 +1,116 @@
+namespace dxcook
+
+/// A compiler made of numbers. It hands out blobs 1 and 2 and counts every
+/// use that is not allowed at that moment.
+priv struct Fake { result:u32 = 0, code:Option<Vec<u8>> = .None, notes:Option<Vec<u8>> = .None, size:u64 = 0, calls:u64 = 0, live:[bool;3] = [false,false,false], released:u64 = 0, wrong:u64 = 0, asked:str = "", flags:u32 = 0 }
+priv fn blob(f:Fake,n:u64) -> Option<Vec<u8>> { if n == 1 { f.code.clone() } else if n == 2 { f.notes.clone() } else { .None } }
+priv layer Pretend(m:view std.sync.Mutex<Fake>): Compiler {
+    fn compile(source:[u8],name:[u8],entry:[u8],profile:[u8],flags:u32,mut code:[u64],mut notes:[u64]) -> u32 {
+        let (r,c,n) = m.with { mut f =>
+            f.calls += 1
+            f.flags = flags
+            f.asked = std.text.from_utf8_lossy(source)
+            for s in [name.to_vec(),entry.to_vec(),profile.to_vec()] { f.asked = "${f.asked}|${std.text.from_utf8_lossy(s)}" }
+            f.live[1] = f.code.is_some()
+            f.live[2] = f.notes.is_some()
+            (f.result,if f.live[1] { 1u64 } else { 0 },if f.live[2] { 2u64 } else { 0 })
+        }
+        code[0] = c
+        notes[0] = n
+        r
+    }
+    fn at(blob:u64) -> u64 { m.with { mut f => if blob == 0 || blob > 2 || !f.live[blob] { f.wrong += 1; return 0 }; blob*4096 } }
+    fn size(blob:u64) -> u64 { m.with { mut f =>
+        if blob == 0 || blob > 2 || !f.live[blob] { f.wrong += 1; return 0 }
+        if blob == 1 && f.size > 0 { return f.size }
+        match dxcook.blob(f,blob) { .Some(b) => b.len(), .None => 0 }
+    } }
+    fn release(blob:u64) { m.with { mut f => if blob == 0 || blob > 2 || !f.live[blob] { f.wrong += 1 } else { f.live[blob] = false; f.released += 1 } } }
+    fn get(at:u64,mut out:[u8]) {
+        let b = m.with { mut f =>
+            let n = at/4096
+            if n == 0 || n > 2 || at%4096 != 0 || !f.live[n] { f.wrong += 1 }
+            dxcook.blob(f,n) ?? []
+        }
+        for i in 0..out.len() { out[i] = b[i] }
+    }
+}
+priv fn container(size:u64) -> Vec<u8> {
+    let b = Vec.filled<u8>(size,7)
+    for i in 0u64..4 { b[i] = b"DXBC"[i]; b[24+i] = ((size>>(i*8))&255).to_u8() }
+    b
+}
+/// Run once, and tell what came back and how the blobs were treated.
+priv struct Seen { bytes:Vec<u8>, error:str, fake:Fake }
+priv fn seen(move f:Fake,source:str,entry:str,profile:str) -> Seen {
+    let m = std.sync.Mutex.new(move f)
+    let r = provide { Pretend(m) } { compile(source,entry,profile) }
+    let end = std.sync.Mutex.into_inner(move m)
+    match move r { .Ok(b) => .{bytes:move b,error:"",fake:move end}, .Err(e) => .{bytes:[],error:move e,fake:move end} }
+}
+/// Every blob went back once, and none was used afterwards.
+priv fn clean(s:Seen,blobs:u64) -> bool { s.fake.wrong == 0 && s.fake.released == blobs && !s.fake.live[1] && !s.fake.live[2] }
+
+test "bytecode is copied, and what the compiler is told is exact" {
+    let s = seen(.{code:.Some(container(100))},"float4 main():SV_Target{return 1;}","main","ps_5_1")
+    assert s.error == "" && s.bytes == container(100) && clean(s,1)
+    assert s.fake.asked == "float4 main():SV_Target{return 1;}|shader.hlsl\0|main\0|ps_5_1\0"
+    assert s.fake.flags == 0x8800
+}
+test "a failure brings the diagnostics and lets go of both blobs" {
+    let note = std.bytes.of_str("shader.hlsl(1,1): error X3000: syntax error\r\nshader.hlsl(2,1): error\r\n\0")
+    let s = seen(.{result:0x80004005,code:.Some(container(64)),notes:.Some(note)},"x","main","vs_5_1")
+    assert s.error == "shader.hlsl(1,1): error X3000: syntax error\nshader.hlsl(2,1): error" && clean(s,2)
+}
+test "a failure without text names the HRESULT" {
+    for q in [(0x80004005u32,"0x80004005 (no reason given)"),(0x8007000e,"0x8007000e (no memory)"),(0x80070057,"0x80070057 (wrong argument)"),(0x8876086c,"0x8876086c (invalid call)"),(0xffffffff,"0xffffffff")] {
+        let s = seen(.{result:q.0},"x","main","cs_5_1")
+        assert s.error == "D3DCompile failed with ${q.1}" && clean(s,0)
+    }
+    // An empty message is none.
+    let s = seen(.{result:0x80004005,notes:.Some([0])},"x","main","cs_5_1")
+    assert s.error.contains("0x80004005") && clean(s,1)
+}
+test "a warning travels with the bytecode, and compile refuses it" {
+    let m = std.sync.Mutex.new(Fake {code:.Some(container(64)),notes:.Some(std.bytes.of_str("warning X1\0"))})
+    let r = provide { Pretend(m) } { cook("a.hlsl","x","main","cs_5_0") }
+    let f = m.into_inner()
+    assert f.asked.contains("|a.hlsl\0|") && f.wrong == 0 && f.released == 2
+    let .Ok(c) = move r else { assert false; return }
+    assert c.code == container(64) && c.warnings == "warning X1"
+    let s = seen(.{code:.Some(container(64)),notes:.Some(std.bytes.of_str("warning X1\0"))},"x","main","cs_5_0")
+    assert s.error == "warning X1" && s.bytes.is_empty() && clean(s,2)
+}
+test "success without good bytecode is an error and nothing leaks" {
+    let none = seen(.{},"x","main","cs_5_0")
+    assert none.error == "D3DCompile returned no bytecode" && clean(none,0)
+    let empty = seen(.{code:.Some([])},"x","main","cs_5_0")
+    assert empty.error.contains("empty") && clean(empty,1)
+    let huge = seen(.{code:.Some(container(64)),size:MOST_CODE+1},"x","main","cs_5_0")
+    assert huge.error.contains("larger") && clean(huge,1)
+    let wrong = container(64)
+    wrong[24] = 63
+    let s = seen(.{code:.Some(wrong)},"x","main","cs_5_0")
+    assert s.error.contains("not a DXBC") && clean(s,1)
+}
+test "long diagnostics are cut" {
+    let s = seen(.{result:0x80004005,notes:.Some(Vec.filled<u8>(MOST_NOTES*2,'x'))},"x","main","cs_5_0")
+    assert s.error.len() == MOST_NOTES && clean(s,1)
+}
+test "a wrong request never reaches the compiler" {
+    let long = std.text.from_utf8_lossy(Vec.filled<u8>(MOST_SOURCE+1,' '))
+    let name = std.text.from_utf8_lossy(Vec.filled<u8>(129,'a'))
+    for q in [("x","main","ps_6_0"),("x","main","PS_5_1"),("x","main",""),("x","main","gs_5_1"),("x","","ps_5_1"),("x","2d","ps_5_1"),("x","a b","ps_5_1"),("x","main\0","ps_5_1"),("x",name,"ps_5_1"),("","main","ps_5_1"),("a\0b","main","ps_5_1"),(long,"main","ps_5_1")] {
+        let s = seen(.{code:.Some(container(64))},q.0,q.1,q.2)
+        assert s.error != "" && s.bytes.is_empty() && s.fake.calls == 0
+    }
+}
+test "every profile of the list is taken" {
+    for p in profiles() { assert seen(.{code:.Some(container(64))},"x","_main2",p).error == "" }
+}
+test "a container has its name and its own size" {
+    assert is_container(container(32)) && !is_container(container(32)[0..31]) && !is_container([])
+    let b = container(64)
+    b[0] = 'd'
+    assert !is_container(b)
+}

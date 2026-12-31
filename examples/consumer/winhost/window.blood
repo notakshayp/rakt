@@ -1,0 +1,208 @@
+namespace winhost
+
+/// The name of the call that failed and the code of `GetLastError`.
+@derive(Eq)
+pub struct Fault { pub call:str, pub code:u32 }
+/// A window of the thread that opened it. Use it only there. It can neither be
+/// copied nor forgotten, and `shut` uses it up.
+pub linear struct Window { handle:u64, box:u64, module:u64, state:State }
+
+priv const NAME:str = "RaktWinHost"
+/// A frame with a caption, all its buttons and an edge to drag.
+priv const STYLE:u32 = 0x00CF0000
+priv const ROOM:u64 = 1024
+priv const RAW:u64 = 24
+priv const RECT:u64 = 16
+/// The slot of a window that holds the address of its box.
+priv const BOX:i32 = -21
+/// The slot of a class that holds its procedure.
+priv const CLASS_PROCEDURE:i32 = -24
+/// Per monitor, second version. A window keeps what its thread had when it was
+/// made. The thread itself gets its own setting back after each of our calls, so
+/// windows can go in any order and other code on the thread is left alone.
+priv const PER_MONITOR:i64 = -4
+
+/// Open a window whose inside is `wide` by `tall` real pixels, and show it. The
+/// desktop may give less than asked for, so read `view`.
+pub fn open(title:str,wide:u64,tall:u64) -> Result<Window,Fault> needs { Win32 } {
+    if wide < 16 || tall < 16 || wide > 16384 || tall > 16384 { return .Err(.{call:"window size",code:87}) }
+    let before = Win32.awareness(PER_MONITOR)
+    if before == 0 { return .Err(fault("SetThreadDpiAwarenessContext")) }
+    let made = build(title,wide,tall)
+    let _ = Win32.awareness(before)
+    made
+}
+priv fn build(title:str,wide:u64,tall:u64) -> Result<Window,Fault> needs { Win32 } {
+    let module = Win32.module(0)
+    let name = wide_text(NAME)
+    let box = Win32.take(Win32.heap(),8,(ROOM+1)*RAW+64)
+    if box == 0 { return .Err(.{call:"HeapAlloc",code:8}) }
+    if enlist(name,module,box+(ROOM+1)*RAW) is .Some(e) { drop_box(box); return .Err(e) }
+    let text = wide_text(title)
+    let h = Win32.create(0,name.view_of(),text.view_of(),STYLE,-2147483648,-2147483648,wide.to_i32(),tall.to_i32(),0,0,module,0)
+    if h == 0 { let e = fault("CreateWindowExW"); let _ = Win32.unregister(name.view_of(),module); drop_box(box); return .Err(move e) }
+    if attach(h,box) is .Some(e) {
+        // Nobody would hear this window. Take it down before its box.
+        let _ = Win32.set_slot(h,BOX,0)
+        let _ = Win32.destroy(h)
+        let _ = Win32.unregister(name.view_of(),module)
+        drop_box(box)
+        return .Err(e)
+    }
+    // Text input would swallow the letters of a player who writes Japanese.
+    let _ = Win32.compose(h,0)
+    let w = Window {handle:h,box:box,module:module,state:State {wide:wide,tall:tall,dpi:Win32.dpi(h),focused:false,minimized:false}}
+    if !set_size(mut w,wide,tall) { let e = fault("SetWindowPos"); let _ = shut(move w); return .Err(move e) }
+    let _ = Win32.show(h,5)
+    let _ = Win32.to_front(h)
+    // The program that starts us may ask for a minimized window.
+    let first:Vec<Event> = []
+    drain(mut w,mut first)
+    measure(mut w,mut first)
+    .Ok(move w)
+}
+/// Register the class, or use the one of an earlier window of ours. One of the same
+/// name with another procedure is not ours: its windows would never fill a box.
+/// `at` has room for the name while Windows reads it.
+priv fn enlist(name:Vec<u16>,module:u64,at:u64) -> Option<Fault> needs { Win32 } {
+    Win32.save_text(at,name.view_of(),name.len()*2)
+    let ours = Win32.procedure().raw()
+    let class = Class {size:80,style:0,procedure:ours,class_extra:0,window_extra:0,module:module,icon:0,cursor:Win32.cursor(0,32512),brush:Win32.stock(4),menu:0,name:at,small_icon:0}
+    if Win32.register(mut class) != 0 { return .None }
+    let e = fault("RegisterClassExW")
+    if e.code != TAKEN { return .Some(move e) }
+    let seen = Class {size:80,style:0,procedure:0,class_extra:0,window_extra:0,module:0,icon:0,cursor:0,brush:0,menu:0,name:0,small_icon:0}
+    if Win32.class_info(module,name.view_of(),mut seen) == 0 { return .Some(fault("GetClassInfoExW")) }
+    if seen.procedure != ours { return .Some(.{call:"window class of another procedure",code:TAKEN}) }
+    .None
+}
+/// ERROR_CLASS_ALREADY_EXISTS
+priv const TAKEN:u32 = 1410
+/// Give the window its box. Zero is both an answer and a failure here, so clear the
+/// error first, and read back what the window holds.
+priv fn attach(h:u64,box:u64) -> Option<Fault> needs { Win32 } {
+    Win32.set_error(0)
+    let old = Win32.set_slot(h,BOX,box)
+    let code = Win32.error()
+    if (old == 0 && code != 0) || Win32.slot(h,BOX) != box { return .Some(.{call:"SetWindowLongPtrW",code:code}) }
+    .None
+}
+priv fn drop_box(box:u64) needs { Win32 } { let _ = Win32.give(Win32.heap(),0,box) }
+priv fn fault(call:str) -> Fault needs { Win32 } { let code = Win32.error(); .{call:call.clone(),code:code} }
+/// Windows reads text up to the first zero.
+priv fn wide_text(s:str) -> Vec<u16> { let v = [c for c in std.utf16.utf8_to_utf16(s) if c != 0]; v.push(0); v }
+
+/// The HWND, for a swap chain. Zero once the window is gone. Do not destroy it
+/// and do not replace its procedure.
+pub fn handle(w:Window) -> u64 { if w.state.gone { 0 } else { w.handle } }
+pub fn view(w:Window) -> View { view_of(w.state) }
+pub fn input(w:Window) -> Input { input_of(w.state) }
+/// Someone asked to close it, or it is gone. It stays open until `shut`.
+pub fn closing(w:Window) -> bool { w.state.closing }
+
+/// Take everything that waits, without waiting for more, and return it in order.
+/// Call it once per frame. While a person drags the frame or has a menu open,
+/// Windows keeps the call until they let go: `Held` tells about it, so that a
+/// game can leave that time out. Anything may have changed meanwhile. Look at
+/// `closing` and `view` after the call and before the next picture.
+pub fn pump(mut w:Window) -> Vec<Event> needs { Win32 } {
+    let out:Vec<Event> = []
+    let before = Win32.awareness(PER_MONITOR)
+    turn(mut w.state)
+    drain(mut w,mut out)
+    let m = Msg {window:0,message:0,wp:0,lp:0,time:0,x:0,y:0,hidden:0}
+    let left = 1000u64
+    while left > 0 && Win32.peek(mut m,0,0,0,1) != 0 {
+        left -= 1
+        // It is meant for the thread and comes only once. Put it in every box.
+        if m.message == WM_QUIT {
+            let _ = Win32.each(Win32.thread(),Win32.visitor().raw(),0)
+            // PeekMessage can deliver sent messages before it returns WM_QUIT.
+            drain(mut w,mut out)
+            finish(mut w.state,mut out)
+            continue
+        }
+        let _ = Win32.translate(mut m)
+        let _ = Win32.dispatch(mut m)
+        drain(mut w,mut out)
+    }
+    drain(mut w,mut out)
+    let h = handle(w)
+    poll(mut w.state,h,mut out)
+    if before != 0 { let _ = Win32.awareness(before) }
+    out
+}
+/// Sleep until something happens or the time is over. For a window that has
+/// nothing to draw.
+pub fn rest(ms:u32) needs { Win32 } { let _ = Win32.wait(0,0,ms,0x4FF,4) }
+
+/// Ask for an inside of this many real pixels. The answer comes with the next
+/// pump as `Size`.
+pub fn set_size(mut w:Window,wide:u64,tall:u64) -> bool needs { Win32 } {
+    if w.state.gone || wide < 16 || tall < 16 || wide > 16384 || tall > 16384 { return false }
+    let r = Rect {left:0,top:0,right:wide.to_i32(),bottom:tall.to_i32()}
+    if Win32.frame(mut r,STYLE,0,0,Win32.dpi(w.handle)) == 0 { return false }
+    let before = Win32.awareness(PER_MONITOR)
+    // Neither move, nor change the order, nor take the focus.
+    let ok = Win32.place(w.handle,0,0,0,r.right-r.left,r.bottom-r.top,2|4|16) != 0
+    if !ok { let code = Win32.error(); if before != 0 { let _ = Win32.awareness(before) }; Win32.set_error(code); return false }
+    if before != 0 { let _ = Win32.awareness(before) }
+    true
+}
+pub fn set_title(mut w:Window,title:str) -> bool needs { Win32 } { if w.state.gone { return false }; let t = wide_text(title); Win32.title(w.handle,t.view_of()) != 0 }
+pub fn minimize(mut w:Window) needs { Win32 } { if !w.state.gone { let _ = Win32.show(w.handle,6) } }
+pub fn restore(mut w:Window) needs { Win32 } { if !w.state.gone { let _ = Win32.show(w.handle,9) } }
+
+/// Close the window and give everything back. Release the swap chain first, and
+/// use `retain` when that did not work.
+/// False means that Windows refused, for example on another thread.
+pub fn shut(move w:Window) -> bool needs { Win32 } {
+    let Window {handle,box,module,state} = move w
+    // The procedure forgets the box when the window goes. If it stays, so does the box.
+    let gone = state.gone || Win32.destroy(handle) != 0 || Win32.exists(handle) == 0
+    if gone {
+        let name = wide_text(NAME)
+        // Refused while another window still uses it, which is right.
+        let _ = Win32.unregister(name.view_of(),module)
+        drop_box(box)
+    }
+    gone
+}
+
+/// Give the window up without closing it, for when a swap chain may still hold
+/// it: `d3d12.shut` failed, or left references. It asks nothing of Windows, so it
+/// neither fails nor waits. The window, its class and its box stay valid, and go
+/// with the process. Nobody pumps the window any more, so report the failure and
+/// end the process next, without another try. Call it on a thread that lasts
+/// until then, as the main one does: Windows destroys the windows of a thread
+/// that ends.
+pub fn retain(move w:Window) { let Window {..} = move w }
+
+test "a window is given up without asking Windows" {
+    // No `Win32` here. A call that could destroy it would not compile.
+    let w = Window {handle:1,box:2,module:3,state:State {wide:640,tall:360,dpi:96,focused:true,minimized:false}}
+    assert handle(w) == 1 && !closing(w)
+    retain(move w)
+}
+
+/// How it is, whatever the messages said. Only while the thread draws per monitor,
+/// or the size comes scaled.
+priv fn live(w:Window) -> Live needs { Win32 } {
+    let r = Rect {left:0,top:0,right:0,bottom:0}
+    let _ = Win32.client(w.handle,mut r)
+    Live {wide:r.right.to_u64(),tall:r.bottom.to_u64(),dpi:Win32.dpi(w.handle),focused:Win32.focused() == w.handle,minimized:Win32.iconic(w.handle) != 0}
+}
+priv fn measure(mut w:Window,mut out:Vec<Event>) needs { Win32 } {
+    if w.state.gone { return }
+    let now = live(w)
+    if !now.minimized { fit(mut w.state,now.wide,now.tall,mut out) }
+}
+priv fn drain(mut w:Window,mut out:Vec<Event>) needs { Win32 } {
+    let head = load(w.box)
+    if head.msg == 0 && head.extra == 0 { return }
+    for i in 0..head.msg.to_u64() { take(mut w.state,load(w.box+(i+1)*RAW),mut out) }
+    save(w.box,Raw {msg:0,extra:0,wp:0,lp:0})
+    if head.extra > 0 { let now = live(w); recover(mut w.state,head.wp,now,mut out) }
+    // We run, so no loop of Windows does.
+    resume(mut w.state,mut out)
+}

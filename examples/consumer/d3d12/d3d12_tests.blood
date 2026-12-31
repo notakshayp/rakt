@@ -1,0 +1,507 @@
+namespace d3d12.tests
+
+/// A stand-in for Windows that counts references and breaks when told to.
+/// Objects are numbers below 3000. 3000 is the device, 3001 to 3016 are the
+/// images of a window.
+priv struct Stand {
+    refs:Vec<std.sync.Atomic<u64>>, next:std.sync.Atomic<u64>, makes:std.sync.Atomic<u64>,
+    /// The number of the creation that fails, or 0.
+    breaks_at:std.sync.Atomic<u64>,
+    signaled:std.sync.Atomic<u64>,
+    /// 1 while the device only does its work when somebody waits, 2 while it
+    /// hangs, 3 while the first three waits end early, 4 while all of them do.
+    lazy:std.sync.Atomic<u64>,
+    /// 1 when the device is gone, 2 while `Signal` fails, 3 when the next
+    /// `Present` finds it gone, 4 while `Close` fails, 5 when the next `Signal`
+    /// finds it gone, 6 when only its reason tells.
+    removed:std.sync.Atomic<u64>,
+    /// With the creation of this number `removed` becomes `then`.
+    late:std.sync.Atomic<u64>, then:std.sync.Atomic<u64>,
+    /// Nanoseconds, how many of them one wait takes, and what the last one was given.
+    clock:std.sync.Atomic<u64>, slow:std.sync.Atomic<u64>, last_ms:std.sync.Atomic<u64>,
+    /// Objects released and allocators reset while a list that was not finished
+    /// used them, and writes to memory that was released.
+    early:std.sync.Atomic<u64>, wild:std.sync.Atomic<u64>, resets:std.sync.Atomic<u64>, runs:std.sync.Atomic<u64>,
+    /// How far each fence is, how far it will get, the last recording before
+    /// that, and its queue.
+    at:Vec<std.sync.Atomic<u64>>, goal:Vec<std.sync.Atomic<u64>>, upto:Vec<std.sync.Atomic<u64>>, by:Vec<std.sync.Atomic<u64>>,
+    /// The recording that used an object last. For a list, the one it holds. For
+    /// a queue, the last one it was given.
+    used:Vec<std.sync.Atomic<u64>>,
+    /// For each recording: 1 while open, 2 when closed, 3 when handed over, 4 when done.
+    phase:Vec<std.sync.Atomic<u64>>, queue:Vec<std.sync.Atomic<u64>>, records:std.sync.Atomic<u64>,
+    /// The error of a list that did not close, which every reset gives again, and
+    /// for each allocator the list that recorded into it last.
+    stuck:Vec<std.sync.Atomic<u64>>, list_of:Vec<std.sync.Atomic<u64>>,
+    /// Lists reset or run that did not close, were still open or were none, and
+    /// images of a window used when it was the turn of another.
+    unfit:std.sync.Atomic<u64>, astray:std.sync.Atomic<u64>,
+    twice:std.sync.Atomic<u64>, beside_device:std.sync.Atomic<u64>, waits:std.sync.Atomic<u64>,
+    barriers:std.sync.Atomic<u64>, before:std.sync.Atomic<u64>, after:std.sync.Atomic<u64>,
+    /// Draws and dispatches.
+    drawn:std.sync.Atomic<u64>,
+    /// The debug layer: 0 is not installed, 1 watches, 2 watches without a log, 3
+    /// cannot be had for another reason. It
+    /// has `said` so many messages, one more when the object `tells` goes and one
+    /// more with each signal while `chats` is 1. `mute` breaks reading them, see
+    /// `message`. `told` is where the last one was written.
+    layer_kind:std.sync.Atomic<u64>, said:std.sync.Atomic<u64>, tells:std.sync.Atomic<u64>, chats:std.sync.Atomic<u64>, mute:std.sync.Atomic<u64>, told:std.sync.Atomic<u64>,
+    resizes:std.sync.Atomic<u64>, held_in_resize:std.sync.Atomic<u64>, presents:std.sync.Atomic<u64>, buffers:std.sync.Atomic<u64>, turn:std.sync.Atomic<u64>
+}
+priv fn cell(v:u64) -> std.sync.Atomic<u64> { std.sync.Atomic<u64>.new(v) }
+priv fn cells() -> Vec<std.sync.Atomic<u64>> { let all:Vec<std.sync.Atomic<u64>> = []; for _ in 0u64..3017 { all.push(cell(0)) }; all }
+priv fn stand() -> Stand {
+    .{layer_kind:cell(0),said:cell(0),tells:cell(0),chats:cell(0),mute:cell(0),told:cell(0),stuck:cells(),list_of:cells(),unfit:cell(0),astray:cell(0),drawn:cell(0),late:cell(0),then:cell(0),clock:cell(1000),slow:cell(1000000),last_ms:cell(0),early:cell(0),wild:cell(0),resets:cell(0),runs:cell(0),at:cells(),goal:cells(),upto:cells(),by:cells(),used:cells(),phase:cells(),queue:cells(),records:cell(0),refs:cells(),next:cell(1),makes:cell(0),breaks_at:cell(0),signaled:cell(0),lazy:cell(0),removed:cell(0),twice:cell(0),beside_device:cell(0),waits:cell(0),barriers:cell(0),before:cell(0),after:cell(0),resizes:cell(0),held_in_resize:cell(0),presents:cell(0),buffers:cell(3),turn:cell(0)}
+}
+priv fn get(c:std.sync.Atomic<u64>) -> u64 { c.load(.Acquire) }
+priv fn set(c:std.sync.Atomic<u64>,v:u64) { c.store(v,.Release) }
+priv fn add(c:std.sync.Atomic<u64>) -> u64 { c.fetch_add(1,.AcqRel)+1 }
+priv fn peek(v:Vec<std.sync.Atomic<u64>>,i:u64) -> u64 { let all = v.view_linear(); all[i].load(.Acquire) }
+priv fn poke(v:Vec<std.sync.Atomic<u64>>,i:u64,x:u64) { let all = v.view_linear(); all[i].store(x,.Release) }
+/// The list of `this` uses an object from now on. Windows refuses a submission
+/// with an image of a window that is not the next one.
+priv fn touch(s:Stand,this:u64,id:u64) { if id < 3017 { poke(s.used,id,peek(s.used,this)) }; if id > 3000 && id < 3017 && id-3001 != get(s.turn) { let _ = add(s.astray) } }
+/// A list begins to record into an allocator.
+priv fn start(s:Stand,list:u64,allocator:u64) { let n = add(s.records); poke(s.phase,n,1); poke(s.used,list,n); poke(s.used,allocator,n); poke(s.list_of,allocator,list) }
+/// Whether a list that did not close still holds on to this allocator.
+priv fn clung(s:Stand,allocator:u64) -> bool { let l = peek(s.list_of,allocator); l != 0 && peek(s.stuck,l) != 0 && count(s,l) != 0 }
+priv fn busy(s:Stand,id:u64) -> bool { let n = peek(s.used,id); n != 0 && get(s.removed) != 1 && (peek(s.phase,n) == 1 || peek(s.phase,n) == 3) }
+/// The device gets as far as this fence was told to report.
+priv fn reach(s:Stand,fence:u64) {
+    poke(s.at,fence,peek(s.goal,fence))
+    for n in 1..peek(s.upto,fence)+1 { if peek(s.phase,n) == 3 && peek(s.queue,n) == peek(s.by,fence) { poke(s.phase,n,4) } }
+}
+priv fn catch_up(s:Stand) { for f in 0u64..3000 { if peek(s.goal,f) > peek(s.at,f) { reach(s,f) } } }
+priv fn write_at(s:Stand,at:u64) { let id = at/16777216; if id >= 3017 || count(s,id) == 0 { let _ = add(s.wild) } }
+/// Nothing is left, nothing went twice, and nothing went or was written too soon.
+priv fn clean(s:Stand) -> bool { live(s) == 0 && orderly(s) }
+priv fn orderly(s:Stand) -> bool { get(s.twice) == 0 && get(s.early) == 0 && get(s.wild) == 0 && get(s.unfit) == 0 && get(s.astray) == 0 }
+priv fn count(s:Stand,id:u64) -> u64 { let all = s.refs.view_linear(); all[id].load(.Acquire) }
+priv fn hold(s:Stand,id:u64) { let all = s.refs.view_linear(); let _ = all[id].fetch_add(1,.AcqRel) }
+priv fn live(s:Stand) -> u64 { let n = 0u64; for i in 0u64..3017 { n += count(s,i) }; n }
+/// What a call gave. A fault ends the test at once, for a device cannot be left open.
+priv fn got<T: ?Discard>(move r:Result<T,d3d12.Fault>) -> T { match move r { .Ok(v) => move v, .Err(e) => { assert false; got(.Err(move e)) } } }
+priv fn refused(move r:Result<d3d12.Device,d3d12.Fault>) -> bool needs { d3d12.Direct } { match move r { .Ok(d) => { let _ = d3d12.shut(move d); false }, .Err(_) => true } }
+/// Whether a call was refused as wrong use, not for another reason.
+priv fn misused<T>(r:Result<T,d3d12.Fault>) -> bool { match r { .Ok(_) => false, .Err(e) => e.code == 0x80070057 } }
+/// Make an object, or fail when its turn to fail has come.
+priv fn born(s:Stand,mut out:[u64]) -> u32 {
+    if get(s.removed) == 1 { return 0x887A0005 }
+    let n = add(s.makes)
+    if n == get(s.breaks_at) { return 0x8007000E }
+    if n == get(s.late) { set(s.removed,get(s.then)) }
+    let id = add(s.next)
+    poke(s.stuck,id,0)
+    poke(s.list_of,id,0)
+    hold(s,id)
+    out[0] = id
+    0
+}
+priv layer Bench(s:view Stand): d3d12.Direct {
+    fn take(_size:u64) -> u64 { let out = [0u64;1]; if born(s,mut out) != 0 { 0 } else { out[0]*16777216 } }
+    fn give(at:u64) { let _ = drop_ref(s,at/16777216) }
+    fn put(at:u64,_data:[u8]) { write_at(s,at) }
+    fn put32(at:u64,_data:[u32]) { write_at(s,at) }
+    fn putf(at:u64,_data:[f32]) { write_at(s,at) }
+    fn get(at:u64,mut out:[u8]) { write_at(s,at); for i in 0..out.len() { out[i] = if at == get(s.told)+32 { 120 } else { 0 } } }
+    fn get64(at:u64,mut out:[u64]) {
+        for i in 0..out.len() { out[i] = i*1000 }
+        // An error, number 921, with a text of five letters behind the record.
+        if at != 0 && at == get(s.told) { out[0] = 1<<32; out[1] = 921; out[2] = if get(s.mute) == 5 { at+4096 } else { at+32 }; out[3] = if get(s.mute) == 6 { 0 } else { 6 } }
+    }
+    fn now() -> u64 { set(s.clock,get(s.clock)+100); get(s.clock) }
+    fn event() -> u64 { let out = [0u64;1]; if born(s,mut out) != 0 { 0 } else { out[0] } }
+    fn wait(_event:u64,ms:u32) -> u32 {
+        let n = add(s.waits)
+        set(s.last_ms,ms.to_u64())
+        if get(s.lazy) == 2 { set(s.clock,get(s.clock)+ms.to_u64()*1000000); return 258 }
+        set(s.clock,get(s.clock)+get(s.slow))
+        if (get(s.lazy) == 3 && n < 4) || get(s.lazy) == 4 { return 0 }
+        catch_up(s)
+        0
+    }
+    fn close(handle:u64) { let _ = drop_ref(s,handle) }
+    fn factory(_id:[u8],mut out:[u64]) -> u32 { born(s,mut out) }
+    fn device(_adapter:u64,_level:u32,_id:[u8],mut out:[u64]) -> u32 { let c = born(s,mut out); if c != 0 { return c }; let _ = drop_ref(s,out[0]); hold(s,3000); out[0] = 3000; 0 }
+    fn suits(_adapter:u64,level:u32,_id:[u8]) -> bool { level <= 0xC000 }
+    fn debug(_id:[u8],mut out:[u64]) -> u32 { match get(s.layer_kind) { 0 => 0x887A002D, 3 => 0x80004005, _ => born(s,mut out) } }
+    fn debug_on(_this:u64) { }
+    fn ask(_this:u64,id:[u8],mut out:[u64]) -> u32 { let log = d3d12.id_messages(); if get(s.layer_kind) == 2 && id[0] == log[0] && id[1] == log[1] { 0x80004002 } else { born(s,mut out) } }
+    fn release(this:u64) -> u32 { if this == 3000 { set(s.beside_device,live(s)-1) }; if this < 3000 && count(s,this) == 1 && busy(s,this) { let _ = add(s.early) }; if this != 0 && this == get(s.tells) { let _ = add(s.said) }; drop_ref(s,this) }
+    fn adapter(_this:u64,index:u32,mut out:[u64]) -> u32 { if index > 0 { 0x887A0002 } else { born(s,mut out) } }
+    fn bind_window(_this:u64,_window:u64,_flags:u32) -> u32 { 0 }
+    fn chain(_this:u64,_queue:u64,_window:u64,desc:d3d12.ChainDesc,mut out:[u64]) -> u32 { set(s.buffers,desc.count.to_u64()); set(s.turn,0); born(s,mut out) }
+    fn factory_feature(_this:u64,_what:u32,mut _data:[u32]) -> u32 { 0x80004001 }
+    fn adapter_text(_this:u64,mut out:[u64]) -> u32 { for i in 0..out.len() { out[i] = 0 }; out[0] = 0x0042; out[34] = 1048576; 0 }
+    fn adapter_driver(_this:u64,_id:[u8],mut out:[u64]) -> u32 { out[0] = 0x0020000000010002; 0 }
+    fn video_memory(_this:u64,_group:u32,mut _out:[d3d12.VideoMemory]) -> u32 { 0 }
+    fn make_queue(_this:u64,_desc:d3d12.QueueDesc,_id:[u8],mut out:[u64]) -> u32 { born(s,mut out) }
+    fn make_allocator(_this:u64,_kind:u32,_id:[u8],mut out:[u64]) -> u32 { born(s,mut out) }
+    fn make_list(_this:u64,_kind:u32,allocator:u64,_id:[u8],mut out:[u64]) -> u32 { let c = born(s,mut out); if c == 0 { start(s,out[0],allocator) }; c }
+    fn feature(_this:u64,_what:u32,mut data:[u32]) -> u32 { if data[0] > 0x66 { 0x80070057 } else { 0 } }
+    fn make_heap(_this:u64,_desc:d3d12.HeapDesc,_id:[u8],mut out:[u64]) -> u32 { born(s,mut out) }
+    fn step(_this:u64,_kind:u32) -> u32 { 32 }
+    fn view_read(_this:u64,_resource:u64,_desc:Option<[d3d12.ReadDesc]>,_at:u64) { }
+    fn view_write(_this:u64,_resource:u64,_at:u64) { }
+    fn view_target(_this:u64,_resource:u64,_at:u64) { }
+    fn view_depth(_this:u64,_resource:u64,_desc:d3d12.DepthDesc,_at:u64) { }
+    fn make_resource(_this:u64,_memory:d3d12.Memory,_desc:d3d12.ResourceDesc,_state:u32,_clear:Option<[d3d12.ClearValue]>,_id:[u8],mut out:[u64]) -> u32 { born(s,mut out) }
+    fn make_fence(_this:u64,_id:[u8],mut out:[u64]) -> u32 { born(s,mut out) }
+    fn why_removed(_this:u64) -> u32 { if get(s.removed) == 1 || get(s.removed) == 6 { 0x887A0006 } else { 0 } }
+    fn make_queries(_this:u64,_desc:d3d12.QueryDesc,_id:[u8],mut out:[u64]) -> u32 { born(s,mut out) }
+    fn execute(this:u64,lists:[u64]) { let _ = add(s.runs); for l in lists { let n = peek(s.used,l); if l == 0 || peek(s.stuck,l) != 0 || peek(s.phase,n) != 2 { let _ = add(s.unfit) }; poke(s.phase,n,3); poke(s.queue,n,this); poke(s.used,this,n) } }
+    fn signal(this:u64,fence:u64,value:u64) -> u32 {
+        if get(s.chats) == 1 { let _ = add(s.said) }
+        if get(s.removed) == 5 { set(s.removed,1) }
+        if get(s.removed) == 1 { return 0x887A0005 }
+        if get(s.removed) == 2 { return 0x8007000E }
+        let _ = add(s.signaled)
+        poke(s.goal,fence,value)
+        poke(s.upto,fence,peek(s.used,this))
+        poke(s.by,fence,this)
+        if get(s.lazy) == 0 { reach(s,fence) }
+        0
+    }
+    fn ticks(_this:u64,mut out:[u64]) -> u32 { out[0] = 1000000; 0 }
+    fn completed(this:u64) -> u64 { if get(s.removed) == 1 { 18446744073709551615 } else { peek(s.at,this) } }
+    fn wake(_this:u64,_value:u64,_event:u64) -> u32 { 0 }
+    fn allocator_reset(this:u64) -> u32 { let _ = add(s.resets); if busy(s,this) || clung(s,this) { let _ = add(s.early) }; 0 }
+    fn map(this:u64,mut out:[u64]) -> u32 { if get(s.removed) == 1 { return 0x887A0005 }; if add(s.makes) == get(s.breaks_at) { return 0x8007000E }; out[0] = this*16777216; 0 }
+    fn address(this:u64) -> u64 { this*1048576 }
+    fn heap_first(this:u64) -> u64 { this*65536 }
+    fn heap_seen(this:u64) -> u64 { this*65536 }
+    fn list_close(this:u64) -> u32 { poke(s.phase,peek(s.used,this),2); let c = if get(s.removed) == 1 { 0x887A0005u32 } else if get(s.removed) == 4 { 0x8007000E } else { 0 }; if c != 0 { poke(s.stuck,this,c.to_u64()) }; c }
+    fn list_reset(this:u64,allocator:u64) -> u32 {
+        let c = if this == 0 || peek(s.phase,peek(s.used,this)) == 1 { 0x80004005u64 } else { peek(s.stuck,this) }
+        if c != 0 { let _ = add(s.unfit); return c.to_u32() }
+        start(s,this,allocator)
+        0
+    }
+    fn copy_bytes(this:u64,to:u64,_to_at:u64,from:u64,_from_at:u64,_size:u64) { touch(s,this,to); touch(s,this,from) }
+    fn copy_place(this:u64,to:d3d12.Place,from:d3d12.Place) { touch(s,this,to.resource); touch(s,this,from.resource) }
+    fn views(_this:u64,_v:d3d12.View) { }
+    fn cuts(_this:u64,_r:d3d12.Rect) { }
+    fn barriers(this:u64,list:[d3d12.Barrier]) { for b in list { touch(s,this,b.resource); let _ = add(s.barriers); set(s.before,b.before.to_u64()); set(s.after,b.after.to_u64()) } }
+    fn heaps(_this:u64,_list:[u64]) { }
+    fn targets(_this:u64,_colors:[u64],_depth:Option<[u64]>) { }
+    fn clear_depth(_this:u64,_target:u64,_depth:f32) { }
+    fn clear_color(_this:u64,_target:u64,_color:[f32]) { }
+    fn stamp(_this:u64,_queries:u64,_index:u32) { }
+    fn stamps_out(_this:u64,_queries:u64,_first:u32,_count:u32,_to:u64,_at:u64) { }
+    fn present(_this:u64,_wait:u32,_flags:u32) -> u32 { if get(s.removed) == 3 { set(s.removed,1) }; if get(s.removed) == 1 { return 0x887A0005 }; let _ = add(s.presents); set(s.turn,(get(s.turn)+1)%get(s.buffers)); 0 }
+    fn back(_this:u64,index:u32,_id:[u8],mut out:[u64]) -> u32 { if add(s.makes) == get(s.breaks_at) { return 0x8007000E }; if index.to_u64() >= get(s.buffers) { return 0x80070057 }; out[0] = 3001+index.to_u64(); hold(s,out[0]); 0 }
+    fn resize(_this:u64,n:u32,_wide:u32,_tall:u32,_format:u32,_flags:u32) -> u32 {
+        let _ = add(s.resizes)
+        let held = 0u64
+        for i in 0..get(s.buffers) { held += count(s,3001+i) }
+        set(s.held_in_resize,held)
+        if n != 0 { set(s.buffers,n.to_u64()) }
+        set(s.turn,0)
+        0
+    }
+    fn turn(_this:u64) -> u32 { get(s.turn).to_u32() }
+    /// `mute` is 1 when no size comes, 2 and 7 when it is too small or large, 3 when the message
+    /// does not come, 4 when there is no room for it, 5 and 6 when its text lies
+    /// outside of it or is none. 8 is for the second message only.
+    fn message(_this:u64,index:u64,to:u64,mut size:[u64]) -> u32 {
+        let how = get(s.mute)
+        if index >= get(s.said) || how == 1 || (how == 8 && index == 1) { return 0x80004005 }
+        if to == 0 { size[0] = if how == 2 { 16 } else if how == 7 { 1048577 } else { 64 }; if how == 4 { set(s.breaks_at,get(s.makes)+1) }; return 1 }
+        write_at(s,to)
+        if how == 3 { return 0x80004005 }
+        set(s.told,to)
+        0
+    }
+    fn messages(_this:u64) -> u64 { get(s.said) }
+    fn forget_messages(_this:u64) { }
+}
+priv fn drop_ref(s:Stand,id:u64) -> u32 { if id >= 3017 || count(s,id) == 0 { let _ = add(s.twice); return 0 }; let all = s.refs.view_linear(); (all[id].fetch_sub(1,.AcqRel)-1).to_u32() }
+
+test "records have the sizes of the Windows headers" {
+    assert std.mem.size_of<d3d12.QueueDesc>() == 16
+    assert std.mem.size_of<d3d12.HeapDesc>() == 16
+    assert std.mem.size_of<d3d12.QueryDesc>() == 12
+    assert std.mem.size_of<d3d12.Memory>() == 20
+    assert std.mem.size_of<d3d12.ResourceDesc>() == 56
+    assert std.mem.size_of<d3d12.ClearValue>() == 20
+    assert std.mem.size_of<d3d12.Barrier>() == 32
+    assert std.mem.size_of<d3d12.Place>() == 48
+    assert std.mem.size_of<d3d12.View>() == 24
+    assert std.mem.size_of<d3d12.Rect>() == 16
+    assert std.mem.size_of<d3d12.ChainDesc>() == 48
+    assert std.mem.size_of<d3d12.ReadDesc>() == 40
+    assert std.mem.size_of<d3d12.DepthDesc>() == 24
+    assert std.mem.size_of<d3d12.VideoMemory>() == 32
+}
+test "an interface name has its first three parts turned around" {
+    let g = d3d12.id_device()
+    let want:[u8;16] = [0xf1,0x19,0x98,0x18,0xb6,0x1d,0x57,0x4b,0xbe,0x54,0x18,0x21,0x33,0x9b,0x85,0xf7]
+    for i in 0u64..16 { assert g[i] == want[i] }
+}
+priv fn card(index:u32,dedicated:u64,software:bool,level:u32) -> d3d12.Adapter { .{index:index,name:"",vendor:0,device:0,revision:0,luid:0,dedicated:dedicated,shared:0,software:software,driver:"",level:level} }
+test "the hardware with the most memory is taken unless another is named" {
+    let all = [card(0,5,false,0xC000),card(1,900,false,0xC200),card(2,9999,true,0xC100),card(3,99999,false,0)]
+    assert d3d12.choose(all,.None) == .Some(1)
+    assert d3d12.choose(all,.Some(2)) == .Some(2)
+    assert d3d12.choose(all,.Some(9)) == .None
+    assert d3d12.choose([card(0,0,true,0xC100)],.None) == .Some(0)
+    assert d3d12.choose([card(0,7,false,0)],.None) == .None
+}
+test "bounds hold for the largest numbers, and rows are a multiple of 256" {
+    assert d3d12.within(0,4,4) && !d3d12.within(1,4,4) && !d3d12.within(18446744073709551615,2,4) && !d3d12.within(2,18446744073709551615,4)
+    assert d3d12.pitch(64,d3d12.RGBA8) == 256 && d3d12.pitch(65,d3d12.RGBA8) == 512 && d3d12.pitch(257,d3d12.RGBA8) == 1280
+    assert d3d12.pixel_bytes(9999) == 0
+}
+test "faults say what happened" {
+    assert d3d12.explain(.{call:"Present",code:0x887A0005,reason:0x887A0006}) == "Present: 0x887A0005 device removed, reason 0x887A0006 device hung"
+    assert d3d12.loses(0x887A0020) && !d3d12.loses(0x8007000E)
+}
+
+test "closing releases everything once and the device after its children" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        assert d.adapter.name == "B" && d.adapter.driver == "32.0.1.2" && d.model == 0x66
+        let b = got(d3d12.buffer(mut d,1000,.Upload,false))
+        let m = got(d3d12.image(mut d,.{wide:8,tall:8}))
+        assert d3d12.drop_buffer(mut d,move b) is .Ok(_)
+        assert d3d12.drop_image(mut d,move m) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+    // Only the adapter and the factory outlive the device.
+    assert get(s.beside_device) == 2
+}
+test "a failure at any step of opening gives everything back" {
+    let step = 1u64
+    let opened = false
+    while step < 100 && !opened {
+        let s = stand()
+        set(s.breaks_at,step)
+        provide { Bench(s) } { match d3d12.open(.{}) { .Ok(d) => { opened = true; let _ = d3d12.shut(move d) }, .Err(e) => { assert !e.call.is_empty() } } }
+        assert clean(s)
+        step += 1
+    }
+    assert opened && step > 15
+}
+test "failed creation gives everything back even when the queue cannot complete" {
+    let s = stand()
+    set(s.lazy,2)
+    set(s.breaks_at,12)
+    provide { Bench(s) } {
+        assert refused(d3d12.open(.{limit_ms:1}))
+    }
+    assert get(s.runs) == 0 && get(s.waits) == 0 && clean(s)
+
+    let other = stand()
+    provide { Bench(other) } {
+        let d = got(d3d12.open(.{limit_ms:1}))
+        let before = live(other)
+        set(other.lazy,2)
+        set(other.breaks_at,get(other.makes)+4)
+        assert d3d12.window(mut d,5,8,8,true) is .Err(e) && e.call == "IDXGISwapChain.GetBuffer"
+        assert get(other.waits) == 0 && live(other) == before
+        set(other.lazy,0)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(other)
+}
+test "what is dropped stays until the device is done with it" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let b = got(d3d12.buffer(mut d,64,.Default,true))
+        let id = b.resource
+        set(s.lazy,1)
+        assert d3d12.begin(mut d) is .Ok(_)
+        assert d3d12.drop_buffer(mut d,move b) is .Ok(_)
+        let t = got(d3d12.submit(mut d))
+        assert t == 1 && !got(d3d12.done(mut d,t))
+        // The second frame has memory of its own and does not wait.
+        assert d3d12.begin(mut d) is .Ok(_)
+        assert get(s.waits) == 0 && count(s,id) == 1
+        assert d3d12.submit(mut d) is .Ok(_)
+        // The third one takes the memory of the first again.
+        assert d3d12.begin(mut d) is .Ok(_)
+        assert get(s.waits) == 1 && count(s,id) == 0
+        assert d3d12.finish(mut d) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a device that hangs ends the wait and keeps its objects" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{limit_ms:1}))
+        assert d3d12.begin(mut d) is .Ok(_)
+        set(s.lazy,2)
+        match d3d12.finish(mut d) { .Ok(_) => { assert false }, .Err(e) => { assert e.code == 0x887A0027 } }
+        assert get(s.waits) == 1 && get(s.last_ms) == 1 && !d.lost
+        let before = live(s)
+        assert d3d12.shut(move d) is .Err(_)
+        assert live(s) == before
+    }
+}
+test "a lost device says why, refuses work and still closes" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let w = got(d3d12.window(mut d,5,64,64,true))
+        assert d3d12.begin(mut d) is .Ok(_)
+        assert d3d12.picture(mut d,mut w,[0.0,0.0,0.0,1.0],0) == .Some(0)
+        set(s.removed,1)
+        match d3d12.show(mut d,mut w) { .Ok(_) => { assert false }, .Err(e) => { assert e.code == 0x887A0005 && e.reason == 0x887A0006 } }
+        assert d.lost && d.reason == 0x887A0006
+        assert d3d12.begin(mut d) is .Err(_)
+        assert d3d12.idle(mut d) is .Err(_)
+        assert d3d12.fit(mut d,mut w,32,32) is .Err(_)
+        assert d3d12.drop_window(mut d,move w) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a window resizes with nothing held and rests while it is minimized" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let w = got(d3d12.window(mut d,5,64,48,true))
+        assert w.images.len() == 3
+        assert got(d3d12.fit(mut d,mut w,64,48)) == false
+        assert get(s.resizes) == 0
+        assert got(d3d12.fit(mut d,mut w,100,50)) == true
+        assert get(s.resizes) == 1 && get(s.held_in_resize) == 0 && w.wide == 100 && w.images[2].tall == 50
+        assert got(d3d12.fit(mut d,mut w,0,0)) == false
+        assert w.hidden && get(s.resizes) == 1
+        assert d3d12.begin(mut d) is .Ok(_)
+        assert d3d12.picture(mut d,mut w,[0.0,0.0,0.0,1.0],0) == .None
+        assert got(d3d12.show(mut d,mut w)) == false
+        assert get(s.presents) == 0
+        assert got(d3d12.fit(mut d,mut w,100,50)) == false
+        for i in 0u64..4 {
+            assert d3d12.begin(mut d) is .Ok(_)
+            assert d3d12.fit(mut d,mut w,9,9) is .Err(_)
+            assert d3d12.picture(mut d,mut w,[0.0,0.0,0.0,1.0],0) == .Some(i%3)
+            assert got(d3d12.show(mut d,mut w)) == true
+            // It goes back to what Windows wants for showing.
+            assert get(s.before) == 4 && get(s.after) == 0
+        }
+        assert get(s.presents) == 4 && w.shown == 4
+        assert d3d12.drop_window(mut d,move w) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "flip chains keep the requested image count through turns and resizing" {
+    for n in [2u32,4,5,16] {
+        let s = stand()
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{}))
+            let w = got(d3d12.window_with_buffers(mut d,5,64,48,false,n))
+            assert get(s.buffers) == n.to_u64() && w.images.len() == n.to_u64()
+            for i in 0u64..n.to_u64()+1 {
+                assert d3d12.begin(mut d) is .Ok(_)
+                assert d3d12.picture(mut d,mut w,[0.0,0.0,0.0,1.0],0) == .Some(i%n.to_u64())
+                assert got(d3d12.show(mut d,mut w))
+            }
+            assert got(d3d12.fit(mut d,mut w,100,50))
+            assert get(s.held_in_resize) == 0 && w.images.len() == n.to_u64()
+            w.images.clear()
+            assert d3d12.next(d,w) == .None
+            assert got(d3d12.drop_window(mut d,move w))
+            assert got(d3d12.shut(move d)) == 0
+        }
+        assert clean(s) && get(s.astray) == 0
+    }
+}
+test "invalid counts allocate nothing and late back buffer failures release the entire chain" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let initial = live(s)
+        let made = get(s.makes)
+        for n in [0u32,1,17,4294967295] {
+            assert d3d12.window_with_buffers(mut d,5,8,8,false,n) is .Err(_)
+            assert get(s.makes) == made && live(s) == initial
+        }
+        set(s.breaks_at,made+6)
+        assert d3d12.window_with_buffers(mut d,5,8,8,false,5) is .Err(e) && e.call == "IDXGISwapChain.GetBuffer"
+        assert live(s) == initial
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a failed resize can be tried again" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let w = got(d3d12.window(mut d,5,64,48,true))
+        // The second image of the new size is refused.
+        set(s.breaks_at,get(s.makes)+2)
+        assert d3d12.fit(mut d,mut w,100,50) is .Err(_)
+        assert w.images.is_empty()
+        assert got(d3d12.fit(mut d,mut w,100,50)) == true
+        assert w.images.len() == 3
+        assert d3d12.drop_window(mut d,move w) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "states change once, and buffers start anew with each submission" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let m = got(d3d12.image(mut d,.{wide:8,tall:8}))
+        let b = got(d3d12.buffer(mut d,64,.Default,true))
+        assert !d3d12.change(mut d,mut m,d3d12.COPY_FROM)
+        for _ in 0u64..2 {
+            let from = get(s.barriers)
+            assert d3d12.begin(mut d) is .Ok(_)
+            assert d3d12.change_buffer(mut d,mut b,d3d12.WRITE)
+            assert d3d12.change_buffer(mut d,mut b,d3d12.WRITE)
+            assert get(s.barriers) == from
+            d3d12.settle(mut d)
+            assert get(s.barriers) == from+1 && get(s.before) == 0 && get(s.after) == 8
+            assert d3d12.finish(mut d) is .Ok(_)
+        }
+        assert d3d12.drop_buffer(mut d,move b) is .Ok(_)
+        assert d3d12.drop_image(mut d,move m) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+}
+test "lent memory is aligned, apart and grows" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        assert d3d12.lend(mut d,16,16) is .Err(_)
+        assert d3d12.begin(mut d) is .Ok(_)
+        let a = got(d3d12.lend(mut d,100,256))
+        let b = got(d3d12.lend(mut d,100,256))
+        assert a.offset == 0 && b.offset == 256 && b.address == a.address+256 && a.resource == b.resource
+        let big = got(d3d12.lend(mut d,5000000,512))
+        assert big.offset == 0 && big.resource != a.resource
+        // The frame still reads the first block.
+        assert count(s,a.resource) == 1
+        assert d3d12.lend(mut d,1,3) is .Err(_)
+        assert !d3d12.write_span(d,a,99,[1,2])
+        assert d3d12.finish(mut d) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "wrong use is refused" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        assert refused(d3d12.open(.{frames:0}))
+        assert d3d12.submit(mut d) is .Err(_)
+        assert d3d12.wait(mut d,99) is .Err(_)
+        assert d3d12.buffer(mut d,0,.Default,false) is .Err(_)
+        assert d3d12.buffer(mut d,16,.Upload,true) is .Err(_)
+        assert d3d12.image(mut d,.{wide:8,tall:8,format:d3d12.DEPTH32}) is .Err(_)
+        assert d3d12.image(mut d,.{wide:0,tall:8}) is .Err(_)
+        assert d3d12.begin(mut d) is .Ok(_)
+        assert d3d12.begin(mut d) is .Err(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}

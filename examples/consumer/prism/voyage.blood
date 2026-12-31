@@ -51,11 +51,11 @@ priv fn voyage_limits() -> rakt.residency.Limits { .{cpu_bytes:1500000,staging_b
 
 @derive(std.Json)
 priv struct VoyageRun {
-    name:str, ok:bool, stats:rakt.residency.Stats, wrong:u64, longest_blank:u64, longest_coarse:u64, coarse_p95:u64, bad_reason:str, events:u64,
+    name:str, ok:bool, stats:rakt.residency.Stats, wrong:u64, longest_blank:u64, longest_coarse:u64, coarse_p95:u64, bad_reason:str, bad_retry_tick:u64, bad_delivered:bool, events:u64,
     /// Work on the game thread each tick.
     p50_ns:u64, p95_ns:u64, worst_ns:u64, hitches:u64, state:str }
 
-priv struct VoyageLog { blank:Vec<u64>, coarse:Vec<u64>, waits:Vec<u64>, costs:Vec<u64>, hash:std.hash.Blake3, wrong:u64 = 0, longest_blank:u64 = 0, events:u64 = 0, bad:str = "", inside:bool = true }
+priv struct VoyageLog { blank:Vec<u64>, coarse:Vec<u64>, waits:Vec<u64>, costs:Vec<u64>, hash:std.hash.Blake3, wrong:u64 = 0, longest_blank:u64 = 0, events:u64 = 0, bad:str = "", retry_tick:u64 = 0, delivered:bool = false, inside:bool = true }
 
 priv fn voyage_log() -> VoyageLog { .{blank:Vec.filled<u64>(VOYAGE_ASSETS,0),coarse:Vec.filled<u64>(VOYAGE_ASSETS,0),waits:[],costs:[],hash:std.hash.Blake3.new()} }
 
@@ -72,14 +72,47 @@ priv fn voyage_watch(s:rakt.residency.Store,t:u64,l:rakt.residency.Limits,mut g:
         let mark = if have is .Some(h) { h+1 } else { 0 }
         g.hash.update("$mark")
     }
-    if t == 200 { g.bad = std.json.encode(rakt.residency.reason(s,VOYAGE_BAD) ?? .Unwanted) }
+    // File workers may already be reading again at tick 200. Keep that
+    // observation and record the first wait for the damaged level itself.
+    let why = rakt.residency.reason(s,VOYAGE_BAD) ?? .Unwanted
+    if t == 200 { g.bad = std.json.encode(why) }
+    if g.retry_tick == 0 && why == .Retrying && rakt.residency.wanted(s,VOYAGE_BAD) == .Some(2) { g.retry_tick = t }
+    if rakt.residency.best(s,VOYAGE_BAD) == .Some(2) { g.delivered = true }
     for e in rakt.residency.events(s) { g.events += 1; g.hash.update(std.json.encode(e)) }
     let q = rakt.residency.stats(s)
     if q.cpu_now > l.cpu_bytes || q.gpu_now > l.gpu_bytes || !rakt.residency.exact(s) { g.inside = false }
 }
 
 priv fn voyage_uploads(mut s:rakt.residency.Store,mut g:VoyageLog) {
-    for u in rakt.residency.uploads(mut s) { if u.data.len() != VOYAGE_SIZES[u.level] || u.data[0] != u.asset.to_u8() || u.data[1] != u.level.to_u8() { g.wrong += 1 } }
+    for u in rakt.residency.uploads(mut s) {
+        if u.asset == VOYAGE_BAD && u.level == 2 { g.delivered = true }
+        if u.data.len() != VOYAGE_SIZES[u.level] || u.data[0] != u.asset.to_u8() || u.data[1] != u.level.to_u8() { g.wrong += 1 }
+    }
+}
+
+priv fn voyage_damage_ok(name:str,g:VoyageLog) -> bool {
+    if g.delivered || g.retry_tick == 0 || g.retry_tick > 200 { return false }
+    g.bad == "\"Retrying\"" || (name == "workers" && g.retry_tick < 200 && g.bad == "\"Reading\"")
+}
+
+test "only live workers can be reading damaged data again at tick 200" {
+    let g = voyage_log()
+    g.retry_tick = 157
+    g.bad = "\"Reading\""
+    assert voyage_damage_ok("workers",g)
+    assert !voyage_damage_ok("model",g)
+    assert !voyage_damage_ok("blocking",g)
+    g.retry_tick = 200
+    assert !voyage_damage_ok("workers",g)
+    g.bad = "\"Retrying\""
+    assert voyage_damage_ok("model",g)
+    g.retry_tick = 201
+    assert !voyage_damage_ok("model",g)
+    g.retry_tick = 0
+    assert !voyage_damage_ok("workers",g)
+    g.retry_tick = 157
+    g.delivered = true
+    assert !voyage_damage_ok("workers",g)
 }
 
 priv fn voyage_end(name:str,s:rakt.residency.Store,mut g:VoyageLog) -> VoyageRun {
@@ -91,8 +124,8 @@ priv fn voyage_end(name:str,s:rakt.residency.Store,mut g:VoyageLog) -> VoyageRun
     for i in 0..VOYAGE_ASSETS { if g.coarse[i] > 0 && i+1 != VOYAGE_BAD { g.waits.push(g.coarse[i]) } }
     g.waits.sort()
     let n = g.waits.len()
-    let r = VoyageRun {name:name.clone(),ok:g.inside && g.wrong == 0,stats:rakt.residency.stats(s),wrong:g.wrong,longest_blank:g.longest_blank,longest_coarse:if n == 0 { 0 } else { g.waits[n-1] },
-        coarse_p95:if n == 0 { 0 } else { g.waits[n*95/100] },bad_reason:g.bad.clone(),events:g.events,p50_ns:0,p95_ns:0,worst_ns:0,hitches:0,state:std.enc.hex_32(g.hash.finish())}
+    let r = VoyageRun {name:name.clone(),ok:g.inside && g.wrong == 0 && voyage_damage_ok(name,g),stats:rakt.residency.stats(s),wrong:g.wrong,longest_blank:g.longest_blank,longest_coarse:if n == 0 { 0 } else { g.waits[n-1] },
+        coarse_p95:if n == 0 { 0 } else { g.waits[n*95/100] },bad_reason:g.bad.clone(),bad_retry_tick:g.retry_tick,bad_delivered:g.delivered,events:g.events,p50_ns:0,p95_ns:0,worst_ns:0,hitches:0,state:std.enc.hex_32(g.hash.finish())}
     if !g.costs.is_empty() {
         for c in g.costs { if c > 4000000 { r.hitches += 1 } }
         g.costs.sort()
@@ -188,6 +221,8 @@ pub fn voyage_route() -> str needs { std.sys.Fs,std.tasks.Tasks } {
     let c = voyage_live(p,path,true) ?? return "{\"ok\":false,\"reason\":\"workers\"}"
     let d = voyage_live(p,path,false) ?? return "{\"ok\":false,\"reason\":\"blocking\"}"
     let _ = std.sys.Fs.remove(path) ?? {}
-    let ok = a.ok && c.ok && d.ok && a.state == b.state
-    "{\"ok\":$ok,\"repeat\":${a.state == b.state},\"content_bytes\":${p.raw},\"packed_bytes\":${p.bytes.len()},\"runs\":[${std.json.encode(a)},${std.json.encode(c)},${std.json.encode(d)}]}"
+    let repeat = a.state == b.state && a.bad_reason == b.bad_reason && a.bad_retry_tick == b.bad_retry_tick &&
+        a.bad_delivered == b.bad_delivered && a.ok == b.ok
+    let ok = a.ok && b.ok && c.ok && d.ok && repeat
+    "{\"ok\":$ok,\"repeat\":$repeat,\"content_bytes\":${p.raw},\"packed_bytes\":${p.bytes.len()},\"runs\":[${std.json.encode(a)},${std.json.encode(c)},${std.json.encode(d)}]}"
 }

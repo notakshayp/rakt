@@ -1,0 +1,385 @@
+namespace wincook
+
+/// What another program does while the shaders compile.
+@derive(Copy,std.Eq)
+priv enum Rival { None, File, Folder, FullFolder, Guest, Steal }
+
+/// A compiler without Direct3D. Its first call lets the rival in, after every
+/// early check and before the set is published. Call `fails` is refused.
+priv layer Pretend(rival:Rival,dest:str,fails:u64,calls:view std.sync.Mutex<u64>): dxcook.Compiler needs { std.sys.Fs } {
+    fn compile(source:[u8],name:[u8],entry:[u8],profile:[u8],flags:u32,mut code:[u64],mut notes:[u64]) -> u32 {
+        let n = calls.with { mut c => c += 1; c }
+        if n == 1 { assert intrude(rival,dest) }
+        if n == fails { return 0x80004005 }
+        code[0] = 1
+        0
+    }
+    fn at(blob:u64) -> u64 { blob*4096 }
+    fn size(blob:u64) -> u64 { 64 }
+    fn release(blob:u64) {}
+    fn get(at:u64,mut out:[u8]) { let b = program(); for i in 0..out.len() { out[i] = b[i] } }
+}
+priv fn program() -> Vec<u8> {
+    let b = Vec.filled<u8>(64,7)
+    for i in 0u64..4 { b[i] = b"DXBC"[i]; b[24+i] = if i == 0 { 64 } else { 0 } }
+    b
+}
+priv fn intrude(r:Rival,dest:str) -> bool needs { std.sys.Fs } {
+    if r is .File { std.sys.Fs.write_atomic(dest,"theirs") ?? return false }
+    if r is .Folder || r is .FullFolder { std.sys.Fs.create_dir(dest) ?? return false }
+    if r is .FullFolder { std.sys.Fs.write_atomic("$dest/keep","theirs") ?? return false }
+    if r is .Steal {
+        // The cook holds its folder, so this cannot work.
+        let moved:Option<()> = try std.sys.Fs.rename("$dest.cooking","$dest.moved")
+        return moved is .None && names("$dest.moved") == "none"
+    }
+    if r is .Guest { std.sys.Fs.write_atomic("$dest.cooking/keep","theirs") ?? return false }
+    true
+}
+priv fn text(path:str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+/// The names in a folder, or "none" when there is no folder.
+priv fn names(path:str) -> str needs { std.sys.Fs } {
+    let out:Vec<str> = []
+    for e in std.sys.Fs.list(path) ?? return "none" { out.push(e.name.clone()) }
+    std.text.join(out,",")
+}
+/// Cook `$dir/a.hlsl` with the pretend compiler. Empty when it was published.
+priv fn attempt(dir:str,dest:str,rival:Rival,fails:u64) -> str needs { std.sys.Fs,std.sys.Clock,Kernel } {
+    let calls = std.sync.Mutex.new(0u64)
+    let got = provide { Pretend(rival,dest.clone(),fails,calls) } { cook(["$dir/a.hlsl",dest.clone()]) }
+    let _ = std.sync.Mutex.into_inner(move calls)
+    match move got { .Ok(_) => "", .Err(e) => e }
+}
+/// A new folder on the real disk that holds one HLSL source.
+priv fn room() -> Option<std.test.TempDir> needs { std.sys.Fs,std.sys.Env } {
+    let temp = std.test.TempDir.new() ?? return .None
+    let wrote:Option<()> = try std.sys.Fs.write_atomic("${temp.path()}/a.hlsl","source")
+    if wrote is .None { std.test.TempDir.close_quiet(move temp); return .None }
+    .Some(move temp)
+}
+priv const TAKEN:str = "output appeared while cooking and was left alone"
+priv const CHANGED:str = "shader staging files were changed by another program"
+priv const LATE:str = "published shaders were changed by another program"
+
+test "a file that appears while cooking is not replaced" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Fixed,std.Unsafe,Kernel } {
+        let temp = room() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        assert attempt(dir,"$dir/out",.File,0) == TAKEN
+        assert text("$dir/out") == "theirs" && names(dir) == "a.hlsl,out"
+    }
+}
+test "a folder that appears while cooking is not replaced, even an empty one" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Fixed,std.Unsafe,Kernel } {
+        let temp = room() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        assert attempt(dir,"$dir/empty",.Folder,0) == TAKEN
+        assert names("$dir/empty") == ""
+        assert attempt(dir,"$dir/full",.FullFolder,0) == TAKEN
+        assert names("$dir/full") == "keep" && text("$dir/full/keep") == "theirs"
+        assert names(dir) == "a.hlsl,empty,full"
+    }
+}
+test "a name in use is refused before anything is compiled or created" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Fixed,std.Unsafe,Kernel } {
+        let temp = room() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        for at in ["file","busy.cooking"] { std.sys.Fs.write_atomic("$dir/$at","theirs") ?? { assert false; return } }
+        std.sys.Fs.create_dir("$dir/folder") ?? { assert false; return }
+        // The rival would be seen here if the compiler had been asked.
+        assert attempt(dir,"$dir/file",.Guest,0) == "output must be a new directory"
+        assert attempt(dir,"$dir/folder",.FullFolder,0) == "output must be a new directory"
+        assert attempt(dir,"$dir/busy",.File,0) == "cannot create shader staging directory"
+        assert attempt(dir,"$dir/none/out",.None,0) == "cannot create shader staging directory"
+        for bad in ["C:out","C:","$dir/a.","$dir/a:b","$dir/.."] { assert attempt(dir,bad,.File,0) == "output needs a plain directory name" }
+        assert text("$dir/file") == "theirs" && text("$dir/busy.cooking") == "theirs" && names("$dir/folder") == ""
+        assert names(dir) == "a.hlsl,busy.cooking,file,folder"
+    }
+}
+test "a complete set is published once and its staging folder is gone" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Fixed,std.Unsafe,Kernel } {
+        let temp = room() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        assert attempt(dir,"$dir/out",.None,0) == ""
+        assert names(dir) == "a.hlsl,out" && names("$dir/out") == "LastLight,checks"
+        assert names("$dir/out/LastLight") == "shaders.json,signal-ps.dxbc,signal-vs.dxbc"
+        assert (std.sys.Fs.read("$dir/out/LastLight/signal-vs.dxbc") ?? []) == program()
+        assert attempt(dir,"$dir/out",.None,0) == "output must be a new directory"
+        assert names("$dir/out/LastLight") == "shaders.json,signal-ps.dxbc,signal-vs.dxbc"
+    }
+}
+test "a failed stage removes only what the cook created" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Fixed,std.Unsafe,Kernel } {
+        let temp = room() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        assert attempt(dir,"$dir/out",.None,4).contains("0x80004005") && names(dir) == "a.hlsl"
+        assert attempt(dir,"$dir/guest",.Guest,4).ends_with("(staging files retained)")
+        assert names("$dir/guest.cooking") == "keep" && text("$dir/guest.cooking/keep") == "theirs"
+        // A file from elsewhere is never published as part of the set.
+        assert attempt(dir,"$dir/more",.Guest,0) == "$CHANGED (staging files retained)"
+        assert names("$dir/more.cooking") == "keep" && text("$dir/more.cooking/keep") == "theirs"
+        assert names(dir) == "a.hlsl,guest.cooking,more.cooking"
+    }
+}
+priv fn rename_new(from:str,to:str) -> bool needs { Kernel } {
+    let .Ok(file) = hold(from,READ_DELETE,WRITERS) else { return false }
+    let done = move_new(file,to)
+    let_go(file)
+    done
+}
+test "the final rename refuses every kind of collision and keeps both sides" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Fixed,std.Unsafe,Kernel } {
+        let temp = room() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        for at in ["from","file"] { std.sys.Fs.write_atomic("$dir/$at",at) ?? { assert false; return } }
+        for at in ["set","folder"] { std.sys.Fs.create_dir("$dir/$at") ?? { assert false; return } }
+        std.sys.Fs.write_atomic("$dir/set/a","mine") ?? { assert false; return }
+        for from in ["from","set"] { for to in ["file","folder"] { assert !rename_new("$dir/$from","$dir/$to") } }
+        assert !rename_new("$dir/missing","$dir/new")
+        assert names(dir) == "a.hlsl,file,folder,from,set" && text("$dir/file") == "file" && names("$dir/folder") == "" && text("$dir/set/a") == "mine"
+        assert rename_new("$dir/set","$dir/new 海") && text("$dir/new 海/a") == "mine" && names("$dir/set") == "none"
+    }
+}
+test "a file held open blocks the publication and leaves nothing behind" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Fixed,std.Unsafe,Kernel } {
+        let temp = room() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let .Ok(s) = reserve("$dir/out") else { assert false; return }
+        assert add_file(mut s,"a","mine")
+        let held = std.sys.Fs.open("$dir/out.cooking/a",.Read) ?? { assert false; return }
+        let why = match publish(move s) { .Ok(_) => "", .Err(e) => e }
+        std.sys.Fs.close_quiet(move held)
+        assert why == "cannot publish shaders" && names(dir) == "a.hlsl"
+    }
+}
+/// What another program does to a staged set. It is written to the real disk.
+@derive(Copy,std.Eq,std.Show)
+priv enum Change { None, Edit, Grow, Replace, Remove, Rename, Case, File, Folder, SwapFolder }
+priv fn changes() -> Vec<Change> { [.Edit,.Grow,.Replace,.Remove,.Rename,.Case,.File,.Folder,.SwapFolder] }
+
+/// The set of these tests, in `$dir/out.cooking`.
+priv fn small(dir:str) -> Option<Stage> needs { Kernel,std.sys.Fs } {
+    let .Ok(s) = reserve("$dir/out") else { return .None }
+    if add_folder(mut s,"LastLight") && add_file(mut s,"LastLight/a","mine") && add_file(mut s,"LastLight/b","also") && add_file(mut s,"list","a b") { return .Some(move s) }
+    let _ = abandon(move s,"")
+    .None
+}
+/// Change the set that is now at `at`. Every change but `Grow`, `Remove` and
+/// the added ones keeps the same names and sizes.
+priv fn change(c:Change,at:str) -> bool needs { std.sys.Fs } {
+    let b = "$at/LastLight/b"
+    if c is .Edit || c is .Grow {
+        let file = std.sys.Fs.open(b,.ReadWrite) ?? return false
+        let done:Option<u64> = try std.sys.Fs.write_at(file,if c is .Edit { 0 } else { 4 },"evil")
+        std.sys.Fs.close_quiet(move file)
+        return done == .Some(4)
+    }
+    // The same bytes in another file are not the file that this cook made.
+    if c is .Replace { std.sys.Fs.write_atomic(b,"also") ?? return false }
+    if c is .Remove { std.sys.Fs.remove(b) ?? return false }
+    if c is .Rename { std.sys.Fs.rename(b,"$at/LastLight/c") ?? return false }
+    if c is .Case { std.sys.Fs.rename(b,"$at/LastLight/B") ?? return false }
+    if c is .File { std.sys.Fs.write_atomic("$at/LastLight/keep","theirs") ?? return false }
+    if c is .Folder { std.sys.Fs.create_dir("$at/keep") ?? return false }
+    if c is .SwapFolder {
+        std.sys.Fs.rename("$at/LastLight","$at/../aside") ?? return false
+        std.sys.Fs.create_dir("$at/LastLight") ?? return false
+        std.sys.Fs.write_atomic("$at/LastLight/a","mine") ?? return false
+        std.sys.Fs.write_atomic(b,"also") ?? return false
+    }
+    true
+}
+/// Whether cleanup kept what the other program left, and nothing of the cook.
+priv fn kept(c:Change,dir:str,at:str) -> bool needs { std.sys.Fs } {
+    match c {
+        .Edit => names("$at/LastLight") == "b" && text("$at/LastLight/b") == "evil"
+        .Grow => names("$at/LastLight") == "b" && text("$at/LastLight/b") == "alsoevil"
+        .Replace => names("$at/LastLight") == "b" && text("$at/LastLight/b") == "also"
+        .Remove => names("$at/LastLight") == "none"
+        .Rename => names("$at/LastLight") == "c" && text("$at/LastLight/c") == "also"
+        .Case => true
+        .File => names("$at/LastLight") == "keep" && text("$at/LastLight/keep") == "theirs"
+        .Folder => names(at) == "keep"
+        .SwapFolder => names("$at/LastLight") == "a,b" && names("$dir/aside") == "a,b"
+        _ => false
+    }
+}
+/// Time in which others work. Sleep number `on` makes the change and lets go
+/// of `file`, which was in the way until then.
+priv layer Meanwhile(what:Change,at:str,file:u64,on:u64,move naps:std.sync.Mutex<u64>): std.sys.Clock needs { std.sys.Fs,Kernel } {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { .{ns:0} }
+    fn zone_offset(_t:std.time.Timestamp) -> i64 { 0 }
+    fn sleep(_d:std.time.Duration) {
+        let n = naps.with { mut c => c += 1; c }
+        if n == on { assert change(what,at); let_go(file) }
+    }
+}
+/// Another program that has a file open, for reading or for writing, and
+/// allows everything else.
+priv fn reader(path:str) -> u64 needs { Kernel } { match hold(path,READ,7) { .Ok(f) => f, .Err(_) => 0 } }
+priv fn writer(path:str) -> u64 needs { Kernel } { match hold(path,0x40000000,7) { .Ok(f) => f, .Err(_) => 0 } }
+priv fn said(r:Result<(),str>) -> str { match r { .Ok(_) => "", .Err(e) => e.clone() } }
+/// Publish while `file` is in the way until sleep number `on`.
+priv fn publish_while(move s:Stage,what:Change,file:u64,on:u64) -> str needs { std.sys.Fs,Kernel } {
+    let naps = std.sync.Mutex.new(0u64)
+    let at = s.path.clone()
+    said(provide { Meanwhile(what,at,file,on,move naps) } { publish(move s) })
+}
+
+test "a change while the publication waits is never published" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.Unsafe,Kernel } {
+        for c in changes() {
+            let temp = room() ?? { assert false; return }
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let .Some(s) = small(dir) else { assert false; return }
+            // A scanner reads one file, so the first attempts fail. When it
+            // stops, the names and sizes look right but the set is not.
+            let file = reader("$dir/out.cooking/list")
+            assert file != 0
+            let why = publish_while(move s,c,file,2)
+            assert why.starts_with(CHANGED) && names("$dir/out") == "none"
+            assert kept(c,dir,"$dir/out.cooking")
+        }
+    }
+}
+test "an unchanged set is published once its reader is done" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.Unsafe,Kernel } {
+        let temp = room() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let .Some(s) = small(dir) else { assert false; return }
+        assert publish_while(move s,.None,reader("$dir/out.cooking/LastLight/b"),4) == ""
+        assert names(dir) == "a.hlsl,out" && names("$dir/out") == "LastLight,list" && names("$dir/out/LastLight") == "a,b"
+        assert text("$dir/out/LastLight/a") == "mine" && text("$dir/out/LastLight/b") == "also" && text("$dir/out/list") == "a b"
+    }
+}
+test "a file open for writing is waited for, then refused and kept" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.Unsafe,Kernel } {
+        let temp = room() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let .Some(s) = small(dir) else { assert false; return }
+        assert publish_while(move s,.None,writer("$dir/out.cooking/LastLight/b"),3) == ""
+        std.sys.Fs.remove_tree("$dir/out") ?? { assert false; return }
+        let .Some(t) = small(dir) else { assert false; return }
+        let file = writer("$dir/out.cooking/LastLight/b")
+        let why = publish_while(move t,.None,0,99)
+        let_go(file)
+        assert why == "cannot publish shaders (staging files retained)"
+        assert names(dir) == "a.hlsl,out.cooking" && names("$dir/out.cooking/LastLight") == "b"
+    }
+}
+/// A disk where a file appears in the last folder that `publish` lists before
+/// it renames the set, right after the list was made.
+priv layer Slip(dir:str): std.sys.Fs needs { std.sys.Fs } {
+    fn list(at:str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let rows = std.sys.Fs.list(at)?
+        if at == "$dir/out.cooking/LastLight" { assert change(.File,"$dir/out.cooking") }
+        rows
+    }
+    ..
+}
+test "a set that changed after the last comparison fails the cook" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Fixed,std.Unsafe,Kernel } {
+        let temp = room() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.sys.Fs.resolve(temp.path()) ?? { assert false; return }
+        let .Some(s) = small(dir) else { assert false; return }
+        let parent = s.path[0..s.path.len()-"/out.cooking".len()].clone()
+        assert said(provide { Slip(parent) } { publish(move s) }) == "$LATE (output files retained)"
+        assert names("$dir/out.cooking") == "none" && kept(.File,dir,"$dir/out")
+    }
+}
+test "every change around the rename is found in the published set" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Fixed,std.Unsafe,Kernel } {
+        for early in [true,false] { for c in changes() {
+            let temp = room() ?? { assert false; return }
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir = temp.path()
+            let .Some(s) = small(dir) else { assert false; return }
+            // The first half of `publish`, with the change inside it.
+            assert inspect(s) == .Same
+            if early { assert change(c,"$dir/out.cooking") }
+            assert move_new(s.root,s.dest)
+            s.path = s.dest.clone()
+            if !early { assert change(c,"$dir/out") }
+            assert said(publish(move s)).starts_with(LATE) && names("$dir/out.cooking") == "none"
+            assert kept(c,dir,"$dir/out")
+        } }
+    }
+}
+test "a published file that stays open for writing is not confirmed" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Fixed,std.Unsafe,Kernel } {
+        let temp = room() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let .Some(s) = small(dir) else { assert false; return }
+        assert move_new(s.root,s.dest)
+        s.path = s.dest.clone()
+        let file = writer("$dir/out/LastLight/b")
+        assert file != 0
+        let why = said(publish(move s))
+        let_go(file)
+        assert why == "cannot confirm published shaders (output files retained)"
+        assert names(dir) == "a.hlsl,out" && names("$dir/out") == "LastLight" && names("$dir/out/LastLight") == "b"
+    }
+}
+test "nothing can be written, renamed or removed while the set is compared" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Fixed,std.Unsafe,Kernel } {
+        let temp = room() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let .Some(s) = small(dir) else { assert false; return }
+        let held:Vec<u64> = []
+        assert check(s,mut held) == .Same && held.len() == 4
+        for c in [Change.Edit,.Grow,.Replace,.Remove,.Rename,.Case,.SwapFolder] { assert !change(c,"$dir/out.cooking") }
+        // The staging folder keeps its name too.
+        let moved:Option<()> = try std.sys.Fs.rename("$dir/out.cooking","$dir/other")
+        assert moved is .None && text("$dir/out.cooking/LastLight/b") == "also"
+        for file in held { let_go(file) }
+        assert inspect(s) == .Same
+        assert abandon(move s,"stopped") == "stopped" && names(dir) == "a.hlsl"
+    }
+}
+test "one of two cooks owns the staging folder until it is done" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs,std.sys.SystemEnv,std.sys.Clock.Fixed,std.Unsafe,Kernel } {
+        let temp = room() ?? { assert false; return }
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let .Some(s) = small(dir) else { assert false; return }
+        // The second cook stops before it compiles, and removes nothing.
+        assert attempt(dir,"$dir/out",.File,0) == "cannot create shader staging directory"
+        assert inspect(s) == .Same
+        assert abandon(move s,"stopped") == "stopped"
+        assert attempt(dir,"$dir/out",.Steal,0) == ""
+        assert names(dir) == "a.hlsl,out" && names("$dir/out/LastLight") == "shaders.json,signal-ps.dxbc,signal-vs.dxbc"
+    }
+}
+test "output names are single names that Windows keeps as written" {
+    for good in ["cooked","a.b","海 1","com","com10","console",".x"] { assert output_name(good) }
+    for bad in ["","."," ","..","a.","a ","a/b","a\\b","a:b","a*","a?","a|b","a<","a>","a\"","a\nb","NUL","nul.txt","Con","com1","LPT9.x","aux "] { assert !output_name(bad) }
+}

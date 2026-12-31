@@ -1,0 +1,934 @@
+namespace d3d12.tests
+
+// What the review of #188 found, in its order. The stand-in counts everything
+// that goes or is written while the device may still use it, see `orderly`.
+
+const TEMPORARY:u32 = 0x8007000E
+
+// 1. Rest
+
+test "a device does not rest inside of a frame, so nothing in the open list goes" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let b = got(d3d12.buffer(mut d,64,.Default,false))
+        let id = b.resource
+        assert d3d12.begin(mut d) is .Ok(_) && d3d12.fill_buffer(mut d,mut b,0,[1,2,3,4]) is .Ok(_)
+        assert d3d12.drop_buffer(mut d,move b) is .Ok(_)
+        let ticket = d.ticket
+        assert misused(d3d12.idle(mut d)) && d.recording && d.ticket == ticket && count(s,id) == 1
+        assert d3d12.submit(mut d) is .Ok(_) && count(s,id) == 1
+        assert d3d12.idle(mut d) is .Ok(_) && count(s,id) == 0
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+
+// 2. Lent memory
+
+test "lent memory is void after its frame, whether its block went, stayed or grew" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{frames:1}))
+        assert d3d12.begin(mut d) is .Ok(_)
+        let small = got(d3d12.lend(mut d,256,256))
+        let big = got(d3d12.lend(mut d,2000000,256))
+        // Both blocks are of this frame, and so is what lies behind the new one.
+        let after = got(d3d12.lend(mut d,256,256))
+        assert small.resource != big.resource && after.resource == big.resource
+        for a in [small,big,after] { assert d3d12.write_span(d,a,0,[1]) && d3d12.write_span_words(d,a,252,[1]) && d3d12.write_span_floats(d,a,0,[1.0]) }
+        assert !d3d12.write_span(d,small,256,[1]) && !d3d12.write_span_words(d,small,253,[1]) && !d3d12.write_span_floats(d,small,18446744073709551615,[1.0])
+        assert d3d12.submit(mut d) is .Ok(_)
+        for a in [small,big,after] { assert !d3d12.write_span(d,a,0,[1]) }
+        // The one frame comes around and lends the same bytes again.
+        assert d3d12.begin(mut d) is .Ok(_)
+        let again = got(d3d12.lend(mut d,256,256))
+        assert count(s,small.resource) == 0 && again.address == big.address
+        for a in [small,big,after] { assert !d3d12.write_span(d,a,0,[1]) && !d3d12.write_span_words(d,a,0,[1]) && !d3d12.write_span_floats(d,a,0,[1.0]) }
+        assert d3d12.write_span(d,again,0,[1])
+        assert d3d12.finish(mut d) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a frame that was given up takes its lent memory along, although the ticket stays" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{frames:1}))
+        assert d3d12.begin(mut d) is .Ok(_)
+        let a = got(d3d12.lend(mut d,256,256))
+        let ticket = d.ticket
+        assert d3d12.abandon(mut d) && !d3d12.write_span(d,a,0,[1])
+        assert d3d12.begin(mut d) is .Ok(_)
+        let b = got(d3d12.lend(mut d,256,256))
+        assert d.ticket == ticket && a.address == b.address && !d3d12.write_span(d,a,0,[1]) && d3d12.write_span(d,b,0,[1])
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a lend that fails leaves the frame usable, and it can be given up" {
+    for step in 1u64..3 {
+        let s = stand()
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{}))
+            assert d3d12.begin(mut d) is .Ok(_)
+            let a = got(d3d12.lend(mut d,256,256))
+            let before = live(s)
+            set(s.breaks_at,get(s.makes)+step)
+            assert d3d12.lend(mut d,2000000,256) is .Err(_)
+            assert live(s) == before && d.recording && d3d12.write_span(d,a,0,[1])
+            assert d3d12.lend(mut d,2000000,256) is .Ok(_)
+            assert d3d12.abandon(mut d) && !d.recording && !d3d12.abandon(mut d) && get(s.runs) == 0
+            assert d3d12.begin(mut d) is .Ok(_) && d3d12.finish(mut d) is .Ok(_)
+            assert got(d3d12.shut(move d)) == 0
+        }
+        assert clean(s)
+    }
+}
+test "a copy of a handle that was dropped reaches nothing" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let up = got(d3d12.buffer(mut d,64,.Upload,false))
+        let back = got(d3d12.buffer(mut d,65536,.Readback,false))
+        let m = got(d3d12.image(mut d,.{wide:8,tall:8,uses:15&(1|4|8)}))
+        let (up2,back2,m2) = (up.clone(),back.clone(),m.clone())
+        assert d3d12.write(d,up2,0,[1]) && d3d12.view_seen(d,m,d3d12.SAMPLED) != d3d12.view_seen(d,m,d3d12.STORAGE) && d3d12.view_seen(d,m,d3d12.TARGET) is .None
+        assert d3d12.drop_buffer(mut d,move up) is .Ok(_) && d3d12.drop_buffer(mut d,move back) is .Ok(_) && d3d12.drop_image(mut d,move m) is .Ok(_)
+        assert d3d12.idle(mut d) is .Ok(_)
+        // The places are taken again, and the copies still do not fit.
+        let other = got(d3d12.buffer(mut d,64,.Upload,false))
+        let out = [0u8;4]
+        assert !d3d12.write(d,up2,0,[1]) && !d3d12.write_words(d,up2,0,[1]) && !d3d12.write_floats(d,up2,0,[1.0]) && !d3d12.read(d,back2,0,mut out) && d3d12.pixels(d,m2,back2,0) is .None && d3d12.view_seen(d,m2,d3d12.SAMPLED) is .None
+        assert misused(d3d12.read_image(mut d,mut m2)) && !d.recording
+        assert misused(d3d12.drop_buffer(mut d,move up2)) && misused(d3d12.drop_buffer(mut d,move back2)) && misused(d3d12.drop_image(mut d,move m2))
+        assert d3d12.write(d,other,0,[1]) && d3d12.drop_buffer(mut d,move other) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+
+// 3. Signal
+
+test "a frame whose signal failed is not reused until the device has reported" {
+    let s = stand()
+    set(s.lazy,1)
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{frames:1}))
+        let b = got(d3d12.buffer(mut d,64,.Default,false))
+        let id = b.resource
+        assert d3d12.begin(mut d) is .Ok(_) && d3d12.fill_buffer(mut d,mut b,0,[1]) is .Ok(_)
+        assert d3d12.drop_buffer(mut d,move b) is .Ok(_)
+        set(s.removed,2)
+        assert d3d12.submit(mut d) is .Err(e) && e.code == TEMPORARY && e.call == "ID3D12CommandQueue.Signal"
+        // The device has the work. It counts, but nobody can say when it is done.
+        assert !d.lost && !d.recording && get(s.runs) == 1 && d.ticket == 1
+        let resets = get(s.resets)
+        assert d3d12.begin(mut d) is .Err(_) && d3d12.done(mut d,1) is .Err(_) && d3d12.wait(mut d,1) is .Err(_) && d3d12.idle(mut d) is .Err(_)
+        assert get(s.resets) == resets && get(s.waits) == 0 && count(s,id) == 1 && !d.recording
+        set(s.removed,0)
+        assert d3d12.begin(mut d) is .Ok(_)
+        assert get(s.signaled) == 1 && get(s.waits) == 1 && get(s.resets) == resets+1 && count(s,id) == 0
+        assert d3d12.finish(mut d) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a later signal vouches for the one that failed" {
+    let s = stand()
+    set(s.lazy,1)
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{frames:2}))
+        assert d3d12.begin(mut d) is .Ok(_)
+        set(s.removed,2)
+        assert d3d12.submit(mut d) is .Err(_)
+        // The other frame has never been used, so it need not wait.
+        assert d3d12.begin(mut d) is .Ok(_) && get(s.waits) == 0
+        set(s.removed,0)
+        assert got(d3d12.submit(mut d)) == 2 && !got(d3d12.done(mut d,1))
+        assert d3d12.begin(mut d) is .Ok(_) && get(s.waits) == 1 && get(s.signaled) == 1
+        assert d3d12.abandon(mut d) && got(d3d12.done(mut d,1)) && got(d3d12.done(mut d,2))
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a frame before the one whose signal failed is waited for as ever" {
+    let s = stand()
+    set(s.lazy,1)
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{frames:2}))
+        assert d3d12.begin(mut d) is .Ok(_) && d3d12.submit(mut d) is .Ok(_) && d3d12.begin(mut d) is .Ok(_)
+        set(s.removed,2)
+        assert d3d12.submit(mut d) is .Err(_) && !got(d3d12.done(mut d,1)) && d3d12.done(mut d,2) is .Err(_)
+        assert d3d12.begin(mut d) is .Ok(_) && get(s.waits) == 1 && d3d12.abandon(mut d)
+        // The next one would take the memory of the second.
+        assert d3d12.begin(mut d) is .Err(_)
+        set(s.removed,0)
+        assert d3d12.begin(mut d) is .Ok(_) && get(s.waits) == 2
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "closing keeps everything while no signal gets through" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        assert d3d12.begin(mut d) is .Ok(_)
+        set(s.removed,2)
+        assert d3d12.submit(mut d) is .Err(_)
+        let before = live(s)
+        assert d3d12.shut(move d) is .Err(e) && e.code == TEMPORARY
+        assert live(s) == before
+    }
+    assert orderly(s)
+}
+test "a list that does not close is not run, and its changes are taken back" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let m = got(d3d12.image(mut d,.{wide:8,tall:8}))
+        assert d3d12.begin(mut d) is .Ok(_) && d3d12.clear_color(mut d,mut m,[0.0,0.0,0.0,1.0])
+        set(s.removed,4)
+        assert d3d12.submit(mut d) is .Err(e) && e.code == TEMPORARY && !d.lost && !d.recording && d.ticket == 0 && get(s.runs) == 0
+        set(s.removed,0)
+        assert d3d12.begin(mut d) is .Ok(_) && d3d12.clear_color(mut d,mut m,[0.0,0.0,0.0,1.0])
+        assert get(s.before) == 0 && get(s.after) == 4 && get(s.barriers) == 2
+        assert d3d12.finish(mut d) is .Ok(_)
+        assert d3d12.drop_image(mut d,move m) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+
+// 4. Devices beside each other
+
+test "two devices on one card refuse all that the other one made" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let e = got(d3d12.open(.{}))
+        assert d.handle == e.handle && d.queue != e.queue
+        let b = got(d3d12.buffer(mut d,1024,.Default,true))
+        let up = got(d3d12.buffer(mut d,1024,.Upload,false))
+        let back = got(d3d12.buffer(mut d,65536,.Readback,false))
+        let m = got(d3d12.image(mut d,.{wide:8,tall:8}))
+        let z = got(d3d12.image(mut d,.{wide:8,tall:8,format:d3d12.DEPTH32,uses:d3d12.DEPTH}))
+        let w = got(d3d12.window(mut d,5,8,8,true))
+        // The same places in the other device, so that only the owner differs.
+        let mine = got(d3d12.buffer(mut e,1024,.Default,true))
+        let own = got(d3d12.image(mut e,.{wide:8,tall:8}))
+        let sink = got(d3d12.buffer(mut e,65536,.Readback,false))
+        assert d3d12.begin(mut d) is .Ok(_) && d3d12.begin(mut e) is .Ok(_)
+        let lent = got(d3d12.lend(mut d,256,256))
+        assert d3d12.change_buffer(mut d,mut b,d3d12.WRITE) && d3d12.clear_color(mut d,mut m,[0.0,0.0,0.0,0.0]) && d3d12.clear_depth(mut d,mut z,0.0)
+        d3d12.settle(mut d)
+        let barriers = get(s.barriers)
+        assert !d3d12.write_span(e,lent,0,[1]) && !d3d12.write_span_words(e,lent,0,[1]) && !d3d12.write_span_floats(e,lent,0,[1.0])
+        assert !d3d12.change(mut e,mut m,d3d12.COPY_FROM) && !d3d12.change_buffer(mut e,mut b,d3d12.READ) && !d3d12.change_buffer(mut e,mut up,d3d12.READ) && !d3d12.order(mut e,b.resource)
+        assert !d3d12.copy_buffer(mut e,mut b,0,mut mine,0,16) && !d3d12.copy_buffer(mut e,mut mine,0,mut b,0,16) && misused(d3d12.fill_buffer(mut e,mut b,0,[1]))
+        assert !d3d12.copy_image(mut e,mut m,mut own) && !d3d12.copy_image(mut e,mut own,mut m) && !d3d12.copy_out(mut e,mut m,mut sink,0) && !d3d12.copy_out(mut e,mut own,mut back,0)
+        assert misused(d3d12.fill_image(mut e,mut m,Vec.filled<u8>(256,0))) && !d3d12.clear_color(mut e,mut m,[0.0,0.0,0.0,0.0]) && !d3d12.clear_depth(mut e,mut z,0.0)
+        assert !d3d12.aim(mut e,[m.target],0,8,8) && !d3d12.aim(mut e,[],z.depth,8,8) && d3d12.aim(mut d,[m.target],z.depth,8,8)
+        assert d3d12.view_seen(e,m,d3d12.SAMPLED) is .None && !d3d12.write(e,up,0,[1])
+        assert d3d12.next(e,w) is .None && d3d12.picture(mut e,mut w,[0.0,0.0,0.0,1.0],0) is .None && !d3d12.reveal(mut e,mut w,mut own)
+        assert misused(d3d12.show(mut e,mut w)) && e.recording && get(s.barriers) == barriers && get(s.presents) == 0
+        assert d3d12.finish(mut d) is .Ok(_) && d3d12.finish(mut e) is .Ok(_)
+        // One without a size has nothing to show, and is still not of this device.
+        assert d3d12.fit(mut d,mut w,0,0) is .Ok(_) && w.hidden && d3d12.begin(mut e) is .Ok(_)
+        assert misused(d3d12.show(mut e,mut w)) && e.recording && d3d12.abandon(mut e)
+        let out = [0u8;4]
+        assert misused(d3d12.fit(mut e,mut w,16,16)) && misused(d3d12.read_image(mut e,mut m)) && !d3d12.read(e,back,0,mut out) && d3d12.pixels(e,m,back,0) is .None && !e.recording
+        assert d3d12.drop_window(mut d,move w) is .Ok(_)
+        for x in [move b,move up,move back] { assert d3d12.drop_buffer(mut d,move x) is .Ok(_) }
+        for x in [move mine,move sink] { assert d3d12.drop_buffer(mut e,move x) is .Ok(_) }
+        for x in [move m,move z] { assert d3d12.drop_image(mut d,move x) is .Ok(_) }
+        assert d3d12.drop_image(mut e,move own) is .Ok(_)
+        // The first to close still sees the other one.
+        assert got(d3d12.shut(move d)) == 1
+        assert got(d3d12.shut(move e)) == 0
+    }
+    assert clean(s)
+}
+test "what is dropped at the wrong device stays with its own" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let e = got(d3d12.open(.{}))
+        let b = got(d3d12.buffer(mut d,64,.Default,false))
+        let m = got(d3d12.image(mut d,.{wide:8,tall:8}))
+        let w = got(d3d12.window(mut d,5,8,8,true))
+        let (id,im,chain) = (b.resource,m.resource,w.chain)
+        assert d3d12.begin(mut d) is .Ok(_) && d3d12.fill_buffer(mut d,mut b,0,[1]) is .Ok(_)
+        set(s.lazy,1)
+        let t = got(d3d12.submit(mut d))
+        let (b2,m2,w2) = (b.clone(),m.clone(),w.clone())
+        assert misused(d3d12.drop_buffer(mut e,move b)) && misused(d3d12.drop_image(mut e,move m)) && misused(d3d12.drop_window(mut e,move w))
+        assert d3d12.begin(mut e) is .Ok(_) && d3d12.finish(mut e) is .Ok(_)
+        for i in [id,im,chain,3001,3002,3003] { assert count(s,i) == 1 }
+        assert got(d3d12.wait(mut d,t))
+        assert d3d12.drop_buffer(mut d,move b2) is .Ok(_) && d3d12.drop_image(mut d,move m2) is .Ok(_) && d3d12.drop_window(mut d,move w2) is .Ok(_)
+        // All that `d` has made, and `d` itself.
+        assert got(d3d12.shut(move e)) == 1
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a device where an older one was does not take its handles" {
+    let s = stand()
+    provide { Bench(s) } {
+        let from = get(s.next)
+        let d = got(d3d12.open(.{}))
+        let queue = d.queue
+        assert d3d12.begin(mut d) is .Ok(_)
+        let lent = got(d3d12.lend(mut d,256,256))
+        let b = got(d3d12.buffer(mut d,64,.Upload,false))
+        let old = b.clone()
+        assert d3d12.drop_buffer(mut d,move b) is .Ok(_) && d3d12.finish(mut d) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+        // Windows may give the same addresses again.
+        set(s.next,from)
+        let e = got(d3d12.open(.{}))
+        assert e.queue == queue && d3d12.begin(mut e) is .Ok(_)
+        let again = got(d3d12.lend(mut e,256,256))
+        let c = got(d3d12.buffer(mut e,64,.Upload,false))
+        assert again.address == lent.address && c.resource == old.resource
+        assert !d3d12.write_span(e,lent,0,[1]) && !d3d12.write(e,old,0,[1]) && misused(d3d12.drop_buffer(mut e,move old))
+        assert d3d12.write(e,c,0,[1]) && d3d12.drop_buffer(mut e,move c) is .Ok(_)
+        assert got(d3d12.shut(move e)) == 0
+    }
+    assert clean(s)
+}
+
+// 5. Unwinding
+
+test "a window can be dropped inside of a frame, with the device well or lost" {
+    for lost in [false,true] {
+        let s = stand()
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{}))
+            let w = got(d3d12.window(mut d,5,64,64,true))
+            assert d3d12.begin(mut d) is .Ok(_) && d3d12.picture(mut d,mut w,[0.0,0.0,0.0,1.0],0) == .Some(0)
+            if lost { set(s.removed,1); assert d3d12.lend(mut d,256,256) is .Err(_) && d.lost && d.recording }
+            assert d3d12.drop_window(mut d,move w) is .Ok(_)
+            assert !d.recording && get(s.runs) == 0 && misused(d3d12.submit(mut d))
+            for i in [3001u64,3002,3003] { assert count(s,i) == 0 }
+            if !lost { assert d3d12.begin(mut d) is .Ok(_) && d3d12.finish(mut d) is .Ok(_) }
+            assert got(d3d12.shut(move d)) == 0
+        }
+        assert clean(s)
+    }
+}
+test "a loss first seen closing the list is reported after dropping the window" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let w = got(d3d12.window(mut d,5,64,64,true))
+        assert d3d12.begin(mut d) is .Ok(_) && !d.lost && d.recording
+        set(s.removed,1)
+        let end = d3d12.drop_window(mut d,move w)
+        assert d.lost && !d.recording && get(s.runs) == 0
+        for i in [3001u64,3002,3003] { assert count(s,i) == 0 }
+        assert d3d12.shut_strict(move d).left == .Some(0)
+        assert end is .Err(e) && e.call == "ID3D12GraphicsCommandList.Close" && e.code == 0x887A0005 && e.reason == 0x887A0006
+    }
+    assert clean(s)
+}
+test "a window is not made inside of a frame, and one that fails half way leaves nothing" {
+    let step = 1u64
+    let made = false
+    while step < 20 && !made {
+        let s = stand()
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{}))
+            let before = live(s)
+            assert d3d12.begin(mut d) is .Ok(_)
+            let makes = get(s.makes)
+            assert misused(d3d12.window(mut d,5,64,64,true)) && get(s.makes) == makes && d.recording
+            assert d3d12.finish(mut d) is .Ok(_)
+            set(s.breaks_at,makes+step)
+            match d3d12.window(mut d,5,64,64,true) {
+                .Ok(w) => { made = true; assert d3d12.drop_window(mut d,move w) is .Ok(_) }
+                .Err(e) => { assert e.code == TEMPORARY }
+            }
+            assert live(s) == before
+            assert got(d3d12.shut(move d)) == 0
+        }
+        assert clean(s)
+        step += 1
+    }
+    // The chain, its newer interface and three images.
+    assert made && step == 7
+}
+test "a window whose device does not rest in time goes later, its images first" {
+    for how in [0u64,1] {
+        let s = stand()
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{limit_ms:5}))
+            let w = got(d3d12.window(mut d,5,64,64,true))
+            let chain = w.chain
+            assert d3d12.begin(mut d) is .Ok(_) && d3d12.picture(mut d,mut w,[0.0,0.0,0.0,1.0],0) == .Some(0)
+            set(s.lazy,2)
+            assert got(d3d12.show(mut d,mut w))
+            // The device hangs, or cannot be told to report.
+            if how == 1 { set(s.removed,2) }
+            let copy = w.clone()
+            assert d3d12.drop_window(mut d,move w) is .Err(_) && !d.lost
+            for i in [chain,3001,3002,3003] { assert count(s,i) == 1 }
+            assert d3d12.next(d,copy) is .None && misused(d3d12.drop_window(mut d,move copy))
+            set(s.lazy,1)
+            set(s.removed,0)
+            assert d3d12.idle(mut d) is .Ok(_)
+            for i in [chain,3001,3002,3003] { assert count(s,i) == 0 }
+            assert got(d3d12.shut(move d)) == 0
+        }
+        assert clean(s)
+    }
+}
+test "giving a frame up takes back the states of images and keeps what was dropped" {
+    let s = stand()
+    set(s.lazy,1)
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let m = got(d3d12.image(mut d,.{wide:8,tall:8,uses:d3d12.TARGET|d3d12.SAMPLED}))
+        let b = got(d3d12.buffer(mut d,64,.Default,true))
+        let old = got(d3d12.buffer(mut d,64,.Default,false))
+        let id = old.resource
+        assert d3d12.begin(mut d) is .Ok(_) && d3d12.clear_color(mut d,mut m,[0.0,0.0,0.0,1.0]) && d3d12.finish(mut d) is .Ok(_)
+        assert d3d12.begin(mut d) is .Ok(_) && d3d12.fill_buffer(mut d,mut old,0,[1]) is .Ok(_)
+        assert d3d12.change(mut d,mut m,d3d12.READ) && d3d12.change(mut d,mut m,d3d12.COPY_FROM) && d3d12.change_buffer(mut d,mut b,d3d12.WRITE)
+        assert d3d12.drop_buffer(mut d,move old) is .Ok(_)
+        assert d3d12.abandon(mut d) && get(s.runs) == 1 && count(s,id) == 1
+        // It is still a target, as the frame before has left it. The buffer rests.
+        assert d3d12.begin(mut d) is .Ok(_)
+        let from = get(s.barriers)
+        assert d3d12.change(mut d,mut m,d3d12.TARGET_STATE)
+        d3d12.settle(mut d)
+        assert get(s.barriers) == from
+        assert d3d12.change(mut d,mut m,d3d12.READ)
+        d3d12.settle(mut d)
+        assert get(s.before) == 4 && get(s.after) == 192
+        assert d3d12.change_buffer(mut d,mut b,d3d12.READ)
+        d3d12.settle(mut d)
+        assert get(s.before) == 0 && get(s.after) == 192 && get(s.barriers) == from+2
+        assert d3d12.finish(mut d) is .Ok(_) && d3d12.idle(mut d) is .Ok(_) && count(s,id) == 0
+        assert d3d12.drop_buffer(mut d,move b) is .Ok(_) && d3d12.drop_image(mut d,move m) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a loss inside of a frame ends in a fault and an orderly end" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let m = got(d3d12.image(mut d,.{wide:8,tall:8}))
+        let b = got(d3d12.buffer(mut d,64,.Default,true))
+        assert d3d12.begin(mut d) is .Ok(_)
+        let a = got(d3d12.lend(mut d,256,256))
+        set(s.removed,1)
+        assert d3d12.alive(mut d) is .Err(_) && d.lost && d.recording
+        // Recording has no more sense, and says so.
+        assert !d3d12.write_span(d,a,0,[1]) && !d3d12.change(mut d,mut m,d3d12.COPY_TO) && !d3d12.change_buffer(mut d,mut b,d3d12.WRITE) && !d3d12.aim(mut d,[],0,8,8) && d3d12.lend(mut d,16,16) is .Err(_)
+        // A list may still close well. It is not run all the same.
+        set(s.removed,0)
+        assert d3d12.submit(mut d) is .Err(e) && e.code == 0x887A0005 && e.reason == 0x887A0006 && !d.recording && get(s.runs) == 0
+        assert d3d12.drop_buffer(mut d,move b) is .Ok(_) && d3d12.drop_image(mut d,move m) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a loss that Present finds is one, and the window still goes" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let w = got(d3d12.window(mut d,5,64,64,true))
+        assert d3d12.begin(mut d) is .Ok(_)
+        set(s.removed,3)
+        assert d3d12.show(mut d,mut w) is .Err(e) && e.call == "IDXGISwapChain.Present" && d.lost && w.shown == 0
+        assert d3d12.drop_window(mut d,move w) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "images taken out of a window, put into it or mixed up spoil nothing" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let w = got(d3d12.window(mut d,5,64,64,true))
+        let m = got(d3d12.image(mut d,.{wide:64,tall:64}))
+        let whole = w.images.clone()
+        // The second where the first one was.
+        w.images[0] = whole[1].clone()
+        assert d3d12.begin(mut d) is .Ok(_)
+        assert d3d12.next(d,w) is .None && d3d12.picture(mut d,mut w,[0.0,0.0,0.0,1.0],0) is .None && !d3d12.reveal(mut d,mut w,mut m)
+        assert misused(d3d12.show(mut d,mut w)) && d.recording && get(s.runs) == 0
+        // One of the game's own.
+        w.images[0] = m.clone()
+        assert d3d12.next(d,w) is .None && misused(d3d12.show(mut d,mut w))
+        assert misused(d3d12.drop_image(mut d,whole[0].clone())) && count(s,3001) == 1
+        w.images[0] = whole[0].clone()
+        assert d3d12.next(d,w) == .Some(0) && got(d3d12.show(mut d,mut w))
+        // None left in the list, and still none held in the resize.
+        w.images.clear()
+        assert got(d3d12.fit(mut d,mut w,32,32)) && get(s.held_in_resize) == 0 && w.images.len() == 3
+        // The old ones are void now.
+        let past = whole[0].clone()
+        assert d3d12.begin(mut d) is .Ok(_) && !d3d12.clear_color(mut d,mut past,[0.0,0.0,0.0,1.0]) && !d3d12.aim(mut d,[past.target],0,64,64)
+        assert d3d12.finish(mut d) is .Ok(_)
+        assert d3d12.drop_window(mut d,move w) is .Ok(_) && d3d12.drop_image(mut d,move m) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a picture that cannot be read back leaves no frame and no buffer" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let m = got(d3d12.image(mut d,.{wide:8,tall:8}))
+        let before = live(s)
+        assert got(d3d12.read_image(mut d,mut m)).len() == 256
+        // Without a place for the bytes, and with a list that does not close.
+        set(s.breaks_at,get(s.makes)+1)
+        assert d3d12.read_image(mut d,mut m) is .Err(_) && !d.recording
+        set(s.removed,4)
+        assert d3d12.read_image(mut d,mut m) is .Err(_) && !d.recording
+        set(s.removed,0)
+        assert got(d3d12.read_image(mut d,mut m)).len() == 256 && d3d12.idle(mut d) is .Ok(_) && live(s) == before
+        assert d3d12.drop_image(mut d,move m) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+
+// 6. Done
+
+test "a device that is gone has done nothing, and says so" {
+    let s = stand()
+    set(s.lazy,1)
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        assert misused(d3d12.done(mut d,1))
+        assert d3d12.begin(mut d) is .Ok(_)
+        let t = got(d3d12.submit(mut d))
+        assert !got(d3d12.done(mut d,t)) && got(d3d12.done(mut d,0))
+        set(s.removed,1)
+        assert d3d12.done(mut d,t) is .Err(e) && e.code == 0x887A0005 && e.reason == 0x887A0006 && d.lost
+        assert d3d12.done(mut d,t) is .Err(e) && e.reason == 0x887A0006
+        assert d3d12.wait(mut d,t) is .Err(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+
+// 7. Uses and states
+
+test "images and buffers are used only as they were made" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let seen = got(d3d12.image(mut d,.{wide:8,tall:8,uses:d3d12.SAMPLED}))
+        let drawn = got(d3d12.image(mut d,.{wide:8,tall:8,uses:d3d12.TARGET}))
+        let stored = got(d3d12.image(mut d,.{wide:8,tall:8,uses:d3d12.STORAGE}))
+        let deep = got(d3d12.image(mut d,.{wide:8,tall:8,format:d3d12.DEPTH32,uses:d3d12.DEPTH}))
+        let plain = got(d3d12.buffer(mut d,64,.Default,false))
+        let open = got(d3d12.buffer(mut d,64,.Default,true))
+        let up = got(d3d12.buffer(mut d,64,.Upload,false))
+        let back = got(d3d12.buffer(mut d,64,.Readback,false))
+        assert d3d12.begin(mut d) is .Ok(_)
+        let states = [d3d12.COMMON,d3d12.TARGET_STATE,d3d12.WRITE,d3d12.DEPTH_WRITE,d3d12.READ,d3d12.INDIRECT,d3d12.COPY_TO,d3d12.COPY_FROM,d3d12.READ|d3d12.COPY_FROM,d3d12.WRITE|d3d12.COPY_TO,d3d12.READ|d3d12.WRITE,2147483648]
+        //            COMMON TARGET WRITE DEPTH READ INDIR COPY_TO FROM READ|FROM two-writes read|write unknown
+        let sampled = [true,false,false,false,true,false,true,true,true,false,false,false]
+        let target = [true,true,false,false,false,false,true,true,false,false,false,false]
+        let storage = [true,false,true,false,false,false,true,true,false,false,false,false]
+        let depth = [true,false,false,true,false,false,true,true,false,false,false,false]
+        let card = [true,false,false,false,true,true,true,true,true,false,false,false]
+        let upload = [true,false,false,false,true,true,false,true,true,false,false,false]
+        let read = [true,false,false,false,false,false,true,false,false,false,false,false]
+        for i in 0..states.len() {
+            let x = states[i]
+            assert d3d12.change(mut d,mut seen,x) == sampled[i] && d3d12.change(mut d,mut drawn,x) == target[i] && d3d12.change(mut d,mut stored,x) == storage[i] && d3d12.change(mut d,mut deep,x) == depth[i]
+            assert d3d12.change_buffer(mut d,mut plain,x) == card[i] && d3d12.change_buffer(mut d,mut open,x) == (card[i] || x == d3d12.WRITE)
+            let waiting = get(s.barriers)+d.waiting.len()
+            assert d3d12.change_buffer(mut d,mut up,x) == upload[i] && d3d12.change_buffer(mut d,mut back,x) == read[i] && get(s.barriers)+d.waiting.len() == waiting
+        }
+        // What was refused has not reached the list either.
+        assert d3d12.finish(mut d) is .Ok(_)
+        for x in [move seen,move drawn,move stored,move deep] { assert d3d12.drop_image(mut d,move x) is .Ok(_) }
+        for x in [move plain,move open,move up,move back] { assert d3d12.drop_buffer(mut d,move x) is .Ok(_) }
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "order is for what shaders write, in this frame" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let b = got(d3d12.buffer(mut d,64,.Default,true))
+        let m = got(d3d12.image(mut d,.{wide:8,tall:8,uses:d3d12.STORAGE}))
+        assert d3d12.begin(mut d) is .Ok(_)
+        assert !d3d12.order(mut d,b.resource) && !d3d12.order(mut d,0) && !d3d12.order(mut d,2999)
+        assert d3d12.change_buffer(mut d,mut b,d3d12.WRITE) && d3d12.order(mut d,b.resource)
+        assert d3d12.change(mut d,mut m,d3d12.WRITE) && d3d12.order(mut d,m.resource)
+        assert d3d12.change_buffer(mut d,mut b,d3d12.READ) && !d3d12.order(mut d,b.resource)
+        assert d3d12.finish(mut d) is .Ok(_)
+        // An image stays as it is from frame to frame, a buffer does not.
+        assert !d3d12.order(mut d,m.resource) && d3d12.begin(mut d) is .Ok(_)
+        assert d3d12.order(mut d,m.resource) && !d3d12.order(mut d,b.resource)
+        let id = m.resource
+        assert d3d12.drop_image(mut d,move m) is .Ok(_) && !d3d12.order(mut d,id)
+        assert d3d12.finish(mut d) is .Ok(_)
+        assert d3d12.drop_buffer(mut d,move b) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "aim takes images of this device in the state for drawing, whole and once" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let m = got(d3d12.image(mut d,.{wide:16,tall:8}))
+        let z = got(d3d12.image(mut d,.{wide:16,tall:8,format:d3d12.DEPTH32,uses:d3d12.DEPTH}))
+        let (color,depth) = (m.target,z.depth)
+        assert !d3d12.aim(mut d,[],0,16,8) && d3d12.begin(mut d) is .Ok(_)
+        assert !d3d12.aim(mut d,[color],0,16,8) && !d3d12.aim(mut d,[],depth,16,8)
+        assert d3d12.change(mut d,mut m,d3d12.TARGET_STATE) && d3d12.aim(mut d,[color],0,16,8) && !d3d12.aim(mut d,[color],depth,16,8)
+        assert d3d12.change(mut d,mut z,d3d12.DEPTH_WRITE) && d3d12.aim(mut d,[color],depth,16,8)
+        for (wide,tall) in [(17u64,8u64),(16,9),(0,8)] { assert !d3d12.aim(mut d,[color],0,wide,tall) && !d3d12.aim(mut d,[],depth,wide,tall) }
+        assert !d3d12.aim(mut d,[color,color],0,16,8) && !d3d12.aim(mut d,[depth],0,16,8) && !d3d12.aim(mut d,[color],color,16,8) && !d3d12.aim(mut d,[color+1],0,16,8) && !d3d12.aim(mut d,[0],0,16,8)
+        assert d3d12.drop_image(mut d,move m) is .Ok(_) && !d3d12.aim(mut d,[color],0,16,8)
+        assert d3d12.finish(mut d) is .Ok(_) && d3d12.drop_image(mut d,move z) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+
+// 8. The limit of a wait
+
+test "a wait that the fourth wake ends is over in time" {
+    let s = stand()
+    set(s.lazy,3)
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        assert d3d12.begin(mut d) is .Ok(_)
+        let t = got(d3d12.submit(mut d))
+        assert got(d3d12.wait(mut d,t)) && get(s.waits) == 4 && got(d3d12.done(mut d,t))
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "events of older waits share one limit" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{limit_ms:1000}))
+        assert d3d12.begin(mut d) is .Ok(_)
+        set(s.lazy,4)
+        set(s.slow,300000000)
+        let t = got(d3d12.submit(mut d))
+        let start = get(s.clock)
+        assert d3d12.wait(mut d,t) is .Err(e) && e.code == 0x887A0027 && !d.lost
+        // 0, 300, 600 and 900 ms have gone when each of them begins.
+        assert get(s.waits) == 4 && get(s.last_ms) == 100 && get(s.clock)-start < 1201000000
+        // A hundred quick ones are no reason to give up.
+        set(s.slow,1000000)
+        let before = get(s.waits)
+        assert d3d12.wait(mut d,t) is .Err(e) && e.code == 0x887A0027 && get(s.waits)-before > 900
+        set(s.lazy,0)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a device that finishes as the time ends has finished" {
+    let s = stand()
+    set(s.lazy,1)
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{limit_ms:10}))
+        assert d3d12.begin(mut d) is .Ok(_)
+        let t = got(d3d12.submit(mut d))
+        set(s.slow,50000000)
+        assert got(d3d12.wait(mut d,t)) && get(s.waits) == 1
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+
+// 9. The smoke run
+
+test "the smoke run gives everything back, wherever it fails" {
+    let step = 1u64
+    let through = false
+    while step < 100 && !through {
+        let s = stand()
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{}))
+            set(s.breaks_at,get(s.makes)+step)
+            match d3d12.smoke(mut d) { .Ok(_) => { through = true }, .Err(e) => { assert e.code == TEMPORARY } }
+            assert !d.recording
+            assert got(d3d12.shut(move d)) == 0
+        }
+        assert clean(s)
+        step += 1
+    }
+    // Five resources, a map, two for the upload block and two for each picture.
+    assert through && step == 16
+}
+test "the smoke run gives everything back when the device goes or a list fails" {
+    for how in [1u64,2,4] {
+        let s = stand()
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{}))
+            // All is well until the frame makes its first upload block.
+            set(s.late,get(s.makes)+7)
+            set(s.then,how)
+            assert d3d12.smoke(mut d) is .Err(_) && !d.recording
+            set(s.removed,if how == 1 { 1 } else { 0 })
+            assert got(d3d12.shut(move d)) == 0
+        }
+        assert clean(s)
+    }
+}
+test "a run with a reference left, a note or a wrong byte has not passed" {
+    let good = d3d12.Smoke {wide:1,tall:1,cleared_wrong:0,depth_wrong:0,filled_wrong:0,buffer_wrong:0,clear_ns:0}
+    assert d3d12.passed(good,0,0) && !d3d12.passed(good,0,1) && !d3d12.passed(good,1,0)
+    for i in 0u64..4 { let bad = good; if i == 0 { bad.cleared_wrong = 1 } else if i == 1 { bad.depth_wrong = 1 } else if i == 2 { bad.filled_wrong = 1 } else { bad.buffer_wrong = 1 }; assert !d3d12.passed(bad,0,0) }
+}
+
+// 10. The images of a window take turns
+
+/// What the open list and the device have seen so far. A refusal changes nothing.
+priv fn seen(d:d3d12.Device,s:Stand) -> (u64,u64,u64,u64) { (get(s.barriers),d.waiting.len(),d.frames[d.turn].used,live(s)) }
+
+test "only the next image of a window can be used, by handle, copy or number" {
+    let s = stand()
+    provide { Bench(s), Stage(s) } {
+        let d = got(d3d12.open(.{}))
+        let w = got(d3d12.window(mut d,5,8,8,true))
+        let m = got(d3d12.image(mut d,.{wide:8,tall:8}))
+        let back = got(d3d12.buffer(mut d,65536,.Readback,false))
+        let p = got(d3d12.draw_pipeline(mut d,shader(1),shader(0),.{format:d3d12.RGBA8}))
+        let z = got(d3d12.image(mut d,.{wide:8,tall:8,format:d3d12.DEPTH32,uses:d3d12.DEPTH}))
+        let q = got(d3d12.draw_pipeline(mut d,shader(1),shader(0),.{format:d3d12.RGBA8,depth:.Reverse}))
+        let black:[f64;4] = [0.0,0.0,0.0,1.0]
+        let full = Vec.filled<u8>(256,9)
+        for frame in 0u64..4 {
+            let now = frame%3
+            assert d3d12.begin(mut d) is .Ok(_) && d3d12.next(d,w) == .Some(now)
+            for i in 0u64..3 {
+                if i == now { continue }
+                let before = seen(d,s)
+                let copy = w.images[i].clone()
+                assert !d3d12.clear_color(mut d,mut w.images[i],black) && !d3d12.clear_color(mut d,mut copy,black)
+                for state in [d3d12.COMMON,d3d12.TARGET_STATE,d3d12.COPY_TO,d3d12.COPY_FROM] { assert !d3d12.change(mut d,mut copy,state) }
+                assert !d3d12.copy_image(mut d,mut copy,mut m) && !d3d12.copy_image(mut d,mut m,mut copy) && !d3d12.copy_image(mut d,mut w.images[now],mut copy) && !d3d12.copy_out(mut d,mut copy,mut back,0)
+                assert misused(d3d12.fill_image(mut d,mut copy,full.view_of())) && misused(d3d12.aim_at(mut d,p,mut copy)) && misused(d3d12.aim_deep(mut d,q,mut copy,mut z)) && !d3d12.aim(mut d,[copy.target],0,8,8)
+                assert seen(d,s) == before && d.recording
+            }
+            // The one whose turn it is takes everything, through a copy as well.
+            let mine = w.images[now].clone()
+            assert d3d12.fill_image(mut d,mut w.images[now],full.view_of()) is .Ok(_) && d3d12.copy_image(mut d,mut mine,mut m) && d3d12.copy_out(mut d,mut mine,mut back,0)
+            assert d3d12.clear_color(mut d,mut mine,black) && d3d12.aim(mut d,[mine.target],0,8,8) && d3d12.aim_at(mut d,p,mut mine) is .Ok(_)
+            assert got(d3d12.show(mut d,mut w)) && get(s.runs) == frame+1
+        }
+        assert d3d12.drop_window(mut d,move w) is .Ok(_) && d3d12.drop_buffer(mut d,move back) is .Ok(_)
+        for x in [move m,move z] { assert d3d12.drop_image(mut d,move x) is .Ok(_) }
+        for x in [move p,move q] { assert d3d12.drop_pipeline(mut d,move x) is .Ok(_) }
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a number of an image whose turn has passed is no target, whatever its state" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let w = got(d3d12.window(mut d,5,8,8,true))
+        // Drawn to and handed over without being shown, so it stays a target.
+        assert d3d12.begin(mut d) is .Ok(_) && d3d12.picture(mut d,mut w,[0.0,0.0,0.0,1.0],0) == .Some(0) && d3d12.finish(mut d) is .Ok(_)
+        let handle = w.images[0].target
+        assert d3d12.begin(mut d) is .Ok(_) && d3d12.aim(mut d,[handle],0,8,8)
+        assert d3d12.abandon(mut d) && d3d12.begin(mut d) is .Ok(_)
+        // Something else turns the chain. The state alone would let it pass.
+        set(s.turn,1)
+        assert !d3d12.aim(mut d,[handle],0,8,8) && d3d12.abandon(mut d)
+        assert d3d12.drop_window(mut d,move w) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "an image of a window is read in its turn, before it is shown" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let w = got(d3d12.window(mut d,5,8,8,true))
+        let full = Vec.filled<u8>(256,9)
+        // What a guest does that fills, reads and then shows the same image.
+        assert d3d12.begin(mut d) is .Ok(_) && d3d12.fill_image(mut d,mut w.images[0],full.view_of()) is .Ok(_) && d3d12.finish(mut d) is .Ok(_)
+        assert got(d3d12.read_image(mut d,mut w.images[0])).len() == 256
+        assert d3d12.begin(mut d) is .Ok(_) && got(d3d12.show(mut d,mut w)) && get(s.after) == 0
+        // Now it has been shown. Reading it opens no frame and makes nothing.
+        let (makes,runs) = (get(s.makes),get(s.runs))
+        for i in [0u64,2] { assert misused(d3d12.read_image(mut d,mut w.images[i])) }
+        assert get(s.makes) == makes && get(s.runs) == runs && !d.recording
+        assert got(d3d12.read_image(mut d,mut w.images[1])).len() == 256
+        // A loss is still told as one.
+        set(s.removed,1)
+        assert d3d12.alive(mut d) is .Err(_) && d3d12.read_image(mut d,mut w.images[0]) is .Err(e) && e.code == 0x887A0005
+        assert d3d12.drop_window(mut d,move w) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a window whose list was emptied or altered shows and submits nothing" {
+    for hidden in [false,true] { for how in 0u64..6 {
+        let s = stand()
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{}))
+            let w = got(d3d12.window(mut d,5,8,8,true))
+            let m = got(d3d12.image(mut d,.{wide:8,tall:8}))
+            if hidden { assert d3d12.fit(mut d,mut w,0,0) is .Ok(_) && w.hidden }
+            let whole = w.images.clone()
+            assert d3d12.begin(mut d) is .Ok(_)
+            if how == 0 { w.images.clear() }
+            else if how == 1 { let _ = w.images.pop() ?? whole[0].clone() }
+            else if how == 2 { w.images.push(whole[0].clone()) }
+            else if how == 3 { w.images[2] = whole[1].clone() }
+            else if how == 4 { w.images[1] = m.clone() }
+            else { w.images[0] = whole[1].clone(); w.images[1] = whole[0].clone() }
+            assert d3d12.next(d,w) is .None && d3d12.picture(mut d,mut w,[0.0,0.0,0.0,1.0],0) is .None && !d3d12.reveal(mut d,mut w,mut m)
+            // The list does not move the turn: only the first image has it.
+            assert !d3d12.clear_color(mut d,mut whole[1].clone(),[0.0,0.0,0.0,1.0]) && get(s.barriers) == 0
+            assert misused(d3d12.show(mut d,mut w)) && d.recording && get(s.runs) == 0 && get(s.presents) == 0
+            // The same frame goes on once the list is as it was.
+            w.images = move whole
+            assert got(d3d12.show(mut d,mut w)) == !hidden && get(s.runs) == 1
+            assert d3d12.drop_window(mut d,move w) is .Ok(_) && d3d12.drop_image(mut d,move m) is .Ok(_)
+            assert got(d3d12.shut(move d)) == 0
+        }
+        assert clean(s)
+    } }
+}
+test "a window without images after a failed resize still lets the frame go" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let w = got(d3d12.window(mut d,5,64,48,true))
+        let old = w.clone()
+        set(s.breaks_at,get(s.makes)+2)
+        assert d3d12.fit(mut d,mut w,100,50) is .Err(_) && w.images.is_empty()
+        assert d3d12.begin(mut d) is .Ok(_) && misused(d3d12.show(mut d,mut old)) && d.recording
+        assert !got(d3d12.show(mut d,mut w)) && get(s.runs) == 1 && get(s.presents) == 0
+        assert got(d3d12.fit(mut d,mut w,100,50)) && d3d12.next(d,w) == .Some(0)
+        assert d3d12.drop_window(mut d,move w) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+
+// 11. Copies within one buffer
+
+test "a buffer is not copied into itself, and nothing changes its state" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let b = got(d3d12.buffer(mut d,64,.Default,false))
+        let c = got(d3d12.buffer(mut d,64,.Default,false))
+        let (one,two) = (b.clone(),b.clone())
+        assert d3d12.begin(mut d) is .Ok(_)
+        // Apart or not: the whole buffer has one state.
+        for (to,from,size) in [(0u64,0u64,64u64),(0,32,32),(32,0,16)] {
+            assert !d3d12.copy_buffer(mut d,mut b,to,mut one,from,size) && !d3d12.copy_buffer(mut d,mut one,to,mut b,from,size) && !d3d12.copy_buffer(mut d,mut one,to,mut two,from,size)
+        }
+        assert get(s.barriers) == 0 && d.waiting.is_empty()
+        assert d3d12.copy_buffer(mut d,mut c,0,mut one,0,64) && get(s.barriers) == 2 && d3d12.copy_buffer(mut d,mut b,0,mut c,0,64)
+        assert d3d12.finish(mut d) is .Ok(_)
+        for x in [move b,move c] { assert d3d12.drop_buffer(mut d,move x) is .Ok(_) }
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+
+// 12. A list that did not close
+
+test "a list that did not close is replaced, and goes when the device is done" {
+    for frames in 1u64..5 { for how in [0u64,1] {
+        let s = stand()
+        set(s.lazy,1)
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{frames:frames}))
+            // Frames on their way, all from the list that will fail.
+            for _ in 0..frames { assert d3d12.begin(mut d) is .Ok(_) && d3d12.submit(mut d) is .Ok(_) }
+            let old = d.list
+            assert d3d12.begin(mut d) is .Ok(_)
+            set(s.removed,4)
+            if how == 0 { assert d3d12.submit(mut d) is .Err(e) && e.code == TEMPORARY && e.call == "ID3D12GraphicsCommandList.Close" }
+            else { assert d3d12.abandon(mut d) }
+            set(s.removed,0)
+            assert !d.lost && !d.recording && d.list == 0 && get(s.runs) == frames && count(s,old) == 1
+            for n in 0..frames*2 {
+                assert d3d12.begin(mut d) is .Ok(_) && d.list != 0 && d.list != old && d3d12.lend(mut d,16,16) is .Ok(_)
+                assert d3d12.submit(mut d) is .Ok(_) && get(s.runs) == frames+n+1
+            }
+            assert count(s,old) == 0
+            assert got(d3d12.shut(move d)) == 0
+        }
+        assert clean(s)
+    } }
+}
+test "a new list that cannot be made is asked for again, and leaves nothing" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let before = live(s)
+        // Several in a row do not close, and one is not made in between.
+        for _ in 0u64..5 {
+            assert d3d12.begin(mut d) is .Ok(_)
+            set(s.removed,4)
+            assert d3d12.finish(mut d) is .Err(_)
+            set(s.removed,0)
+            set(s.breaks_at,get(s.makes)+1)
+            assert d3d12.begin(mut d) is .Err(e) && e.call == "CreateCommandList" && e.code == TEMPORARY && !d.recording && d.list == 0
+            assert !d3d12.abandon(mut d) && misused(d3d12.submit(mut d))
+            assert d3d12.begin(mut d) is .Ok(_) && d3d12.finish(mut d) is .Ok(_)
+        }
+        assert d3d12.idle(mut d) is .Ok(_) && live(s) == before && get(s.runs) == 5
+        // It closes without a list, too.
+        assert d3d12.begin(mut d) is .Ok(_)
+        set(s.removed,4)
+        assert d3d12.abandon(mut d) && d.list == 0
+        set(s.removed,0)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "a window outlives a frame that did not close" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let w = got(d3d12.window(mut d,5,8,8,true))
+        for frame in 0u64..6 {
+            assert d3d12.begin(mut d) is .Ok(_) && d3d12.picture(mut d,mut w,[0.0,0.0,0.0,1.0],0) == .Some(frame%3)
+            set(s.removed,4)
+            assert d3d12.show(mut d,mut w) is .Err(_) && get(s.presents) == frame && !d.recording
+            set(s.removed,0)
+            // It is still the turn of the same image, in the state from before.
+            assert d3d12.begin(mut d) is .Ok(_) && d3d12.picture(mut d,mut w,[0.0,0.0,0.0,1.0],0) == .Some(frame%3) && get(s.before) == 0 && get(s.after) == 4
+            assert got(d3d12.show(mut d,mut w))
+        }
+        assert d3d12.drop_window(mut d,move w) is .Ok(_)
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}
+test "the stand-in keeps a failed close as Windows does" {
+    let s = stand()
+    provide { Bench(s) } {
+        let out = [0u64;1]
+        assert d3d12.Direct.make_allocator(1,0,d3d12.id_allocator(),mut out) == 0
+        let allocator = out[0]
+        assert d3d12.Direct.make_list(1,0,allocator,d3d12.id_list(),mut out) == 0
+        let list = out[0]
+        set(s.removed,4)
+        assert d3d12.Direct.list_close(list) == TEMPORARY
+        set(s.removed,0)
+        for n in 1u64..3 { assert d3d12.Direct.list_reset(list,allocator) == TEMPORARY && get(s.unfit) == n }
+        d3d12.Direct.execute(1,[list])
+        assert get(s.unfit) == 3 && d3d12.Direct.allocator_reset(allocator) == 0 && get(s.early) == 1 && !orderly(s)
+    }
+}

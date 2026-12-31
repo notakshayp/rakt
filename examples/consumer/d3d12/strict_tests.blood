@@ -1,0 +1,182 @@
+namespace d3d12.tests
+
+// The end of a device that must not miss anything: `shut_strict` and `listen`.
+
+priv fn silent(h:d3d12.Heard) -> bool { match h { .Said {lines} => lines.is_empty(), _ => false } }
+priv fn absent(h:d3d12.Heard,want:u32) -> bool { match h { .Absent {code} => code == want, _ => false } }
+priv fn unread(h:d3d12.Heard,why:str,read:u64) -> bool { match h { .Unread {fault,lines} => fault.call.contains(why) && lines.len() == read, _ => false } }
+priv fn heard_of(h:d3d12.Heard,want:u64) -> bool { match h { .Said {lines} => { for l in lines { if l != "error 921: xxxxx" { return false } }; lines.len() == want }, _ => false } }
+
+test "a device that rests ends without a fault, and a missing debug layer is named" {
+    for (asked,kind) in [(false,0u64),(true,0),(true,1),(false,1)] {
+        let s = stand()
+        set(s.layer_kind,kind)
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{validate:asked}))
+            assert d.validated == (asked && kind == 1)
+            assert d3d12.begin(mut d) is .Ok(_)
+            // A frame that is open is given up, as in `shut`.
+            let e = d3d12.shut_strict(move d)
+            assert e.fault is .None && e.left == .Some(0)
+            assert if asked && kind == 1 { silent(e.heard) } else { absent(e.heard,if asked { 0x887A002D } else { 0 }) }
+        }
+        assert clean(s)
+    }
+}
+test "a device that goes with the very last signal is closed, and only the strict end tells" {
+    // 5: the signal says so. 6: all work is done, and only the reason tells.
+    for how in [5u64,6] {
+        let s = stand()
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{}))
+            assert d3d12.begin(mut d) is .Ok(_) && d3d12.finish(mut d) is .Ok(_) && !d.lost
+            set(s.removed,how)
+            // This is what others rely on, and it stays as it was.
+            assert got(d3d12.shut(move d)) == 0
+            set(s.removed,0)
+            let d = got(d3d12.open(.{}))
+            assert d3d12.begin(mut d) is .Ok(_) && d3d12.finish(mut d) is .Ok(_) && !d.lost
+            set(s.removed,how)
+            let e = d3d12.shut_strict(move d)
+            assert e.left == .Some(0) && e.fault is .Some(f) && f.code == 0x887A0005 && f.reason == 0x887A0006 && f.call == (if how == 5 { "ID3D12CommandQueue.Signal" } else { "GetDeviceRemovedReason" })
+        }
+        assert clean(s)
+    }
+}
+test "a device that was gone before its strict end is a fault and gives everything back" {
+    let s = stand()
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{}))
+        let _ = got(d3d12.buffer(mut d,64,.Default,false))
+        assert d3d12.begin(mut d) is .Ok(_)
+        set(s.removed,1)
+        // The open list tells when it does not close.
+        let e = d3d12.shut_strict(move d)
+        assert e.left == .Some(0) && e.fault is .Some(f) && f.code == 0x887A0005 && f.reason == 0x887A0006
+    }
+    // The buffer was never dropped.
+    assert live(s) == 1 && orderly(s)
+}
+test "a device that does not come to rest keeps all that it may still use" {
+    // The signal fails, the device hangs, and the open list does not close.
+    for how in 0u64..3 {
+        let s = stand()
+        set(s.lazy,1)
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{limit_ms:1}))
+            let b = got(d3d12.buffer(mut d,64,.Default,false))
+            assert d3d12.begin(mut d) is .Ok(_) && d3d12.submit(mut d) is .Ok(_)
+            assert got(d3d12.drop_buffer(mut d,move b))
+            if how == 0 { set(s.removed,2) } else if how == 1 { set(s.lazy,2) } else { assert d3d12.begin(mut d) is .Ok(_); set(s.removed,4) }
+            let before = live(s)
+            let e = d3d12.shut_strict(move d)
+            if how == 2 { assert e.fault is .None && e.left == .Some(0) && live(s) == 0 }
+            else { assert e.left is .None && live(s) == before && e.fault is .Some(f) && f.code == (if how == 0 { TEMPORARY } else { 0x887A0027 }) }
+        }
+        assert orderly(s)
+    }
+}
+test "the strict end hears what the last signal and the last release caused" {
+    let s = stand()
+    set(s.layer_kind,1)
+    set(s.lazy,1)
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{validate:true}))
+        let b = got(d3d12.buffer(mut d,64,.Default,false))
+        set(s.tells,b.resource)
+        assert d3d12.begin(mut d) is .Ok(_) && d3d12.submit(mut d) is .Ok(_)
+        assert got(d3d12.drop_buffer(mut d,move b))
+        assert silent(d3d12.listen(d))
+        set(s.chats,1)
+        let e = d3d12.shut_strict(move d)
+        assert e.fault is .None && e.left == .Some(0) && heard_of(e.heard,2)
+    }
+    assert clean(s)
+}
+test "the strict end hears what the going of its own objects caused" {
+    // They go after the last wait: the queue, the list and a heap of the device.
+    for which in 0u64..3 {
+        let s = stand()
+        set(s.layer_kind,1)
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{validate:true}))
+            set(s.tells,if which == 0 { d.queue } else if which == 1 { d.list } else { d.targets.heap })
+            let e = d3d12.shut_strict(move d)
+            assert e.fault is .None && e.left == .Some(0) && heard_of(e.heard,1)
+        }
+        assert clean(s)
+    }
+}
+test "the log is read whole or not at all" {
+    for (how,why,read) in [(1u64,"size of message 0",0u64),(2,"message 0 has 16 bytes",0),(3,"GetMessage: message 0",0),(4,"room for message 0",0),(5,"text elsewhere",0),(6,"text elsewhere",0),(7,"message 0 has 1048577 bytes",0),(8,"size of message 1",1)] {
+        let s = stand()
+        set(s.layer_kind,1)
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{validate:true}))
+            set(s.said,3)
+            let before = live(s)
+            assert heard_of(d3d12.listen(d),3) && heard_of(d3d12.listen(d),3)
+            set(s.mute,how)
+            assert unread(d3d12.listen(d),why,read) && live(s) == before
+            assert d3d12.doubt(d3d12.listen(d)) is .Some(w) && w.starts_with(d3d12.UNHEARD) && w.contains(why)
+            // A log that cannot be read is no reason to keep the device.
+            let e = d3d12.shut_strict(move d)
+            assert unread(e.heard,why,read) && e.fault is .None && e.left == .Some(0)
+        }
+        assert clean(s)
+    }
+}
+test "a full log and a layer without one are not silence" {
+    let s = stand()
+    set(s.layer_kind,1)
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{validate:true}))
+        set(s.said,1023)
+        assert heard_of(d3d12.listen(d),1023)
+        set(s.said,1024)
+        let e = d3d12.shut_strict(move d)
+        assert unread(e.heard,"is full",1024) && e.left == .Some(0)
+    }
+    assert clean(s)
+    let s = stand()
+    set(s.layer_kind,2)
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{validate:true}))
+        assert !d.validated && d3d12.notes(mut d).is_empty()
+        assert unread(d3d12.shut_strict(move d).heard,"ID3D12InfoQueue",0)
+    }
+    assert clean(s)
+}
+test "only a layer that is not installed or was not asked for leaves no doubt" {
+    for (asked,kind,why) in [(false,0u64,""),(false,3,""),(true,0,""),(true,3,"the debug layer was not heard: D3D12GetDebugInterface: 0x80004005 failed")] {
+        let s = stand()
+        set(s.layer_kind,kind)
+        provide { Bench(s) } {
+            let d = got(d3d12.open(.{validate:asked}))
+            assert !d.validated
+            let e = d3d12.shut_strict(move d)
+            assert (d3d12.doubt(e.heard) ?? "") == why && d3d12.said(e.heard).is_empty() && e.fault is .None && e.left == .Some(0)
+        }
+        assert clean(s)
+    }
+    // What was said is no doubt, and what was read before a doubt is not lost.
+    assert d3d12.doubt(.Said {lines:["a"]}) is .None && d3d12.said(.Said {lines:["a"]}).len() == 1
+    assert d3d12.said(.Unread {fault:.{call:"GetMessage",code:0x80004005},lines:["a","b"]}).len() == 2
+}
+test "the short notes leave out what they cannot read, and nothing else" {
+    let s = stand()
+    set(s.layer_kind,1)
+    provide { Bench(s) } {
+        let d = got(d3d12.open(.{validate:true}))
+        set(s.said,3)
+        let all = d3d12.notes(mut d)
+        assert all.len() == 3 && all[0] == "error 921: xxxxx"
+        set(s.mute,8)
+        assert d3d12.notes(mut d).len() == 2
+        set(s.mute,0)
+        set(s.said,70)
+        assert d3d12.notes(mut d).len() == 64
+        assert got(d3d12.shut(move d)) == 0
+    }
+    assert clean(s)
+}

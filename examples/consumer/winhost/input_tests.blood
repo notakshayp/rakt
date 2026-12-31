@@ -1,0 +1,425 @@
+namespace winhost
+
+priv fn fresh() -> State { State {wide:640,tall:360,dpi:96,focused:true,minimized:false} }
+priv fn msg(kind:u32,wp:u64,lp:i64) -> Raw { Raw {msg:kind,extra:0,wp:wp,lp:lp} }
+priv fn feed(mut s:State,list:[Raw]) -> Vec<Event> { let out:Vec<Event> = []; for m in list { take(mut s,m,mut out) }; out }
+priv fn stick_at(x:i16,y:i16,buttons:u16) -> PadState { PadState {packet:0,buttons:buttons,left_trigger:0,right_trigger:0,left_x:x,left_y:y,right_x:0,right_y:0} }
+priv fn at(x:i64,y:i64) -> i64 { ((y&65535)<<16)|(x&65535) }
+/// A box in plain memory, filled by the same rule as the real one.
+priv struct Shelf { head:Raw, rows:Vec<Raw> }
+priv fn shelf() -> Shelf { Shelf {head:msg(0,0,0),rows:[]} }
+priv fn put(mut b:Shelf,m:Raw) {
+    let last = if b.rows.is_empty() { m } else { b.rows[b.rows.len()-1] }
+    let (next,to) = admit(b.head,last,m)
+    b.head = next
+    if to > b.rows.len() { b.rows.push(m) } else if to > 0 { b.rows[to-1] = m }
+}
+/// Fill it to the last row with something that never merges.
+priv fn stuffed() -> Shelf { let b = shelf(); for i in 0..ROOM { put(mut b,msg(if i%2 == 0 { WM_KEYDOWN } else { WM_KEYUP },70,1)) }; b }
+priv fn empty_it(mut s:State,b:Shelf,now:Live) -> Vec<Event> {
+    let out = feed(mut s,b.rows.view_of())
+    if b.head.extra > 0 { recover(mut s,b.head.wp,now,mut out) }
+    out
+}
+priv fn same() -> Live { Live {wide:640,tall:360,dpi:96,focused:true,minimized:false} }
+priv fn count(v:Vec<Event>,e:Event) -> u64 { let n = 0u64; for x in v { if x == e { n += 1 } }; n }
+priv fn close_to(a:f32,b:f32) -> bool { a-b < 0.001 && b-a < 0.001 }
+
+test "text and raw motion keep their place between keys and a change of focus" {
+    let s = fresh()
+    let packet = [0u32;12]
+    packet[1] = 48
+    packet[9] = 0xFFFFFFF8
+    packet[10] = 23
+    let .Some(m) = mouse_motion(packet,48) else { assert false; return }
+    let out = feed(mut s,[msg(WM_KEYDOWN,8,1),msg(WM_CHAR,8,1),msg(WM_KEYUP,8,1),
+        msg(WM_CHAR,65,2),m,msg(WM_KILLFOCUS,0,0),m,msg(WM_CHAR,66,1)])
+    assert out == [.Key {code:8,down:true,again:false},.Text {unit:8,repeats:1},
+        .Key {code:8,down:false,again:false},.Text {unit:65,repeats:2},
+        .Relative {dx:-8,dy:23},.Focus {on:false}]
+    assert delta(0x80000000) == -2147483648 && delta(0x7FFFFFFF) == 2147483647
+    assert mouse_motion(packet,0xFFFFFFFF) is .None
+    packet[6] = 1
+    assert mouse_motion(packet,48) is .None
+    packet[6] = 0
+    packet[0] = 1
+    assert mouse_motion(packet,48) is .None
+}
+
+test "letters, arrows and C are keys of their own" {
+    let all:Vec<(u64,Keys)> = [(87,Keys {w:true}),(65,Keys {a:true}),(83,Keys {s:true}),(68,Keys {d:true}),(67,Keys {c:true}),(38,Keys {up:true}),(40,Keys {down:true}),(37,Keys {left:true}),(39,Keys {right:true}),(32,Keys {space:true}),(78,Keys {n:true}),(82,Keys {r:true}),(27,Keys {escape:true})]
+    for pair in all {
+        let (code,want) = pair
+        let s = fresh()
+        let _ = feed(mut s,[msg(WM_KEYDOWN,code,1)])
+        assert input_of(s).held == want && input_of(s).pressed == want
+        let _ = feed(mut s,[msg(WM_KEYUP,code,1)])
+        assert input_of(s).held == Keys {} && input_of(s).pressed == want
+    }
+}
+test "W with the right arrow goes ahead and looks right" {
+    let s = fresh()
+    let _ = feed(mut s,[msg(WM_KEYDOWN,87,1),msg(WM_KEYDOWN,39,1)])
+    let i = input_of(s)
+    assert i.held == Keys {w:true,right:true}
+    assert steer(i) == (0.0,1.0) && look(i) == (1.0,0.0)
+    // A game that only walks still takes both for a way to go.
+    let (x,y) = walk(i)
+    assert x > 0.7 && y > 0.7
+    // The other way round: D and the up arrow.
+    let j = Input {held:Keys {d:true,up:true}}
+    assert steer(j) == (1.0,0.0) && look(j) == (0.0,1.0)
+    // Speed and rudder are two controls. Neither takes from the other.
+    assert steer(Input {held:Keys {w:true,d:true}}) == (1.0,1.0)
+}
+test "sticks do not cross over" {
+    let p = Pads {}
+    let raw = stick_at(0,32767,0)
+    raw.right_x = -32768
+    read(mut p,raw,true,false)
+    let i = Input {pad:p.now}
+    let (x,y) = steer(i)
+    let (a,b) = look(i)
+    assert x == 0.0 && close_to(y,1.0) && close_to(a,-1.0) && b == 0.0
+    // The right one has a wider dead middle.
+    raw = stick_at(8300,0,0)
+    raw.right_y = 8300
+    read(mut p,raw,true,false)
+    assert p.now.left_x > 0.0 && p.now.right_y == 0.0
+    // Keys and a stick together stay within one.
+    assert steer(Input {held:Keys {d:true},pad:Pad {on:true,left_x:1.0}}) == (1.0,0.0)
+    assert look(Input {held:Keys {down:true},pad:Pad {on:true,right_y:-1.0}}) == (0.0,-1.0)
+}
+test "a tap within one frame counts once" {
+    let s = fresh()
+    let e = feed(mut s,[msg(WM_KEYDOWN,32,1),msg(WM_KEYUP,32,1)])
+    assert e == [.Key {code:32,down:true,again:false},.Key {code:32,down:false,again:false}]
+    assert input_of(s).pressed.space && !input_of(s).held.space
+    turn(mut s)
+    assert !input_of(s).pressed.space
+}
+test "a key that repeats is pressed once" {
+    let s = fresh()
+    let _ = feed(mut s,[msg(WM_KEYDOWN,82,1)])
+    turn(mut s)
+    let e = feed(mut s,[msg(WM_KEYDOWN,82,1073741825)])
+    assert e == [.Key {code:82,down:true,again:true}]
+    assert input_of(s).held.r && !input_of(s).pressed.r
+    // Held since before the window had the focus: down, but not pressed anew.
+    let t = fresh()
+    let _ = feed(mut t,[msg(WM_KEYDOWN,82,1073741825)])
+    assert input_of(t).held.r && !input_of(t).pressed.r
+}
+test "a loss of focus lets go of keys and buttons" {
+    let s = fresh()
+    let _ = feed(mut s,[msg(WM_KEYDOWN,87,1),msg(0x201,1,0x00140032)])
+    let e = feed(mut s,[msg(WM_KILLFOCUS,0,0)])
+    assert e == [.Key {code:87,down:false,again:false},.Button {which:1,down:false,x:50,y:20},.Focus {on:false}]
+    let i = input_of(s)
+    assert i.held == Keys {} && i.pressed == Keys {} && i.mouse_held == Buttons {} && i.mouse_pressed == Buttons {}
+    assert !view_of(s).focused
+    // The late release says nothing more.
+    assert feed(mut s,[msg(WM_KEYUP,87,1),msg(0x202,0,0)]).len() == 0
+}
+test "dragging the frame lets go as well" {
+    let s = fresh()
+    let e = feed(mut s,[msg(WM_KEYDOWN,68,1),msg(WM_ENTERSIZEMOVE,0,0),msg(WM_EXITSIZEMOVE,0,0)])
+    assert e == [.Key {code:68,down:true,again:false},.Key {code:68,down:false,again:false},.Held {on:true},.Held {on:false}]
+    assert input_of(s).held == Keys {}
+}
+test "a minimized window keeps its size and draws nothing" {
+    let s = fresh()
+    let e = feed(mut s,[msg(WM_KEYDOWN,87,1),msg(WM_SIZE,1,0)])
+    assert e == [.Key {code:87,down:true,again:false},.Key {code:87,down:false,again:false},.Minimized {on:true}]
+    assert view_of(s) == View {wide:640,tall:360,dpi:96,focused:true,minimized:true,drawable:false}
+    assert feed(mut s,[msg(WM_SIZE,0,0x01680280)]) == [.Minimized {on:false}]
+    assert view_of(s).drawable
+    assert feed(mut s,[msg(WM_SIZE,2,0x04380780)]) == [.Size {wide:1920,tall:1080}]
+    // Squeezed until no pixel is left inside.
+    assert feed(mut s,[msg(WM_SIZE,0,0x00000088)]).len() == 0
+    assert view_of(s).wide == 1920 && view_of(s).tall == 1080 && !view_of(s).drawable
+}
+test "the mouse can be left of and above the window" {
+    let s = fresh()
+    let e = feed(mut s,[msg(WM_MOUSEMOVE,0,0xFFF6FFFB),msg(0x204,2,0x00030004),msg(0x20B,0x00020040,0x00030004),msg(WM_MOUSEWHEEL,0xFF880000,0)])
+    assert e == [.Move {x:-5,y:-10},.Button {which:3,down:true,x:4,y:3},.Button {which:5,down:true,x:4,y:3},.Wheel {by:-120}]
+    assert input_of(s).mouse_held == Buttons {right:true}
+    let lost = feed(mut s,[msg(WM_CAPTURECHANGED,0,0)])
+    assert lost.len() == 2 && input_of(s).mouse_held == Buttons {}
+}
+test "nothing gets through without the player's attention" {
+    let acts = [msg(WM_KEYDOWN,87,1),msg(WM_SYSKEYDOWN,18,1),msg(0x201,1,at(5,6)),msg(0x20B,0x00010020,at(5,6)),msg(WM_MOUSEMOVE,1,at(90,80)),msg(WM_MOUSEWHEEL,0x00780000,0)]
+    for how in 0u64..5 {
+        let s = fresh()
+        let _ = feed(mut s,[if how == 0 { msg(WM_KILLFOCUS,0,0) } else if how == 1 { msg(WM_SIZE,1,0) } else if how == 2 { msg(WM_CLOSE,0,0) } else if how == 3 { msg(WM_ENTERSIZEMOVE,0,0) } else { msg(WM_ENTERMENULOOP,0,0) }])
+        assert !active(s)
+        assert feed(mut s,acts).len() == 0
+        let i = input_of(s)
+        assert i.held == Keys {} && i.pressed == Keys {} && i.mouse_held == Buttons {} && i.mouse_pressed == Buttons {} && i.drag_x == 0 && i.drag_y == 0
+        // The place is known all the same.
+        assert i.mouse_x == 90 && i.mouse_y == 80
+    }
+}
+test "keys come back with the focus, but are not pressed anew" {
+    let s = fresh()
+    let _ = feed(mut s,[msg(WM_KEYDOWN,87,1),msg(WM_KILLFOCUS,0,0),msg(WM_KEYDOWN,78,1)])
+    turn(mut s)
+    let e = feed(mut s,[msg(WM_SETFOCUS,0,0),msg(WM_KEYDOWN,78,1073741825)])
+    assert e == [.Focus {on:true},.Key {code:78,down:true,again:true}]
+    assert input_of(s).held == Keys {n:true} && input_of(s).pressed == Keys {}
+    // A real one right after the focus counts.
+    let _ = feed(mut s,[msg(WM_KEYDOWN,82,1)])
+    assert input_of(s).pressed == Keys {r:true}
+}
+test "an Alt chord after refocus and reset with zero client height do not reach play" {
+    let s = fresh()
+    let _ = feed(mut s,[msg(WM_KILLFOCUS,0,0),msg(WM_SETFOCUS,0,0)])
+    let alt = feed(mut s,[msg(WM_SYSKEYDOWN,78,0x20000001),msg(WM_SYSKEYDOWN,82,0x20000001)])
+    assert alt.is_empty() && input_of(s).pressed == Keys {}
+    let e = feed(mut s,[msg(WM_KEYDOWN,87,1),msg(WM_SIZE,0,at(200,0)),msg(WM_KEYDOWN,82,1)])
+    assert e.contains(.Key {code:87,down:false,again:false}) && !view_of(s).drawable
+    assert !e.contains(.Key {code:82,down:true,again:false}) && input_of(s).held == Keys {}
+}
+
+test "a dropped button release prevents a later mouse move from extending the drag" {
+    let b = shelf()
+    for i in 0u64..ROOM-2 { put(mut b,msg(if i%2 == 0 { WM_KEYDOWN } else { WM_KEYUP },70,1)) }
+    put(mut b,msg(0x201,1,at(0,0)))
+    put(mut b,msg(WM_MOUSEMOVE,1,at(10,0)))
+    put(mut b,msg(0x202,0,at(10,0)))
+    put(mut b,msg(WM_KILLFOCUS,0,0))
+    put(mut b,msg(WM_MOUSEMOVE,0,at(500,0)))
+    let s = fresh()
+    let got = empty_it(mut s,b,Live {wide:640,tall:360,dpi:96,focused:false,minimized:false})
+    assert got.contains(.Move {x:10,y:0}) && !got.contains(.Move {x:500,y:0})
+}
+
+test "a drag within one frame is not lost" {
+    let s = fresh()
+    let e = feed(mut s,[msg(WM_MOUSEMOVE,0,at(10,10)),msg(0x201,1,at(100,100)),msg(WM_MOUSEMOVE,1,at(130,95)),msg(0x202,0,at(140,90))])
+    assert e == [.Move {x:10,y:10},.Button {which:1,down:true,x:100,y:100},.Move {x:130,y:95},.Button {which:1,down:false,x:140,y:90}]
+    let i = input_of(s)
+    // Neither the way to the button nor what follows it.
+    assert i.drag_x == 40 && i.drag_y == -10 && !i.mouse_held.left && i.mouse_pressed.left
+    let _ = feed(mut s,[msg(WM_MOUSEMOVE,0,at(500,500))])
+    assert input_of(s).drag_x == 40
+    turn(mut s)
+    assert input_of(s).drag_x == 0 && input_of(s).drag_y == 0
+}
+test "a drag goes on over frames and ends with the focus" {
+    let s = fresh()
+    let _ = feed(mut s,[msg(0x201,1,at(5,5)),msg(WM_MOUSEMOVE,1,at(-15,5))])
+    assert input_of(s).drag_x == -20
+    turn(mut s)
+    let _ = feed(mut s,[msg(WM_MOUSEMOVE,1,at(-25,7))])
+    assert input_of(s).drag_x == -10 && input_of(s).drag_y == 2
+    let _ = feed(mut s,[msg(WM_KILLFOCUS,0,0),msg(WM_MOUSEMOVE,1,at(300,300)),msg(WM_SETFOCUS,0,0),msg(WM_MOUSEMOVE,1,at(310,300))])
+    assert input_of(s).drag_x == 0 && !input_of(s).mouse_held.left
+    // Another button is no drag.
+    let _ = feed(mut s,[msg(0x204,2,at(0,0)),msg(WM_MOUSEMOVE,2,at(50,50))])
+    assert input_of(s).drag_x == 0 && input_of(s).mouse_held.right
+}
+test "a loop within a loop is one hold" {
+    let s = fresh()
+    let e = feed(mut s,[msg(WM_ENTERMENULOOP,0,0),msg(WM_ENTERSIZEMOVE,0,0),msg(WM_EXITMENULOOP,0,0)])
+    assert e == [.Held {on:true}] && !active(s)
+    assert feed(mut s,[msg(WM_EXITSIZEMOVE,0,0),msg(WM_EXITSIZEMOVE,0,0)]) == [.Held {on:false}]
+    assert active(s) && s.quiet
+    // The end went missing. `drain` closes it, or the game would stay deaf.
+    let out = feed(mut s,[msg(WM_ENTERSIZEMOVE,0,0)])
+    resume(mut s,mut out)
+    resume(mut s,mut out)
+    assert out == [.Held {on:true},.Held {on:false}] && active(s)
+}
+test "a full box keeps the close" {
+    for m in [msg(WM_CLOSE,0,0),msg(WM_QUIT,0,0),msg(WM_ENDSESSION,1,0)] {
+        let b = stuffed()
+        put(mut b,m)
+        for _ in 0u64..5000 { put(mut b,msg(WM_KEYDOWN,87,1)) }
+        assert b.rows.len() == ROOM && b.head.msg.to_u64() == ROOM && b.head.extra == 5001
+        let s = fresh()
+        let e = empty_it(mut s,b,same())
+        assert s.closing && !s.gone && count(e,.Close) == 1 && input_of(s).held == Keys {}
+    }
+    // A session that stays does not close it.
+    let b = stuffed()
+    put(mut b,msg(WM_ENDSESSION,0,0))
+    let s = fresh()
+    let _ = empty_it(mut s,b,same())
+    assert !s.closing
+}
+test "a full box keeps the end of the window" {
+    let b = stuffed()
+    put(mut b,msg(WM_NCDESTROY,0,0))
+    let s = fresh()
+    // Whatever a stale handle answers does not count any more.
+    let e = empty_it(mut s,b,Live {wide:9,tall:9,dpi:300,focused:true,minimized:false})
+    assert s.gone && s.closing && count(e,.Close) == 1 && !view_of(s).drawable
+    assert view_of(s).wide == 640 && view_of(s).dpi == 96 && !view_of(s).focused
+}
+test "a full box keeps changes of focus" {
+    let b = stuffed()
+    put(mut b,msg(WM_KILLFOCUS,0,0))
+    let s = fresh()
+    let e = empty_it(mut s,b,Live {wide:640,tall:360,dpi:96,focused:false,minimized:false})
+    assert !s.focused && count(e,.Focus {on:false}) == 1 && count(e,.Focus {on:true}) == 0
+    // Gone and back again: both are told.
+    put(mut b,msg(WM_SETFOCUS,0,0))
+    let s = fresh()
+    let e = empty_it(mut s,b,same())
+    assert s.focused && count(e,.Focus {on:false}) == 1 && count(e,.Focus {on:true}) == 1 && e[e.len()-1] == .Focus {on:true}
+    // Come and gone again, in a window that had none.
+    let s = fresh()
+    s.focused = false
+    let e = empty_it(mut s,b,Live {wide:640,tall:360,dpi:96,focused:false,minimized:false})
+    assert !s.focused && e[e.len()-2] == .Focus {on:true} && e[e.len()-1] == .Focus {on:false}
+}
+test "a full box asks for size, scale, minimized and focus" {
+    let b = stuffed()
+    put(mut b,msg(WM_SIZE,0,at(1,1)))
+    put(mut b,msg(WM_ENTERSIZEMOVE,0,0))
+    let s = fresh()
+    s.focused = false
+    let e = empty_it(mut s,b,Live {wide:1000,tall:700,dpi:144,focused:true,minimized:false})
+    assert view_of(s) == View {wide:1000,tall:700,dpi:144,focused:true,minimized:false,drawable:true}
+    assert e.contains(.Size {wide:1000,tall:700}) && e.contains(.Scale {dpi:144}) && e.contains(.Focus {on:true})
+    assert count(e,.Held {on:true}) == 1 && count(e,.Held {on:false}) == 1 && active(s) && s.quiet
+    let s = fresh()
+    let e = empty_it(mut s,b,Live {wide:0,tall:0,dpi:96,focused:false,minimized:true})
+    assert view_of(s).minimized && view_of(s).wide == 640 && !view_of(s).drawable && e.contains(.Minimized {on:true})
+    let e:Vec<Event> = []
+    recover(mut s,0,same(),mut e)
+    assert view_of(s).drawable && e.contains(.Minimized {on:false}) && view_of(s).focused
+}
+test "moves and sizes in a row take one row" {
+    let b = shelf()
+    for i in 0i64..3000 { put(mut b,msg(WM_MOUSEMOVE,0,at(i%600,1))) }
+    for i in 0i64..3000 { put(mut b,msg(WM_SIZE,0,at(600,i%500+1))) }
+    put(mut b,msg(WM_SIZE,1,0))
+    assert b.rows.len() == 3 && b.head.extra == 0 && b.rows[1].lp == at(600,500)
+    // A button between two moves keeps both, or a drag would lose its start.
+    let b = shelf()
+    for m in [msg(WM_MOUSEMOVE,0,at(1,1)),msg(0x201,1,at(1,1)),msg(WM_MOUSEMOVE,1,at(9,9)),msg(0x202,0,at(9,9)),msg(WM_MOUSEMOVE,0,at(20,20))] { put(mut b,m) }
+    let s = fresh()
+    let _ = empty_it(mut s,b,same())
+    assert b.rows.len() == 5 && input_of(s).drag_x == 8
+}
+test "closing waits for the game" {
+    let s = fresh()
+    assert feed(mut s,[msg(WM_CLOSE,0,0)]) == [.Close]
+    assert s.closing && !s.gone && view_of(s).drawable
+    // Asked twice, said once.
+    assert feed(mut s,[msg(WM_CLOSE,0,0),msg(WM_QUIT,0,0)]).len() == 0
+    // The session may stay after all.
+    let t = fresh()
+    assert feed(mut t,[msg(WM_ENDSESSION,0,0)]).len() == 0 && !t.closing
+    assert feed(mut t,[msg(WM_NCDESTROY,0,0)]) == [.Close]
+    assert t.gone && !view_of(t).drawable
+}
+test "another screen changes the scale once" {
+    let s = fresh()
+    assert feed(mut s,[msg(WM_DPICHANGED,0x00900090,0),msg(WM_DPICHANGED,0x00900090,0)]) == [.Scale {dpi:144}]
+    assert view_of(s).dpi == 144
+}
+test "only the messages that matter are noted" {
+    for m in [WM_SIZE,WM_KILLFOCUS,WM_KEYDOWN,WM_SYSKEYUP,WM_CHAR,WM_MOUSEMOVE,0x201,0x202,0x204,0x205,0x207,0x208,WM_MOUSEWHEEL,0x20B,0x20C,WM_DPICHANGED,WM_NCDESTROY] { assert wanted(m) }
+    // Paint, erase, double clicks and the wheel that tilts.
+    for m in [0xFu32,0x14,0x203,0x206,0x209,0x20E,WM_SYSCOMMAND,0] { assert !wanted(m) }
+}
+test "a stick rests in the middle and ends at one" {
+    let (a,b) = stick(5000,-5000,7849.0)
+    assert a == 0.0 && b == 0.0
+    let (c,d) = stick(32767,0,7849.0)
+    assert close_to(c,1.0) && d == 0.0
+    let (e,f) = stick(-32768,-32768,7849.0)
+    assert close_to(e*e+f*f,1.0) && e < 0.0 && f < 0.0
+    // It starts softly behind the edge of the dead middle.
+    let (g,_) = stick(7900,0,7849.0)
+    assert g > 0.0 && g < 0.01
+    assert trigger(30) == 0.0 && close_to(trigger(255),1.0)
+}
+test "a controller presses once and rests in the background" {
+    let p = Pads {}
+    let out:Vec<Event> = []
+    plug(mut p,2,stick_at(0,0,4096),true,mut out)
+    assert out == [.Pad {slot:2,on:true}] && p.now.held == PAD_A && p.now.pressed == 0
+    read(mut p,stick_at(0,0,0),true,false)
+    read(mut p,stick_at(32767,0,4096),true,false)
+    assert p.now.pressed == PAD_A && p.now.left_x > 0.9
+    read(mut p,stick_at(32767,0,4096),false,false)
+    assert p.now.on && p.now.held == 0 && p.now.left_x == 0.0
+    // Down all the time: back in the foreground it is held, not pressed.
+    read(mut p,stick_at(32767,0,4096),true,false)
+    assert p.now.held == PAD_A && p.now.pressed == 0
+    // B went down in the background and stays down: held, not pressed.
+    read(mut p,stick_at(0,0,0),false,false)
+    read(mut p,stick_at(0,0,8192),false,false)
+    assert p.before == PAD_B && p.now.held == 0
+    read(mut p,stick_at(0,0,8192),true,false)
+    assert p.now.held == PAD_B && p.now.pressed == 0
+    // X went down while a loop of Windows kept us and nobody asked.
+    read(mut p,stick_at(0,0,24576),true,true)
+    assert p.now.held == PAD_B|PAD_X && p.now.pressed == 0
+    // Let go and press again: that is a new one.
+    read(mut p,stick_at(0,0,0),true,false)
+    read(mut p,stick_at(0,0,16384),true,false)
+    assert p.now.pressed == PAD_X
+    out.clear()
+    unplug(mut p,1000,mut out)
+    assert out == [.Pad {slot:2,on:false}] && !p.now.on && p.now.left_x == 0.0 && p.turn == 2 && p.next == 1250
+}
+test "a controller that comes back starts over" {
+    let p = Pads {}
+    let out:Vec<Event> = []
+    plug(mut p,1,stick_at(0,0,0),true,mut out)
+    read(mut p,stick_at(0,0,4096),true,false)
+    assert p.now.pressed == PAD_A
+    unplug(mut p,10,mut out)
+    assert Input {pad:p.now}.pad.held == 0 && p.before == 0
+    // In another slot, with A still down and the right stick pushed up.
+    let raw = stick_at(0,0,4096)
+    raw.right_y = 32767
+    plug(mut p,3,raw,true,mut out)
+    assert p.now.slot == 3 && p.now.held == PAD_A && p.now.pressed == 0 && close_to(p.now.right_y,1.0)
+    read(mut p,stick_at(0,0,0),true,false)
+    read(mut p,stick_at(0,0,4096),true,false)
+    assert p.now.pressed == PAD_A && p.now.right_y == 0.0
+    assert out == [.Pad {slot:1,on:true},.Pad {slot:1,on:false},.Pad {slot:3,on:true}]
+    // Back while the window is in the background: known, silent, and not pressed later.
+    unplug(mut p,20,mut out)
+    plug(mut p,0,raw,false,mut out)
+    assert p.now.on && p.now.held == 0 && p.now.right_y == 0.0
+    read(mut p,raw,true,false)
+    assert p.now.held == PAD_A && p.now.pressed == 0 && close_to(p.now.right_y,1.0)
+}
+test "every change of attention makes the next look at a controller quiet" {
+    for m in [msg(WM_KILLFOCUS,0,0),msg(WM_SIZE,1,0),msg(WM_ENTERSIZEMOVE,0,0),msg(WM_ENTERMENULOOP,0,0),msg(WM_CLOSE,0,0)] {
+        let s = fresh()
+        let _ = feed(mut s,[m])
+        assert s.quiet
+        turn(mut s)
+        assert !s.quiet
+    }
+    let s = fresh()
+    let _ = feed(mut s,[msg(WM_KILLFOCUS,0,0),msg(WM_SIZE,1,0)])
+    turn(mut s)
+    let _ = feed(mut s,[msg(WM_SETFOCUS,0,0)])
+    assert s.quiet
+    turn(mut s)
+    let _ = feed(mut s,[msg(WM_SIZE,0,at(640,360))])
+    assert s.quiet && active(s)
+}
+test "walking is never faster than one" {
+    let i = Input {held:Keys {w:true,right:true},pad:Pad {on:true,left_x:1.0,left_y:0.5}}
+    let (x,y) = walk(i)
+    assert close_to(x*x+y*y,1.0) && x > y && y > 0.0
+    let (a,b) = walk(Input {held:Keys {a:true,right:true,down:true}})
+    assert a == 0.0 && b == -1.0
+    let (c,d) = walk(Input {pad:Pad {on:true,held:PAD_LEFT|PAD_UP}})
+    assert c < -0.7 && d > 0.7
+}
+test "records have the layout of the SDK" {
+    assert std.mem.size_of<Class>() == 80 && std.mem.size_of<Msg>() == 48 && std.mem.size_of<PadState>() == 16
+    assert std.mem.size_of<Raw>() == RAW && std.mem.size_of<Rect>() == 16 && std.mem.size_of<Rect>() == RECT
+    assert wide_text("A\0ü") == [65,252,0]
+}

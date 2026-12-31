@@ -1,0 +1,54 @@
+namespace dxcook
+
+priv const USAGE:str = "usage: dxcook SOURCE ENTRY PROFILE OUTPUT"
+priv fn refuse(why:str,code:u8) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("dxcook: $why"); code }
+
+/// The existence check in main is only a courtesy. A competing cook can
+/// finish while this one compiles. Publish the complete file by making a
+/// second link to it, which fails if the name is taken. Fail closed on
+/// volumes without hard links. Only remove our own staging name.
+priv fn publish(path:str,bytes:[u8]) -> bool needs { std.sys.Fs } {
+    let stage = std.sys.AtomicFile.create(path,384) ?? return false
+    std.sys.AtomicFile.write_all(stage,bytes) ?? { std.sys.AtomicFile.abort(move stage); return false }
+    let (tmp,fd) = std.sys.AtomicFile.into_parts(move stage)
+    let closed:Option<()> = try std.sys.Fs.close(move fd)
+    let linked = if closed is .Some(_) {
+        let made:Option<()> = try std.sys.Fs.link_os(tmp,std.path.OsPath.from_str(path))
+        made is .Some(_)
+    } else { false }
+    std.sys.Fs.remove_os(tmp) ?? return false
+    linked
+}
+
+test "when two cooks choose one output only the first may publish" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/shaders") ?? { assert false; return }
+        let path = "/shaders/shared.dxbc"
+        assert !(std.sys.Fs.exists(path) ?? true)
+        assert publish(path,[1u8,2,3])
+        assert !publish(path,[4u8,5,6,7])
+        assert (std.sys.Fs.read(path) ?? []) == [1u8,2,3]
+        let names = std.sys.Fs.list("/shaders") ?? []
+        assert names.len() == 1 && names[0].name == "shared.dxbc"
+    }
+}
+
+/// 0 when OUTPUT was written, 1 when the shader was refused, 2 when the
+/// arguments are wrong, 3 when a file could not be read or written. OUTPUT appears
+/// whole. Existing files are refused. Reporting can fail after the write.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 4 { return refuse(USAGE,2) }
+    if !profiles().contains(args[2]) { return refuse("profile \"${args[2]}\" is not one of ${std.text.join(profiles(),", ")}",2) }
+    if !args[3].ends_with(".dxbc") || (std.sys.Fs.exists(args[3]) ?? true) {
+        return refuse("OUTPUT must be a new .dxbc file",2)
+    }
+    let file = std.sys.Fs.read_regular_bounded(args[0],MOST_SOURCE) ?? return refuse("cannot read \"${args[0]}\" as a file of at most $MOST_SOURCE bytes",3)
+    let source = file.to_str() ?? return refuse("\"${args[0]}\" is not UTF-8",3)
+    let made = provide { std.Unsafe } { provide { Real } { cook(args[0],source,args[1],args[2]) } }
+    let Cooked {code,warnings} = match move made { .Ok(c) => c, .Err(e) => { std.sys.Stdio.eprintln(e); return 1 } }
+    if !warnings.is_empty() { std.sys.Stdio.eprintln(warnings) }
+    if !publish(args[3],code.view_of()) { return refuse("cannot publish \"${args[3]}\" (new name and hard links required)",3) }
+    std.sys.Stdio.write_out("{\"ok\":true,\"output\":${std.json.encode(args[3])},\"entry\":${std.json.encode(args[1])},\"profile\":${std.json.encode(args[2])},\"bytes\":${code.len()},\"warnings\":${std.json.encode(warnings)}}\n") ?? return 3
+    0
+}

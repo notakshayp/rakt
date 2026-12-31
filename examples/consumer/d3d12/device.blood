@@ -1,0 +1,469 @@
+namespace d3d12
+
+/// A failed call: its name, its HRESULT, and for a lost device the reason that
+/// Windows gives.
+pub struct Fault { pub call:str, pub code:u32, pub reason:u32 = 0 }
+const REMOVED:u32 = 0x887A0005
+const NOT_FOUND:u32 = 0x887A0002
+const TIMEOUT:u32 = 0x887A0027
+const MISUSED:u32 = 0x80070057
+/// What a fence says once its device is gone, whatever was done before.
+const NEVER:u64 = 18446744073709551615
+
+/// Whether an HRESULT says that the device is gone: removed, hung, reset or
+/// failed inside the driver.
+pub fn loses(code:u32) -> bool { code == REMOVED || code == 0x887A0006 || code == 0x887A0007 || code == 0x887A0020 }
+/// What an HRESULT means, in words.
+pub fn meaning(code:u32) -> str {
+    match code {
+        0x887A0001 => "invalid call", 0x887A0002 => "not found", 0x887A0004 => "not supported",
+        0x887A0005 => "device removed", 0x887A0006 => "device hung", 0x887A0007 => "device reset", 0x887A0020 => "driver failed inside",
+        0x887A0022 => "not available now", 0x887A0027 => "time is over", 0x887A002D => "debug layer is not installed",
+        0x80070057 => "wrong argument", 0x8007000E => "out of memory", 0x80070005 => "access denied", 0x80004001 => "not implemented", 0x80004002 => "no such interface", 0x80004005 => "failed",
+        _ => "unknown"
+    }
+}
+pub fn hex(v:u32) -> str { let s = "0x"; for i in 0u32..8 { let n = (v>>(28-i*4))&15; let digit = "0123456789ABCDEF"; s.push(digit[n.to_u64()..n.to_u64()+1]) }; s }
+pub fn explain(f:Fault) -> str { let more = if f.reason == 0 { "" } else { ", reason ${hex(f.reason)} ${meaning(f.reason)}" }; "${f.call}: ${hex(f.code)} ${meaning(f.code)}$more" }
+
+/// A graphics card as DXGI lists it. `index` is what `open` takes. `level` is
+/// the highest feature level, 0xC200 for 12_2, or 0 without Direct3D 12.
+pub struct Adapter { pub index:u32, pub name:str, pub vendor:u32, pub device:u32, pub revision:u32, pub luid:u64, pub dedicated:u64, pub shared:u64, pub software:bool, pub driver:str, pub level:u32 }
+
+/// What to open. Without an index the hardware with the most memory of its own
+/// is taken. `limit_ms` bounds every wait for the device.
+@derive(Copy) pub struct Wish { pub index:Option<u32> = .None, pub validate:bool = false, pub frames:u64 = 2, pub limit_ms:u32 = 5000 }
+
+/// One of the frames that may be on their way at once. Its memory is used
+/// again only after the device is done with it.
+priv struct Frame { allocator:u64, ticket:u64 = 0, block:u64 = 0, at:u64 = 0, address:u64 = 0, size:u64 = 0, used:u64 = 0, stamped:bool = false }
+/// Which `open` something comes from. Devices on one card share their handle, so
+/// it is the queue that tells them apart. A queue may lie where an older one
+/// was, so the time of opening counts as well.
+@derive(Copy,Eq) priv struct Owner { queue:u64 = 0, born:u64 = 0 }
+/// What every handle carries: its owner, its place in the list of what the owner
+/// has made, and a number that is not given twice. A copy of a handle that was
+/// dropped, or one of another device, is told by it.
+@derive(Copy,Eq) priv struct Tag { owner:Owner = Owner {}, place:u64 = 0, id:u64 = 0 }
+/// What the device keeps about one thing it has made. States are here and not in
+/// the handle, so that a frame that never runs can take its changes back:
+/// `was` is the state from before the recording `era`. A buffer on the card
+/// `decays` to `COMMON` with each submission. An image of a window has the number
+/// of that `window`, its place there and the swap `chain` that says whose turn it is.
+@derive(Copy) priv struct Known { id:u64 = 0, object:u64 = 0, state:u32 = 0, was:u32 = 0, era:u64 = 0, decays:bool = false, format:u32 = 0, target:u64 = 0, depth:u64 = 0, wide:u64 = 0, tall:u64 = 0, window:u64 = 0, chain:u64 = 0, nth:u64 = 0, slot:u32 = 0 }
+/// Something given up while the device may still use it.
+priv struct Gone { ticket:u64, object:u64, shelf:u32 = 0, slot:u32 = 0 }
+/// Places for views of one kind.
+priv struct Shelf { heap:u64 = 0, first:u64 = 0, seen:u64 = 0, step:u64 = 0, room:u32 = 0, next:u32 = 0, free:Vec<u32> = [] }
+
+/// An open device with one queue for drawing, computing and copying.
+/// A `ticket` counts what was handed to it. `lost` means that nothing will work
+/// until everything is dropped and the device is opened again. Other packages
+/// read the fields, only this one writes them. The compiler refuses to copy a
+/// device and to forget one: `shut` is its only end.
+pub linear struct Device {
+    /// `list` is 0 after one that did not close, until `begin` makes another.
+    priv handle:u64 = 0, priv queue:u64 = 0, priv list:u64 = 0,
+    priv adapter:Adapter,
+    /// The highest shader model, 0x66 for 6.6.
+    priv model:u32 = 0,
+    /// Whether the debug layer watches. It is an optional part of Windows.
+    priv validated:bool = false,
+    /// What Windows answered when it was asked for the debug layer, 0 when it gave
+    /// it or was never asked. `deaf` is what it answered when a layer that watches
+    /// has no log to read.
+    priv unwatched:u32 = 0, priv deaf:u32 = 0,
+    priv lost:bool = false, priv reason:u32 = 0,
+    priv ticket:u64 = 0, priv recording:bool = false,
+    /// How long the device took for the last frame that was waited for.
+    priv took_ns:u64 = 0,
+    /// The last ticket that the queue has promised to report. It stays behind
+    /// `ticket` when `Signal` failed after the work was handed over.
+    priv signaled:u64 = 0,
+    /// Counts recordings. A frame that was given up has a number, but no ticket.
+    priv serial:u64 = 0,
+    priv owner:Owner = Owner {}, priv made:u64 = 0, priv known:Vec<Known> = [], priv spare:Vec<u64> = [],
+    /// What `aim` has set in this frame.
+    priv aimed:Vec<Tag> = [], priv aimed_depth:Tag = Tag {},
+    priv factory:u64 = 0, priv card:u64 = 0, priv fence:u64 = 0, priv event:u64 = 0, priv notes:u64 = 0, priv queries:u64 = 0, priv stamps:u64 = 0, priv stamps_at:u64 = 0, priv tick_ns:f64 = 0.0,
+    priv limit_ms:u32, priv turn:u64 = 0, priv frames:Vec<Frame> = [], priv gone:Vec<Gone> = [], priv waiting:Vec<Barrier> = [],
+    priv views:Shelf = .{}, priv targets:Shelf = .{}, priv depths:Shelf = .{}
+}
+
+priv fn failed(code:u32) -> bool { code >= 2147483648 }
+priv fn misuse<T>(why:str) -> Result<T,Fault> { .Err(.{call:why.clone(),code:MISUSED}) }
+/// Turn a failure into a fault, and notice when the device is gone.
+priv fn check(mut d:Device,call:str,code:u32) -> Result<bool,Fault> needs { Direct } {
+    if !failed(code) { return .Ok(true) }
+    if loses(code) { d.lost = true; if d.handle != 0 { d.reason = Direct.why_removed(d.handle) } }
+    .Err(.{call:call.clone(),code:code,reason:if loses(code) { d.reason } else { 0 }})
+}
+priv fn over<T>(d:Device,call:str) -> Result<T,Fault> { .Err(.{call:call.clone(),code:REMOVED,reason:d.reason}) }
+priv fn open_frame(d:Device) -> bool { d.recording && !d.lost }
+
+priv fn enroll(mut d:Device,k:Known) -> Tag {
+    d.made += 1
+    let place = d.spare.pop() ?? d.known.len()
+    if place == d.known.len() { d.known.push(k) } else { d.known[place] = k }
+    d.known[place].id = d.made
+    .{owner:d.owner,place:place,id:d.made}
+}
+/// Whether this device made it and still has it. Every call asks this first.
+priv fn knows(d:Device,t:Tag) -> bool { t.id != 0 && t.owner == d.owner && t.place < d.known.len() && d.known[t.place].id == t.id }
+priv fn forget(mut d:Device,t:Tag) { d.known[t.place] = Known {}; d.spare.push(t.place) }
+priv fn let_go(object:u64) needs { Direct } { if object != 0 { let _ = Direct.release(object) } }
+
+priv fn no_adapter() -> Adapter { .{index:0,name:"",vendor:0,device:0,revision:0,luid:0,dedicated:0,shared:0,software:false,driver:"",level:0} }
+priv fn low(v:u64) -> u32 { (v&4294967295).to_u32() }
+/// The description that DXGI writes: 128 characters, then the numbers.
+priv fn describe(index:u32,w:[u64;39]) -> Adapter {
+    let letters:Vec<u16> = []
+    for i in 0u64..128 { let c = ((w[i/4]>>((i%4)*16))&65535).to_u16(); if c == 0 { break }; letters.push(c) }
+    .{index:index,name:std.utf16.utf16_to_utf8_lossy(letters.view_of()).trim(),vendor:low(w[32]),device:low(w[32]>>32),revision:low(w[33]>>32),dedicated:w[34],shared:w[36],luid:w[37],software:low(w[38])&2 != 0,driver:"",level:0}
+}
+priv fn best_level(card:u64) -> u32 needs { Direct } { for l in [0xC200u32,0xC100,0xC000,0xB100,0xB000] { if Direct.suits(card,l,id_device()) { return l } }; 0 }
+/// Read what an adapter object says about itself.
+priv fn meet(card:u64,index:u32) -> Result<Adapter,Fault> needs { Direct } {
+    let words = [0u64;39]
+    let code = Direct.adapter_text(card,mut words)
+    if failed(code) { return .Err(.{call:"IDXGIAdapter1.GetDesc1",code:code}) }
+    let a = describe(index,words)
+    let v = [0u64;1]
+    if !failed(Direct.adapter_driver(card,id_dxgi_device(),mut v)) { a.driver = "${v[0]>>48}.${(v[0]>>32)&65535}.${(v[0]>>16)&65535}.${v[0]&65535}" }
+    a.level = best_level(card)
+    .Ok(move a)
+}
+priv fn open_factory() -> Result<u64,Fault> needs { Direct } { let out = [0u64;1]; let code = Direct.factory(id_factory5(),mut out); if failed(code) { .Err(.{call:"CreateDXGIFactory2",code:code}) } else { .Ok(out[0]) } }
+/// Every adapter in the order of DXGI, software ones too.
+priv fn survey(factory:u64) -> Result<Vec<Adapter>,Fault> needs { Direct } {
+    let all:Vec<Adapter> = []
+    for i in 0u32..32 {
+        let out = [0u64;1]
+        let code = Direct.adapter(factory,i,mut out)
+        if code == NOT_FOUND { break }
+        if failed(code) { return .Err(.{call:"IDXGIFactory1.EnumAdapters1",code:code}) }
+        let met = meet(out[0],i)
+        let_go(out[0])
+        all.push((move met)?)
+    }
+    .Ok(move all)
+}
+/// Name every adapter of the machine.
+pub fn adapters() -> Result<Vec<Adapter>,Fault> needs { Direct } {
+    let f = open_factory()?
+    let all = survey(f)
+    let_go(f)
+    move all
+}
+/// Which adapter to open: the wanted one, or the capable hardware with the most
+/// memory of its own, or a capable software adapter when there is no hardware.
+pub fn choose(all:[Adapter],index:Option<u32>) -> Option<u64> {
+    let best:Option<u64> = .None
+    for i in 0..all.len() {
+        if index is .Some(n) { if all[i].index == n { return .Some(i) }; continue }
+        if all[i].level == 0 { continue }
+        let better = match best { .None => true, .Some(b) => if all[i].software != all[b].software { all[b].software } else { all[i].dedicated > all[b].dedicated } }
+        if better { best = .Some(i) }
+    }
+    best
+}
+
+/// Open a device. After a loss drop everything, `shut` the old one and call
+/// this again: it asks Windows anew, since the card may have changed.
+/// The debug layer has to come before the first device of the process: once one was
+/// made without it, an open with `validate` is refused. Provide `Real` once at
+/// process startup without separate/nested `Real` scopes or direct `Native` device calls.
+pub fn open(wish:Wish) -> Result<Device,Fault> needs { Direct } {
+    if wish.frames < 1 || wish.frames > 4 || wish.limit_ms == 0 || wish.limit_ms > 60000 { return .Err(.{call:"open takes 1 to 4 frames and a limit of up to a minute",code:MISUSED}) }
+    let d = Device {adapter:no_adapter(),limit_ms:wish.limit_ms}
+    match build(mut d,wish) {
+        .Ok(_) => .Ok(move d),
+        // No list was submitted and the queue was never exposed to the caller.
+        .Err(e) => { let _ = close(mut d); let Device {..} = move d; .Err(move e) }
+    }
+}
+priv fn build(mut d:Device,wish:Wish) -> Result<bool,Fault> needs { Direct } {
+    let out = [0u64;1]
+    d.factory = open_factory()?
+    let all = survey(d.factory)?
+    let chosen = match choose(all.view_of(),wish.index) { .Some(i) => i, .None => { return .Err(.{call:"no such adapter",code:NOT_FOUND}) } }
+    d.adapter = .{index:all[chosen].index,name:all[chosen].name.clone(),vendor:all[chosen].vendor,device:all[chosen].device,revision:all[chosen].revision,luid:all[chosen].luid,dedicated:all[chosen].dedicated,shared:all[chosen].shared,software:all[chosen].software,driver:all[chosen].driver.clone(),level:all[chosen].level}
+    check(mut d,"IDXGIFactory1.EnumAdapters1",Direct.adapter(d.factory,d.adapter.index,mut out))?
+    d.card = out[0]
+    let opened = Direct.open_device(d.card,0xB000,wish.validate,mut out)
+    if opened.refused { return .Err(.{call:"D3D12Debug.EnableDebugLayer: cannot enable after a device was created",code:INVALID_CALL}) }
+    check(mut d,"D3D12CreateDevice",opened.code)?
+    d.handle = out[0]
+    d.unwatched = opened.unwatched
+    if opened.check_queue {
+        let code = Direct.ask(d.handle,id_messages(),mut out)
+        if failed(code) || out[0] == 0 { d.deaf = if failed(code) { code } else { 0x80004005 } } else { d.notes = out[0]; d.validated = true }
+    }
+    // Windows refuses to answer for a shader model that is newer than itself.
+    for m in [0x69u32,0x68,0x67,0x66,0x65,0x64,0x63,0x62,0x61,0x60] { let data = [m;1]; if !failed(Direct.feature(d.handle,7,mut data)) { d.model = data[0]; break } }
+    check(mut d,"CreateCommandQueue",Direct.make_queue(d.handle,.{kind:0,priority:0,flags:0,node:0},id_queue(),mut out))?
+    d.queue = out[0]
+    d.owner = .{queue:d.queue,born:Direct.now()}
+    for _ in 0..wish.frames {
+        check(mut d,"CreateCommandAllocator",Direct.make_allocator(d.handle,0,id_allocator(),mut out))?
+        d.frames.push(.{allocator:out[0]})
+    }
+    check(mut d,"CreateCommandList",Direct.make_list(d.handle,0,d.frames[0].allocator,id_list(),mut out))?
+    d.list = out[0]
+    // A new list is open. `begin` wants a closed one.
+    check(mut d,"ID3D12GraphicsCommandList.Close",Direct.list_close(d.list))?
+    check(mut d,"CreateFence",Direct.make_fence(d.handle,id_fence(),mut out))?
+    d.fence = out[0]
+    d.event = Direct.event()
+    if d.event == 0 { return .Err(.{call:"CreateEventW",code:0x80004005}) }
+    d.views = shelf(mut d,0,4096,1)?
+    d.targets = shelf(mut d,2,256,0)?
+    d.depths = shelf(mut d,3,64,0)?
+    let ticks = [0u64;1]
+    check(mut d,"GetTimestampFrequency",Direct.ticks(d.queue,mut ticks))?
+    if ticks[0] != 0 {
+        d.tick_ns = 1000000000.0/ticks[0].to_f64()
+        check(mut d,"CreateQueryHeap",Direct.make_queries(d.handle,.{kind:1,count:(wish.frames*2).to_u32(),node:0},id_queries(),mut out))?
+        d.queries = out[0]
+        d.stamps = make(mut d,3,.{dimension:1,wide:wish.frames*16,layout:1},0x400,.None)?
+        check(mut d,"ID3D12Resource.Map",Direct.map(d.stamps,mut out))?
+        d.stamps_at = out[0]
+    }
+    .Ok(true)
+}
+
+/// Let go of everything, the device last. The device is used up, so nothing can
+/// reach it later. Drop windows, buffers and images first. Returns how many
+/// references to the device are left: 0 when nothing was forgotten and no
+/// second device is open on this card. When the device does not come to rest in
+/// time, its objects stay as they are, since it may still use them. A frame that
+/// is being recorded is given up. A device that goes during this last wait is
+/// closed like any other, and the answer does not tell. `shut_strict` does.
+pub fn shut(move d:Device) -> Result<u32,Fault> needs { Direct } {
+    let _ = abandon(mut d)
+    let rest:Result<bool,Fault> = if d.queue != 0 && d.fence != 0 && d.event != 0 && !d.lost { idle(mut d) } else { .Ok(true) }
+    let end:Result<u32,Fault> = match move rest { .Err(e) => if d.lost { close(mut d) } else { .Err(move e) }, .Ok(_) => close(mut d) }
+    let Device {..} = move d
+    move end
+}
+priv fn close(mut d:Device) -> Result<u32,Fault> needs { Direct } { empty(mut d); .Ok(leave(mut d)) }
+/// Let go of all that the device made. The device and what it says stay.
+priv fn empty(mut d:Device) needs { Direct } {
+    for g in d.gone { let_go(g.object) }
+    for f in d.frames { let_go(f.block) }
+    let_go(d.stamps)
+    let_go(d.queries)
+    let_go(d.views.heap)
+    let_go(d.targets.heap)
+    let_go(d.depths.heap)
+    let_go(d.list)
+    for f in d.frames { let_go(f.allocator) }
+    let_go(d.fence)
+    if d.event != 0 { Direct.close(d.event) }
+    let_go(d.queue)
+}
+priv fn leave(mut d:Device) -> u32 needs { Direct } {
+    let_go(d.notes)
+    let left = if d.handle != 0 { Direct.release(d.handle) } else { 0 }
+    let_go(d.card)
+    let_go(d.factory)
+    left
+}
+
+/// Start a frame. Waits, within the limit, until the device is done with the
+/// memory of the oldest one. Everything recorded goes to the device in `submit`.
+/// When a step before that fails, `abandon` gives the frame up.
+pub fn begin(mut d:Device) -> Result<bool,Fault> needs { Direct } {
+    if d.lost { return over(d,"begin") }
+    if d.recording { return misuse("begin before the last frame was submitted or abandoned") }
+    let i = (d.turn+1)%d.frames.len()
+    let ticket = d.frames[i].ticket
+    wait(mut d,ticket)?
+    d.turn = i
+    d.frames[i].used = 0
+    collect(mut d)
+    check(mut d,"ID3D12CommandAllocator.Reset",Direct.allocator_reset(d.frames[i].allocator))?
+    if d.list == 0 {
+        // The last one did not close. A new one is open already.
+        let out = [0u64;1]
+        check(mut d,"CreateCommandList",Direct.make_list(d.handle,0,d.frames[i].allocator,id_list(),mut out))?
+        d.list = out[0]
+    } else { check(mut d,"ID3D12GraphicsCommandList.Reset",Direct.list_reset(d.list,d.frames[i].allocator))? }
+    d.serial += 1
+    d.recording = true
+    d.aimed.clear()
+    Direct.heaps(d.list,[d.views.heap])
+    if d.queries != 0 { Direct.stamp(d.list,d.queries,(i*2).to_u32()) }
+    .Ok(true)
+}
+/// Give up the frame that is being recorded: nothing of it reaches the device,
+/// images are again in the state they had before, and lent memory is void. What
+/// was dropped in it stays until the next `idle` or submission has passed.
+/// Returns whether there was a frame. Works on a lost device too, and tells
+/// through `lost` when the device turns out to be gone.
+pub fn abandon(mut d:Device) -> bool needs { Direct } {
+    // A list that failed to close was still abandoned.
+    match discard(mut d) { .Ok(had_frame) => had_frame, .Err(_) => true }
+}
+/// Keep the result of closing the list for callers that must report a new loss.
+priv fn discard(mut d:Device) -> Result<bool,Fault> needs { Direct } {
+    if !d.recording { return .Ok(false) }
+    let end = seal(mut d)
+    undo(mut d)
+    move end
+}
+/// Close the list. One that does not close can never be reset: Windows gives the
+/// same error for it again and again. So it is given up, and `begin` makes
+/// another. It was never run like this, but the device may still be at what it
+/// held before, so it goes after the last frame that ran. `begin` waits for that
+/// frame, and lets the list go, before it resets the allocator that both used.
+priv fn seal(mut d:Device) -> Result<bool,Fault> needs { Direct } {
+    let end = check(mut d,"ID3D12GraphicsCommandList.Close",Direct.list_close(d.list))
+    if end is .Ok(_) { return move end }
+    let last = 0u64
+    for f in d.frames { last = std.num.max<u64>(last,f.ticket) }
+    d.gone.push(.{ticket:last,object:d.list})
+    d.list = 0
+    move end
+}
+priv fn undo(mut d:Device) {
+    d.recording = false
+    d.waiting.clear()
+    d.aimed.clear()
+    for i in 0..d.known.len() { if d.known[i].era == d.serial { d.known[i].state = d.known[i].was } }
+}
+/// Hand the frame to the device without waiting. The ticket tells `done` and
+/// `wait` which one it was. After a fault there is no frame any more. When it is
+/// `Signal` that failed, the device has the work all the same: `d.ticket` counts
+/// it, and its memory stays untouched until a later `begin`, `wait` or `idle`
+/// has the device report that it is done.
+pub fn submit(mut d:Device) -> Result<u64,Fault> needs { Direct } {
+    if !d.recording { return misuse("submit without begin") }
+    if d.lost { let _ = abandon(mut d); return over(d,"submit") }
+    settle(mut d)
+    let i = d.turn
+    if d.queries != 0 {
+        Direct.stamp(d.list,d.queries,(i*2+1).to_u32())
+        Direct.stamps_out(d.list,d.queries,(i*2).to_u32(),2,d.stamps,i*16)
+    }
+    if seal(mut d) is .Err(e) { undo(mut d); return .Err(move e) }
+    d.recording = false
+    Direct.execute(d.queue,[d.list])
+    // From here on the device may use the memory of this frame, so it counts
+    // before anything else can fail.
+    d.ticket += 1
+    d.frames[i].ticket = d.ticket
+    d.frames[i].stamped = d.queries != 0
+    secure(mut d)?
+    .Ok(d.ticket)
+}
+/// Have the queue report the last ticket, unless it has promised to already.
+priv fn secure(mut d:Device) -> Result<bool,Fault> needs { Direct } {
+    if d.signaled == d.ticket { return .Ok(true) }
+    check(mut d,"ID3D12CommandQueue.Signal",Direct.signal(d.queue,d.fence,d.ticket))?
+    d.signaled = d.ticket
+    .Ok(true)
+}
+/// Whether the device is done with a ticket. Never waits. A device that is gone
+/// has not done it, and that is a fault.
+pub fn done(mut d:Device,ticket:u64) -> Result<bool,Fault> needs { Direct } {
+    if d.lost { return over(d,"done") }
+    if ticket > d.ticket { return misuse("asked for something that was not submitted") }
+    let reached = Direct.completed(d.fence)
+    if reached == NEVER { return check(mut d,"ID3D12Fence.GetCompletedValue",REMOVED) }
+    if reached >= ticket { return .Ok(true) }
+    if d.signaled < ticket { secure(mut d)? }
+    .Ok(false)
+}
+/// Wait until the device is done with a ticket, `limit_ms` at most, all in all. A
+/// device that hangs is taken away by Windows, and this then says so.
+pub fn wait(mut d:Device,ticket:u64) -> Result<bool,Fault> needs { Direct } {
+    let limit = d.limit_ms.to_u64()*1000000
+    let start = Direct.now()
+    let armed = false
+    let last = false
+    while true {
+        if done(mut d,ticket)? { read_stamps(mut d,ticket); return .Ok(true) }
+        let spent = Direct.now()-start
+        if last || spent >= limit { break }
+        if !armed { check(mut d,"ID3D12Fence.SetEventOnCompletion",Direct.wake(d.fence,ticket,d.event))?; armed = true }
+        // The event of a wait that was given up may still come. It takes time from
+        // this one, but neither ends it nor starts it anew.
+        let answer = Direct.wait(d.event,((limit-spent+999999)/1000000).to_u32())
+        if answer == 258 { last = true } else if answer != 0 { return .Err(.{call:"waiting for the device",code:0x80004005}) }
+    }
+    if failed(Direct.why_removed(d.handle)) { return check(mut d,"waiting for the device",REMOVED) }
+    .Err(.{call:"waiting for the device",code:TIMEOUT})
+}
+priv fn read_stamps(mut d:Device,ticket:u64) needs { Direct } {
+    for i in 0..d.frames.len() {
+        if d.frames[i].ticket != ticket || !d.frames[i].stamped { continue }
+        let two = [0u64;2]
+        Direct.get64(d.stamps_at+i*16,mut two)
+        d.frames[i].stamped = false
+        d.took_ns = if two[1] > two[0] { ((two[1]-two[0]).to_f64()*d.tick_ns).to_u64() } else { 0 }
+    }
+}
+/// Submit and wait. Returns the nanoseconds that the device took.
+pub fn finish(mut d:Device) -> Result<u64,Fault> needs { Direct } { let t = submit(mut d)?; wait(mut d,t)?; .Ok(d.took_ns) }
+/// Wait until the device has nothing left to do, what a window shows included.
+/// Not while a frame is recorded: what was dropped in it is still in its list.
+pub fn idle(mut d:Device) -> Result<bool,Fault> needs { Direct } {
+    if d.lost { return over(d,"idle") }
+    if d.recording { return misuse("idle inside of a frame, submit or abandon it first") }
+    // One more than the last frame, since showing it came after its ticket.
+    let t = d.ticket+1
+    check(mut d,"ID3D12CommandQueue.Signal",Direct.signal(d.queue,d.fence,t))?
+    d.ticket = t
+    d.signaled = t
+    wait(mut d,t)?
+    collect(mut d)
+    .Ok(true)
+}
+
+/// Give something up. It is released once the device can no longer use it.
+priv fn retire(mut d:Device,object:u64,shelf:u32,slot:u32) { d.gone.push(.{ticket:if d.recording { d.ticket+1 } else { d.ticket },object:object,shelf:shelf,slot:slot}) }
+priv fn collect(mut d:Device) needs { Direct } {
+    if d.gone.is_empty() { return }
+    let reached = Direct.completed(d.fence)
+    // The next call that can fail says that the device is gone. `shut` clears up.
+    if reached == NEVER { return }
+    let kept:Vec<Gone> = []
+    for g in d.gone {
+        if g.ticket > reached { kept.push(.{ticket:g.ticket,object:g.object,shelf:g.shelf,slot:g.slot}); continue }
+        let_go(g.object)
+        put_back(mut d.views,mut d.targets,mut d.depths,g.shelf,g.slot)
+    }
+    d.gone = move kept
+}
+/// Ask Windows whether the device is still there, for a game that draws nothing.
+pub fn alive(mut d:Device) -> Result<bool,Fault> needs { Direct } { if d.lost { return over(d,"alive") }; if failed(Direct.why_removed(d.handle)) { check(mut d,"GetDeviceRemovedReason",REMOVED) } else { .Ok(true) } }
+/// Bytes of the memory of the card that this process uses, and how many it may.
+pub fn memory(d:Device) -> Option<(u64,u64)> needs { Direct } {
+    let out = [0u64;1]
+    if failed(Direct.ask(d.card,id_adapter3(),mut out)) { return .None }
+    let info = [VideoMemory {budget:0,used:0,offered:0,reserved:0};1]
+    let code = Direct.video_memory(out[0],0,mut info)
+    let_go(out[0])
+    if failed(code) { .None } else { .Some((info[0].used,info[0].budget)) }
+}
+/// What the debug layer has said since the last call, 64 lines at most. It leaves
+/// out what it cannot read. A check asks `shut_strict` or `listen` instead.
+pub fn notes(mut d:Device) -> Vec<str> needs { Direct } {
+    let said:Vec<str> = []
+    if d.notes == 0 { return move said }
+    for i in 0..std.num.min<u64>(Direct.messages(d.notes),64) {
+        if message_at(d.notes,i) is .Ok(line) { said.push(line) }
+    }
+    Direct.forget_messages(d.notes)
+    move said
+}
+
+priv fn shelf(mut d:Device,kind:u32,room:u32,seen:u32) -> Result<Shelf,Fault> needs { Direct } {
+    let out = [0u64;1]
+    check(mut d,"CreateDescriptorHeap",Direct.make_heap(d.handle,.{kind:kind,count:room,flags:seen,node:0},id_heap(),mut out))?
+    .Ok(.{heap:out[0],first:Direct.heap_first(out[0]),seen:if seen == 1 { Direct.heap_seen(out[0]) } else { 0 },step:Direct.step(d.handle,kind).to_u64(),room:room})
+}
+priv fn pick(mut s:Shelf) -> Option<u32> { if !s.free.is_empty() { return .Some(s.free.pop() ?? 0) }; if s.next == s.room { .None } else { s.next += 1; .Some(s.next-1) } }
+priv fn put_back(mut views:Shelf,mut targets:Shelf,mut depths:Shelf,which:u32,slot:u32) { match which { 1 => views.free.push(slot), 2 => targets.free.push(slot), 3 => depths.free.push(slot), _ => {} } }
+priv fn spot(s:Shelf,slot:u32) -> u64 { s.first+slot.to_u64()*s.step }
