@@ -1,9 +1,10 @@
 namespace rakt.checks
 
 priv const SURVEY_PNG_LIMIT:u64 = 4194304
-// Allow the full 18,001-attempt pass, including its three parallel arrays.
+// Allow the full 18,001-attempt pass, including optional image records.
 priv const SURVEY_PASS_LIMIT:u64 = 33554432
 priv const AIR_PROFILE_TITLE:str = "M5 sustained presentation"
+priv const IMAGE_PROFILE_TITLE:str = "M5 foreground image sequence"
 priv const SURVEY_CACHE:[str;6] = ["first_process","warm","warm","warm","warm","sustained"]
 
 priv fn presentation_lock_path(folder:str) -> Option<str> {
@@ -140,18 +141,23 @@ priv fn device_rows(v:std.json.Value) -> bool {
 
 /// Verify the recorded attempts after the trial has finished. Recompute the
 /// verdict with the same clock origin the standalone app used.
-priv fn device_attempts_match(raw:std.json.Value,summary:std.json.Value) -> bool {
-    let begin = obj(raw,"begin_us").as_u64() ?? return false
-    let rss = obj(raw,"peak_rss_bytes").as_u64() ?? return false
-    let expected = std.json.decode<rakt.trials.ResultSet>(summary.encode()) ?? return false
+priv fn device_attempt_pacing(raw:std.json.Value,summary:std.json.Value) -> Option<rakt.trials.Pacing> {
+    let begin = obj(raw,"begin_us").as_u64() ?? return .None
+    let rss = obj(raw,"peak_rss_bytes").as_u64() ?? return .None
+    let expected = std.json.decode<rakt.trials.ResultSet>(summary.encode()) ?? return .None
     let attempts = obj(raw,"observations")
-    if attempts.len() != expected.frames { return false }
-    let rows = std.json.decode<Vec<rakt.trials.Observation>>(attempts.encode()) ?? return false
+    if attempts.len() != expected.frames { return .None }
+    let rows = std.json.decode<Vec<rakt.trials.Observation>>(attempts.encode()) ?? return .None
     // The Prism camera, collision ray and landmark use this zero-based tick.
-    for i in 0..rows.len() { if rows[i].stamp.tick != i { return false } }
-    let actual = rakt.trials.analyze(rows.view_of(),begin,.Some(rss)) ?? return false
-    actual.summary.complete && std.json.encode(actual.summary) == std.json.encode(expected) &&
-        std.json.encode(actual.timeline) == obj(raw,"display").encode()
+    for i in 0..rows.len() { if rows[i].stamp.tick != i { return .None } }
+    let got = rakt.trials.review(rows.view_of(),begin,.Some(rss),air_ceiling()) ?? return .None
+    if !got.trial.summary.complete || std.json.encode(got.trial.summary) != std.json.encode(expected) ||
+       std.json.encode(got.trial.timeline) != obj(raw,"display").encode() { return .None }
+    .Some(got.pacing)
+}
+
+priv fn device_attempts_match(raw:std.json.Value,summary:std.json.Value) -> bool {
+    device_attempt_pacing(raw,summary) is .Some(_)
 }
 
 /// Verify the authored crystal collision sequence archived with this pass.
@@ -235,33 +241,53 @@ priv fn device_landmarks_match(points:std.json.Value,frames:u64,authored_orbit:b
     true
 }
 
-priv fn device_saved_pass_match(raw:std.json.Value,row:std.json.Value) -> bool {
-    let order = obj(row,"order").as_u64() ?? return false
-    let queued = obj(row,"queued").as_bool() ?? return false
-    let cache = obj(row,"cache").as_str() ?? return false
+priv fn device_saved_pacing(raw:std.json.Value,row:std.json.Value) -> Option<rakt.trials.Pacing> {
+    let order = obj(row,"order").as_u64() ?? return .None
+    let queued = obj(row,"queued").as_bool() ?? return .None
+    let cache = obj(row,"cache").as_str() ?? return .None
     if obj(raw,"order").as_u64() != .Some(order) ||
        obj(raw,"queued").as_bool() != .Some(queued) ||
-       obj(raw,"cache").as_str() != .Some(cache) { return false }
+       obj(raw,"cache").as_str() != .Some(cache) { return .None }
     let summary = obj(row,"result")
     let points = obj(raw,"landmarks")
     let frames = num(summary,"frames")
-    device_gameplay_match(points,frames,row) && device_landmarks_match(points,frames,true) &&
-        device_attempts_match(raw,summary)
+    if !device_gameplay_match(points,frames,row) || !device_landmarks_match(points,frames,true) { return .None }
+    device_attempt_pacing(raw,summary)
+}
+
+priv fn device_saved_pass_match(raw:std.json.Value,row:std.json.Value) -> bool {
+    device_saved_pacing(raw,row) is .Some(_)
 }
 
 priv fn device_attempts_path(dir:str,runs:std.json.Value) -> bool needs { std.sys.Fs } {
+    let windows:Vec<AirWindow> = []
+    verified_passes(dir,runs,mut windows,[],.Null)
+}
+
+priv fn verified_passes(dir:str,runs:std.json.Value,mut windows:Vec<AirWindow>,control:[str],reports:std.json.Value) -> bool needs { std.sys.Fs } {
     for i in 0u64..6 {
         let raw = std.sys.Fs.read_regular_bounded_nofollow("$dir/pass-$i.json",SURVEY_PASS_LIMIT) ?? return false
         let row = runs.at(i) ?? return false
         let digest = rakt.host.string(row,"pass_digest")
         if digest.len() != 64 || std.enc.hex_32(std.hash.blake3(raw.view_of())) != digest { return false }
         let record = std.bytes.to_str(raw.view_of()) ?? return false
-        if !device_saved_pass_match(parse(record),row) { return false }
+        let saved = parse(record)
+        let pacing = device_saved_pacing(saved,row) ?? return false
+        let window = air_window(saved,row,pacing) ?? return false
+        windows.push(move window)
+        if control.is_empty() {
+            if !(obj(saved,"pictures") is .Null) { return false }
+        } else if !device_pictures_match(dir,i,saved,control,reports.at(i) ?? .Null) { return false }
     }
     true
 }
 
 priv fn device_archive_matches(dir:str,profile:std.json.Value) -> bool needs { std.sys.Fs } {
+    let windows:Vec<AirWindow> = []
+    verified_archive(dir,profile,mut windows)
+}
+
+priv fn verified_archive(dir:str,profile:std.json.Value,mut windows:Vec<AirWindow>) -> bool needs { std.sys.Fs } {
     let poses = obj(profile,"pose_pngs")
     if poses.len() != 12 { return false }
     let seen:Vec<str> = []
@@ -276,7 +302,8 @@ priv fn device_archive_matches(dir:str,profile:std.json.Value) -> bool needs { s
         if seen.contains(view) { return false }
         seen.push(move view)
     }
-    device_attempts_path(dir,obj(profile,"runs"))
+    if !(obj(profile,"images") is .Null) { return image_archive(dir,profile,mut windows) }
+    verified_passes(dir,obj(profile,"runs"),mut windows,[],.Null)
 }
 
 priv fn presentation_finished(result:std.json.Value) -> bool {
@@ -288,9 +315,11 @@ priv fn presentation_finished(result:std.json.Value) -> bool {
 }
 
 priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Clock,std.sys.Fs } {
-    let title = AIR_PROFILE_TITLE
+    let title = if r.sequence { IMAGE_PROFILE_TITLE } else { AIR_PROFILE_TITLE }
     if !r.sustained {
         report(mut r,title,"skip","Opt in with --sustain on a 16 GB M5 MacBook Air","null")
+        report(mut r,"M5 presentation hitches","skip","Requires six verified foreground passes from --sustain","null")
+        report(mut r,IMAGE_PROFILE_TITLE,"skip","Opt in with --sustain-images on a 16 GB M5 MacBook Air","null")
         return
     }
     if r.platform != "Darwin arm64" {
@@ -327,7 +356,7 @@ priv fn air_profile_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.s
     let manifest = TrialManifest {revision:r.revision.clone(),compiler:r.compiler.clone(),
         power_start:power_source(consumer),model:model.clone(),processor:processor.clone(),ram_bytes:ram.clone(),
         os:os.clone(),thermal_start:output(consumer,"/usr/bin/pmset",["-g","therm"])}
-    let result = launch(r.desktop,consumer,"Journey","sustained","run","prism-results/survey.json")
+    let result = launch(r.desktop,consumer,"Journey","sustained",if r.sequence { "images" } else { "run" },"prism-results/survey.json")
     manifest.power_end = power_source(consumer)
     manifest.thermal_end = output(consumer,"/usr/bin/pmset",["-g","therm"])
     finish_air_profile(mut r,consumer,lock,manifest,result)
@@ -350,7 +379,7 @@ priv fn preserve_survey(consumer:str,to:str) -> bool needs { std.sys.Process,std
 
 priv fn finish_air_profile(mut r:Run,consumer:str,lock:str,manifest:TrialManifest,result:std.json.Value)
     needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
-    let title = AIR_PROFILE_TITLE
+    let title = if r.sequence { IMAGE_PROFILE_TITLE } else { AIR_PROFILE_TITLE }
     if !presentation_finished(result) {
         report(mut r,title,"fail","No terminal Journey receipt. After Journey and the runner exit, remove the retained lock manually.","null")
         return
@@ -362,17 +391,26 @@ priv fn finish_air_profile(mut r:Run,consumer:str,lock:str,manifest:TrialManifes
         return
     }
     let copy = preserve_survey(consumer,r.dir)
-    let ok = released && copy && device_rows(result) &&
-        device_archive_matches("${r.dir}/survey",result) &&
+    let checked = !(obj(result,"images") is .Null) == r.sequence
+    let windows:Vec<AirWindow> = []
+    let ok = released && copy && checked && device_rows(result) &&
+        verified_archive("${r.dir}/survey",result,mut windows) &&
         manifest.power_start != "unknown" && manifest.power_start == manifest.power_end
     let data = "{\"manifest\":$meta,\"profile\":${result.encode()}}"
     if !ok {
-        report(mut r,title,"fail","Incomplete profile, changed power source or inconsistent pass or parity evidence",data)
+        report(mut r,title,"fail",if r.sequence { "Incomplete presentation, changed pixels or invalid profile. Inspect images-N.json and the recorded passes" }
+            else { "Incomplete profile, changed power source or inconsistent pass or parity evidence" },data)
         return
     }
+    air_windows(mut r,windows)
     let final_row = obj(obj(result,"runs").at(5) ?? .Null,"result")
     let p95 = num(obj(final_row,"interval"),"p95_us")
     let misses = num(final_row,"missed_30")
+    if r.sequence {
+        report(mut r,title,if yes(result,"target_30") { "pass" } else { "fail" },
+            "21,001 displayed images match 600 control views · sustained p95 $p95 us · $misses late intervals · includes readback",data)
+        return
+    }
     report(mut r,title,if yes(result,"target_30") { "pass" } else { "fail" },
         "Queued warm and sustained 30 Hz gate · sustained p95 $p95 us · $misses late intervals",data)
     report(mut r,"M5 60 Hz stretch",if yes(result,"stretch_60") { "pass" } else { "fail" },

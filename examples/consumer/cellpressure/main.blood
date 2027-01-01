@@ -1,0 +1,52 @@
+namespace cellpressure
+
+/// Linux measurement only. Limit cache advice to the game's two test packs.
+pub extern service Cache {
+    fn flush(file:i32) -> i32 = "fsync"
+    fn advise(file:i32,first:i64,bytes:i64,how:i32) -> i32 = "posix_fadvise"
+}
+
+priv fn discard(path:str) -> bool needs { std.sys.Fs,Cache } {
+    let file = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return false
+    let meta = std.sys.Fs.stat_fd(file) ?? { std.sys.Fs.close_quiet(move file); return false }
+    let fd = std.os.into_raw(move file)
+    defer std.sys.Fs.close_quiet(std.os.from_raw(fd))
+    if !(meta.kind is .File) || meta.len != 32000000 { return false }
+    Cache.flush(fd) == 0 && Cache.advise(fd,0,0,4) == 0
+}
+
+priv fn storage() -> Option<u64> needs { std.sys.Fs } {
+    let f = std.sys.Fs.open("/proc/self/io",.Read) ?? return .None
+    defer std.sys.Fs.close_quiet(move f)
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let _ = std.sys.Fs.read_at(f,0,1024,mut buf) ?? return .None
+    let body = std.bytes.to_str(buf.view_of()) ?? return .None
+    for line in body.split("\n") {
+        let fields = line.split(" ")
+        if fields.len() == 2 && fields[0] == "read_bytes:" { return .Some(std.text.parse_u64(fields[1]) ?? return .None) }
+    }
+    .None
+}
+
+priv fn measure() -> str needs { Cache,std.sys.Fs,std.sys.Clock,std.tasks.Tasks } {
+    if !cellcheck.stage_pressure() { return "{\"ok\":false,\"reason\":\"prepare\"}" }
+    if !discard(cellcheck.page_file()) || !discard(cellcheck.competing_file()) {
+        return "{\"ok\":false,\"reason\":\"pack advice\"}"
+    }
+    let before = storage() ?? return "{\"ok\":false,\"reason\":\"no accounting\"}"
+    let session = cellcheck.run_files() ?? return "{\"ok\":false,\"reason\":\"reader\"}"
+    let after = storage() ?? return "{\"ok\":false,\"reason\":\"lost accounting\"}"
+    if after < before { return "{\"ok\":false,\"reason\":\"counter reset\"}" }
+    // The independent replay reads the entire pack only after the counter.
+    let proof = cellcheck.finish_files(move session)
+    let ok = proof.starts_with("{\"ok\":true")
+    "{\"ok\":$ok,\"storage_bytes\":${after-before},\"proof\":$proof}"
+}
+
+pub fn main() -> u8 {
+    provide { Cache,std.sys.SystemFs,std.sys.Clock.Live,std.sys.SystemStdio,std.tasks.PoolTasks } {
+        let result = measure()
+        std.sys.Stdio.write_out("$result\n") ?? return 3
+        if result.starts_with("{\"ok\":true") { 0 } else { 1 }
+    }
+}
