@@ -1,0 +1,90 @@
+namespace nodeverify
+
+/// A wait failure can leave submitted buffers in use. Drain the device
+/// before the caller starts unwinding its owned resources.
+priv fn finished(mut d:vulkan.Device,mut p:vulkan.Pen) -> Result<u64,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap } {
+    match vulkan.finish(mut d,mut p) {
+        .Ok(ns) => .Ok(ns)
+        .Err(e) => { let _ = vulkan.Vk.wait_idle(d.handle); .Err(move e) }
+    }
+}
+
+priv fn frames(mut d:vulkan.Device,mut p:vulkan.Pen,a:rakt.surface_graph.Atlas,
+        mut t:nodecheck.Trial,pipeline:u64,mut b:Vec<vulkan.Buffer>) -> Result<bool,vulkan.Fault>
+        needs { vulkan.Vk,vulkan.Heap,std.sys.Fs } {
+    let cap = rakt.surface_graph.capacity(t.batch)
+    let w = vulkan.words()
+    for size in [cap*8,rakt.surface_graph.atlas_bytes(t.batch).len(),cap*48,rakt.surface_graph.constants(t.batch).len()] {
+        let buffer = vulkan.buffer(mut d,mut p,size)?
+        vulkan.add_address(mut w,buffer.address)
+        b.push(move buffer)
+    }
+    if !vulkan.upload_span(b[1],0,rakt.surface_graph.atlas_bytes(t.batch)) { return .Err(.{call:"atlas",code:-1}) }
+    let invalid = Vec.filled<u8>(cap*48,255)
+    let data = std.bytes.Bytes.with_capacity(cap*48)
+    for step in 0..nodecheck.DISPATCHES {
+        if !nodecheck.prepare(mut t,step) { return .Err(.{call:"prepare $step",code:-1}) }
+        let size = rakt.surface_graph.output_bytes(t.batch)
+        if nodecheck.upload_uv(step) && !vulkan.upload_span(b[0],0,rakt.surface_graph.uv_bytes(t.batch)) ||
+            !vulkan.upload_span(b[3],0,rakt.surface_graph.constants(t.batch)) ||
+            !vulkan.upload_span(b[2],0,invalid.view_of()[..size]) { return .Err(.{call:"upload",code:-1}) }
+        let _ = vulkan.begin(d,mut p)?
+        if !vulkan.run(d,mut p,pipeline,w,rakt.surface_graph.groups(t.batch)) { return .Err(.{call:"dispatch",code:-1}) }
+        let ns = finished(mut d,mut p)?
+        data.resize(size,0)
+        if !vulkan.read_span(b[2],0,mut data.slice_mut(0,size)) || !nodecheck.inspect(mut t,a,data.view_of(),ns) {
+            return .Err(.{call:"readback $step",code:-1})
+        }
+    }
+    .Ok(true)
+}
+
+priv fn bound(mut d:vulkan.Device,mut p:vulkan.Pen,a:rakt.surface_graph.Atlas,mut r:nodecheck.DeviceReport,
+        id:u64) -> Result<bool,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+    let t = nodecheck.trial(a,id) ?? return .Err(.{call:"recipe $id",code:-1})
+    let k = rakt.surface_graph.batch_kernel(t.batch)
+    let .Ok(source) = rakt.shade.write(k,.Glsl) else { return .Err(.{call:"shader",code:-1}) }
+    let words = vulkan.compile(source,"comp","prism-results/nodes/resident-$id") ?? return .Err(.{call:"glslang",code:-1})
+    let module = vulkan.shader(d,mut p,words.view_of())?
+    let pipeline = match vulkan.compute(d,mut p,module) {
+        .Ok(x) => x
+        .Err(e) => { vulkan.drop_shader(d,module); return .Err(move e) }
+    }
+    r.pipelines += 1
+    let buffers:Vec<vulkan.Buffer> = []
+    let result = frames(mut d,mut p,a,mut t,pipeline,mut buffers)
+    for b in move buffers { vulkan.drop_buffer(d,move b) }
+    vulkan.drop_pipeline(d,pipeline)
+    vulkan.drop_shader(d,module)
+    let _ = result?
+    if !nodecheck.record(mut r,move t) { return .Err(.{call:"comparison $id",code:-1}) }
+    .Ok(true)
+}
+
+priv fn check_all(mut p:vulkan.Pen,mut r:nodecheck.DeviceReport) -> Result<bool,vulkan.Fault>
+        needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+    let a = nodecheck.maps() ?? return .Err(.{call:"maps",code:-1})
+    let d = vulkan.open(mut p,"",true,[])?
+    r.device = d.name.clone()
+    r.software = d.kind==4
+    r.validation = true
+    for id in 0u64..4 {
+        if bound(mut d,mut p,a,mut r,id) is .Err(e) {
+            vulkan.shut(move d)
+            return .Err(move e)
+        }
+    }
+    vulkan.shut(move d)
+    r.ok = r.pipelines==4 && r.rows.len()==4
+    .Ok(r.ok)
+}
+
+priv fn resident() -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let p = vulkan.pen(262144) ?? return 2
+    let r = nodecheck.DeviceReport {backend:"Vulkan"}
+    let result = check_all(mut p,mut r)
+    vulkan.drop_pen(move p)
+    if result is .Err(why) { std.sys.Stdio.eprintln("${why.call} ${why.code}") }
+    std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+    if r.ok { 0 } else { 1 }
+}

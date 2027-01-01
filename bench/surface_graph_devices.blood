@@ -1,0 +1,145 @@
+namespace rakt.checks
+
+priv fn graph_payload(q:std.json.Value,id:u64) -> bool {
+    obj(q,"id").as_u64()==.Some(id) && num(q,"pairs")==64 && num(q,"points")==4096 &&
+        num(q,"before_bytes")==64*(4096*16+12) && num(q,"after_bytes")==64*16 &&
+        num(q,"before_allocations")>=64 && obj(q,"after_allocations").as_u64()==.Some(0u64) &&
+        num(q,"before_p50_ns")>0 && num(q,"before_p95_ns")>=num(q,"before_p50_ns") &&
+        num(q,"after_p50_ns")>0 && num(q,"after_p95_ns")>=num(q,"after_p50_ns")
+}
+
+priv fn graph_uploads(mut r:Run,root:str) needs { std.sys.Process,std.sys.Stdio } {
+    let d = parse(output(root,"blood",["run","nodecheck.main","--release","--","--uploads"]) ?? "")
+    let rows = obj(d,"rows")
+    let valid = rows.len()==4
+    let before = 0u64
+    let after = 0u64
+    for i in 0u64..4 {
+        let q = rows.at(i) ?? .Null
+        if !graph_payload(q,i) { valid = false }
+        before = std.num.max(before,num(q,"before_p95_ns"))
+        after = std.num.max(after,num(q,"after_p95_ns"))
+    }
+    metric(mut r,"Resident surface graph edits",valid,
+        "256 pairs · 65,548 to 16 input bytes per edit · 0 edit allocations · highest CPU p95 $before to $after ns",d)
+}
+
+priv fn graph_trial(q:std.json.Value,id:u64) -> bool {
+    let fragments = num(q,"fragments")
+    let changed = obj(q,"different").as_u64() ?? return false
+    let peak = obj(q,"max_code").as_u64() ?? return false
+    obj(q,"id").as_u64()==.Some(id) && num(q,"edits")==64 && num(q,"samples")==262144 &&
+        num(q,"builds")==1 && obj(q,"allocations").as_u64()==.Some(0u64) &&
+        num(q,"changed_bytes")==1024 && num(q,"vertices")==35684 && num(q,"pairs")==2 &&
+        fragments>50000 && fragments<=460800 && changed<=fragments && changed*100<fragments && peak<=3 &&
+        amount(q,"wrong_value_error")>=0.05 && amount(q,"max_error")>=0.0 && amount(q,"max_error")<=0.001 &&
+        amount(q,"max_offset_m")>=0.0 && amount(q,"max_offset_m")<=0.001 &&
+        num(q,"first_ns")>0 && num(q,"p50_ns")>0 && num(q,"p95_ns")>=num(q,"p50_ns") &&
+        num(q,"max_ns")>=num(q,"p95_ns")
+}
+
+/// Independently compare the two halves of each image and require the
+/// edit to affect both objects on both paths. There are no captions.
+priv fn graph_compare(q:std.json.Value,a:rakt.squash.Image,b:rakt.squash.Image) -> bool {
+    if a.width!=1280 || b.width!=1280 || a.height!=360 || b.height!=360 ||
+        a.rgba.len()!=1280*360*4 || b.rgba.len()!=1280*360*4 { return false }
+    let changed = [0u64;4]
+    let count = 0u64
+    let peak = 0u64
+    for y in 0u64..360 { for x in 0u64..1280 {
+        let at = 4*(y*1280+x)
+        if a.rgba[at+3]!=255 || b.rgba[at+3]!=255 { return false }
+        if a.rgba[at]!=b.rgba[at] || a.rgba[at+1]!=b.rgba[at+1] || a.rgba[at+2]!=b.rgba[at+2] { changed[x/320] += 1 }
+        if x>=640 { continue }
+        let low = 0u64
+        let high = 0u64
+        for j in at..at+3 {
+            let u = a.rgba[j].to_u64()
+            let v = a.rgba[j+640*4].to_u64()
+            low = std.num.max(low,std.num.max(u,v)-std.num.min(u,v))
+            let s = b.rgba[j].to_u64()
+            let t = b.rgba[j+640*4].to_u64()
+            high = std.num.max(high,std.num.max(s,t)-std.num.min(s,t))
+        }
+        if low>0 { count += 1 }
+        if high>0 { count += 1 }
+        peak = std.num.max(peak,std.num.max(low,high))
+    } }
+    for n in changed { if n<20000 { return false } }
+    peak<=3 && obj(q,"different").as_u64()==.Some(count) && obj(q,"max_code").as_u64()==.Some(peak)
+}
+
+priv fn graph_readbacks(dir:str,root:str,api:str,d:std.json.Value) -> bool needs { std.sys.Fs } {
+    let rows = obj(d,"rows")
+    if !yes(d,"ok") || rakt.host.string(d,"backend")!=api || rakt.host.string(d,"device").is_empty() ||
+        obj(d,"software").as_bool() is .None || obj(d,"validation").as_bool() is .None ||
+        api=="Vulkan" && !yes(d,"validation") ||
+        num(d,"pipelines")!=4 || rows.len()!=4 { return false }
+    for i in 0u64..4 {
+        let q = rows.at(i) ?? return false
+        if !graph_trial(q,i) { return false }
+        let base = "$root/prism-results/nodes/paired-$i"
+        let a = std.sys.Fs.read_regular_bounded_nofollow("$base-0.png",2097152) ?? return false
+        let b = std.sys.Fs.read_regular_bounded_nofollow("$base-1.png",2097152) ?? return false
+        let low = rakt.assets.png_pixels(a.view_of(),1280) ?? return false
+        let high = rakt.assets.png_pixels(b.view_of(),1280) ?? return false
+        if !graph_compare(q,low,high) { return false }
+        std.sys.Fs.write_atomic("$dir/node-$api-$i-0.png",a.view_of()) ?? return false
+        std.sys.Fs.write_atomic("$dir/node-$api-$i-1.png",b.view_of()) ?? return false
+    }
+    true
+}
+
+priv fn graph_resident(mut r:Run,root:str,missing:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    for api in ["Metal","D3D12","Vulkan"] {
+        let name = "Surface graph previews on $api"
+        if api=="Vulkan" && !missing.is_empty() { vulkan_skip(mut r,name,missing); continue }
+        if api=="Metal" && !r.metal { report(mut r,name,"skip","Requires --metal on Apple Silicon","null"); continue }
+        if api=="D3D12" && !r.windows { report(mut r,name,"skip","Requires --windows with D3D12","null"); continue }
+        let args:Vec<str> = if api=="Metal" { ["run","nodemetal.main","--release"] }
+            else if api=="D3D12" { ["run","nodedx.main","--release"] }
+            else { ["run","nodeverify.main","--release","--","--resident"] }
+        let got = hear(root,"blood",args)
+        let d = parse(got.line)
+        let ok = got.there && got.clean && graph_readbacks(r.dir,root,api,d)
+        let peak = 0u64
+        let slow = 0u64
+        for i in 0u64..4 {
+            let q = obj(d,"rows").at(i) ?? .Null
+            peak = std.num.max(peak,num(q,"max_code"))
+            slow = std.num.max(slow,num(q,"p95_ns"))
+        }
+        let status = if yes(d,"validation") { "validation on" } else { "validation unverified" }
+        let summary = "${rakt.host.string(d,"device")} · $status · 4 pipelines · 256 edits · 142,736 vertices · 8 image pairs · max RGB gap $peak · highest warm p95 $slow ns"
+        if api=="Vulkan" { vulkan_rows(mut r,name,ok,summary,d) }
+        else { metric(mut r,name,ok,summary,d) }
+    }
+}
+
+test "surface graph resident measurements require every counter and a working control" {
+    let sample = r#"{"id":0,"pairs":64,"points":4096,"before_bytes":4195072,"after_bytes":1024,"before_allocations":192,"after_allocations":0,"before_p50_ns":7180,"after_p50_ns":80,"before_p95_ns":7510,"after_p95_ns":100}"#
+    assert graph_payload(parse(sample),0) && !graph_payload(parse(sample),1)
+    assert !graph_payload(parse(sample.replace("after_allocations","missing")),0)
+    let trial = r#"{"id":1,"edits":64,"samples":262144,"builds":1,"allocations":0,"changed_bytes":1024,"vertices":35684,"fragments":148450,"pairs":2,"max_error":0.0001,"max_offset_m":0.0,"wrong_value_error":0.5,"max_code":1,"different":10,"first_ns":1200,"p50_ns":310,"p95_ns":390,"max_ns":450}"#
+    assert graph_trial(parse(trial),1) && !graph_trial(.Null,1)
+    for (a,b) in [("35684","35683"),("max_offset_m","missing"),("0.5","0.01"),("1024","1025"),("390","451")] {
+        assert !graph_trial(parse(trial.replace(a,b)),1)
+    }
+}
+
+test "surface graph image comparison detects identical edits and corrupt or misreported pairs" {
+    let zero = parse(r#"{"different":0,"max_code":0}"#)
+    let a = rakt.squash.Image {width:1280,height:360,rgba:Vec.filled<u8>(1280*360*4,255)}
+    let b = a.clone()
+    assert !graph_compare(zero,a,b)
+    for i in 0u64..1280*360 { b.rgba[i*4] = 240 }
+    assert graph_compare(zero,a,b)
+    b.rgba[0] = 239
+    assert !graph_compare(zero,a,b)
+    let one = parse(r#"{"different":1,"max_code":1}"#)
+    assert graph_compare(one,a,b)
+    b.rgba[3] = 254
+    assert !graph_compare(one,a,b)
+    b.height = 90
+    assert !graph_compare(one,a,b)
+}

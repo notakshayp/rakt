@@ -1,0 +1,87 @@
+namespace nodedx
+
+priv struct Buffers { card:Vec<d3d12.Buffer> = [], copies:Vec<d3d12.Buffer> = [] }
+
+priv fn refused<T>(what:str) -> Result<T,d3d12.Fault> { .Err(.{call:what.clone(),code:0x80004005}) }
+
+priv fn frames(mut d:d3d12.Device,p:d3d12.Pipeline,mut b:Buffers,a:rakt.surface_graph.Atlas,mut t:nodecheck.Trial)
+        -> Result<bool,d3d12.Fault> needs { d3d12.Direct,d3d12.Pipes,std.sys.Fs } {
+    let cap = rakt.surface_graph.capacity(t.batch)
+    b.card.push(d3d12.buffer(mut d,cap*8,.Default,false)?)
+    b.card.push(d3d12.buffer(mut d,rakt.surface_graph.atlas_bytes(t.batch).len(),.Default,false)?)
+    b.card.push(d3d12.buffer(mut d,cap*48,.Default,true)?)
+    b.copies.push(d3d12.buffer(mut d,cap*48,.Upload,false)?)
+    b.copies.push(d3d12.buffer(mut d,cap*48,.Readback,false)?)
+    let data = std.bytes.Bytes.with_capacity(cap*48)
+    data.resize(cap*48,255)
+    if !d3d12.write(d,b.copies[0],0,data.view_of()) { return refused("output poison") }
+    for i in 0..nodecheck.DISPATCHES {
+        if !nodecheck.prepare(mut t,i) { return refused("prepare $i") }
+        let size = rakt.surface_graph.output_bytes(t.batch)
+        d3d12.begin(mut d)?
+        if i==0 { d3d12.fill_buffer(mut d,mut b.card[1],0,rakt.surface_graph.atlas_bytes(t.batch))? }
+        if nodecheck.upload_uv(i) { d3d12.fill_buffer(mut d,mut b.card[0],0,rakt.surface_graph.uv_bytes(t.batch))? }
+        if !d3d12.copy_buffer(mut d,mut b.card[2],0,mut b.copies[0],0,size) { return refused("clear") }
+        for (j,state) in [(0u64,d3d12.READ),(1,d3d12.READ),(2,d3d12.WRITE)] {
+            if !d3d12.change_buffer(mut d,mut b.card[j],state) { return refused("resource state") }
+        }
+        let span = d3d12.lend(mut d,256,256)?
+        if !d3d12.write_span(d,span,0,rakt.surface_graph.constants(t.batch)) { return refused("constants") }
+        d3d12.dispatch(mut d,p,.Some(d3d12.lent(span)),[d3d12.all_of(b.card[0]),d3d12.all_of(b.card[1])],
+            .Some(d3d12.all_of(b.card[2])),rakt.surface_graph.groups(t.batch),1,1)?
+        if !d3d12.copy_buffer(mut d,mut b.copies[1],0,mut b.card[2],0,size) { return refused("copy") }
+        let ns = d3d12.finish(mut d)?
+        if !d3d12.read(d,b.copies[1],0,mut data.slice_mut(0,size)) ||
+            !nodecheck.inspect(mut t,a,data.view_of()[..size],ns) { return refused("readback $i") }
+    }
+    .Ok(true)
+}
+
+priv fn recipe(mut d:d3d12.Device,a:rakt.surface_graph.Atlas,mut r:nodecheck.DeviceReport,id:u64)
+        -> Result<bool,d3d12.Fault> needs { d3d12.Direct,d3d12.Pipes,dxcook.Compiler,std.sys.Fs } {
+    let t = nodecheck.trial(a,id) ?? return refused("recipe $id")
+    let k = rakt.surface_graph.batch_kernel(t.batch)
+    let .Ok(source) = rakt.shade.write(k,.Hlsl) else { return refused("source") }
+    let code = match dxcook.compile(source,"main","cs_5_1") {
+        .Ok(c) => c
+        .Err(e) => return refused(e)
+    }
+    let p = d3d12.compute_pipeline(mut d,code.view_of(),.{constants:rakt.surface_graph.constants(t.batch).len(),
+        reads:[8,4,0,0],writes:16})?
+    r.pipelines += 1
+    let b = Buffers {}
+    let result = frames(mut d,p,mut b,a,mut t)
+    let _ = d3d12.abandon(mut d)
+    let Buffers {card,copies} = move b
+    let clean = true
+    for buf in move card { if d3d12.drop_buffer(mut d,move buf) is .Err(_) { clean = false } }
+    for buf in move copies { if d3d12.drop_buffer(mut d,move buf) is .Err(_) { clean = false } }
+    if d3d12.drop_pipeline(mut d,move p) is .Err(_) { clean = false }
+    let _ = result?
+    if !clean || !nodecheck.record(mut r,move t) { return refused("comparison or release") }
+    .Ok(true)
+}
+
+priv fn run() -> u8 needs { std.sys.Stdio,std.sys.Fs,d3d12.Direct,d3d12.Pipes,dxcook.Compiler } {
+    std.sys.Fs.make_dir_all(nodecheck.ROOT) ?? return 2
+    let a = nodecheck.maps() ?? return 2
+    let d = match d3d12.open(.{validate:true,limit_ms:60000}) {
+        .Ok(device) => device
+        .Err(e) => { std.sys.Stdio.eprintln(d3d12.explain(e)); return 1 }
+    }
+    let r = nodecheck.DeviceReport {backend:"D3D12",device:d.adapter.name.clone(),software:d.adapter.software,validation:d.validated}
+    for id in 0u64..4 {
+        if recipe(mut d,a,mut r,id) is .Err(e) { std.sys.Stdio.eprintln(d3d12.explain(e)); break }
+    }
+    let end = d3d12.shut_strict(move d)
+    let messages = d3d12.said(end.heard)
+    for s in messages { std.sys.Stdio.eprintln(s) }
+    r.ok = end.fault is .None && end.left==.Some(0u32) && messages.is_empty() && d3d12.doubt(end.heard) is .None &&
+        r.pipelines==4 && r.rows.len()==4
+    std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+    if r.ok { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio,std.sys.Fs } {
+    provide { std.Unsafe } { provide { d3d12.Real,dxcook.Real } { provide { d3d12.RealPipes } { run() } } }
+}
