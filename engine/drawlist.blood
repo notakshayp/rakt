@@ -109,9 +109,18 @@ priv fn pose(t:Thing) -> Pose {
 }
 priv fn put(q:Pose,p:rakt.spatial.Point) -> rakt.spatial.Point { let o = q.at; rakt.spatial.v(o.x+p.x*q.x.x+p.y*q.y.x+p.z*q.z.x,o.y+p.x*q.x.y+p.y*q.y.y+p.z*q.z.y,o.z+p.x*q.x.z+p.y*q.y.z+p.z*q.z.z) }
 
-/// Things that stand in one square of the ground. Its box may be too large
-/// until `refresh`, never too small.
-priv struct Cell { box:Box, list:Vec<u32>, stale:bool = false }
+/// Keep data for vertical turns in cell order, even after many slot
+/// replacements. An arbitrary rotation still reads the full stored pose.
+@derive(Copy)
+priv struct Resident { slot:u32, upright:bool, model:u64, at:rakt.spatial.Point, x:f64, z:f64, scale:f64 }
+priv fn resident(i:u64,q:Pose) -> Resident {
+    .{slot:i.to_u32(),model:q.model,at:q.at,x:q.x.x,z:q.x.z,scale:q.scale,
+      upright:q.x.y == 0.0 && q.y.x == 0.0 && q.y.y == q.scale && q.y.z == 0.0 &&
+              q.z.y == 0.0 && q.z.x == -q.x.z && q.z.z == q.x.x}
+}
+/// The cell box and largest scale can be too large until refresh, never
+/// too small. Both must cover every resident before we skip its tests.
+priv struct Cell { box:Box, list:Vec<Resident>, stale:bool = false, largest:f64 = 0.0 }
 /// What the test for a back needs of a piece.
 @derive(Copy)
 priv struct Sight { way:rakt.spatial.Point, mid:rakt.spatial.Point, cut:f64, spread:f64, reach:f64, along:f64 }
@@ -121,7 +130,14 @@ priv struct Sight { way:rakt.spatial.Point, mid:rakt.spatial.Point, cut:f64, spr
 /// that is drawn.
 pub struct World { pub models:Vec<Model>, pub things:Vec<Thing>, boxes:Vec<Box>, poses:Vec<Pose>, homes:Vec<(u32,u32)>, cells:Vec<Cell>, lookup:std.Map<(i64,i64),u32>, stale:Vec<u32>, free:Vec<u32>, sights:Vec<Vec<Vec<Sight>>>, size:f64, pub live:u64 = 0 }
 priv const NONE:u32 = 4294967295
-priv fn fits(models:u64,t:Thing) -> bool { t.model < models && t.scale > 0.0 && std.f64.is_finite(t.place.x+t.place.y+t.place.z+t.turn+t.scale) && std.f64.abs(t.place.x) < 1.0e9 && std.f64.abs(t.place.z) < 1.0e9 && { let n = t.lean.x*t.lean.x+t.lean.y*t.lean.y+t.lean.z*t.lean.z+t.lean.w*t.lean.w; n > 0.000001 && n < 1000000.0 } }
+priv fn fits(models:u64,t:Thing) -> bool {
+    let n = t.lean.x*t.lean.x+t.lean.y*t.lean.y+t.lean.z*t.lean.z+t.lean.w*t.lean.w
+    // Facing uses both scale squared and its reciprocal.
+    let square = t.scale*t.scale
+    t.model < models && t.scale > 0.0 && square > 0.0 && std.f64.is_finite(square) &&
+        std.f64.is_finite(1.0/square) && std.f64.is_finite(t.turn) && std.f64.is_finite(t.place.y) &&
+        std.f64.abs(t.place.x) < 1.0e9 && std.f64.abs(t.place.z) < 1.0e9 && n > 0.000001 && n < 1000000.0
+}
 /// The direction and cosine on a public piece are only hints. Check them
 /// once, after checked_bounds verified all ranges. If any triangle falls
 /// outside the cone, draw this piece without a facing test.
@@ -179,7 +195,7 @@ pub fn world(move models:Vec<Model>,things:[Thing],cell:f64) -> Option<World> {
         w.sights.push(move all)
     }
     // Neighbours get neighbouring numbers, which keeps reading quick.
-    for q in list { let _ = add(mut w,things[q.2]) }
+    for q in list { if add(mut w,things[q.2]) is .None { return .None } }
     let _ = refresh(mut w)
     .Some(move w)
 }
@@ -195,26 +211,35 @@ priv fn join(mut w:World,i:u64) {
     let k = w.lookup.get(key) ?? { let k = w.cells.len().to_u32(); w.lookup.insert(key,k); w.cells.push(.{box:.{low:FAR,high:DEEP},list:[]}); k }
     let b = w.boxes[i]
     w.homes[i] = (k,w.cells[k.to_u64()].list.len().to_u32())
-    w.cells[k.to_u64()].list.push(i.to_u32())
+    w.cells[k.to_u64()].list.push(resident(i,t))
+    w.cells[k.to_u64()].largest = std.f64.max(w.cells[k.to_u64()].largest,t.scale)
     w.cells[k.to_u64()].box = .{low:least(w.cells[k.to_u64()].box.low,b.low),high:most(w.cells[k.to_u64()].box.high,b.high)}
 }
 priv fn spoil(mut w:World,k:u64) { if !w.cells[k].stale { w.cells[k].stale = true; w.stale.push(k.to_u32()) } }
+/// Only losing an extremum can make a cell too large. Keep the upper
+/// scale bound conservative as well, even when the largest thing leaves.
+priv fn touches(c:Cell,b:Box,scale:f64) -> bool {
+    b.low.x <= c.box.low.x || b.low.y <= c.box.low.y || b.low.z <= c.box.low.z ||
+        b.high.x >= c.box.high.x || b.high.y >= c.box.high.y || b.high.z >= c.box.high.z ||
+        scale >= c.largest
+}
 priv fn leave(mut w:World,i:u64) {
     let (k,at) = w.homes[i]
     let c = k.to_u64()
+    if !w.cells[c].stale && touches(w.cells[c],w.boxes[i],w.poses[i].scale) { spoil(mut w,c) }
     let last = w.cells[c].list.len()-1
     let other = w.cells[c].list[last]
     w.cells[c].list[at.to_u64()] = other
-    w.homes[other.to_u64()] = (k,at)
+    w.homes[other.slot.to_u64()] = (k,at)
     w.cells[c].list.truncate(last)
     w.homes[i] = (NONE,0)
-    spoil(mut w,c)
 }
 /// Put a thing into the world. Returns its number.
 pub fn add(mut w:World,t:Thing) -> Option<u64> {
     if !sane(w) || !fits(w.models.len(),t) || w.things.len() >= 4000000 && w.free.is_empty() { return .None }
     let q = pose(t)
     let b = turned(q,w.models[t.model].low,w.models[t.model].high)
+    if !finite_box(b) { return .None }
     let i = w.things.len()
     if !w.free.is_empty() { i = w.free[w.free.len()-1].to_u64(); w.free.truncate(w.free.len()-1); w.things[i] = t; w.poses[i] = q; w.boxes[i] = b }
     else { w.things.push(t); w.poses.push(q); w.boxes.push(b); w.homes.push((NONE,0)) }
@@ -228,15 +253,20 @@ pub fn change(mut w:World,i:u64,t:Thing) -> bool {
     if !sane(w) || i >= w.homes.len() || w.homes[i].0 == NONE || !fits(w.models.len(),t) { return false }
     let q = pose(t)
     let b = turned(q,w.models[t.model].low,w.models[t.model].high)
+    if !finite_box(b) { return false }
     let from = w.homes[i].0.to_u64()
+    let key = (std.f64.floor(t.place.x/w.size).to_i64(),std.f64.floor(t.place.z/w.size).to_i64())
+    let stays = (w.lookup.get(key) ?? NONE).to_u64() == from
+    if !stays { leave(mut w,i) }
+    else if !w.cells[from].stale && touches(w.cells[from],w.boxes[i],w.poses[i].scale) { spoil(mut w,from) }
     w.things[i] = t
     w.poses[i] = q
     w.boxes[i] = b
-    let key = (std.f64.floor(t.place.x/w.size).to_i64(),std.f64.floor(t.place.z/w.size).to_i64())
-    if (w.lookup.get(key) ?? NONE).to_u64() == from {
+    if stays {
         w.cells[from].box = .{low:least(w.cells[from].box.low,b.low),high:most(w.cells[from].box.high,b.high)}
-        spoil(mut w,from)
-    } else { leave(mut w,i); join(mut w,i) }
+        w.cells[from].list[w.homes[i].1.to_u64()] = resident(i,q)
+        w.cells[from].largest = std.f64.max(w.cells[from].largest,t.scale)
+    } else { join(mut w,i) }
     true
 }
 /// Take a thing out. Its number may be given to a later one.
@@ -248,26 +278,60 @@ pub fn remove(mut w:World,i:u64) -> bool {
     true
 }
 pub fn exists(w:World,i:u64) -> bool { i < w.homes.len() && w.homes[i].0 != NONE }
+priv fn refit(mut c:Cell,boxes:[Box]) {
+    let b = Box {low:FAR,high:DEEP}
+    let largest = 0.0f64
+    for i in c.list {
+        let o = boxes[i.slot.to_u64()]
+        b.low = least(b.low,o.low)
+        b.high = most(b.high,o.high)
+        largest = std.f64.max(largest,i.scale)
+    }
+    c.largest = largest
+    c.box = b
+    c.stale = false
+}
 /// Call once a frame after all changes. It fits the squares closely around
 /// their things again. Returns how many it looked at.
 pub fn refresh(mut w:World) -> u64 {
     let n = w.stale.len()
-    for q in 0..n {
-        let k = w.stale[q].to_u64()
-        let b = Box {low:FAR,high:DEEP}
-        for i in w.cells[k].list { let o = w.boxes[i.to_u64()]; b.low = least(b.low,o.low); b.high = most(b.high,o.high) }
-        w.cells[k].box = b
-        w.cells[k].stale = false
+    for q in w.stale { refit(mut w.cells[q.to_u64()],w.boxes.view_of()) }
+    w.stale.truncate(0)
+    n
+}
+/// Share dense updates, but keep sparse edits proportional to the number
+/// of dirty cells. A task owns each cell it refits, including empty cells.
+pub fn refresh_shared(mut w:World) -> u64 needs { std.tasks.Tasks } {
+    let n = w.stale.len()
+    if n < 128 || n*8 < w.cells.len() { return refresh(mut w) }
+    let boxes = w.boxes.view_of()
+    std.tasks.par_for_chunks_mut(mut w.cells,32) { _, cells =>
+        for i in 0..cells.len() { if cells[i].stale { refit(mut cells[i],boxes) } }
     }
     w.stale.truncate(0)
     n
 }
-pub fn bytes(w:World) -> u64 { let n = w.things.len()*(88+48+112+8+4)+w.cells.len()*(80+32); for m in w.models { for l in m.levels { n += l.points.len()*24+l.pieces.len()*(96+80) } }; n }
+pub fn bytes(w:World) -> u64 { let n = w.things.len()*(88+48+112+8+64)+w.cells.len()*(88+32); for m in w.models { for l in m.levels { n += l.points.len()*24+l.pieces.len()*(96+80) } }; n }
 pub fn stand(t:Thing,p:rakt.spatial.Point) -> rakt.spatial.Point { put(pose(t),p) }
 /// The same for a thing of a world, without working out its turn again.
 /// `None` when no thing has this number now.
 pub fn stand_in(w:World,i:u64,p:rakt.spatial.Point) -> Option<rakt.spatial.Point> { if exists(w,i) && i < w.poses.len() { .Some(put(w.poses[i],p)) } else { .None } }
-priv fn turned(q:Pose,low:rakt.spatial.Point,high:rakt.spatial.Point) -> Box { let b = Box {low:FAR,high:DEEP}; for k in 0u64..8 { let p = put(q,rakt.spatial.v(if k&1 == 0 { low.x } else { high.x },if k&2 == 0 { low.y } else { high.y },if k&4 == 0 { low.z } else { high.z })); b.low = least(b.low,p); b.high = most(b.high,p) }; b }
+/// Along each world axis the coefficient sign chooses the extreme local
+/// corner. Keep the addition order of put, including at a clipping plane.
+priv fn extent(o:f64,x:f64,y:f64,z:f64,lo:rakt.spatial.Point,hi:rakt.spatial.Point) -> f64 {
+    o+x*(if x < 0.0 { hi.x } else { lo.x })+y*(if y < 0.0 { hi.y } else { lo.y })+z*(if z < 0.0 { hi.z } else { lo.z })
+}
+priv fn corner(q:Pose,lo:rakt.spatial.Point,hi:rakt.spatial.Point) -> rakt.spatial.Point {
+    rakt.spatial.v(extent(q.at.x,q.x.x,q.y.x,q.z.x,lo,hi),
+        extent(q.at.y,q.x.y,q.y.y,q.z.y,lo,hi),extent(q.at.z,q.x.z,q.y.z,q.z.z,lo,hi))
+}
+priv fn turned(q:Pose,low:rakt.spatial.Point,high:rakt.spatial.Point) -> Box {
+    .{low:corner(q,low,high),high:corner(q,high,low)}
+}
+priv fn finite_box(b:Box) -> bool {
+    std.f64.is_finite(b.low.x) && std.f64.is_finite(b.low.y) && std.f64.is_finite(b.low.z) &&
+        std.f64.is_finite(b.high.x) && std.f64.is_finite(b.high.y) && std.f64.is_finite(b.high.z)
+}
 
 /// Which steps run. `error_px` is the largest error of a simpler mesh on the
 /// screen. `blend` above 0 mixes two meshes over that part of the way to the
@@ -282,12 +346,12 @@ pub enum Reason { Outside, Hidden, Seen, New }
 /// is tested against their depth.
 pub struct Past { seen:Vec<bool>, idle:bool = false, poor:u64 = 0, waited:u64 = 0 }
 pub fn past(w:World) -> Past { .{seen:Vec.filled<bool>(w.things.len(),false)} }
-/// Did the last frames skip the test for hidden things?
+/// Will the next adaptive frame skip the full test for hidden things?
 pub fn idle(p:Past) -> bool { p.idle }
 /// `show` is 0 for a whole thing. While two meshes mix, pass it to `shows` for
 /// each pixel.
 @derive(Copy)
-pub struct Item { pub thing:u32, pub level:u8, pub piece:u32, pub show:u8 = 0 }
+pub struct Item { pub thing:u32, pub piece:u32, pub level:u8, pub show:u8 = 0 }
 /// Does a mixed mesh own this pixel? The two meshes share all pixels.
 pub fn shows(show:u8,x:u64,y:u64) -> bool {
     if show == 0 { return true }
@@ -306,6 +370,11 @@ pub struct Work { pub reasons:Vec<Reason>, waiting:Vec<u32>, spans:Vec<Span>, dr
 /// Things of one square that wait for a test.
 @derive(Copy)
 priv struct Span { cell:u32, from:u32, count:u32 }
+
+/// These describe the current frame. idle(past) describes the decision
+/// for a subsequent frame and can differ at a transition.
+pub fn testing(k:Work) -> bool { k.steps.hidden }
+pub fn surveying(k:Work) -> bool { k.steps.adapt && !k.steps.hidden }
 
 priv fn beyond(planes:[rakt.spatial.ClipPlane],b:Box) -> bool {
     for p in planes {
@@ -339,19 +408,44 @@ pub fn begin(w:World,lens:rakt.spatial.Projection,steps:Steps,p:Past) -> (List,W
 }
 /// The same on every core, with exactly the same lists.
 pub fn begin_shared(w:World,lens:rakt.spatial.Projection,steps:Steps,p:Past) -> (List,Work) needs { std.tasks.Tasks } {
+    let buffers = scratch()
+    let out = empty()
+    let k = begin_into(w,lens,steps,p,mut buffers,mut out)
+    (move out,move k)
+}
+
+pub fn empty() -> List { .{items:[],groups:[],triangles:0} }
+
+/// As begin_shared, but let the caller reuse the previous output and
+/// the workers' group buffers. No item from an older view is retained.
+pub fn begin_into(w:World,lens:rakt.spatial.Projection,steps:Steps,p:Past,mut buffers:Scratch,mut out:List) -> Work needs { std.tasks.Tasks } {
     let k = open(w,lens,steps,p)
+    if !k.steps.hidden && k.steps.together && k.count >= PARTS {
+        if layout(w,w.live) is .Some(order) {
+            visible_groups(w,mut k,order,mut buffers.batches,mut buffers.runs,mut out)
+            return move k
+        }
+    }
     let list = parts()
     std.tasks.par_for_chunks_mut(mut list,1) { i, q => look(w,k,p,i,mut q[0]) }
     let now = take(mut k,list)
-    std.tasks.par_for_chunks_mut(mut list,1) { i, q => pick(w,k,now,i,mut q[0]) }
-    let jobs = plan(w,mut k,list)
-    std.tasks.par_for_chunks_mut(mut list,1) { i, q => write(w,k,jobs,i,mut q[0]) }
-    (join_up(mut k,list),move k)
+    out = select_shared(w,mut k,now,mut list)
+    move k
 }
 priv fn open(w:World,lens:rakt.spatial.Projection,steps:Steps,p:Past) -> Work {
     let f = rakt.spatial.projection_frustum(lens)
     let k = Work {reasons:Vec.filled<Reason>(w.things.len(),.Outside),waiting:[],spans:[],drawn:[],tally:.{things:w.live},planes:[],lens:lens,steps:steps,pixels:lens.camera.focal_px*lens.height.to_f64()/180.0,count:if sane(w) { w.cells.len() } else { 0 }}
-    if steps.adapt && p.idle { k.steps.hidden = false }
+    // The plan stores only this frame's work. With the full test off,
+    // adapt means take a sample of the completed depth. An explicit
+    // hidden:false turns off both kinds of test.
+    k.steps.adapt = steps.adapt && steps.hidden
+    if k.steps.adapt && (p.waited == 0 || p.idle) {
+        // Without a profitable history, draw the full frustum first. A
+        // survey of its final depth can only change the next frame's plan.
+        k.steps.hidden = false
+        k.steps.adapt = p.waited%REST == 0
+    }
+    if !(steps.error_px > 0.0 && std.f64.is_finite(steps.error_px)) { k.steps.detail = false }
     k.steps.blend = std.num.clamp<f64>(if std.f64.is_finite(steps.blend) { steps.blend } else { 0.0 },0.0,0.9)
     for q in f.planes { k.planes.push(q) }
     k
@@ -362,9 +456,13 @@ priv fn look(w:World,k:Work,p:Past,part:u64,mut out:Part) {
         let n = w.cells[c].list.len()
         if n == 0 { continue }
         if k.steps.outside && beyond(k.planes.view_of(),w.cells[c].box) { out.tally.outside += n; out.tally.cells_outside += 1; continue }
+        // If even the opposite corner is inside every plane, the entire
+        // cell (including any stale, enlarged bounds) is in the frustum.
+        let edge = k.steps.outside && beyond(k.planes.view_of(),.{low:w.cells[c].box.high,high:w.cells[c].box.low})
         let from = out.other.len()
-        for i in w.cells[c].list {
-            if k.steps.outside && beyond(k.planes.view_of(),w.boxes[i.to_u64()]) { out.tally.outside += 1; continue }
+        for row in w.cells[c].list {
+            let i = row.slot
+            if edge && beyond(k.planes.view_of(),w.boxes[i.to_u64()]) { out.tally.outside += 1; continue }
             if !k.steps.hidden || i.to_u64() < p.seen.len() && p.seen[i.to_u64()] { out.now.push(i) } else { out.other.push(i) }
         }
         if out.other.len() > from { out.spans.push(.{cell:c.to_u32(),from:from.to_u32(),count:(out.other.len()-from).to_u32()}) }
@@ -383,13 +481,13 @@ priv fn take(mut k:Work,list:Vec<Part>) -> Vec<u32> {
     }
     for i in now { k.reasons[i.to_u64()] = .Seen }
     k.tally.seen += now.len()
-    k.drawn.append_copy(now)
+    if k.steps.hidden || surveying(k) { k.drawn.append_copy(now) }
     now
 }
 /// The second half: things that came into view. `depth` holds one over the
 /// depth of what the first half drew, bottom row first.
 pub fn finish(w:World,mut k:Work,depth:[f64]) -> List {
-    if !k.steps.hidden || !sane(w) || w.things.len() != k.reasons.len() { return .{items:[],groups:[],triangles:0} }
+    if !k.steps.hidden || k.waiting.is_empty() || !sane(w) || w.things.len() != k.reasons.len() { return empty() }
     let v = rakt.spatial.OcclusionView {epoch:1,view_id:1,lens:k.lens}
     let h = rakt.spatial.occlusion_hierarchy(v,depth)
     let list = parts()
@@ -403,17 +501,13 @@ pub fn finish(w:World,mut k:Work,depth:[f64]) -> List {
 }
 /// The same on every core, with exactly the same lists.
 pub fn finish_shared(w:World,mut k:Work,depth:[f64]) -> List needs { std.tasks.Tasks } {
-    if !k.steps.hidden || !sane(w) || w.things.len() != k.reasons.len() { return .{items:[],groups:[],triangles:0} }
+    if !k.steps.hidden || k.waiting.is_empty() || !sane(w) || w.things.len() != k.reasons.len() { return empty() }
     let v = rakt.spatial.OcclusionView {epoch:1,view_id:1,lens:k.lens}
     let h = rakt.spatial.occlusion_hierarchy(v,depth)
     let list = parts()
     std.tasks.par_for_chunks_mut(mut list,1) { i, q => test_hidden(w,k,h,v,i,mut q[0]) }
     let now = tested(mut k,list)
-    let list = parts()
-    std.tasks.par_for_chunks_mut(mut list,1) { i, q => pick(w,k,now,i,mut q[0]) }
-    let jobs = plan(w,mut k,list)
-    std.tasks.par_for_chunks_mut(mut list,1) { i, q => write(w,k,jobs,i,mut q[0]) }
-    join_up(mut k,list)
+    select_shared(w,mut k,now,mut list)
 }
 priv fn test_hidden(w:World,k:Work,h:rakt.spatial.OcclusionHierarchy,v:rakt.spatial.OcclusionView,part:u64,mut out:Part) {
     let q = rakt.spatial.occlusion_probe(h,v)
@@ -424,6 +518,16 @@ priv fn test_hidden(w:World,k:Work,h:rakt.spatial.OcclusionHierarchy,v:rakt.spat
         out.tally.tested += 1
         let whole = rakt.spatial.occlusion_hidden(h,q,box.low,box.high)
         if whole { out.tally.cells_hidden += 1 }
+        if whole && c.count.to_u64() == w.cells[c.cell.to_u64()].list.len() {
+            // All members are waiting. Read their models in cell order,
+            // avoiding a random pose lookup for each covered object.
+            for row in w.cells[c.cell.to_u64()].list {
+                out.other.push(row.slot)
+                let m = row.model
+                out.tally.saved += w.models[m].levels[w.models[m].levels.len()-1].points.len()/3
+            }
+            continue
+        }
         for j in c.from.to_u64()..(c.from+c.count).to_u64() {
             let i = k.waiting[j]
             if !whole { out.tally.tested += 1 }
@@ -448,7 +552,7 @@ priv fn tested(mut k:Work,list:Vec<Part>) -> Vec<u32> {
     }
     for i in now { k.reasons[i.to_u64()] = .New }
     k.tally.fresh += now.len()
-    k.drawn.append_copy(now)
+    if k.steps.hidden || surveying(k) { k.drawn.append_copy(now) }
     now
 }
 /// After both halves, note what the finished picture shows. `depth` is that of
@@ -457,6 +561,7 @@ pub fn remember(w:World,mut k:Work,depth:[f64],mut p:Past) {
     if !before(w,k,mut p) { return }
     let v = rakt.spatial.OcclusionView {epoch:2,view_id:1,lens:k.lens}
     let h = rakt.spatial.occlusion_hierarchy(v,depth)
+    if surveying(k) && !worth_testing(w,k,h,v,mut p) { return }
     let list = parts()
     for i in 0..PARTS { recall(w,k,h,v,i,mut list[i]) }
     after(k,list,mut p)
@@ -466,24 +571,69 @@ pub fn remember_shared(w:World,mut k:Work,depth:[f64],mut p:Past) needs { std.ta
     if !before(w,k,mut p) { return }
     let v = rakt.spatial.OcclusionView {epoch:2,view_id:1,lens:k.lens}
     let h = rakt.spatial.occlusion_hierarchy(v,depth)
+    if surveying(k) && !worth_testing(w,k,h,v,mut p) { return }
     let list = parts()
-    std.tasks.par_for_chunks_mut(mut list,1) { i, q => recall(w,k,h,v,i,mut q[0]) }
+    if k.drawn.len() < 256 {
+        for i in 0..PARTS { recall(w,k,h,v,i,mut list[i]) }
+    } else {
+        std.tasks.par_for_chunks_mut(mut list,1) { i, q => recall(w,k,h,v,i,mut q[0]) }
+    }
     after(k,list,mut p)
 }
 /// Frames without gain before the test rests, and how long it rests.
 priv const POOR:u64 = 8
-priv const REST:u64 = 60
+priv const REST:u64 = 12
+priv const SAMPLE:u64 = 512
+
+/// Visit one slot in each interval, rotating within the interval rather
+/// than stepping by a fixed stride. Even power-of-two worlds get full
+/// coverage over time. An estimate is never evidence to omit a draw.
+priv fn sample_slot(n:u64,count:u64,i:u64,round:u64) -> u64 {
+    let a = i*n/count
+    let b = (i+1)*n/count
+    a+(round+i)%(b-a)
+}
+
+priv fn worth_testing(w:World,k:Work,h:rakt.spatial.OcclusionHierarchy,v:rakt.spatial.OcclusionView,mut p:Past) -> bool {
+    let probe = rakt.spatial.occlusion_probe(h,v)
+    let n = k.drawn.len()
+    let count = std.num.min<u64>(n,SAMPLE)
+    // Count only rest frames, including the survey at the start of
+    // each interval. Active frames pause this clock, so waking and
+    // resting again continues coverage instead of sampling slot zero.
+    let round = p.waited/REST
+    let saved = 0u64
+    let visible = 0u64
+    for j in 0..count {
+        let i = k.drawn[sample_slot(n,count,j,round)].to_u64()
+        let b = w.boxes[i]
+        if rakt.spatial.occlusion_hidden(h,probe,b.low,b.high) {
+            let m = w.poses[i].model
+            saved += w.models[m].levels[w.models[m].levels.len()-1].points.len()/3
+        } else { visible += 1 }
+    }
+    p.waited += 1
+    p.poor = 0
+    // A visible thing needs a new test every frame. A covered cell can
+    // eliminate many things with one test. Use an optimistic estimate
+    // here and let the exact test counts decide whether to stay active.
+    p.idle = count == 0 || saved.to_f64() < visible.to_f64()*k.steps.test_worth
+    if p.idle { for i in k.drawn { p.seen[i.to_u64()] = true } }
+    !p.idle
+}
+
 priv fn before(w:World,k:Work,mut p:Past) -> bool {
     if !sane(w) || w.things.len() != k.reasons.len() { return false }
     if p.seen.len() > w.things.len() { p.seen.truncate(w.things.len()) }
-    for i in 0..p.seen.len() { p.seen[i] = false }
     while p.seen.len() < w.things.len() { p.seen.push(false) }
-    if !k.steps.hidden {
-        // Nothing was tested. All that was in view counts as seen.
-        for i in k.drawn { p.seen[i.to_u64()] = true }
-        if p.idle { p.waited += 1; if p.waited >= REST { p.idle = false; p.poor = POOR-3 } }
+    if !k.steps.hidden && !surveying(k) {
+        // No depth test or survey. Copy the per-slot answer directly
+        // without making and then scattering a second list of slots.
+        for i in 0..p.seen.len() { p.seen[i] = k.reasons[i] == .Seen }
+        if p.idle && p.waited%REST != 0 { p.waited += 1 }
         return false
     }
+    for i in 0..p.seen.len() { p.seen[i] = false }
     true
 }
 priv fn recall(w:World,k:Work,h:rakt.spatial.OcclusionHierarchy,v:rakt.spatial.OcclusionView,part:u64,mut out:Part) {
@@ -493,17 +643,18 @@ priv fn recall(w:World,k:Work,h:rakt.spatial.OcclusionHierarchy,v:rakt.spatial.O
 }
 priv fn after(k:Work,list:Vec<Part>,mut p:Past) {
     for q in list { for i in q.now { p.seen[i.to_u64()] = true } }
-    if !k.steps.adapt { return }
+    if !k.steps.adapt || !k.steps.hidden { return }
     // Each drawn thing was tested once more, for the next frame.
     let cost = (k.tally.tested+k.drawn.len()).to_f64()*k.steps.test_worth
     p.poor = if k.tally.saved.to_f64() < cost { p.poor+1 } else { 0 }
-    if p.poor >= POOR { p.idle = true; p.waited = 0 }
+    if p.poor >= POOR { p.idle = true }
 }
 
 /// Perspective can magnify a displacement along the viewing ray's depth
 /// axis as well as sideways. The largest local magnification is
 /// focal * distance / depth². Bound it over the whole box, which contains
 /// both levels and the segments between corresponding points.
+@inline(always)
 priv fn pixel_gain(b:Box,p:rakt.spatial.Projection,pixels:f64) -> Option<f64> {
     let low = rakt.spatial.minus(b.low,p.camera.eye)
     let high = rakt.spatial.minus(b.high,p.camera.eye)
@@ -522,12 +673,16 @@ priv fn pixel_gain(b:Box,p:rakt.spatial.Projection,pixels:f64) -> Option<f64> {
 
 /// The mesh that fits, and how it mixes with the next finer one: 0 for not at
 /// all, else its part of 16 pixels.
+@inline(always)
 priv fn suited(w:World,k:Work,i:u64) -> (u64,u64) {
     if !k.steps.detail { return (0,0) }
+    choose(w,k,i,w.poses[i].model,w.poses[i].scale)
+}
+@inline(always)
+priv fn choose(w:World,k:Work,i:u64,m:u64,scale:f64) -> (u64,u64) {
     let gain = pixel_gain(w.boxes[i],k.lens,k.pixels) ?? return (0,0)
-    let m = w.poses[i].model
     let count = w.models[m].levels.len()
-    let size = w.poses[i].scale*gain
+    let size = scale*gain
     let l = 0u64
     while l+1 < count && w.models[m].levels[l+1].error*size <= k.steps.error_px { l += 1 }
     if l == 0 || k.steps.blend <= 0.0 { return (l,0) }
@@ -549,25 +704,35 @@ priv fn pick(w:World,k:Work,list:Vec<u32>,part:u64,mut out:Part) {
         if mix > 0 && mix < 16 { out.tally.mixed += 1; out.picks.push(.{key:(m*8+l-1).to_u32(),thing:list[j],show:128+mix.to_u8(),faces:facing(w,k,i,l-1,mut out.tally)}) }
     }
 }
+/// Bring the eye to the thing instead of the piece to the world.
+@inline(always)
+priv fn local_eye(q:Pose,eye:rakt.spatial.Point) -> rakt.spatial.Point {
+    let d = rakt.spatial.minus(eye,q.at)
+    let s = 1.0/(q.scale*q.scale)
+    rakt.spatial.v(rakt.spatial.dot(d,q.x)*s,rakt.spatial.dot(d,q.y)*s,rakt.spatial.dot(d,q.z)*s)
+}
 /// One bit for each of the first 64 pieces that may show its front.
 priv fn facing(w:World,k:Work,i:u64,l:u64,mut t:Tally) -> u64 {
     let m = w.poses[i].model
     if !k.steps.facing || l >= w.sights[m].len() { return u64.MAX }
-    let q = w.poses[i]
-    // Bring the eye to the thing instead of the piece to the world.
-    let d = rakt.spatial.minus(k.lens.camera.eye,q.at)
-    let s = 1.0/(q.scale*q.scale)
-    let e = rakt.spatial.v(rakt.spatial.dot(d,q.x)*s,rakt.spatial.dot(d,q.y)*s,rakt.spatial.dot(d,q.z)*s)
+    face_mask(w.sights[m][l].view_of(),local_eye(w.poses[i],k.lens.camera.eye),mut t)
+}
+@inline(always)
+priv fn face_mask(faces:[Sight],e:rakt.spatial.Point,mut t:Tally) -> u64 {
+    if !std.f64.is_finite(e.x) || !std.f64.is_finite(e.y) || !std.f64.is_finite(e.z) { return u64.MAX }
     let bits = u64.MAX
-    for n in 0..std.num.min<u64>(w.sights[m][l].len(),64) { if away(w.sights[m][l][n],e) { bits &= ~(1u64<<n.to_u8()); t.pieces_away += 1 } }
+    for n in 0..std.num.min<u64>(faces.len(),64) { if away(faces[n],e) { bits &= ~(1u64<<n.to_u8()) } }
+    t.pieces_away += std.u64.popcount(~bits)
     bits
 }
 /// Does a whole piece show its back to an eye in the space of its mesh?
+@inline(always)
 priv fn away(c:Sight,e:rakt.spatial.Point) -> bool {
     if c.cut <= 0.0 { return false }
     let v = rakt.spatial.minus(e,c.mid)
     let front = rakt.spatial.dot(v,c.way)*c.cut
     if front >= 0.0 { return false }
+    if c.spread == 0.0 { return front < -c.along-0.000001 }
     let far = std.f64.sqrt(rakt.spatial.dot(v,v))
     front < -(c.spread*(far+c.reach)+c.along)-0.000001
 }
@@ -582,9 +747,7 @@ priv fn plan(w:World,mut k:Work,list:Vec<Part>) -> Jobs {
     let counts = Vec.filled<u64>(w.models.len()*8+1,0)
     for q in list {
         total += q.picks.len()
-        k.tally.pieces_away += q.tally.pieces_away
-        k.tally.mixed += q.tally.mixed
-        for l in 0u64..8 { k.tally.levels[l] += q.tally.levels[l] }
+        count_picks(mut k.tally,q.tally)
         if k.steps.together { for c in q.picks { counts[c.key.to_u64()+1] += 1 } }
     }
     let weight = 0u64
@@ -628,4 +791,249 @@ priv fn join_up(mut k:Work,list:Vec<Part>) -> List {
         out.triangles += q.triangles
     }
     out
+}
+
+priv fn count_picks(mut t:Tally,q:Tally) {
+    t.pieces_away += q.pieces_away
+    t.mixed += q.mixed
+    for l in 0u64..8 { t.levels[l] += q.levels[l] }
+}
+
+/// Many instances of a few models can write their final items in one pass.
+/// Limit the number of per-part lists even if the game has millions of
+/// distinct meshes. The general path also handles pieces beyond the mask.
+/// level() orders the normal buckets +X,-X,+Y,-Y,+Z,-Z. Only use
+/// six simple plane tests when the verified cones really are those axes.
+/// Retain the two subtractions of away at the exact face boundary.
+@derive(Copy)
+priv struct Planes { mid:[f64;6] = [0.0;6], limit:[f64;6] = [0.0;6], exact:bool = false }
+priv fn planes(faces:[Sight]) -> Planes {
+    let out = Planes {}
+    if faces.len() != 6 { return out }
+    for i in 0u64..6 {
+        let f = faces[i]
+        let dir:f64 = if i%2 == 0 { 1.0 } else { -1.0 }
+        if f.cut != 1.0 || f.spread != 0.0 ||
+           f.way.x != (if i < 2 { dir } else { 0.0 }) ||
+           f.way.y != (if i >= 2 && i < 4 { dir } else { 0.0 }) ||
+           f.way.z != (if i >= 4 { dir } else { 0.0 }) { return out }
+        out.mid[i] = if i < 2 { f.mid.x } else if i < 4 { f.mid.y } else { f.mid.z }
+        out.limit[i] = -f.along-0.000001
+    }
+    out.exact = true
+    out
+}
+@inline(always)
+priv fn sides(p:Planes,e:rakt.spatial.Point) -> u64 {
+    if !std.f64.is_finite(e.x) || !std.f64.is_finite(e.y) || !std.f64.is_finite(e.z) { return u64.MAX }
+    let hidden = if e.x-p.mid[0] < p.limit[0] { 1u64 } else { 0 }
+    if p.mid[1]-e.x < p.limit[1] { hidden |= 2 }
+    if e.y-p.mid[2] < p.limit[2] { hidden |= 4 }
+    if p.mid[3]-e.y < p.limit[3] { hidden |= 8 }
+    if e.z-p.mid[4] < p.limit[4] { hidden |= 16 }
+    if p.mid[5]-e.z < p.limit[5] { hidden |= 32 }
+    ~hidden
+}
+// Each bin already fixes the model, level and piece. Only the slot
+// and fade vary per item. Bound the slot count including inactive holes.
+priv const SLOT_MASK:u32 = 16777215
+priv const WRITE_BLOCK:u64 = 8192
+priv struct Pack { first:u64 = 0, mask:u64 = 0, sides:Planes = .{} }
+priv struct Layout { levels:Vec<Pack>, last:Vec<u64>, pieces:u64 = 0, error:f64 = 0.0 }
+priv fn layout(w:World,n:u64) -> Option<Layout> {
+    let limit = std.num.min<u64>(256,n/PARTS)
+    if w.things.len() > SLOT_MASK.to_u64()+1 || n < 2048 || w.models.len() > limit { return .None }
+    let out = Layout {levels:Vec.filled<Pack>(w.models.len()*8,.{}),last:Vec.with_capacity(w.models.len())}
+    for m in 0..w.models.len() {
+        out.last.push(w.models[m].levels.len()-1)
+        out.error = std.f64.max(out.error,w.models[m].levels[w.models[m].levels.len()-1].error)
+        for l in 0..w.models[m].levels.len() {
+            let count = w.models[m].levels[l].pieces.len()
+            if count > 64 || out.pieces+count > limit { return .None }
+            out.levels[m*8+l].first = out.pieces
+            out.levels[m*8+l].mask = if count < 64 { (1u64<<count.to_u8())-1 } else { u64.MAX }
+            if count == 6 && l < w.sights[m].len() {
+                out.levels[m*8+l].sides = planes(w.sights[m][l].view_of())
+            }
+            out.pieces += count
+        }
+    }
+    .Some(move out)
+}
+
+/// One set per view. Only capacities survive a call, never a draw decision.
+pub struct Scratch { batches:Vec<Batches>, runs:Vec<BinRun> = [] }
+pub fn scratch() -> Scratch { .{batches:[]} }
+
+priv struct Batches { bins:Vec<Vec<u32>> = [], now:Vec<u32> = [], tally:Tally = .{} }
+@inline(always)
+priv fn batch(w:World,k:Work,order:Layout,row:Resident,l:u64,show:u8,mut bins:[Vec<u32>],mut tally:Tally) {
+    let thing = row.slot
+    let i = thing.to_u64()
+    let m = row.model
+    let id = m*8+l
+    let first = order.levels[id].first
+    let mask = order.levels[id].mask
+    if k.steps.facing && l < w.sights[m].len() {
+        let d = rakt.spatial.minus(k.lens.camera.eye,row.at)
+        let s = 1.0/(row.scale*row.scale)
+        let e = if row.upright { rakt.spatial.v((d.x*row.x+d.z*row.z)*s,d.y*row.scale*s,(-d.x*row.z+d.z*row.x)*s) }
+                else { local_eye(w.poses[i],k.lens.camera.eye) }
+        if order.levels[id].sides.exact {
+            let keep = sides(order.levels[id].sides,e)
+            tally.pieces_away += std.u64.popcount(~keep)
+            mask &= keep
+        } else { mask &= face_mask(w.sights[m][l].view_of(),e,mut tally) }
+    }
+    let entry = thing|(show.to_u32()<<24)
+    while mask != 0 {
+        let piece = std.u64.trailing_zeros(mask)
+        bins[first+piece].push(entry)
+        mask &= mask-1
+    }
+}
+priv fn clear_batches(order:Layout,mut out:Batches) {
+    out.now.clear()
+    out.tally = .{}
+    while out.bins.len() < order.pieces { out.bins.push([]) }
+    for i in 0..out.bins.len() { out.bins[i].clear() }
+}
+/// Model, level, piece, then contiguous input range. This is the same
+/// stable order as plan and write, independent of task completion order.
+priv struct BinRun { start:u64, piece:u32, bin:u16, part:u8, level:u8 }
+priv fn fill_items(batches:Vec<Batches>,runs:Vec<BinRun>,at:u64,mut dst:[Item]) {
+    // Each task writes exactly its slice of the output. Find the run
+    // containing its first item, then walk the overlapping runs in order.
+    let lo = 0u64
+    let hi = runs.len()
+    while lo+1 < hi {
+        let mid = (lo+hi)/2
+        if runs[mid].start <= at { lo = mid } else { hi = mid }
+    }
+    let end = at+dst.len()
+    for j in lo..runs.len() {
+        let g = runs[j]
+        if g.start >= end { break }
+        let a = std.num.max<u64>(at,g.start)
+        let b = std.num.min<u64>(end,g.start+batches[g.part.to_u64()].bins[g.bin.to_u64()].len())
+        let src = batches[g.part.to_u64()].bins[g.bin.to_u64()].view_of()
+        for i in a..b {
+            let q = src[i-g.start]
+            dst[i-at] = .{thing:q&SLOT_MASK,level:g.level,piece:g.piece,show:(q>>24).to_u8()}
+        }
+    }
+}
+priv fn collect_groups(w:World,mut k:Work,order:Layout,batches:Vec<Batches>,mut spans:Vec<BinRun>,mut out:List) needs { std.tasks.Tasks } {
+    let total = 0u64
+    for q in batches { count_picks(mut k.tally,q.tally) }
+    out.groups.clear()
+    out.triangles = 0
+    spans.clear()
+    spans.reserve(order.pieces*PARTS)
+    out.groups.reserve(order.pieces)
+    for m in 0..w.models.len() {
+        for l in 0..w.models[m].levels.len() {
+            let first = order.levels[m*8+l].first
+            for n in 0..w.models[m].levels[l].pieces.len() {
+                let from = total
+                for i in 0..batches.len() {
+                    let len = batches[i].bins[first+n].len()
+                    if len == 0 { continue }
+                    spans.push(.{bin:(first+n).to_u16(),part:i.to_u8(),start:total,level:l.to_u8(),piece:n.to_u32()})
+                    total += len
+                }
+                let count = total-from
+                if count == 0 { continue }
+                out.groups.push(.{model:m,level:l,piece:n,from:from,count:count})
+                out.triangles += w.models[m].levels[l].pieces[n].count/3*count
+            }
+        }
+    }
+    // Reuse the previous storage. Only growth needs initialization.
+    // Every item, including the retained prefix, is written below.
+    if out.items.len() > total { out.items.truncate(total) }
+    out.items.reserve(total-out.items.len())
+    while out.items.len() < total { out.items.push(.{thing:0,level:0,piece:0}) }
+    if total == 0 { return }
+    if total <= WRITE_BLOCK {
+        fill_items(batches,spans,0,mut out.items)
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut out.items,WRITE_BLOCK) { n, dst =>
+        fill_items(batches,spans,n*WRITE_BLOCK,mut dst)
+    }
+}
+
+priv fn select_shared(w:World,mut k:Work,now:Vec<u32>,mut list:Vec<Part>) -> List needs { std.tasks.Tasks } {
+    if now.is_empty() { return empty() }
+    // A street view may have only a few dozen survivors. Two extra
+    // worker barriers can cost more than making the entire small list.
+    if now.len() < 256 {
+        for i in 0..PARTS { pick(w,k,now,i,mut list[i]) }
+        let jobs = plan(w,mut k,list)
+        for i in 0..PARTS { write(w,k,jobs,i,mut list[i]) }
+        return join_up(mut k,list)
+    }
+    std.tasks.par_for_chunks_mut(mut list,1) { i, q => pick(w,k,now,i,mut q[0]) }
+    let jobs = plan(w,mut k,list)
+    std.tasks.par_for_chunks_mut(mut list,1) { i, q => write(w,k,jobs,i,mut q[0]) }
+    join_up(mut k,list)
+}
+
+/// A cell encloses every instance in it, so its nearest depth and
+/// farthest corner give an upper bound on each projected error.
+priv fn coarse_cell(c:Cell,k:Work,order:Layout) -> bool {
+    if !k.steps.detail { return false }
+    let gain = pixel_gain(c.box,k.lens,k.pixels) ?? return false
+    order.error*(c.largest*gain) < k.steps.error_px*(1.0-k.steps.blend)*0.999999
+}
+
+priv fn visible_part(w:World,k:Work,order:Layout,part:u64,mut out:Batches) {
+    clear_batches(order,mut out)
+    let bins = out.bins.slice_mut(0,order.pieces)
+    let (a,b) = share(k.count,part)
+    for c in a..b {
+        let n = w.cells[c].list.len()
+        if n == 0 { continue }
+        let box = w.cells[c].box
+        if k.steps.outside && beyond(k.planes.view_of(),box) {
+            out.tally.outside += n
+            out.tally.cells_outside += 1
+            continue
+        }
+        let edge = k.steps.outside && beyond(k.planes.view_of(),.{low:box.high,high:box.low})
+        let coarse = coarse_cell(w.cells[c],k,order)
+        for row in w.cells[c].list {
+            let slot = row.slot
+            let i = slot.to_u64()
+            if edge && beyond(k.planes.view_of(),w.boxes[i]) { out.tally.outside += 1; continue }
+            out.now.push(slot)
+            let (l,mix) = if coarse { (order.last[row.model],0u64) }
+                else if k.steps.detail { choose(w,k,i,row.model,row.scale) }
+                else { (0u64,0u64) }
+            out.tally.levels[l] += 1
+            batch(w,k,order,row,l,mix.to_u8()%16,mut bins,mut out.tally)
+            if mix > 0 && mix < 16 {
+                out.tally.mixed += 1
+                batch(w,k,order,row,l-1,128+mix.to_u8(),mut bins,mut out.tally)
+            }
+        }
+    }
+}
+priv fn visible_groups(w:World,mut k:Work,order:Layout,mut batches:Vec<Batches>,mut runs:Vec<BinRun>,mut out:List) needs { std.tasks.Tasks } {
+    while batches.len() < PARTS { batches.push(.{}) }
+    std.tasks.par_for_chunks_mut(mut batches,1) { i, q => visible_part(w,k,order,i,mut q[0]) }
+    if surveying(k) {
+        let n = 0u64
+        for q in batches { n += q.now.len() }
+        k.drawn.reserve(n)
+    }
+    for q in batches {
+        k.tally.outside += q.tally.outside
+        k.tally.cells_outside += q.tally.cells_outside
+        if surveying(k) { k.drawn.append_copy(q.now) }
+        for i in q.now { k.reasons[i.to_u64()] = .Seen }
+        k.tally.seen += q.now.len()
+    }
+    collect_groups(w,mut k,order,batches,mut runs,mut out)
 }
