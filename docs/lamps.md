@@ -16,6 +16,8 @@ A `Lamp` has a place, a reach and a power, and can be a spot. Its light falls wi
 
 ## The sun
 
+For fixed memory and a maximum number of redraws each frame, use [paged sunlight](sun-pages.md).
+
 1. `rings` plans up to eight pictures, small ones near the eye and large ones far away. Take the direction from `rakt.atmosphere.sunlight`.
 2. `cast` draws them.
 3. `sunlit` tells how much sun reaches a place. Neighbouring rings mix over the last tenth, so no line shows.
