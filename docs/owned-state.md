@@ -73,7 +73,7 @@ action, retires and reuses a mesh slot, logs shader misses, draws a pixel
 and checks direct sound travel time. Expect the exact report below.
 
 ```json
-{"seed":213,"placed":256,"connected":256,"drawn":256,"heard":256,"colors":2070696188}
+{"ok":true,"seed":213,"placed":256,"connected":256,"drawn":256,"heard":256,"colors":2070696188}
 ```
 
 The shared [benchmark suite](benchmarks.md) also compiles a small external
@@ -82,7 +82,7 @@ The second attempts to write back the same values in 28 representative
 fields. The compiler must identify every field and caller. An unrelated
 build error fails the check. Neither source is executed.
 
-To compare CPU costs, run `blood run rakt.compare -- HEAD^1` on this change
+To compare CPU costs, run `blood run rakt.compare -- c722ce3906fa8c0d787c4c7eb42a7c001f9f49c3` on this change
 with an idle host. It alternates the two release builds across 11 paths
 and checks work, allocation counts and timing. For a separate check on
 code generation, use `blood build prism.hotpaths --release --emit ir -o hot.ll`
