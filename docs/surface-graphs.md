@@ -386,6 +386,25 @@ three codes. Both objects on each path must change at least 20,000
 pixels between edits. Add `-- --metal` on Apple Silicon or `-- --windows`
 on Windows for the native rows.
 
+### Check failed submissions and comparisons
+
+Run the control for the available device from the exported consumer.
+
+```sh
+blood run nodedx.main --release -- --fourth
+blood run nodeverify.main --release -- --resident-fourth
+blood run nodeverify.main --release -- --resident-pending
+```
+
+The first two commands deliberately set the last comparison to four
+codes after the real readbacks. Expect exit 1 with `ok` false and the
+four diagnostic rows intact. A recipe failure survives clean teardown.
+The final command submits a real Vulkan dispatch, simulates a timeout
+and a failed idle wait, then waits for the real fence before releasing
+the buffers and pipeline. Expect exit 0, fault code 2, zero rows from
+the failed attempt and 262,144 verified samples on the reused device.
+The validation layer must stay quiet on both streams.
+
 ### Linux results
 
 Blood 0.0.19 release on an AMD EPYC 7763. CPU columns are medians of nine

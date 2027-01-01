@@ -1,16 +1,9 @@
 namespace nodeverify
 
-/// A wait failure can leave submitted buffers in use. Drain the device
-/// before the caller starts unwinding its owned resources.
-priv fn finished(mut d:vulkan.Device,mut p:vulkan.Pen) -> Result<u64,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap } {
-    match vulkan.finish(mut d,mut p) {
-        .Ok(ns) => .Ok(ns)
-        .Err(e) => { let _ = vulkan.Vk.wait_idle(d.handle); .Err(move e) }
-    }
-}
+priv enum Control { Clean, Fourth, Pending }
 
 priv fn frames(mut d:vulkan.Device,mut p:vulkan.Pen,a:rakt.surface_graph.Atlas,
-        mut t:nodecheck.Trial,pipeline:u64,mut b:Vec<vulkan.Buffer>) -> Result<bool,vulkan.Fault>
+        mut t:nodecheck.Trial,pipeline:u64,mut b:Vec<vulkan.Buffer>,control:Control) -> Result<bool,vulkan.Fault>
         needs { vulkan.Vk,vulkan.Heap,std.sys.Fs } {
     let cap = rakt.surface_graph.capacity(t.batch)
     let w = vulkan.words()
@@ -30,7 +23,9 @@ priv fn frames(mut d:vulkan.Device,mut p:vulkan.Pen,a:rakt.surface_graph.Atlas,
             !vulkan.upload_span(b[2],0,invalid.view_of()[..size]) { return .Err(.{call:"upload",code:-1}) }
         let _ = vulkan.begin(d,mut p)?
         if !vulkan.run(d,mut p,pipeline,w,rakt.surface_graph.groups(t.batch)) { return .Err(.{call:"dispatch",code:-1}) }
-        let ns = finished(mut d,mut p)?
+        // Both paths drain submitted work before bound releases any of it.
+        let ns = if control is .Pending && step==0 { vulkan.finish_wait_control(mut d,mut p)? }
+            else { vulkan.finish(mut d,mut p)? }
         data.resize(size,0)
         if !vulkan.read_span(b[2],0,mut data.slice_mut(0,size)) || !nodecheck.inspect(mut t,a,data.view_of(),ns) {
             return .Err(.{call:"readback $step",code:-1})
@@ -40,7 +35,7 @@ priv fn frames(mut d:vulkan.Device,mut p:vulkan.Pen,a:rakt.surface_graph.Atlas,
 }
 
 priv fn bound(mut d:vulkan.Device,mut p:vulkan.Pen,a:rakt.surface_graph.Atlas,mut r:nodecheck.DeviceReport,
-        id:u64) -> Result<bool,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+        id:u64,control:Control) -> Result<bool,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
     let t = nodecheck.trial(a,id) ?? return .Err(.{call:"recipe $id",code:-1})
     let k = rakt.surface_graph.batch_kernel(t.batch)
     let .Ok(source) = rakt.shade.write(k,.Glsl) else { return .Err(.{call:"shader",code:-1}) }
@@ -52,16 +47,17 @@ priv fn bound(mut d:vulkan.Device,mut p:vulkan.Pen,a:rakt.surface_graph.Atlas,mu
     }
     r.pipelines += 1
     let buffers:Vec<vulkan.Buffer> = []
-    let result = frames(mut d,mut p,a,mut t,pipeline,mut buffers)
+    let result = frames(mut d,mut p,a,mut t,pipeline,mut buffers,control)
     for b in move buffers { vulkan.drop_buffer(d,move b) }
     vulkan.drop_pipeline(d,pipeline)
     vulkan.drop_shader(d,module)
     let _ = result?
+    if control is .Fourth { nodecheck.fourth_control(mut t) }
     if !nodecheck.record(mut r,move t) { return .Err(.{call:"comparison $id",code:-1}) }
     .Ok(true)
 }
 
-priv fn check_all(mut p:vulkan.Pen,mut r:nodecheck.DeviceReport) -> Result<bool,vulkan.Fault>
+priv fn check_all(mut p:vulkan.Pen,mut r:nodecheck.DeviceReport,control:Control) -> Result<bool,vulkan.Fault>
         needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
     let a = nodecheck.maps() ?? return .Err(.{call:"maps",code:-1})
     let d = vulkan.open(mut p,"",true,[])?
@@ -69,22 +65,48 @@ priv fn check_all(mut p:vulkan.Pen,mut r:nodecheck.DeviceReport) -> Result<bool,
     r.software = d.kind==4
     r.validation = true
     for id in 0u64..4 {
-        if bound(mut d,mut p,a,mut r,id) is .Err(e) {
+        if bound(mut d,mut p,a,mut r,id,control) is .Err(e) {
             vulkan.shut(move d)
             return .Err(move e)
         }
     }
     vulkan.shut(move d)
-    r.ok = r.pipelines==4 && r.rows.len()==4
-    .Ok(r.ok)
+    .Ok(true)
 }
 
-priv fn resident() -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
-    let p = vulkan.pen(262144) ?? return 2
+@derive(std.Json)
+priv struct Drain {
+    ok:bool, software:bool, fault:str, code:i32, rejected_rows:u64, reused:bool, checked:u64
+}
+
+priv fn pending(mut p:vulkan.Pen) -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let a = nodecheck.maps() ?? return 2
+    let .Ok(d) = vulkan.open(mut p,"",true,[]) else { return 2 }
+    defer vulkan.shut(move d)
     let r = nodecheck.DeviceReport {backend:"Vulkan"}
-    let result = check_all(mut p,mut r)
-    vulkan.drop_pen(move p)
+    let (call,code) = match bound(mut d,mut p,a,mut r,0,.Pending) {
+        .Ok(_) => ("",0i32), .Err(e) => (e.call.clone(),e.code)
+    }
+    let rows = r.rows.len()
+    let drained = code==2 && call=="vkWaitForFences took too long (vkDeviceWaitIdle -1, fence completed)"
+    // The first submit returned a fault. Rebuild the same recipe and check
+    // every readback on the very same device, command buffer and fence.
+    let reused = drained && !d.lost && rows==0 && bound(mut d,mut p,a,mut r,0,.Clean) is .Ok(true)
+    let checked = if r.rows.len()==1 { r.rows[0].samples } else { 0u64 }
+    let report = Drain {ok:reused && checked==262144 && r.pipelines==2,software:d.kind==4,
+        fault:call,code:code,rejected_rows:rows,reused:reused,checked:checked}
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 3
+    if report.ok { 0 } else { 1 }
+}
+
+priv fn resident(control:Control) -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let p = vulkan.pen(262144) ?? return 2
+    defer vulkan.drop_pen(move p)
+    if control is .Pending { return pending(mut p) }
+    let r = nodecheck.DeviceReport {backend:"Vulkan"}
+    let result = check_all(mut p,mut r,control)
+    let status = nodecheck.exit_status(mut r,result is .Ok(true),true)
     if result is .Err(why) { std.sys.Stdio.eprintln("${why.call} ${why.code}") }
     std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
-    if r.ok { 0 } else { 1 }
+    status
 }
