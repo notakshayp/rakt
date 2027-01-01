@@ -1,0 +1,132 @@
+namespace rakt.partition
+
+/// One fixed buffer per read credit. A buffer is either free, travelling
+/// with its request, or waiting in a completion. A cancelled request still
+/// owns its buffer until the owner collects it.
+pub struct Reader {
+    priv free:Vec<std.bytes.Bytes>
+    priv posted:u64 = 0
+}
+
+pub struct Parcel {
+    priv job:Read
+    priv bytes:std.bytes.Bytes
+    priv worker:u64 = 0
+}
+
+/// Only the two channels are shared with the workers. The world and the
+/// free list remain exclusively on the game thread.
+pub struct Desk {
+    priv jobs:std.sync.Channel<Parcel>
+    priv replies:std.sync.Channel<Parcel>
+    priv world:u64
+    priv lanes:u64
+    priv size:u64
+}
+
+@derive(Copy,Eq)
+pub enum ResultKind { Accepted, Damaged, Late }
+@derive(Copy)
+pub struct Receipt { pub job:Read, pub outcome:ResultKind, pub worker:u64, pub bytes:u64 }
+
+/// The original owner reservation already includes one 8 KiB reply and
+/// one external Read per lane. Add both channel rings, free and completion
+/// list metadata and 4 KiB for the additional allocation headers.
+pub fn reader_bytes(w:World) -> u64 {
+    w.totals.reserved_bytes+4096+std.mem.size_of<Reader>()+std.mem.size_of<Desk>()+
+        std.mem.size_of<Vec<Receipt>>()+w.limits.reads*(2*std.mem.size_of<Parcel>()+
+        std.mem.size_of<std.bytes.Bytes>()+std.mem.size_of<Receipt>())
+}
+
+/// Start before advancing the world. Use one reader and desk per world.
+pub fn reader(w:World) -> Option<Reader> {
+    if w.totals.outstanding != 0 || reader_bytes(w) > w.limits.bytes { return .None }
+    let n = w.limits.reads
+    let free:Vec<std.bytes.Bytes> = Vec.with_capacity(n)
+    for _ in 0..n { free.push(std.bytes.Bytes.with_capacity(CAPACITY*STRIDE)) }
+    .Some(.{free:move free,posted:w.totals.tick})
+}
+
+pub fn desk(w:World) -> Desk {
+    let n = w.limits.reads
+    .{world:w.signature,lanes:n,size:w.totals.pack_bytes,
+        jobs:std.sync.Channel.new<Parcel>(n),replies:std.sync.Channel.new<Parcel>(n)}
+}
+
+priv fn belongs(w:World,d:Desk) -> bool {
+    d.world == w.signature && d.lanes == w.limits.reads && d.size == w.totals.pack_bytes
+}
+
+/// Call once after each advance. No file access, wait or fallback allocation.
+/// A send cannot fill the channel while a read credit is still free.
+pub fn post(w:World,mut r:Reader,d:Desk) -> bool {
+    let n = w.reads.len()
+    if !belongs(w,d) || r.posted >= w.totals.tick || n > r.free.len() || r.free.len() > d.lanes ||
+       w.totals.outstanding != d.lanes-r.free.len()+n { return false }
+    for job in w.reads { if revoked(w,job) { return false } }
+    for job in w.reads {
+        let bytes = r.free.pop() ?? return false
+        if d.jobs.try_send(.{job:job,bytes:move bytes}) is .Err(_) { return false }
+    }
+    r.posted = w.totals.tick
+    true
+}
+
+/// Poll before advancing. Every reply, including a failed or late read,
+/// goes through the owner's ordinary ticket and page checks.
+pub fn collect(mut w:World,mut r:Reader,d:Desk,mut out:Vec<Receipt>) -> bool {
+    if !out.is_empty() || !belongs(w,d) || r.free.len() > d.lanes ||
+       w.totals.outstanding != d.lanes-r.free.len() { return false }
+    while out.len() < d.lanes && d.replies.try_recv() is .Ok(parcel) {
+        let job = parcel.job
+        let late = revoked(w,job)
+        let before = w.totals.outstanding
+        let n = parcel.bytes.len()
+        let accepted = answer(mut w,job,parcel.bytes.view_of())
+        if before != w.totals.outstanding+1 || r.free.len() >= d.lanes { return false }
+        out.push(.{job:job,worker:parcel.worker,bytes:n,
+            outcome:if accepted { .Accepted } else if late { .Late } else { .Damaged }})
+        parcel.bytes.clear()
+        r.free.push(move parcel.bytes)
+    }
+    true
+}
+
+/// Worker side. A game may choose a different open file on a retry.
+pub fn take(d:Desk) -> Option<Parcel> { .Some(d.jobs.recv() ?? return .None) }
+pub fn request(p:Parcel) -> Read { p.job }
+
+priv fn fill(d:Desk,file:std.os.Fd,mut p:Parcel) -> bool needs { std.sys.Fs } {
+    let job = p.job
+    let meta = std.sys.Fs.stat_fd(file) ?? return false
+    if !(meta.kind is .File) || meta.len != d.size || job.world != d.world ||
+       job.bytes > CAPACITY*STRIDE || job.offset > meta.len || job.bytes > meta.len-job.offset { return false }
+    while p.bytes.len() < job.bytes {
+        let old = p.bytes.len()
+        let left = job.bytes-old
+        let got = std.sys.Fs.read_at(file,job.offset+old,left,mut p.bytes) ?? return false
+        if got == 0 || got > left || p.bytes.len() != old+got { return false }
+    }
+    true
+}
+
+/// A short or changed pack must also yield exactly one reply. Never expose
+/// a prefix to the game, even if the page changed during a positional read.
+pub fn deliver(d:Desk,file:std.os.Fd,move p:Parcel) needs { std.sys.Fs } {
+    p.worker = std.perf.thread_id()
+    if !fill(d,file,mut p) { p.bytes.clear() }
+    let _ = d.replies.send(move p)
+}
+
+pub fn worker(d:Desk,file:std.os.Fd) needs { std.sys.Fs } {
+    while take(d) is .Some(p) { deliver(d,file,move p) }
+}
+
+/// Stop sending, close, join every worker, collect the last replies, then
+/// release the desk. Joining and closing files belong outside the game loop.
+pub fn close(d:Desk) { std.sync.Channel.close(d.jobs) }
+pub fn release(move d:Desk) {
+    let Desk {jobs,replies,world,lanes,size} = move d
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move replies)
+}

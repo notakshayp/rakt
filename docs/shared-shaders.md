@@ -758,4 +758,4 @@ The failure controls exercise resource ownership on software Vulkan.
 - The Vulkan device was a software one. No time on graphics hardware is known.
 - The HLSL text compiles with `glslangValidator`. Microsoft's compiler has not seen it, and it has not run.
 - Lists only. Pictures, samplers, counters and shared memory within a group are missing.
-- Drawing still has its own shaders on each system.
+- [Indexed drawing and ordered adjustments](render-list.md) share projection, fragment color and compute bodies. The separate live scene path still has platform-specific bindings.

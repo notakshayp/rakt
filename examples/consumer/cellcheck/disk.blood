@@ -1,0 +1,256 @@
+namespace cellcheck
+
+/// The reader and a second file stream run for the full walking and flying
+/// route. The owner only sees completed buffers. Keep the recorded completion
+/// order so the slower reference can replay the very same frames afterwards.
+@derive(Copy)
+priv struct Batch { n:u64 = 0, tickets:[u64;8] = [0;8] }
+
+@derive(Copy,std.Json)
+priv struct Traffic { bytes:u64 = 0, quarters:u64 = 0, reads:u64 = 0, worker:u64 = 0 }
+
+/// File completion can straddle the edit tick. These are one-based frame
+/// numbers. Test the live world and the independent replay at first sight.
+@derive(Copy,std.Json)
+priv struct EditProof { hidden:u64 = 0, first:u64 = 0, reentry:u64 = 0 }
+
+priv fn observe_home(w:rakt.partition.World,mut edits:EditProof,t:u64) -> bool {
+    if t < 20 || (edits.first != 0 && t < 4000) { return true }
+    if !rakt.partition.active(w,HOME) {
+        if t < 4000 { edits.hidden += 1 }
+        return rakt.partition.thing(w,HOME,0) is .None && rakt.partition.thing(w,HOME,1) is .None
+    }
+    if !edited(w) { return false }
+    if t < 4000 { edits.first = t+1 }
+    else if edits.reentry == 0 { edits.reentry = t+1 }
+    true
+}
+
+@derive(std.Json)
+priv struct Measurement {
+    delayed:bool = false
+    edits:EditProof = .{}
+    stats:rakt.partition.Stats
+    frames:u64 = 0
+    held:u64 = 0
+    first_home:u64 = 0
+    first_flight:u64 = 0
+    returned:bool = false
+    damaged:u64 = 0
+    received:u64 = 0
+    peak_replies:u64 = 0
+    file_bytes:u64 = 0
+    competing:Traffic = .{}
+    heap_bytes:u64 = 0
+    reserved:u64 = 0
+    trace_bytes:u64 = 0
+    frame_allocations:u64 = 0
+    frame_bytes:u64 = 0
+    p50_ns:u64 = 0
+    p95_ns:u64 = 0
+    p99_ns:u64 = 0
+    worst_ns:u64 = 0
+    elapsed_ns:u64 = 0
+    choices:str = ""
+    checks:u64 = 0
+    crossings:u64 = 0
+    walked:u64 = 0
+    flown:u64 = 0
+    layers:u64 = 0
+    state:str = ""
+}
+
+pub struct Session {
+    priv log:Measurement
+    priv batches:Vec<Batch>
+    priv journal:std.bytes.Bytes
+}
+
+pub fn page_file() -> str { "$ROOT/forest.pages" }
+pub fn competing_file() -> str { "$ROOT/other.pages" }
+
+/// Only setup duplicates the test pack. During the run the second file has
+/// a separate inode and reader. Neither file is held in a game-side array.
+pub fn stage_pressure() -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(page_file(),32000000) ?? return false
+    if bytes.len() != 32000000 { return false }
+    std.sys.Fs.write_atomic(competing_file(),bytes) ?? return false
+    true
+}
+
+priv fn other_stream(file:std.os.Fd,progress:std.sync.Atomic<u64>) -> Traffic needs { std.sys.Fs,std.tasks.Tasks } {
+    let t = Traffic {worker:std.perf.thread_id()}
+    // Spread a full independent pass over the route. The second reader may
+    // catch up on its own time. No game frame waits for its progress.
+    let buf = std.bytes.Bytes.with_capacity(8000)
+    while progress.load(.Acquire) != u64.MAX {
+        let frame = progress.load(.Acquire)
+        if frame == u64.MAX { break }
+        if t.bytes >= frame*8000 {
+            std.tasks.sleep(std.time.millis(1)) ?? return .{}
+            continue
+        }
+        let offset = t.bytes%32000000
+        let n = std.num.min<u64>(8000,32000000-offset)
+        buf.clear()
+        let got = std.sys.Fs.read_at(file,offset,n,mut buf) ?? return .{}
+        if got == 0 || got > n || buf.len() != got { return .{} }
+        t.bytes += got
+        t.reads += 1
+        if frame > 0 && frame <= FRAMES { t.quarters |= 1u64<<((frame-1)*4/FRAMES).to_u8() }
+    }
+    t
+}
+
+priv fn disk_lane(d:rakt.partition.Desk,file:std.os.Fd,short:std.os.Fd,progress:std.sync.Atomic<u64>,delay:bool)
+        needs { std.sys.Fs,std.tasks.Tasks } {
+    // Park the entire first batch until eight game frames have completed.
+    while progress.load(.Acquire) < 8 { std.tasks.sleep(std.time.millis(1)) ?? return }
+    let failures = 0u64
+    let delayed = false
+    let count = 0u64
+    while rakt.partition.take(d) is .Some(p) {
+        let job = rakt.partition.request(p)
+        count += 1
+        if count%37 == 0 { std.tasks.sleep(std.time.millis(3)) ?? {} }
+        if job.cell == HOME && failures < 2 {
+            failures += 1
+            rakt.partition.deliver(d,short,move p)
+        } else {
+            // Only the reader pauses. The two damaged replies still arrive
+            // first. Closing the route sets progress to MAX on every exit.
+            if delay && !delayed && job.cell == HOME {
+                while progress.load(.Acquire) < 22 { std.tasks.sleep(std.time.millis(1)) ?? return }
+                delayed = true
+            }
+            rakt.partition.deliver(d,file,move p)
+        }
+    }
+}
+
+priv fn apply_edits(mut w:rakt.partition.World,t:u64) -> bool {
+    t != 20 || (rakt.partition.change(mut w,.{cell:HOME,item:0,value:777}) &&
+        rakt.partition.change(mut w,.{cell:HOME,item:1,value:0,removed:true}))
+}
+
+priv fn decisions(w:rakt.partition.World,mut h:std.hash.Blake3) {
+    h.update([rakt.partition.selected(w).len().to_u8(),rakt.partition.owners(w).len().to_u8()])
+    for c in rakt.partition.selected(w) { hash_choice(mut h,c) }
+    for c in rakt.partition.owners(w) { hash_choice(mut h,c) }
+    for j in rakt.partition.reads(w) { h.update([j.cell.to_u8(),(j.cell>>8).to_u8(),j.slot.to_u8()]) }
+}
+
+/// No file or clock capability is available to this part of a frame.
+priv fn disk_update(mut w:rakt.partition.World,mut r:rakt.partition.Reader,d:rakt.partition.Desk,
+        mut receipts:Vec<rakt.partition.Receipt>,t:u64) -> bool {
+    receipts.truncate(0)
+    rakt.partition.collect(mut w,mut r,d,mut receipts) &&
+        rakt.partition.advance(mut w,t+1,[walker(t),pilot(t)],season(t)) &&
+        apply_edits(mut w,t) && rakt.partition.post(w,mut r,d)
+}
+
+priv fn record_batch(mut a:Session,receipts:[rakt.partition.Receipt],owner:u64) -> bool {
+    let batch = Batch {n:receipts.len()}
+    if batch.n > 8 { return false }
+    for i in 0..batch.n {
+        let x = receipts[i]
+        if x.worker == owner { return false }
+        let kind = match x.outcome { .Accepted => 0u64, .Damaged => 1u64, .Late => 2u64 }
+        if kind == 1 {
+            if x.job.cell != HOME || x.bytes != 0 { return false }
+            a.log.damaged += 1
+        } else if x.bytes != x.job.bytes { return false }
+        batch.tickets[i] = x.job.ticket*4+kind
+        a.log.file_bytes += x.bytes
+    }
+    a.log.peak_replies = std.num.max(a.log.peak_replies,batch.n)
+    a.log.received += batch.n
+    a.batches.push(batch)
+    true
+}
+
+priv fn play_disk(mut w:rakt.partition.World,mut r:rakt.partition.Reader,d:rakt.partition.Desk,
+        progress:std.sync.Atomic<u64>,mut a:Session,mut receipts:Vec<rakt.partition.Receipt>) -> bool
+        needs { std.tasks.Tasks,std.sys.Clock } {
+    let owner = std.perf.thread_id()
+    let h = std.hash.Blake3.new()
+    let costs = Vec.with_capacity<u64>(FRAMES)
+    let start = std.sys.Clock.now()
+    for t in 0..FRAMES {
+        let before = std.perf.heap_allocs()
+        let bytes = std.perf.heap_bytes()
+        let now = std.sys.Clock.now()
+        if !disk_update(mut w,mut r,d,mut receipts,t) { return false }
+        costs.push(std.sys.Clock.now()-now)
+        if std.perf.thread_id() != owner { return false }
+        a.log.frame_allocations += std.perf.heap_allocs()-before
+        a.log.frame_bytes += std.perf.heap_bytes()-bytes
+        let s = rakt.partition.stats(w)
+        if s.outstanding > 8 || s.flight_bytes > 65536 || s.resident+s.outstanding > 96 ||
+           !record_batch(mut a,receipts.view_of(),owner) { return false }
+        if t < 8 && s.outstanding == 8 && s.resident == 0 && receipts.is_empty() { a.log.held += 1 }
+        if a.log.first_home == 0 && rakt.partition.active(w,HOME) { a.log.first_home = t+1 }
+        if a.log.first_flight == 0 && rakt.partition.active(w,scan(pilot(t)).home) { a.log.first_flight = t+1 }
+        if !observe_home(w,mut a.log.edits,t) { return false }
+        a.log.returned = a.log.edits.reentry != 0
+        decisions(w,mut h)
+        a.log.frames += 1
+        progress.store(t+1,.Release)
+        // Pace the fixture outside the owner, regardless of any pending I/O.
+        std.tasks.sleep(std.time.millis(1)) ?? return false
+    }
+    a.log.elapsed_ns = std.sys.Clock.now()-start
+    a.log.choices = std.enc.hex_32(h.finish())
+    costs.sort()
+    a.log.p50_ns = costs[(FRAMES*50-1)/100]
+    a.log.p95_ns = costs[(FRAMES*95-1)/100]
+    a.log.p99_ns = costs[(FRAMES*99-1)/100]
+    a.log.worst_ns = costs[FRAMES-1]
+    rakt.partition.advance(mut w,FRAMES+1,[],0)
+}
+
+pub fn run_files() -> Option<Session> needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks } {
+    play_files(false)
+}
+
+priv fn play_files(delay:bool) -> Option<Session> needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks } {
+    if std.tasks.Tasks.carrier_limit() < 3 { return .None }
+    let index = std.sys.Fs.read_regular_bounded_nofollow("$ROOT/forest.rkw",622152) ?? return .None
+    let file = std.sys.Fs.open(page_file(),.ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move file)
+    let other = std.sys.Fs.open(competing_file(),.ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move other)
+    let short = std.sys.Fs.open("$ROOT/forest.rkw",.ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move short)
+    let before = std.perf.heap_bytes()
+    let w = rakt.partition.open(index.view_of(),.{}) ?? return .None
+    let r = rakt.partition.reader(w) ?? return .None
+    let d = rakt.partition.desk(w)
+    defer rakt.partition.release(move d)
+    let receipts:Vec<rakt.partition.Receipt> = Vec.with_capacity(8)
+    let held = std.perf.heap_bytes()-before+std.mem.size_of<rakt.partition.World>()+
+        std.mem.size_of<rakt.partition.Reader>()+std.mem.size_of<rakt.partition.Desk>()+
+        std.mem.size_of<Vec<rakt.partition.Receipt>>()
+    let a = Session {log:.{delayed:delay,stats:rakt.partition.stats(w),heap_bytes:held,reserved:rakt.partition.reader_bytes(w),
+            trace_bytes:(FRAMES+1)*std.mem.size_of<Batch>()+FRAMES*std.mem.size_of<u64>()},
+        batches:Vec.with_capacity(FRAMES+1),journal:std.bytes.Bytes.new()}
+    let owner = std.perf.thread_id()
+    let progress = std.sync.Atomic.new(0u64)
+    let ok = scope {
+        let lane:std.tasks.Task<(),std.tasks.NoError> = fork { disk_lane(d,file,short,progress,delay) }
+        let traffic:std.tasks.Task<Traffic,std.tasks.NoError> = fork { other_stream(other,progress) }
+        let good = play_disk(mut w,mut r,d,progress,mut a,mut receipts)
+        progress.store(u64.MAX,.Release)
+        rakt.partition.close(d)
+        std.tasks.Task.join_ok(move lane)
+        a.log.competing = std.tasks.Task.join_ok(move traffic)
+        good
+    }
+    let _ = std.sync.Atomic.into_inner(move progress)
+    receipts.truncate(0)
+    if !ok || a.log.competing.worker == owner || !rakt.partition.collect(mut w,mut r,d,mut receipts) ||
+       !record_batch(mut a,receipts.view_of(),std.perf.thread_id()) { return .None }
+    a.log.stats = rakt.partition.stats(w)
+    a.journal = rakt.partition.save(w)
+    .Some(move a)
+}

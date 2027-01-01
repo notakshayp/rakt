@@ -48,7 +48,13 @@ priv fn test_crystal(world:rakt.physics.World,i:u64) -> bool {
     q.hit is .Some(_)
 }
 
-priv fn finish_survey(mut g:rakt.mac.Renderer,mut rows:Vec<OrbitFrame>,i:u64,queued:bool)
+priv struct SurveyImages {
+    enabled:bool
+    pictures:Vec<rakt.trials.Picture> = []
+    display:Vec<rakt.timing.DisplaySample> = []
+}
+
+priv fn finish_survey(mut g:rakt.mac.Renderer,mut rows:Vec<OrbitFrame>,i:u64,queued:bool,mut images:SurveyImages)
         -> str needs { rakt.mac.Cocoa,std.sys.Clock } {
     if queued {
         let start = rakt.mac.host_us()
@@ -60,15 +66,20 @@ priv fn finish_survey(mut g:rakt.mac.Renderer,mut rows:Vec<OrbitFrame>,i:u64,que
     }
     let .Ok(display) = rakt.mac.await_display(mut g,100000) else { return "display" }
     if display.frame != i+1 || display.png.len() != 0 { return "display_order" }
+    if images.enabled {
+        if display.pixels.len() != 64 || display.read_ns == 0 || i != images.pictures.len() { return "image_order" }
+        images.pictures.push(.{frame:display.frame,tick:rows[i].row.tick,pixels:display.pixels.clone(),read_ns:display.read_ns})
+    } else if !display.pixels.is_empty() { return "unexpected_readback" }
     rows[i].row.presented_us = display.presented_us
     ""
 }
 
-priv fn survey_pass(mut g:rakt.mac.Renderer,win:u64,dir:str,order:u64,cold:u64)
+priv fn survey_pass(mut g:rakt.mac.Renderer,win:u64,dir:str,order:u64,cold:u64,mut images:SurveyImages)
         -> Result<SurveyPass,str> needs { rakt.mac.Cocoa,std.sys.Clock,std.sys.Fs } {
     let queued = order == 2 || order == 3 || order == 5
     let n:u64 = if order == 5 { 18001 } else { 600 }
     let rows = Vec.with_capacity<OrbitFrame>(n)
+    if images.enabled { images.pictures = Vec.with_capacity(n) }
     let focused = Vec.with_capacity<bool>(n)
     let hits = Vec.with_capacity<bool>(n)
     let world = rakt.physics.World {}
@@ -85,7 +96,7 @@ priv fn survey_pass(mut g:rakt.mac.Renderer,win:u64,dir:str,order:u64,cold:u64)
         if due > now { std.sys.Clock.sleep(.{ns:(due-now).to_i64()}) }
         if !rakt.mac.poll_window(win) { return .Err("closed") }
         if i >= 2 {
-            let why = finish_survey(mut g,mut rows,i-2,queued)
+            let why = finish_survey(mut g,mut rows,i-2,queued,mut images)
             if !why.is_empty() { return .Err(move why) }
         }
         focused.push(rakt.mac.Cocoa.flag(win,rakt.mac.Cocoa.sel(c"isKeyWindow")) != 0)
@@ -102,7 +113,7 @@ priv fn survey_pass(mut g:rakt.mac.Renderer,win:u64,dir:str,order:u64,cold:u64)
     }
     std.sys.Clock.sleep(.{ns:100000000})
     for i in n-2..n {
-        let why = finish_survey(mut g,mut rows,i,queued)
+        let why = finish_survey(mut g,mut rows,i,queued,mut images)
         if !why.is_empty() { return .Err(move why) }
     }
     let rss = std.perf.peak_rss_bytes()
@@ -127,7 +138,12 @@ priv fn survey_pass(mut g:rakt.mac.Renderer,win:u64,dir:str,order:u64,cold:u64)
         return .Err("no_intervals")
     }
     let cache = if order == 0 { "first_process" } else if order == 5 { "sustained" } else { "warm" }
-    let log = "{\"order\":$order,\"queued\":$queued,\"cache\":\"$cache\",\"observations\":${std.json.encode(attempts)},\"display\":${std.json.encode(t.timeline)},\"landmarks\":${std.json.encode(landmarks)},\"begin_us\":$begin,\"peak_rss_bytes\":${std.json.encode(rss)}}"
+    let data = if images.enabled { ",\"pictures\":${std.json.encode(images.pictures)}" } else { "" }
+    let log = "{\"order\":$order,\"queued\":$queued,\"cache\":\"$cache\",\"observations\":${std.json.encode(attempts)},\"display\":${std.json.encode(t.timeline)},\"landmarks\":${std.json.encode(landmarks)},\"begin_us\":$begin,\"peak_rss_bytes\":${std.json.encode(rss)}$data}"
+    if images.enabled {
+        if images.pictures.len() != n { return .Err("missing_picture") }
+        images.display = move t.timeline
+    }
     let pass_digest = std.enc.hex_32(std.hash.blake3(log))
     std.sys.Fs.write_atomic("$dir/pass-$order.json",log) ?? return .Err("write_trial")
     .Ok(.{order:order,queued:queued,cache:cache,gameplay:std.enc.hex_32(game.finish()),hits:count,pass_digest:pass_digest,result:t.summary})
@@ -164,7 +180,23 @@ priv fn survey_parity(mut g:rakt.mac.Renderer,win:u64,dir:str) -> Option<Vec<str
     .Some(move hashes)
 }
 
-priv fn profile_device(shader:str,dir:str,cold:u64) -> str needs { rakt.mac.Cocoa,std.sys.Fs,std.sys.Clock } {
+/// A full independent lap, after all display measurements. Reuse the
+/// verification renderer, authored mesh and exact clock of the timed game.
+priv fn control_lap(mut g:rakt.mac.Renderer,win:u64) -> Option<Vec<str>> needs { rakt.mac.Cocoa } {
+    let keys:Vec<str> = []
+    for i in 0u64..600 {
+        let pool = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(pool)
+        if !rakt.mac.poll_window(win) { return .None }
+        let phase = i.to_f64()/600.0
+        let code = rakt.mac.capture_indexed_digest(mut g,orbit(phase),1.0+phase*4.0,1280,720) ?? return .None
+        if keys.contains(code) { return .None }
+        keys.push(move code)
+    }
+    .Some(move keys)
+}
+
+priv fn profile_device(shader:str,dir:str,cold:u64,sequence:bool) -> str needs { rakt.mac.Cocoa,std.sys.Fs,std.sys.Clock } {
     let pool = rakt.mac.Cocoa.pool()
     defer rakt.mac.Cocoa.drain(pool)
     std.sys.Fs.make_dir_all(dir) ?? return "directory"
@@ -179,6 +211,7 @@ priv fn profile_device(shader:str,dir:str,cold:u64) -> str needs { rakt.mac.Coco
     let _ = rakt.mac.Cocoa.one(app,rakt.mac.Cocoa.sel(c"activateIgnoringOtherApps:"),1)
     let _ = rakt.mac.Cocoa.one(win,rakt.mac.Cocoa.sel(c"makeKeyAndOrderFront:"),0)
     if !rakt.mac.install(mut g,rakt.mac.window_view(win)) || !rakt.mac.display_sync(g,true) ||
+       (sequence && !rakt.mac.enable_display_sequence(mut g,1280,720)) ||
        !rakt.mac.resize(mut g,1280,720) { return "install" }
     let mesh = shape(true)
     if !rakt.mac.upload_mesh(mut g,mesh).is_empty() { return "upload" }
@@ -199,11 +232,13 @@ priv fn profile_device(shader:str,dir:str,cold:u64) -> str needs { rakt.mac.Coco
     }
     if !ready { return "focus_required" }
     let runs:Vec<SurveyPass> = []
+    let recorded:Vec<SurveyImages> = []
     let complete = true
     let baseline = true
     let stretch = true
     for order in 0u64..6 {
-        let run = survey_pass(mut g,win,dir,order,cold)
+        let images = SurveyImages {enabled:sequence}
+        let run = survey_pass(mut g,win,dir,order,cold,mut images)
         if run is .Err(why) { return why.clone() }
         let .Ok(row) = run else { return "trial" }
         if order > 0 && row.gameplay != runs[0].gameplay { return "gameplay" }
@@ -213,6 +248,7 @@ priv fn profile_device(shader:str,dir:str,cold:u64) -> str needs { rakt.mac.Coco
         if row.queued && !result.target_30 { baseline = false }
         if row.queued && !result.stretch_60 { stretch = false }
         runs.push(move row)
+        if sequence { recorded.push(move images) }
         std.sys.Fs.write_atomic("$dir/summaries.json",std.json.encode(runs)) ?? return "summary"
     }
     // Readbacks need a fresh layer with framebufferOnly disabled before resize.
@@ -222,10 +258,27 @@ priv fn profile_device(shader:str,dir:str,cold:u64) -> str needs { rakt.mac.Coco
     let poses = survey_parity(mut g,win,dir)
     let parity_ok = poses is .Some(_)
     let pose_pngs = poses ?? []
-    let ok = complete && parity_ok
+    let evidence = ""
+    let matched = true
+    if sequence {
+        let control = control_lap(mut g,win) ?? return "control_lap"
+        let limits = std.json.encode(control)
+        let identity = std.enc.hex_32(std.hash.blake3(limits))
+        std.sys.Fs.write_atomic("$dir/control.json",limits) ?? return "control_output"
+        let results:Vec<rakt.trials.PictureReport> = []
+        for i in 0..recorded.len() {
+            let r = recorded[i]
+            let proof = rakt.trials.picture_report(control.view_of(),r.pictures.view_of(),r.display.view_of()) ?? return "image_data"
+            if !proof.result.matched { matched = false }
+            std.sys.Fs.write_atomic("$dir/images-$i.json",std.json.encode(proof)) ?? return "picture_output"
+            results.push(move proof)
+        }
+        evidence = ",\"control\":\"$identity\",\"images\":${std.json.encode(results)}"
+    }
+    let ok = complete && parity_ok && matched
     let target = ok && baseline
     let fast = ok && stretch
-    "{\"ok\":$ok,\"complete\":$complete,\"parity\":$parity_ok,\"target_30\":$target,\"stretch_60\":$fast,\"runs\":${std.json.encode(runs)},\"pose_pngs\":${std.json.encode(pose_pngs)}}"
+    "{\"ok\":$ok,\"complete\":$complete,\"parity\":$parity_ok,\"target_30\":$target,\"stretch_60\":$fast,\"runs\":${std.json.encode(runs)},\"pose_pngs\":${std.json.encode(pose_pngs)}$evidence}"
 }
 
 test "the tracked crystal follows the submitted path and wraps cleanly" {

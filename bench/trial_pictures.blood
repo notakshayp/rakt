@@ -1,0 +1,134 @@
+namespace rakt.checks
+
+/// Validate the actual pixels table against the same archived display
+/// timeline whose clocks and attempt identities were just recomputed.
+priv fn device_pictures_match(dir:str,index:u64,raw:std.json.Value,control:[str],report:std.json.Value)
+        -> bool needs { std.sys.Fs } {
+    let attempts = obj(raw,"pictures")
+    let timeline = obj(raw,"display")
+    if attempts.len() != timeline.len() || attempts.len() < 2 || attempts.len() > 18001 { return false }
+    let pictures = std.json.decode<Vec<rakt.trials.Picture>>(attempts.encode()) ?? return false
+    let display = std.json.decode<Vec<rakt.timing.DisplaySample>>(timeline.encode()) ?? return false
+    let result = rakt.trials.picture_report(control,pictures.view_of(),display.view_of()) ?? return false
+    if !result.result.matched || result.result.cuts != 1 || result.hitch.len() != 2 { return false }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/images-$index.json",16384) ?? return false
+    let recorded = std.bytes.to_str(data.view_of()) ?? return false
+    recorded == std.json.encode(result) && report.encode() == parse(recorded).encode()
+}
+
+priv fn image_archive(dir:str,profile:std.json.Value,mut windows:Vec<AirWindow>) -> bool needs { std.sys.Fs } {
+    let reports = obj(profile,"images")
+    if reports.len() != 6 { return false }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/control.json",65536) ?? return false
+    if std.enc.hex_32(std.hash.blake3(bytes.view_of())) != rakt.host.string(profile,"control") { return false }
+    let control = std.json.decode<Vec<str>>(std.bytes.to_str(bytes.view_of()) ?? return false) ?? return false
+    if control.len() != 600 { return false }
+    let seen:Map<str,bool> = Map.new()
+    for code in control {
+        if code.len() != 64 || seen.lookup(code) is .Some(_) { return false }
+        seen.insert(code.clone(),true)
+    }
+    verified_passes(dir,obj(profile,"runs"),mut windows,control.view_of(),reports)
+}
+
+test "every saved image must match its control, receipt and replay file" {
+    provide { std.sys.MemFs } {
+        let a = std.enc.hex_32(std.hash.blake3("a"))
+        let b = std.enc.hex_32(std.hash.blake3("b"))
+        let colors = [a.clone(),b.clone()]
+        let pictures:Vec<rakt.trials.Picture> = [.{frame:1,tick:0,pixels:a.clone(),read_ns:246},
+            .{frame:2,tick:1,pixels:b.clone(),read_ns:412}]
+        let timeline:Vec<rakt.timing.DisplaySample> = [
+            .{frame:1,tick:0,cut:true,skipped:false,interval_us:.None,input_delay_us:.Some(70)},
+            .{frame:2,tick:1,cut:false,skipped:false,interval_us:.Some(16000),input_delay_us:.Some(40)}]
+        let proof = rakt.trials.picture_report(colors,pictures.view_of(),timeline.view_of()) ?? { assert false; return }
+        let report = std.json.encode(proof)
+        let data = "{\"pictures\":${std.json.encode(pictures)},\"display\":${std.json.encode(timeline)}}"
+        std.sys.Fs.make_dir_all("/film") ?? { assert false; return }
+        std.sys.Fs.write_atomic("/film/images-0.json",report) ?? { assert false; return }
+        let claimed = parse(report)
+        assert device_pictures_match("/film",0,parse(data),colors,claimed)
+        assert !device_pictures_match("/film",0,parse(data.replace(b,a)),colors,claimed)
+        assert !device_pictures_match("/film",0,parse(data.replace("246","95")),colors,claimed)
+        assert !device_pictures_match("/film",0,parse(data.replace("display","absent")),colors,claimed)
+        assert !device_pictures_match("/film",0,parse(data),colors,parse(report.replace("16000","1000")))
+        std.sys.Fs.write_atomic("/film/images-0.json","{}") ?? { assert false; return }
+        assert !device_pictures_match("/film",0,parse(data),colors,claimed)
+    }
+}
+
+/// Reopen the standalone trace instead of trusting the demo's summary.
+priv fn film_data(dir:str,name:str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$dir/$name.json",262144) ?? return .None
+    .Some(parse(std.bytes.to_str(raw.view_of()) ?? return .None))
+}
+
+priv fn film_receipts(dir:str,v:std.json.Value) -> bool needs { std.sys.Fs } {
+    let passes = obj(v,"passes")
+    if !yes(v,"ok") || !yes(v,"synthetic_clock") || passes.len() != 3 { return false }
+    let raw = film_data(dir,"control") ?? return false
+    let control = std.json.decode<Vec<str>>(raw.encode()) ?? return false
+    if control.len() != 56 { return false }
+    for pass in 0u64..3 {
+        let n = if pass == 2 { 169u64 } else { 56 }
+        let row = passes.at(pass) ?? return false
+        let saved = film_data(dir,"pass-$pass") ?? return false
+        let probes = obj(saved,"observations")
+        let checked = film_data(dir,"images-$pass") ?? return false
+        let result = obj(row,"result")
+        let intervals = obj(result,"interval")
+        if probes.len() != n || num(row,"stable") != (if pass == 2 { 423843 } else { 141281 }) ||
+           obj(row,"images").encode() != obj(checked,"result").encode() ||
+           !device_pictures_match(dir,pass,saved,control.view_of(),checked) ||
+           !yes(result,"complete") || num(result,"frames") != n || num(result,"peak_rss_bytes") == 0 ||
+           num(result,"first_display_us") != [70000u64,8000,6000][pass] ||
+           num(intervals,"p50_us") != 16667 || num(intervals,"p95_us") != 16667 || num(intervals,"p99_us") != 16667 ||
+           num(intervals,"peak_us") != (if pass == 2 { 64000 } else { 16667 }) ||
+           rakt.host.number(result,"missed_30") != (if pass == 2 { 1 } else { 0 }) ||
+           num(obj(result,"input"),"count") != n || num(obj(result,"input"),"p95_us") != 900 { return false }
+        let display = std.json.decode<Vec<rakt.timing.DisplaySample>>(obj(saved,"display").encode()) ?? return false
+        if display.len() != n { return false }
+        for i in 0..n {
+            let record = probes.at(i) ?? return false
+            let p = std.json.decode<rakt.temporal.Inspection>(record.encode()) ?? return false
+            let d = display[i]
+            if p.frame != d.frame || p.tick != i || p.tick != d.tick || p.interval_us != d.interval_us ||
+               p.skipped || p.cut != (i == 0) || d.cut != p.cut || d.input_delay_us != .Some(900) ||
+               p.texture.pixel != 1334 || p.texture.resident_first > p.texture.sampled || p.texture.sampled >= p.texture.levels ||
+               p.texture.projected_px == 0 || p.id == 0 || !(p.depth_m > 0.0) { return false }
+        }
+        if pass == 2 {
+            let pictures = std.json.decode<Vec<rakt.trials.Picture>>(obj(saved,"pictures").encode()) ?? return false
+            pictures[81].pixels = control[24].clone()
+            let bad = rakt.trials.picture_report(control.view_of(),pictures.view_of(),display.view_of()) ?? return false
+            let held = film_data(dir,"held") ?? return false
+            let window = std.json.encode(bad)
+            let effect = film_data(dir,"surface") ?? return false
+            let where = bad.result.first_change ?? return false
+            let hitch = bad.result.hitch ?? return false
+            if !yes(effect,"failed") || !yes(obj(effect,"route"),"repeated") || num(obj(effect,"actual"),"frame") != 82 ||
+               window != held.encode() || window != obj(v,"injected").encode() ||
+               bad.result.matched || bad.result.changed != 1 || bad.result.held != 1 ||
+               where.first != 81 || where.last != 82 || !where.held || where.phase != 25 ||
+               hitch.first != 92 || hitch.last != 93 || hitch.interval_us != .Some(64000) { return false }
+        }
+    }
+    true
+}
+
+priv fn sequence_image_checks(mut r:Run,consumer:str) needs { std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    let value = parse(output(consumer,"blood",["run","prism.film_check","--release"]) ?? "")
+    let dir = "$consumer/prism-results/film"
+    let ok = film_receipts(dir,value)
+    if ok {
+        let to = "${r.dir}/film"
+        std.sys.Fs.make_dir_all(to) ?? { ok = false }
+        for name in ["control","pass-0","pass-1","pass-2","images-0","images-1","images-2","held","surface"] {
+            let data = film_data(dir,name) ?? { ok = false; break }
+            std.sys.Fs.write_atomic("$to/$name.json",data.encode()) ?? { ok = false; break }
+        }
+        if !film_receipts(to,value) { ok = false }
+    }
+    metric(mut r,"Temporal image sequence",ok,
+        "281 CPU images · 706,405 stable samples · held frame 82 · 64 ms at frame 93 on a supplied clock",value)
+}

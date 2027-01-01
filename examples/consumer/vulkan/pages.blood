@@ -1,0 +1,72 @@
+namespace vulkan
+
+/// Publish only after the whole verified span is in host-coherent device
+/// storage. The caller owns and retains the destination for the live level.
+pub fn upload_page(b:Buffer,offset:u64,mut s:rakt.residency.Store,t:rakt.residency.Transfer) -> bool needs { Heap } {
+    let data = rakt.residency.staging(s,t) ?? return false
+    if !upload_span(b,offset,data) { return false }
+    rakt.residency.uploaded(mut s,t)
+}
+
+/// Record expansion and the dependent draw in the same submission. The mesh
+/// and its atlas have already been checked together before their upload.
+priv fn record_pages(d:Device,mut p:Pen,q:GraphPipeline,prepare:u64,lens:rakt.spatial.Projection,
+        info:rakt.assets.PageDraw,mesh:Buffer,atlas:Buffer,packed:Buffer,mut colors:Vec<Image>,mut depth:Image,
+        read:Buffer) -> Result<bool,Fault> needs { Heap,Vk } {
+    if begin(d,mut p) is .Err(e) { return .Err(move e) }
+    let w = words()
+    for address in [mesh.address,atlas.address,packed.address] {
+        if address == 0 || address%16 != 0 { return .Err(.{call:"page alignment",code:-1}) }
+        add_address(mut w,address)
+    }
+    if !run(d,mut p,prepare,w,info.groups) { return .Err(.{call:"page expansion",code:-1}) }
+    settle(d,mut p)
+    into(d,mut p,mut colors,mut depth,[[0.0,0.0,0.0,1.0]])
+    let args = graph_words(lens,packed.address,.{vertices:0,indices:16*info.vertices,count:info.indices})
+    let ok = draw(d,mut p,q.pipeline,args,info.indices,1)
+    done_drawing(d)
+    if !ok || !copy_out(d,mut p,mut colors[0],read) { return .Err(.{call:"page draw",code:-1}) }
+    .Ok(true)
+}
+
+/// One-shot offscreen verification. The two final buffers live until
+/// readback. A running renderer can instead retain them across frames.
+pub fn capture_pages(mut d:Device,mut p:Pen,q:GraphPipeline,prepare:u64,lens:rakt.spatial.Projection,
+        mut s:rakt.residency.Store,a:rakt.residency.Transfer,b:rakt.residency.Transfer)
+        -> Result<Vec<u32>,Fault> needs { Heap,Vk } {
+    if d.lost || d.handle != q.device || p.spilled || p.size < 65536 || a.kind != .Mesh || b.kind != .Texture ||
+       lens.width == 0 || lens.height == 0 || lens.width > 4096 || lens.height > 4096 {
+        return .Err(.{call:"page inputs",code:-1})
+    }
+    let x = rakt.residency.staging(s,a) ?? return .Err(.{call:"mesh ticket",code:-1})
+    let y = rakt.residency.staging(s,b) ?? return .Err(.{call:"atlas ticket",code:-1})
+    let info = rakt.assets.page_draw(x,y) ?? return .Err(.{call:"page layout",code:-1})
+    let mesh = match buffer(mut d,mut p,x.len()) { .Ok(v) => v, .Err(e) => { return .Err(move e) } }
+    defer drop_buffer(d,move mesh)
+    let atlas = match buffer(mut d,mut p,y.len()) { .Ok(v) => v, .Err(e) => { return .Err(move e) } }
+    defer drop_buffer(d,move atlas)
+    let packed = match buffer(mut d,mut p,info.bytes) { .Ok(v) => v, .Err(e) => { return .Err(move e) } }
+    defer drop_buffer(d,move packed)
+    let w = lens.width
+    let h = lens.height
+    let read = match buffer(mut d,mut p,w*h*4) { .Ok(v) => v, .Err(e) => { return .Err(move e) } }
+    defer drop_buffer(d,move read)
+    let color = match image(mut d,mut p,w,h,44) { .Ok(v) => v, .Err(e) => { return .Err(move e) } }
+    defer drop_image(d,color)
+    let depth = match image(mut d,mut p,w,h,126) { .Ok(v) => v, .Err(e) => { return .Err(move e) } }
+    defer drop_image(d,depth)
+    let colors:Vec<Image> = [color]
+    if !upload_page(mesh,0,mut s,a) || !upload_page(atlas,0,mut s,b) {
+        return .Err(.{call:"page upload",code:-1})
+    }
+    if record_pages(d,mut p,q,prepare,lens,info,mesh,atlas,packed,mut colors,mut depth,read) is .Err(e) {
+        return .Err(move e)
+    }
+    if finish(mut d,mut p) is .Err(e) {
+        // finish keeps submitted resources alive through completion or device loss.
+        return .Err(move e)
+    }
+    let pixels = Vec.with_capacity<u32>(w*h)
+    for i in 0..w*h { pixels.push(get32(read,i)&0xffffff) }
+    .Ok(move pixels)
+}

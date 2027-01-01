@@ -1,0 +1,177 @@
+namespace rakt.finish
+
+/// One source for Metal, Vulkan GLSL and HLSL. Specialize at batch creation.
+/// A missing feature has no input vector, lighting branch or output vector.
+pub fn kernel(p:Packet) -> rakt.shade.Kernel {
+    let bits = p.features
+    let first = if bits&WHITE != 0 { 2u64 } else { 1 }
+    let code = "float fresnel(float delta, float cosine, float g) {
+    float k = delta / (delta + 2.0);
+    float f = k*k;
+    float fastF = f + (1.0-f)*g;
+"
+    if bits&WEAK != 0 {
+        code.push("    if (delta == 0.0) return 0.0;
+    if (f < 0.02) {
+        float c = sqrt(delta*(delta+2.0)+cosine*cosine);
+        float a = (cosine-c)/(cosine+c);
+        float b = (1.0+delta)*(1.0+delta)*cosine;
+        float r = (b-c)/(b+c);
+        float exactF = 0.5*(a*a+r*r);
+        float u = max(0.0,f*100.0-1.0);
+        return exactF+(fastF-exactF)*(u*u*(3.0-2.0*u));
+    }
+")
+    }
+    code.push("    return fastF;
+}
+float isotropic(float rough, float nv, float nl, float nh, float side) {
+    float a = rough*rough;
+    float a2 = a*a;
+    float eyeD = nv+sqrt(nv*nv + (1.0-nv*nv)*a2);
+    float lightD = nl+sqrt(nl*nl + (1.0-nl*nl)*a2);
+    float d = nh*nh + side/a2;
+    return nl/(3.141592653589793*a2*eyeD*lightD*d*d);
+}
+void run(uint3 id) {
+    if (id.x >= hitCount) return;
+    uint index0 = id.x*${p.stride}u;
+    uint result0 = id.x*${p.outputs}u;
+    float4 face = coatings[index0++];
+    float4 eye = coatings[index0++];
+    float4 paint = coatings[index0++];
+    float4 baseValues = coatings[index0++];
+    float3 normal0 = face.xyz;
+    float nv = face.w;
+    float edgeV = 1.0-nv;
+    float gV = edgeV*edgeV*edgeV*edgeV*edgeV;
+    float fV = fresnel(baseValues.y,nv,gV);
+    float poolV = 1.0;
+    float3 zeroRGB = float3(0.0,0.0,0.0);
+")
+    if bits&COAT != 0 {
+        code.push("    float2 film = coatings[index0++].xy;
+    float coatV = film.x*(0.04+0.96*gV);
+    poolV -= coatV;
+")
+    }
+    if bits&SHEEN != 0 {
+        code.push("    float4 sheen = coatings[index0++];
+    float sheenV = poolV*sheen.w*(0.1+0.9*edgeV*edgeV*edgeV);
+    poolV -= sheenV;
+")
+    }
+    if bits&BRUSH != 0 {
+        code.push("    float4 brush = coatings[index0++];
+    float3 across = cross(normal0,brush.xyz);
+    float aspect = sqrt(1.0-0.9*brush.w);
+    float a = baseValues.x*baseValues.x;
+    float2 axes = float2(a/aspect,a*aspect);
+    float2 eyeXY = float2(dot(eye.xyz,brush.xyz),dot(eye.xyz,across))*axes;
+    float eyeD = nv+sqrt(nv*nv+dot(eyeXY,eyeXY));
+")
+    }
+    if bits&FLAKES != 0 {
+        code.push("    float4 flakes = coatings[index0++];
+    float flakeWidth = coatings[index0++].x;
+    float flakeV = flakes.w*poolV;
+    poolV -= flakeV;
+")
+    }
+    code.push("    float leftover = poolV*(1.0-paint.w)*(1.0-fV);
+    float3 specV = poolV*((1.0-paint.w)*fV+paint.w*(paint.xyz+(1.0-paint.xyz)*gV));
+    float3 reflected = zeroRGB;
+    uint nextResult = result0+${first}u;
+")
+    if bits&WHITE != 0 { code.push("    float3 furnace = zeroRGB + baseValues.w;\n") }
+    if bits&THROUGH != 0 {
+        code.push("    float2 slab = coatings[index0++].xy;
+    float3 weight = paint.xyz*(eye.w*leftover*slab.x);
+    leftover *= 1.0-slab.x;
+")
+        if bits&SLAB != 0 {
+            code.push("    float3 absorption = coatings[index0++].xyz;
+    float3 offsetM = zeroRGB;
+    if (slab.y > 0.0 && slab.x > 0.0 && poolV > 0.0 && paint.w < 1.0 && fV < 1.0) {
+        float deltaV = baseValues.y;
+        float vertical = sqrt(deltaV*(deltaV+2.0)+nv*nv);
+        float dist = slab.y/vertical;
+        offsetM = (normal0*nv-eye.xyz)*dist - normal0*slab.y;
+        weight *= (1.0-fV)*exp(-absorption*(dist*(1.0+deltaV)));
+    }
+")
+        }
+        code.push("    answers[nextResult++] = float4(weight,1.0);
+")
+        if bits&WHITE != 0 { code.push("    furnace += weight;\n") }
+        if bits&SLAB != 0 { code.push("    answers[nextResult++] = float4(offsetM,1.0);\n") }
+    }
+    if bits&GLOW != 0 {
+        code.push("    answers[nextResult++] = float4(coatings[index0++].xyz*eye.w,1.0);\n")
+    }
+    code.push("    for (uint j = 0u; j < lampCount; ++j) {
+        float4 lightRay = sources[2u*j];
+        float nl = min(1.0,dot(normal0,lightRay.xyz));
+        if (nl <= 0.0 || eye.w == 0.0) continue;
+        float3 hv = lightRay.xyz+eye.xyz;
+        float norm2 = dot(hv,hv);
+        if (norm2 <= 0.0) continue;
+        hv /= sqrt(norm2);
+        float nh = min(1.0,dot(normal0,hv));
+        float3 ortho = cross(normal0,hv);
+        float side = dot(ortho,ortho);
+        float edgeL = 1.0-nl;
+        float gL = edgeL*edgeL*edgeL*edgeL*edgeL;
+        float fL = fresnel(baseValues.y,nl,gL);
+        float poolL = 1.0;
+        float cosine = nl/3.141592653589793;
+        float3 value = zeroRGB;
+")
+    if bits&COAT != 0 {
+        code.push("        float coatL = film.x*(0.04+0.96*gL);
+        poolL -= coatL;
+        value += min(coatV,coatL)*isotropic(film.y,nv,nl,nh,side);
+")
+    }
+    if bits&SHEEN != 0 {
+        code.push("        float sheenL = poolL*sheen.w*(0.1+0.9*edgeL*edgeL*edgeL);
+        poolL -= sheenL;
+        value += sheen.xyz*(min(sheenV,sheenL)*cosine);
+")
+    }
+    if bits&FLAKES != 0 {
+        code.push("        float flakeL = flakes.w*poolL;
+        poolL -= flakeL;
+        value += flakes.xyz*(min(flakeV,flakeL)*isotropic(flakeWidth,nv,nl,nh,side));
+")
+    }
+    if bits&BRUSH != 0 {
+        code.push("        float shine = 0.0;
+        if (brush.w > 0.0) {
+            float2 lightXY = float2(dot(lightRay.xyz,brush.xyz),dot(lightRay.xyz,across))*axes;
+            float2 hXY = float2(dot(hv,brush.xyz),dot(hv,across))/axes;
+            float d = nh*nh + dot(hXY,hXY);
+            float lightD = nl+sqrt(nl*nl+dot(lightXY,lightXY));
+            shine = nl/(3.141592653589793*axes.x*axes.y*eyeD*lightD*d*d);
+        } else {
+            shine = isotropic(baseValues.x,nv,nl,nh,side);
+        }
+")
+    } else { code.push("        float shine = isotropic(baseValues.x,nv,nl,nh,side);\n") }
+    code.push("        float diffuseL = poolL*(1.0-paint.w)*(1.0-fL);
+")
+    if bits&THROUGH != 0 { code.push("        diffuseL *= 1.0-slab.x;\n") }
+    code.push("        float3 specL = poolL*((1.0-paint.w)*fL+paint.w*(paint.xyz+(1.0-paint.xyz)*gL));
+        value += min(specV,specL)*shine + paint.xyz*(min(leftover,diffuseL)*cosine);
+        float4 lamp = sources[2u*j+1u];
+        value *= eye.w*(lamp.w > 0.0 ? baseValues.z : 1.0);
+        reflected += lamp.xyz*value;
+")
+    if bits&WHITE != 0 { code.push("        furnace += lightRay.w*value;\n") }
+    code.push("    }\n    answers[result0] = float4(reflected,1.0);\n")
+    if bits&WHITE != 0 { code.push("    answers[result0+1u] = float4(furnace,1.0);\n") }
+    code.push("}\n")
+    .{name:"finishLight$bits",group:[64,1,1],body:move code,
+        lists:[.{name:"coatings",of:.Float4},.{name:"sources",of:.Float4},.{name:"answers",of:.Float4,written:true}],
+        numbers:[.{name:"hitCount",of:.Uint},.{name:"lampCount",of:.Uint}]}
+}

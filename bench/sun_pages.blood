@@ -1,0 +1,83 @@
+namespace rakt.checks
+
+priv fn sun_cpu_ok(d:std.json.Value) -> bool {
+    let work = obj(d,"drawn")
+    let held = num(d,"held")
+    let first = num(d,"p50_ns")
+    yes(d,"ok") && num(d,"frames") == 24 && num(d,"rays") == 344064 && obj(d,"wrong").as_u64() == .Some(0) &&
+        obj(d,"ray_errors").as_u64() == .Some(0) && obj(d,"allocations").as_u64() == .Some(0) &&
+        num(d,"coarse") == 351232 && num(d,"mountain") == 24057 && num(d,"foreground") == 9591 && num(d,"contacts") == 176 &&
+        num(d,"depth_bytes") == 524288 && held > 524288 && held <= num(d,"bytes") && num(d,"bytes") <= 1048576 &&
+        work.encode() == "[4,4,4,4,4,4,4,1,0,0,4,3,0,0,4,1,0,0,4,3,0,0,0,0]" && obj(d,"changed").encode() == "[7,5,7]" &&
+        first > 0 && num(d,"p95_ns") >= first && num(d,"worst_ns") >= num(d,"p95_ns") && num(d,"resolve_p95_ns") > 0
+}
+priv fn sun_pictures(src:str,dst:str,d:std.json.Value) -> bool needs { std.sys.Fs } {
+    let crc = obj(d,"crc")
+    if crc.len() != 3 { return false }
+    let a = std.sys.Fs.read("$src/rays.png") ?? return false
+    let b = std.sys.Fs.read("$src/cached.png") ?? return false
+    let c = std.sys.Fs.read("$src/pages.png") ?? return false
+    if a != b || c == a || a.len() < 1000 || c.len() < 256 { return false }
+    for entry in [(0u64,a.view_of()),(1u64,b.view_of()),(2u64,c.view_of())] {
+        let want = (crc.at(entry.0) ?? return false).as_u64() ?? return false
+        if std.hash.crc32(entry.1).to_u64() != want { return false }
+    }
+    std.sys.Fs.write_atomic("$dst/sun-shadows.png",a) ?? return false
+    std.sys.Fs.write_atomic("$dst/sun-pages.png",c) ?? return false
+    true
+}
+priv fn sun_gpu_ok(d:std.json.Value,metal:bool) -> bool {
+    let list = obj(d,"times")
+    if !yes(d,"ok") || list.len() != 24 || rakt.host.string(d,"device").is_empty() || obj(d,"software").as_bool() is .None ||
+       num(d,"frames") != 24 || num(d,"drawn") != 48 || num(d,"quiet") != 10 || num(d,"peak_drawn") != 4 ||
+       num(d,"pixels") != 2064384 || obj(d,"wrong").as_u64() != .Some(0) || obj(d,"invalid").as_u64() != .Some(0) ||
+       num(d,"contacts") != 4267 || num(d,"depth_bytes") != 524288 || num(d,"buffer_bytes") < 2932736 ||
+       num(d,"buffer_bytes") > 4194304 || metal && (yes(d,"software") || num(d,"allocated_bytes") == 0) { return false }
+    let costs:Vec<u64> = []
+    for i in 0..list.len() {
+        let ns = (list.at(i) ?? return false).as_u64() ?? return false
+        if ns == 0 { return false }
+        costs.push(ns)
+    }
+    costs.sort()
+    costs[11] == num(d,"p50_ns") && costs[22] == num(d,"p95_ns") && costs[23] == num(d,"worst_ns")
+}
+priv fn sun_summary(d:std.json.Value) -> str {
+    "${rakt.host.string(d,"device")} · 48 page writes in 24 frames · 10 frames with no writes · 2,064,384 samples · ${num(d,"buffer_bytes")} buffer bytes · device p50/p95/worst ${num(d,"p50_ns")}/${num(d,"p95_ns")}/${num(d,"worst_ns")} ns"
+}
+priv fn sun_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let row = parse(output(consumer,"blood",["run","suncheck.main","--release"]) ?? "")
+    let ok = sun_cpu_ok(row) && sun_pictures("$consumer/prism-results/sun",r.dir,row)
+    metric(mut r,"Paged sunlight",ok,"29 pages · 4 redraws per frame · 344,064 rays · ${num(row,"held")} bytes held · update and sample p95 ${num(row,"p95_ns")} and ${num(row,"resolve_p95_ns")} ns",row)
+    let name = "Paged sunlight on Vulkan"
+    let missing = if r.platform.starts_with("Linux") { vulkan_require(false) } else { "Linux".clone() }
+    if !missing.is_empty() { vulkan_skip(mut r,name,missing) }
+    else {
+        let raw = hear(consumer,"blood",["run","sunvk.main","--release"])
+        let gpu = parse(raw.line)
+        vulkan_rows(mut r,name,raw.there && raw.clean && sun_gpu_ok(gpu,false),sun_summary(gpu),gpu)
+    }
+    let mac = "Paged sunlight on Metal"
+    if !r.metal || r.platform != "Darwin arm64" {
+        report(mut r,mac,if r.metal { "fail" } else { "skip" },"Requires --metal on Apple Silicon","null")
+    } else {
+        let device = parse(output(consumer,"blood",["run","sunmetal.main","--release"]) ?? "")
+        metric(mut r,mac,sun_gpu_ok(device,true),"${sun_summary(device)} · device allocation peak ${num(device,"allocated_bytes")} bytes",device)
+    }
+}
+
+test "sun pages require every count and both reported histories" {
+    let cpu = r#"{"ok":true,"frames":24,"rays":344064,"wrong":0,"ray_errors":0,"mountain":24057,"foreground":9591,"contacts":176,"coarse":351232,"bytes":591488,"held":587488,"depth_bytes":524288,"allocations":0,"drawn":[4,4,4,4,4,4,4,1,0,0,4,3,0,0,4,1,0,0,4,3,0,0,0,0],"changed":[7,5,7],"p50_ns":5,"p95_ns":8,"worst_ns":15,"resolve_p95_ns":12}"#
+    assert sun_cpu_ok(parse(cpu))
+    for k in ["contacts","wrong","ray_errors","changed","allocations","drawn","bytes","depth_bytes","coarse","held"] {
+        assert !sun_cpu_ok(parse(cpu.replace(k,"unknown")))
+    }
+    let gpu = r#"{"ok":true,"device":"Metal","software":false,"frames":24,"drawn":48,"quiet":10,"peak_drawn":4,"pixels":2064384,"wrong":0,"contacts":4267,"invalid":0,"depth_bytes":524288,"buffer_bytes":2957484,"allocated_bytes":3000000,"times":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2,3],"p50_ns":1,"p95_ns":2,"worst_ns":3}"#
+    assert sun_gpu_ok(parse(gpu),true)
+    for k in ["device","wrong","invalid","contacts","times","p95_ns","quiet","allocated_bytes","software","drawn"] {
+        assert !sun_gpu_ok(parse(gpu.replace(k,"unknown")),true)
+    }
+    for q in [("4267","4266"),("2957484","4294967296"),("1,2,3","1,3,3"),("false","true")] {
+        assert !sun_gpu_ok(parse(gpu.replace(q.0,q.1)),true)
+    }
+}

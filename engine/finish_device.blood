@@ -1,0 +1,191 @@
+namespace rakt.finish
+
+/// Incident RGB already includes the light's solid angle. Supply that
+/// angle separately for the white-light check. Only indirect light uses AO.
+@derive(Copy)
+pub struct Source {
+    pub direction:rakt.spatial.Point, pub power:rakt.spatial.Point
+    pub solid_angle:f64 = 0.0, pub indirect:bool = false
+}
+
+priv const COAT:u64 = 1
+priv const SHEEN:u64 = 2
+priv const BRUSH:u64 = 4
+priv const FLAKES:u64 = 8
+priv const THROUGH:u64 = 16
+priv const SLAB:u64 = 32
+priv const GLOW:u64 = 64
+priv const WEAK:u64 = 128
+priv const WHITE:u64 = 256
+
+/// The hit array contains the visible parts of checked stacks. Build this
+/// after material sampling. Reuse the program while the feature bits match.
+pub struct Packet {
+    priv features:u64, priv count:u64
+    priv stride:u64, priv outputs:u64
+    priv surface:std.bytes.Bytes, priv lamps:std.bytes.Bytes, priv constants:std.bytes.Bytes
+}
+
+pub fn key(p:Packet) -> u64 { p.features }
+pub fn groups(p:Packet) -> u64 { (p.count+63)/64 }
+pub fn surface_bytes(p:Packet) -> [u8] { p.surface.view_of() }
+pub fn light_bytes(p:Packet) -> [u8] { p.lamps.view_of() }
+pub fn constants(p:Packet) -> [u8] { p.constants.view_of() }
+pub fn output_bytes(p:Packet) -> u64 { p.outputs*16*p.count }
+
+priv fn include_features(m:Material) -> u64 {
+    let bits = 0u64
+    if m.coat > 0.0 { bits |= COAT }
+    if m.sheen > 0.0 { bits |= SHEEN }
+    if m.anisotropy > 0.0 { bits |= BRUSH }
+    if m.flakes > 0.0 { bits |= FLAKES }
+    if m.transmission > 0.0 {
+        bits |= THROUGH
+        if m.thickness_m > 0.0 { bits |= SLAB }
+    }
+    let e = m.sample.emission
+    if e.x > 0.0 || e.y > 0.0 || e.z > 0.0 { bits |= GLOW }
+    let f = (m.ior-1.0)/(m.ior+1.0)
+    if f*f < 0.02 { bits |= WEAK }
+    bits
+}
+
+priv fn quad(mut b:std.bytes.Bytes,x:f64,y:f64,z:f64,w:f64) -> bool {
+    for value in [x,y,z,w] {
+        if !rakt.shade.fits_float(value) { return false }
+        b.push_u32_le(std.f32.to_bits(value.to_f32()))
+    }
+    true
+}
+priv fn rgbw(mut b:std.bytes.Bytes,v:rakt.spatial.Point,w:f64) -> bool { quad(mut b,v.x,v.y,v.z,w) }
+
+priv fn write_hit(mut b:std.bytes.Bytes,h:Hit,bits:u64) -> bool {
+    let m = h.m
+    let s = m.sample
+    // Carry both the CPU-normalized eye cosine and ior - 1. Losing either
+    // to subtraction in float32 is visible through nearly matched glass.
+    if !rgbw(mut b,h.n,h.nv) || !rgbw(mut b,h.v,h.fraction*s.alpha) || !rgbw(mut b,s.albedo,s.metalness) ||
+       !quad(mut b,s.roughness,m.ior-1.0,s.occlusion,h.fraction*(1.0-s.alpha)) { return false }
+    if bits&COAT != 0 && !quad(mut b,m.coat,m.coat_roughness,0.0,0.0) { return false }
+    if bits&SHEEN != 0 && !rgbw(mut b,m.sheen_color,m.sheen) { return false }
+    if bits&BRUSH != 0 && !rgbw(mut b,h.x,m.anisotropy) { return false }
+    if bits&FLAKES != 0 && (!rgbw(mut b,m.flake_color,m.flakes) || !quad(mut b,m.flake_roughness,0.0,0.0,0.0)) { return false }
+    if bits&THROUGH != 0 && !quad(mut b,m.transmission,m.thickness_m,0.0,0.0) { return false }
+    if bits&SLAB != 0 && !rgbw(mut b,m.absorption_m,0.0) { return false }
+    if bits&GLOW != 0 && !rgbw(mut b,s.emission,0.0) { return false }
+    true
+}
+
+/// Pack once in the order of the shader's three lists and number block.
+/// Reject a malformed part before any buffer allocation. Bound the product
+/// separately, since the kernel integrates every source for every hit.
+pub fn packet(hits:[Hit],sources:[Source]) -> Option<Packet> {
+    pack(hits,sources,false)
+}
+
+/// Also integrate a white environment using each source's solid angle.
+/// The ordinary packet omits this accumulator and its readback vector.
+pub fn proof_packet(hits:[Hit],sources:[Source]) -> Option<Packet> {
+    pack(hits,sources,true)
+}
+
+priv fn pack(hits:[Hit],sources:[Source],white:bool) -> Option<Packet> {
+    if hits.is_empty() || hits.len() > 65536 || sources.is_empty() || sources.len() > 4096 ||
+       hits.len()*sources.len() > 67108864 { return .None }
+    let bits = 0u64
+    for h in hits {
+        if !valid(h.m) || !(h.fraction > 0.0 && h.fraction <= 1.0 && h.nv >= 1.0e-6 && h.nv <= 1.0) { return .None }
+        bits |= include_features(h.m)
+    }
+    let stride = 4u64
+    let outputs = 1u64
+    if white { bits |= WHITE; outputs += 1 }
+    for flag in [COAT,SHEEN,BRUSH,FLAKES,THROUGH,SLAB,GLOW] {
+        if bits&flag == 0 { continue }
+        stride += if flag == FLAKES { 2 } else { 1 }
+        if flag == THROUGH || flag == SLAB || flag == GLOW { outputs += 1 }
+    }
+    let lamps = std.bytes.Bytes.with_capacity(sources.len()*32)
+    for l in sources {
+        let d = unit(l.direction) ?? return .None
+        if !bounded(l.power,65504.0) || !(l.solid_angle >= 0.0 && l.solid_angle <= 12.566370614359174) ||
+           !rgbw(mut lamps,d,l.solid_angle) || !rgbw(mut lamps,l.power,if l.indirect { 1.0 } else { 0.0 }) { return .None }
+    }
+    let data = std.bytes.Bytes.with_capacity(hits.len()*stride*16)
+    for h in hits { if !write_hit(mut data,h,bits) { return .None } }
+    let sizes = std.bytes.Bytes.with_capacity(8)
+    sizes.push_u32_le(hits.len().to_u32())
+    sizes.push_u32_le(sources.len().to_u32())
+    if data.len() != hits.len()*stride*16 || lamps.len() != sources.len()*32 { return .None }
+    .Some(.{features:bits,count:hits.len(),stride:stride,outputs:outputs,
+        surface:move data,lamps:move lamps,constants:move sizes})
+}
+
+/// A readback must contain the whole dispatch. Each output vector has a
+/// fourth lane, including a completion tag on every optional vector.
+@derive(Copy)
+pub struct Response {
+    pub reflected:rakt.spatial.Point, pub white:Option<rakt.spatial.Point>, pub pass:Transit
+}
+priv fn scalar(bytes:[u8],at:u64) -> f64 { std.f32.from_bits(std.bytes.load_u32_le(bytes,at)).to_f64() }
+priv fn triple(bytes:[u8],at:u64) -> rakt.spatial.Point {
+    rakt.spatial.v(scalar(bytes,at),scalar(bytes,at+4),scalar(bytes,at+8))
+}
+pub fn response(p:Packet,bytes:[u8],i:u64) -> Option<Response> {
+    if i >= p.count || bytes.len() != output_bytes(p) { return .None }
+    let at = i*p.outputs*16
+    let color = triple(bytes,at)
+    let limit = 3.4028234663852886e38
+    if !bounded(color,limit) || scalar(bytes,at+12) != 1.0 { return .None }
+    at += 16
+    let white:Option<rakt.spatial.Point> = .None
+    if p.features&WHITE != 0 {
+        let q = triple(bytes,at)
+        if !bounded(q,limit) || scalar(bytes,at+12) != 1.0 { return .None }
+        white = .Some(q)
+        at += 16
+    }
+    let start = i*p.stride*16
+    let uncovered = scalar(surface_bytes(p),start+60)
+    let eye = triple(surface_bytes(p),start+16)
+    let black = rakt.spatial.v(0.0,0.0,0.0)
+    let t = Transit {direction:rakt.motion.scale(eye,-1.0),weight:black,offset_m:black,uncovered:uncovered,emission:black}
+    for flag in [THROUGH,SLAB,GLOW] {
+        if p.features&flag == 0 { continue }
+        let q = triple(bytes,at)
+        if scalar(bytes,at+12) != 1.0 { return .None }
+        if flag == THROUGH {
+            if !bounded(q,1.0) { return .None }
+            t.weight = q
+        } else if flag == SLAB {
+            if !(rakt.spatial.dot(q,q) <= 1.01e14) { return .None }
+            t.offset_m = q
+        } else {
+            if !bounded(q,65504.0) { return .None }
+            t.emission = q
+        }
+        at += 16
+    }
+    .Some(.{reflected:color,white:white,pass:t})
+}
+
+/// CPU counterpart for the exact incident light list sent to a device.
+/// Accumulate indirect occlusion once. Add the background and emission
+/// once per part, after summing the lights.
+pub fn integrate(h:Hit,sources:[Source]) -> Option<Response> {
+    if sources.is_empty() || sources.len() > 4096 { return .None }
+    let t = transit(h)
+    let color = rakt.spatial.v(0.0,0.0,0.0)
+    let white = rakt.motion.plus(t.weight,rakt.spatial.v(t.uncovered,t.uncovered,t.uncovered))
+    for l in sources {
+        let a = l.solid_angle
+        if !(a >= 0.0 && a <= 12.566370614359174) { return .None }
+        if !bounded(l.power,65504.0) { return .None }
+        let k = if l.indirect { h.m.sample.occlusion } else { 1.0 }
+        let c = light(h,l.direction,rakt.spatial.v(1.0,1.0,1.0)) ?? return .None
+        let w = rakt.motion.scale(c,k)
+        color = rakt.motion.plus(color,rakt.spatial.v(w.x*l.power.x,w.y*l.power.y,w.z*l.power.z))
+        white = rakt.motion.plus(white,rakt.motion.scale(w,a))
+    }
+    .Some(.{reflected:color,white:.Some(white),pass:t})
+}

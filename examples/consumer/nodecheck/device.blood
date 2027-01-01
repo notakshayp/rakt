@@ -1,0 +1,150 @@
+namespace nodecheck
+
+/// Identical edit and preview sequence for all devices. Only the timed
+/// command submission is backend-specific. Comparisons run after readback.
+@derive(Copy,std.Json)
+pub struct DeviceRow {
+    pub id:u64, pub edits:u64 = 0, pub samples:u64 = 0
+    pub builds:u64 = 0, pub allocations:u64 = 0, pub changed_bytes:u64 = 0
+    pub vertices:u64 = 0, pub fragments:u64 = 0, pub pairs:u64 = 0
+    pub max_error:f64 = 0.0, pub max_offset_m:f64 = 0.0, pub wrong_value_error:f64 = 0.0
+    pub max_code:u64 = 0, pub different:u64 = 0
+    pub first_ns:u64 = 0, pub p50_ns:u64 = 0, pub p95_ns:u64 = 0, pub max_ns:u64 = 0
+}
+
+@derive(std.Json)
+pub struct DeviceReport {
+    pub ok:bool = false, pub backend:str, pub device:str = "", pub software:bool = false
+    pub validation:bool = false, pub pipelines:u64 = 0, pub rows:Vec<DeviceRow> = []
+}
+
+pub struct Trial {
+    pub batch:rakt.surface_graph.Batch
+    m:rakt.surface_graph.Material, q:rakt.surface_graph.Instance
+    row:DeviceRow, mesh:Sculpture, view:rakt.spatial.View
+    step:u64 = 0, pending:bool = false, times:Vec<u64>
+}
+
+priv fn probes() -> Vec<[f64;2]> {
+    let uv = Vec.with_capacity<[f64;2]>(4096)
+    for i in 0u64..4096 {
+        let p = probe(i,0)
+        uv.push([p[0],p[1]])
+    }
+    move uv
+}
+
+priv fn camera_view() -> rakt.spatial.View {
+    rakt.spatial.scaled(.{eye:vec(0.0,2.04,-6.8),pitch:-0.121,focal_px:316.0},2)
+}
+
+pub fn trial(a:rakt.surface_graph.Atlas,id:u64) -> Option<Trial> needs { std.sys.Fs } {
+    let text = recipe(id) ?? return .None
+    let .Ok(m) = rakt.surface_graph.open(text,0) else { return .None }
+    let q = rakt.surface_graph.instance(m)
+    let uv = probes()
+    let b = rakt.surface_graph.batch(m,a,uv.view_of(),640*360) ?? return .None
+    if rakt.surface_graph.constants(b).len()!=16 { return .None }
+    .Some(.{m:move m,q:q,batch:move b,row:.{id:id},times:Vec.with_capacity<u64>(64),
+        mesh:model(-0.19),view:camera_view()})
+}
+
+/// Warm the pipeline with the opposite parameter before accepting edits.
+/// A stale first frame would show that material. Then use the same UVs
+/// for 64 timed edits. Finally, each of two poses runs the
+/// material first at vertices and then at every visible surface point.
+pub const DISPATCHES:u64 = 69
+pub fn upload_uv(step:u64) -> bool { step==0 || step>64 }
+pub fn prepare(mut t:Trial,step:u64) -> bool {
+    if step>=DISPATCHES || t.pending || step!=t.step { return false }
+    if step>64 && step%2==1 {
+        t.mesh = model(-0.19)
+        t.view = camera_view()
+        let uv = Vec.with_capacity<[f64;2]>(t.mesh.points.len())
+        for p in t.mesh.points { uv.push([p.u,p.v]) }
+        if !rakt.surface_graph.replace_uv(mut t.batch,uv.view_of()) { return false }
+    }
+    let x = if step==0 { 1.0 } else if step<=64 { (step-1).to_f64()/63.0 } else if step<67 { 0.05 } else { 0.95 }
+    let time = if step==0 { 0.0 } else if step<=64 { (step-1).to_f64()/32.0 } else { 0.875 }
+    let before = std.perf.heap_allocs()
+    if !rakt.surface_graph.set_value(t.m,mut t.q,1,x) || !rakt.surface_graph.update(mut t.batch,t.m,t.q,time) { return false }
+    t.row.allocations += std.perf.heap_allocs()-before
+    if step>0 && step<=64 { t.row.changed_bytes += rakt.surface_graph.constants(t.batch).len() }
+    t.pending = true
+    true
+}
+
+priv fn compare(mut row:DeviceRow,a:rakt.surface_graph.Finish,b:rakt.surface_graph.Finish) -> bool {
+    let delta = error(components(a),components(b))
+    row.max_error = std.f64.max(row.max_error,delta)
+    row.max_offset_m = std.f64.max(row.max_offset_m,std.f64.abs(a.offset_m-b.offset_m))
+    delta<=0.001
+}
+
+priv fn measure(mut t:Trial,a:rakt.surface_graph.Atlas,data:[u8],ns:u64) -> bool {
+    if ns==0 || rakt.surface_graph.count(t.batch)!=4096 { return false }
+    let sheet = rakt.surface_graph.texels(a)
+    for i in 0u64..4096 {
+        let p = probe(i,if t.step==0 { 0 } else { t.step-1 })
+        let cpu = rakt.surface_graph.sample(t.m,t.q,a,p[0],p[1],p[2]) ?? return false
+        let gpu = rakt.surface_graph.result(t.batch,data,i) ?? return false
+        if !compare(mut t.row,cpu,gpu) { return false }
+        if t.step==0 {
+            let bad = expected(t.row.id,sheet,p[0],p[1],p[2],0.0)
+            t.row.wrong_value_error = std.f64.max(t.row.wrong_value_error,error(components(gpu),bad))
+        }
+    }
+    if t.step==0 { t.row.first_ns = ns; return true }
+    t.times.push(ns)
+    t.row.samples += 4096
+    t.row.edits += 1
+    true
+}
+
+pub fn inspect(mut t:Trial,a:rakt.surface_graph.Atlas,data:[u8],ns:u64) -> bool needs { std.sys.Fs } {
+    if rakt.surface_graph.texels(a).len()!=SIDE*SIDE*8 || !t.pending || data.len()!=rakt.surface_graph.output_bytes(t.batch) { return false }
+    let ok = if t.step<=64 { measure(mut t,a,data,ns) }
+        else if t.step%2==1 { geometry(mut t,a,data) } else { preview(mut t,a,data) }
+    if !ok { return false }
+    t.step += 1
+    t.pending = false
+    true
+}
+
+/// Exercise the comparison boundary after the real fourth readback.
+pub fn fourth_control(mut t:Trial) {
+    if t.row.id==3 && t.step==DISPATCHES { t.row.max_code = 4 }
+}
+
+priv fn accepted(row:DeviceRow) -> bool {
+    row.edits==64 && row.samples==262144 && row.allocations==0 && row.builds==1 &&
+        row.max_error<=0.001 && row.max_offset_m<=0.001 &&
+        row.changed_bytes==1024 && row.wrong_value_error>=0.05 && row.vertices==35684 &&
+        row.pairs==2 && row.fragments>50000 && row.fragments<=460800 && row.max_code<=3 &&
+        row.different<=row.fragments && row.different*100<row.fragments &&
+        row.first_ns>0 && row.p50_ns>0 && row.p95_ns>=row.p50_ns && row.max_ns>=row.p95_ns
+}
+
+pub fn record(mut r:DeviceReport,move t:Trial) -> bool {
+    if t.pending || t.step!=DISPATCHES || t.row.id!=r.rows.len() || t.times.len()!=64 { return false }
+    t.times.sort()
+    let row = t.row
+    row.builds = rakt.surface_graph.stats(t.m).builds
+    row.p50_ns = t.times[31]
+    row.p95_ns = t.times[60]
+    row.max_ns = t.times[63]
+    r.rows.push(row)
+    accepted(row)
+}
+
+/// A failed comparison retains its row for diagnostics. Neither the number
+/// of rows nor a clean shutdown proves all four recipes succeeded.
+pub fn exit_status(mut r:DeviceReport,recipes_ok:bool,clean:bool) -> u8 {
+    r.ok = false
+    if !recipes_ok || !clean || r.rows.len()!=4 || r.pipelines!=4 { return 1 }
+    for id in 0u64..4 {
+        if r.rows[id].id!=id || !accepted(r.rows[id]) { return 1 }
+    }
+    r.ok = true
+    0
+}

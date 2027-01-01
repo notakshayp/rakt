@@ -1,0 +1,192 @@
+namespace rakt.studio
+
+/// All durable actions share this dispatch, including pointer and keyboard
+/// edits. Text composition, hover and in-progress drags are transient.
+@derive(Copy,Eq,std.Json)
+pub enum Verb {
+    Choose, All, Clear, Box, Type, Find, Filter, Scroll,
+    Place, Transform, Local, Parent, Duplicate, Erase, Undo, Redo,
+    Aim, Focus, Dock, Split, Store, Recall, Save, Restore
+}
+
+@derive(std.Json)
+pub struct Order {
+    pub op:Verb
+    pub id:u64 = 0
+    pub add:bool = false
+    pub pose:rakt.entities.Pose = .{}
+    pub area:rakt.ui.Box = .{x:0.0,y:0.0,w:0.0,h:0.0}
+    pub text:str = ""
+    pub columns:u64 = 1
+    pub rows:u64 = 1
+    pub value:f64 = 1.0
+    pub panel:Panel = .Outliner
+    pub dock:Dock = .Left
+    pub x:f64 = 290.0
+    pub y:f64 = 100.0
+}
+
+priv fn lower(c:u8) -> u8 { if c>=65 && c<=90 { c+32 } else { c } }
+
+priv fn contains_text(name:str,query:str) -> bool {
+    if query.is_empty() { return true }
+    if query.len()>name.len() { return false }
+    for i in 0..name.len()-query.len()+1 {
+        let j = 0u64
+        while j<query.len() && lower(query.byte(j))==lower(name.byte(i+j)) { j += 1 }
+        if j==query.len() { return true }
+    }
+    false
+}
+
+priv fn matches_row(assets:[Asset],x:rakt.editor.Object,query:str,kind:u64) -> bool {
+    if kind!=0 && x.prefab!=kind { return false }
+    if query.is_empty() { return true }
+    let i = slot_for(assets,x.prefab) ?? return false
+    contains_text(assets[i].name,query) || query.byte(0)>=48 && query.byte(0)<=57 && "${x.id}".contains(query)
+}
+
+priv fn box_hit(p:rakt.spatial.Projection,q:rakt.entities.Pose,r:rakt.ui.Box) -> bool {
+    let v = rakt.spatial.projected_space(p,rakt.spatial.v(q.x,q.y,q.z))
+    if v.z<p.camera.near_m { return false }
+    let pt = rakt.spatial.screen(v,p.camera.focal_px,3.0)
+    pt.x>=r.x && pt.x<r.x+r.w && 540.0-pt.y>=r.y && 540.0-pt.y<r.y+r.h
+}
+
+priv fn do_order(mut s:Desktop,c:Order) -> bool {
+    match c.op {
+        .Choose => return rakt.editor.choose(mut s.doc,c.id,c.add)
+        .Clear => rakt.editor.select(mut s.doc,false,{ _, _ => false })
+        .All => rakt.editor.select(mut s.doc,false,{ _, _ => true })
+        .Box => {
+            let r = c.area
+            if !(r.x>=0.0 && r.y>=0.0 && r.w>0.0 && r.h>0.0 && r.x+r.w<=960.00001 && r.y+r.h<=540.00001) { return false }
+            let lens = rakt.spatial.projection(lens(s),960,540)
+            rakt.editor.select(mut s.doc,c.add,{ _, q => box_hit(lens,q,r) })
+        }
+        .Type | .Find | .Filter => {
+            if !label(c.text) || c.id!=0 && slot_for(s.assets.view_of(),c.id) is .None ||
+                c.op==.Type && c.id==0 || c.op==.Find && c.text.is_empty() { return false }
+            if c.op==.Filter {
+                s.settings.filter = c.text.clone()
+                s.settings.kind = c.id
+                s.settings.first = 0
+            } else {
+                let assets = s.assets.view_of()
+                rakt.editor.select(mut s.doc,c.add,{ x, _ => matches_row(assets,x,c.text,c.id) })
+            }
+        }
+        .Scroll => {
+            match c.panel {
+                .Outliner => { if c.id>=rakt.editor.MAX_OBJECTS { return false }; s.settings.first = c.id }
+                .Inspector => { if c.id>8 { return false }; s.settings.detail_first = c.id }
+                .Library => { if c.id>=s.assets.len() { return false }; s.settings.asset_first = c.id }
+            }
+        }
+        .Place => return rakt.editor.stamp(mut s.doc,c.id,c.pose,c.columns,c.rows,c.value)
+        .Transform => return rakt.editor.transform(mut s.doc,c.pose)
+        .Local => return rakt.editor.set_local(mut s.doc,c.id,c.pose)
+        .Parent => return rakt.editor.reparent(mut s.doc,c.id)
+        .Duplicate => return rakt.editor.duplicate(mut s.doc)
+        .Erase => return rakt.editor.erase(mut s.doc)
+        .Undo | .Redo => return rakt.editor.history(mut s.doc,c.op==.Undo)
+        .Aim => {
+            if !valid_aim(c.pose) { return false }
+            s.settings.aim = c.pose
+        }
+        .Focus => {
+            for i in 0..rakt.editor.size(s.doc) {
+                if objects_in(s)[i].selected {
+                    let p = world_in(s)[i]
+                    s.settings.aim.x = p.x
+                    s.settings.aim.y = p.y
+                    s.settings.aim.z = p.z
+                    return true
+                }
+            }
+            return false
+        }
+        .Dock | .Split => {
+            let q = pane(s.settings.layout,c.panel)
+            if c.op==.Split { q.weight = c.value }
+            else {
+                q.dock = c.dock
+                if c.dock==.Float { q.x = c.x; q.y = c.y }
+            }
+            if !valid_pane(q) { return false }
+            docked(mut s.settings.layout,c.panel,q)
+        }
+        .Store | .Recall => {
+            if c.id>=3 { return false }
+            if c.op==.Store { s.settings.layouts[c.id] = s.settings.layout }
+            else { s.settings.layout = s.settings.layouts[c.id] }
+        }
+        .Save => s.saved = checkpoint(s,0) ?? return false
+        .Restore => {
+            let (_,old) = resume(s.saved.view_of()) ?? return false
+            s.doc = move old.doc
+            s.assets = move old.assets
+            s.settings = move old.settings
+        }
+    }
+    true
+}
+
+pub fn perform(mut s:Desktop,c:Order) -> bool {
+    if s.serial>=std.u64.MAX-1 || !rakt.editor.bounded(c.pose) ||
+        !std.f64.is_finite(c.value) || !std.f64.is_finite(c.x) || !std.f64.is_finite(c.y) ||
+        !std.f64.is_finite(c.area.x) || !std.f64.is_finite(c.area.y) ||
+        !std.f64.is_finite(c.area.w) || !std.f64.is_finite(c.area.h) ||
+        !do_order(mut s,c) { return false }
+    if c.op!=.Save { s.serial += 1; s.dirty = true }
+    true
+}
+
+/// Closed wire forms. The decoder supplies defaults for omitted fields in
+/// native construction. The transport requires the exact set for a verb.
+pub fn parse_order(v:std.json.Value) -> Option<Order> {
+    if !v.is_object() || v.len()>6 { return .None }
+    let o = std.json.decode<Order>(v.encode()) ?? return .None
+    let keys = arguments(o.op)
+    if v.len()!=1+keys.len() { return .None }
+    for k in keys {
+        let q = v.get(k) ?? return .None
+        if k=="pose" {
+            if !q.is_object() || q.len()!=5 { return .None }
+            for a in ["x","y","z","yaw","scale"] { if q.get_view(a).is_none() { return .None } }
+        }
+    }
+    .Some(move o)
+}
+
+pub fn describe(s:Desktop,page:u64) -> Option<str> {
+    if page>=rakt.editor.MAX_OBJECTS/32 { return .None }
+    let n = rakt.editor.size(s.doc)
+    let off = page*32
+    if off>0 && off>=n { return .None }
+    let end = std.num.min(n,off+32)
+    let (undo,redo) = rakt.editor.depths(s.doc)
+    let rows = std.json.encode(objects_in(s)[off..end].to_vec())
+    let poses = std.json.encode(world_in(s)[off..end].to_vec())
+    let config = std.json.encode(s.settings)
+    let assets = std.json.encode(s.assets)
+    let selected = rakt.editor.selection(s.doc)
+    .Some("{\"serial\":${s.serial},\"count\":$n,\"selected\":$selected,\"undo\":$undo,\"redo\":$redo,\"page\":$page,\"rows\":$rows,\"world\":$poses,\"assets\":$assets,\"settings\":$config}")
+}
+
+pub fn arguments(op:Verb) -> Vec<str> {
+    match op {
+        .Choose | .Type => ["id","add"]
+        .Box => ["area","add"]
+        .Find => ["text","add"]
+        .Filter => ["text","id"]
+        .Scroll => ["panel","id"]
+        .Place => ["id","pose","columns","rows","value"]
+        .Transform | .Aim => ["pose"]
+        .Local => ["id","pose"]
+        .Parent | .Store | .Recall => ["id"]
+        .Dock => ["panel","dock","x","y"]
+        .Split => ["panel","value"]
+        _ => []
+    }
+}
