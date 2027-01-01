@@ -1,0 +1,88 @@
+namespace rakt.surface
+
+/// A resident finish with all maps resolved to the same set of CPU mip
+/// chains. Read count is per reference, even when two maps share storage.
+pub struct MappedFinish {
+    base:MappedSurface, extra:rakt.gltf.Factors
+    alpha:rakt.gltf.Alpha, cutoff:f64, reads:u64
+}
+pub fn finish_bytes(m:MappedFinish) -> u64 { mapped_bytes(m.base) }
+pub fn finish_reads(m:MappedFinish) -> u64 { m.reads }
+
+/// Resolve once per material. Disabled channels do not read textures.
+/// The caller passes finish_reads for each part to finish.plan when layering.
+pub fn cook_finish(doc:rakt.gltf.Finished,id:u64,q:rakt.finish.Quality) -> Option<MappedFinish> {
+    let f = rakt.gltf.factors(doc,id) ?? return .None
+    let m = doc.scene.materials[id-1]
+    if f.coat == 0.0 { f.coat_map = .{} }
+    if f.coat == 0.0 || f.coat_roughness == 0.0 { f.coat_roughness_map = .{} }
+    if f.sheen.x == 0.0 && f.sheen.y == 0.0 && f.sheen.z == 0.0 {
+        f.sheen_map = .{}
+        f.width_map = .{}
+    }
+    if f.width == 0.0 { f.width_map = .{} }
+    if f.brush == 0.0 { f.brush_map = .{} }
+    if f.transmission == 0.0 { f.transmission_map = .{}; f.thickness = 0.0 }
+    if f.thickness == 0.0 { f.thickness_map = .{} }
+    let count = 0u64
+    for map in [m.base_map,m.metal_map,m.occlusion_map,m.emissive_map,m.normal_map,
+        f.coat_map,f.coat_roughness_map,f.sheen_map,f.width_map,f.brush_map,f.transmission_map,f.thickness_map] {
+        if map.texture > 0 { count += 1 }
+    }
+    let _ = rakt.finish.plan(q,[count]) ?? return .None
+    let base = cook_base(doc.scene,id,true) ?? return .None
+    f.coat_map = cook_map(doc.scene,mut base.sheets,f.coat_map,.Mask) ?? return .None
+    f.coat_roughness_map = cook_map(doc.scene,mut base.sheets,f.coat_roughness_map,.Mask) ?? return .None
+    f.sheen_map = cook_map(doc.scene,mut base.sheets,f.sheen_map,.Color) ?? return .None
+    f.width_map = cook_map(doc.scene,mut base.sheets,f.width_map,.Mask) ?? return .None
+    f.brush_map = cook_map(doc.scene,mut base.sheets,f.brush_map,.Mask) ?? return .None
+    f.transmission_map = cook_map(doc.scene,mut base.sheets,f.transmission_map,.Mask) ?? return .None
+    f.thickness_map = cook_map(doc.scene,mut base.sheets,f.thickness_map,.Mask) ?? return .None
+    .Some(.{base:move base,extra:f,alpha:m.alpha,cutoff:m.cutoff,reads:count})
+}
+
+@derive(Copy)
+pub struct FinishSample {
+    pub material:rakt.finish.Material
+    /// Preserved for the caller. The bounded velvet lobe has fixed width.
+    pub sheen_roughness:f64
+}
+
+
+/// Supply metres per mesh unit along the slab normal and TANGENT.w. The
+/// returned normal and brush are in a right-handed local frame. Apply the
+/// same tangent-to-world transform to both when evaluating in world space.
+pub fn finish_sample(m:MappedFinish,uv:[rakt.gltf.Uv],level:u64,metres:f64,hand:f64) -> Option<FinishSample> {
+    if !(metres > 0.0 && std.f64.is_finite(metres)) || (hand != 1.0 && hand != -1.0) { return .None }
+    let base = map_rgba(m.base,m.base.color,uv,level) ?? return .None
+    let s = sample_base(m.base,rakt.spatial.v(base.r,base.g,base.b),uv,level) ?? return .None
+    let coverage = clamp01(base.a*m.base.base.a)
+    if m.alpha == .Mask && coverage < m.cutoff { s.alpha = 0.0 }
+    if m.alpha == .Blend { s.alpha = coverage }
+    s.normal.y *= hand
+    let f = m.extra
+    let coat = map_texel(m.base,f.coat_map,uv,level) ?? return .None
+    let rough = map_texel(m.base,f.coat_roughness_map,uv,level) ?? return .None
+    let sheen = map_texel(m.base,f.sheen_map,uv,level) ?? return .None
+    let width = map_rgba(m.base,f.width_map,uv,level) ?? return .None
+    let brush = map_texel(m.base,f.brush_map,uv,level) ?? return .None
+    let pass = map_texel(m.base,f.transmission_map,uv,level) ?? return .None
+    let slab = map_texel(m.base,f.thickness_map,uv,level) ?? return .None
+    let a = rakt.finish.Material {sample:s,ior:f.ior,absorption_m:f.absorption_m,
+        transmission:clamp01(pass.x*f.transmission),thickness_m:f.thickness*clamp01(slab.y)*metres,
+        coat:clamp01(f.coat*coat.x),coat_roughness:std.f64.max(0.05,clamp01(f.coat_roughness*rough.y)),
+        anisotropy:clamp01(brush.z*f.brush)}
+    if !(a.thickness_m >= 0.0 && a.thickness_m <= 10.0) { return .None }
+    let c = rakt.spatial.v(clamp01(sheen.x*f.sheen.x),clamp01(sheen.y*f.sheen.y),clamp01(sheen.z*f.sheen.z))
+    a.sheen = std.f64.max(c.x,std.f64.max(c.y,c.z))
+    if a.sheen > 0.0 { a.sheen_color = rakt.spatial.v(c.x/a.sheen,c.y/a.sheen,c.z/a.sheen) }
+    if a.anisotropy > 0.0 {
+        let x = if f.brush_map.texture == 0 { 1.0 } else { 2.0*brush.x-1.0 }
+        let y = if f.brush_map.texture == 0 { 0.0 } else { 2.0*brush.y-1.0 }
+        let u = std.f64.cos(f.turn)
+        let v = std.f64.sin(f.turn)
+        a.tangent = normalized(rakt.spatial.v(x*u-y*v,(x*v+y*u)*hand,0.0)) ?? return .None
+        let _ = normalized(rakt.spatial.cross(a.sample.normal,a.tangent)) ?? return .None
+    }
+    .Some(.{material:a,sheen_roughness:clamp01(width.a*f.width)})
+}

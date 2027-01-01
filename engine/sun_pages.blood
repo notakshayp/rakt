@@ -1,0 +1,197 @@
+namespace rakt.sunpages
+
+/// A 64 by 64 page covers one of 65,536 by 65,536 squares at level zero.
+/// Level 16 fits the entire projection in one page.
+pub const SIDE:u64 = 64
+pub const AREA:u64 = 4096
+priv const HALF:f64 = 2097152.0
+priv const EMPTY:u64 = 99999999999
+priv const ROOT:u64 = 68719476736
+priv const STRIDE:u64 = 20
+priv const FAR:f32 = 10000000.0
+
+@derive(Copy)
+pub struct Sun {
+    pub centre:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}
+    /// Direction in which light travels.
+    pub way:rakt.spatial.Point
+    pub texel_m:f64 = 0.0009765625
+}
+
+/// Supply triangles in increasing, stable ID order after skinning and wind.
+/// The low bit covers the first cell of an 8 by 8 cutout. A, B and C
+/// have UVs (0,0), (1,0), (0,1). Turn the second half of a card 180°.
+@derive(Copy)
+pub struct Face {
+    pub id:u64
+    pub a:rakt.spatial.Point
+    pub b:rakt.spatial.Point
+    pub c:rakt.spatial.Point
+    pub mask:u64 = 18446744073709551615
+    pub turn:bool = false
+    /// Include in the short, precise contact test. At most sixteen faces.
+    pub contact:bool = false
+}
+
+@derive(Copy)
+pub struct Receiver {
+    pub place:rakt.spatial.Point
+    pub distance_m:f64
+    /// Approximate width of one screen pixel projected onto the light plane.
+    pub footprint_m:f64
+    pub bias_m:f64 = 0.002
+}
+
+@derive(Copy)
+pub struct Limits {
+    pub pages:u64 = 32
+    pub redraws:u64 = 4
+    pub faces:u64 = 256
+    pub requests:u64 = 256
+    pub bytes:u64 = 1048576
+}
+
+@derive(Copy,std.Json)
+pub struct Work {
+    pub frame:u64 = 0
+    pub needed:u64 = 0
+    pub drawn:u64 = 0
+    pub kept:u64 = 0
+    pub waiting:u64 = 0
+    pub invalidated:u64 = 0
+    pub evicted:u64 = 0
+    pub triangles:u64 = 0
+}
+
+@derive(Copy)
+priv struct Basis { sun:Sun, x:rakt.spatial.Point, y:rakt.spatial.Point, z:rakt.spatial.Point }
+@derive(Copy)
+priv struct Slot { key:u64 = EMPTY, born:u64 = 0, seen:u64 = 0, triangles:u64 = 0 }
+@derive(Copy)
+priv struct Demand { key:u64, tier:u64, near:f64, slot:u64 = EMPTY }
+@derive(Copy)
+priv struct Bounds { left:f64, bottom:f64, right:f64, top:f64 }
+@derive(Copy)
+priv struct Request { x:f64, y:f64, z:f64, level:u64 }
+
+/// Keep this instance paired with its own persistent depth buffer. In
+/// device mode submit each successful batch once, in order, before reads.
+pub struct Atlas {
+    limits:Limits, frame:u64 = 0, basis:Basis, slots:Vec<Slot>, depth:Vec<f32>
+    previous:Vec<Face>, projected:Vec<f32>, bounds:Vec<Bounds>, contacts:Vec<u32>
+    table:Vec<u64>, requests:Vec<Demand>, order:Vec<u64>, resident:Vec<u64>
+    jobs:Vec<f32>, indices:Vec<u32>
+}
+
+pub fn reservation(l:Limits,device:bool) -> Option<u64> {
+    if l.pages == 0 || l.pages > 256 || l.redraws == 0 || l.redraws > l.pages || l.redraws > 64 ||
+       l.requests < l.pages || l.requests > 16384 || l.faces == 0 || l.faces > 16384 { return .None }
+    // Leave room for the allocation headers of the twelve bounded vectors.
+    let count = 4096+std.mem.size_of<Atlas>()+l.pages*std.mem.size_of<Slot>()+
+        (if device { 0u64 } else { l.pages*AREA*4 })+
+        l.faces*(std.mem.size_of<Face>()+STRIDE*4+std.mem.size_of<Bounds>())+16*4+
+        (2*l.requests+1)*8+l.requests*(std.mem.size_of<Demand>()+8)+(2*l.pages+1)*8+
+        l.redraws*(6*4+l.faces*4)
+    .Some(count)
+}
+
+pub fn create(l:Limits,device:bool) -> Option<Atlas> {
+    let bytes = reservation(l,device) ?? return .None
+    if bytes > l.bytes { return .None }
+    let p = rakt.spatial.v(0.0,0.0,1.0)
+    .Some(.{limits:l,basis:.{sun:.{way:p},x:p,y:p,z:p},slots:Vec.filled<Slot>(l.pages,.{}),
+        depth:Vec.filled<f32>(if device { 0u64 } else { l.pages*AREA },FAR),
+        previous:Vec.with_capacity(l.faces),projected:Vec.with_capacity(l.faces*STRIDE),
+        bounds:Vec.with_capacity(l.faces),contacts:Vec.with_capacity(16),
+        table:Vec.filled<u64>(2*l.requests+1,0),requests:Vec.with_capacity(l.requests),
+        order:Vec.with_capacity(l.requests),resident:Vec.filled<u64>(2*l.pages+1,0),
+        jobs:Vec.with_capacity(l.redraws*6),indices:Vec.with_capacity(l.redraws*l.faces)})
+}
+
+priv fn inside(p:rakt.spatial.Point,n:f64) -> bool {
+    std.f64.abs(p.x) <= n && std.f64.abs(p.y) <= n && std.f64.abs(p.z) <= n
+}
+priv fn equal(a:rakt.spatial.Point,b:rakt.spatial.Point) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+priv fn basis(s:Sun) -> Option<Basis> {
+    let n = rakt.spatial.dot(s.way,s.way)
+    if !inside(s.centre,1.0e12) || !(n >= 0.000001 && n <= 1000000.0) ||
+       !(s.texel_m >= 0.0001220703125 && s.texel_m <= 1.0) { return .None }
+    let z = rakt.motion.scale(s.way,1.0/std.f64.sqrt(n))
+    let seed = if std.f64.abs(z.y) < 0.99 { rakt.spatial.v(0.0,1.0,0.0) } else { rakt.spatial.v(0.0,0.0,1.0) }
+    let x = rakt.spatial.cross(seed,z)
+    x = rakt.motion.scale(x,1.0/std.f64.sqrt(rakt.spatial.dot(x,x)))
+    .Some(.{sun:s,x:x,y:rakt.spatial.cross(z,x),z:z})
+}
+
+priv fn project(b:Basis,p:rakt.spatial.Point) -> rakt.spatial.Point {
+    let d = rakt.spatial.minus(p,b.sun.centre)
+    rakt.spatial.v(rakt.spatial.dot(d,b.x)/b.sun.texel_m,rakt.spatial.dot(d,b.y)/b.sun.texel_m,rakt.spatial.dot(d,b.z))
+}
+priv fn valid_corner(p:rakt.spatial.Point) -> bool {
+    std.f64.abs(p.x) <= 16777216.0 && std.f64.abs(p.y) <= 16777216.0 && std.f64.abs(p.z) <= 1000000.0
+}
+priv fn receiver(b:Basis,p:Receiver) -> Option<Request> {
+    let q = project(b,p.place)
+    if !(q.x >= -HALF && q.x < HALF && q.y >= -HALF && q.y < HALF && std.f64.abs(q.z) <= 1000000.0 &&
+         p.distance_m > 0.0 && p.distance_m <= 1000000.0 && p.bias_m >= 0.0 && p.bias_m <= 1.0 &&
+         p.footprint_m > 0.0 && p.footprint_m <= 1000000.0) { return .None }
+    let level:u64 = 0
+    let next = b.sun.texel_m*2.0
+    while level < 16 && next <= p.footprint_m { level += 1; next *= 2.0 }
+    .Some(.{x:q.x,y:q.y,z:q.z,level:level})
+}
+priv fn key(p:Request,level:u64) -> u64 {
+    let shift = 6+level
+    ((level*65536+((std.f64.floor(p.y)+HALF).to_u64()>>shift))*65536)+((std.f64.floor(p.x)+HALF).to_u64()>>shift)
+}
+priv fn power(k:u64) -> u64 { 1u64<<(k>>32) }
+priv fn left(k:u64) -> f64 { ((k%65536)*SIDE*power(k)).to_f64()-HALF }
+priv fn bottom(k:u64) -> f64 { (((k>>16)%65536)*SIDE*power(k)).to_f64()-HALF }
+priv fn bucket(k:u64,n:u64) -> u64 { ((k%65536)*73856093+((k>>16)%65536)*19349663+(k>>32)*83492791)%n }
+
+priv fn ask(mut a:Atlas,k:u64,tier:u64,near:f64) -> bool {
+    let i = bucket(k,a.table.len())
+    while a.table[i] != 0 {
+        let j = a.table[i]-1
+        if a.requests[j].key == k {
+            a.requests[j].tier = std.num.min<u64>(a.requests[j].tier,tier)
+            a.requests[j].near = std.f64.min(a.requests[j].near,near)
+            return true
+        }
+        i = (i+1)%a.table.len()
+    }
+    if a.requests.len() >= a.limits.requests { return false }
+    a.requests.push(.{key:k,tier:tier,near:near})
+    a.table[i] = a.requests.len()
+    true
+}
+
+/// Scratch only. A refused batch leaves the previous depths, device batch,
+/// visible table, caster history and frame number intact.
+priv fn gather(mut a:Atlas,b:Basis,faces:[Face],screen:[Receiver]) -> bool {
+    if faces.len() > a.limits.faces || screen.len() > 8388608 || a.frame == 18446744073709551615 { return false }
+    let last:u64 = 0
+    let touching:u64 = 0
+    for f in faces {
+        if f.id <= last || !valid_corner(project(b,f.a)) || !valid_corner(project(b,f.b)) || !valid_corner(project(b,f.c)) { return false }
+        last = f.id
+        if f.contact { touching += 1; if touching > 16 { return false } }
+    }
+    a.requests.truncate(0)
+    for i in 0..a.table.len() { a.table[i] = 0 }
+    if screen.len() > 0 && !ask(mut a,ROOT,0,0.0) { return false }
+    let last = EMPTY
+    let nearest = 0.0
+    for p in screen {
+        let q = receiver(b,p) ?? return false
+        // Adjacent pixels usually ask for the same page and parent.
+        let fine = key(q,q.level)
+        if fine == last && nearest <= p.distance_m { continue }
+        last = fine
+        nearest = p.distance_m
+        let coarse = std.num.min<u64>(16,q.level+3)
+        if coarse < 16 && !ask(mut a,key(q,coarse),1,p.distance_m) { return false }
+        if q.level < 16 && !ask(mut a,fine,2,p.distance_m) { return false }
+    }
+    true
+}

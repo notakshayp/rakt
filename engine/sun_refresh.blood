@@ -1,0 +1,197 @@
+namespace rakt.sunpages
+
+priv fn same_face(a:Face,b:Face) -> bool {
+    equal(a.a,b.a) && equal(a.b,b.b) && equal(a.c,b.c) && a.mask == b.mask && a.turn == b.turn
+}
+
+priv fn box(p:rakt.spatial.Point,q:rakt.spatial.Point,r:rakt.spatial.Point) -> Bounds {
+    // Both renderers consume the same quantized positions.
+    let x = p.x.to_f32().to_f64()
+    let y = p.y.to_f32().to_f64()
+    let u = q.x.to_f32().to_f64()
+    let v = q.y.to_f32().to_f64()
+    let s = r.x.to_f32().to_f64()
+    let t = r.y.to_f32().to_f64()
+    .{left:std.f64.min(x,std.f64.min(u,s)),right:std.f64.max(x,std.f64.max(u,s)),
+      bottom:std.f64.min(y,std.f64.min(v,t)),top:std.f64.max(y,std.f64.max(v,t))}
+}
+
+priv fn reaches(lo:f64,hi:f64,start:f64,step:f64) -> bool {
+    let first = start+step*0.5
+    if hi < first || lo > first+63.0*step { return false }
+    // Small moving leaves between two coarse texels cost no coarse redraw.
+    first+std.f64.ceil((std.f64.max(lo,first)-first)/step)*step <= hi
+}
+priv fn covers(k:u64,b:Bounds) -> bool {
+    let step = power(k).to_f64()
+    reaches(b.left,b.right,left(k),step) && reaches(b.bottom,b.top,bottom(k),step)
+}
+priv fn dirty(mut a:Atlas,b:Bounds) -> u64 {
+    let n:u64 = 0
+    for i in 0..a.slots.len() {
+        let k = a.slots[i].key
+        if k != EMPTY && covers(k,b) { a.slots[i].key = EMPTY; n += 1 }
+    }
+    n
+}
+priv fn invalidate(mut a:Atlas,b:Basis,faces:[Face]) -> u64 {
+    let n:u64 = 0
+    let old = a.basis.sun
+    if a.frame == 0 || !equal(old.way,b.sun.way) || !equal(old.centre,b.sun.centre) || old.texel_m != b.sun.texel_m {
+        for i in 0..a.slots.len() {
+            if a.slots[i].key != EMPTY { n += 1; a.slots[i].key = EMPTY }
+        }
+        return n
+    }
+    // Merge the two stable ID lists. Test removed and added footprints even
+    // if their old pages are off screen. Never keep a vacated silhouette.
+    let j:u64 = 0
+    for f in faces {
+        while j < a.previous.len() && a.previous[j].id < f.id {
+            let was = a.bounds[j]
+            n += dirty(mut a,was)
+            j += 1
+        }
+        if j < a.previous.len() && a.previous[j].id == f.id {
+            let unchanged = same_face(a.previous[j],f)
+            let was = a.bounds[j]
+            j += 1
+            if unchanged { continue }
+            n += dirty(mut a,was)
+        }
+        n += dirty(mut a,box(project(b,f.a),project(b,f.b),project(b,f.c)))
+    }
+    while j < a.previous.len() {
+        let was = a.bounds[j]
+        n += dirty(mut a,was)
+        j += 1
+    }
+    n
+}
+
+priv fn geometry(mut a:Atlas,b:Basis,faces:[Face]) {
+    a.basis = b
+    a.previous.truncate(0)
+    a.projected.truncate(0)
+    a.bounds.truncate(0)
+    a.contacts.truncate(0)
+    for f in faces {
+        let p = project(b,f.a)
+        let q = project(b,f.b)
+        let r = project(b,f.c)
+        if f.contact { a.contacts.push(a.previous.len().to_u32()) }
+        a.previous.push(f)
+        a.bounds.push(box(p,q,r))
+        for v in [p,q,r] {
+            a.projected.push(v.x.to_f32())
+            a.projected.push(v.y.to_f32())
+            a.projected.push(v.z.to_f32())
+        }
+        let det = (q.x.to_f32()-p.x.to_f32())*(r.y.to_f32()-p.y.to_f32())-(r.x.to_f32()-p.x.to_f32())*(q.y.to_f32()-p.y.to_f32())
+        a.projected.push(if std.f64.abs(det.to_f64()) < 0.000001 { 0.0f32 } else { 1.0f32/det })
+        a.projected.push(if f.turn { 1.0f32 } else { 0.0f32 })
+        a.projected.push(if f.mask == 18446744073709551615 { 1.0f32 } else { 0.0f32 })
+        for j in 0u64..8 { a.projected.push(((f.mask>>(j*8))%256).to_f32()) }
+    }
+}
+
+priv fn order(mut ids:Vec<u64>,req:[Demand]) {
+    ids.truncate(0)
+    for i in 0..req.len() { ids.push(i) }
+    ids.sort_by(|i,j| if req[i].tier != req[j].tier { req[i].tier.cmp(req[j].tier) }
+        else if req[i].near < req[j].near { .Less } else if req[i].near > req[j].near { .Greater }
+        else { req[i].key.cmp(req[j].key) })
+}
+
+priv fn victim(a:Atlas) -> u64 {
+    let at = EMPTY
+    for i in 0..a.slots.len() {
+        let s = a.slots[i]
+        if s.key == EMPTY { return i }
+        if s.seen < a.frame && (at == EMPTY || s.seen < a.slots[at].seen) { at = i }
+    }
+    at
+}
+
+priv fn draw(mut a:Atlas,k:u64,slot:u64) -> u64 {
+    let start = a.indices.len()
+    for i in 0..a.bounds.len() {
+        if a.previous[i].mask != 0 && a.projected[i*STRIDE+9] != 0.0 && covers(k,a.bounds[i]) { a.indices.push(i.to_u32()) }
+    }
+    let n = a.indices.len()-start
+    a.slots[slot] = .{key:k,born:a.frame,seen:a.frame,triangles:n}
+    // Job records contain only exactly representable integers.
+    for x in [left(k),bottom(k),power(k).to_f64(),(slot*AREA).to_f64(),start.to_f64(),n.to_f64()] {
+        a.jobs.push(x.to_f32())
+    }
+    if a.depth.len() > 0 { raster(mut a.depth,a.projected.view_of(),a.bounds.view_of(),a.indices.view_of(),start,slot*AREA,k) }
+    n
+}
+
+priv fn publish(mut a:Atlas) {
+    for i in 0..a.resident.len() { a.resident[i] = 0 }
+    for i in 0..a.slots.len() {
+        let k = a.slots[i].key
+        if k == EMPTY { continue }
+        let at = bucket(k,a.resident.len())
+        while a.resident[at] != 0 { at = (at+1)%a.resident.len() }
+        a.resident[at] = i+1
+    }
+}
+
+priv fn find(a:Atlas,k:u64) -> u64 {
+    let at = bucket(k,a.resident.len())
+    while a.resident[at] != 0 {
+        let i = a.resident[at]-1
+        if a.slots[i].key == k { return i }
+        at = (at+1)%a.resident.len()
+    }
+    EMPTY
+}
+
+/// Include every visible receiver. The first redraw always covers the whole
+/// projection if needed. Then come coarse neighbourhoods and fine pages,
+/// nearest first within each tier. Reuse and eviction do not consume redraws.
+pub fn update(mut a:Atlas,sun:Sun,faces:[Face],screen:[Receiver],budget:u64) -> Option<Work> {
+    if budget == 0 || budget > a.limits.redraws { return .None }
+    let b = basis(sun) ?? return .None
+    if !gather(mut a,b,faces,screen) { return .None }
+    order(mut a.order,a.requests.view_of())
+    a.frame += 1
+    let w = Work {frame:a.frame,needed:a.requests.len(),invalidated:invalidate(mut a,b,faces)}
+    geometry(mut a,b,faces)
+    a.jobs.truncate(0)
+    a.indices.truncate(0)
+    // Reserve the winners before replacing anything. Missing winners can
+    // displace lower priority pages. Oversubscription never rotates winners.
+    let take = std.num.min<u64>(a.slots.len(),a.order.len())
+    for j in 0..take {
+        let i = a.order[j]
+        let slot = find(a,a.requests[i].key)
+        if slot != EMPTY {
+            a.requests[i].slot = slot
+            a.slots[slot].seen = a.frame
+            w.kept += 1
+        }
+    }
+    for j in 0..take {
+        if w.drawn == budget { break }
+        let d = a.requests[a.order[j]]
+        if d.slot != EMPTY { continue }
+        let slot = victim(a)
+        if a.slots[slot].key != EMPTY { w.evicted += 1 }
+        w.triangles += draw(mut a,d.key,slot)
+        w.drawn += 1
+    }
+    publish(mut a)
+    w.waiting = w.needed-w.kept-w.drawn
+    .Some(w)
+}
+
+/// Host packets for the two shared kernels. The atlas retains ownership.
+pub fn jobs(a:Atlas) -> [f32] { a.jobs.view_of() }
+pub fn triangles(a:Atlas) -> [f32] { a.projected.view_of() }
+pub fn indices(a:Atlas) -> [u32] { a.indices.view_of() }
+pub fn contacts(a:Atlas) -> [u32] { a.contacts.view_of() }
+pub fn depth(a:Atlas) -> [f32] { a.depth.view_of() }
+pub fn page_bytes(a:Atlas) -> u64 { a.limits.pages*AREA*4 }
