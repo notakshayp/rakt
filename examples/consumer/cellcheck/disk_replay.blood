@@ -1,0 +1,84 @@
+namespace cellcheck
+
+/// Deliver recorded replies from memory in the opposite order. The full
+/// pack and the exhaustive placement oracle are only needed in this pass.
+priv fn replay_batch(mut w:rakt.partition.World,pack:[u8],batch:Batch,
+        mut pending:Vec<rakt.partition.Read>,mut o:Oracle) -> bool {
+    if batch.n > pending.len() || batch.n > 8 { return false }
+    for j in 0..batch.n {
+        let code = batch.tickets[batch.n-1-j]
+        let at = 0u64
+        while at < pending.len() && pending[at].ticket != code/4 { at += 1 }
+        let job = pending.swap_remove(at) ?? return false
+        let kind = code%4
+        if kind == 3 || (kind == 2) != rakt.partition.revoked(w,job) ||
+           job.offset > pack.len() || job.bytes > pack.len()-job.offset { return false }
+        let n = if kind == 1 { 0u64 } else { job.bytes }
+        let good = rakt.partition.answer(mut w,job,pack[job.offset..job.offset+n])
+        if good != (kind == 0) { return false }
+        if good { o.loaded[job.cell] = true }
+    }
+    true
+}
+
+priv fn verify_stream(mut a:Session,raw:[u8],pack:[u8]) -> bool {
+    if a.batches.len() != FRAMES+1 || a.log.frames != FRAMES { return false }
+    let w = rakt.partition.open(raw,.{}) ?? return false
+    if !rakt.partition.audit(w,pack) { return false }
+    let pending:Vec<rakt.partition.Read> = Vec.with_capacity(8)
+    let o = oracle()
+    o.hash.update(pack)
+    let h = std.hash.Blake3.new()
+    for t in 0..FRAMES {
+        if !replay_batch(mut w,pack,a.batches[t],mut pending,mut o) ||
+           !rakt.partition.advance(mut w,t+1,[pilot(t),walker(t)],season(t)) ||
+           !apply_edits(mut w,t) || !check(w,mut o,t) { return false }
+        for job in rakt.partition.reads(w) { pending.push(job) }
+        if pending.len() > 8 || pending.len() != rakt.partition.stats(w).outstanding { return false }
+        decisions(w,mut h)
+    }
+    if !rakt.partition.advance(mut w,FRAMES+1,[],0) ||
+       !replay_batch(mut w,pack,a.batches[FRAMES],mut pending,mut o) || !pending.is_empty() ||
+       std.enc.hex_32(h.finish()) != a.log.choices ||
+       std.json.encode(rakt.partition.stats(w)) != std.json.encode(a.log.stats) ||
+       rakt.partition.save(w).view_of() != a.journal.view_of() { return false }
+    a.log.state = std.enc.hex_32(o.hash.finish())
+    a.log.checks = o.checks
+    a.log.crossings = o.crossings
+    a.log.layers = o.modes
+    a.log.walked = traversed(o.walked.view_of())
+    a.log.flown = traversed(o.flown.view_of())
+    o.returned && o.modes == 255 && a.log.walked == 80 && a.log.flown == 80 &&
+        o.crossings > 0 && o.links > 0 && o.checks > 10000000
+}
+
+priv fn disk_limits(a:Measurement) -> bool {
+    let s = a.stats
+    a.frames == FRAMES && a.held == 8 && a.damaged == 2 && a.returned && a.first_home > 8 &&
+        a.first_flight > 8 && a.frame_allocations == 0 && a.frame_bytes == 0 &&
+        a.peak_replies <= 8 && a.received == s.requested && a.heap_bytes <= a.reserved && a.reserved+a.trace_bytes <= 4194304 &&
+        a.competing.bytes >= 32000000 && a.competing.quarters == 15 &&
+        s.placements == 1000000 && s.pack_bytes == 32000000 && s.edits == 2 &&
+        s.peak_reads == 8 && s.peak_flight <= 65536 && s.peak_resident <= 96 &&
+        s.outstanding == 0 && s.resident == 0 && s.flight_bytes == 0 && s.denied == 0 &&
+        s.corrupt == 2 && s.late == s.cancelled && s.requested == s.accepted+s.corrupt+s.late &&
+        s.accepted == s.retired && s.read_bytes == a.file_bytes+2*size(HOME)*32
+}
+
+pub fn finish_files(move a:Session) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$ROOT/forest.rkw",622152) ?? return "{\"ok\":false,\"reason\":\"index\"}"
+    let pack = std.sys.Fs.read_regular_bounded_nofollow(page_file(),32000000) ?? return "{\"ok\":false,\"reason\":\"pack\"}"
+    let repeat = verify_stream(mut a,raw.view_of(),pack.view_of())
+    let saved = "$ROOT/stream.save"
+    std.sys.Fs.write_atomic(saved,a.journal.view_of()) ?? return "{\"ok\":false,\"reason\":\"save\"}"
+    let journal = std.sys.Fs.read_regular_bounded_nofollow(saved,96) ?? return "{\"ok\":false,\"reason\":\"journal\"}"
+    let restored = journal.len() == 96 && reboot(raw.view_of(),pack.view_of(),journal.view_of())
+    let ok = repeat && restored && disk_limits(a.log)
+    "{\"ok\":$ok,\"repeat\":$repeat,\"restored\":$restored,\"journal_bytes\":${journal.len()},\"run\":${std.json.encode(a.log)}}"
+}
+
+priv fn files() -> str needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks } {
+    if !compile_world() || !stage_pressure() { return "{\"ok\":false,\"reason\":\"prepare\"}" }
+    let session = run_files() ?? return "{\"ok\":false,\"reason\":\"reader\"}"
+    finish_files(move session)
+}

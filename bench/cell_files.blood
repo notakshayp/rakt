@@ -1,0 +1,91 @@
+namespace rakt.checks
+
+/// Worker timing changes the sequence of receipts. Check the conserved
+/// totals and the replay of this run instead of pinning one host's order.
+priv fn cell_file_valid(d:std.json.Value) -> bool {
+    let a = obj(d,"run")
+    let s = obj(a,"stats")
+    let c = obj(a,"competing")
+    if !yes(d,"ok") || !yes(d,"repeat") || !yes(d,"restored") || !yes(a,"returned") ||
+       num(d,"journal_bytes") != 96 || num(a,"frames") != 4016 || num(a,"held") != 8 ||
+       num(a,"first_home") <= 8 || num(a,"first_home") > 4016 ||
+       num(a,"first_flight") <= 8 || num(a,"first_flight") > 4016 ||
+       num(a,"walked") != 80 || num(a,"flown") != 80 || num(a,"layers") != 255 ||
+       num(a,"checks") != 15532636 || num(a,"crossings") == 0 || num(a,"damaged") != 2 ||
+       num(a,"peak_replies") == 0 || num(a,"peak_replies") > 8 || rakt.host.string(a,"state").len() != 64 ||
+       rakt.host.string(a,"choices").len() != 64 || num(s,"cells") != 6400 ||
+       num(s,"placements") != 1000000 || num(s,"pack_bytes") != 32000000 ||
+       num(s,"edits") != 2 || num(s,"tick") != 4017 || num(s,"peak_reads") != 8 ||
+       num(s,"peak_resident") == 0 || num(s,"peak_resident") > 96 ||
+       num(s,"peak_flight") < 8*4992 || num(s,"peak_flight") > 65536 { return false }
+    for key in ["resident","outstanding","flight_bytes","denied"] {
+        if obj(s,key).as_u64() != .Some(0u64) { return false }
+    }
+    let reserved = num(a,"reserved")
+    let reads = num(s,"requested")
+    let late = num(s,"late")
+    let accepted = num(s,"accepted")
+    let file = num(a,"file_bytes")
+    if reads < 1000 || reads > 8*4016 || num(a,"received") != reads || num(s,"corrupt") != 2 ||
+       obj(s,"late").as_u64() is .None || obj(s,"cancelled").as_u64() is .None ||
+       late > reads || accepted > reads || reads != accepted+late+2 || num(s,"cancelled") != late ||
+       accepted == 0 || accepted != num(s,"retired") || file < (reads-2)*4992 || file > (reads-2)*5024 ||
+       num(s,"read_bytes") != file+10048 || num(c,"quarters") != 15 || num(c,"reads") < 4000 ||
+       num(c,"bytes") < 32000000 || num(c,"bytes") > 4016*8000 { return false }
+    num(a,"heap_bytes") >= 2195016 && num(a,"heap_bytes") <= reserved &&
+        reserved > num(s,"reserved_bytes") && reserved <= 4194304 &&
+        num(a,"trace_bytes") == 321352 && num(a,"trace_bytes") <= 4194304-reserved &&
+        obj(a,"frame_allocations").as_u64() == .Some(0u64) && obj(a,"frame_bytes").as_u64() == .Some(0u64) &&
+        num(a,"p50_ns") > 0 && num(a,"p50_ns") <= num(a,"p95_ns") &&
+        num(a,"p95_ns") <= num(a,"p99_ns") && num(a,"p99_ns") <= num(a,"worst_ns") &&
+        num(a,"worst_ns") <= num(a,"elapsed_ns")
+}
+
+priv fn cell_file_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio } {
+    let name = "Placed worlds with competing reads"
+    let storage = "Placed world storage activity"
+    let proof:std.json.Value = .Null
+    let bytes = 0u64
+    let reason = "Linux file advice and process read accounting required"
+    if std.os.target() is .Linux {
+        let cmd = benchmark_command(consumer,"blood",["run","cellpressure.main","--release"])
+        let .Ok((raw,errors,status)) = run_accepted(cmd,0,.Some(1)) else {
+            report(mut r,name,"fail","File test command failed","null")
+            return
+        }
+        let d = parse(raw.trim())
+        reason = rakt.host.string(d,"reason")
+        if status == .Code(0) && yes(d,"ok") && obj(d,"storage_bytes").as_u64() is .Some(n) {
+            proof = obj(d,"proof")
+            bytes = n
+            reason = "Only $n storage bytes observed after file advice"
+        } else if status != .Code(1) || (reason != "no accounting" && reason != "pack advice") {
+            std.sys.Stdio.eprintln("$errors\n$raw")
+            report(mut r,name,"fail","File worker, replay or accounting failed",d.encode())
+            return
+        }
+    }
+    if proof is .Null { proof = parse(output(consumer,"blood",["run","cellcheck.main","--release","--","--files"]) ?? "") }
+    let a = obj(proof,"run")
+    let s = obj(a,"stats")
+    let valid = cell_file_valid(proof)
+    let target = if num(a,"p95_ns") <= 1000000 { "met" } else { "missed" }
+    metric(mut r,name,valid,
+        "4,016 updates · ${num(s,"requested")} requests · ${num(s,"late")} retired late · ${num(s,"corrupt")} failed · ${num(a,"file_bytes")} placement bytes and ${num(obj(a,"competing"),"bytes")} competing bytes · ${num(a,"reserved")} B reserved · p50/p95/p99/worst ${num(a,"p50_ns")}/${num(a,"p95_ns")}/${num(a,"p99_ns")}/${num(a,"worst_ns")} ns · 1 ms p95 target $target",proof)
+    if !valid { return }
+    if bytes < 32000000 { report(mut r,storage,"skip",reason,"null"); return }
+    report(mut r,storage,"pass","$bytes process storage bytes across both files before replay","{\"storage_bytes\":$bytes}")
+}
+
+test "placed world file evidence conserves late replies and accounts for both streams" {
+    let digest = std.enc.hex_32(std.hash.blake3("observations"))
+    let sample = r#"{"ok":true,"repeat":true,"restored":true,"journal_bytes":96,"run":{"frames":4016,"held":8,"returned":true,"checks":15532636,"layers":255,"walked":80,"flown":80,"crossings":22000,"first_home":12,"first_flight":10,"peak_replies":8,"damaged":2,"received":8199,"file_bytes":40998688,"stats":{"cells":6400,"placements":1000000,"pack_bytes":32000000,"tick":4017,"reserved_bytes":2950880,"resident":0,"outstanding":0,"denied":0,"flight_bytes":0,"peak_reads":8,"peak_resident":28,"peak_flight":40064,"requested":8199,"read_bytes":41008736,"accepted":7999,"retired":7999,"late":198,"cancelled":198,"corrupt":2,"edits":2},"competing":{"bytes":32128000,"quarters":15,"reads":4016},"reserved":2957504,"trace_bytes":321352,"heap_bytes":2952824,"frame_allocations":0,"frame_bytes":0,"p50_ns":15000,"p95_ns":1000100,"p99_ns":1110000,"worst_ns":1500000,"elapsed_ns":4550000000,"choices":"digest","state":"digest"}}"#.replace("digest",digest)
+    assert cell_file_valid(parse(sample))
+    for field in ["reserved","trace_bytes","frame_allocations","late","repeat","returned","damaged","quarters","state"] {
+        assert !cell_file_valid(parse(sample.replace(field,"missing")))
+    }
+    for pair in [("40064","65537"),("7999","8000"),("32128000","31999999"),("41008736","41008735"),
+                 ("2957504","4194304"),("8199","18446744073709551615"),("15532636","15532635")] {
+        assert !cell_file_valid(parse(sample.replace(pair.0,pair.1)))
+    }
+}

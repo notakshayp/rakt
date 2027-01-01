@@ -4,7 +4,7 @@ A world has a small directory and a separate stream of placement pages.
 A game can keep ground heights available, ask for the pages needed around
 each player and change a story, season or time-of-day layer without touching
 a file during a frame. This is the cell owner for [#273](https://github.com/notakshayp/rakt/issues/273).
-A file reader such as [the disk streamer](residency.md) runs separately.
+The [placement reader](#reading-placement-files-during-play) runs on a separate task.
 
 ## Budget set before implementation
 
@@ -246,6 +246,93 @@ at the adjacent representable value on each side.
    once. An owner serving only a neighbouring cell reveals just the
    objects crossing into a ready cell. `Across` explains that extra read.
    Changing layers does not renumber placements or force a page reload.
+
+### Reading placement files during play
+
+Use the [file reader](../engine/partition_io.blood) with a newly opened
+world. `reader_bytes` includes the owner's existing reply allowance,
+the two channel rings, descriptors, free list, receipt list and header
+allowance. `reader` refuses a world with outstanding requests or too
+little budget. Use one reader, one desk and one directory for a session.
+
+1. Reserve a receipt list for `Limits.reads` items. Open the pack with
+   `ReadNonBlockNoFollow` before starting the game. Keep the descriptor
+   valid through worker shutdown.
+2. Launch `worker(desk,file)` on a background task. Multiple workers may
+   share the file because each read uses an explicit offset. To choose a
+   replacement file on retry, use `take`, `request` and `deliver` on the
+   worker as in [the game](../examples/consumer/cellcheck/disk.blood).
+3. Each frame, empty the previous receipt list and call `collect`,
+   `advance` and `post` in that order. Process `Accepted`, `Damaged` and
+   `Late` receipts once each. These calls have no filesystem effect.
+   Each read borrows one of at most eight preallocated 8 KiB buffers,
+   charged through collection even if the player has moved away. The
+   worker checks file type and size and returns a whole page or no bytes.
+   The owner still checks the ticket, hash, every field and the footprint.
+4. After the last frame advance with no players, close the desk, join
+   the workers, collect remaining replies and release the desk. Keep
+   shutdown, the edit journal and reference replay outside game updates.
+
+Run these commands after [exporting the consumer](#try-the-game).
+The first one prepares its own files. The second uses the existing
+directory and pack and requires Linux.
+
+```sh
+blood run cellcheck.main --release -- --files
+blood run cellpressure.main --release
+```
+
+The 4,016 samples keep the same two-player route, one simulated second
+per sample. A millisecond of pacing follows every update irrespective
+of outstanding work. The game holds the first eight reads for eight
+frames, sends the first two requests for cell 3,200 to a short descriptor
+and slows every 37th read by 3 ms. A second task reads 8,000 bytes for
+each frame from a different file. It must cover at least 32,000,000
+bytes and make progress in all four quarters. It can catch up without
+holding the owner back. Its 8,000-byte buffer is separate from the world's
+65,536-byte cap.
+
+The game records which tickets finished on each frame. After shutdown,
+[the reference](../examples/consumer/cellcheck/disk_replay.blood) reads
+the full pack into memory, checks every page and replays those receipts
+in reverse order within each frame with the players reversed. It checks
+the selection, owners, read order, all 15,532,636 placement queries,
+the final counters and the 96-byte journal. Both edits must survive
+return and restart. Actual completion times vary, so compare the recorded
+run to its own replay. The original simulated result remains fixed.
+
+The Linux check requests [file-local cache advice](https://man7.org/linux/man-pages/man2/posix_fadvise.2.html)
+after flushing just the two 32,000,000-byte packs. It measures the change
+in the process [storage read counter](https://man7.org/linux/man-pages/man5/proc_pid_io.5.html)
+from starting the file session through worker shutdown, before replay.
+The counter includes both streams and may include metadata, faults and
+readahead. The storage row skips if advice or accounting is unavailable
+or fewer than 32,000,000 bytes are observed. The portable game check
+still runs. A storage counter cannot identify physical host media or
+attribute transfers to individual files.
+
+### Measured file runs
+
+Blood 0.0.19 release on a Linux x86-64 AMD EPYC 7763 guest, 32 GiB
+overlay volume. The four-CPU runs used one page worker, one competing
+reader and one owner. Times include collecting and checking replies,
+advancing, applying edits and submitting work. They exclude pacing,
+startup, shutdown, recording decisions and replay.
+
+| Available CPUs | Storage bytes | Requested | Late | Owner p50 µs | p95 µs | p99 µs | Worst ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 43,327,488 | 8,187 | 165 | 15.589 | 83.647 | 218.568 | 3.272 |
+| 4 | 47,198,208 | 8,199 | 195 | 14.998 | 75.271 | 366.312 | 4.298 |
+| 4 | 47,198,208 | 8,197 | 184 | 14.607 | 59.862 | 199.662 | 1.707 |
+| 1 | 43,327,488 | 8,199 | 186 | 8.937 | 53.460 | 210.152 | 23.298 |
+
+Each run delivered 32,128,000 competing bytes. The owner and reader
+accounted for 2,952,824 bytes against a 2,957,504-byte reservation.
+The verification batches and timing samples used another 321,352
+bytes of elements. The frame loop reported zero heap allocations.
+The longest update on one CPU exceeded a 60 Hz frame. The p95 goal
+held in these Linux samples. Physical storage and MacBook Air timings
+remain unverified.
 
 ### When two players share a reader
 
