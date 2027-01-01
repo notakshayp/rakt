@@ -61,6 +61,7 @@ From the export on Linux, use a Vulkan 1.3 loader, validation layers, a driver a
 ```sh
 export MESA_SHADER_CACHE_DISABLE=true LP_NUM_THREADS=2
 blood run shadecheck.main --release -- startup cook
+blood run shadecheck.main --release -- startup guard
 for mode in cold warm installed; do
     blood run shadecheck.main --release -- startup "$mode" --pictures
 done
@@ -76,6 +77,22 @@ Omit `--pictures` for timings alone. Each process checks the initial stand-in an
 | Installed | Load all four shaders and the compatible device cache from the full package alone. | Restore the installed cache and compile no source. |
 
 [Pipeline cache](https://docs.vulkan.org/samples/latest/samples/performance/pipeline_cache/README.html) identity includes vendor, device, cache UUID, renderer ABI and program recipe. A restore counts accepted bytes. A hit requires both valid feedback and the application-cache-hit flag. The worker owns its temporary modules. Only the owner submits, saves cache data after joining and destroys the cache. The new Vulkan calls are `vkCreatePipelineCache`, `vkGetPipelineCacheData` and `vkDestroyPipelineCache`.
+
+## Check the loading image
+
+The guard runs in a separate process with no timing assertions. Run `startup guard` after `startup cook` on Vulkan. On Metal use the [guard profile](variants.md#two-process-comparison) with a visible window. Both need at least two workers.
+
+| Expected loading image | Deliberately wrong second draw | Program ready |
+| --- | --- | --- |
+| ![Ferry waiting at the left](evidence/harbor-standin.png) | ![Ferry moved 64 pixels](evidence/harbor-loading-1.png) | ![Warm colours with the ferry back at the left](evidence/harbor-loading-ready.png) |
+
+The worker signals that it started, then waits for the renderer to finish three loading draws. Both reference images come from before the request. The first and last pending frames must match the original view exactly. The middle draw deliberately moves the ferry from tick 0 to tick 32 on Vulkan or changes the camera on Metal. It must match the alternate reference. After the worker finishes, the original view must use the new material. Both profiles keep this readback out of the startup timing loop.
+
+On Linux with Blood 0.0.19 and llvmpipe the three draws differed from the reference by 0, 1,182 and 0 pixels. The ready image changed all 57,600 pixels. The guard returned `"loading":{"checked":3,"different":1,"first_wrong":1}` with an empty validation stream. [The benchmark](../bench/program_loading.blood) reopens all six PNGs, checks dimensions and recomputes the failed index. It rejects a missing image, a changed count, a good middle frame or the fallback appearing after publication.
+
+The Vulkan run also submits real work and simulates a fence timeout followed by a failed device idle wait. [The submitter](../examples/consumer/vulkan/draw.blood) retains the resources until the real fence signals or the device is lost. Its error still reaches the caller. The guard checks the new image before reusing the fence for the next draw. A null pipeline fails before recording. Neither failure starts a second wait loop in Harbor.
+
+The [Metal guard](../examples/consumer/prism/loading_metal.blood) copies the 960 × 540 drawable in its presentation command. It compares the published material to an independent capture as well. The Apple build was checked through ARM64 code generation on Linux. Running the guard and measuring the display still require a Mac.
 
 ## Bound the work
 

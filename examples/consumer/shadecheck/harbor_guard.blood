@@ -1,0 +1,57 @@
+namespace shadecheck
+
+// Independent run. The compiler may be faster than a single frame, so
+// hold it until three draws have actually completed on the same queue.
+priv fn port_guard(mut d:vulkan.Device,mut p:vulkan.Pen,mut colors:Vec<vulkan.Image>,mut z:vulkan.Image,
+                   background:vulkan.Buffer,out:vulkan.Buffer,fallback:u64,b:vulkan.Builder,vertex:[u8],map:[u32])
+        -> str needs { vulkan.Vk,vulkan.PipelineVk,vulkan.Heap,std.sys.Fs,std.sys.Process,std.sys.Clock,std.tasks.Tasks } {
+    if std.tasks.Tasks.width() < 2 { return "workers" }
+    if port_draw(mut d,mut p,mut colors,mut z,background,out,0,0) { return "null_pipeline" }
+    if !port_draw(mut d,mut p,mut colors,mut z,background,out,fallback,0) { return "baseline" }
+    let first = port_pixels(out,map,0,0,true) ?? return "baseline_pixels"
+
+    // A real draw changes the image before the controlled timeout and
+    // failed idle wait. Check its pixels before the next fence reuse.
+    if !port_record(mut d,mut p,mut colors,mut z,background,out,fallback,32) { return "control_draw" }
+    let .Err(fault) = vulkan.finish_wait_control(mut d,mut p) else { return "missing_error" }
+    if fault.code != 2 || fault.call != "vkWaitForFences took too long (vkDeviceWaitIdle -1, fence completed)" {
+        return "completion"
+    }
+    let alternate = port_pixels(out,map,0,32,true) ?? return "control_pixels"
+    let started = std.sync.WaitFlag.new()
+    let release = std.sync.WaitFlag.new()
+    let ready = std.sync.WaitFlag.new()
+    let frames:Vec<std.bytes.Bytes> = []
+    let owner = std.perf.thread_id()
+    let built = scope {
+        let worker = fork {
+            started.notify_all()
+            if release.wait_timeout(10000000000) {
+                build_port(b,owner,"$PORT/full","$PORT/local",vertex,"installed",ready)
+            } else {
+                ready.notify_all()
+                PortPrograms {}
+            }
+        }
+        if started.wait_timeout(3000000000) {
+            for tick in [0u64,32,0] {
+                if ready.is_set() || !port_draw(mut d,mut p,mut colors,mut z,background,out,fallback,tick) { break }
+                let png = port_pixels(out,map,0,tick,true) ?? break
+                if ready.is_set() { break }
+                frames.push(move png)
+            }
+        }
+        release.notify_all()
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.WaitFlag.close(move ready)
+    std.sync.WaitFlag.close(move release)
+    std.sync.WaitFlag.close(move started)
+    defer drop_port(d,move built)
+    if !built.background || built.states.len() != 2 || built.source != 0 { return "worker" }
+    if !port_draw(mut d,mut p,mut colors,mut z,background,out,built.states[0],0) { return "published" }
+    let after = port_pixels(out,map,1,0,true) ?? return "published_pixels"
+    let result = prism.loading_evidence(PORT,first.view_of(),alternate.view_of(),frames.view_of(),after.view_of())
+        ?? return "pending_pixels"
+    "{\"ok\":true,\"mode\":\"guard\",\"background\":true,\"completion\":${std.json.encode(fault.call)},\"loading\":${std.json.encode(result)}}"
+}

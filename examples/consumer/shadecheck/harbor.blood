@@ -1,8 +1,8 @@
 namespace shadecheck
 
-/// Submit a 320 by 180 game frame. Completion and the copy into host
-/// memory are timed. CPU verification and file output happen afterwards.
-priv fn port_draw(mut d:vulkan.Device,mut p:vulkan.Pen,mut colors:Vec<vulkan.Image>,mut z:vulkan.Image,
+// Keep recording separate so the completion control submits the exact
+// same commands and copies as a real loading frame.
+priv fn port_record(mut d:vulkan.Device,mut p:vulkan.Pen,mut colors:Vec<vulkan.Image>,mut z:vulkan.Image,
                   background:vulkan.Buffer,out:vulkan.Buffer,pipeline:u64,tick:u64) -> bool
         needs { vulkan.Vk,vulkan.Heap } {
     if pipeline == 0 || tick >= 120 || vulkan.begin(d,mut p) is .Err(_) { return false }
@@ -13,32 +13,40 @@ priv fn port_draw(mut d:vulkan.Device,mut p:vulkan.Pen,mut colors:Vec<vulkan.Ima
     let drawn = vulkan.draw(d,mut p,pipeline,w,3,1)
     vulkan.done_drawing(d)
     if !drawn || !vulkan.copy_out(d,mut p,mut colors[0],out) { return false }
-    if vulkan.finish(mut d,mut p) is .Err(_) {
-        loop {
-            let idle = vulkan.Vk.wait_idle(d.handle)
-            if idle == 0 || idle == -4 { break }
-        }
-        return false
-    }
     true
+}
+
+/// Submit a 320 by 180 game frame. Only the submitter knows whether a
+/// fence is in use. finish waits through transient errors after submission
+/// and returns immediately for errors before the queue accepted work.
+priv fn port_draw(mut d:vulkan.Device,mut p:vulkan.Pen,mut colors:Vec<vulkan.Image>,mut z:vulkan.Image,
+                  background:vulkan.Buffer,out:vulkan.Buffer,pipeline:u64,tick:u64) -> bool
+        needs { vulkan.Vk,vulkan.Heap } {
+    if !port_record(mut d,mut p,mut colors,mut z,background,out,pipeline,tick) { return false }
+    vulkan.finish(mut d,mut p) is .Ok(_)
+}
+
+priv fn port_pixels(out:vulkan.Buffer,map:[u32],slot:u64,tick:u64,capture:bool) -> Option<std.bytes.Bytes>
+        needs { vulkan.Heap } {
+    let palette = prism.harbor_colors(slot)
+    let scan = std.bytes.Bytes.new()
+    for y in 0u64..180 {
+        if capture { scan.push_byte(0) }
+        for x in 0u64..320 {
+            let c = vulkan.get32(out,y*320+x)
+            let rgb = ((c&255)<<16) | (c&65280) | ((c>>16)&255)
+            if c>>24 != 255 || rgb != prism.harbor_pixel(map,palette.view_of(),x,y,tick) { return .None }
+            if capture { scan.push_u24_be(rgb) }
+        }
+    }
+    if capture { return .Some(rakt.pixels.png_rgb(320,180,scan.view_of())) }
+    .Some(move scan)
 }
 
 priv fn port_audit(out:vulkan.Buffer,map:[u32],slot:u64,tick:u64,file:str) -> bool
         needs { vulkan.Heap,std.sys.Fs } {
-    let palette = prism.harbor_colors(slot)
-    let scan = std.bytes.Bytes.new()
-    for y in 0u64..180 {
-        if !file.is_empty() { scan.push_byte(0) }
-        for x in 0u64..320 {
-            let c = vulkan.get32(out,y*320+x)
-            let rgb = ((c&255)<<16) | (c&65280) | ((c>>16)&255)
-            if c>>24 != 255 || rgb != prism.harbor_pixel(map,palette.view_of(),x,y,tick) { return false }
-            if !file.is_empty() { scan.push_u24_be(rgb) }
-        }
-    }
-    if !file.is_empty() {
-        std.sys.Fs.write_atomic(file,rakt.pixels.png_rgb(320,180,scan.view_of())) ?? return false
-    }
+    let pixels = port_pixels(out,map,slot,tick,!file.is_empty()) ?? return false
+    if !file.is_empty() { std.sys.Fs.write_atomic(file,pixels.view_of()) ?? return false }
     true
 }
 
@@ -50,7 +58,7 @@ priv fn port_trial(mode:str,pictures:bool) -> str
         needs { vulkan.Vk,vulkan.PipelineVk,vulkan.Heap,std.sys.Fs,std.sys.Process,std.sys.Clock,std.tasks.Tasks } {
     let dir = PORT
     let local = "$dir/local"
-    let installed = if mode == "installed" { "$dir/full" } else { "$dir/minimal" }
+    let installed = if mode == "installed" || mode == "guard" { "$dir/full" } else { "$dir/minimal" }
     let _ = std.sys.Fs.make_dir_all(local) ?? return "directory"
     let route = prism.inspection_plan() ?? return "plan"
     let .Ok(plan) = rakt.variants.plan(route,[.{material:3,pass_id:2},.{material:3,pass_id:1},.{material:3,pass_id:3}])
@@ -83,6 +91,9 @@ priv fn port_trial(mode:str,pictures:bool) -> str
     let .Ok(out) = vulkan.buffer(mut d,mut p,320*180*4) else { return "out" }
     defer vulkan.drop_buffer(d,move out)
     for i in 0..map.len() { if !vulkan.put32(background,i,map[i]) { return "upload" } }
+    if mode == "guard" {
+        return port_guard(mut d,mut p,mut colors,mut z,background,out,base.state,b,v.data.view_of(),map.view_of())
+    }
     // A pipeline handle can still defer code generation to the first
     // submission. Exercise the actual surface and bindings before showing
     // the first frame. The launch clock and the prime samples include it.
@@ -163,7 +174,7 @@ priv fn harbor_startup() -> u8 needs { vulkan.Vk,vulkan.PipelineVk,vulkan.Heap,s
     if args.len() < 2 || args.len() > 3 || args[0] != "startup" || args.len() == 3 && args[2] != "--pictures" { return 2 }
     let mode = args[1].clone()
     if mode == "cook" { return if bake_port() { 0 } else { 1 } }
-    if mode != "cold" && mode != "warm" && mode != "installed" { return 2 }
+    if mode != "cold" && mode != "warm" && mode != "installed" && mode != "guard" { return 2 }
     let line = port_trial(mode,args.len() == 3)
     std.sys.Stdio.write_out("$line\n") ?? return 3
     if line.starts_with("{\"ok\":true,") { 0 } else { 1 }

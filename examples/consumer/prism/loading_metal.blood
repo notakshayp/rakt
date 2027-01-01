@@ -1,0 +1,72 @@
+namespace prism
+
+// Same draw, layer and size as the timing run. In proof mode the command
+// also copies the drawable before presenting it. Read only after completion.
+priv fn loading_draw(mut g:rakt.mac.Renderer,win:u64,alternate:bool,id:u64)
+        -> Option<std.bytes.Bytes> needs { rakt.mac.Cocoa } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    if !rakt.mac.poll_window(win) { return .None }
+    if rakt.mac.observe_indexed(mut g,camera(alternate),0.0,id,false) is .Err(_) { return .None }
+    let .Ok(copy) = rakt.mac.collect_display(mut g,true) else { return .None }
+    if copy.frame != id || copy.png.is_empty() { return .None }
+    .Some(move copy.png)
+}
+
+// Runs in the separate guard process. Hold a real preparation request
+// pending until all three pre-publication drawables have been collected.
+// Always release and join the worker, even if a draw failed.
+priv fn guard_loading(base:str,material:str,dir:str) -> Option<rakt.variants.LoadingReport>
+        needs { rakt.mac.Cocoa,rakt.mac.ProgramMetal,std.sys.Clock,std.sys.Fs,std.tasks.Tasks } {
+    if std.tasks.Tasks.width() < 2 { return .None }
+    let win = rakt.mac.make_window("Prism    /    Loading image check")
+    if win == 0 { return .None }
+    defer rakt.mac.close_window(win)
+    let g = rakt.mac.Renderer {}
+    defer rakt.mac.shutdown(mut g)
+    if !rakt.mac.open_indexed(mut g,base).is_empty() || !rakt.mac.install(mut g,rakt.mac.window_view(win)) ||
+       !rakt.mac.enable_display_copies(mut g) || !rakt.mac.resize(mut g,960,540) ||
+       !rakt.mac.upload_mesh(mut g,shape(false)).is_empty() { return .None }
+    let first = rakt.mac.capture_indexed(mut g,camera(false),0.0,960,540)
+    let alternate = rakt.mac.capture_indexed(mut g,camera(true),0.0,960,540)
+    if first.is_empty() || alternate.is_empty() || first.view_of() == alternate.view_of() { return .None }
+    let m = route_manifest()
+    let key = m.used[0]
+    let catalog:Vec<rakt.mac.Program> = [.{key:key,source:material.clone()}]
+    let cfg = rakt.mac.ProgramArchive {directory:"$dir/loading-cache",compiler:1,limits:.{source_bytes:16384,disk_bytes:1048576}}
+    let .Ok(request) = rakt.mac.begin_programs(mut g,m,catalog.view_of(),cfg) else { return .None }
+    let started = std.sync.WaitFlag.new()
+    let release = std.sync.WaitFlag.new()
+    let expired = std.sync.WaitFlag.new()
+    let ready = std.sync.WaitFlag.new()
+    let frames:Vec<std.bytes.Bytes> = []
+    let prepared = scope {
+        let worker = fork {
+            started.notify_all()
+            if !release.wait_timeout(10000000000) { expired.notify_all() }
+            rakt.mac.prepare_programs(request,ready)
+        }
+        if started.wait_timeout(3000000000) {
+            for i in 0u64..3 {
+                if ready.is_set() || rakt.mac.select_program(mut g,m.build,key) != 0 { break }
+                let png = loading_draw(mut g,win,i == 1,i+1) ?? break
+                if ready.is_set() { break }
+                frames.push(move png)
+            }
+        }
+        release.notify_all()
+        std.tasks.Task.join_ok(move worker)
+    }
+    let held = !expired.is_set()
+    std.sync.WaitFlag.close(move ready)
+    std.sync.WaitFlag.close(move expired)
+    std.sync.WaitFlag.close(move release)
+    std.sync.WaitFlag.close(move started)
+    let .Ok(info) = rakt.mac.finish_programs(mut g,move request,move prepared) else { return .None }
+    if !held || !info.background || rakt.mac.program_audit(g).deferred != 3 ||
+       rakt.mac.select_program(mut g,m.build,key) != 1 { return .None }
+    let published = loading_draw(mut g,win,false,4) ?? return .None
+    let check = rakt.mac.capture_indexed(mut g,camera(false),0.0,960,540)
+    if check.view_of() != published.view_of() { return .None }
+    loading_evidence(dir,first.view_of(),alternate.view_of(),frames.view_of(),published.view_of())
+}
