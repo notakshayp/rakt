@@ -1,0 +1,112 @@
+namespace shadecheck
+
+@derive(std.Json)
+priv struct LanternCheck {
+    lamps:u64, tick:u64, surfaces:u64, pixels_changed:u64 = 0, over_one:u64 = 0, worst:u64 = 0
+    first_ns:u64 = 0, warm_ns:Vec<u64> = [], median_ns:u64 = 0, p95_ns:u64 = 0
+    binding_bytes:u64 = 0, packet_digest:str
+}
+
+@derive(std.Json)
+priv struct LanternShift {
+    x:u64, surfaces:u64, over_one:u64, worst:u64
+    outside:u32, inside:u32
+}
+
+priv fn lantern_buffers(d:vulkan.Device,move lists:Vec<vulkan.Buffer>) needs { vulkan.Vk,vulkan.Heap } {
+    for b in move lists { vulkan.drop_buffer(d,move b) }
+}
+
+priv fn lantern_shot(mut d:vulkan.Device,mut p:vulkan.Pen,batch:prism.LanternBatch,n:u64,t:u64)
+        -> Result<(LanternCheck,u32,u32),vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+    let count = batch.expected.len()
+    let data = rakt.lamps.scene_bytes(batch.lights)
+    let lists:Vec<vulkan.Buffer> = []
+    let at:Vec<u64> = []
+    let row = LanternCheck {lamps:n,tick:t,surfaces:count,packet_digest:std.enc.hex_32(std.hash.blake3(data))}
+    for i in 0u64..6 {
+        let fresh = match i {
+            0 => vulkan.buffer(mut d,mut p,data.len()),
+            1 => floats(mut d,mut p,rakt.lamps.scene_depth(batch.lights)),
+            2 => room(mut d,mut p,batch.positions.view_of()),
+            3 => room(mut d,mut p,batch.normals.view_of()),
+            4 => room(mut d,mut p,batch.inks.view_of()),
+            _ => vulkan.buffer(mut d,mut p,count*16)
+        }
+        let b = match fresh {
+            .Ok(value) => value,
+            .Err(e) => { lantern_buffers(d,move lists); return .Err(move e) }
+        }
+        at.push(b.address)
+        row.binding_bytes += b.size
+        lists.push(move b)
+    }
+    defer lantern_buffers(d,move lists)
+    for i in 0..data.len()/4 {
+        if !vulkan.put32(lists[0],i,std.bytes.load_u32_le(data,i*4)) { return .Err(.{call:"lantern_upload",code:-1}) }
+    }
+    // Timestamps bracket only the dispatch and its barriers. Keep the
+    // first result separate, even if the driver already has a disk cache.
+    for pass in 0u64..6 {
+        let ns = match once(mut d,mut p,rakt.kernels.scene_irradiance(),at.view_of(),[count.to_f64()],count) {
+            .Ok(ns) => ns, .Err(e) => { return .Err(move e) }
+        }
+        if pass == 0 { row.first_ns = ns } else { row.warm_ns.push(ns) }
+    }
+    let ordered = row.warm_ns.clone()
+    ordered.sort()
+    row.median_ns = ordered[2]
+    row.p95_ns = ordered[4]
+    let first = 0u32
+    let last = 0u32
+    for i in 0..count {
+        let gap = 0u64
+        let rgb = 0u32
+        for j in 0u64..3 {
+            let channel = vulkan.getf(lists[5],i*4+j)
+            if !(channel >= 0.0 && channel <= 1.0) { return .Err(.{call:"lantern_nonfinite",code:-1}) }
+            let expected = ((batch.expected[i]>>((2-j)*8).to_u32())&255).to_f64()
+            let got = std.f64.round(channel*255.0)
+            rgb = (rgb<<8)|got.to_u32()
+            gap = std.num.max(gap,std.f64.abs(got-expected).to_u64())
+        }
+        if i == 0 { first = rgb }
+        if i+1 == count { last = rgb }
+        if gap > 0 { row.pixels_changed += 1 }
+        if gap > 1 { row.over_one += 1 }
+        row.worst = std.num.max(row.worst,gap)
+    }
+    .Ok((move row,first,last))
+}
+
+priv fn lantern_check(mut p:vulkan.Pen) -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let d = match vulkan.open(mut p,"",true,[]) { .Ok(q) => q, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 } }
+    defer vulkan.shut(move d)
+    let rows:Vec<LanternCheck> = []
+    let ok = true
+    for (n,t) in [(1u64,60u64),(32,60),(256,60),(256,120)] {
+        let batch = prism.lantern_batch(n,t) ?? return 2
+        match lantern_shot(mut d,mut p,batch,n,t) {
+            .Ok((row,_,_)) => {
+                if row.over_one != 0 || row.surfaces < 20000 || row.first_ns == 0 || row.median_ns == 0 { ok = false }
+                rows.push(move row)
+            }
+            .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 }
+        }
+    }
+    let shifts:Vec<LanternShift> = []
+    for x in [0u64,524288] {
+        let batch = prism.lantern_range(x) ?? return 2
+        match lantern_shot(mut d,mut p,batch,1,0) {
+            .Ok((row,outside,inside)) => {
+                if row.over_one != 0 || row.surfaces != 40000 || outside == inside { ok = false }
+                shifts.push(.{x:x,surfaces:row.surfaces,over_one:row.over_one,worst:row.worst,
+                              outside:outside,inside:inside})
+            }
+            .Err(e) => { std.sys.Stdio.eprintln("origin $x ${e.call} ${e.code}"); return 1 }
+        }
+    }
+    if shifts[0].outside != shifts[1].outside || shifts[0].inside != shifts[1].inside { ok = false }
+    std.sys.Stdio.write_out("{\"ok\":$ok,\"device\":${std.json.encode(d.name)},\"software\":${d.kind == 4},\"origins\":${std.json.encode(shifts)},\"rows\":${std.json.encode(rows)}}\n") ?? return 3
+    if ok { 0 } else { 1 }
+}

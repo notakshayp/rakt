@@ -13,9 +13,10 @@ struct SurfaceVertex {
     float2 cuts;
     float3 tint;
     uint flags [[flat]];
-    float2 settings [[flat]];
+    float3 settings [[flat]];
     uint4 island [[flat]];
     float3 toEye;
+    float receiverY;
 };
 
 // Surface word high byte: 0x80 mapped, 0x40 alpha-tested, 0x20 reflector.
@@ -24,7 +25,16 @@ vertex SurfaceVertex drawWorld(uint index [[vertex_id]], device const uint4 *mes
                                constant Lens &c [[buffer(1)]], device const uint4 *islands [[buffer(2)]]) {
     const uint4 v = mesh[index];
     const float3 world = as_type<float3>(v.xyz);
-    const float3 q = world-c.eye.xyz;
+    float3 q = world-c.eye.xyz;
+    float receiverY = q.y;
+#ifdef RAKT_CLUSTERED_LIGHTS
+    if (c.settings.z > 0.f) {
+        // In a lit pass the two legacy point-lamp rows hold the low
+        // lens offset and the main eye height, split before narrowing.
+        q -= c.point.xyz;
+        receiverY = (world.y-c.energy.x)-c.energy.y;
+    }
+#endif
     const float z = dot(q,c.forward.xyz);
     const float2 xy = float2(dot(q,c.side.xyz),dot(q,c.up.xyz)) + c.lens.xy*z;
     const float4 clip = float4(xy*c.side.w/float2(c.lens.z,90.f),c.forward.w,z);
@@ -35,7 +45,7 @@ vertex SurfaceVertex drawWorld(uint index [[vertex_id]], device const uint4 *mes
     const uint slot = (v.w>>18)&63u;
     const uint4 island = flags == 0xd0u ? islands[slot] : uint4(slot,0,0,0);
     const float repeatCount = (flags == 0xd0u || flags == 0x98u) ? float(1u+((v.w>>16)&3u)) : 1.f;
-    return {clip,world,color.yz*repeatCount,cuts,color,flags,c.settings.xy,island,-q};
+    return {clip,world,color.yz*repeatCount,cuts,color,flags,c.settings.xyz,island,-q,receiverY};
 }
 
 #ifndef RAKT_MATERIAL
@@ -60,15 +70,33 @@ static float2 islandUV(float2 uv,float4 rect,float mode) {
     return rect.xy+local*rect.zw;
 }
 
+#ifdef RAKT_CLUSTERED_LIGHTS
+// Insert the engine's shared lamp and cascade functions once, at startup.
+struct SceneLightModel {
+    device const float *values_scene;
+    texture2d<float,access::read> lamp_far;
+    // RAKT_SCENE_LIGHT_MODEL
+};
+#endif
+
 fragment float4 recordSurface(SurfaceVertex v [[stage_in]], texture2d<float> mask [[texture(0)]],
                               texture2d<float> atlas [[texture(1)]], texture2d<float> rough [[texture(2)]],
-                              device const SceneMap *maps [[buffer(0)]]) {
+                              device const SceneMap *maps [[buffer(0)]]
+#ifdef RAKT_CLUSTERED_LIGHTS
+                              ,device const float *lights [[buffer(1)]]
+                              ,texture2d<float,access::read> localDepth [[texture(3)]]
+#endif
+                             ) {
     constexpr sampler linearMap(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
     constexpr sampler coverage(coord::normalized, address::repeat, filter::nearest, mip_filter::nearest);
     bool wet = (v.flags & 32u) != 0;
     float4 texel = atlas.sample(linearMap,v.uv);
     const float alpha = mask.sample(coverage,v.uv).r;
-    const float3 n = cross(dfdx(v.world),dfdy(v.world));
+    // Reflection changes only the view height. Interpolate small offsets
+    // from the lighting eye for both camera and reflected receivers.
+    const float3 receiver = float3(-v.toEye.x,v.receiverY,-v.toEye.z);
+    const float3 surface = v.settings.z > 0.f ? receiver : v.world;
+    const float3 n = cross(dfdx(surface),dfdy(surface));
     const float3 normal = n * rsqrt(max(dot(n,n),1.e-20f));
     const float2 dx = dfdx(v.uv), dy = dfdy(v.uv);
     if (v.flags == 0x98u) {
@@ -101,6 +129,16 @@ fragment float4 recordSurface(SurfaceVertex v [[stage_in]], texture2d<float> mas
     if (v.flags != 0xd0u && (v.flags & 64u) && alpha < v.settings.x) discard_fragment();
     const float4 base = (v.flags & 128u) ? texel : float4(v.tint,0.25f);
     const float4 m = saturate(RAKT_MATERIAL(base,v.world,v.flags));
+#ifdef RAKT_CLUSTERED_LIGHTS
+    if (v.settings.z > 0.f) {
+        // Use the geometric normal before raster depth discontinuities and
+        // face the visible side, including in the reflected view.
+        const float3 outwards = dot(normal,v.toEye) >= 0.f ? normal : -normal;
+        SceneLightModel model = {lights,localDepth};
+        const float3 display = model.sceneLight(receiver,outwards,m.rgb);
+        return float4(display,wet ? 0.5f+0.5f*m.a : 0.25f);
+    }
+#endif
     const float3 sun = normalize(float3(-0.35f,0.86f,0.45f));
     const float diffuse = 0.5f+0.5f*abs(dot(normal,sun));
     float3 shaded = diffuse*m.rgb;
@@ -182,10 +220,14 @@ fragment float4 developScene(Screen v [[stage_in]], constant Lens &c [[buffer(0)
     const float3 normal = n*rsqrt(max(1.e-24f,dot(n,n)));
     if (rz <= 0.f) return float4(sceneDisplay(sky,exposure),1.f);
     const float4 base = material.read(pixel);
-    float3 rgb = base.rgb*visibility(world,normal,light,shadow);
+    // Clustered lighting is developed in the forward pass so even bright
+    // surfaces fit in the RGBA8 target. Apply exposure exactly once.
+    const bool developed = c.settings.z > 0.f;
+    float3 rgb = base.rgb;
+    if (!developed) rgb *= visibility(world,normal,light,shadow);
     // Finite window and near-field clamp match rakt.lighting.incident.
     // The resolve handles two-sided surfaces. A disabled source has radius zero.
-    if (c.point.w > 0.f) {
+    if (!developed && c.point.w > 0.f) {
         const float3 delta = c.point.xyz - world;
         const float distance2 = dot(delta,delta);
         const float radius2 = c.point.w*c.point.w;
@@ -203,8 +245,9 @@ fragment float4 developScene(Screen v [[stage_in]], constant Lens &c [[buffer(0)
         const float weight = (0.38f+0.6f*grazing*grazing)*(1.f-roughness);
         const float3 reflectedRay = float3(ray.x,-ray.y,ray.z);
         const float3 reflectedSky = exposure > 0.f ? atmosphericSky(c,normalize(reflectedRay)) : sky;
-        rgb = mix(rgb,reflection.a > 0.f ? reflection.rgb : reflectedSky,weight);
-        rgb = mix(rgb,sky,0.52f*smoothstep(0.83f,1.f,grazing));
+        const float3 clearSky = developed ? sceneDisplay(reflectedSky,exposure) : reflectedSky;
+        rgb = mix(rgb,reflection.a > 0.f ? reflection.rgb : clearSky,weight);
+        rgb = mix(rgb,developed ? sceneDisplay(sky,exposure) : sky,0.52f*smoothstep(0.83f,1.f,grazing));
     }
-    return float4(sceneDisplay(rgb,exposure),1.f);
+    return float4(developed ? rgb : sceneDisplay(rgb,exposure),1.f);
 }

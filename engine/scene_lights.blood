@@ -1,0 +1,270 @@
+namespace rakt.lamps
+
+/// One shared setting for the CPU and Metal scene paths. Range and splits
+/// are in metres along the main camera's forward axis.
+@derive(Copy)
+pub struct SceneSettings {
+    pub range:f64 = 60.0
+    pub cascades:u64 = 4
+    pub side:u64 = 256
+    pub tiles:u64 = 4
+}
+
+@derive(Copy,std.Json)
+pub struct SceneLightStats {
+    pub local:u64, pub directional:u64, pub references:u64, pub busiest:u64, pub spilled:u64
+    pub rings:u64, pub sun_bytes:u64, pub packet_bytes:u64, pub atlas_bytes:u64
+    pub patch_bytes:u64, pub changed_bytes:u64, pub work:Work
+}
+
+priv struct SceneList {
+    view:rakt.spatial.Projection, eye:Eye, lamps:Vec<Lamp>, parallel:Vec<rakt.lighting.Incident>
+    sky:rakt.atmosphere.SceneSky, toward:rakt.spatial.Point, direct:rakt.spatial.Point
+    ambient:f64, exposure:f64, boxes:Boxes, sun:Sun
+    stats:SceneLightStats
+}
+
+/// CPU atlas and upload records belong to one scene. Do not share the atlas
+/// across unrelated sets of casters. A failed preparation leaves it intact.
+pub struct SceneLights {
+    atlas:Atlas
+    packet:std.bytes.Bytes
+    patches:Vec<LocalPatch>
+    list:Option<SceneList> = .None
+}
+
+priv struct LocalPatch { code:str = "", bytes:std.bytes.Bytes }
+
+pub fn scene_lights() -> SceneLights {
+    let patches:Vec<LocalPatch> = []
+    for _ in 0..TILES { patches.push(.{bytes:std.bytes.Bytes.new()}) }
+    .{atlas:atlas(),packet:std.bytes.Bytes.new(),patches:move patches}
+}
+
+priv fn scene_point(p:rakt.spatial.Point) -> bool {
+    std.f64.abs(p.x) <= 1000000.0 && std.f64.abs(p.y) <= 1000000.0 && std.f64.abs(p.z) <= 1000000.0
+}
+
+priv fn scene_eye(p:rakt.spatial.Projection,c:SceneSettings) -> Option<Eye> {
+    if !rakt.spatial.projection_valid(p) || !rakt.spatial.indexed_extent(p.width,p.height) ||
+       !scene_point(p.camera.eye) || !(p.camera.focal_px >= 1.0 && p.camera.focal_px <= 1000000.0) ||
+       c.cascades == 0 || c.cascades > 4 || c.side < 64 || c.side > 1024 || c.tiles > TILES { return .None }
+    let near = std.f64.max(p.camera.near_m,0.001)
+    if !(c.range >= near*1.01 && c.range <= 10000.0) { return .None }
+    // Shifted lenses use a conservative symmetric box, queried from the
+    // actual world position. Reflected fragments outside it use all lamps.
+    let tall = 90.0/p.camera.focal_px
+    let wide = tall*p.width.to_f64()/p.height.to_f64()+std.f64.abs(p.shift_x)
+    tall += std.f64.abs(p.shift_y)
+    if wide > 100.0 || tall > 100.0 { return .None }
+    .Some(.{eye:p.camera.eye,side:p.side,up:p.up,forward:p.forward,near:near,far:c.range,wide:wide,tall:tall})
+}
+
+priv fn valid_local(list:[Lamp]) -> bool {
+    if list.len() > 256 { return false }
+    let ids:Map<u64,bool> = Map.new()
+    for l in list {
+        if !sound(l) || !scene_point(l.place) || !scene_point(l.power) || l.reach < 0.001 ||
+           (l.shadow && l.last > 0.9999) || ids.lookup(l.id) is .Some(_) { return false }
+        ids.insert(l.id,true)
+    }
+    true
+}
+
+priv fn store_patch(mut lights:SceneLights,i:u64) -> u64 {
+    let (x,y,side) = corner(i)
+    let bytes = std.bytes.Bytes.with_capacity(side*side*4)
+    for j in 0..side {
+        let start = (y+j)*SIDE+x
+        for k in start..start+side { bytes.push_u32_le(std.f32.to_bits(lights.atlas.far[k])) }
+    }
+    let code = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+    if lights.patches[i].code == code { return 0 }
+    lights.patches[i] = .{code:move code,bytes:move bytes}
+    side*side*4
+}
+
+priv fn word(mut out:std.bytes.Bytes,x:f64) { out.push_u32_le(std.f32.to_bits(x.to_f32())) }
+
+priv fn scene_vec(mut out:std.bytes.Bytes,p:rakt.spatial.Point,w:f64) {
+    word(mut out,p.x)
+    word(mut out,p.y)
+    word(mut out,p.z)
+    word(mut out,w)
+}
+
+/// Header offsets and list entries are exact integers in binary32. The
+/// maximum four 1024-square depth maps are the final section. Local shadow
+/// texels are a separate, persistent 2048-square R32Float texture.
+priv fn scene_packet(a:Atlas,q:SceneList,rings:[f64]) -> std.bytes.Bytes {
+    let e = q.eye
+    let local = q.lamps.len()
+    let tiles = 40+local*16
+    let dirs = tiles+local*6
+    let rows = dirs+q.parallel.len()*8
+    let first = rows+rings.len()
+    let list = first+q.boxes.first.len()
+    let depth = list+q.boxes.list.len()
+    let b = std.bytes.Bytes.with_capacity(depth*4+q.stats.sun_bytes)
+    // All lighting positions, including the receivers, are offsets from
+    // this eye. Keep the first three words at the common local origin.
+    scene_vec(mut b,rakt.spatial.v(0.0,0.0,0.0),e.near)
+    scene_vec(mut b,e.side,e.wide)
+    scene_vec(mut b,e.up,e.tall)
+    scene_vec(mut b,e.forward,e.far)
+    word(mut b,q.ambient)
+    word(mut b,q.boxes.scale)
+    for n in [local,q.parallel.len(),q.sun.rings.len(),q.sun.maps[0].side,q.boxes.spilled,depth,
+              tiles,dirs,rows,first,list,0,0,0] { word(mut b,n.to_f64()) }
+    scene_vec(mut b,q.toward,q.exposure)
+    scene_vec(mut b,q.direct,0.0)
+    for x in lamp_rows_from(q.lamps.view_of(),e.eye) { word(mut b,x) }
+    for x in lamp_tiles(a,q.lamps.view_of()) { word(mut b,x) }
+    for d in q.parallel { scene_vec(mut b,d.toward,0.0); scene_vec(mut b,d.color,0.0) }
+    for x in rings { word(mut b,x) }
+    for x in q.boxes.first { word(mut b,x.to_f64()) }
+    for x in q.boxes.list { word(mut b,x.to_f64()) }
+    for map in q.sun.maps { for x in map.far { b.push_u32_le(std.f32.to_bits(x)) } }
+    move b
+}
+
+/// Supply world-space opaque caster triangles, including those outside
+/// the camera, and the swept bounds of changed geometry since the last call.
+pub fn prepare_scene(mut lights:SceneLights,view:rakt.spatial.Projection,sky:rakt.atmosphere.State,
+        local:[Lamp],parallel:[rakt.lighting.Light],triangles:[rakt.spatial.Point],moved:[Moved],settings:SceneSettings)
+        -> Result<SceneLightStats,str> {
+    let eye = scene_eye(view,settings) ?? return .Err("scene_lens")
+    let atmosphere = rakt.atmosphere.scene_sky(sky) ?? return .Err("scene_sky")
+    if !(sky.ambient >= 0.0 && sky.ambient <= 1000000.0) || !scene_point(sky.direct) { return .Err("scene_ambient") }
+    if !valid_local(local) || parallel.len() > 8 { return .Err("scene_lights") }
+    let directed:Vec<rakt.lighting.Incident> = []
+    for light in parallel {
+        if light.origin is .Some(_) { return .Err("directional") }
+        directed.push(rakt.lighting.incident(light,eye.eye) ?? return .Err("directional"))
+    }
+    if triangles.len()%3 != 0 || triangles.len() > 3000000 || moved.len() > 65536 { return .Err("caster_count") }
+    for p in triangles { if !scene_point(p) { return .Err("caster") } }
+    for m in moved {
+        if !scene_point(m.place) || !(m.radius >= 0.0 && m.radius <= 1000000.0) { return .Err("caster_motion") }
+    }
+    let boxes = sort(eye,local) ?? return .Err("clusters")
+    let way = rakt.motion.scale(sky.sun,-1.0)
+    let layout = rings(eye,way,settings.cascades,settings.side,settings.range,true) ?? return .Err("cascades")
+    let sun = cast(layout.view_of(),settings.side,triangles)
+    let rows = sun_rows_from(sun,eye.eye) ?? return .Err("sun_maps")
+    if sun.maps.len() != settings.cascades || rows.len() != settings.cascades*15 { return .Err("sun_extent") }
+    let (work,written) = refresh_tiles(mut lights.atlas,eye,local,moved,triangles,settings.tiles)
+    let changed = 0u64
+    let bytes = 0u64
+    for i in 0..TILES {
+        if (written[i/64]>>((i%64).to_u8()))&1 != 0 { changed += store_patch(mut lights,i) }
+        bytes += lights.patches[i].bytes.len()
+    }
+    let stats = SceneLightStats {local:local.len(),directional:parallel.len(),references:boxes.list.len(),
+        busiest:boxes.busiest,spilled:boxes.spilled,rings:layout.len(),sun_bytes:settings.side*settings.side*settings.cascades*4,
+        atlas_bytes:atlas_bytes(lights.atlas),packet_bytes:0,patch_bytes:bytes,changed_bytes:changed,work:work}
+    let q = SceneList {view:view,eye:eye,lamps:local.to_vec(),parallel:move directed,sky:atmosphere,
+        toward:sky.sun,direct:sky.direct,ambient:sky.ambient,exposure:sky.exposure,boxes:move boxes,
+        sun:move sun,stats:stats}
+    lights.packet = scene_packet(lights.atlas,q,rows.view_of())
+    q.stats.packet_bytes = lights.packet.len()
+    let answer = q.stats
+    lights.list = .Some(move q)
+    .Ok(answer)
+}
+
+pub fn scene_info(lights:SceneLights) -> Option<(rakt.spatial.Projection,rakt.atmosphere.SceneSky,SceneLightStats)> {
+    if lights.list is .Some(q) { return .Some((q.view,q.sky,q.stats)) }
+    .None
+}
+
+/// The geometry for a resident group of meshes can be stored relative to
+/// a fixed point. Translate its lens in double precision before culling or
+/// uploading it. The lighting and shadow cache stay in the original world.
+pub fn scene_lens_from(lights:SceneLights,origin:rakt.spatial.Point) -> Option<rakt.spatial.Projection> {
+    if !scene_point(origin) { return .None }
+    let .Some(q) = lights.list else { return .None }
+    let view = q.view
+    view.camera.eye = rakt.spatial.minus(q.eye.eye,origin)
+    .Some(view)
+}
+
+/// The receiver list for scene_irradiance shares the lamp and cascade
+/// origin. Subtract before converting either point to a GPU float.
+pub fn scene_receiver(lights:SceneLights,point:rakt.spatial.Point) -> Option<rakt.spatial.Point> {
+    if !scene_point(point) { return .None }
+    let .Some(q) = lights.list else { return .None }
+    .Some(rakt.spatial.minus(point,q.eye.eye))
+}
+
+pub fn scene_bytes(lights:SceneLights) -> [u8] from {lights} {
+    lights.packet.view_of()
+}
+
+pub fn scene_rings(lights:SceneLights) -> Vec<Ring> {
+    if lights.list is .Some(q) { return q.sun.rings.clone() }
+    []
+}
+
+pub fn shadow_tiles() -> u64 { TILES }
+
+/// The pixel region and content hash of a ready tile. Use content rather
+/// than a counter so switching scenes cannot accidentally reuse old depth.
+pub fn scene_tile(lights:SceneLights,index:u64) -> Option<(u64,u64,u64,str)> {
+    if index >= TILES || !lights.atlas.tiles[index].ready { return .None }
+    let (x,y,side) = corner(index)
+    .Some((x,y,side,lights.patches[index].code.clone()))
+}
+
+pub fn tile_bytes(lights:SceneLights,index:u64) -> [u8] from {lights} {
+    if index >= TILES || !lights.atlas.tiles[index].ready { return lights.packet.view_of()[0..0] }
+    lights.patches[index].bytes.view_of()
+}
+
+@derive(Copy)
+pub struct SceneSample {
+    pub rgb:u32, pub tested:u64, pub fallback:bool, pub sun:f64, pub light:rakt.spatial.Point
+}
+
+/// An independent all-lamp mode tests the spatial lookup on the same
+/// surfaces and shadow maps. Normal points out of the visible surface.
+pub fn scene_sample(lights:SceneLights,p:rakt.spatial.Point,n:rakt.spatial.Point,ink:rakt.spatial.Point,all:bool)
+        -> Option<SceneSample> {
+    let .Some(q) = lights.list else { return .None }
+    let length = rakt.spatial.dot(n,n)
+    if !scene_point(p) || !(length >= 0.9999 && length <= 1.0001) ||
+       !(ink.x >= 0.0 && ink.x <= 1.0 && ink.y >= 0.0 && ink.y <= 1.0 && ink.z >= 0.0 && ink.z <= 1.0) { return .None }
+    let eye = q.eye
+    let d = rakt.spatial.minus(p,eye.eye)
+    let z = rakt.spatial.dot(d,eye.forward)
+    let x = rakt.spatial.dot(d,eye.side)
+    let y = rakt.spatial.dot(d,eye.up)
+    let outside = z < eye.near || z > eye.far || std.f64.abs(x) > z*eye.wide || std.f64.abs(y) > z*eye.tall
+    let begin = 0u64
+    let end = q.lamps.len()
+    let full = all || outside
+    if !full {
+        let (a,b) = near(q.boxes,0.5+0.5*x/(z*eye.wide),0.5+0.5*y/(z*eye.tall),z)
+        if q.boxes.spilled != 0 && b-a == MOST { full = true }
+        else { begin = a; end = b }
+    }
+    let sun = if z >= eye.near { sunlit(q.sun,p,n,z) } else { 1.0 }
+    let energy = rakt.motion.scale(q.direct,std.f64.max(0.0,rakt.spatial.dot(n,q.toward))*sun)
+    for src in q.parallel {
+        energy = rakt.motion.plus(energy,rakt.motion.scale(src.color,std.f64.max(0.0,rakt.spatial.dot(n,src.toward))))
+    }
+    for k in begin..end {
+        let i = if full { k } else { q.boxes.list[k].to_u64() }
+        let lamp = q.lamps[i]
+        let (gain,to) = incoming(lamp,p)
+        let c = rakt.spatial.dot(to,n)
+        if gain <= 0.0 || c <= 0.0 { continue }
+        energy = rakt.motion.plus(energy,rakt.motion.scale(lamp.power,gain*c*lit(lights.atlas,lamp,p,n)))
+    }
+    let scaled = rakt.motion.scale(energy,0.3183098861837907)
+    let color = rakt.spatial.v(ink.x*(q.ambient+scaled.x),ink.y*(q.ambient+scaled.y),ink.z*(q.ambient+scaled.z))
+    let rgb = rakt.lighting.tonemap(color,q.exposure) ?? return .None
+    .Some(.{rgb:rgb,tested:end-begin,fallback:full,sun:sun,light:energy})
+}
+
+pub fn scene_depth(lights:SceneLights) -> [f32] from {lights} { lamp_picture(lights.atlas) }
