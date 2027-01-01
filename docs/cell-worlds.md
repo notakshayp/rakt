@@ -274,11 +274,12 @@ little budget. Use one reader, one desk and one directory for a session.
    shutdown, the edit journal and reference replay outside game updates.
 
 Run these commands after [exporting the consumer](#try-the-game).
-The first one prepares its own files. The second uses the existing
+The first two commands prepare their own files. The last uses the existing
 directory and pack and requires Linux.
 
 ```sh
 blood run cellcheck.main --release -- --files
+blood run cellcheck.main --release -- --files-late-home
 blood run cellpressure.main --release
 ```
 
@@ -310,6 +311,22 @@ readahead. The storage row skips if advice or accounting is unavailable
 or fewer than 32,000,000 bytes are observed. The portable game check
 still runs. A storage counter cannot identify physical host media or
 attribute transfers to individual files.
+
+### Edits before the first delivery
+
+Frame numbers in the file report start at one. On frame 21 the player
+changes tree zero to value 777 and removes tree one. The simulated reader
+must already show both edits on that frame. The file reader can still be
+catching up. While the home page is pending, neither tree may appear.
+
+The `--files-late-home` control holds the first successful home reply on
+the worker until the owner finishes frame 22. Both damaged replies still
+run. Expect `edits.hidden` of at least two updates. On the first active
+frame, `edits.first` must equal the later of frame 21 and `first_home`.
+The player must see both changes before leaving and on the first active
+frame back, `edits.reentry` between 4,001 and 4,016. The live run and
+reverse-order replay check and agree on these observations. Restarting
+from the journal has to recover both changes again.
 
 ### Measured file runs
 
