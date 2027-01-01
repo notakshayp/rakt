@@ -1,0 +1,121 @@
+namespace prism
+
+@derive(std.Json)
+priv struct GlazeMatch {
+    features:u64, first:u64, phase:u64, binding:rakt.mac.MapUpload
+    pixels:u64 = 0, wrong:Vec<u64> = Vec.filled<u64>(5,0)
+    interior:u64 = 0, wrong_interior:u64 = 0, worst:u64 = 0
+    times_us:Vec<u64> = [], median_us:u64 = 0, p95_us:u64 = 0
+    geometry:u64 = 0, axes:u64 = 0, targets:u64 = 0
+}
+
+priv fn glaze_match(mut r:GlazeMatch,stage:CeramicStage,bytes:[u8]) -> bool {
+    let f = stage.view
+    let p = rakt.assets.png_pixels(bytes,f.width) ?? return false
+    if p.width != f.width || p.height != f.height { return false }
+    for i in 0..stage.spots.len() {
+        let x = i%f.width
+        let y = i/f.width
+        let base = ((f.height-1-y)*f.width+x)*4
+        let slot = stage.spots[i].slot
+        // Exclude silhouettes but retain triangle and material seams.
+        let inside = slot != 4 && x > 0 && x+1 < f.width && y > 0 && y+1 < f.height &&
+            stage.spots[i-1].slot == slot && stage.spots[i+1].slot == slot &&
+            stage.spots[i-f.width].slot == slot && stage.spots[i+f.width].slot == slot
+        r.pixels += 1
+        if inside { r.interior += 1 }
+        let gap = 0u64
+        for c in 0u64..3 {
+            let ref = ((f.canvas.rgb[i]>>((2-c)*8).to_u32())&255).to_f64()
+            gap = std.num.max(gap,std.f64.abs(ref-p.rgba[base+c].to_f64()).to_u64())
+        }
+        r.worst = std.num.max(r.worst,gap)
+        if gap > 2 {
+            r.wrong[slot] += 1
+            if inside { r.wrong_interior += 1 }
+        }
+    }
+    if r.interior < 50000 || r.wrong_interior*1000 > r.interior { return false }
+    for i in 0u64..5 { if r.wrong[i]*100 > stage.counts[i] { return false } }
+    true
+}
+
+priv fn glaze_capture(mut g:rakt.mac.Renderer,mut stage:CeramicStage,set:rakt.surface.SceneSurfaces,
+        v:rakt.spatial.SceneViews,phase:u64,first:u64,dir:str) -> Result<GlazeMatch,str>
+        needs { rakt.mac.Cocoa,std.sys.Clock,std.sys.Fs } {
+    let lights = ceramic_lights(phase.to_f64()/60.0)
+    let .Ok(bound) = rakt.mac.stream_surfaces(mut g,set,first,lights,CERAMIC_LIMIT) else { return .Err("upload") }
+    let size = bound.resident.texture_bytes+bound.resident.table_bytes+bound.uniform_bytes
+    if !(rakt.mac.stream_surfaces(mut g,set,first,lights,size-1) is .Err("mapped_budget")) { return .Err("budget") }
+    let .Ok(repeat) = rakt.mac.stream_surfaces(mut g,set,first,lights,size) else { return .Err("rebind") }
+    if repeat.copied_bytes != 0 || repeat.replaced_bytes != 0 { return .Err("redundant_copy") }
+    let mask = bound.resident.features
+    let row = GlazeMatch {features:mask,first:first,phase:phase,binding:bound}
+    let .Ok(frame) = rakt.mac.capture_scene(mut g,v,0.0) else { return .Err("capture") }
+    if frame.report.draws[2] != 5 || frame.report.draws[3] != 1 { return .Err("visibility") }
+    let levels:Vec<u64> = []
+    let _ = glaze_draw(mut stage,set,phase,first,[],mut levels) ?? return .Err("reference")
+    let base = "$dir/coats-$mask-$first-$phase"
+    let cpu = rakt.spatial.png(stage.view)
+    std.sys.Fs.write_atomic("$base-cpu.png",cpu.view_of()) ?? return .Err("cpu_write")
+    std.sys.Fs.write_atomic("$base-metal.png",frame.png.view_of()) ?? return .Err("metal_write")
+    if !glaze_match(mut row,stage,frame.png.view_of()) { return .Err("match-$mask-$first-$phase") }
+    row.geometry = frame.report.geometry.resident_bytes
+    row.axes = rakt.mac.mapped_vertex_bytes(g)
+    row.targets = frame.report.target_bytes
+    for j in 0u64..8 {
+        let pool = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(pool)
+        let .Ok(live) = rakt.mac.present_scene(mut g,v,0.0) else { return .Err("present") }
+        if !live.report.presented || live.report.draws[2] != 5 { return .Err("window") }
+        let us = live.report.gpu_us ?? return .Err("timestamp")
+        if j > 0 { row.times_us.push(us) }
+    }
+    let order = row.times_us.clone()
+    order.sort()
+    row.median_us = order[3]
+    row.p95_us = order[6]
+    .Ok(move row)
+}
+
+priv fn ceramic_live(shader:str,dir:str) -> str needs { rakt.mac.Cocoa,std.sys.Fs,std.sys.Stdio,std.sys.Clock } {
+    let stage = ceramic_stage(2) ?? return "stage"
+    let g = rakt.mac.Renderer {profile:true}
+    defer rakt.mac.shutdown(mut g)
+    let why = rakt.mac.open_mapped_scene(mut g,shader)
+    if !why.is_empty() { return why }
+    let mask = rakt.spatial.cutout_mips(16,128,opacity_atlas()) ?? return "mask"
+    let .Ok(map) = lake_map(24) else { return "map" }
+    if !rakt.mac.upload_atlas(mut g,map,0).is_empty() || !rakt.mac.upload_opacity(mut g,mask).is_empty() { return "texture" }
+    if !rakt.mac.scene_window(mut g,"Ceramics").is_empty() { return "window" }
+    let v = rakt.spatial.SceneViews {camera:rakt.spatial.view_projection(stage.view),
+        light:rakt.spatial.projection(ceramic_camera(),64,64),water_y:-5.0}
+    let set = rakt.surface.cook_surfaces(stage.scene,CERAMIC_IDS,15) ?? return "materials"
+    let meshes = ceramic_parts(set,stage.scene) ?? return "parts"
+    let .Ok(coarse) = rakt.mac.stream_surfaces(mut g,set,7,ceramic_lights(0.0),CERAMIC_LIMIT) else { return "tail" }
+    let handles:Vec<rakt.spatial.ChunkHandle> = []
+    for m in meshes {
+        let .Ok(h) = rakt.mac.upload_mapped_chunk(mut g,m,.None) else { return "mesh" }
+        handles.push(h)
+    }
+    if rakt.mac.remove_surfaces(mut g) { return "dangling" }
+    let bare = rakt.surface.cook_surfaces(stage.scene,[6],15) ?? return "bare"
+    if !(rakt.mac.stream_surfaces(mut g,bare,0,ceramic_lights(0.0),CERAMIC_LIMIT) is .Err("mapped_in_use")) { return "unbound" }
+    let rows:Vec<GlazeMatch> = []
+    // Draw coarse to fine, relight without changing the maps, then
+    // isolate each feature on exactly the same resident vertex buffers.
+    for (bits,phase,level) in [(15u64,0u64,7u64),(15,0,4),(15,0,0),(15,20,0),(15,40,0),
+                                (0,0,0),(1,0,0),(2,0,0),(4,0,0),(8,0,0)] {
+        let pool = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(pool)
+        if bits != 15 { set = rakt.surface.cook_surfaces(stage.scene,CERAMIC_IDS,bits) ?? return "variant" }
+        let result = glaze_capture(mut g,mut stage,set,v,phase,level,dir)
+        if result is .Err(reason) { return reason.clone() }
+        let .Ok(row) = result else { return "missing" }
+        if phase != 0 && row.binding.copied_bytes != row.binding.uniform_bytes { return "relight_copy" }
+        rows.push(move row)
+    }
+    for h in handles { if !rakt.mac.remove_chunk(mut g,h) { return "retire" } }
+    if !rakt.mac.remove_surfaces(mut g) || rakt.mac.mapped_vertex_bytes(g) != 0 { return "release" }
+    "{\"ok\":true,\"initial\":${std.json.encode(coarse)},\"counts\":${std.json.encode(stage.counts)},\"rows\":${std.json.encode(rows)}}"
+}

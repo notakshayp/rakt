@@ -113,6 +113,50 @@ fragment float4 recordSurface(SurfaceVertex v [[stage_in]], texture2d<float> mas
     return float4(shaded,wet ? 0.5f+0.5f*m.a : 0.25f);
 }
 
+#ifdef RAKT_SURFACE_MAPS
+struct MappedCorner {
+    float4 clip [[position]];
+    float2 cuts;
+    float3 toEye;
+    float3 axis;
+    float3 tangent;
+    float4 uv;
+    float sign [[flat]];
+    uint slot [[flat]];
+};
+
+vertex MappedCorner drawMapped(uint index [[vertex_id]],device const uint4 *mesh [[buffer(0)]],
+        constant Lens &c [[buffer(1)]],device const float4 *basis [[buffer(3)]]) {
+    const float3 p = as_type<float3>(mesh[index].xyz);
+    const float3 d = p-c.eye.xyz;
+    const float z = dot(d,c.forward.xyz);
+    const float2 xy = float2(dot(d,c.side.xyz),dot(d,c.up.xyz))+c.lens.xy*z;
+    const float4 clip = float4(xy*c.side.w/float2(c.lens.z,90.f),c.forward.w,z);
+    const float2 cuts = float2((p.y-c.water.x)*c.water.y,c.lens.w > 0.f ? c.lens.w-z : 1.f);
+    const float4 n = basis[3u*index];
+    const float4 t = basis[3u*index+1u];
+    return {clip,cuts,-d,n.xyz,t.xyz,basis[3u*index+2u],t.w,uint(n.w)};
+}
+
+struct MappedShading {
+    device const float *mapData;
+    device const uint *mapPixels;
+    device const float *mapLight;
+    // RAKT_MAP_CALCULATION
+};
+
+fragment float4 recordMapped(MappedCorner v [[stage_in]],device const float *data [[buffer(2)]],
+        device const uint *texels [[buffer(3)]],device const float *lights [[buffer(4)]]) {
+    const float4 dx = dfdx(v.uv), dy = dfdy(v.uv);
+    if (any(v.cuts < 0.f)) discard_fragment();
+    MappedShading m = {data,texels,lights};
+    const float4 lit = m.shadeMapped(float4(v.axis,float(v.slot)),float4(v.tangent,v.sign),v.toEye,v.uv,dx,dy);
+    // Alpha 1/8 tags a complete, exposed opaque surface. The regular
+    // scene uses zero for sky, 1/4 for solids and at least 1/2 for water.
+    return float4(lit.rgb,0.125f);
+}
+#endif
+
 struct Screen { float4 clip [[position]]; };
 
 vertex Screen coverScreen(uint id [[vertex_id]]) {
@@ -172,6 +216,10 @@ fragment float4 developScene(Screen v [[stage_in]], constant Lens &c [[buffer(0)
     const uint2 pixel = uint2(v.clip.xy);
     const float2 uv = v.clip.xy/float2(depth.get_width(),depth.get_height());
     const float rz = depth.read(pixel);
+#ifdef RAKT_SURFACE_MAPS
+    const float4 mapped = material.read(pixel);
+    if (rz > 0.f && mapped.a > 0.f && mapped.a < 0.2f) return float4(mapped.rgb,1.f);
+#endif
     const float2 xy = (uv-0.5f)*float2(2.f*c.lens.z,-180.f)/c.side.w - c.lens.xy;
     const float3 ray = c.forward.xyz+c.side.xyz*xy.x+c.up.xyz*xy.y;
     const float exposure = c.skySunExposure.w;

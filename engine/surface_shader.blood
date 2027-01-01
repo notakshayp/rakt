@@ -1,0 +1,131 @@
+namespace rakt.kernels
+
+/// A descriptor selects a map, its two UV transforms and the base of each
+/// resident level. See rakt.surface.cook_surfaces for the byte layout.
+/// The render stage and portable kernel use the same source and records.
+priv const MAP_SHADER:str = "
+float3 readRgb(uint i,bool srgb) {
+    uint x = mapPixels[i];
+    uint r = x&255u;
+    uint g = (x>>8u)&255u;
+    uint b = (x>>16u)&255u;
+    if (srgb) return float3(mapData[r],mapData[g],mapData[b]);
+    return float3(float(r),float(g),float(b))/255.0;
+}
+float foldedAxis(float v,float mode) {
+    if (mode < 0.5) return clamp(v,0.0,1.0);
+    if (mode < 1.5) return fract(v);
+    float q = v-2.0*floor(v*0.5);
+    return min(q,2.0-q);
+}
+float axisSign(float v,float mode) {
+    return mode > 1.5 && v-2.0*floor(v*0.5) >= 1.0 ? -1.0 : 1.0;
+}
+float2 mapTransform(uint i,float4 uv) {
+    float2 q = mapData[i+2u] < 0.5 ? uv.xy : uv.zw;
+    return float2(dot(q,float2(mapData[i+10u],mapData[i+11u])),
+                  dot(q,float2(mapData[i+12u],mapData[i+13u])));
+}
+float4 mapLookup(uint i,float4 uv,float4 dx,float4 dy,uint role) {
+    if (mapData[i+1u] < 1.0) return role == 1u ? float4(0.0,0.0,1.0,0.0) : float4(1.0,1.0,1.0,0.0);
+    float2 extent = float2(mapData[i+6u],mapData[i+7u]);
+    float2 gx = extent*mapTransform(i,dx);
+    float2 gy = extent*mapTransform(i,dy);
+    float d = max(1.0,max(dot(gx,gx),dot(gy,gy)));
+    float lod = min(mapData[i+1u]-1.0,max(mapLight[4],floor(0.5*log2(d)+0.5)));
+    float2 q = mapTransform(i,uv)+float2(mapData[i+8u],mapData[i+9u]);
+    float u = mapData[i+14u];
+    float v = mapData[i+15u];
+    float2 tex = float2(foldedAxis(q.x,u),foldedAxis(q.y,v));
+    uint side = uint(mapData[i])>>uint(lod);
+    float2 pos = (float2(mapData[i+4u],mapData[i+5u])+tex*extent)*(float(side)/mapData[i])-0.5;
+    float2 f = fract(pos);
+    uint2 lo = uint2(clamp(floor(pos),float2(0.0,0.0),float2(float(side-1u),float(side-1u))));
+    uint2 hi = min(lo+uint2(1u,1u),uint2(side-1u,side-1u));
+    uint offset = uint(mapData[i+16u+uint(lod)]);
+    bool srgb = role == 0u || role == 4u;
+    float3 low = mix(readRgb(offset+lo.y*side+lo.x,srgb),readRgb(offset+lo.y*side+hi.x,srgb),f.x);
+    float3 high = mix(readRgb(offset+hi.y*side+lo.x,srgb),readRgb(offset+hi.y*side+hi.x,srgb),f.x);
+    float3 rgb = mix(low,high,f.y);
+    if (role == 1u) {
+        rgb = (rgb*2.0-1.0)*float3(axisSign(q.x,u),axisSign(q.y,v)*mapData[i+3u],1.0);
+        rgb = dot(rgb,rgb) < 0.00005 ? float3(0.0,0.0,1.0) : normalize(rgb);
+    }
+    return float4(rgb,lod);
+}
+float3 mapGgx(float3 n,float3 v,float3 l,float3 base,float rough,float metalness) {
+    float nv = clamp(dot(n,v),0.0,1.0);
+    float nl = clamp(dot(n,l),0.0,1.0);
+    float3 pair = v+l;
+    float3 h = dot(pair,pair) < 1.0e-10 ? n : normalize(pair);
+    float nh = clamp(dot(n,h),0.0,1.0);
+    float b = 1.0-clamp(dot(v,h),0.0,1.0);
+    float a = rough*rough;
+    float f = nh*nh*(a*a-1.0)+1.0;
+    float ggx = a*a/(3.141592653589793*f*f);
+    float k = (rough+1.0)*(rough+1.0)*0.125;
+    float visibility = 0.25/((nv*(1.0-k)+k)*(nl*(1.0-k)+k));
+    float spec = nv > 0.0 ? ggx*visibility : 0.0;
+    float3 f0 = mix(float3(0.04,0.04,0.04),base,metalness);
+    float3 fresnel = mix(f0,float3(1.0,1.0,1.0),b*b*b*b*b);
+    float3 diffuse = (1.0-fresnel)*(1.0-metalness)*base*0.3183098861837907;
+    return nl*(diffuse+spec*fresnel);
+}
+float4 shadeMapped(float4 axis,float4 tangent,float3 toEye,float4 uv,float4 dx,float4 dy) {
+    uint j = 256u+uint(axis.w)*172u;
+    uint i = j+12u;
+    float3 base = mapLookup(i,uv,dx,dy,0u).rgb*float3(mapData[j],mapData[j+1u],mapData[j+2u]);
+    float4 tilt = mapLookup(i+32u,uv,dx,dy,1u);
+    float3 orm = mapLookup(i+64u,uv,dx,dy,2u).rgb;
+    float ao = mapData[j+7u] > 0.5 ? orm.x : mapLookup(i+96u,uv,dx,dy,3u).x;
+    float3 light = mapLookup(i+128u,uv,dx,dy,4u).rgb*float3(mapData[j+8u],mapData[j+9u],mapData[j+10u]);
+    float rough = max(0.05,orm.y*mapData[j+4u]);
+    float metalness = orm.z*mapData[j+5u];
+    ao = mix(1.0,ao,mapData[j+6u]);
+    float3 n = normalize(axis.xyz);
+    float3 t = normalize(tangent.xyz-n*dot(n,tangent.xyz));
+    float3 bitangent = cross(n,t)*tangent.w;
+    float3 tiltWorld = (tilt.x*t+tilt.y*bitangent)*mapData[j+3u]+tilt.z*n;
+    n = dot(tiltWorld,tiltWorld) < 1.0e-10 ? n : normalize(tiltWorld);
+    float3 v = normalize(toEye);
+    light += float3(mapLight[0],mapLight[1],mapLight[2])*ao*base*(1.0-metalness);
+    for (uint b=0u; b<uint(mapLight[5]); b++) {
+        uint h = 8u+b*8u;
+        float3 l = float3(mapLight[h],mapLight[h+1u],mapLight[h+2u]);
+        float3 energy = float3(mapLight[h+4u],mapLight[h+5u],mapLight[h+6u]);
+        light += energy*mapGgx(n,v,l,base,rough,metalness);
+    }
+    float3 lit = light*mapLight[3];
+    return float4(sqrt(lit/(1.0+lit)),tilt.w);
+}
+"
+
+pub fn mapped_surface() -> rakt.shade.Kernel {
+    .{name:"mapped_surface",lists:[.{name:"mapData",of:.Float},.{name:"mapPixels",of:.Uint},
+        .{name:"mapLight",of:.Float},.{name:"mapSpots",of:.Float4},.{name:"mapResult",of:.Float4,written:true}],
+        numbers:[.{name:"mapCount",of:.Uint}],group:[64,1,1],long:true,body:"$MAP_SHADER
+void run(uint3 id) {
+    if (id.x >= mapCount) return;
+    uint i = id.x*6u;
+    mapResult[id.x] = shadeMapped(mapSpots[i],mapSpots[i+1u],mapSpots[i+2u].xyz,
+        mapSpots[i+3u],mapSpots[i+4u],mapSpots[i+5u]);
+}"}
+}
+
+test "streamed surface shade writes every graphics language" {
+    let kernel = mapped_surface()
+    assert rakt.shade.problem(kernel) is .None
+    for t in [rakt.shade.Tongue.Glsl,.Hlsl,.Metal] {
+        let .Ok(source) = rakt.shade.write(kernel,t) else { assert false; return }
+        assert source.contains("shadeMapped(") && source.contains("mapGgx(")
+    }
+}
+
+/// Append a second geometry pipeline to the stock scene. Legacy chunks
+/// retain their existing shader and vertex format.
+pub fn mapped_scene_shader(source:str) -> Option<str> {
+    let token = "// RAKT_MAP_CALCULATION"
+    if !source.contains(token) || !source.contains("fragment float4 recordMapped") { return .None }
+    let expanded = source.replace(token,MAP_SHADER)
+    .Some("#define RAKT_SURFACE_MAPS 1\n$expanded")
+}

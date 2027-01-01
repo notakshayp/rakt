@@ -129,6 +129,8 @@ The scene has one perspective light and one horizontal reflector. Shadows affect
 
 ### Bind independent maps
 
+For imported glTF surfaces with tangent normals, metallic-roughness, ambient occlusion and emission, use the [streamed mapped draw path](mapped-scene.md). The color and roughness table below remains available for Quay and other existing chunks.
+
 1. Build a `TextureAtlas` with role `.Color` in sRGB space and a separate `.Mask` atlas in linear space. Each color island has an optional alpha cutoff. Each roughness island has zero cutoff and stores roughness in red. The atlases may have different dimensions, layouts and mip counts.
 2. Declare up to 64 [SceneMaterial](../engine/scene_material.blood) records. Set `albedo` and `roughness` to the corresponding island indices. The roughness coordinates are local UV times `scale` plus `offset` before wrapping. The transform components must be finite and at most 4096 in absolute value. Set `reflector` for surfaces on the water plane.
 3. Run `rakt.spatial.scene_material_gaps(items.view_of(),color,rough)` before opening Metal. Each gap names the asset and missing feature. Use `scene_gaps` for general requirements, and `scene_plan` for the view and target budgets.

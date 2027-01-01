@@ -716,3 +716,136 @@ pub fn close_clip(mut clip:SoundClip) needs { Cocoa } {
         clip.handle = 0
     }
 }
+
+/// Extra immutable resources for mapped draws. Commands retain the old
+/// buffers across replacement, like ordinary chunk uploads.
+priv struct MapBindings {
+    requested:bool = false, program:u64 = 0
+    table:u64 = 0, pixels:u64 = 0, light:u64 = 0
+    stamp:str = "", illumination:str = ""
+    required:[u64;64] = [0;64]
+    budget:Option<rakt.surface.MapBudget> = .None
+    uniform_bytes:u64 = 0
+}
+
+priv fn drop_maps(b:MapBindings) needs { Cocoa } {
+    drop_object(b.table)
+    drop_object(b.pixels)
+    drop_object(b.light)
+}
+
+pub fn open_mapped_scene(mut g:Renderer,source:str) -> str needs { Cocoa } {
+    if g.device != 0 { return "already_initialized" }
+    let full = rakt.kernels.mapped_scene_shader(source) ?? return "mapped_source"
+    g.mapped.requested = true
+    let reason = open_scene(mut g,full)
+    g.mapped.requested = false
+    reason
+}
+
+@derive(Copy,std.Json)
+pub struct MapUpload {
+    pub resident:rakt.surface.MapBudget
+    pub uniform_bytes:u64
+    pub copied_bytes:u64
+    pub replaced_bytes:u64
+}
+
+/// Choose a complete resident prefix. Limit covers the new texture pool,
+/// descriptor table and lights. A failed change leaves all draws intact.
+/// Related materials share images. Changing only lights reuses both maps
+/// and descriptors. An identical request issues no uploads.
+pub fn stream_surfaces(mut g:Renderer,set:rakt.surface.SceneSurfaces,first:u64,
+        lights:rakt.surface.MapLights,limit:u64) -> Result<MapUpload,str> needs { Cocoa } {
+    if !g.scene_mode || g.mapped.program == 0 { return .Err("mapped_pipeline") }
+    let uniforms = rakt.surface.map_uniforms(lights,first) ?? return .Err("mapped_lights")
+    if uniforms.len() > limit { return .Err("mapped_budget") }
+    let info = rakt.surface.map_budget(set,first,limit-uniforms.len()) ?? return .Err("mapped_budget")
+    let stamp = rakt.surface.map_stamp(set)
+    let key = std.enc.hex_32(std.hash.blake3(uniforms.view_of()))
+    let same = g.mapped.stamp == stamp && g.mapped.table != 0
+    let dirty = !same || (if g.mapped.budget is .Some(b) { first != b.first } else { true })
+    let relight = g.mapped.illumination != key || g.mapped.light == 0
+    let r = MapUpload {resident:info,uniform_bytes:uniforms.len(),copied_bytes:0,replaced_bytes:0}
+    if !dirty && !relight { return .Ok(r) }
+    if !same {
+        for pair in g.buffers {
+            if pair.axes != 0 && !rakt.surface.maps_fit(set,pair.paint,pair.coordinates) { return .Err("mapped_in_use") }
+        }
+    }
+    let op = Cocoa.sel(c"newBufferWithBytes:length:options:")
+    let table = if same { g.mapped.table } else { Cocoa.upload(g.device,op,rakt.surface.map_table(set),0) }
+    if table == 0 { return .Err("mapped_table") }
+    let pixels = if !dirty { g.mapped.pixels } else if info.texture_bytes == 0 { 0u64 }
+        else { Cocoa.upload(g.device,op,rakt.surface.map_pixels(set,first),0) }
+    if pixels == 0 && info.texture_bytes != 0 {
+        if !same { drop_object(table) }
+        return .Err("mapped_pixels")
+    }
+    let light = if relight { buffer(g.device,uniforms) } else { g.mapped.light }
+    if light == 0 {
+        if !same { drop_object(table) }
+        if dirty { drop_object(pixels) }
+        return .Err("mapped_light_buffer")
+    }
+    if !same {
+        for slot in 0..info.slots {
+            let req = 0u64
+            if !rakt.surface.maps_fit(set,slot,2) { req |= 1 }
+            if !rakt.surface.maps_fit(set,slot,1) { req |= 2 }
+            g.mapped.required[slot] = req
+        }
+        drop_object(g.mapped.table)
+        r.copied_bytes += info.table_bytes
+        if g.mapped.budget is .Some(b) { r.replaced_bytes += b.table_bytes }
+    }
+    if dirty {
+        drop_object(g.mapped.pixels)
+        r.copied_bytes += info.texture_bytes
+        if g.mapped.budget is .Some(b) { r.replaced_bytes += b.texture_bytes }
+    }
+    if relight {
+        drop_object(g.mapped.light)
+        r.copied_bytes += uniforms.len()
+        r.replaced_bytes += g.mapped.uniform_bytes
+    }
+    g.mapped.table = table
+    g.mapped.pixels = pixels
+    g.mapped.light = light
+    g.mapped.uniform_bytes = uniforms.len()
+    g.mapped.budget = .Some(info)
+    g.mapped.stamp = move stamp
+    g.mapped.illumination = move key
+    .Ok(r)
+}
+
+pub fn upload_mapped_chunk(mut g:Renderer,mesh:rakt.surface.MappedMesh,replace:Option<rakt.spatial.ChunkHandle>)
+        -> Result<rakt.spatial.ChunkHandle,str> needs { Cocoa } {
+    let info = g.mapped.budget ?? return .Err("mapped_required")
+    let (slot,sets) = rakt.surface.mapped_slot(mesh)
+    if slot >= info.slots || (g.mapped.required[slot]&sets) != g.mapped.required[slot] { return .Err("mapped_slot") }
+    let data = rakt.surface.mapped_frames(mesh)
+    let axes = Cocoa.upload(g.device,Cocoa.sel(c"newBufferWithBytes:length:options:"),data,0)
+    if axes == 0 { return .Err("mapped_basis") }
+    let result = upload_chunk(mut g,rakt.surface.mapped_geometry(mesh),replace)
+    if result is .Ok(h) {
+        g.buffers[h.slot].axes = axes
+        g.buffers[h.slot].axis_bytes = data.len()
+        g.buffers[h.slot].paint = slot
+        g.buffers[h.slot].coordinates = sets
+    } else { drop_object(axes) }
+    result
+}
+
+pub fn mapped_vertex_bytes(g:Renderer) -> u64 {
+    let n = 0u64
+    for b in g.buffers { n += b.axis_bytes }
+    n
+}
+
+pub fn remove_surfaces(mut g:Renderer) -> bool needs { Cocoa } {
+    for b in g.buffers { if b.axes != 0 { return false } }
+    drop_maps(g.mapped)
+    g.mapped = .{program:g.mapped.program}
+    true
+}

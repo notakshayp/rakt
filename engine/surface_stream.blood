@@ -1,0 +1,207 @@
+namespace rakt.surface
+
+/// Feature switches for measuring the same scene with individual maps.
+/// The base color and scalar roughness are always present.
+pub const USE_NORMAL:u64 = 1
+pub const USE_METALLIC_ROUGHNESS:u64 = 2
+pub const USE_OCCLUSION:u64 = 4
+pub const USE_EMISSION:u64 = 8
+pub const USE_ALL_MAPS:u64 = 15
+
+/// Material IDs are one-based in glTF. A mesh selects a zero-based slot
+/// in the caller's ordered list. Only the cooker can create this set.
+pub struct SceneSurfaces {
+    // Slot zero owns all shared CPU sheets, including those of the
+    // subsequent material records. All indices address that same pool.
+    paints:Vec<MappedSurface>, ids:Vec<u64>, features:u64
+    table:std.bytes.Bytes, texels:std.bytes.Bytes, end:[u64;13]
+    stamp:str, last:u64, images:u64
+}
+
+@derive(Copy,std.Json)
+pub struct MapBudget {
+    pub slots:u64, pub images:u64, pub first:u64, pub last:u64, pub features:u64
+    pub texture_bytes:u64, pub table_bytes:u64, pub full_bytes:u64
+}
+
+priv fn paint_maps(m:MappedSurface) -> [rakt.gltf.Map;5] { [m.color,m.normal,m.metal,m.occlusion,m.glow] }
+
+priv fn streamable(m:MappedSurface) -> bool {
+    for x in [m.base.r,m.base.g,m.base.b,m.roughness,m.metallic,m.strength] {
+        if !(x >= 0.0 && x <= 1.0) { return false }
+    }
+    if !(std.f64.abs(m.scale) <= 1000000.0) { return false }
+    for q in paint_maps(m) {
+        if q.texture == 0 { continue }
+        for x in [q.scale_u,q.scale_v,q.offset_u,q.offset_v,q.turn] {
+            if !(std.f64.abs(x) <= 4096.0) { return false }
+        }
+    }
+    true
+}
+
+priv fn map_float(mut b:std.bytes.Bytes,x:f64) {
+    b.push_u32_le(std.f32.to_bits(x.to_f32()))
+}
+
+priv fn map_wrap(w:rakt.gltf.Wrap) -> f64 {
+    match w { .Clamp => 0.0, .Repeat => 1.0, .Mirror => 2.0 }
+}
+
+// 12 scalar factors followed by five 32-word descriptors. Each descriptor
+// has independent UV axes and 13 first-texel offsets in the shared pool.
+priv fn map_record(mut b:std.bytes.Bytes,m:MappedSurface,sheets:[Sheet],offsets:[[u64;13]]) {
+    let g = m.metal
+    let h = m.occlusion
+    let shared = g.texture == h.texture && g.set == h.set && g.offset_u == h.offset_u && g.offset_v == h.offset_v &&
+        g.turn == h.turn && g.scale_u == h.scale_u && g.scale_v == h.scale_v
+    for x in [m.base.r,m.base.g,m.base.b,m.scale,m.roughness,m.metallic,m.strength,if shared { 1.0 } else { 0.0 },
+              m.emission.x,m.emission.y,m.emission.z,0.0] { map_float(mut b,x) }
+    for q in paint_maps(m) {
+        if q.texture == 0 { for _ in 0u64..32 { b.push_u32_le(0) }; continue }
+        let s = sheets[q.texture-1]
+        let p = s.atlas.islands[0]
+        let a = std.f64.cos(q.turn)
+        let t = std.f64.sin(q.turn)
+        for x in [s.atlas.plan.side.to_f64(),s.atlas.levels.len().to_f64(),q.set.to_f64(),p.tangent_sign.to_f64(),
+                  p.x.to_f64(),p.y.to_f64(),p.width.to_f64(),p.height.to_f64(),
+                  q.offset_u,q.offset_v,a*q.scale_u,-t*q.scale_v,t*q.scale_u,a*q.scale_v,
+                  map_wrap(s.wrap_u),map_wrap(s.wrap_v)] { map_float(mut b,x) }
+        for off in offsets[q.texture-1] { map_float(mut b,off.to_f64()) }
+        for _ in 0u64..3 { b.push_u32_le(0) }
+    }
+}
+
+/// Pack once at load time, from the smallest mips to the largest. A
+/// complete prefix is a drawable version. The 64 MiB bound makes every
+/// texel offset exactly representable as an integer in a binary32 record.
+pub fn cook_surfaces(scene:rakt.gltf.Scene,ids:[u64],features:u64) -> Option<SceneSurfaces> {
+    if ids.is_empty() || ids.len() > 64 || features > USE_ALL_MAPS { return .None }
+    let sheets:Vec<Sheet> = []
+    let paints:Vec<MappedSurface> = []
+    let limit = 67108864u64
+    let cooked = 0u64
+    for id in ids {
+        let before = sheets.len()
+        if id == 0 || id > scene.materials.len() { return .None }
+        let src = scene.materials[id-1]
+        if src.unlit || src.alpha != .Opaque || !valid_light(src.emissive) { return .None }
+        let m = cook_paint(scene,src,mut sheets) ?? return .None
+        if !streamable(m) { return .None }
+        for j in before..sheets.len() {
+            let a = sheets[j].atlas
+            if a.islands.len() != 1 || a.levels.is_empty() || a.levels.len() > 13 ||
+               a.data.len() > limit-cooked || !rakt.spatial.valid_atlas(a) { return .None }
+            cooked += a.data.len()
+        }
+        if features&USE_NORMAL == 0 { m.normal = .{} }
+        if features&USE_METALLIC_ROUGHNESS == 0 { m.metal = .{}; m.metallic = 0.0 }
+        if features&USE_OCCLUSION == 0 { m.occlusion = .{} }
+        if features&USE_EMISSION == 0 { m.glow = .{}; m.emission = rakt.spatial.v(0.0,0.0,0.0) }
+        paints.push(move m)
+    }
+    let used = Vec.filled<bool>(sheets.len(),false)
+    for m in paints { for map in paint_maps(m) { if map.texture > 0 { used[map.texture-1] = true } } }
+    let total = 0u64
+    let last = 0u64
+    let images = 0u64
+    for i in 0..sheets.len() {
+        if !used[i] { continue }
+        images += 1
+        total += sheets[i].atlas.data.len()
+        last = std.num.max(last,sheets[i].atlas.levels.len()-1)
+    }
+    let texels = std.bytes.Bytes.with_capacity(total)
+    let offsets = Vec.filled<[u64;13]>(sheets.len(),[0;13])
+    let end:[u64;13] = [0;13]
+    for j in 0..last+1 {
+        let k = last-j
+        for i in 0..sheets.len() {
+            if !used[i] { continue }
+            let a = sheets[i].atlas
+            if j > 0 && k >= a.levels.len()-1 { continue }
+            // The very first version needs a level even on shorter chains.
+            let level = std.num.min(k,a.levels.len()-1)
+            let l = a.levels[level]
+            offsets[i][level] = texels.len()/4
+            texels.push_bytes(a.data.view_of()[l.offset..l.offset+l.side*l.side*4])
+        }
+        end[k] = texels.len()
+    }
+    if total != texels.len() { return .None }
+    // Decode sRGB texels before filtering. Avoid a power function at
+    // each of the four corners of both color and emissive maps.
+    let table = std.bytes.Bytes.with_capacity(1024+paints.len()*172*4)
+    for i in 0u64..256 {
+        let x = i.to_f64()/255.0
+        map_float(mut table,if x <= 0.04045 { x/12.92 } else { std.f64.pow((x+0.055)/1.055,2.4) })
+    }
+    for m in paints { map_record(mut table,m,sheets.view_of(),offsets.view_of()) }
+    let hash = std.hash.Blake3.new()
+    hash.update(table.view_of())
+    hash.update(texels.view_of())
+    paints[0].sheets = move sheets
+    .Some(.{paints:move paints,ids:ids.to_vec(),features:features,
+        table:move table,texels:move texels,end:end,last:last,images:images,stamp:std.enc.hex_32(hash.finish())})
+}
+
+/// The caller chooses the first resident mip. Validate the entire set
+/// before replacing a renderer's current binding.
+pub fn map_budget(set:SceneSurfaces,first:u64,limit:u64) -> Option<MapBudget> {
+    if first > set.last || set.table.len() > limit || set.end[first] > limit-set.table.len() { return .None }
+    .Some(.{slots:set.paints.len(),images:set.images,first:first,last:set.last,features:set.features,
+            texture_bytes:set.end[first],table_bytes:set.table.len(),full_bytes:set.end[0]})
+}
+
+pub fn map_stamp(set:SceneSurfaces) -> str { set.stamp.clone() }
+pub fn map_table(set:SceneSurfaces) -> [u8] from {set} { set.table.view_of() }
+pub fn map_pixels(set:SceneSurfaces,first:u64) -> [u8] from {set} {
+    set.texels.view_of()[0..(if first <= set.last { set.end[first] } else { 0 })]
+}
+
+@derive(Copy)
+pub struct Coordinates {
+    pub uv:[rakt.gltf.Uv;2]
+    pub dx:[rakt.gltf.Uv;2] = [.{u:0.0,v:0.0};2]
+    pub dy:[rakt.gltf.Uv;2] = [.{u:0.0,v:0.0};2]
+}
+
+@derive(Copy)
+pub struct MapValue { pub material:Sample, pub levels:[u64;5] }
+
+priv fn map_distance(d:rakt.gltf.Uv,q:rakt.gltf.Map,w:f64,h:f64) -> f64 {
+    let a = std.f64.cos(q.turn)
+    let b = std.f64.sin(q.turn)
+    let x = w*(a*q.scale_u*d.u-b*q.scale_v*d.v)
+    let y = h*(b*q.scale_u*d.u+a*q.scale_v*d.v)
+    x*x+y*y
+}
+
+/// Differentiate before folding repeat or mirror coordinates. The same
+/// nearest mip and bilinear footprint are used by the fragment shader.
+pub fn surface_maps(set:SceneSurfaces,slot:u64,p:Coordinates,first:u64) -> Option<MapValue> {
+    if first > set.last || slot >= set.paints.len() { return .None }
+    let m = set.paints[slot]
+    let maps = paint_maps(m)
+    let owner = set.paints[0]
+    let levels:[u64;5] = [0;5]
+    for k in 0u64..5 {
+        let q = maps[k]
+        if q.texture == 0 { continue }
+        for d in [p.uv[q.set],p.dx[q.set],p.dy[q.set]] {
+            if !(std.f64.abs(d.u) <= 16384.0 && std.f64.abs(d.v) <= 16384.0) { return .None }
+        }
+        let a = owner.sheets[q.texture-1].atlas
+        let w = a.islands[0].width.to_f64()
+        let h = a.islands[0].height.to_f64()
+        let rho = std.f64.max(map_distance(p.dx[q.set],q,w,h),map_distance(p.dy[q.set],q,w,h))
+        let lod = if rho > 1.0 { std.f64.floor(0.5*std.f64.log2(rho)+0.5).to_u64() } else { 0 }
+        levels[k] = std.num.min(a.levels.len()-1,std.num.max(first,lod))
+    }
+    let base = map_texel(owner,m.color,p.uv,levels[0]) ?? return .None
+    let orm = map_texel(owner,m.metal,p.uv,levels[2]) ?? return .None
+    let ao = map_texel(owner,m.occlusion,p.uv,levels[3]) ?? return .None
+    let glow = map_texel(owner,m.glow,p.uv,levels[4]) ?? return .None
+    let selected = finish_paint(owner,m,p.uv,levels[1],base,orm,ao,glow) ?? return .None
+    .Some(.{material:selected,levels:levels})
+}
