@@ -1,0 +1,126 @@
+namespace nodemetal
+
+/// On Darwin arm64 the dispatch sizes pass indirectly and the two range
+/// words for fillBuffer occupy adjacent argument slots.
+priv extern service Commands {
+    fn dispatch(e:u64,sel:u64,mut groups:rakt.mac.MetalTriple,mut size:rakt.mac.MetalTriple) = "objc_msgSend"
+    fn clear(e:u64,sel:u64,dst:u64,start:u64,length:u64,value:u64) = "objc_msgSend"
+    fn numbers(e:u64,sel:u64,data:[u8],slot:u64) = "objc_msgSend"
+    fn write(dst:u64,data:[u8]) = "memcpy"
+    fn read(src:u64,mut data:[u8]) = "bcopy"
+}
+
+@derive(Copy)
+priv struct Program { queue:u64, pipeline:u64, uv:u64, pixels:u64, output:u64 }
+
+/// Coherent shared storage on Apple Silicon. Read or replace its contents
+/// only while there are no outstanding commands for this program.
+priv fn submit(p:Program,b:rakt.surface_graph.Batch,upload:bool,mut out:[u8])
+        -> Option<u64> needs { rakt.mac.Cocoa,Commands } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let length = rakt.mac.Cocoa.sel(c"length")
+    let contents = rakt.mac.Cocoa.sel(c"contents")
+    if out.len()!=rakt.surface_graph.output_bytes(b) || out.len()>rakt.mac.Cocoa.send(p.output,length) { return .None }
+    if upload {
+        let uv = rakt.surface_graph.uv_bytes(b)
+        let at = rakt.mac.Cocoa.send(p.uv,contents)
+        if at==0 || uv.len()>rakt.mac.Cocoa.send(p.uv,length) { return .None }
+        Commands.write(at,uv)
+    }
+    let cmd = rakt.mac.Cocoa.send(p.queue,rakt.mac.Cocoa.sel(c"commandBuffer"))
+    let blit = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"blitCommandEncoder"))
+    if blit==0 { return .None }
+    Commands.clear(blit,rakt.mac.Cocoa.sel(c"fillBuffer:range:value:"),p.output,0,out.len(),255)
+    let _ = rakt.mac.Cocoa.send(blit,rakt.mac.Cocoa.sel(c"endEncoding"))
+    let enc = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"computeCommandEncoder"))
+    if enc==0 { return .None }
+    let _ = rakt.mac.Cocoa.one(enc,rakt.mac.Cocoa.sel(c"setComputePipelineState:"),p.pipeline)
+    let bind = rakt.mac.Cocoa.sel(c"setBuffer:offset:atIndex:")
+    let _ = rakt.mac.Cocoa.three(enc,bind,p.uv,0,0)
+    let _ = rakt.mac.Cocoa.three(enc,bind,p.pixels,0,1)
+    let _ = rakt.mac.Cocoa.three(enc,bind,p.output,0,2)
+    Commands.numbers(enc,rakt.mac.Cocoa.sel(c"setBytes:length:atIndex:"),rakt.surface_graph.constants(b),3)
+    let groups = rakt.mac.MetalTriple {x:rakt.surface_graph.groups(b),y:1,z:1}
+    let local = rakt.mac.MetalTriple {x:64,y:1,z:1}
+    Commands.dispatch(enc,rakt.mac.Cocoa.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),mut groups,mut local)
+    let _ = rakt.mac.Cocoa.send(enc,rakt.mac.Cocoa.sel(c"endEncoding"))
+    let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"commit"))
+    let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"waitUntilCompleted"))
+    if rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"status"))!=4 { return .None }
+    let start = rakt.mac.Cocoa.seconds(cmd,rakt.mac.Cocoa.sel(c"GPUStartTime"))
+    let end = rakt.mac.Cocoa.seconds(cmd,rakt.mac.Cocoa.sel(c"GPUEndTime"))
+    let at = rakt.mac.Cocoa.send(p.output,contents)
+    if at==0 || !(end>start && start>0.0 && end-start<60.0) { return .None }
+    Commands.read(at,mut out)
+    .Some(((end-start)*1000000000.0).to_u64())
+}
+
+priv fn recipe(dev:u64,queue:u64,a:rakt.surface_graph.Atlas,mut r:nodecheck.DeviceReport,id:u64)
+        -> Result<bool,str> needs { rakt.mac.Cocoa,Commands,std.sys.Fs } {
+    let t = nodecheck.trial(a,id) ?? return .Err("recipe")
+    let k = rakt.surface_graph.batch_kernel(t.batch)
+    let source = rakt.shade.write(k,.Metal)?
+    let code = rakt.mac.native_text(source)
+    defer rakt.mac.drop_object(code)
+    if code==0 { return .Err("source") }
+    let lib = rakt.mac.Cocoa.three(dev,rakt.mac.Cocoa.sel(c"newLibraryWithSource:options:error:"),code,0,0)
+    defer rakt.mac.drop_object(lib)
+    if lib==0 { return .Err("library") }
+    let name = rakt.mac.native_text(k.name)
+    defer rakt.mac.drop_object(name)
+    if name==0 { return .Err("name") }
+    let entry = rakt.mac.Cocoa.one(lib,rakt.mac.Cocoa.sel(c"newFunctionWithName:"),name)
+    defer rakt.mac.drop_object(entry)
+    if entry==0 { return .Err("entry") }
+    let pipeline = rakt.mac.Cocoa.two(dev,rakt.mac.Cocoa.sel(c"newComputePipelineStateWithFunction:error:"),entry,0)
+    defer rakt.mac.drop_object(pipeline)
+    if pipeline==0 { return .Err("pipeline") }
+    r.pipelines += 1
+    let cap = rakt.surface_graph.capacity(t.batch)
+    let make = rakt.mac.Cocoa.sel(c"newBufferWithLength:options:")
+    let uv = rakt.mac.Cocoa.two(dev,make,cap*8,0)
+    defer rakt.mac.drop_object(uv)
+    let pixels = rakt.mac.Cocoa.upload(dev,rakt.mac.Cocoa.sel(c"newBufferWithBytes:length:options:"),rakt.surface_graph.atlas_bytes(t.batch),0)
+    defer rakt.mac.drop_object(pixels)
+    let output = rakt.mac.Cocoa.two(dev,make,cap*48,0)
+    defer rakt.mac.drop_object(output)
+    if uv==0 || pixels==0 || output==0 { return .Err("buffers") }
+    let p = Program {queue:queue,pipeline:pipeline,uv:uv,pixels:pixels,output:output}
+    let data = std.bytes.Bytes.with_capacity(cap*48)
+    for i in 0..nodecheck.DISPATCHES {
+        if !nodecheck.prepare(mut t,i) { return .Err("prepare $i") }
+        let size = rakt.surface_graph.output_bytes(t.batch)
+        data.resize(size,0)
+        let ns = submit(p,t.batch,nodecheck.upload_uv(i),mut data.slice_mut(0,size)) ?? return .Err("dispatch $i")
+        if !nodecheck.inspect(mut t,a,data.view_of(),ns) { return .Err("readback $i") }
+    }
+    if !nodecheck.record(mut r,move t) { return .Err("comparison") }
+    .Ok(true)
+}
+
+priv fn run() -> u8 needs { rakt.mac.Cocoa,Commands,std.sys.Fs,std.sys.Stdio } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let dev = rakt.mac.default_device()
+    defer rakt.mac.drop_object(dev)
+    if dev==0 { return 2 }
+    let queue = rakt.mac.Cocoa.send(dev,rakt.mac.Cocoa.sel(c"newCommandQueue"))
+    defer rakt.mac.drop_object(queue)
+    if queue==0 { return 2 }
+    let registry = rakt.mac.Cocoa.send(dev,rakt.mac.Cocoa.sel(c"registryID"))
+    let r = nodecheck.DeviceReport {backend:"Metal",device:"Metal $registry"}
+    std.sys.Fs.make_dir_all(nodecheck.ROOT) ?? return 2
+    let a = nodecheck.maps() ?? return 2
+    for id in 0u64..4 {
+        if recipe(dev,queue,a,mut r,id) is .Err(e) { std.sys.Stdio.eprintln("graph $id failed at $e"); return 1 }
+    }
+    let status = nodecheck.exit_status(mut r,true,true)
+    std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+    status
+}
+
+pub fn main() -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    if std.os.target_os()!=1u8 { return 2 }
+    provide { rakt.mac.Cocoa,Commands } { run() }
+}

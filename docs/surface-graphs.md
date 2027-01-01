@@ -314,6 +314,120 @@ One isolated Linux x86-64 run on an AMD EPYC 9V45 with a four-CPU quota used the
 | Wet leaves | 0.3599 | 0.5477 | 0.9847 |
 | Car paint | 0.5103 | 0.5986 | 0.7619 |
 
+## Edit a resident mesh
+
+Use [`batch`](../engine/surface_graph_batch.blood) for a set of UVs that
+share a clock and one material instance. Reserve space for the largest
+draw up front, from 1 to 1,048,576 points. Build the device pipeline from
+`batch_kernel` once per static program. The engine uses the same graph
+operations as `dispatch` and gives the device a single writable list.
+This fits the D3D12 consumer's compute bindings.
+
+| Binding | Layout | When to upload |
+| --- | --- | --- |
+| `uv_bytes` | Two floats per point | At setup or after `replace_uv` |
+| `atlas_bytes` | One little-endian RGB8 word per texel, or one dummy word | Once per batch |
+| Output | Three consecutive float4s per point, same order as `dispatch` | Reserve 48 bytes per point |
+| `constants` | Count, map edge, shared time, then one float per parameter | After a successful edit or UV change |
+
+Call `set_value` and `update` with the selected material and instance.
+Run `groups` groups of 64. Wait for completion before touching device
+storage. Pass exactly `output_bytes` active bytes to `result`. It checks
+the index, padding, channel ranges, normal and displacement. The edit path
+rejects stale graph identities, mismatched static choices and clocks
+outside ±4,096 seconds. Invalid UVs and sizes leave the previous batch
+intact. Use `dispatch` for points with independent clocks.
+
+### Compare edits and previews
+
+From the [exported consumer](../examples/consumer), run the first command
+and the runner for the machine. Windows uses D3DCompiler and D3D12.
+The Vulkan runner needs the same tools as the original check.
+
+```sh
+blood run nodecheck.main --release -- --uploads
+blood run nodemetal.main --release
+blood run nodedx.main --release
+blood run nodeverify.main --release -- --resident
+```
+
+The [paired test](../examples/consumer/nodecheck/uploads.blood) alternates
+which path goes first. Each prepares 64 edits per recipe, including a
+clock change. Input generation, checks, output and timing storage stay
+outside the interval. For 4,096 points with one scalar, the original path
+packs 65,536 coordinate bytes and 12 constant bytes on each edit. The
+new path writes 16 bytes. It keeps 32,768 UV bytes and the 4,718,592-byte
+atlas on the device. Neither count includes output poisoning, copies,
+alignment or readback.
+
+The [device test](../examples/consumer/nodecheck/device.blood) makes one
+pipeline per recipe. Its first dispatch sets the opposite value and must
+differ by at least 0.05 from a deliberately wrong control. The next
+64 dispatches reuse the buffers and check 262,144 results per recipe.
+The final four dispatches exercise two edits on a sphere and a trefoil.
+Each edit displaces 17,842 vertices on the device, then samples the
+material at every visible pixel. Both paths share CPU rasterization and
+lighting so the difference image measures material evaluation on the same
+coverage. Every dispatch must overwrite a NaN fill.
+
+The left half uses CPU material samples and the right half uses software
+Vulkan samples. The two images show car paint at 0.05 and 0.95 with
+the same camera and clock.
+
+![Car paint at 0.05, CPU left and Vulkan right](evidence/nodes-device-0.png)
+
+![Car paint at 0.95, CPU left and Vulkan right](evidence/nodes-device-1.png)
+
+All eight [pairs](../bench/surface_graph_devices.blood) are checked and
+saved by `rakt.bench`. The maximum absolute error is 0.001 for all eleven
+channels, including displacement in metres. Fewer than 1% of shaded
+pixels may differ per recipe and no RGB channel may move by more than
+three codes. Both objects on each path must change at least 20,000
+pixels between edits. Add `-- --metal` on Apple Silicon or `-- --windows`
+on Windows for the native rows.
+
+### Check failed submissions and comparisons
+
+Run the control for the available device from the exported consumer.
+
+```sh
+blood run nodedx.main --release -- --fourth
+blood run nodeverify.main --release -- --resident-fourth
+blood run nodeverify.main --release -- --resident-pending
+```
+
+The first two commands deliberately set the last comparison to four
+codes after the real readbacks. Expect exit 1 with `ok` false and the
+four diagnostic rows intact. A recipe failure survives clean teardown.
+The final command submits a real Vulkan dispatch, simulates a timeout
+and a failed idle wait, then waits for the real fence before releasing
+the buffers and pipeline. Expect exit 0, fault code 2, zero rows from
+the failed attempt and 262,144 verified samples on the reused device.
+The validation layer must stay quiet on both streams.
+
+### Linux results
+
+Blood 0.0.19 release on an AMD EPYC 7763. CPU columns are medians of nine
+runs pinned to one CPU. Each 64-edit batch dropped from 192 allocations
+to zero. The device run used four CPUs, llvmpipe LLVM 19.1.7, Vulkan
+validation and a disabled Mesa shader cache. It compared 1,048,576 timed
+samples, 16,384 warmup samples, 142,736 vertices and 579,884 visible
+fragments. Maximum error was 0.00001048 rounded up. Only 56 pixels
+differed, each by one code.
+
+| Recipe | CPU pack p50 ns, old → resident | CPU pack p95 ns, old → resident | First dispatch ms | Warm device p50 / p95 / max ms |
+| --- | ---: | ---: | ---: | ---: |
+| Brick | 7,193 → 80 | 8,757 → 110 | 87.777 | 0.218 / 0.389 / 0.550 |
+| Water | 7,254 → 80 | 8,095 → 110 | 98.723 | 0.224 / 0.490 / 1.163 |
+| Wet leaves | 7,214 → 80 | 7,965 → 120 | 97.273 | 0.242 / 0.511 / 1.001 |
+| Car paint | 7,194 → 80 | 7,864 → 100 | 99.094 | 0.268 / 0.616 / 1.193 |
+
+Warm up before accepting interactive edits. The first software dispatch
+can include driver compilation even after pipeline creation. Vulkan uses
+device timestamps around compute and barriers. Metal command timing
+includes the clear. D3D12 timing includes device copies. These intervals
+exclude CPU validation, shader source compilation and presentation.
+
 ## Limits
 
-This is a CPU editor with an offline preview. The cost of submitting a draw, rasterizing a full-screen material and recompiling a new graph is outside the value-edit measurement. The operation count is an estimate. The four recipes use one editable scalar per instance. The command-line editor previews the first slot and can reload its file. The software Vulkan check validates the generated calculation. Native Metal, D3D12 and physical GPU execution and MacBook Air timing remain unmeasured.
+This is a CPU editor with an offline preview. The cost of submitting a draw, rasterizing a full-screen material and recompiling a new graph is outside the value-edit measurement. The operation count is an estimate. The four recipes use one editable scalar per instance. The command-line editor previews the first slot and can reload its file. The software Vulkan checks validate the generated calculations and both previews. Physical Vulkan, Metal and D3D12 execution and MacBook Air timings remain unmeasured.
