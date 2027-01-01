@@ -14,7 +14,8 @@ pub extern service InstanceCommands {
 pub struct InstanceRenderer {
     pub items:rakt.instances.Pool
     renderer:Renderer = .{}
-    tiers:Vec<rakt.spatial.ChunkHandle> = []
+    geometry:rakt.spatial.ChunkHandle = .{slot:0,serial:0}
+    reset:u64 = 0
     indices:Vec<u64> = []
     rows:u64 = 0
     commands:u64 = 0
@@ -37,6 +38,8 @@ priv fn instance_kernel(device:u64,source:str) -> u64 needs { Cocoa } {
 }
 
 pub fn close_instances(mut s:InstanceRenderer) needs { Cocoa } {
+    drop_object(s.reset)
+    s.reset = 0
     drop_object(s.commands)
     drop_object(s.rows)
     drop_object(s.compute)
@@ -46,29 +49,26 @@ pub fn close_instances(mut s:InstanceRenderer) needs { Cocoa } {
     shutdown(mut s.renderer)
 }
 
-pub fn has_indirect(s:InstanceRenderer) -> bool { s.compute != 0 && s.commands != 0 }
+pub fn has_indirect(s:InstanceRenderer) -> bool { s.compute != 0 && s.commands != 0 && s.reset != 0 }
 
 pub fn instance_geometry(s:InstanceRenderer) -> rakt.spatial.ChunkStats { resident_stats(s.renderer) }
 
 pub fn open_instances(source:str,tiers:[rakt.spatial.Indexed],capacity:u64,extent_px:rakt.spatial.Raster,
         try_indirect:bool) -> Result<InstanceRenderer,str> needs { Cocoa } {
-    if !rakt.instances.valid_tiers(tiers) || !extent(extent_px.width,extent_px.height) {
-        return .Err("instance_model")
-    }
+    if !extent(extent_px.width,extent_px.height) { return .Err("instance_model") }
+    let mesh = rakt.instances.tier_mesh(tiers) ?? return .Err("instance_model")
     let .Ok(items) = rakt.instances.open_pool(capacity) else { return .Err("instance_capacity") }
     let pool = Cocoa.pool()
     defer Cocoa.drain(pool)
     let s = InstanceRenderer {items:move items,capacity:capacity,size:extent_px}
     let error = open_indexed(mut s.renderer,source)
     if !error.is_empty() { close_instances(mut s); return .Err(move error) }
-    for mesh in tiers {
-        let .Ok(handle) = upload_chunk(mut s.renderer,mesh,.None) else {
-            close_instances(mut s)
-            return .Err("tier_upload")
-        }
-        s.tiers.push(handle)
-        s.indices.push(mesh.indices.len()/4)
+    let .Ok(handle) = upload_chunk(mut s.renderer,mesh,.None) else {
+        close_instances(mut s)
+        return .Err("tier_upload")
     }
+    s.geometry = handle
+    for part in tiers { s.indices.push(part.indices.len()/4) }
     let device = s.renderer.device
     let allocate = Cocoa.sel(c"newBufferWithLength:options:")
     s.rows = Cocoa.two(device,allocate,48*capacity,0)
@@ -82,6 +82,7 @@ pub fn open_instances(source:str,tiers:[rakt.spatial.Indexed],capacity:u64,exten
         s.compute = instance_kernel(device,source)
         if s.compute != 0 {
             s.commands = Cocoa.two(device,allocate,rakt.instances.indirect_bytes(capacity),0)
+            s.reset = buffer(device,rakt.instances.arguments(s.indices.view_of()))
         }
     }
     .Ok(move s)
@@ -91,17 +92,15 @@ priv fn stage_instances(s:InstanceRenderer,cmd:u64,update:rakt.instances.Upload,
     -> bool needs { Cocoa,InstanceCommands } {
     if update.data.len() == 0 && !indirect { return true }
     let src = if update.data.len() == 0 { 0u64 } else { buffer(s.renderer.device,update.data) }
-    let args = if indirect { buffer(s.renderer.device,rakt.instances.arguments(s.indices.view_of())) } else { 0u64 }
     defer drop_object(src)
-    defer drop_object(args)
-    if (indirect && args == 0) || (update.data.len() != 0 && src == 0) { return false }
+    if (indirect && s.reset == 0) || (update.data.len() != 0 && src == 0) { return false }
     let e = Cocoa.send(cmd,Cocoa.sel(c"blitCommandEncoder"))
     if e == 0 { return false }
     let copy = Cocoa.sel(c"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:")
     for r in update.ranges {
         InstanceCommands.copy(e,copy,src,r.source,s.rows,r.destination,r.length)
     }
-    if indirect { InstanceCommands.copy(e,copy,args,0,s.commands,0,96) }
+    if indirect { InstanceCommands.copy(e,copy,s.reset,0,s.commands,0,96) }
     let _ = Cocoa.send(e,Cocoa.sel(c"endEncoding"))
     true
 }
@@ -136,18 +135,21 @@ priv fn draw_instances(s:InstanceRenderer,cmd:u64,camera:u64,visible:u64,counts:
     let _ = Cocoa.three(e,bind,s.rows,0,2)
     let direct = Cocoa.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:")
     let gpu = Cocoa.sel(c"drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:")
+    let mesh = g.buffers[s.geometry.slot]
+    let _ = Cocoa.three(e,bind,mesh.vertices,0,0)
     let at:u64 = 0
+    let offset:u64 = 0
     let draws:u64 = 0
     for k in 0u64..3 {
+        let first = offset
+        offset += 4*s.indices[k]
         if !indirect && counts[k] == 0 { continue }
-        let mesh = g.buffers[s.tiers[k].slot]
-        let _ = Cocoa.three(e,bind,mesh.vertices,0,0)
         if indirect {
             let _ = Cocoa.three(e,bind,s.commands,96+k*s.capacity*16,3)
-            InstanceCommands.indirect(e,gpu,3,1,mesh.indices,0,s.commands,32*k)
+            InstanceCommands.indirect(e,gpu,3,1,mesh.indices,first,s.commands,32*k)
         } else {
             let _ = Cocoa.three(e,bind,visible,at,3)
-            InstanceCommands.draw(e,direct,3,s.indices[k],1,mesh.indices,0,counts[k])
+            InstanceCommands.draw(e,direct,3,s.indices[k],1,mesh.indices,first,counts[k])
             at += counts[k]*16
         }
         draws += 1

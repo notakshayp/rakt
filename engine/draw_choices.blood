@@ -1,0 +1,193 @@
+namespace rakt.drawlist
+
+/// Inputs to one grouped draw from the current camera and its opaque 1/z
+/// buffer. All choices stay on the device. Order is a list of live slots,
+/// independent of the holes in the resident slot buffers.
+pub struct DrawRows {
+    pub frustum:FrustumRows
+    origin:rakt.spatial.Point
+    width:u64
+    height:u64
+    pub poses:Vec<f64>
+    pub levels:Vec<f64>
+    pub faces:Vec<f64>
+    pub order:Vec<u32>
+    pub pieces:u64
+    pub numbers:Vec<f64>
+    pub mips:u64
+    pub blocks:u64
+    pub capacity:u64
+}
+
+priv fn representable(x:f64) -> bool { std.f64.abs(x) <= 1.0e12 }
+
+/// Audit a device candidate rejected by the double-precision frustum.
+/// Require at least one actual rejection and bound it on every plane.
+/// The extra part per million covers float conversion and the dot product
+/// on top of the two used by the kernel. Removed slots never qualify.
+pub fn clip_boundary(w:World,work:Work,rows:DrawRows,i:u64) -> bool {
+    if !exists(w,i) || i >= work.reasons.len() || work.reasons[i] != .Outside ||
+       rows.frustum.slots != w.things.len() || rows.frustum.plane_count != work.planes.len() { return false }
+    let b = w.boxes[i]
+    let outside = false
+    for p in work.planes {
+        let n = p.normal
+        let c = rakt.spatial.v(if n.x > 0.0 { b.high.x } else { b.low.x },
+                               if n.y > 0.0 { b.high.y } else { b.low.y },
+                               if n.z > 0.0 { b.high.z } else { b.low.z })
+        let gap = -rakt.spatial.dot(rakt.spatial.minus(c,p.origin),n)
+        if gap <= 0.0001 { continue }
+        let a = rakt.spatial.minus(c,rows.origin)
+        let o = rakt.spatial.minus(p.origin,rows.origin)
+        let scale = (std.f64.abs(a.x)+std.f64.abs(o.x))*std.f64.abs(n.x) +
+                    (std.f64.abs(a.y)+std.f64.abs(o.y))*std.f64.abs(n.y) +
+                    (std.f64.abs(a.z)+std.f64.abs(o.z))*std.f64.abs(n.z)
+        if !(gap <= 0.0001+0.000003*scale) { return false }
+        outside = true
+    }
+    outside
+}
+
+/// Regenerate only view constants and planes when the eye changes.
+/// A change of resolution or world contents requires fresh resident rows.
+/// Validate the whole view before changing a previously usable packet.
+pub fn draw_view(mut q:DrawRows,p:rakt.spatial.Projection,steps:Steps) -> bool {
+    if !steps.together || steps.adapt || !rakt.spatial.projection_valid(p) ||
+       p.width != q.width || p.height != q.height ||
+       !(steps.error_px >= 0.000001 && steps.error_px <= 1000000.0 && steps.blend >= 0.0 && steps.blend <= 0.9) ||
+       !(p.camera.focal_px >= 0.0001 && p.camera.focal_px <= 1000000.0) ||
+       !representable(p.camera.near_m) || !representable(p.shift_x) || !representable(p.shift_y) { return false }
+    if p.far_m is .Some(z) { if !representable(z) { return false } }
+    let d = rakt.spatial.minus(p.camera.eye,q.origin)
+    if !representable(d.x) || !representable(d.y) || !representable(d.z) { return false }
+    let f = rakt.spatial.projection_frustum(p)
+    if !f.valid { return false }
+    let planes = std.bytes.Bytes.with_capacity(32*f.planes.len())
+    for plane in f.planes {
+        if !frustum_row(mut planes,rakt.spatial.minus(plane.origin,q.origin),0.0) ||
+           !frustum_row(mut planes,plane.normal,0.0) { return false }
+    }
+    q.frustum.planes = move planes
+    q.frustum.plane_count = if steps.outside { f.planes.len() } else { 0 }
+    q.numbers = [q.frustum.slots.to_f64(),p.width.to_f64(),p.height.to_f64(),
+        p.side.x,p.side.y,p.side.z,p.up.x,p.up.y,p.up.z,p.forward.x,p.forward.y,p.forward.z,
+        p.shift_x,p.shift_y,p.camera.focal_px*rakt.spatial.pixel_scale(p),std.f64.max(0.001,p.camera.near_m),
+        steps.error_px,steps.blend,if steps.hidden { 1.0 } else { 0.0 },
+        if steps.detail { 1.0 } else { 0.0 },if steps.facing { 1.0 } else { 0.0 },
+        d.x,d.y,d.z,p.far_m ?? 0.0]
+    true
+}
+
+/// Cross-language data uses exactly representable small integers. Bound
+/// scratch space, total prefix work, and the largest output before upload.
+/// Unsupported views and meshes can use the ordinary CPU path.
+pub fn draw_rows(w:World,p:rakt.spatial.Projection,depth:[f64],steps:Steps) -> Option<DrawRows> {
+    if !sane(w) || w.live == 0 || w.live > w.things.len() || w.things.len() > 131072 ||
+       w.models.len() > 128 || !rakt.spatial.projection_valid(p) || p.width > 4096 || p.height > 4096 ||
+       (steps.hidden || !depth.is_empty()) && p.width*p.height != depth.len() || p.width*p.height > 4194304 { return .None }
+    for z in depth { if !(z >= 0.0 && z <= 1.0e12) { return .None } }
+    let frustum = frustum_rows(w,p) ?? return .None
+    let mips = 0u64
+    let wide = p.width
+    let tall = p.height
+    loop {
+        wide = (wide+1)/2
+        tall = (tall+1)/2
+        mips += wide*tall
+        if wide == 1 && tall == 1 { break }
+    }
+    let pieces = 0u64
+    let levels = Vec.filled<f64>(w.models.len()*8*4,0.0)
+    let faces:Vec<f64> = []
+    let max_pieces = 0u64
+    for m in 0..w.models.len() {
+        if w.models[m].levels.len() != w.sights[m].len() ||
+           checked_bounds(w.models[m].levels.view_of()) is .None { return .None }
+        let before = 0u64
+        for l in 0..w.models[m].levels.len() {
+            let key = m*8+l
+            let n = w.models[m].levels[l].pieces.len()
+            let error = w.models[m].levels[l].error
+            if n == 0 || n > 64 || n != w.sights[m][l].len() || pieces+n > 256 ||
+               !(error >= 0.0 && representable(error)) { return .None }
+            levels[key*4] = error
+            levels[key*4+1] = pieces.to_f64()
+            levels[key*4+2] = n.to_f64()
+            max_pieces = std.num.max(max_pieces,n+before)
+            before = n
+            for j in 0..n {
+                let c = w.sights[m][l][j]
+                for v in [c.way.x,c.way.y,c.way.z,c.cut,c.mid.x,c.mid.y,c.mid.z,c.spread,c.reach,c.along,0.0,0.0] {
+                    if !representable(v) { return .None }
+                    faces.push(v)
+                }
+                pieces += 1
+            }
+        }
+    }
+    let blocks = (w.live+255)/256
+    let capacity = w.live*max_pieces
+    if pieces*blocks > 60000 || capacity > 4194304 { return .None }
+    let starts:Vec<u64> = Vec.with_capacity(w.cells.len())
+    let n = 0u64
+    for c in w.cells { starts.push(n); n += c.list.len() }
+    if n != w.live { return .None }
+    let order = Vec.filled<u32>(w.live,0)
+    let poses = Vec.filled<f64>(w.things.len()*20,0.0)
+    for i in 0..w.things.len() {
+        if !exists(w,i) { continue }
+        let (cell,at) = w.homes[i]
+        order[starts[cell.to_u64()]+at.to_u64()] = i.to_u32()
+        let q = w.poses[i]
+        if !fits(w.models.len(),w.things[i]) || w.things[i].model != q.model ||
+           !(q.scale >= 0.000001 && q.scale <= 1000000.0) { return .None }
+        let d = rakt.spatial.minus(q.at,p.camera.eye)
+        let values = [d.x,d.y,d.z,q.scale,q.model.to_f64(),w.models[q.model].levels.len().to_f64(),0.0,0.0,
+                      q.x.x,q.x.y,q.x.z,0.0,q.y.x,q.y.y,q.y.z,0.0,q.z.x,q.z.y,q.z.z,0.0]
+        for j in 0..values.len() {
+            if !representable(values[j]) { return .None }
+            poses[i*20+j] = values[j]
+        }
+    }
+    let packet = DrawRows {frustum:move frustum,origin:p.camera.eye,width:p.width,height:p.height,
+        poses:move poses,levels:move levels,faces:move faces,order:move order,pieces:pieces,numbers:[],
+        mips:mips,blocks:blocks,capacity:capacity}
+    if !draw_view(mut packet,p,steps) { return .None }
+    .Some(move packet)
+}
+
+/// Translate the compact device stream to normal groups for the CPU draw.
+/// The first word of each range is an exclusive offset. The final word
+/// counts all items. The high byte of each item carries its dither mask.
+pub fn unpack_groups(w:World,starts:[u32],items:[u32]) -> Option<List> {
+    if !sane(w) || starts.is_empty() || starts.len() > 257 || starts[0] != 0 ||
+       items.len() > 4194304 || starts[starts.len()-1].to_u64() != items.len() { return .None }
+    let g = 0u64
+    let result = List {items:Vec.with_capacity(items.len()),groups:[],triangles:0}
+    for m in 0..w.models.len() { for l in 0..w.models[m].levels.len() {
+        for j in 0..w.models[m].levels[l].pieces.len() {
+            g += 1
+            if g >= starts.len() { return .None }
+            let from = starts[g-1].to_u64()
+            let end = starts[g].to_u64()
+            if end < from || end > items.len() { return .None }
+            if from == end { continue }
+            let last = (0u32,0u32)
+            for a in from..end {
+                let i = (items[a]&16777215).to_u64()
+                let show = (items[a]>>24).to_u8()
+                if !exists(w,i) || w.poses[i].model != m ||
+                   show > 15 && (show < 129 || show > 143 || l+1 == w.models[m].levels.len()) ||
+                   show > 0 && show <= 15 && l == 0 { return .None }
+                let h = w.homes[i]
+                if a > from && (h.0 < last.0 || h.0 == last.0 && h.1 <= last.1) { return .None }
+                last = h
+                result.items.push(.{thing:i.to_u32(),level:l.to_u8(),piece:j.to_u32(),show:show})
+            }
+            result.groups.push(.{model:m,level:l,piece:j,from:from,count:end-from})
+            result.triangles += (end-from)*(w.models[m].levels[l].pieces[j].count/3)
+        }
+    } }
+    if g+1 != starts.len() { return .None }
+    .Some(move result)
+}

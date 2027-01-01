@@ -1,0 +1,231 @@
+namespace rakt.drawlist
+
+/// Reduce one level of current opaque inverse depth. Adjacent levels are
+/// disjoint ranges of the same storage. Insert a barrier between calls.
+pub fn depth_kernel() -> rakt.shade.Kernel {
+    .{name:"draw_depth",long:true,group:[64,1,1],
+      lists:[.{name:"pyramid",of:.Float,written:true}],
+      numbers:[.{name:"wide",of:.Uint},.{name:"tall",of:.Uint},.{name:"base_at",of:.Uint}],
+      body:r#"
+void run(uint3 id) {
+    uint w = (wide+1u)/2u;
+    if (id.x >= w*((tall+1u)/2u)) return;
+    uint x = 2u*(id.x%w);
+    uint y = 2u*(id.x/w);
+    uint a = base_at+y*wide;
+    uint b = base_at+min(y+1u,tall-1u)*wide;
+    uint r = min(x+1u,wide-1u);
+    pyramid[base_at+wide*tall+id.x] =
+        min(min(pyramid[a+x],pyramid[a+r]),min(pyramid[b+x],pyramid[b+r]));
+}
+"#}
+}
+
+/// From frustum candidates, emit six words per slot. Word 0 is 0 outside,
+/// 1 hidden or 2+model*8+level. The other words hold blend coverage and
+/// two 64-bit piece masks for the chosen and next finer mesh.
+pub fn choice_kernel() -> rakt.shade.Kernel {
+    let numbers:Vec<rakt.shade.Number> = [.{name:"slot_count",of:.Uint},.{name:"wide",of:.Uint},.{name:"tall",of:.Uint}]
+    for name in ["sx","sy","sz","ux","uy","uz","fx","fy","fz","shift_x","shift_y","focal","near_m","err_px","blend_part"] {
+        numbers.push(.{name:name.clone(),of:.Float})
+    }
+    for name in ["test_depth","use_detail","use_facing"] { numbers.push(.{name:name.clone(),of:.Uint}) }
+    for name in ["eye_x","eye_y","eye_z","far_m"] { numbers.push(.{name:name.clone(),of:.Float}) }
+    .{name:"draw_choices",long:true,group:[64,1,1],numbers:move numbers,
+      lists:[.{name:"bounds",of:.Float4},.{name:"candidates",of:.Uint},.{name:"pyramid",of:.Float},
+             .{name:"poses",of:.Float4},.{name:"meshes",of:.Float4},.{name:"cones",of:.Float4},
+             .{name:"choices",of:.Uint,written:true}],
+      body:r#"
+bool covered(float3 lo,float3 hi,float3 f) {
+    float2 size = float2(float(wide),float(tall));
+    float2 lower = float2(1.e30f,1.e30f);
+    float2 upper = -lower;
+    float front = 1.e30f;
+    for (uint k = 0u; k < 8u; ++k) {
+        float3 c = float3((k&1u)==0u ? lo.x : hi.x,
+                          (k&2u)==0u ? lo.y : hi.y,
+                          (k&4u)==0u ? lo.z : hi.z);
+        float z = dot(c,f);
+        // Bound roundoff of the camera dot products before dividing.
+        float margin = 0.000002f*(abs(c.x)+abs(c.y)+abs(c.z));
+        if (!(z-margin > near_m)) return false;
+        float2 v = float2(dot(c,float3(sx,sy,sz)),dot(c,float3(ux,uy,uz)))/z;
+        float2 at = size*0.5f+(v+float2(shift_x,shift_y))*focal;
+        float2 pad = (abs(v)+1.f)*(margin/(z-margin))*focal
+                   + 0.000002f*(size+abs(at)+abs(float2(shift_x,shift_y))*focal);
+        lower = min(lower,at-pad);
+        upper = max(upper,at+pad);
+        front = min(front,z-margin);
+    }
+    if (upper.x < 0.f || upper.y < 0.f || lower.x >= size.x || lower.y >= size.y) return false;
+    uint x0 = uint(max(0.f,floor(lower.x)-1.f));
+    uint y0 = uint(max(0.f,floor(lower.y)-1.f));
+    uint x1 = uint(min(size.x-1.f,ceil(upper.x)+1.f));
+    uint y1 = uint(min(size.y-1.f,ceil(upper.y)+1.f));
+    float limit = 1.000003f/front+0.000000001f;
+    uint w = wide;
+    uint h = tall;
+    uint start_at = 0u;
+    for (uint m = 0u; m < 12u; ++m) {
+        start_at += w*h;
+        w = (w+1u)/2u;
+        h = (h+1u)/2u;
+        x0 /= 2u; y0 /= 2u; x1 /= 2u; y1 /= 2u;
+        if (x1-x0 <= 1u && y1-y0 <= 1u) {
+            for (uint y = y0; y <= y1; ++y) {
+                for (uint x = x0; x <= x1; ++x) {
+                    if (!(pyramid[start_at+y*w+x] > limit)) return false;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+void faces_for(float3 eye_pos,uint key,uint dest) {
+    uint first = uint(meshes[key].y);
+    uint count = uint(meshes[key].z);
+    uint a = 0u;
+    uint b = 0u;
+    for (uint n = 0u; n < count; ++n) {
+        uint j = 3u*(first+n);
+        float4 cone = cones[j];
+        if (use_facing != 0u && cone.w > 0.f) {
+            float4 center = cones[j+1u];
+            float2 radius = cones[j+2u].xy;
+            float3 d = eye_pos-center.xyz;
+            float front = dot(d,cone.xyz)*cone.w;
+            float reach = center.w*(length(d)+radius.x)+radius.y;
+            // Keep uncertain pieces. Absolute positions matter when the
+            // subtraction of two nearby coordinates loses precision.
+            float pad = 0.000002f*(dot(abs(eye_pos)+abs(center.xyz),abs(cone.xyz))+reach);
+            if (front < -reach-0.000001f-pad) continue;
+        }
+        if (n < 32u) a |= 1u<<n;
+        else b |= 1u<<(n-32u);
+    }
+    choices[dest] = a;
+    choices[dest+1u] = b;
+}
+void run(uint3 id) {
+    uint i = id.x;
+    if (i >= slot_count) return;
+    uint dst = i*6u;
+    for (uint j = 0u; j < 6u; ++j) choices[dst+j] = 0u;
+    if (candidates[i] == 0u) return;
+    float3 eye = float3(eye_x,eye_y,eye_z);
+    float3 lo = bounds[2u*i].xyz-eye;
+    float3 hi = bounds[2u*i+1u].xyz-eye;
+    float3 f = float3(fx,fy,fz);
+    float3 pad = abs(eye)*0.000002f;
+    if (test_depth != 0u && covered(lo-pad,hi+pad,f)) { choices[dst] = 1u; return; }
+    float4 pose = poses[5u*i];
+    float3 d = eye-pose.xyz;
+    float3 local_eye = float3(dot(d,poses[5u*i+2u].xyz),dot(d,poses[5u*i+3u].xyz),
+                              dot(d,poses[5u*i+4u].xyz))/(pose.w*pose.w);
+    uint key = uint(poses[5u*i+1u].x)*8u;
+    uint count = uint(poses[5u*i+1u].y);
+    uint fade = 0u;
+    float z = dot(float3(fx>=0.f ? lo.x : hi.x,fy>=0.f ? lo.y : hi.y,fz>=0.f ? lo.z : hi.z),f);
+    if (use_detail != 0u && z > near_m) {
+        float gain = focal*length(max(abs(lo),abs(hi)))/z/z;
+        float scale_px = pose.w*gain;
+        uint level = 0u;
+        for (uint l = 1u; l < count; ++l) {
+            if (!(meshes[key+l].x*scale_px <= err_px)) break;
+            level = l;
+        }
+        key += level;
+        if (level > 0u && blend_part > 0.f) {
+            float part = (err_px-meshes[key].x*scale_px)/(err_px*blend_part)*16.f;
+            if (part < 15.f) fade = 1u+uint(max(part,0.f));
+        }
+    }
+    choices[dst] = key+2u;
+    choices[dst+1u] = fade;
+    faces_for(local_eye,key,dst+2u);
+    if (fade != 0u) faces_for(local_eye,key-1u,dst+4u);
+}
+"#}
+}
+
+/// Count, scan and scatter. A worker owns every piece for a disjoint
+/// block of 256 slots. Walk each slot once, independently of how many
+/// unrelated meshes exist. Every counter has a single writer per pass.
+pub fn batch_kernel() -> rakt.shade.Kernel {
+    .{name:"draw_batch",long:true,group:[64,1,1],
+      lists:[.{name:"visits",of:.Uint},.{name:"meshes",of:.Float4},.{name:"choices",of:.Uint},
+             .{name:"bins",of:.Uint,written:true},.{name:"items",of:.Uint,written:true}],
+      numbers:[.{name:"live_count",of:.Uint},.{name:"block_count",of:.Uint},.{name:"piece_count",of:.Uint},
+               .{name:"capacity",of:.Uint},.{name:"scatter",of:.Uint}],
+      body:r#"
+void run(uint3 id) {
+    uint k = id.x;
+    if (k >= block_count) return;
+    if (scatter == 0u) {
+        for (uint g = 0u; g < piece_count; ++g) bins[g*block_count+k] = 0u;
+    }
+    uint a = k*256u;
+    uint b = min(live_count,a+256u);
+    for (uint j = a; j < b; ++j) {
+        uint slot = visits[j];
+        uint base = slot*6u;
+        uint key = choices[base];
+        if (key < 2u) continue;
+        uint fade = choices[base+1u];
+        uint n = fade == 0u ? 1u : 2u;
+        for (uint layer = 0u; layer < n; ++layer) {
+            float4 mesh = meshes[key-2u-layer];
+            uint first = uint(mesh.y);
+            uint show = fade+layer*128u;
+            uint piece = 0u;
+            uint mask = choices[base+2u+2u*layer];
+            for (; piece < uint(mesh.z); ++piece) {
+                if (piece == 32u) mask = choices[base+3u+2u*layer];
+                if ((mask & (1u<<(piece%32u))) == 0u) continue;
+                uint at = (first+piece)*block_count+k;
+                uint next = bins[at];
+                if (scatter != 0u && next < capacity) items[next] = slot|(show<<24u);
+                bins[at] = next+1u;
+            }
+        }
+    }
+}
+"#}
+}
+
+/// One small bounded prefix of at most 60,000 counters, independent of the
+/// number of emitted instances. Empty piece ranges remain in the offsets.
+pub fn range_kernel() -> rakt.shade.Kernel {
+    .{name:"draw_ranges",long:true,group:[1,1,1],
+      lists:[.{name:"bins",of:.Uint,written:true},.{name:"ranges",of:.Uint,written:true},
+             .{name:"catalog",of:.Uint},.{name:"commands",of:.Uint,written:true}],
+      numbers:[.{name:"block_count",of:.Uint},.{name:"piece_count",of:.Uint}],
+      body:r#"
+void run(uint3 id) {
+    if (id.x != 0u) return;
+    uint total = 0u;
+    for (uint i = 0u; i < piece_count; ++i) {
+        ranges[i] = total;
+        for (uint j = 0u; j < block_count; ++j) {
+            uint k = i*block_count+j;
+            uint n = bins[k];
+            bins[k] = total;
+            total += n;
+        }
+        // Four words shared by VkDrawIndirectCommand and Metal's
+        // non-indexed arguments. Empty pieces explicitly get zero work.
+        commands[4u*i] = catalog[4u*i+1u];
+        commands[4u*i+1u] = total-ranges[i];
+        commands[4u*i+2u] = catalog[4u*i];
+        commands[4u*i+3u] = 0u;
+    }
+    ranges[piece_count] = total;
+}
+"#}
+}
+
+
+pub fn device_kernels() -> Vec<rakt.shade.Kernel> {
+    [depth_kernel(),choice_kernel(),batch_kernel(),range_kernel()]
+}

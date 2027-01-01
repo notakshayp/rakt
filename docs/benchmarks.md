@@ -220,6 +220,7 @@ GitHub cancels a macOS job when no runner is free, with the message "The job was
 | [World project](world-project.md) | Launch a packaged 64 km² game, tune four levels at 24 CPU poses over two laps, verify six matched captures and replay the retained setting in a fresh process. Report per-level pixel errors, p50/p95/p99 in ns, peak RSS, host and resolution. Check each hardware target separately. |
 | [World streaming](streaming.md) | Compare two sources and eight detail slots with a 192-cell resident control. Check collision, rendered IDs, failures, cancellation and release. Record proxy draws, peak bytes, cold load and p95/p99 CPU frame time. |
 | [Placed worlds](cell-worlds.md) | Walk and fly 8 km through 1,000,000 placements twice. Check all 4,016 samples against an exhaustive control, interrupted reads, crossings, all layer masks, eviction and restart. Verify all 16 one-reader requests and the camp lamp returning on tick 9 after two failures. In a second 17-request trace require the crossing tree on tick 9 and the predicted page on tick 17. Decode both 1280 × 720 captures and require a visible change outside the labels and maps. Verify the exact owner and reader total using local type sizes. Record reserved bytes, peak reads and CPU p50, p95 and p99 with a simulated reader. |
+| [Device-written draw commands on Vulkan](device-draw.md) | Compare direct and indirect draws on the street and hill, then require 100,000 objects to contribute 16 pixels each for camera, light and reflection. Check the single-command fallback and 36 raw recording, device and blocking times. |
 | [Instance sweep](instances.md) | Sweep 1, 1,000 and 100,000 indexed instances across camera, reflection and light. Verify stable IDs, incremental ranges, overflow, packed uploads and 36 CPU raster frames per size. With `--metal`, audit GPU-selected IDs and compare direct vs indirect images, frame p95 and device times. |
 | Engine and SDK | Blood check and tests in the root and stand-alone consumer workspace, platform build and source policy. Mac also builds Prism and Alpine. |
 | [Spatial mixer](spatial-audio.md) | Compare streamed and offline stereo, measure wall and room arrivals and check event timing, voice priority, underruns and buffer cost. |
@@ -366,6 +367,9 @@ After the [instance sweep](instances.md#view-across-a-streamed-cell), inspect
 Outside the 36 timed frames the CPU must select all 100,000 IDs with the
 far plane at 8 km and none at 100 m. The image uses simplified trees.
 The count measures frustum selection before pixel coverage or occlusion.
+With `--metal`, compare the additional direct and indirect ridge PNGs and
+all 100,000 IDs and tiers. The 35th sorted host time through commit in 36
+indirect views must be below 1 ms. Report the GPU and wait times separately.
 
 ## Alpine Pass
 
