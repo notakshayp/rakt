@@ -1,0 +1,160 @@
+namespace rakt.render
+
+/// One game-owned list. No native objects or choice of platform.
+pub struct Scene {
+    pub graph:rakt.graph.Graph
+    pub layers:Vec<rakt.graph.Layer>
+    pub camera:rakt.spatial.Camera
+    pub curve:Vec<u32>
+    pub passes:Vec<Adjustment>
+}
+
+@derive(Copy,Eq,std.Json)
+pub enum Effect { Curve, Bloom, Sharpen }
+
+@derive(Copy,std.Json)
+pub struct Adjustment { pub effect:Effect, pub strength:u64 }
+
+/// Capabilities of the open executor, not all features of the hardware.
+@derive(Copy,std.Json)
+pub struct Profile {
+    pub raster:rakt.graph.Capabilities
+    pub compute:bool = false
+    pub retain:bool = false
+    pub top_down:bool = false
+}
+
+@derive(Copy)
+pub struct Options {
+    pub fusion:rakt.graph.Need = .Prefer
+    pub compute:rakt.graph.Need = .Prefer
+    pub retain:rakt.graph.Need = .Prefer
+}
+
+/// Byte sizes exclude native resource alignment. Image rows are always a
+/// multiple of 256 bytes. Copy to list 0 and alternate outputs 1 and 2.
+/// The original stays intact even on the third and subsequent dispatches.
+@derive(Copy,std.Json)
+pub struct Layout {
+    pub width:u64, pub height:u64, pub image_bytes:u64, pub mesh_bytes:u64
+    pub pixel_lists:u64, pub draws:u64, pub groups:u64, pub triangles:u64
+    pub dispatches:u64, pub across:u64, pub down:u64, pub readback:u64
+    pub local_depth:bool, pub retain:bool, pub attachment_bytes:u64
+}
+
+@derive(Copy)
+pub struct Draw {
+    pub id:u64, pub layer:u64, pub span:rakt.graph.Span
+    pub begin:bool, pub load:bool, pub end:bool, pub discard_depth:bool
+}
+
+@derive(Copy)
+pub struct Dispatch { pub pass:u64, pub src:u64, pub dst:u64 }
+
+@derive(Copy)
+pub enum Command { Draw { draw:Draw }, Copy, Compute { dispatch:Dispatch } }
+
+/// Construction consumes the scene so indices and upload lengths cannot
+/// diverge from the validated commands between preparation and playback.
+pub struct Plan {
+    priv scene:Scene, priv profile:Profile, priv layout:Layout
+    priv ops:Vec<Command>, priv curve:std.bytes.Bytes, priv lens:std.bytes.Bytes
+    priv params:Vec<std.bytes.Bytes>, priv valid:bool = false, priv recording:bool = false
+    priv first:u64 = 0, priv mix:u64 = 0
+}
+
+pub fn layout(p:Plan) -> Layout { p.layout }
+pub fn profile(p:Plan) -> Profile { p.profile }
+pub fn layers(p:Plan) -> [rakt.graph.Layer] { p.scene.layers.view_of() }
+pub fn setup(p:Plan) -> [Command] { p.ops.view_of() }
+pub fn curve(p:Plan) -> [u8] { p.curve.view_of() }
+pub fn camera(p:Plan) -> [u8] { p.lens.view_of() }
+
+/// The common 80-byte camera. Metal's existing camera type has one
+/// additional 16-byte slot, kept zero here.
+priv fn lens_bytes(l:rakt.spatial.Projection) -> std.bytes.Bytes {
+    let cam = l.camera
+    let lens = rakt.spatial.v(0.0,0.0,90.0*l.width.to_f64()/l.height.to_f64())
+    let data = std.bytes.Bytes.with_capacity(96)
+    for v in [(cam.eye,0.0f64),(l.side,cam.focal_px),(l.up,1.0),
+        (l.forward,std.f64.max(0.001,cam.near_m)),(lens,0.0)] {
+        for n in [v.0.x,v.0.y,v.0.z,v.1] { data.push_u32_le(std.f32.to_bits(n.to_f32())) }
+    }
+    data.resize(96,0)
+    move data
+}
+
+pub fn prepare(move s:Scene,p:Profile,wish:Options) -> Result<Plan,str> {
+    if s.passes.is_empty() || s.passes.len()>8 { return .Err("pass_count") }
+    for a in s.passes { if a.strength>256 { return .Err("pass_strength") } }
+    if s.curve.len()!=256 { return .Err("curve_size") }
+    for x in s.curve { if x>0xffffff { return .Err("curve_channel") } }
+    if wish.compute==.Require && !p.compute { return .Err("compute_required") }
+    if wish.retain==.Require && !p.retain { return .Err("retention_required") }
+    let work = if p.compute && wish.compute!=.Off { s.passes.len() } else { 0 }
+    let raster = rakt.graph.raster_plan(s.graph,s.layers.view_of(),s.camera,p.raster,wish.fusion!=.Off)?
+    let schedule = raster.schedule
+    if wish.fusion==.Require && schedule.groups!=1 { return .Err("fusion_required") }
+    let width = raster.lens.width
+    let height = raster.lens.height
+    let count = schedule.steps.len()
+    let ops = Vec.with_capacity<Command>(count+1+work)
+    let triangles = 0u64
+    for i in 0..count {
+        let step = schedule.steps[i]
+        let span = raster.spans[step.source]
+        triangles += span.count/3
+        ops.push(.Draw {draw:.{id:step.id,layer:step.source,span:span,
+            begin:i==0 || step.group!=schedule.steps[i-1].group,load:step.group!=0,
+            end:i+1==count || step.group!=schedule.steps[i+1].group,discard_depth:step.group+1==schedule.groups}})
+    }
+    ops.push(.Copy)
+    let readback = 0u64
+    let params = Vec.with_capacity<std.bytes.Bytes>(work)
+    for i in 0..work {
+        let dst = 1+i%2
+        ops.push(.Compute {dispatch:.{pass:i,src:readback,dst:dst}})
+        params.push(std.bytes.Bytes.with_capacity(16))
+        readback = dst
+    }
+    let layout = Layout {width:width,height:height,image_bytes:width*height*4,mesh_bytes:raster.bytes,
+        pixel_lists:1+std.num.min(2u64,work),draws:count,groups:schedule.groups,triangles:triangles,
+        dispatches:work,across:(width+15)/16,down:(height+15)/16,readback:readback,
+        local_depth:schedule.resources[1].local,retain:p.retain && wish.retain!=.Off,
+        attachment_bytes:schedule.attachment_bytes}
+    let data = std.bytes.Bytes.with_capacity(1024)
+    for x in s.curve { data.push_u32_le(x) }
+    .Ok(.{scene:move s,profile:p,layout:layout,ops:move ops,params:move params,
+        curve:move data,lens:lens_bytes(raster.lens)})
+}
+
+/// Prepare a submission without allocating. Reuse means the immutable
+/// image from this exact plan. Missing retention falls back to drawing.
+/// Never read an incomplete snapshot or an abandoned submission.
+pub fn begin(mut p:Plan,mix:u64,reuse:bool) -> bool {
+    if p.recording || mix>256 || reuse && p.layout.retain && !p.valid { return false }
+    p.first = if reuse && p.layout.retain { p.layout.draws+1 } else { 0 }
+    p.recording = true
+    p.mix = mix
+    for i in 0..p.params.len() {
+        let a = p.scene.passes[i]
+        let code:u32 = match a.effect { .Curve => 0, .Bloom => 1, .Sharpen => 2 }
+        p.params[i].resize(0,0)
+        p.params[i].push_u32_le(p.layout.width.to_u32())
+        p.params[i].push_u32_le(p.layout.height.to_u32())
+        p.params[i].push_u32_le(code)
+        p.params[i].push_u32_le(strength(a,mix))
+    }
+    true
+}
+
+pub fn commands(p:Plan) -> [Command] { if p.recording { p.ops.view_of()[p.first..] } else { p.ops.view_of()[..0] } }
+pub fn constants(p:Plan,i:u64) -> [u8] {
+    if !p.recording || i>=p.params.len() { return p.lens.view_of()[..0] }
+    p.params[i].view_of()
+}
+
+pub fn abandon(mut p:Plan) {
+    p.valid = false
+    p.recording = false
+}

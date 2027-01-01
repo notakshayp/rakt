@@ -1,0 +1,121 @@
+namespace listcheck
+
+/// Two extents, each split and fused, then a deliberately restricted
+/// execution with CPU effects, no retention and separate draws.
+pub const CASES:u64 = 5
+pub const FRAMES:u64 = 19
+
+@derive(Copy,std.Json)
+pub struct Row {
+    pub id:u64, pub layout:rakt.render.Layout, pub edits:u64 = 0
+    pub pixels:u64 = 0, pub different:u64 = 0, pub changed:u64 = 0, pub control:u64 = 0
+    pub uploads:u64 = 0, pub upload_bytes:u64 = 0, pub edits_allocated:u64 = 0
+    pub draws:u64 = 0, pub copies:u64 = 0, pub dispatches:u64 = 0
+    pub first_ns:u64 = 0, pub redraw_ns:u64 = 0, pub reuse_ns:u64 = 0
+    pub redraw_p95_ns:u64 = 0, pub reuse_p95_ns:u64 = 0
+    pub redraw_gpu_ns:u64 = 0, pub reuse_gpu_ns:u64 = 0
+}
+
+@derive(std.Json)
+pub struct Report {
+    pub ok:bool = false, pub device:str, pub software:bool, pub validation:bool
+    pub profile:rakt.render.Profile
+    pub pipelines:u64 = 0, pub rows:Vec<Row> = []
+}
+
+pub struct Trial {
+    pub row:Row
+    reference:rakt.graph.Frame, expected:Vec<u32>, scratch:Vec<u32>
+    full:Vec<u64>, cached:Vec<u64>, full_gpu:Vec<u64>, cached_gpu:Vec<u64>
+    frame:u64 = 0
+}
+
+pub fn trial(profile:rakt.render.Profile,id:u64) -> Result<(Trial,rakt.render.Plan),str> needs { std.sys.Clock } {
+    if id>=CASES { return .Err("case") }
+    let scale:u64 = if id==2 || id==3 { 4 } else { 1 }
+    let scene = aerostat.dusk(if id<2 { 0 } else if id==4 { 287 } else { 144 },scale) ?? return .Err("scene")
+    let wish = rakt.render.Options {fusion:if id%2==0 { .Off } else { .Require }}
+    let caps = profile
+    if id==4 { caps.compute = false; caps.retain = false; caps.raster.fusion = false; wish = .{} }
+    let plan = rakt.render.prepare(move scene,caps,wish)?
+    let l = rakt.render.layout(plan)
+    if l.groups!=(if id%2==0 { 3 } else { 1 }) || l.dispatches!=(if id==4 { 0 } else { 3 }) ||
+        l.retain!=(id!=4) || l.draws!=3 || l.triangles<10 { return .Err("layout") }
+    let reference = rakt.render.reference(plan)?
+    let n = l.width*l.height
+    .Ok((Trial {row:.{id:id,layout:l},reference:move reference,
+        expected:Vec.filled<u32>(n,0),scratch:Vec.filled<u32>(n,0),
+        full:Vec.with_capacity<u64>(9),cached:Vec.with_capacity<u64>(9),
+        full_gpu:Vec.with_capacity<u64>(9),cached_gpu:Vec.with_capacity<u64>(9)},move plan))
+}
+
+pub fn edits() -> Vec<rakt.render.Edit> {
+    let sequence:Vec<rakt.render.Edit> = [.{mix:0}]
+    for i in 0u64..9 {
+        sequence.push(.{mix:32*i,reuse:i%2==1})
+        sequence.push(.{mix:32*i,reuse:i%2==0})
+    }
+    move sequence
+}
+
+/// Build each reference from the original so a stale or accumulated edit
+/// fails. The device has already stopped the clock at this point.
+pub fn check(mut t:Trial,plan:rakt.render.Plan,actual:[u32],receipt:rakt.render.Receipt) -> bool {
+    let ns = receipt.elapsed_ns
+    let gpu = receipt.device_ns
+    let mix = receipt.edit.mix
+    let counts = receipt.counts
+    if ns==0 || gpu==0 || actual.len()!=t.expected.len() || t.frame>=FRAMES { return false }
+    t.row.draws = counts.draws
+    t.row.copies = counts.copies
+    t.row.dispatches = counts.dispatches
+    t.row.uploads = counts.uploads
+    t.row.upload_bytes = counts.upload_bytes
+    t.row.edits_allocated = counts.edits_allocated
+    if t.frame==0 { t.row.first_ns = ns }
+    else {
+        if receipt.edit.reuse { t.cached.push(ns); t.cached_gpu.push(gpu) }
+        else { t.full.push(ns); t.full_gpu.push(gpu) }
+        t.row.edits += 1
+    }
+    if t.frame==0 || t.frame%2==1 {
+        for i in 0..t.expected.len() { t.expected[i] = t.reference.pixels[i] }
+        if !rakt.render.adjust(plan,mix,mut t.expected,mut t.scratch) { return false }
+    }
+    let wrong = different(t.expected.view_of(),actual)
+    t.row.different += wrong
+    t.row.pixels += t.expected.len()
+    if t.frame+1==FRAMES {
+        t.row.changed = different(t.reference.pixels.view_of(),actual)
+        // Fault injection comes after counting the unmodified comparison.
+        let index = t.expected.len()/2
+        t.expected[index] = t.expected[index]^1
+        t.row.control = different(t.expected.view_of(),actual)
+        for i in 0..actual.len() { t.reference.pixels[i] = actual[i] }
+    }
+    t.frame += 1
+    wrong==0
+}
+
+pub fn record(mut r:Report,move t:Trial) -> bool needs { std.sys.Fs } {
+    if t.frame!=FRAMES || t.row.id!=r.rows.len() || t.full.len()!=9 || t.cached.len()!=9 ||
+        t.full_gpu.len()!=9 || t.cached_gpu.len()!=9 { return false }
+    if !picture("device-${t.row.id}",t.reference) { return false }
+    t.full.sort()
+    t.cached.sort()
+    t.full_gpu.sort()
+    t.cached_gpu.sort()
+    let q = t.row
+    q.redraw_ns = t.full[4]
+    q.reuse_ns = t.cached[4]
+    q.redraw_p95_ns = t.full[8]
+    q.reuse_p95_ns = t.cached[8]
+    q.redraw_gpu_ns = t.full_gpu[4]
+    q.reuse_gpu_ns = t.cached_gpu[4]
+    let l = q.layout
+    let copies:u64 = if l.retain { 10 } else { 19 }
+    r.rows.push(q)
+    q.edits==18 && q.edits_allocated==0 && q.uploads==1 && q.upload_bytes==l.mesh_bytes &&
+        q.copies==copies && q.draws==3*copies && q.dispatches==FRAMES*l.dispatches &&
+        q.pixels==l.width*l.height*FRAMES && q.different==0 && q.control==1 && q.changed>l.width*l.height/2
+}

@@ -1,0 +1,166 @@
+namespace rakt.render
+
+priv fn test_scene() -> Scene {
+    let layers:Vec<rakt.graph.Layer> = []
+    for id in [9u64,7] {
+        let data = std.bytes.Bytes.new()
+        for p in [rakt.spatial.v(-1.0,-1.0,6.0),rakt.spatial.v(1.0,-1.0,6.0),rakt.spatial.v(0.0,1.0,6.0)] {
+            rakt.spatial.append_world(mut data,p,0xaa4411)
+        }
+        layers.push(.{id:id,data:rakt.spatial.indexed(data)})
+    }
+    let table = Vec.with_capacity<u32>(256)
+    for i in 0u32..256 { table.push(0x010101*(255-i)) }
+    .{layers:move layers,camera:.{eye:rakt.spatial.v(0.0,0.0,0.0)},curve:move table,
+      graph:.{resources:[.{id:1,format:.Bgra8,width:320,height:180,exported:true},
+                         .{id:2,format:.Depth32,width:320,height:180,transient:true}],
+          passes:[.{id:9,after:[7],color:.{id:1,begin:.Load},depth:.Some(.{id:2,begin:.Load,end:.Discard})},
+                  .{id:7,color:.{id:1},depth:.Some(.{id:2})}]},
+      passes:[.{effect:.Curve,strength:256},.{effect:.Bloom,strength:160},.{effect:.Sharpen,strength:128}]}
+}
+
+priv fn full_profile() -> Profile {
+    .{raster:.{backend:.Metal,fusion:true,tile:true},compute:true,retain:true,top_down:true}
+}
+
+test "render list compiles upload spans, group actions and ordered ping pong once" {
+    let .Ok(p) = prepare(test_scene(),full_profile(),.{}) else { assert false; return }
+    let l = layout(p)
+    assert l.groups==1 && l.dispatches==3 && l.draws==2 && l.local_depth && l.triangles==2
+    assert l.across==20 && l.down==12 && l.pixel_lists==3 && l.readback==1 && l.retain
+    assert commands(p).is_empty() && constants(p,0).is_empty()
+    assert !begin(mut p,200,true) && !begin(mut p,257,false)
+    assert begin(mut p,128,false) && !begin(mut p,0,false)
+    let ops = commands(p)
+    assert ops.len()==6 && ops[2] is .Copy
+    let .Draw {draw:a} = ops[0] else { assert false; return }
+    let .Draw {draw:b} = ops[1] else { assert false; return }
+    assert a.id==7 && a.layer==1 && a.begin && !a.load && !a.end && a.discard_depth
+    assert b.id==9 && b.layer==0 && !b.begin && b.end && b.discard_depth
+    assert a.span.vertices%16==0 && a.span.indices+a.span.count*4==l.mesh_bytes
+    for i in 0u64..3 {
+        let .Compute {dispatch:d} = ops[3+i] else { assert false; return }
+        assert d.src==[0u64,1,2][i] && d.dst==[1u64,2,1][i] && d.pass==i
+        assert std.bytes.load_u32_le(constants(p,i),8)==i.to_u32()
+        assert std.bytes.load_u32_le(constants(p,i),12)==[128u32,80,64][i]
+    }
+    assert curve(p).len()==1024 && camera(p).len()==96 && constants(p,u64.MAX).is_empty()
+    abandon(mut p)
+    assert !begin(mut p,0,true)
+}
+
+test "render list loses its retained picture after a missing or corrupt reply" {
+    let .Ok(p) = prepare(test_scene(),full_profile(),.{}) else { assert false; return }
+    let rgb = Vec.filled<u32>(57600,0)
+    let scratch:Vec<u32> = []
+    let bytes = Vec.filled<u8>(57600*4,255)
+    bytes[0] = 0
+    assert begin(mut p,0,false) && finish(mut p,bytes.view_of(),mut rgb,mut scratch)
+    assert rgb[179*320]==0xffff00 && rgb[0]==0xffffff
+    let n = std.perf.heap_allocs()
+    for i in 0u64..8 {
+        assert begin(mut p,i,true) && commands(p).len()==3
+        assert finish(mut p,bytes.view_of(),mut rgb,mut scratch)
+    }
+    assert n==std.perf.heap_allocs()
+    assert begin(mut p,128,true)
+    bytes[3] = 0
+    assert !finish(mut p,bytes.view_of(),mut rgb,mut scratch)
+    assert !begin(mut p,0,true) && begin(mut p,0,false)
+    assert !finish(mut p,bytes.view_of()[..256],mut rgb,mut scratch)
+    assert !begin(mut p,0,true)
+}
+
+test "render list feature selection uses reported capabilities and refuses missing requirements" {
+    for name in [rakt.graph.Backend.Cpu,.Vulkan,.D3D12,.Metal] {
+        let caps = Profile {raster:.{backend:name}}
+        assert prepare(test_scene(),caps,.{fusion:.Require}) is .Err("fusion_required")
+        assert prepare(test_scene(),caps,.{compute:.Require}) is .Err("compute_required")
+        assert prepare(test_scene(),caps,.{retain:.Require}) is .Err("retention_required")
+        let .Ok(p) = prepare(test_scene(),caps,.{}) else { assert false; return }
+        let l = layout(p)
+        assert l.groups==2 && !l.local_depth && !l.retain && l.dispatches==0 && l.pixel_lists==1
+        assert begin(mut p,7,true) && commands(p).len()==3
+        let .Draw {draw:b} = commands(p)[1] else { assert false; return }
+        assert b.begin && b.load && b.end && b.discard_depth
+    }
+}
+
+test "render list CPU fallback evaluates curves, glow and sharpening with clamped borders" {
+    let s = test_scene()
+    let bytes = Vec.filled<u8>(57600*4,255)
+    bytes[4] = 0
+    bytes[5] = 0
+    bytes[6] = 0
+    let .Ok(p) = prepare(move s,.{raster:.{backend:.Cpu}},.{}) else { assert false; return }
+    let rgb = Vec.filled<u32>(57600,0)
+    let scratch = Vec.filled<u32>(57600,0)
+    assert begin(mut p,0,false) && finish(mut p,bytes.view_of(),mut rgb,mut scratch)
+    assert rgb[0]==0xffffff && rgb[1]==0
+    assert begin(mut p,256,false) && finish(mut p,bytes.view_of(),mut rgb,mut scratch)
+    assert rgb[0]==0 && rgb[1]==0xffffff && rgb[2]==0 && rgb[57599]==0
+    assert !adjust(p,u64.MAX,mut rgb,mut scratch)
+    let one = test_scene()
+    one.passes = [.{effect:.Bloom,strength:256}]
+    let .Ok(q) = prepare(move one,full_profile(),.{}) else { assert false; return }
+    rgb = Vec.filled<u32>(57600,0xc8a080)
+    assert adjust(q,256,mut rgb,mut scratch)
+    assert rgb[0]==0xffb080 && rgb[57599]==rgb[0]
+}
+
+test "render list denies malformed geometry, constants, resources and pass arrays before upload" {
+    let s = test_scene()
+    s.passes[0].strength = u64.MAX
+    assert prepare(s.clone(),full_profile(),.{}) is .Err("pass_strength")
+    s.passes = []
+    assert prepare(s.clone(),full_profile(),.{}) is .Err("pass_count")
+    s.passes = Vec.filled<Adjustment>(9,.{effect:.Curve,strength:10})
+    assert prepare(s.clone(),full_profile(),.{}) is .Err("pass_count")
+    s.passes = [.{effect:.Curve,strength:0}]
+    s.curve[255] = 0x1000000
+    assert prepare(s.clone(),full_profile(),.{}) is .Err("curve_channel")
+    s.curve = []
+    assert prepare(move s,full_profile(),.{}) is .Err("curve_size")
+    let b = test_scene()
+    b.layers[0].data.indices.set(0,250)
+    assert prepare(move b,full_profile(),.{}) is .Err("layer_mesh")
+    let c = test_scene()
+    c.camera.focal_px = std.f64.NAN
+    assert prepare(move c,full_profile(),.{}) is .Err("raster_camera")
+}
+
+test "render list builds all shader stages for each target together" {
+    let .Ok(files) = sources() else { assert false; return }
+    assert files.len()==8
+    let k = kernel()
+    assert rakt.shade.problem(k) is .None
+    for i in 5u64..8 { assert files[i].1.contains(k.body) }
+}
+
+test "render list CPU visitor sees edits without compounding a previous result" {
+    provide { std.sys.Clock.Live } {
+        let .Ok(plan) = prepare(test_scene(),.{raster:.{backend:.Cpu,fusion:true},retain:true},.{}) else { assert false; return }
+        let seen:Vec<u32> = []
+        let result = play_cpu(move plan,[.{mix:0},.{mix:256,reuse:true},.{mix:0,reuse:true}],
+            { p,pixels,r =>
+                seen.push(pixels[0])
+                layout(p).groups==1 && pixels.len()==57600 && r.counts.draws==2 && r.counts.copies==1
+            })
+        assert result is .Ok(true)
+        assert seen.len()==3 && seen[0]==0 && seen[1]==0xffffff && seen[2]==0
+    }
+}
+
+test "render list starts without a stale image and rejects an invalid last edit before drawing" {
+    provide { std.sys.Clock.Live } {
+        let profile = Profile {raster:.{backend:.Cpu,fusion:true},retain:true}
+        let .Ok(p) = prepare(test_scene(),profile,.{}) else { assert false; return }
+        assert !valid_edits(p,[]) && !valid_edits(p,[.{mix:256,reuse:true}])
+        let count = 0u64
+        let bad = play_cpu(move p,[.{mix:0},.{mix:257}],{ _,_,_ => count += 1; true })
+        assert bad is .Err("edit_sequence") && count==0
+        let .Ok(q) = prepare(test_scene(),profile,.{}) else { assert false; return }
+        let good = play_cpu(move q,[.{mix:1},.{mix:2}],{ _,_,_ => count += 1; false })
+        assert good is .Err("visitor") && count==1
+    }
+}
