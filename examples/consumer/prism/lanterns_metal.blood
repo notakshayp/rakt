@@ -1,0 +1,148 @@
+namespace prism
+
+@derive(std.Json)
+priv struct LanternMetalRow {
+    lamps:u64, frames:u64 = 0, pixels:u64 = 0, interior:u64 = 0, wrong:u64 = 0, wrong_interior:u64 = 0
+    gpu_us:Vec<u64> = [], texture_bytes:u64 = 0, peak_table:u64 = 0, uploaded:u64 = 0, drawn:u64 = 0
+    geometry:u64 = 0, targets:u64 = 0, clean_writes:u64 = 0
+}
+
+priv fn lantern_mesh(m:Market,points:[rakt.spatial.Point]) -> rakt.spatial.Indexed {
+    let data = std.bytes.Bytes.with_capacity(points.len()*16)
+    for i in 0..points.len()/3 {
+        let ink = if i < m.inks.len() { m.inks[i] } else { rakt.spatial.v(0.55,0.20,0.16) }
+        let color = 0x01000000u32|lantern_word(ink)
+        for j in 0u64..3 { rakt.spatial.append_world(mut data,points[i*3+j],color) }
+    }
+    rakt.spatial.indexed(data)
+}
+
+priv fn lantern_compare(mut row:LanternMetalRow,f:rakt.spatial.View,png:[u8]) -> bool {
+    let screen = rakt.assets.png_pixels(png,f.width) ?? return false
+    if screen.width != f.width || screen.height != f.height { return false }
+    for i in 0..f.objects.len() {
+        let x = i%f.width
+        let y = i/f.width
+        let base = ((f.height-1-y)*f.width+x)*4
+        let inside = f.objects[i] != 0 && x > 0 && y > 0 && x+1 < f.width && y+1 < f.height &&
+            f.objects[i] == f.objects[i-1] && f.objects[i] == f.objects[i+1] &&
+            f.objects[i] == f.objects[i-f.width] && f.objects[i] == f.objects[i+f.width]
+        row.pixels += 1
+        if inside { row.interior += 1 }
+        for c in 0u64..3 {
+            let ref = ((f.canvas.rgb[i]>>((2-c)*8).to_u32())&255).to_f64()
+            if std.f64.abs(screen.rgba[base+c].to_f64()-ref) > 2.0 {
+                row.wrong += 1
+                if inside { row.wrong_interior += 1 }
+                break
+            }
+        }
+    }
+    true
+}
+
+priv fn lantern_live(mut g:rakt.mac.Renderer,m:Market,n:u64,dir:str)
+        -> Result<LanternMetalRow,str> needs { rakt.mac.Cocoa,std.sys.Clock,std.sys.Fs } {
+    let row = LanternMetalRow {lamps:n}
+    let lights = rakt.lamps.scene_lights()
+    let air = lantern_air(17.6) ?? return .Err("air")
+    let local = lantern_lamps(n)
+    let prior = 0u64
+    let key:Option<rakt.spatial.ChunkHandle> = .None
+    for t in LANTERN_POSES {
+        let pool = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(pool)
+        let f = lantern_view(t,1)
+        let view = rakt.spatial.view_projection(f)
+        let posed = lantern_cart(m,t)
+        let mesh = market_all(posed,t)
+        let .Ok(h) = rakt.mac.upload_chunk(mut g,lantern_mesh(posed,mesh.view_of()),key) else { return .Err("mesh") }
+        key = .Some(h)
+        let stats = lantern_prepare(mut lights,view,air,local.view_of(),mesh.view_of(),t,prior) ?? return .Err("prepare")
+        prior = t
+        let .Ok(upload) = rakt.mac.use_scene_lights(mut g,lights) else { return .Err("bind") }
+        if upload.table_bytes != stats.packet_bytes || upload.written_tiles > LANTERN_TILES { return .Err("upload_budget") }
+        row.uploaded += upload.copied_bytes
+        row.peak_table = std.num.max(row.peak_table,upload.table_bytes)
+        row.texture_bytes = std.num.max(row.texture_bytes,upload.texture_bytes)
+        row.drawn += stats.work.drawn
+        let v = rakt.spatial.SceneViews {camera:view,light:rakt.spatial.projection(f.camera,64,64),water_y:-1.0}
+        let seconds = t.to_f64()/60.0
+        let .Ok(frame) = rakt.mac.capture_scene(mut g,v,seconds) else { return .Err("capture") }
+        if frame.report.draws[0] != 0 || frame.report.draws[2] != 1 || frame.report.draws[3] != 1 ||
+           frame.report.lighting.table_bytes != upload.table_bytes { return .Err("draws") }
+        let spots = market_spots(posed,t,mut f)
+        let reference = LanternRow {lamps:n}
+        if !lantern_render(mut f,spots.view_of(),lights,air,mut reference) ||
+           !lantern_compare(mut row,f,frame.png.view_of()) { return .Err("reference") }
+        if t == 60 {
+            let cpu = rakt.spatial.png(f)
+            std.sys.Fs.write_atomic("$dir/cpu-$n.png",cpu.view_of()) ?? return .Err("cpu_file")
+            std.sys.Fs.write_atomic("$dir/metal-$n.png",frame.png.view_of()) ?? return .Err("metal_file")
+            let other = v
+            other.camera.shift_x = 0.1
+            if !(rakt.mac.capture_scene(mut g,other,seconds) is .Err("light_view")) { return .Err("old_lens") }
+            let .Ok(same) = rakt.mac.use_scene_lights(mut g,lights) else { return .Err("rebind") }
+            row.clean_writes += same.written_tiles
+        }
+        let .Ok(live) = rakt.mac.present_scene(mut g,v,seconds) else { return .Err("window") }
+        if !live.report.presented || live.report.draws[0] != 0 { return .Err("legacy_shadow") }
+        row.gpu_us.push(live.report.gpu_us ?? return .Err("gpu_time"))
+        row.frames += 1
+        row.geometry = std.num.max(row.geometry,live.report.geometry.resident_bytes)
+        row.targets = std.num.max(row.targets,live.report.target_bytes)
+    }
+    let handle = key ?? return .Err("empty")
+    if !rakt.mac.remove_chunk(mut g,handle) { return .Err("release_mesh") }
+    rakt.mac.clear_scene_lights(mut g)
+    .Ok(move row)
+}
+
+priv fn lantern_probe(shader:str,dir:str) -> str needs { rakt.mac.Cocoa,std.sys.Clock,std.sys.Fs } {
+    let g = rakt.mac.Renderer {profile:true}
+    defer rakt.mac.shutdown(mut g)
+    let error = rakt.mac.open_lit_scene(mut g,shader)
+    if !error.is_empty() { return error }
+    let mask = rakt.spatial.cutout_mips(16,128,opacity_atlas()) ?? return "mask"
+    let .Ok(map) = lake_map(24) else { return "map" }
+    if !rakt.mac.upload_atlas(mut g,map,0).is_empty() || !rakt.mac.upload_opacity(mut g,mask).is_empty() { return "texture" }
+    if !rakt.mac.scene_window(mut g,"Lantern Market").is_empty() { return "scene_window" }
+    let m = lantern_market()
+    let rows:Vec<LanternMetalRow> = []
+    let ok = true
+    for n in LANTERN_COUNTS {
+        let result = lantern_live(mut g,m,n,dir)
+        if result is .Err(why) { return why.clone() }
+        let .Ok(row) = result else { return "walk" }
+        if row.interior < 100000 || row.wrong*100 > row.pixels || row.wrong_interior*1000 > row.interior ||
+           row.clean_writes != 0 || row.gpu_us.len() != row.frames || row.texture_bytes == 0 { ok = false }
+        rows.push(move row)
+    }
+    "{\"ok\":$ok,\"rows\":${std.json.encode(rows)}}"
+}
+
+/// Exercise the exact scene upload and PNG comparison without a window.
+/// A deliberate changed interior pixel must survive the PNG round trip.
+test "Lantern Market indexes solid vertices and compares the same scan lines as Metal" {
+    let m = lantern_cart(lantern_market(),60)
+    let mesh = market_all(m,60)
+    let indexed = lantern_mesh(m,mesh.view_of())
+    let (_,slots) = rakt.spatial.scene_chunk_layout(indexed) ?? { assert false; return }
+    assert slots.cutouts == .Some(0) && slots.materials == .Some(0)
+    let f = lantern_view(60,1)
+    let _ = market_spots(m,60,mut f)
+    let pick = 0u64
+    for i in 0..f.objects.len() {
+        f.canvas.rgb[i] = if i/f.width < f.height/2 { 0x00e03010 } else { 0x000c4084 }
+        let x = i%f.width
+        if i > f.width && i+f.width < f.objects.len() && x > 0 && x+1 < f.width && f.objects[i] != 0 &&
+           f.objects[i-1] == f.objects[i] && f.objects[i+1] == f.objects[i] &&
+           f.objects[i-f.width] == f.objects[i] && f.objects[i+f.width] == f.objects[i] { pick = i }
+    }
+    let png = rakt.spatial.png(f)
+    let row = LanternMetalRow {lamps:32}
+    assert pick != 0 && lantern_compare(mut row,f,png.view_of())
+    assert row.pixels == 57600 && row.interior > 10000 && row.wrong == 0
+    f.canvas.rgb[pick] = 0
+    assert lantern_compare(mut row,f,png.view_of()) && row.wrong == 1 && row.wrong_interior == 1
+}

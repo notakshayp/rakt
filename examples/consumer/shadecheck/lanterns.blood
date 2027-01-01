@@ -1,0 +1,86 @@
+namespace shadecheck
+
+@derive(std.Json)
+priv struct LanternCheck {
+    lamps:u64, tick:u64, surfaces:u64, pixels_changed:u64 = 0, over_one:u64 = 0, worst:u64 = 0
+    first_ns:u64 = 0, warm_ns:Vec<u64> = [], median_ns:u64 = 0, p95_ns:u64 = 0
+    binding_bytes:u64 = 0, packet_digest:str
+}
+
+priv fn lantern_buffers(d:vulkan.Device,move lists:Vec<vulkan.Buffer>) needs { vulkan.Vk,vulkan.Heap } {
+    for b in move lists { vulkan.drop_buffer(d,move b) }
+}
+
+priv fn lantern_shot(mut d:vulkan.Device,mut p:vulkan.Pen,n:u64,t:u64)
+        -> Result<LanternCheck,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs } {
+    let batch = prism.lantern_batch(n,t) ?? return .Err(.{call:"lantern_game",code:-1})
+    let count = batch.expected.len()
+    let data = rakt.lamps.scene_bytes(batch.lights)
+    let lists:Vec<vulkan.Buffer> = []
+    let at:Vec<u64> = []
+    let row = LanternCheck {lamps:n,tick:t,surfaces:count,packet_digest:std.enc.hex_32(std.hash.blake3(data))}
+    for i in 0u64..6 {
+        let fresh = match i {
+            0 => vulkan.buffer(mut d,mut p,data.len()),
+            1 => floats(mut d,mut p,rakt.lamps.scene_depth(batch.lights)),
+            2 => room(mut d,mut p,batch.positions.view_of()),
+            3 => room(mut d,mut p,batch.normals.view_of()),
+            4 => room(mut d,mut p,batch.inks.view_of()),
+            _ => vulkan.buffer(mut d,mut p,count*16)
+        }
+        let b = match fresh {
+            .Ok(value) => value,
+            .Err(e) => { lantern_buffers(d,move lists); return .Err(move e) }
+        }
+        at.push(b.address)
+        row.binding_bytes += b.size
+        lists.push(move b)
+    }
+    defer lantern_buffers(d,move lists)
+    for i in 0..data.len()/4 {
+        if !vulkan.put32(lists[0],i,std.bytes.load_u32_le(data,i*4)) { return .Err(.{call:"lantern_upload",code:-1}) }
+    }
+    // Timestamps bracket only the dispatch and its barriers. Keep the
+    // first result separate, even if the driver already has a disk cache.
+    for pass in 0u64..6 {
+        let ns = match once(mut d,mut p,rakt.kernels.scene_irradiance(),at.view_of(),[count.to_f64()],count) {
+            .Ok(ns) => ns, .Err(e) => { return .Err(move e) }
+        }
+        if pass == 0 { row.first_ns = ns } else { row.warm_ns.push(ns) }
+    }
+    let ordered = row.warm_ns.clone()
+    ordered.sort()
+    row.median_ns = ordered[2]
+    row.p95_ns = ordered[4]
+    for i in 0..count {
+        let gap = 0u64
+        for j in 0u64..3 {
+            let channel = vulkan.getf(lists[5],i*4+j)
+            if !(channel >= 0.0 && channel <= 1.0) { return .Err(.{call:"lantern_nonfinite",code:-1}) }
+            let expected = ((batch.expected[i]>>((2-j)*8).to_u32())&255).to_f64()
+            gap = std.num.max(gap,std.f64.abs(std.f64.round(channel*255.0)-expected).to_u64())
+        }
+        if gap > 0 { row.pixels_changed += 1 }
+        if gap > 1 { row.over_one += 1 }
+        row.worst = std.num.max(row.worst,gap)
+    }
+    .Ok(move row)
+}
+
+priv fn lantern_check(mut p:vulkan.Pen) -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let d = match vulkan.open(mut p,"",true,[]) { .Ok(q) => q, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 } }
+    defer vulkan.shut(move d)
+    let rows:Vec<LanternCheck> = []
+    let ok = true
+    for (n,t) in [(1u64,60u64),(32,60),(256,60),(256,120)] {
+        match lantern_shot(mut d,mut p,n,t) {
+            .Ok(row) => {
+                if row.over_one != 0 || row.surfaces < 20000 || row.first_ns == 0 || row.median_ns == 0 { ok = false }
+                rows.push(move row)
+            }
+            .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 }
+        }
+    }
+    std.sys.Stdio.write_out("{\"ok\":$ok,\"device\":${std.json.encode(d.name)},\"software\":${d.kind == 4},\"rows\":${std.json.encode(rows)}}\n") ?? return 3
+    if ok { 0 } else { 1 }
+}
