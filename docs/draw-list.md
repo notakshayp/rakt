@@ -39,7 +39,9 @@ let extra = rakt.drawlist.finish_shared(w,mut work,depth.view_of())
 rakt.drawlist.remember_shared(w,mut work,depth.view_of(),mut past)
 ```
 
-When no full depth test is due, workers can select and group in a single walk through the cells. A wholly visible cell needs no individual plane tests. Only a conservative bound on projected error can select the coarsest mesh for an entire cell. A six-plane shortcut requires six verified, exactly aligned cones in model space. Other geometry keeps the general facing test. The grouping path needs at least 2,048 live things and 32 cells, at most 256 total pieces, and at most 64 pieces per level. Smaller or more varied scenes use the general path. Both orders are stable by model, level, piece and input range.
+When no full depth test is due, workers can select and group in a single walk through the cells. A wholly visible cell needs no individual plane tests. Only a conservative bound on projected error can select the coarsest mesh for an entire cell. A six-plane shortcut requires six verified, exactly aligned cones in model space. Other geometry keeps the general facing test. The grouping path needs at least 2,048 live things and 32 cells, at most 256 total pieces, and at most 64 pieces per level. A bin fixes the model, level and piece. Workers write only the 24-bit slot and 8-bit fade to its temporary storage. A world with more than 16,777,216 slots, including holes, takes the general path so no slot is truncated.
+
+A short pass counts each bin in input order and assigns its output range. Workers expand disjoint blocks of 8,192 items in parallel, even when a block cuts through a bin. Small outputs need no second worker dispatch. Both paths return the same full `Item` and `Group` records in model, level, piece and input order. Only buffer capacity is reused. When no survey or hidden test is due, the next history comes directly from the per-slot decisions.
 
 `reasons` holds one entry for each thing: `Outside`, `Hidden`, `Seen` or `New`. `Steps` turns each saving on or off.
 
