@@ -1,0 +1,302 @@
+namespace rakt.calibration
+
+/// A machine ID is a public inventory label, never a hostname or serial.
+/// Change protocol when changing the scene, timing boundaries or build flags.
+@derive(std.Json)
+pub struct Station {
+    pub id:str, pub system:str, pub processor:str, pub compiler:str, pub protocol:str, pub graphics:bool
+}
+
+/// Measurements of one setting. The off position has no work or samples.
+/// Bytes include retained working storage and the largest transient charge.
+@derive(std.Json)
+pub struct Line {
+    pub name:str, pub amount:f64, pub work:u64, pub bytes:u64
+    pub cpu_ns:Vec<u64>, pub gpu_ns:Vec<u64>
+}
+
+@derive(std.Json)
+pub struct Capture {
+    pub station:Station, pub revision:str, pub parent:str, pub game:str
+    pub plant:bool, pub lines:Vec<Line>
+    /// A retry may replace only a complete, inconclusive series. Keep the
+    /// earlier raw readings so the reason for the repeat is auditable.
+    pub retries:Vec<Line> = []
+}
+
+@derive(Copy,std.Json)
+pub struct Spread {
+    pub q1:u64 = 0, pub median:u64 = 0, pub q3:u64 = 0, pub mad:u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct Timing { pub cpu:Spread, pub gpu:Spread, pub noisy:bool }
+
+/// Use a fixed ladder so that an early, favourable frame cannot end a run.
+pub fn spread(samples:[u64]) -> Option<Spread> {
+    let n = samples.len()
+    if n != 9 && n != 17 && n != 25 && n != 49 && n != 97 { return .None }
+    let sorted = samples.to_vec()
+    for t in sorted { if t == 0 || t > 1000000000 { return .None } }
+    sorted.sort()
+    let mid = sorted[n/2]
+    let deviations:Vec<u64> = []
+    for t in sorted { deviations.push(if t >= mid { t-mid } else { mid-t }) }
+    deviations.sort()
+    .Some(.{q1:sorted[n/4],median:mid,q3:sorted[n*3/4],mad:deviations[n/2]})
+}
+
+pub fn stable(samples:[u64]) -> bool {
+    let s = spread(samples) ?? return false
+    s.mad*10 <= s.median
+}
+
+priv fn timings(line:Line,gpu:bool) -> Option<Timing> {
+    if line.bytes > (1<<40) { return .None }
+    if line.work == 0 {
+        if line.amount != 0.0 || line.bytes != 0 || !line.cpu_ns.is_empty() || !line.gpu_ns.is_empty() { return .None }
+        return .Some(.{cpu:.{},gpu:.{},noisy:false})
+    }
+    if line.work > (1<<40) || line.amount <= 0.0 || line.bytes == 0 { return .None }
+    let c = spread(line.cpu_ns.view_of()) ?? return .None
+    let g = Spread {}
+    if gpu {
+        if line.gpu_ns.len() != line.cpu_ns.len() { return .None }
+        g = spread(line.gpu_ns.view_of()) ?? return .None
+    } else if !line.gpu_ns.is_empty() { return .None }
+    let noisy = c.mad*10 > c.median || g.mad*10 > g.median
+    if noisy && line.cpu_ns.len() < 97 { return .None }
+    .Some(.{cpu:c,gpu:g,noisy:noisy})
+}
+
+pub fn inventory(id:str) -> bool {
+    if id.is_empty() || id.len() > 48 { return false }
+    for c in id.chars() {
+        let v:u32 = c
+        if !(v >= 97 && v <= 122) && !(v >= 48 && v <= 57) && v != 45 && v != 95 { return false }
+    }
+    true
+}
+
+priv fn label(s:str) -> bool {
+    if s.trim().is_empty() || s.len() > 192 { return false }
+    for c in s.chars() { let v:u32 = c; if v < 32 || v == 127 { return false } }
+    true
+}
+
+priv fn hex(s:str,n:u64) -> bool {
+    if s.len() != n { return false }
+    for c in s.chars() {
+        let v:u32 = c
+        if !(v >= 97 && v <= 102) && !(v >= 48 && v <= 57) { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+pub struct Prices { pub features:Vec<rakt.afford.Feature>, pub timings:Vec<Timing>, pub noisy:u64 = 0 }
+
+/// Take only names, amounts and worth from the game. Use the upper quartile,
+/// rounded up to microseconds. Carry the largest preceding cost forward so
+/// a noisy faster setting cannot turn a higher quality step into a saving.
+pub fn price(run:Capture,layout:[rakt.afford.Feature]) -> Option<Prices> {
+    let s = run.station
+    if !inventory(s.id) || !label(s.system) || !label(s.processor) || !label(s.compiler) || !label(s.protocol) ||
+       !hex(run.revision,40) || (!run.parent.is_empty() && (!hex(run.parent,40) || run.revision == run.parent)) || !hex(run.game,64) ||
+       layout.is_empty() || layout.len() > 64 || run.lines.len() > 1024 { return .None }
+    let out = Prices {features:[],timings:[]}
+    for f in layout {
+        if !label(f.name) || f.steps.is_empty() || f.steps.len() > 16 { return .None }
+        for earlier in out.features { if earlier.name == f.name { return .None } }
+        let steps:Vec<rakt.afford.Step> = []
+        let cost = rakt.afford.Cost {}
+        let last = -1.0
+        let worth = -1.0
+        for step in f.steps {
+            if !std.f64.is_finite(step.amount) || step.amount < 0.0 || step.amount <= last ||
+               !std.f64.is_finite(step.worth) || step.worth < 0.0 || step.worth > 1000000.0 || step.worth <= worth { return .None }
+            let i = out.timings.len()
+            if i >= run.lines.len() { return .None }
+            let line = run.lines[i]
+            if line.name != f.name || line.amount != step.amount { return .None }
+            let t = timings(line,s.graphics) ?? return .None
+            if t.noisy { out.noisy += 1 }
+            out.timings.push(t)
+            cost.cpu_us = std.num.max<u64>(cost.cpu_us,(t.cpu.q3+999)/1000)
+            cost.gpu_us = std.num.max<u64>(cost.gpu_us,(t.gpu.q3+999)/1000)
+            cost.bytes = std.num.max<u64>(cost.bytes,line.bytes)
+            steps.push(.{amount:line.amount,worth:step.worth,cpu_us:cost.cpu_us,gpu_us:cost.gpu_us,bytes:cost.bytes})
+            last = step.amount
+            worth = step.worth
+        }
+        out.features.push(.{name:f.name.clone(),steps:move steps})
+    }
+    if out.timings.len() != run.lines.len() || run.retries.len() > 2*run.lines.len() { return .None }
+    let repeats = Vec.filled<u64>(run.lines.len(),0)
+    for previous in run.retries {
+        let t = timings(previous,s.graphics) ?? return .None
+        if !t.noisy { return .None }
+        let found = false
+        for i in 0..run.lines.len() {
+            let final = run.lines[i]
+            if previous.name != final.name || previous.amount != final.amount { continue }
+            if previous.work != final.work || repeats[i] == 2 { return .None }
+            repeats[i] += 1
+            found = true
+            break
+        }
+        if !found { return .None }
+    }
+    .Some(move out)
+}
+
+@derive(std.Json)
+pub struct Selection { pub amounts:Vec<f64>, pub total:rakt.afford.Cost }
+
+pub fn choose(prices:Prices,limit:rakt.afford.Class) -> Option<Selection> {
+    let features:Vec<rakt.afford.Feature> = []
+    for f in prices.features { features.push(.{name:f.name.clone(),steps:f.steps.clone()}) }
+    let .Ok(p) = rakt.afford.plan(move features,.{name:limit.name.clone(),hz:limit.hz,cpu_us:limit.cpu_us,gpu_us:limit.gpu_us,bytes:limit.bytes}) else { return .None }
+    let amounts:Vec<f64> = []
+    for f in prices.features { amounts.push(rakt.afford.amount(p,f.name) ?? return .None) }
+    .Some(.{amounts:move amounts,total:rakt.afford.cost(p)})
+}
+
+@derive(std.Json)
+pub struct Change {
+    pub name:str, pub amount:f64, pub metric:str, pub before:u64, pub after:u64
+}
+
+@derive(std.Json)
+pub struct Verdict {
+    pub revision:str, pub contiguous:bool, pub noisy:u64, pub plant:bool
+    pub fixed:rakt.afford.Cost, pub over:bool, pub changes:Vec<Change>
+}
+
+@derive(std.Json)
+pub struct History {
+    pub machine:str, pub baseline:str, pub selection:Selection
+    pub first:str = "", pub exact:bool = false, pub runs:Vec<Verdict> = []
+}
+
+pub fn slower(a:Spread,b:Spread) -> bool {
+    if a.median == 0 || b.median == 0 || a.median > 1000000000 || b.median > 1000000000 { return false }
+    b.median >= a.median+2000 && b.median*100 >= a.median*115 && b.q1 > a.q3
+}
+
+priv fn grew(before:u64,after:u64) -> bool { after*100 > before*115 && after > before+4096 }
+
+priv fn same(a:Station,b:Station) -> bool {
+    a.id == b.id && a.system == b.system && a.processor == b.processor && a.compiler == b.compiler &&
+        a.protocol == b.protocol && a.graphics == b.graphics
+}
+
+priv fn compare(base:Capture,a:Prices,next:Capture,b:Prices,picked:Selection,limit:rakt.afford.Class,contiguous:bool) -> Option<Verdict> {
+    let out = Verdict {revision:next.revision.clone(),contiguous:contiguous,noisy:b.noisy,plant:next.plant,fixed:.{},over:false,changes:[]}
+    let i = 0u64
+    for j in 0..b.features.len() {
+        for step in b.features[j].steps {
+            let before = base.lines[i]
+            let after = next.lines[i]
+            if before.work != after.work { return .None }
+            let x = a.timings[i]
+            let y = b.timings[i]
+            if !y.noisy && slower(x.cpu,y.cpu) {
+                out.changes.push(.{name:after.name.clone(),amount:after.amount,metric:"cpu_ns",before:x.cpu.median,after:y.cpu.median})
+            }
+            if !y.noisy && slower(x.gpu,y.gpu) {
+                out.changes.push(.{name:after.name.clone(),amount:after.amount,metric:"gpu_ns",before:x.gpu.median,after:y.gpu.median})
+            }
+            if grew(before.bytes,after.bytes) {
+                out.changes.push(.{name:after.name.clone(),amount:after.amount,metric:"bytes",before:before.bytes,after:after.bytes})
+            }
+            // Never let an automatic step down mask a broken budget.
+            if step.amount == picked.amounts[j] {
+                out.fixed.cpu_us += step.cpu_us
+                out.fixed.gpu_us += step.gpu_us
+                out.fixed.bytes += step.bytes
+            }
+            i += 1
+        }
+    }
+    out.over = out.fixed.cpu_us > limit.cpu_us || out.fixed.gpu_us > limit.gpu_us || out.fixed.bytes > limit.bytes
+    .Some(move out)
+}
+
+/// Count a decoded measurement once across the entire sample. Keep just
+/// its digest here. A fresh run of the same revision can have the same
+/// medians and still carry a different set of clock readings.
+priv fn independent(mut seen:Set<str>,c:Capture) -> bool {
+    seen.insert(std.enc.hex_32(std.hash.blake3(std.json.encode(c))))
+}
+
+/// Supply ordered captures, oldest first for each station. A gap in first
+/// parents, missing parent, repeat or unresolved noisy reading removes the
+/// ability to attribute a change to an exact commit. Always report the
+/// first observed regression, even when a later commit recovered.
+pub fn history(runs:[Capture],layout:[rakt.afford.Feature],limit:rakt.afford.Class) -> Option<Vec<History>> {
+    if runs.is_empty() || runs.len() > 256 || limit.bytes == 0 || limit.bytes > (1<<40) { return .None }
+    let out:Vec<History> = []
+    let bases:Vec<u64> = []
+    let prices:Vec<Prices> = []
+    let previous:Vec<u64> = []
+    let complete:Vec<bool> = []
+    let seen:Set<str> = Set.new()
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.game != runs[0].game { return .None }
+        let p = price(r,layout) ?? return .None
+        if !independent(mut seen,r) { return .None }
+        let at = out.len()
+        for k in 0..out.len() { if out[k].machine == r.station.id { at = k; break } }
+        if at == out.len() {
+            if r.plant || p.noisy != 0 || at >= 32 { return .None }
+            let plan = choose(p,limit) ?? return .None
+            out.push(.{machine:r.station.id.clone(),baseline:r.revision.clone(),selection:move plan})
+            prices.push(move p)
+            bases.push(i)
+            previous.push(i)
+            complete.push(true)
+        } else {
+            let base = runs[bases[at]]
+            if !same(base.station,r.station) { return .None }
+            let prior = runs[previous[at]]
+            let linked = r.parent == prior.revision && !r.plant && !prior.plant
+            let v = compare(base,prices[at],r,p,out[at].selection,limit,linked) ?? return .None
+            if !linked || v.noisy != 0 { complete[at] = false }
+            if out[at].first.is_empty() && (v.over || !v.changes.is_empty()) {
+                out[at].first = r.revision.clone()
+                out[at].exact = complete[at]
+            }
+            out[at].runs.push(move v)
+            previous[at] = i
+        }
+    }
+    .Some(move out)
+}
+
+/// 0 pass, 1 regression, 2 unverified. Never admit a planted control.
+pub fn gate(rows:[History]) -> u8 {
+    if rows.is_empty() { return 2 }
+    let status = 0u8
+    for row in rows {
+        if row.runs.is_empty() { status = 2; continue }
+        let v = row.runs[row.runs.len()-1]
+        if v.over || !v.changes.is_empty() { return 1 }
+        if v.plant || v.noisy != 0 { status = 2 }
+    }
+    status
+}
+
+@derive(std.Json)
+pub struct Receipt {
+    pub capture:Capture, pub prices:Prices, pub limit:rakt.afford.Class
+    pub selection:Option<Selection>
+}
+
+/// Rebuild the ledger from the samples before accepting a stored result.
+pub fn verify(receipt:Receipt,layout:[rakt.afford.Feature],limit:rakt.afford.Class) -> bool {
+    if std.json.encode(receipt.limit) != std.json.encode(limit) { return false }
+    let p = price(receipt.capture,layout) ?? return false
+    std.json.encode(p) == std.json.encode(receipt.prices) && std.json.encode(choose(p,limit)) == std.json.encode(receipt.selection)
+}

@@ -103,9 +103,9 @@ priv fn stride_body(c:rakt.motion.Chart,s:Strider,mut out:Vec<rakt.motion.Transf
 }
 
 @derive(std.Json)
-priv struct StrideCrowd { characters:u64, detail:u64, cores:u64, workers:u64 = 0, tick_p50_ns:u64, tick_p95_ns:u64, budget_ns:u64, within_budget:bool = false, allocations:u64, state:str }
+priv struct StrideCrowd { characters:u64, detail:u64, cores:u64, workers:u64 = 0, tick_p50_ns:u64, tick_p95_ns:u64, budget_ns:u64, within_budget:bool = false, allocations:u64, state:str, staggered:bool, peak_updates:u64 = 0, scheduled_peak:u64 = 0, peak_tick:u64 = 0, updates:u64 = 0, lane_allocations:u64 = 0 }
 @derive(std.Json)
-priv struct StrideReport { ok:bool, repeat:bool, replay:StrideReplay, ticks:u64, states:Vec<str>, changes:u64, marks:u64, steps:u64, same_foot_twice:u64, way_m:f64, height_m:f64, largest_turn:f64, largest_turn_without_fades:f64, foot_span_m:f64, foot_span_without_marks_m:f64, character_bytes:u64, crowds:Vec<StrideCrowd>, pictures:u64, state:str }
+priv struct StrideReport { ok:bool, repeat:bool, replay:StrideReplay, ticks:u64, states:Vec<str>, changes:u64, marks:u64, steps:u64, same_foot_twice:u64, way_m:f64, height_m:f64, largest_turn:f64, largest_turn_without_fades:f64, foot_span_m:f64, foot_span_without_marks_m:f64, character_bytes:u64, crowds:Vec<StrideCrowd>, aligned:Vec<StrideCrowd>, pictures:u64, state:str, rules:str, decisions:u64, trace_allocations:u64, traced_bytes:u64 }
 
 /// One row of the viewer trace. Recorded only on the untimed solo route.
 @derive(std.Json)
@@ -122,17 +122,22 @@ priv struct StrideFrame {
 /// Measure the largest single-tick leg turn and the smallest peak distance
 /// between the ankles along the forward axis in five fixed windows.
 @derive(Copy)
-priv struct StrideWalk { turn:f64, open:f64, steps:u64, twice:u64, marks:u64, changes:u64, height:f64 }
-priv fn stride_run(c:rakt.motion.Chart,mut s:Strider,mut names:Vec<str>,mut trace:Vec<u8>,record:bool) -> Option<StrideWalk> {
+priv struct StrideWalk { decisions:u64 = 0, allocations:u64 = 0, turn:f64, open:f64, steps:u64, twice:u64, marks:u64, changes:u64, height:f64 }
+priv fn stride_run(c:rakt.motion.Chart,mut s:Strider,mut names:Vec<str>,mut trace:Vec<u8>,mut rules:Vec<u8>,record:bool) -> Option<StrideWalk> {
     let r = stride_reins(c) ?? return .None
     let w = StrideWalk {turn:0.0,open:9.0,steps:0,twice:0,marks:0,changes:0,height:0.0}
     let foot = 0u64
     let widest = 0.0
     let body:Vec<rakt.motion.Transform> = []
+    if record { s.news = rakt.motion.trace_for(c) }
+    let viewer = rakt.motion.view_for(c)
     for t in 0u64..900 {
         let before = s.actor.pose.local.clone()
         let wish = stride_wish(t)
+        let heap = std.perf.heap_allocs()
         stride_tick(c,r,mut s,wish,.{})
+        if record && !rakt.motion.view_into(c,s.actor,mut viewer) { return .None }
+        w.allocations += std.perf.heap_allocs()-heap
         if !s.ok || !stride_body(c,s,mut body) { return .None }
         w.height = std.f64.max(w.height,s.lift)
         for j in [1u64,2,4,5] { let a = before[j]; let b = s.actor.pose.local[j]; if t > 0 { w.turn = std.f64.max(w.turn,2.0*std.f64.acos(std.f64.min(std.f64.abs(a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w),1.0))) } }
@@ -144,11 +149,14 @@ priv fn stride_run(c:rakt.motion.Chart,mut s:Strider,mut names:Vec<str>,mut trac
         // Five 34-tick windows, starting at 200 and ending at 369.
         if t >= 200 && t < 370 { widest = std.f64.max(widest,std.f64.abs(body[3].p.z-body[6].p.z)); if (t-199)%34 == 0 { w.open = std.f64.min(w.open,widest); widest = 0.0 } }
         if record {
-            let view = rakt.motion.view(c,s.actor) ?? return .None
-            let row = StrideFrame {tick:t,wish:wish,pose:s.actor.pose.clone(),lift:s.lift,view:move view,
+            // Encoding and permanent copies are outside the allocation sample.
+            w.decisions += s.news.decisions.len()
+            rules.push_str("{\"tick\":$t,\"decisions\":${std.json.encode(s.news.decisions)}}\n")
+            let row = StrideFrame {tick:t,wish:wish,pose:s.actor.pose.clone(),lift:s.lift,view:move viewer,
                 heard:s.news.heard.clone(),changes:s.news.changes.clone()}
             trace.push_str(std.json.encode(row))
             trace.push(10)
+            viewer = move row.view
         }
     }
     .Some(w)
@@ -161,7 +169,7 @@ priv fn stride_without(text:str,what:u64) -> Option<str> {
 }
 priv fn stride_chart(clips:str,plan:str) -> Result<rakt.motion.Chart,str> { match rakt.motion.compile(clips,stride_rig().view_of(),1.0) { .Ok(g) => rakt.motion.chart(move g,plan), .Err(e) => .Err(e) } }
 
-priv struct StrideLane { list:Vec<Strider>, first:u64, worker:u64 = 0 }
+priv struct StrideLane { list:Vec<Strider>, first:u64, worker:u64 = 0, updates:u64 = 0, scheduled:u64 = 0, allocations:u64 = 0 }
 priv fn stride_lanes(c:rakt.motion.Chart,cores:u64) -> Vec<StrideLane> {
     let n = 200u64
     let lanes:Vec<StrideLane> = []
@@ -173,9 +181,9 @@ priv fn stride_lanes(c:rakt.motion.Chart,cores:u64) -> Vec<StrideLane> {
     lanes
 }
 
-priv fn stride_batch(c:rakt.motion.Chart,r:Reins,mut lanes:Vec<StrideLane>,t:u64,d:rakt.motion.Detail) needs { std.tasks.Tasks } {
-    if lanes.len() == 1 { stride_lane(c,r,mut lanes[0],t,d) }
-    else { std.tasks.par_for_chunks_mut(mut lanes,1) { _, part => stride_lane(c,r,mut part[0],t,d) } }
+priv fn stride_batch(c:rakt.motion.Chart,r:Reins,mut lanes:Vec<StrideLane>,t:u64,d:rakt.motion.Detail,stagger:bool) needs { std.tasks.Tasks } {
+    if lanes.len() == 1 { stride_lane(c,r,mut lanes[0],t,d,stagger) }
+    else { std.tasks.par_for_chunks_mut(mut lanes,1) { _, part => stride_lane(c,r,mut part[0],t,d,stagger) } }
 }
 priv fn stride_workers(lanes:[StrideLane]) -> u64 {
     let count = 0u64
@@ -186,23 +194,35 @@ priv fn stride_workers(lanes:[StrideLane]) -> u64 {
     }
     count
 }
-priv fn stride_crowd(c:rakt.motion.Chart,cores:u64,far:bool) -> Option<StrideCrowd> needs { std.sys.Clock,std.tasks.Tasks } {
+priv fn stride_crowd(c:rakt.motion.Chart,cores:u64,far:bool,stagger:bool) -> Option<StrideCrowd> needs { std.sys.Clock,std.tasks.Tasks } {
     let r = stride_reins(c) ?? return .None
     let lanes = stride_lanes(c,cores)
     let d = if far { rakt.motion.Detail {cadence:4,layers:false} } else { rakt.motion.Detail {} }
     let costs:Vec<u64> = Vec.with_capacity(900)
     let workers = 0u64
+    let peak = 0u64
+    let peak_tick = 0u64
+    let scheduled_peak = 0u64
+    let total = 0u64
     let heap = std.perf.heap_allocs()
     for t in 0u64..900 {
         let start = std.sys.Clock.now()
-        stride_batch(c,r,mut lanes,t,d)
+        stride_batch(c,r,mut lanes,t,d,stagger)
         costs.push(std.sys.Clock.now()-start)
+        let updates = 0u64
+        let scheduled = 0u64
+        for l in lanes { updates += l.updates; scheduled += l.scheduled }
+        scheduled_peak = std.num.max(scheduled_peak,scheduled)
+        total += updates
+        // Every actor needs its initial pose. Report the peak after spawn.
+        if t != 0 && updates > peak { peak = updates; peak_tick = t }
         workers = std.num.max(workers,stride_workers(lanes.view_of()))
     }
     heap = std.perf.heap_allocs()-heap
     let h = std.hash.Blake3.new()
     let out = StrideCrowd {characters:200,detail:if far { 1 } else { 0 },cores:cores,workers:workers,tick_p50_ns:0,tick_p95_ns:0,
-        budget_ns:if cores == 1 { 1000000 } else { 400000 },allocations:0,state:""}
+        budget_ns:if cores == 1 { 1000000 } else { 400000 },allocations:0,state:"",staggered:stagger,peak_updates:peak,peak_tick:peak_tick,scheduled_peak:scheduled_peak,updates:total}
+    for l in lanes { out.lane_allocations += l.allocations }
     for l in lanes { for s in l.list {
         if !s.ok { return .None }
         // What the game may use: place, direction, height and every state.
@@ -218,9 +238,22 @@ priv fn stride_crowd(c:rakt.motion.Chart,cores:u64,far:bool) -> Option<StrideCro
     .Some(move out)
 }
 /// Everyone is at another place of the route, so all states occur at once.
-priv fn stride_lane(c:rakt.motion.Chart,r:Reins,mut l:StrideLane,t:u64,d:rakt.motion.Detail) {
+priv fn stride_lane(c:rakt.motion.Chart,r:Reins,mut l:StrideLane,t:u64,d:rakt.motion.Detail,stagger:bool) {
+    let heap = std.perf.heap_allocs()
     l.worker = std.perf.thread_id()
-    for i in 0..l.list.len() { stride_tick(c,r,mut l.list[i],stride_wish((t+(l.first+i)*37)%900),d) }
+    l.updates = 0
+    l.scheduled = 0
+    for i in 0..l.list.len() {
+        // Stable character index, independent of worker count and thread ID.
+        let detail = d
+        if stagger { detail.phase = (l.first+i)%detail.cadence }
+        stride_tick(c,r,mut l.list[i],stride_wish((t+(l.first+i)*37)%900),detail)
+        if l.list[i].news.evaluated {
+            l.updates += 1
+            if (t+1)%detail.cadence == detail.phase { l.scheduled += 1 }
+        }
+    }
+    l.allocations += std.perf.heap_allocs()-heap
 }
 
 priv fn stride_beam(mut f:rakt.spatial.View,a:rakt.spatial.Point,b:rakt.spatial.Point,w:f64,color:u32) {
@@ -340,25 +373,31 @@ priv fn stride_report(path:str,timed:bool) -> str needs { std.sys.Fs,std.sys.Clo
     let names:Vec<str> = []
     let trace:Vec<u8> = []
     let s = strider(c)
-    let w = stride_run(c,mut s,mut names,mut trace,true) ?? return "{\"ok\":false,\"reason\":\"route\"}"
+    let rules:Vec<u8> = []
+    let checked:Vec<u8> = []
+    let bytes = strider_bytes(s)
+    let w = stride_run(c,mut s,mut names,mut trace,mut rules,true) ?? return "{\"ok\":false,\"reason\":\"route\"}"
     let state = std.enc.hex_32(std.hash.blake3(trace.view_of()))
     let again:Vec<u8> = []
     let s2 = strider(c)
     let other:Vec<str> = []
-    let _ = stride_run(c,mut s2,mut other,mut again,true) ?? return ""
+    let _ = stride_run(c,mut s2,mut other,mut again,mut checked,true) ?? return ""
     let loose:Vec<u8> = []
     let s3 = strider(plain)
-    let a = stride_run(plain,mut s3,mut other,mut loose,false) ?? return ""
+    let a = stride_run(plain,mut s3,mut other,mut loose,mut checked,false) ?? return ""
     let s4 = strider(hard)
-    let b = stride_run(hard,mut s4,mut other,mut loose,false) ?? return ""
+    let b = stride_run(hard,mut s4,mut other,mut loose,mut checked,false) ?? return ""
     let root = s.actor.pose.root
     let replay = stride_replay(c) ?? return "{\"ok\":false,\"reason\":\"replay\"}"
-    let r = StrideReport {ok:true,repeat:trace.view_of() == again.view_of(),ticks:s.actor.tick,states:move names,changes:w.changes,marks:w.marks,steps:w.steps,same_foot_twice:w.twice,way_m:std.f64.sqrt(root.x*root.x+root.z*root.z),height_m:w.height,
-        largest_turn:w.turn,largest_turn_without_fades:b.turn,foot_span_m:w.open,foot_span_without_marks_m:a.open,character_bytes:strider_bytes(s),replay:replay,crowds:[],pictures:0,state:state}
+    let r = StrideReport {ok:w.allocations == 0,repeat:trace.view_of() == again.view_of() && rules.view_of() == checked.view_of(),ticks:s.actor.tick,states:move names,changes:w.changes,marks:w.marks,steps:w.steps,same_foot_twice:w.twice,way_m:std.f64.sqrt(root.x*root.x+root.z*root.z),height_m:w.height,
+        largest_turn:w.turn,largest_turn_without_fades:b.turn,foot_span_m:w.open,foot_span_without_marks_m:a.open,character_bytes:bytes,replay:replay,crowds:[],aligned:[],pictures:0,state:state,
+        rules:std.enc.hex_32(std.hash.blake3(rules.view_of())),decisions:w.decisions,trace_allocations:w.allocations,traced_bytes:strider_bytes(s)}
     if timed {
-        for q in [(1u64,false),(4,false),(1,true),(4,true)] { r.crowds.push(stride_crowd(c,q.0,q.1) ?? return "{\"ok\":false,\"reason\":\"crowd\"}") }
+        for q in [(1u64,false),(4,false),(1,true),(4,true)] { r.crowds.push(stride_crowd(c,q.0,q.1,q.1) ?? return "{\"ok\":false,\"reason\":\"crowd\"}") }
+        for cores in [1u64,4] { r.aligned.push(stride_crowd(c,cores,true,false) ?? return "") }
     }
     r.pictures = stride_pictures(c,plain) ?? return "{\"ok\":false,\"reason\":\"pictures\"}"
+    std.sys.Fs.write_atomic("prism-results/stride/rules.jsonl",rules) ?? return ""
     std.sys.Fs.write_atomic("prism-results/stride/trace.jsonl",trace) ?? return "{\"ok\":false,\"reason\":\"trace\"}"
     std.json.encode(r)
 }

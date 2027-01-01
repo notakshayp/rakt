@@ -23,13 +23,15 @@ pub fn send(io:Desk,move answer:Answer) { let _ = io.done.send(move answer) }
 
 /// Workers use positional reads against the descriptor they validated, so a
 /// file change between a path lookup and open cannot invalidate that check.
-priv fn fetch(io:Desk,w:Work,path:str,mut count:u64) -> Result<Vec<u8>,Status> needs { std.sys.Fs } {
+priv fn fetch(io:Desk,w:Work,file:std.os.Fd,mut count:u64) -> Result<Vec<u8>,Status> needs { std.sys.Fs } {
     if stopped(io,w) { return .Err(.Cancelled) }
-    let file = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return .Err(.Io)
-    defer std.sys.Fs.close_quiet(move file)
     let meta = std.sys.Fs.stat_fd(file) ?? return .Err(.Io)
     if !(meta.kind is .File) || meta.len != w.size { return .Err(.Damaged) }
-    let buf = std.bytes.Bytes.with_capacity(w.b.packed)
+    // A tiny literal is handed to the game unchanged. Reserve exactly its
+    // length even when the allocator would otherwise round up a small buffer.
+    let buf = if w.b.packed < 4096 { std.bytes.Bytes.from_vec(Vec.filled<u8>(w.b.packed,0)) }
+        else { std.bytes.Bytes.with_capacity(w.b.packed) }
+    buf.clear()
     while count < w.b.packed {
         if stopped(io,w) { return .Err(.Cancelled) }
         let need = std.num.min<u64>(65536,w.b.packed-count)
@@ -43,14 +45,36 @@ priv fn fetch(io:Desk,w:Work,path:str,mut count:u64) -> Result<Vec<u8>,Status> n
     .Ok(move data)
 }
 
-pub fn read(io:Desk,w:Work,paths:[str]) -> Answer needs { std.sys.Fs } {
+priv fn missing(io:Desk,w:Work) -> Answer {
+    .{work:w,result:if stopped(io,w) { .Cancelled } else { .Io },data:[],read:0,worker:std.perf.thread_id()}
+}
+
+/// Borrow a pack opened before the game loop. All workers can share the
+/// descriptor because reads are positional. Recheck size and both digests
+/// for every job, even on a retained file.
+pub fn read_file(io:Desk,w:Work,file:std.os.Fd) -> Answer needs { std.sys.Fs } {
     let worker = std.perf.thread_id()
     let count = 0u64
-    if w.b.file >= paths.len() { return .{work:w,result:.Io,data:[],read:0,worker:worker} }
-    match fetch(io,w,paths[w.b.file],mut count) {
+    match fetch(io,w,file,mut count) {
         .Ok(data) => .{work:w,result:.Ready,data:move data,read:count,worker:worker},
         .Err(why) => .{work:w,result:why,data:[],read:count,worker:worker}
     }
+}
+
+/// Keep the files open until all workers have joined. Reopen the set when
+/// switching packs. For files repaired by replacement use the path worker.
+pub fn worker_files(io:Desk,files:[std.os.Fd]) needs { std.sys.Fs } {
+    while take(io) is .Some(w) {
+        let i = w.b.file
+        send(io,if i < files.len() { read_file(io,w,files[i]) } else { missing(io,w) })
+    }
+}
+
+pub fn read(io:Desk,w:Work,paths:[str]) -> Answer needs { std.sys.Fs } {
+    if w.b.file >= paths.len() || stopped(io,w) { return missing(io,w) }
+    let file = std.sys.Fs.open(paths[w.b.file],.ReadNonBlockNoFollow) ?? return missing(io,w)
+    defer std.sys.Fs.close_quiet(move file)
+    read_file(io,w,file)
 }
 pub fn worker(io:Desk,paths:[str]) needs { std.sys.Fs } {
     while take(io) is .Some(w) { send(io,read(io,w,paths)) }

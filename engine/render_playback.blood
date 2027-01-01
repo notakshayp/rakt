@@ -1,0 +1,86 @@
+namespace rakt.render
+
+@derive(Copy)
+pub struct Edit { pub mix:u64, pub reuse:bool = false }
+
+/// Reject the whole request before issuing even the first native upload.
+pub fn valid_edits(plan:Plan,edits:[Edit]) -> bool {
+    if edits.is_empty() || plan.layout.retain && edits[0].reuse { return false }
+    for e in edits { if e.mix>256 { return false } }
+    true
+}
+
+/// Cumulative native operations for a single scene lifetime.
+@derive(Copy)
+pub struct Counts {
+    pub uploads:u64 = 0, pub upload_bytes:u64 = 0
+    pub draws:u64 = 0, pub copies:u64 = 0, pub dispatches:u64 = 0
+    pub edits_allocated:u64 = 0
+}
+
+@derive(Copy)
+pub struct Receipt { pub edit:Edit, pub elapsed_ns:u64, pub device_ns:u64, pub counts:Counts }
+
+/// Host workspace. Keep one per native allocation, inside the adapter.
+/// Delivery borrows the finished pixels until the next submission.
+pub struct Playback {
+    pub plan:Plan, pub counts:Counts = .{}, pub raw:Vec<u8>, pub pixels:Vec<u32>
+    priv scratch:Vec<u32>, priv started:u64 = 0, priv edit:Edit = .{mix:0}
+}
+
+pub fn playback(move plan:Plan) -> Playback {
+    // A previously submitted plan can never carry a cached image between
+    // allocations, including after recreation on the very same device.
+    abandon(mut plan)
+    let n = plan.layout.image_bytes
+    let scratch = if plan.layout.dispatches==0 { n/4 } else { 0 }
+    .{plan:move plan,raw:Vec.filled<u8>(n,0),pixels:Vec.filled<u32>(n/4,0),scratch:Vec.filled<u32>(scratch,0)}
+}
+
+pub fn start_frame(mut t:Playback,edit:Edit) -> bool needs { std.sys.Clock } {
+    if t.plan.recording { return false }
+    t.started = std.sys.Clock.now()
+    let before = std.perf.heap_allocs()
+    if !begin(mut t.plan,edit.mix,edit.reuse) { return false }
+    t.counts.edits_allocated += std.perf.heap_allocs()-before
+    t.edit = edit
+    true
+}
+
+pub fn end_frame(mut t:Playback,device_ns:u64) -> Option<Receipt> needs { std.sys.Clock } {
+    if !finish(mut t.plan,t.raw.view_of(),mut t.pixels,mut t.scratch) { return .None }
+    .Some(.{edit:t.edit,elapsed_ns:std.sys.Clock.now()-t.started,device_ns:device_ns,counts:t.counts})
+}
+
+/// Portable host for the same edit sequence and visitor as the device
+/// adapters. Keep the unfiltered raster immutable across repeated edits.
+pub fn play_cpu(move plan:Plan,edits:[Edit],
+        show:|Plan,[u32],Receipt| -> bool from {show}) -> Result<bool,str> needs { std.sys.Clock } {
+    if plan.profile.raster.backend!=.Cpu || plan.profile.top_down || plan.layout.dispatches!=0 { return .Err("cpu_profile") }
+    if !valid_edits(plan,edits) { return .Err("edit_sequence") }
+    let l = plan.layout
+    let pixels = Vec.filled<u32>(l.width*l.height,0)
+    let scratch = Vec.filled<u32>(l.width*l.height,0)
+    let original:Vec<u32> = []
+    let counts = Counts {}
+    abandon(mut plan)
+    for e in edits {
+        let start = std.sys.Clock.now()
+        let before = std.perf.heap_allocs()
+        if !begin(mut plan,e.mix,e.reuse) { return .Err("edit") }
+        counts.edits_allocated += std.perf.heap_allocs()-before
+        if plan.first==0 {
+            let frame = reference(plan)?
+            original = move frame.pixels
+            counts.draws += l.draws
+            counts.copies += 1
+        }
+        for i in 0..original.len() { pixels[i] = original[i] }
+        if !adjust(plan,e.mix,mut pixels,mut scratch) { return .Err("effects") }
+        plan.valid = l.retain
+        plan.recording = false
+        let receipt = Receipt {edit:e,elapsed_ns:std.sys.Clock.now()-start,device_ns:0,counts:counts}
+        if !show(plan,pixels.view_of(),receipt) { return .Err("visitor") }
+    }
+    .Ok(true)
+}

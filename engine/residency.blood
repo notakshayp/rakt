@@ -75,7 +75,8 @@ pub struct Stats {
     pub coarse_ticks:u64 = 0, pub blank_ticks:u64 = 0,
 }
 
-pub struct Store { limits:Limits, items:Vec<Item>, order:Vec<u64> = [], lanes:Vec<bool>, next:u64 = 1, tick:u64 = 0, totals:Stats = .{}, events:Vec<Event> = [],
+pub struct Store { limits:Limits, items:Vec<Item>, order:Vec<u64> = [],
+    victims:Vec<(f64,u64,u64)> = [], sent:u64 = 0, lanes:Vec<bool>, next:u64 = 1, tick:u64 = 0, totals:Stats = .{}, events:Vec<Event> = [],
     /// One bit for each lane whose read was cancelled and not yet answered.
     cancels:u64 = 0 }
 
@@ -227,6 +228,7 @@ pub fn update_into(mut s:Store,tick:u64,viewers:[Viewer],mut out:Vec<Errand>) ->
     for v in viewers { if !sound(v.eye) || !sound(v.velocity) || !valid_projection(v.focal_px) ||
         !(v.lead_s >= 0.0) || !(v.lead_s <= 60.0) || !valid_projection(v.reach_m) { return false } }
     s.tick = tick
+    s.sent = 0
     s.events.truncate(0)
     let order = std.mem.take(mut s.order)
     order.truncate(0)
@@ -241,7 +243,8 @@ pub fn update_into(mut s:Store,tick:u64,viewers:[Viewer],mut out:Vec<Errand>) ->
         if finest(s.items[i]) is .Some(now) { if now == want+1 && s.items[i].asset.levels[want].error_m*scale > s.limits.error_px*0.7 { want = now } }
         s.items[i].want = want
         for l in 0..n {
-            if s.items[i].cells[l].stage != .Reading { continue }
+            let stage = s.items[i].cells[l].stage
+            if stage != .Reading && stage != .Held { continue }
             if !s.items[i].seen || l > want { release(mut s,i,l) }
         }
         if s.items[i].seen {
@@ -317,7 +320,10 @@ priv fn room(mut s:Store,i:u64,l:u64,cpu:u64,gpu:u64) -> bool {
     let most = if video { s.limits.gpu_bytes } else { s.limits.cpu_bytes-s.limits.staging_bytes }
     let used = if video { s.totals.gpu_now } else { s.totals.cpu_now-s.totals.staging_now }
     if used+need <= most { return true }
-    let list:Vec<(f64,u64,u64)> = []
+    // Pressure can force several searches per tick. Retain the candidate
+    // array even when the requested level does not fit.
+    let list = std.mem.take(mut s.victims)
+    list.truncate(0)
     for k in 0..s.items.len() {
         let t = s.items[k]
         if on_gpu(t.asset.kind) != video { continue }
@@ -335,9 +341,10 @@ priv fn room(mut s:Store,i:u64,l:u64,cpu:u64,gpu:u64) -> bool {
         used -= s.items[q.1].asset.levels[q.2].bytes
         count += 1
     }
+    s.victims = move list
     if used+need > most { return false }
     for k in 0..count {
-        let q = list[k]
+        let q = s.victims[k]
         release(mut s,q.1,q.2)
         s.totals.evicted += 1
         s.events.push(.{tick:s.tick,asset:s.items[q.1].asset.id,level:q.2,what:.Evicted})
@@ -390,6 +397,75 @@ pub fn accept(mut s:Store,move p:Parcel) -> bool {
 /// Once a finer level is ready, only the fallback stays beside it.
 priv fn shed(mut s:Store,i:u64,l:u64) { for k in 1..s.items[i].cells.len() { if k != l && s.items[i].cells[k].stage == .Live { release(mut s,i,k) } } }
 
+/// A ticket for a single synchronous copy into renderer-owned memory.
+/// Looking at it does not change residency. Only the matching tick and
+/// request may publish it, including after a teleport or eviction.
+@derive(Copy)
+pub struct Transfer { pub asset:u64, pub level:u64, pub kind:Kind, ticket:u64, tick:u64, check:u64, bytes:u64 }
+
+priv fn fits_upload(s:Store,n:u64,sent:u64) -> bool {
+    sent == 0 || (sent < s.limits.upload_bytes && n <= s.limits.upload_bytes-sent)
+}
+
+/// Offer the same ordered uploads without transferring their ownership.
+/// Keep a verified fallback while a renderer has no free destination.
+/// Reuse an empty list and discard its tickets before the next update.
+pub fn transfers_into(s:Store,mut out:Vec<Transfer>) -> bool {
+    if !out.is_empty() { return false }
+    let sent = s.sent
+    for pass in 0u64..2 { for i in s.order {
+        let item = s.items[i]
+        for l in 0..item.cells.len() {
+            let cell = item.cells[l]
+            if cell.stage != .Held || (pass == 0) != (l == 0) { continue }
+            let n = item.asset.levels[l].bytes
+            if !fits_upload(s,n,sent) { continue }
+            sent += n
+            out.push(.{asset:item.asset.id,level:l,kind:item.asset.kind,ticket:cell.ticket,tick:s.tick,
+                check:item.asset.levels[l].check,bytes:n})
+        }
+    } }
+    true
+}
+
+priv fn current_upload(s:Store,t:Transfer) -> Option<u64> {
+    if t.tick != s.tick { return .None }
+    let i = find(s,t.asset) ?? return .None
+    let item = s.items[i]
+    if !item.seen || item.asset.kind != t.kind || !on_gpu(t.kind) || t.level > item.want || t.level >= item.cells.len() { return .None }
+    let c = item.cells[t.level]
+    if item.asset.levels[t.level].check != t.check || c.data.len() != t.bytes { return .None }
+    if c.stage != .Held || c.ticket != t.ticket || !fits_upload(s,c.data.len(),s.sent) { return .None }
+    .Some(i)
+}
+
+/// Borrow the verified bytes for a bounded transfer. A failed destination
+/// copy needs no rollback. The same bytes remain available on the next tick.
+pub fn staging(s:Store,t:Transfer) -> Option<[u8]> {
+    let i = current_upload(s,t) ?? return .None
+    .Some(s.items[i].cells[t.level].data.view_of())
+}
+
+priv fn publish(mut s:Store,i:u64,l:u64) {
+    let n = s.items[i].asset.levels[l].bytes
+    s.items[i].cells[l].stage = .Live
+    shrink(mut s,n,true)
+    s.sent += n
+    s.totals.uploads += 1
+    s.totals.upload_bytes += n
+    s.totals.upload_peak = std.num.max<u64>(s.totals.upload_peak,s.sent)
+    if l > 0 { shed(mut s,i,l) }
+}
+
+/// Confirm a successful copy. Reject stale or repeated acknowledgements
+/// before changing either memory budget.
+pub fn uploaded(mut s:Store,t:Transfer) -> bool {
+    let i = current_upload(s,t) ?? return false
+    s.items[i].cells[t.level].data = []
+    publish(mut s,i,t.level)
+    true
+}
+
 pub struct Upload { pub asset:u64, pub level:u64, pub data:Vec<u8> }
 
 /// Bytes to copy to the GPU now, most important first, within the tick limit.
@@ -404,27 +480,18 @@ pub fn uploads(mut s:Store) -> Vec<Upload> {
 /// list and reusing its capacity. Never overwrite an outstanding upload.
 pub fn uploads_into(mut s:Store,mut out:Vec<Upload>) -> bool {
     if !out.is_empty() { return false }
-    let left = s.limits.upload_bytes
-    let sent = 0u64
     for pass in 0u64..2 {
         for k in 0..s.order.len() {
             let i = s.order[k]
             for l in 0..s.items[i].cells.len() {
                 if s.items[i].cells[l].stage != .Held || (pass == 0) != (l == 0) { continue }
                 let n = s.items[i].asset.levels[l].bytes
-                if n > left && !out.is_empty() { continue }
-                left -= std.num.min<u64>(left,n)
-                sent += n
-                s.items[i].cells[l].stage = .Live
-                shrink(mut s,n,true)
-                s.totals.uploads += 1
+                if !fits_upload(s,n,s.sent) { continue }
                 out.push(.{asset:s.items[i].asset.id,level:l,data:std.mem.take(mut s.items[i].cells[l].data)})
-                if l > 0 { shed(mut s,i,l) }
+                publish(mut s,i,l)
             }
         }
     }
-    s.totals.upload_bytes += sent
-    s.totals.upload_peak = std.num.max<u64>(s.totals.upload_peak,sent)
     true
 }
 

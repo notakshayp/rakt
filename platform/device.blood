@@ -119,6 +119,8 @@ pub fn shutdown_indexed(mut g:Renderer) -> ShutdownReport needs { Cocoa } {
     }
     release_watch(g.display.front)
     release_watch(g.display.back)
+    drop_object(g.display.first_copy)
+    drop_object(g.display.second_copy)
     release_surface(g.spare)
     release_surface(g.spare_mirror)
     release_surface(g.spare_light)
@@ -618,6 +620,7 @@ priv fn extent(w:u64,h:u64) -> bool { rakt.spatial.indexed_extent(w,h) }
 /// The application chooses drawable size in pixels independently of window points.
 pub fn resize(mut g:Renderer,width:u64,height:u64) -> bool needs { Cocoa } {
     if g.layer == 0 || !extent(width,height) { return false }
+    if g.display.first_copy != 0 && (width != g.display.copy_width || height != g.display.copy_height) { return false }
     if g.drawable_width == width && g.drawable_height == height { return true }
     Cocoa.size(g.layer,Cocoa.sel(c"setDrawableSize:"),width.to_f64(),height.to_f64())
     g.drawable_width = width
@@ -650,7 +653,13 @@ priv fn present_frame(mut g:Renderer,cam:rakt.spatial.Camera,seconds:f64,id:u64)
         let h = Cocoa.send(target,Cocoa.sel(c"height"))
         if w != g.drawable_width || h != g.drawable_height { return "display_extent" }
         if g.display.proof {
-            g.display.copy = texture(g.device,80,w,h,true)
+            if g.display.first_copy != 0 {
+                let dst = free_display_copy(g.display,w,h)
+                if dst == 0 { return "sequence_extent" }
+                g.display.copy = Cocoa.send(dst,Cocoa.sel(c"retain"))
+            } else {
+                g.display.copy = texture(g.device,80,w,h,true)
+            }
             if g.display.copy == 0 { return "display_texture" }
         }
     }
@@ -1305,6 +1314,10 @@ priv struct DisplayQueue {
     front:Watch = .{}
     back:Watch = .{}
     proof:bool = false
+    first_copy:u64 = 0
+    second_copy:u64 = 0
+    copy_width:u64 = 0
+    copy_height:u64 = 0
     tracing:bool = false
     tracing_id:u64 = 0
     copy:u64 = 0
@@ -1324,7 +1337,8 @@ pub fn host_us() -> u64 needs { Cocoa } {
 /// Set on a separate verification renderer before its first resize or draw.
 /// Copies the actual drawable in the same command. Never enable during timing.
 pub fn enable_display_copies(mut g:Renderer) -> bool needs { Cocoa } {
-    if g.layer == 0 || g.drawable_width != 0 || pending_indexed(g) != 0 || g.display.front.frame != 0 { return false }
+    if g.layer == 0 || g.drawable_width != 0 || pending_indexed(g) != 0 || g.display.front.frame != 0 ||
+       g.display.first_copy != 0 { return false }
     let _ = Cocoa.one(g.layer,Cocoa.sel(c"setFramebufferOnly:"),0)
     g.display.proof = Cocoa.flag(g.layer,Cocoa.sel(c"framebufferOnly")) == 0
     g.display.proof
@@ -1368,6 +1382,8 @@ pub fn observe_indexed(mut g:Renderer,cam:rakt.spatial.Camera,t:f64,frame:u64,qu
 }
 
 pub struct DisplayReceipt {
+    pub pixels:str = ""
+    pub read_ns:u64 = 0
     pub frame:u64
     pub presented_us:Option<u64>
     pub png:std.bytes.Bytes
@@ -1385,15 +1401,102 @@ priv fn pop_watch(mut q:DisplayQueue) -> Watch {
 pub fn collect_display(mut g:Renderer,expire:bool) -> Result<DisplayReceipt,str> needs { Cocoa } {
     let front = g.display.front
     if front.frame == 0 { return .Err("empty_display") }
-    if front.copy != 0 && pending_indexed(g) != 0 { return .Err("frames_pending") }
+    if copy_pending(g,front) { return .Err("frames_pending") }
     let stamp = Cocoa.seconds(front.drawable,Cocoa.sel(c"presentedTime"))
     if !(stamp > 0.0) && !expire { return .Err("pending") }
     let item = pop_watch(mut g.display)
     defer release_watch(item)
+    let time:Option<u64> = if stamp > 0.0 { .Some((stamp*1000000.0+0.5).to_u64()) } else { .None }
+    if g.display.first_copy != 0 {
+        let start = host_seconds()
+        let code = scan_digest(item.copy,item.width,item.height) ?? return .Err("display_digest")
+        let ns = (host_seconds()-start)*1000000000.0
+        if !(ns >= 1.0 && ns < 1.0e15) { return .Err("display_clock") }
+        return .Ok(.{frame:item.frame,presented_us:time,png:std.bytes.Bytes.new(),pixels:move code,read_ns:ns.to_u64()})
+    }
     let png = if item.copy == 0 { std.bytes.Bytes.new() } else { bgra_png(item.copy,item.width,item.height) }
     if item.copy != 0 && png.len() == 0 { return .Err("display_readback") }
-    let time:Option<u64> = if stamp > 0.0 { .Some((stamp*1000000.0+0.5).to_u64()) } else { .None }
     .Ok(.{frame:item.frame,presented_us:time,png:move png})
+}
+
+/// A separate diagnostic run. Read the exact BGRA bytes copied in each
+/// draw command, including attempts without a presentation stamp. Keep two
+/// texture owners for the two watch slots. A watch holds an extra retain
+/// until its own command has completed and its pixels have been inspected.
+pub fn enable_display_sequence(mut g:Renderer,width:u64,height:u64) -> bool needs { Cocoa } {
+    if g.device == 0 || g.display.proof || !extent(width,height) { return false }
+    let a = texture(g.device,80,width,height,true)
+    if a == 0 { return false }
+    let b = texture(g.device,80,width,height,true)
+    if b == 0 || !enable_display_copies(mut g) {
+        drop_object(b)
+        drop_object(a)
+        return false
+    }
+    g.display.first_copy = a
+    g.display.second_copy = b
+    g.display.copy_width = width
+    g.display.copy_height = height
+    true
+}
+
+priv fn free_display_copy(q:DisplayQueue,width:u64,height:u64) -> u64 {
+    if q.copy_width != width || q.copy_height != height || q.back.frame != 0 { return 0 }
+    if q.front.copy == q.first_copy { q.second_copy } else { q.first_copy }
+}
+
+priv fn copy_pending(g:Renderer,w:Watch) -> bool {
+    if w.copy == 0 || pending_indexed(g) == 0 { return false }
+    // Keep the stricter all-idle contract for the original PNG path.
+    g.display.first_copy == 0 || g.oldest.id == w.frame || g.newest.id == w.frame
+}
+
+priv fn scan_digest(target:u64,width:u64,height:u64) -> Option<str> needs { Cocoa } {
+    if target == 0 || !extent(width,height) || Cocoa.send(target,Cocoa.sel(c"height")) != height ||
+       Cocoa.send(target,Cocoa.sel(c"width")) != width { return .None }
+    let bytes = std.bytes.Bytes.new()
+    bytes.resize(width*4,0)
+    let h = std.hash.Blake3.new()
+    for y in 0..height {
+        if !scanline(target,mut bytes,y) { return .None }
+        h.update(bytes.view_of())
+    }
+    .Some(std.enc.hex_32(h.finish()))
+}
+
+/// Generate a reference from an independent offscreen indexed draw. This
+/// avoids allocating a full PNG or keeping an entire lap of raw frames.
+pub fn capture_indexed_digest(mut g:Renderer,cam:rakt.spatial.Camera,t:f64,width:u64,height:u64)
+        -> Option<str> needs { Cocoa } {
+    if g.device == 0 || pending_indexed(g) != 0 || !extent(width,height) ||
+       !std.f64.is_finite(t) || !rakt.spatial.projection_valid(rakt.spatial.projection(cam,width,height)) { return .None }
+    let target = texture(g.device,80,width,height,true)
+    defer drop_object(target)
+    if target == 0 || !draw_indexed(mut g,cam,t,target,0,0).is_empty() { return .None }
+    scan_digest(target,width,height)
+}
+
+test "a display sequence reads only retired copies and keeps both watch slots distinct" {
+    let g = Renderer {}
+    g.display.first_copy = 41
+    g.display.second_copy = 42
+    g.display.copy_width = 1280
+    g.display.copy_height = 720
+    assert free_display_copy(g.display,720,1280) == 0 && free_display_copy(g.display,1280,720) == 41
+    g.display.front = .{frame:7,copy:41}
+    assert free_display_copy(g.display,1280,720) == 42
+    g.display.back = .{frame:10,copy:42}
+    assert free_display_copy(g.display,1280,720) == 0
+    g.oldest = .{id:7,command:5}
+    g.newest = .{id:10,command:6}
+    assert copy_pending(g,g.display.front) && copy_pending(g,g.display.back)
+    g.oldest = g.newest
+    g.newest = .{}
+    assert !copy_pending(g,g.display.front) && copy_pending(g,g.display.back)
+    assert pop_watch(mut g.display).copy == 41 && free_display_copy(g.display,1280,720) == 41
+    assert copy_pending(g,g.display.front)
+    g.oldest = .{}
+    assert !copy_pending(g,g.display.front)
 }
 
 test "display observation bounds drawable retention independently of command retirement" {
@@ -1963,4 +2066,94 @@ pub fn await_display(mut g:Renderer,max_us:u64) -> Result<DisplayReceipt,str> ne
         return latest
     }
     collect_display(mut g,true)
+}
+
+pub extern service FinishCommands {
+    fn dispatch(e:u64,sel:u64,mut groups:MetalTriple,mut local:MetalTriple) = "objc_msgSend"
+}
+
+pub struct FinishReadback { pub data:std.bytes.Bytes, pub device:u64, pub ns:u64 }
+
+/// Synchronous parity check. Time only the compute dispatch and its blit.
+/// Whole RGBA8 rows preserve float bits including every completion tag.
+pub fn light_finishes(q:rakt.finish.Packet) -> Result<FinishReadback,str> needs { Cocoa,FinishCommands } {
+    let k = rakt.finish.kernel(q)
+    let .Ok(source) = rakt.shade.write(k,.Metal) else { return .Err("source") }
+    let pool = Cocoa.pool()
+    defer Cocoa.drain(pool)
+    let dev = default_device()
+    defer drop_object(dev)
+    if dev == 0 { return .Err("device") }
+    let code = native_text(source)
+    defer drop_object(code)
+    if code == 0 { return .Err("source") }
+    let library = Cocoa.three(dev,Cocoa.sel(c"newLibraryWithSource:options:error:"),code,0,0)
+    defer drop_object(library)
+    if library == 0 { return .Err("library") }
+    let name = native_text(k.name)
+    defer drop_object(name)
+    if name == 0 { return .Err("name") }
+    let kernel = Cocoa.one(library,Cocoa.sel(c"newFunctionWithName:"),name)
+    defer drop_object(kernel)
+    if kernel == 0 { return .Err("kernel") }
+    let pipeline = Cocoa.two(dev,Cocoa.sel(c"newComputePipelineStateWithFunction:error:"),kernel,0)
+    defer drop_object(pipeline)
+    let queue = Cocoa.send(dev,Cocoa.sel(c"newCommandQueue"))
+    defer drop_object(queue)
+    if queue == 0 || pipeline == 0 { return .Err("pipeline") }
+    let bytes = rakt.finish.output_bytes(q)
+    let rows = (bytes+2047)/2048
+    let upload = Cocoa.sel(c"newBufferWithBytes:length:options:")
+    let input = Cocoa.upload(dev,upload,rakt.finish.surface_bytes(q),0)
+    defer drop_object(input)
+    let lamps = Cocoa.upload(dev,upload,rakt.finish.light_bytes(q),0)
+    defer drop_object(lamps)
+    let numbers = Cocoa.upload(dev,upload,rakt.finish.constants(q),0)
+    defer drop_object(numbers)
+    let poison = std.bytes.Bytes.new()
+    poison.resize(rows*2048,255)
+    let out = Cocoa.upload(dev,upload,poison.view_of(),0)
+    defer drop_object(out)
+    let result = texture(dev,70,512,rows,true)
+    defer drop_object(result)
+    if input == 0 || lamps == 0 || numbers == 0 || out == 0 || result == 0 { return .Err("allocation") }
+    let cmd = Cocoa.send(queue,Cocoa.sel(c"commandBuffer"))
+    if cmd == 0 { return .Err("command") }
+    let enc = Cocoa.send(cmd,Cocoa.sel(c"computeCommandEncoder"))
+    if enc == 0 { return .Err("compute") }
+    let _ = Cocoa.one(enc,Cocoa.sel(c"setComputePipelineState:"),pipeline)
+    let bind = Cocoa.sel(c"setBuffer:offset:atIndex:")
+    let _ = Cocoa.three(enc,bind,input,0,0)
+    let _ = Cocoa.three(enc,bind,lamps,0,1)
+    let _ = Cocoa.three(enc,bind,out,0,2)
+    let _ = Cocoa.three(enc,bind,numbers,0,3)
+    let groups = MetalTriple {x:rakt.finish.groups(q),y:1,z:1}
+    let local = MetalTriple {x:64,y:1,z:1}
+    FinishCommands.dispatch(enc,Cocoa.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),mut groups,mut local)
+    let _ = Cocoa.send(enc,Cocoa.sel(c"endEncoding"))
+    let blit = Cocoa.send(cmd,Cocoa.sel(c"blitCommandEncoder"))
+    if blit == 0 { return .Err("blit") }
+    let copy = Cocoa.sel(c"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:")
+    let size = MetalTriple {x:512,y:rows,z:1}
+    let origin = MetalTriple {x:0,y:0,z:0}
+    Cocoa.blit_level(blit,copy,out,0,2048,0,mut size,result,0,0,mut origin)
+    let _ = Cocoa.send(blit,Cocoa.sel(c"endEncoding"))
+    let _ = Cocoa.send(cmd,Cocoa.sel(c"commit"))
+    let _ = Cocoa.send(cmd,Cocoa.sel(c"waitUntilCompleted"))
+    if Cocoa.send(cmd,Cocoa.sel(c"status")) != 4 { return .Err("submission") }
+    let a = Cocoa.seconds(cmd,Cocoa.sel(c"GPUStartTime"))
+    let b = Cocoa.seconds(cmd,Cocoa.sel(c"GPUEndTime"))
+    if !std.f64.is_finite(b) || !(b > a && a > 0.0 && b-a < 60.0) { return .Err("timing") }
+    let readback = std.bytes.Bytes.with_capacity(rows*2048)
+    let line = std.bytes.Bytes.new()
+    line.resize(2048,0)
+    for i in 0..rows {
+        if !scanline(result,mut line,i) { return .Err("readback") }
+        readback.push_bytes(line.view_of())
+    }
+    for j in bytes..readback.len() {
+        if readback.view_of()[j] != 255 { return .Err("overrun") }
+    }
+    readback.resize(bytes,0)
+    .Ok(.{device:Cocoa.send(dev,Cocoa.sel(c"registryID")),data:move readback,ns:((b-a)*1000000000.0).to_u64()})
 }

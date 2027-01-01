@@ -1,0 +1,139 @@
+namespace finishcheck
+
+/// Reuse the CPU scene and independent sampler on all three graphics APIs.
+/// The producer sends the visible stack parts in pixel order. Only the
+/// consumer knows which room, background and masks those parts represent.
+priv fn sphere(i:u64) -> Option<rakt.spatial.Point> {
+    let x = ((i%32).to_f64()-15.5)/16.0
+    let y = (15.5-(i/32).to_f64())/16.0
+    let z = 1.0-x*x-y*y
+    if z <= 0.0 { return .None }
+    .Some(v(x,y,std.f64.sqrt(z)))
+}
+
+priv fn layers(f:Recipe) -> Option<rakt.finish.Stack> {
+    let reads = [0u64,0,0]
+    let plan = rakt.finish.plan(.Air,reads[..f.count]) ?? return .None
+    rakt.finish.stack(plan,f.items[..f.count],f.masks[..f.count-1],v(0.0,0.0,1.0))
+}
+
+pub fn swatch(id:u64) -> Option<rakt.finish.Packet> {
+    if id == 20 || id == 21 { return controls(id == 20) }
+    if id > 20 { return .None }
+    let hits:Vec<rakt.finish.Hit> = Vec.with_capacity(812*3)
+    for i in 0u64..1024 {
+        let n = sphere(i) ?? continue
+        let f = recipe(id,n,id*1024+i)
+        let stack = layers(f) ?? return .None
+        for j in 0..f.count {
+            let h = rakt.finish.part(stack,j) ?? continue
+            hits.push(h)
+        }
+    }
+    let sources:Vec<rakt.finish.Source> = Vec.with_capacity(DIRECTIONS)
+    for lamp in move lamps() {
+        sources.push(.{direction:lamp.dir,power:lamp.power,solid_angle:2.0*TAU/DIRECTIONS.to_f64(),indirect:true})
+    }
+    rakt.finish.proof_packet(hits.view_of(),sources.view_of())
+}
+
+priv fn sources() -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("finish-results") ?? return false
+    for id in 0u64..22 {
+        let p = swatch(id) ?? return false
+        let k = rakt.finish.kernel(p)
+        for q in [(rakt.shade.Tongue.Metal,"metal"),(.Glsl,"comp"),(.Hlsl,"hlsl")] {
+            let .Ok(s) = rakt.shade.write(k,q.0) else { return false }
+            std.sys.Fs.write_atomic("finish-results/$id.${q.1}",std.bytes.of_str(s)) ?? return false
+        }
+    }
+    true
+}
+
+@derive(std.Json)
+pub struct Comparison {
+    pub id:u64, pub features:u64, pub hits:u64, pub input_bytes:u64, pub output_bytes:u64
+    pub device_ns:u64, pub rgb:f64 = 0.0, pub white:f64 = 0.0, pub transit:f64 = 0.0
+    pub offset_m:f64 = 0.0, pub pixels:u64 = 0, pub paths:u64 = 0
+    pub error:f64 = 0.0, pub control:f64 = 0.0, pub energy:f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct Proof {
+    pub ok:bool = false, pub device:str, pub software:bool, pub backend:str
+    pub rows:Vec<Comparison> = []
+}
+
+priv fn max3(q:rakt.spatial.Point) -> f64 { std.f64.max(q.x,std.f64.max(q.y,q.z)) }
+priv fn delta(a:rakt.spatial.Point,b:rakt.spatial.Point) -> f64 {
+    max3(v(std.f64.abs(a.x-b.x),std.f64.abs(a.y-b.y),std.f64.abs(a.z-b.z)))
+}
+priv fn compare_transit(mut r:Comparison,a:rakt.finish.Transit,b:rakt.finish.Transit) {
+    for d in [delta(a.direction,b.direction),delta(a.weight,b.weight),delta(a.emission,b.emission),
+            std.f64.abs(a.uncovered-b.uncovered)] { r.transit = std.f64.max(r.transit,d) }
+    r.offset_m = std.f64.max(r.offset_m,delta(a.offset_m,b.offset_m))
+}
+
+/// Device and path-traced images are side by side. Compare before display mapping.
+pub fn inspect(mut proof:Proof,mut pixels:Vec<u32>,p:rakt.finish.Packet,data:[u8],ns:u64) -> bool {
+    let id = proof.rows.len()
+    if id > 21 || data.len() != rakt.finish.output_bytes(p) || pixels.len() != 360*144 { return false }
+    let row = Comparison {id:id,features:rakt.finish.key(p),hits:std.bytes.load_u32_le(rakt.finish.constants(p),0).to_u64(),
+        input_bytes:rakt.finish.surface_bytes(p).len(),output_bytes:data.len(),device_ns:ns}
+    if id >= 20 {
+        if !compare_controls(mut row,p,data) { return false }
+        proof.rows.push(move row)
+        return true
+    }
+    let all = lamps()
+    let cursor = 0u64
+    for i in 0u64..1024 {
+        let n = sphere(i) ?? continue
+        let pos = scale(n,0.05)
+        let seed = id*1024+i
+        let f = recipe(id,n,seed)
+        let stack = layers(f) ?? return false
+        let color = v(0.0,0.0,0.0)
+        let white = color
+        let dark = color
+        for j in 0..f.count {
+            let h = rakt.finish.part(stack,j) ?? continue
+            let reply = rakt.finish.response(p,data,cursor) ?? return false
+            cursor += 1
+            let t = reply.pass
+            compare_transit(mut row,rakt.finish.transit(h),t)
+            let rear = panel(plus(pos,t.offset_m),t.direction)
+            color = plus(color,plus(reply.reflected,t.emission))
+            color = plus(color,plus(mul(t.weight,rear),scale(panel(pos,t.direction),t.uncovered)))
+            white = plus(white,reply.white ?? return false)
+            dark = plus(dark,t.emission)
+        }
+        let cpu = direct(f,pos,all.view_of()) ?? return false
+        let b = trace(f,pos,seed) ?? return false
+        row.rgb = std.f64.max(row.rgb,delta(cpu.color,color))
+        row.white = std.f64.max(row.white,delta(cpu.white,white))
+        row.energy = std.f64.max(row.energy,max3(white))
+        row.pixels += 1
+        row.paths += b.paths
+        row.error += diff(color,b.color)
+        row.control += diff(dark,b.color)
+        let at = (id/5*36+i/32+2)*360+id%5*36+i%32+2
+        pixels[at] = display(color)
+        pixels[at+180] = display(b.color)
+    }
+    if cursor != row.hits || row.pixels != 812 { return false }
+    row.error /= row.pixels.to_f64()*3.0
+    row.control /= row.pixels.to_f64()*3.0
+    proof.rows.push(move row)
+    true
+}
+
+pub fn complete(mut proof:Proof,pixels:[u32]) -> bool needs { std.sys.Fs } {
+    if proof.rows.len() != 22 || !write_image(pixels,360,144,"finish-results/device.png") { return false }
+    for r in proof.rows {
+        if !(r.rgb <= 0.001 && r.white <= 0.001 && r.transit <= 0.001 && r.offset_m <= 0.00001) { return false }
+        if r.id < 20 && !(r.error <= 0.02 && r.control > 0.02 && r.energy > 0.0 && r.energy <= 1.0001) { return false }
+    }
+    proof.ok = true
+    true
+}

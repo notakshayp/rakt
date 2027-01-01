@@ -1,0 +1,136 @@
+namespace rakt.calibration
+
+priv const A:str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const B:str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const C:str = "cccccccccccccccccccccccccccccccccccccccc"
+priv const D:str = "dddddddddddddddddddddddddddddddddddddddd"
+
+priv fn layout() -> Vec<rakt.afford.Feature> {
+    [.{name:"beam",steps:[.{amount:0.0,worth:0.0,bytes:500,cpu_us:42,gpu_us:42},
+        .{amount:1.0,worth:1.0,bytes:500,cpu_us:42,gpu_us:42},.{amount:2.0,worth:2.0,bytes:500,cpu_us:42,gpu_us:42}]}]
+}
+
+priv fn budget() -> rakt.afford.Class { .{name:"test",hz:30,cpu_us:1000,gpu_us:1000,bytes:20000} }
+
+priv fn sample(id:str,rev:str,parent:str,ns:u64) -> Capture {
+    .{station:.{id:id.clone(),system:"fixture",processor:"model",compiler:"test",protocol:"test",graphics:true},
+        revision:rev.clone(),parent:parent.clone(),plant:false,game:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        lines:[.{name:"beam",amount:0.0,work:0,bytes:0,cpu_ns:[],gpu_ns:[]},
+            .{name:"beam",amount:1.0,work:64,bytes:2000,cpu_ns:Vec.filled<u64>(9,55555),gpu_ns:Vec.filled<u64>(9,20000)},
+            .{name:"beam",amount:2.0,work:96,bytes:1500,cpu_ns:Vec.filled<u64>(9,ns),gpu_ns:Vec.filled<u64>(9,10000)}]}
+}
+
+test "calibration replaces every estimate and carries the more expensive lower setting forward" {
+    let r = sample("air",A,"",60001)
+    let p = price(r,layout().view_of()) ?? { assert false; return }
+    let off = p.features[0].steps[0]
+    assert off.cpu_us == 0 && off.bytes == 0 && off.gpu_us == 0
+    let step = p.features[0].steps[2]
+    assert step.cpu_us == 61 && step.bytes == 2000 && step.gpu_us == 20 && step.worth == 2.0
+    let s = choose(p,budget()) ?? { assert false; return }
+    assert s.total.cpu_us == 61 && s.total.bytes == 2000 && s.amounts[0] == 2.0
+    let receipt = Receipt {capture:move r,prices:move p,limit:budget(),selection:.Some(move s)}
+    let copy = std.json.decode<Receipt>(std.json.encode(receipt)) ?? { assert false; return }
+    assert verify(copy,layout().view_of(),budget())
+    copy.prices.features[0].steps[1].cpu_us = 9
+    assert !verify(copy,layout().view_of(),budget())
+}
+
+test "calibration compares each machine to its own first receipt and names the first change through a recovery" {
+    let runs:Vec<Capture> = [sample("air",A,"",200000),sample("mac",A,"",70000),sample("pc",A,"",20000),sample("linux",A,"",90000),
+        sample("linux",B,A,92000),sample("pc",B,A,20000),sample("mac",B,A,70000),sample("air",B,A,220000),
+        sample("air",C,B,240000),sample("linux",D,C,130000)]
+    let rows = history(runs.view_of(),layout().view_of(),budget()) ?? { assert false; return }
+    assert rows.len() == 4 && rows[0].first == C && rows[0].exact && rows[1].first.is_empty()
+    assert rows[2].runs[0].changes.is_empty() && rows[3].first == D && !rows[3].exact
+    assert rows[0].runs[1].changes[0].metric == "cpu_ns" && rows[0].runs[1].changes[0].amount == 2.0
+    assert gate(rows.view_of()) == 1
+    runs.push(sample("air",D,C,199999))
+    let fixed = history(runs.view_of(),layout().view_of(),budget()) ?? { assert false; return }
+    assert gate(fixed.view_of()[..3]) == 0 && fixed[0].first == C
+}
+
+test "calibration checks the old plan even if a lower step would fit and detects GPU and memory changes" {
+    let runs:Vec<Capture> = [sample("air",A,"",990000),sample("air",B,A,1001000)]
+    let rows = history(runs.view_of(),layout().view_of(),budget()) ?? { assert false; return }
+    assert rows[0].runs[0].over && rows[0].runs[0].changes.is_empty() && gate(rows.view_of()) == 1
+    let now = price(runs[1],layout().view_of()) ?? { assert false; return }
+    let lower = choose(now,budget()) ?? { assert false; return }
+    assert lower.amounts[0] == 1.0
+    runs[1].lines[1].gpu_ns = Vec.filled<u64>(9,25000)
+    runs[1].lines[2].bytes = 8100
+    let changes = history(runs.view_of(),layout().view_of(),budget()) ?? { assert false; return }
+    assert changes[0].runs[0].changes[0].metric == "gpu_ns" && changes[0].runs[0].changes[1].metric == "bytes"
+}
+
+test "calibration noise requires another batch and cannot pass or serve as the baseline" {
+    let runs:Vec<Capture> = [sample("air",A,"",200000),sample("air",B,A,200000)]
+    let noisy:Vec<u64> = [100000u64,100000,100000,100000,200000,300000,300000,300000,300000]
+    assert !stable(noisy.view_of()) && !stable(noisy.view_of()[..8])
+    runs[1].lines[2].cpu_ns = move noisy
+    assert history(runs.view_of(),layout().view_of(),budget()) is .None
+    for _ in 0u64..44 { runs[1].lines[2].cpu_ns.push(100000); runs[1].lines[2].cpu_ns.push(300000) }
+    runs[1].lines[2].gpu_ns = Vec.filled<u64>(97,10000)
+    let rows = history(runs.view_of(),layout().view_of(),budget()) ?? { assert false; return }
+    assert gate(rows.view_of()) == 2 && rows[0].runs[0].noisy == 1
+    assert history(runs.view_of()[1..],layout().view_of(),budget()) is .None
+}
+
+test "calibration refuses mismatched settings, impossible sizes, nonfinite amounts and broken clocks" {
+    let r = sample("pc",A,"",60000)
+    for bad in [f64.NAN,f64.INFINITY,-f64.INFINITY] {
+        let spec = layout()
+        spec[0].steps[2].worth = bad
+        assert price(r,spec.view_of()) is .None
+        r.lines[2].amount = bad
+        assert price(r,layout().view_of()) is .None
+    }
+    r.lines[2].amount = 2.0
+    r.lines[0].bytes = 1
+    assert price(r,layout().view_of()) is .None
+    r.lines[0].bytes = 0
+    r.lines[2].bytes = std.u64.MAX
+    assert price(r,layout().view_of()) is .None
+    r.lines[2].bytes = 1
+    for bad in [0u64,1000000001,std.u64.MAX] { r.lines[2].cpu_ns[0] = bad; assert price(r,layout().view_of()) is .None }
+    r.lines[2].cpu_ns[0] = 60000
+    r.lines[2].gpu_ns.truncate(8)
+    assert price(r,layout().view_of()) is .None
+    r.lines.truncate(1)
+    assert price(r,layout().view_of()) is .None
+    assert (try std.json.decode<Receipt>("{")) is .Err(_) && !inventory("../air") && !inventory("")
+}
+
+test "calibration never combines unlike systems, protocols, games, workloads or planted baselines" {
+    let runs:Vec<Capture> = [sample("air",A,"",100000),sample("air",B,A,100000)]
+    runs[0].plant = true
+    assert history(runs.view_of(),layout().view_of(),budget()) is .None
+    runs[0].plant = false
+    runs[1].plant = true
+    let planted = history(runs.view_of(),layout().view_of(),budget()) ?? { assert false; return }
+    assert gate(planted.view_of()) == 2
+    runs[1].station.system = "changed"
+    assert history(runs.view_of(),layout().view_of(),budget()) is .None
+    runs[1].station.system = "fixture"
+    runs[1].station.protocol = "changed"
+    assert history(runs.view_of(),layout().view_of(),budget()) is .None
+    runs[1].station.protocol = "test"
+    runs[1].lines[2].work += 1
+    assert history(runs.view_of(),layout().view_of(),budget()) is .None
+    runs[1].lines[2].work -= 1
+    runs[1].game = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert history(runs.view_of(),layout().view_of(),budget()) is .None
+}
+
+test "calibration archives only complete noisy retries of the same workload" {
+    let r = sample("air",A,"",60000)
+    let prior = Line {name:"beam",amount:2.0,work:96,bytes:1500,cpu_ns:[60000],gpu_ns:Vec.filled<u64>(97,10000)}
+    for _ in 0u64..48 { prior.cpu_ns.push(30000); prior.cpu_ns.push(90000) }
+    r.retries.push(move prior)
+    assert price(r,layout().view_of()) is .Some(_)
+    r.retries[0].work = 3
+    assert price(r,layout().view_of()) is .None
+    r.retries[0].work = 96
+    r.retries[0].cpu_ns = Vec.filled<u64>(97,60000)
+    assert price(r,layout().view_of()) is .None
+}

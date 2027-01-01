@@ -1,0 +1,119 @@
+namespace rakt.trials
+
+/// Tail limits supplement the 30 Hz percentile target. Supply them before
+/// recording. Equality is within budget. Both clocks use integer microseconds.
+@derive(Copy,std.Json)
+pub struct Ceiling { pub interval_us:u64, pub input_us:u64 }
+
+@derive(Copy,Eq,std.Json)
+pub enum Verdict { Missing, Pass, Fail }
+
+@derive(Copy,std.Json)
+pub struct Attempt {
+    pub observation:Observation
+    pub display:rakt.timing.DisplaySample
+}
+
+/// A presentation interval needs both endpoints. A delay without an
+/// incoming interval (for example the first sample after a cut) needs one.
+@derive(Copy,std.Json)
+pub struct Hitch {
+    pub prior:Option<Attempt>
+    pub current:Attempt
+    pub long_frame:bool
+    pub slow_input:bool
+}
+
+@derive(Copy,std.Json)
+pub struct Pacing {
+    pub ceiling:Ceiling
+    pub verdict:Verdict = .Missing
+    pub long_frames:u64 = 0
+    pub slow_inputs:u64 = 0
+    pub first:Option<Hitch> = .None
+    pub worst:Option<Hitch> = .None
+    pub longest_input:Option<Hitch> = .None
+}
+pub struct Review { pub trial:Trial, pub pacing:Pacing }
+
+/// Recompute the complete series once from raw receipts. Never construct
+/// intervals from host submission or completion times. Preserve a known
+/// violation even if a different attempt is missing evidence.
+pub fn review(rows:[Observation],begin_us:u64,rss:Option<u64>,ceiling:Ceiling) -> Option<Review> {
+    if ceiling.interval_us == 0 || ceiling.input_us == 0 || rows.len() > 1000000 { return .None }
+    let t = analyze_window(rows,begin_us,rss,true) ?? return .None
+    let p = Pacing {ceiling:ceiling}
+    let longest:Option<u64> = .None
+    for i in 0..rows.len() {
+        let d = t.timeline[i]
+        let slow = d.input_delay_us is .Some(delay) && delay > ceiling.input_us
+        let late = d.interval_us is .Some(dt) && dt > ceiling.interval_us
+        if slow { p.slow_inputs += 1 }
+        if late { p.long_frames += 1 }
+        let peak = d.input_delay_us is .Some(delay) && (longest is .None || delay > (longest ?? 0))
+        if !peak && !late && !slow && d.frame != t.summary.worst_frame { continue }
+        let h = Hitch {prior:.None,current:.{observation:rows[i],display:d},long_frame:late,slow_input:slow}
+        if d.interval_us is .Some(_) && i > 0 { h.prior = .Some(.{observation:rows[i-1],display:t.timeline[i-1]}) }
+        if d.frame == t.summary.worst_frame { p.worst = .Some(h) }
+        if peak { longest = d.input_delay_us; p.longest_input = .Some(h) }
+        if (late || slow) && p.first is .None { p.first = .Some(h) }
+    }
+    if p.first is .Some(_) || t.summary.interval.p95_us > (rakt.timing.display_period_us(30) ?? return .None) { p.verdict = .Fail }
+    else if t.summary.complete { p.verdict = .Pass }
+    .Some(.{trial:move t,pacing:p})
+}
+
+priv fn test_clock() -> Vec<Observation> {
+    let rows:Vec<Observation> = []
+    for i in 0u64..120 {
+        let now = 10000+i*16667
+        rows.push(.{stamp:.{frame:i+1,tick:i,input_us:.Some(now-1000),presented_us:.Some(now),cut:i == 0},
+            focused:true,submit_us:50,acquire_us:5,wait_us:3,gpu_us:.Some(40)})
+    }
+    move rows
+}
+
+test "route pacing finds an isolated hitch even when the p99 and both targets pass" {
+    let rows = test_clock()
+    let limit = Ceiling {interval_us:66668,input_us:100000}
+    for i in 50..rows.len() {
+        let now = (rows[i].stamp.presented_us ?? 0)+50001
+        rows[i].stamp.presented_us = .Some(now)
+        if i > 50 { rows[i].stamp.input_us = .Some(now-1000) }
+    }
+    let .Some(a) = review(rows.view_of(),0,.Some(42),limit) else { assert false; return }
+    assert a.pacing.verdict == .Pass && a.trial.summary.stretch_60
+    for i in 50..rows.len() { rows[i].stamp.presented_us = .Some((rows[i].stamp.presented_us ?? 0)+1) }
+    let .Some(b) = review(rows.view_of(),0,.Some(42),limit) else { assert false; return }
+    assert b.trial.summary.target_30 && b.trial.summary.stretch_60 && b.trial.summary.interval.p99_us == 16667
+    assert b.pacing.verdict == .Fail && b.pacing.long_frames == 1 && b.pacing.slow_inputs == 0
+    let .Some(h) = b.pacing.first else { assert false; return }
+    let .Some(p) = h.prior else { assert false; return }
+    assert p.display.frame == 50 && h.current.display.frame == 51 && h.current.display.interval_us == .Some(66669)
+    assert h.current.observation.stamp.tick == 50 && h.current.display.input_delay_us == .Some(51002)
+    assert b.pacing.worst is .Some(w) && w.current.display.frame == 51
+    assert b.pacing.longest_input is .Some(l) && l.current.display.frame == 51
+}
+
+test "route pacing separates missing receipts, cuts and slow input, preserving ties" {
+    let rows = test_clock()
+    let limit = Ceiling {interval_us:16667,input_us:1000}
+    let .Some(a) = review(rows.view_of(),0,.Some(42),limit) else { assert false; return }
+    assert a.pacing.worst is .Some(w) && w.current.display.frame == 2
+    assert a.pacing.longest_input is .Some(l) && l.current.display.frame == 1 && l.prior is .None
+    rows[0].stamp.presented_us = .None
+    rows[2].stamp.cut = true
+    let .Some(b) = review(rows.view_of(),0,.Some(42),limit) else { assert false; return }
+    assert b.pacing.verdict == .Missing && b.pacing.worst is .Some(w) && w.current.display.frame == 4
+    assert b.trial.timeline[1].interval_us is .None && b.trial.timeline[2].interval_us is .None
+    rows[2].stamp.input_us = .Some(42333)
+    let .Some(c) = review(rows.view_of(),0,.Some(42),limit) else { assert false; return }
+    assert c.pacing.verdict == .Fail && c.pacing.slow_inputs == 1 && c.pacing.long_frames == 0
+    assert c.pacing.first is .Some(h) && h.slow_input && h.prior is .None && h.current.display.frame == 3
+    for i in 0..rows.len() { rows[i].stamp.presented_us = .None }
+    let .Some(d) = review(rows.view_of(),0,.None,limit) else { assert false; return }
+    assert d.pacing.verdict == .Missing && d.pacing.worst is .None && d.pacing.longest_input is .None
+    assert review(rows.view_of(),0,.None,.{interval_us:0,input_us:1}) is .None
+    rows[1].stamp.frame = 3
+    assert review(rows.view_of(),0,.None,limit) is .None
+}
