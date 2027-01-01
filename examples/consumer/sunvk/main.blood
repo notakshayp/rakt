@@ -1,0 +1,89 @@
+namespace sunvk
+
+priv fn pipeline(d:vulkan.Device,mut p:vulkan.Pen,k:rakt.shade.Kernel) -> Result<u64,vulkan.Fault>
+        needs { std.sys.Process,std.sys.Fs,vulkan.Heap,vulkan.Vk } {
+    let .Ok(source) = rakt.shade.write(k,.Glsl) else { return .Err(.{call:"write",code:-1}) }
+    let bytes = vulkan.compile(source,"comp","prism-results/sun/${k.name}") ?? return .Err(.{call:"compile",code:-1})
+    let m = match vulkan.shader(d,mut p,bytes.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_shader(d,m)
+    vulkan.compute(d,mut p,m)
+}
+priv fn floats(b:vulkan.Buffer,x:[f32]) -> bool needs { vulkan.Heap } {
+    if x.len() > b.size/4 { return false }
+    for i in 0..x.len() { if !vulkan.put32(b,i,std.f32.to_bits(x[i])) { return false } }
+    true
+}
+priv fn uints(b:vulkan.Buffer,x:[u32]) -> bool needs { vulkan.Heap } {
+    if x.len() > b.size/4 { return false }
+    for i in 0..x.len() { if !vulkan.put32(b,i,x[i]) { return false } }
+    true
+}
+priv fn dispatch(d:vulkan.Device,mut p:vulkan.Pen,q:u64,addresses:[u64],count:u64) -> bool needs { vulkan.Heap,vulkan.Vk } {
+    let words = vulkan.words()
+    for at in addresses { vulkan.add_address(mut words,at) }
+    vulkan.run(d,mut p,q,words,(count+63)/64)
+}
+priv fn replay(mut d:vulkan.Device,mut p:vulkan.Pen,b:Vec<vulkan.Buffer>,draw:u64,light:u64,mut r:suncheck.ResultRow) -> Result<bool,vulkan.Fault>
+        needs { vulkan.Heap,vulkan.Vk } {
+    let t = suncheck.trial() ?? return .Err(.{call:"trial",code:-1})
+    let pixels = suncheck.W*suncheck.H
+    let read = Vec.filled<u32>(pixels,0)
+    for i in 0..suncheck.FRAMES {
+        if !suncheck.step(mut t,i) { return .Err(.{call:"step",code:-1}) }
+        let n = suncheck.expected(i)
+        let near = rakt.sunpages.contacts(t.device)
+        if !floats(b[0],rakt.sunpages.jobs(t.device)) || !floats(b[1],rakt.sunpages.triangles(t.device)) ||
+           !uints(b[2],rakt.sunpages.indices(t.device)) || !uints(b[4],near) || !floats(b[5],t.words.view_of()) ||
+           !uints(b[7],[n.to_u32()]) || !uints(b[8],[pixels.to_u32(),near.len().to_u32()]) { return .Err(.{call:"upload",code:-1}) }
+        if vulkan.begin(d,mut p) is .Err(e) { return .Err(move e) }
+        vulkan.settle(d,mut p)
+        if n != 0 {
+            if !dispatch(d,mut p,draw,[b[0].address,b[1].address,b[2].address,b[3].address,b[7].address],n*4096) { return .Err(.{call:"depth",code:-1}) }
+            vulkan.settle(d,mut p)
+        }
+        if !dispatch(d,mut p,light,[b[5].address,b[1].address,b[4].address,b[3].address,b[6].address,b[8].address],pixels) { return .Err(.{call:"resolve",code:-1}) }
+        // finish waits for any submitted work before returning a fault.
+        let ns = vulkan.finish(mut d,mut p)?
+        for j in 0..pixels { read[j] = vulkan.get32(b[6],j) }
+        if !suncheck.check(t,mut r,read.view_of(),ns) { return .Err(.{call:"compare",code:-1}) }
+    }
+    .Ok(suncheck.finish(mut r))
+}
+priv fn release(d:vulkan.Device,mut b:Vec<vulkan.Buffer>) needs { vulkan.Vk } {
+    while b.len() > 0 { let q = b.pop() ?? return; vulkan.drop_buffer(d,move q) }
+}
+priv fn run(mut p:vulkan.Pen,mut r:suncheck.ResultRow) -> Result<bool,vulkan.Fault>
+        needs { std.sys.Process,std.sys.Fs,vulkan.Heap,vulkan.Vk } {
+    let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    r.device = d.name.clone()
+    r.software = d.kind == 4
+    defer vulkan.shut(move d)
+    let draw = match pipeline(d,mut p,rakt.kernels.sun_page_depth()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_pipeline(d,draw)
+    let light = match pipeline(d,mut p,rakt.kernels.sun_page_light()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_pipeline(d,light)
+    let l = suncheck.limits()
+    let pixels = suncheck.W*suncheck.H
+    let b:Vec<vulkan.Buffer> = []
+    defer release(d,mut b)
+    r.depth_bytes = l.pages*4096*4
+    for words in [l.redraws*6,l.faces*20,l.faces*l.redraws,l.pages*4096,16,pixels*6,pixels,1,2] {
+        let buf = match vulkan.buffer(mut d,mut p,words*4) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+        r.buffer_bytes += buf.size
+        b.push(move buf)
+    }
+    replay(mut d,mut p,b,draw,light,mut r)
+}
+
+pub fn main() -> u8 needs { std.sys.Process,std.sys.Fs,std.sys.Stdio,std.sys.Env } {
+    provide { vulkan.Heap,vulkan.Vk } {
+        std.sys.Fs.make_dir_all("prism-results/sun") ?? return 2
+        let p = vulkan.pen(262144) ?? return 2
+        let r = suncheck.ResultRow {}
+        let outcome = run(mut p,mut r)
+        vulkan.drop_pen(move p)
+        if outcome is .Err(e) { std.sys.Stdio.write_out("${e.call} ${e.code}\n") ?? return 3; return 1 }
+        std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+        if r.ok { 0 } else { 1 }
+    }
+}

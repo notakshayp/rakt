@@ -1,0 +1,219 @@
+namespace rakt.checks
+
+priv fn station_for(id:str,compiler:str) -> Option<rakt.calibration.Station> needs { std.sys.Process,std.sys.Stdio,std.sys.Fs,std.sys.Env } {
+    let system = if std.os.target() is .Windows {
+        let version = std.sys.Env.var("OS") ?? return .None
+        let arch = std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? return .None
+        "$version $arch"
+    } else { output(".","uname",["-srm"]) ?? return .None }
+    let processor = ""
+    if std.os.target() is .Windows {
+        processor = std.sys.Env.var("PROCESSOR_IDENTIFIER") ?? return .None
+    } else if std.os.target() is .MacOs {
+        processor = output(".","/usr/sbin/sysctl",["-n","machdep.cpu.brand_string"]) ?? return .None
+    } else {
+        let raw = std.sys.Fs.read_text("/proc/cpuinfo") ?? return .None
+        for line in raw.lines() {
+            let pair = std.text.split(line,":")
+            if pair.len() == 2 && (pair[0].trim() == "model name" || pair[0].trim() == "Hardware") {
+                processor = pair[1].trim().clone()
+                break
+            }
+        }
+        if processor.is_empty() { processor = output(".","uname",["-m"]) ?? return .None }
+    }
+    .Some(.{id:id.clone(),system:move system,processor:move processor,compiler:compiler.clone(),protocol:"prism-cpu-2",graphics:false})
+}
+
+// Use the sustained presentation lock on the Air. Inventory IDs and checkout
+// locations must never create independent locks on the same host.
+priv fn machine_lock() -> Option<str> needs { std.sys.Process,std.sys.Stdio,std.sys.Env } {
+    if std.os.target() is .MacOs { return air_profile_lock(".") }
+    if std.os.target() is .Windows { return presentation_lock_path(std.sys.Env.var("TEMP") ?? return .None) }
+    presentation_lock_path("/tmp")
+}
+
+priv fn station_parent(revision:str) -> Option<str> needs { std.sys.Process,std.sys.Stdio } {
+    let all = output(".","git",["show","-s","--format=%P",revision.clone()]) ?? return .None
+    if all.is_empty() { return .Some("") }
+    let parents = std.text.split(all," ")
+    .Some(parents[0].clone())
+}
+
+priv fn take_reading(consumer:str,station:rakt.calibration.Station,revision:str,plant:bool) -> Option<rakt.calibration.Receipt> needs { std.sys.Process,std.sys.Stdio } {
+    let parent = station_parent(revision) ?? return .None
+    let mode = if plant { "plant" } else { "record" }
+    let raw = output(consumer,exe("./station"),[mode,std.json.encode(station),revision.clone(),parent.clone()]) ?? return .None
+    let row = std.json.decode<rakt.calibration.Receipt>(raw) ?? return .None
+    if row.capture.plant != plant || row.capture.revision != revision || row.capture.parent != parent ||
+       std.json.encode(row.capture.station) != std.json.encode(station) || !station_valid(row) { return .None }
+    .Some(move row)
+}
+
+priv fn station_valid(row:rakt.calibration.Receipt) -> bool {
+    let c = row.capture
+    if c.station.graphics || c.station.protocol != "prism-cpu-2" || c.lines.len() != 30 || row.prices.features.len() != 9 ||
+       row.limit.hz != 30 || row.limit.cpu_us != 28000 || row.limit.gpu_us != 1 || row.limit.bytes != 600000000 { return false }
+    rakt.calibration.verify(row,row.prices.features.view_of(),row.limit)
+}
+
+priv fn save_document(capture:rakt.calibration.Capture,name:str,data:str) -> Option<str> needs { std.sys.Fs } {
+    let dir = "out/calibration/${capture.station.id}"
+    std.sys.Fs.make_dir_all(dir) ?? return .None
+    for i in 0u64..1000 {
+        let folder = "$dir/${capture.revision}-$i"
+        let made:Result<(),std.sys.IoError> = try std.sys.Fs.create_dir_mode(folder,448)
+        match made {
+            .Ok(_) => {
+                let path = "$folder/$name"
+                std.sys.Fs.write_atomic(path,data) ?? return .None
+                return .Some(move path)
+            }
+            .Err(e) => if !(e.kind is .Exists) { return .None }
+        }
+    }
+    .None
+}
+
+priv fn record_station(dir:str,id:str,plant:bool) -> u8 needs { std.sys.Process,std.sys.Stdio,std.sys.Fs,std.sys.Env } {
+    let revision = output(".","git",["rev-parse","--verify","HEAD"]) ?? return 2
+    let compiler = output(".","blood",["--version"]) ?? return 2
+    let station = station_for(id,compiler) ?? return 2
+    let consumer = stage_profile(revision,dir,"prism.calibration","station") ?? return 3
+    let lock = machine_lock() ?? return 3
+    if !acquire_presentation_lock(".",lock) { std.sys.Stdio.eprintln("Machine already in use or unavailable"); return 3 }
+    let result = take_reading(consumer,station,revision,plant)
+    if !release_presentation_lock(".",lock) { return 3 }
+    let row = result ?? { std.sys.Stdio.eprintln("Failed to validate machine measurement"); return 3 }
+    let path = save_document(row.capture,"receipt.json",std.json.encode(row)) ?? return 3
+    std.sys.Stdio.write_out("$path\n") ?? return 3
+    std.sys.Stdio.eprintln("$id $revision · 30 settings · ${row.capture.retries.len()} retries · ${row.prices.noisy} noisy · ${std.json.encode(row.selection)}")
+    if row.selection is .None { return 1 }
+    if row.prices.noisy != 0 { return 2 }
+    0
+}
+
+// The maintained fleet uses public role names. Operators still need to
+// check the physical inventory and foreground state before approving a run.
+priv fn fleet_ready(rows:[rakt.calibration.Capture]) -> bool {
+    let names = ["air-m5","mac-large","windows-desktop","linux-desktop"]
+    let hosts = ["Darwin ","Darwin ","Windows","Linux "]
+    if rows.len() < 8 { return false }
+    let target = rows[rows.len()-1].revision
+    for i in 0..names.len() {
+        let count = 0u64
+        let latest = ""
+        for row in rows {
+            if row.station.id != names[i] { continue }
+            if !row.station.system.starts_with(hosts[i]) || row.plant ||
+               (i == 0 && !row.station.processor.contains("M5")) { return false }
+            if count == 0 && row.revision == target { return false }
+            count += 1
+            latest = row.revision.clone()
+        }
+        if count < 2 || latest != target { return false }
+    }
+    true
+}
+
+priv fn read_history(paths:[str],fleet:bool) -> Option<Vec<rakt.calibration.History>> needs { std.sys.Fs } {
+    if paths.len() < 2 || paths.len() > 256 { return .None }
+    let rows:Vec<rakt.calibration.Capture> = []
+    let first = std.sys.Fs.read_regular_bounded_nofollow(paths[0],131072) ?? return .None
+    let base = std.json.decode<rakt.calibration.Receipt>(std.bytes.to_str(first.view_of()) ?? return .None) ?? return .None
+    if !station_valid(base) { return .None }
+    for i in 0..paths.len() {
+        let path = paths[i]
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path,131072) ?? return .None
+        let row = std.json.decode<rakt.calibration.Receipt>(std.bytes.to_str(raw.view_of()) ?? return .None) ?? return .None
+        if row.capture.station.graphics || row.capture.station.protocol != "prism-cpu-2" ||
+           !rakt.calibration.verify(row,base.prices.features.view_of(),base.limit) { return .None }
+        rows.push(move row.capture)
+    }
+    if fleet && !fleet_ready(rows.view_of()) { return .None }
+    rakt.calibration.history(rows.view_of(),base.prices.features.view_of(),base.limit)
+}
+
+pub fn calibrate_runs(args:Vec<str>) -> u8 needs { std.sys.Process,std.sys.Stdio,std.sys.Fs,std.sys.Env } {
+    if args.len() == 2 && args[0] == "replay" { return show_pairs(saved_pairs(args[1])) }
+    if !args.is_empty() && (args[0] == "history" || args[0] == "fleet") {
+        let rows = read_history(args.view_of()[1..],args[0] == "fleet") ?? { std.sys.Stdio.eprintln("Incomplete, incompatible or invalid history"); return 2 }
+        std.sys.Stdio.write_out("${std.json.encode(rows)}\n") ?? return 3
+        return rakt.calibration.gate(rows.view_of())
+    }
+    let pair = args.len() == 3 && args[0] == "pair"
+    let one = args.len() == 2 && (args[0] == "record" || args[0] == "plant")
+    if !(one || pair) || !rakt.calibration.inventory(args[1]) {
+        std.sys.Stdio.eprintln("Use blood run rakt.run.calibrate.main -- record ID, plant ID, pair ID REVISION|plant, replay PAIRS, history BASE NEXT ... or fleet RECEIPTS ...")
+        return 2
+    }
+    std.sys.Fs.make_dir_all("out/compare") ?? return 3
+    let dir = compare_run_dir() ?? return 3
+    let status = if pair { measure_pairs(dir,args[1],args[2]) } else { record_station(dir,args[1],args[0] == "plant") }
+    std.sys.Fs.remove_tree(dir) ?? return 3
+    status
+}
+
+priv fn timing_control(consumer:str,revision:str,compiler:str) -> Option<(rakt.calibration.Receipt,rakt.calibration.Line)> needs { std.sys.Process,std.sys.Stdio,std.sys.Fs,std.sys.Env } {
+    let station = station_for("suite",compiler) ?? return .None
+    let _ = output(consumer,"blood",["build","prism.calibration","--release","--lto","full","-o",exe("station")]) ?? return .None
+    let lock = machine_lock() ?? return .None
+    if !acquire_presentation_lock(".",lock) { return .None }
+    let trial = take_reading(consumer,station,revision,false)
+    let raw = output(consumer,exe("./station"),["control"])
+    if !release_presentation_lock(".",lock) { return .None }
+    let row = trial ?? return .None
+    let line = std.json.decode<rakt.calibration.Line>(raw ?? return .None) ?? return .None
+    .Some((move row,move line))
+}
+
+priv fn calibration_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs,std.sys.Env } {
+    recorded_calibration(mut r)
+    let name = "Measured machine budgets"
+    let (row,line) = timing_control(consumer,r.revision,r.compiler) ?? {
+        report(mut r,name,"fail","Could not collect an exclusive CPU run and its control","{}")
+        return
+    }
+    let data = "{\"receipt\":${std.json.encode(row)},\"control\":${std.json.encode(line)}}"
+    let lamp_index = 0u64
+    for i in 0..row.capture.lines.len() {
+        let q = row.capture.lines[i]
+        if q.name == "lamps" && q.amount == 64.0 { lamp_index = i }
+    }
+    let before = row.prices.timings[lamp_index]
+    let after = rakt.calibration.spread(line.cpu_ns.view_of()) ?? { report(mut r,name,"fail","Missing plant timing",data); return }
+    let note = "CPU · 9 features · 30 settings · ${row.capture.retries.len()} retries · ${row.prices.noisy} noisy · 64 lamps ${before.cpu.median} → ${after.median} ns with eight sorts"
+    if row.selection is .None || row.capture.lines[lamp_index].name != "lamps" || line.name != "lamps" ||
+       line.amount != 64.0 || line.work != 64 || !line.gpu_ns.is_empty() || line.bytes == 0 ||
+       (try std.sys.Fs.write_atomic("${r.dir}/machine-receipt.json",std.json.encode(row))) is .Err(_) {
+        report(mut r,name,"fail",note,data)
+        return
+    }
+    if before.noisy || !rakt.calibration.stable(line.cpu_ns.view_of()) {
+        report(mut r,name,"skip","$note · inconclusive lamp timings",data)
+    } else {
+        report(mut r,name,if rakt.calibration.slower(before.cpu,after) { "pass" } else { "fail" },note,data)
+    }
+    report(mut r,"Four-machine history","skip","Supply approved fanless Air, larger Mac, Windows and Linux receipts to rakt.run.calibrate.main fleet","{}")
+}
+
+test "machine fleet requires the same head on four stations and no control runs" {
+    let rows:Vec<rakt.calibration.Capture> = []
+    let names = ["air-m5","mac-large","windows-desktop","linux-desktop"]
+    let hosts = ["Darwin arm64","Darwin arm64","Windows_NT AMD64","Linux x86_64"]
+    for i in 0..names.len() {
+        for rev in ["base","head"] {
+            rows.push(.{station:.{id:names[i].clone(),system:hosts[i].clone(),processor:"fixture M5",compiler:"model",protocol:"test",graphics:false},
+                revision:rev.clone(),parent:"",game:"",plant:false,lines:[]})
+        }
+    }
+    assert fleet_ready(rows.view_of()) && !fleet_ready(rows.view_of()[..7])
+    rows[1].plant = true
+    assert !fleet_ready(rows.view_of())
+    rows[1].plant = false
+    rows[3].revision = "other"
+    assert !fleet_ready(rows.view_of())
+    rows[3].revision = "head"
+    rows[4].station.system = "Darwin arm64"
+    assert !fleet_ready(rows.view_of())
+}
