@@ -82,3 +82,33 @@ Run `blood test --engine native --release --show-output -k 'sustained profile ch
 Orbit and the four-view trial use the same 100 ms upper bound as the Air profile when waiting for a display timestamp. The previous two-slot path could retire a completed GPU command before the compositor had stamped its drawable. In the combined desktop test the first four-view mode had only 386 of 900 stamps. Orbit had 897, 832, 579 and 826, despite having all 900 GPU durations in every mode. The run failed the original coverage gates.
 
 The bounded wait occurs before retirement. It can delay subsequent submissions. Missing timestamps remain unavailable after the deadline, including on a covered or inactive desktop. The existing 90% four-view and 95% Orbit coverage gates still apply. Image comparisons continue to use immediate collection after the GPU has finished copying.
+
+## Isolated hitches
+
+A single long interval can be invisible at p99. After verifying the
+existing M5 archive, **M5 presentation hitches** checks both queued
+warm passes and the queued sustained pass. Keep the 30 Hz p95 target.
+Allow at most two rounded 30 Hz periods (66,668 µs) for any one
+interval and 100,000 µs from input sample to display. Equality passes.
+The ordinary 30 and 60 Hz percentile rows keep their definitions.
+Synchronous first and warm passes remain controls.
+
+The runner writes `survey/window-0.json` through `survey/window-5.json`
+after timing. Each contains its source pass digest, cache and scheduling
+mode, summary, first ceiling breach, worst interval, longest input delay
+and the corresponding crystal landmarks by one-based frame ID. Review
+the elapsed interval and both raw observations before attributing a
+stall. Host timings overlap. A failed or incomplete archive cannot
+supply a passing row. No readback is added to the timed loop.
+
+```sh
+blood test --engine native --release -k 'sustained profile exports the isolated hitch'
+```
+
+The portable control constructs 601 actual collision decisions, a
+matched camera orbit and supplied clocks. A 100,000 µs interval leaves
+both percentile targets passing. The extra row catches it and keeps
+frames 300–301 with the right poses and an 83,833 µs delay. The
+[renderer fixture](replay-windows.md#timing-and-imagery-from-the-same-attempt)
+checks separate imagery and clock faults. Neither test measures a
+foreground Mac.

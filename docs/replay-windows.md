@@ -123,3 +123,88 @@ blood run prism.evidence_windows --release > windows.json
 The timing command pre-renders the same three 64 × 48 fence views at ticks 24 and 25. It reports the median of seven 1,000-window batches, excluding rendering, report serialization and file writes. For the control copy only the revised `prism/evidence_windows.blood` into the SDK exported from [555ff6e](https://github.com/notakshayp/rakt/commit/555ff6e95f24064094131f520579baa92fbcf4e4).
 
 Three runs per build, interleaved on a shared Linux x86-64 host, gave batch medians of 349–429 ms before and 175–283 ms after. The median of those three was 400 ms before and 251 ms after. Each batch compared 2,424,000 stable pixels and the receipt digest matched. The original fence command and all seven existing files under `prism-results/replays` also matched byte for byte. The window now validates the three image buffers once, then reuses that validation when reading probes and comparing matched surfaces. This measures CPU inspection only. [Issue #67](https://github.com/notakshayp/rakt/issues/67)
+
+## Timing and imagery from the same attempt
+
+Use [the series verifier](../engine/route_series.blood) to compare a
+route without keeping every full image. The [standalone game](../examples/consumer/prism/sequence_receipts.blood)
+supplies a clean render and an independently rendered candidate at each
+tick, together with clock and memory fixtures. Only the renderer and
+verification work run here. Display, GPU and input times and the 64 MiB
+RSS figure in this fixture are supplied values. Use the [M5 trial](sustained.md#isolated-hitches)
+for device evidence.
+
+In the separate consumer run the following with Blood 0.0.19.
+
+```sh
+blood run prism.sequence_receipts --release > receipt.json
+cd prism-results/series
+jq '{visual,verdict,failed,summary,pacing}' planted.json
+jq '.series[148:150]' planted.json
+jq '{from_frame,frame,flash,stable:.window.surfaces.checked}' incident-4.json
+```
+
+The shared **Temporal route and hitches** row reopens all five series
+and the eight incident files. In the benchmark output the series names
+have a `series-` prefix. The frame IDs start at one and ticks at zero.
+
+| File | Attempts | Comparable pairs | Stable samples | Verdict |
+| --- | ---: | ---: | ---: | --- |
+| first | 56 | 55 | 139,728 | Pass |
+| warm | 56 | 55 | 139,728 | Pass |
+| sustained | 448 | 447 | 1,159,293 | Pass |
+| planted | 448 | 446 | 1,156,481 | Fail |
+| gaps | 56 | 52 | 132,808 | Missing |
+
+The first two passes reach their first display at 64,000 and 2,000 µs.
+For the three clean runs interval p50, p95, p99 and peak are all
+16,667 µs with zero misses. In the planted run p99 is still 16,667 µs,
+but frame 150 takes 100,000 µs. The sample-to-display delay reaches
+101,002 µs on frame 207. Both old percentile targets still pass.
+The new review reports one long interval and one slow input. It keeps
+frames 149 and 150 with their raw observations. The gap run cuts at
+frame 14 and loses presentation 24. Neither 24 nor 25 has an incoming
+interval. Both retain a rendered probe.
+
+Each incident is reloaded and reproduced twice from just the two ticks.
+Replacing the candidate with a clean image must stop the reproduction.
+
+| Ending frame | Fault | Evidence |
+| ---: | --- | --- |
+| 4 | Flash behind a moving rail | Pixel 2433, blue 0.750263 to 32. All 2,850 stable pixels are clean. |
+| 26 | Stale motion | One reprojection misses its surface |
+| 27 | Wrong mip | One stable probe takes another level |
+| 28 | Held RGB | The clean pan changes while the candidate holds the prior image |
+| 29 | Jitter | 0.25 px, with same-position comparisons unavailable |
+| 30 | Flash on a stable surface | Red 16 at pixel 1334 |
+| 31 | One-frame hole | One missing opaque sample |
+| 32 | Depth jump | One doubled depth |
+
+### Calling the verifier
+
+1. Start with `rakt.temporal.start_series` and a complete set of
+   `rakt.trials.Observation` rows, clock origin, optional measured RSS,
+   pacing ceilings and image tolerances. The fixture allows 0.1 px
+   drift, 1% depth error and 0.1 absolute linear colour error. The
+   separate flash threshold is a positive excess above 4 over the
+   current control at the same opaque surface and sample position.
+   This catches a new reveal while allowing legitimately bright motion.
+2. Give `record` the two views and the control probe index. It checks
+   frame, tick, cut, skip, dimensions and any supplied interval before
+   accepting either image. A rejected row can be corrected. Only the
+   prior clean image carries forward. The series keeps the candidate
+   inspection, including camera, ID, depth, projected size, tier,
+   texture residency, sample choice and motion, next to its display
+   interval and input delay. A skipped presentation can still have a
+   rendered image. This interface requires that image and a named probe.
+3. `finish_series` rejects a truncated route. A cut starts a new segment.
+   An unaligned view or insufficient surface evidence leaves comparison
+   missing. An observed failure takes priority over missing evidence.
+   Look at both `visual` and `pacing.verdict` before the combined verdict.
+   Clock-only review works independently through `rakt.trials.review`.
+4. The limit is 65,536 attempts for images and 1,000,000 for clock-only
+   review. All failures count. The first 32 image windows retain both
+   probes, the current control and the comparison. Use `reproduce` with
+   the game's own renders, the original frame numbers and the actual
+   incoming intervals. The old pair and surface functions retain their
+   existing evidence contract.
