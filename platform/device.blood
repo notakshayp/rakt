@@ -1964,3 +1964,93 @@ pub fn await_display(mut g:Renderer,max_us:u64) -> Result<DisplayReceipt,str> ne
     }
     collect_display(mut g,true)
 }
+
+pub extern service FinishCommands {
+    fn dispatch(e:u64,sel:u64,mut groups:MetalTriple,mut local:MetalTriple) = "objc_msgSend"
+}
+
+pub struct FinishReadback { pub data:std.bytes.Bytes, pub device:u64, pub ns:u64 }
+
+/// Synchronous parity check. Time only the compute dispatch and its blit.
+/// Whole RGBA8 rows preserve float bits including every completion tag.
+pub fn light_finishes(q:rakt.finish.Packet) -> Result<FinishReadback,str> needs { Cocoa,FinishCommands } {
+    let k = rakt.finish.kernel(q)
+    let .Ok(source) = rakt.shade.write(k,.Metal) else { return .Err("source") }
+    let pool = Cocoa.pool()
+    defer Cocoa.drain(pool)
+    let dev = default_device()
+    defer drop_object(dev)
+    if dev == 0 { return .Err("device") }
+    let code = native_text(source)
+    defer drop_object(code)
+    if code == 0 { return .Err("source") }
+    let library = Cocoa.three(dev,Cocoa.sel(c"newLibraryWithSource:options:error:"),code,0,0)
+    defer drop_object(library)
+    if library == 0 { return .Err("library") }
+    let name = native_text(k.name)
+    defer drop_object(name)
+    if name == 0 { return .Err("name") }
+    let kernel = Cocoa.one(library,Cocoa.sel(c"newFunctionWithName:"),name)
+    defer drop_object(kernel)
+    if kernel == 0 { return .Err("kernel") }
+    let pipeline = Cocoa.two(dev,Cocoa.sel(c"newComputePipelineStateWithFunction:error:"),kernel,0)
+    defer drop_object(pipeline)
+    let queue = Cocoa.send(dev,Cocoa.sel(c"newCommandQueue"))
+    defer drop_object(queue)
+    if queue == 0 || pipeline == 0 { return .Err("pipeline") }
+    let bytes = rakt.finish.output_bytes(q)
+    let rows = (bytes+2047)/2048
+    let upload = Cocoa.sel(c"newBufferWithBytes:length:options:")
+    let input = Cocoa.upload(dev,upload,rakt.finish.surface_bytes(q),0)
+    defer drop_object(input)
+    let lamps = Cocoa.upload(dev,upload,rakt.finish.light_bytes(q),0)
+    defer drop_object(lamps)
+    let numbers = Cocoa.upload(dev,upload,rakt.finish.constants(q),0)
+    defer drop_object(numbers)
+    let poison = std.bytes.Bytes.new()
+    poison.resize(rows*2048,255)
+    let out = Cocoa.upload(dev,upload,poison.view_of(),0)
+    defer drop_object(out)
+    let result = texture(dev,70,512,rows,true)
+    defer drop_object(result)
+    if input == 0 || lamps == 0 || numbers == 0 || out == 0 || result == 0 { return .Err("allocation") }
+    let cmd = Cocoa.send(queue,Cocoa.sel(c"commandBuffer"))
+    if cmd == 0 { return .Err("command") }
+    let enc = Cocoa.send(cmd,Cocoa.sel(c"computeCommandEncoder"))
+    if enc == 0 { return .Err("compute") }
+    let _ = Cocoa.one(enc,Cocoa.sel(c"setComputePipelineState:"),pipeline)
+    let bind = Cocoa.sel(c"setBuffer:offset:atIndex:")
+    let _ = Cocoa.three(enc,bind,input,0,0)
+    let _ = Cocoa.three(enc,bind,lamps,0,1)
+    let _ = Cocoa.three(enc,bind,out,0,2)
+    let _ = Cocoa.three(enc,bind,numbers,0,3)
+    let groups = MetalTriple {x:rakt.finish.groups(q),y:1,z:1}
+    let local = MetalTriple {x:64,y:1,z:1}
+    FinishCommands.dispatch(enc,Cocoa.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),mut groups,mut local)
+    let _ = Cocoa.send(enc,Cocoa.sel(c"endEncoding"))
+    let blit = Cocoa.send(cmd,Cocoa.sel(c"blitCommandEncoder"))
+    if blit == 0 { return .Err("blit") }
+    let copy = Cocoa.sel(c"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:")
+    let size = MetalTriple {x:512,y:rows,z:1}
+    let origin = MetalTriple {x:0,y:0,z:0}
+    Cocoa.blit_level(blit,copy,out,0,2048,0,mut size,result,0,0,mut origin)
+    let _ = Cocoa.send(blit,Cocoa.sel(c"endEncoding"))
+    let _ = Cocoa.send(cmd,Cocoa.sel(c"commit"))
+    let _ = Cocoa.send(cmd,Cocoa.sel(c"waitUntilCompleted"))
+    if Cocoa.send(cmd,Cocoa.sel(c"status")) != 4 { return .Err("submission") }
+    let a = Cocoa.seconds(cmd,Cocoa.sel(c"GPUStartTime"))
+    let b = Cocoa.seconds(cmd,Cocoa.sel(c"GPUEndTime"))
+    if !std.f64.is_finite(b) || !(b > a && a > 0.0 && b-a < 60.0) { return .Err("timing") }
+    let readback = std.bytes.Bytes.with_capacity(rows*2048)
+    let line = std.bytes.Bytes.new()
+    line.resize(2048,0)
+    for i in 0..rows {
+        if !scanline(result,mut line,i) { return .Err("readback") }
+        readback.push_bytes(line.view_of())
+    }
+    for j in bytes..readback.len() {
+        if readback.view_of()[j] != 255 { return .Err("overrun") }
+    }
+    readback.resize(bytes,0)
+    .Ok(.{device:Cocoa.send(dev,Cocoa.sel(c"registryID")),data:move readback,ns:((b-a)*1000000000.0).to_u64()})
+}

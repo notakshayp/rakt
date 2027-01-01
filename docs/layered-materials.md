@@ -16,7 +16,7 @@ One sample means one logical filtered map read, including each sampled mask. A p
 
 For **each** of 20 materials, require a mean absolute error of **at most 0.02** in scene-linear RGB against a separately sampled path trace. Render a 32 × 32 orthographic swatch and count every channel of every covered pixel once. Do not dilute the error with the background or apply exposure, clipping, tone mapping or gamma before measurement. The candidate integrates incident light directions. The independent reference samples scattering paths toward a studio environment or through glass to a lit backdrop. Turning off the studio lights must miss the same threshold on every swatch. Test individual features separately and check reflected plus transmitted energy under white illumination, excluding deliberate emission.
 
-Report the CPU cost per feature against a plain sample, the number of paths and pixels, quality limits and allocations. Distinguish an offline demonstration from game performance. MacBook Air timing, shared shaders and matching results on graphics devices remain open until measured.
+Report the CPU cost per feature against a plain sample, the number of paths and pixels, quality limits and allocations. Distinguish an offline demonstration from game performance. See [the shared shader comparison](#compare-with-the-cpu-and-traced-paths) for device evidence and its limits.
 
 ## Use a finish
 
@@ -97,7 +97,7 @@ Run `blood test --engine native --release -k 'material finish preserves light'`.
 | 1.10 | 0.10 | 16.694% | 37.913% |
 | 1.20 | 0.60 | 96.350% | 96.127% |
 
-The tests check both a sheet and a 2.5 mm pane within 0.000000001 absolute error, plus continuity at the blend boundaries. This is a CPU optical check. Device support and cost remain open.
+The tests check both a sheet and a 2.5 mm pane within 0.000000001 absolute error, plus continuity at the blend boundaries. These are double-precision optical checks. The shared shader uses the same weak-interface transition in single precision.
 
 ## Reproduce the comparison
 
@@ -226,22 +226,68 @@ frame 144  changed 426695 of 921600 pixels
 
 The film writes 288 frames at two samples per pixel. To resume a range, use `./finish-check film 144 288` for frames 144 through 287. An independent run of frame 120 matched the original uncompressed pixel values exactly. FFmpeg is optional for encoding the silent 12-second clip. Each frame is rendered offline at 1280 × 720. The studio approximates a window by a patch around the mirror direction and applies a depth blur near the edges. Use the swatches above for numerical comparisons.
 
-## Integration plan
+## Import a glTF finish
 
-Keep new file extensions behind the existing glTF validation boundary. A later adapter can combine checked scalar factors with sampled maps as follows. Count the requested reads, including separate UV transforms, before accepting a recipe. Reject unsupported required extensions and name them in diagnostics.
+Use `rakt.gltf.import_finishes(raw,resources,limits)` to read either JSON or GLB. It follows the [ordinary importer's](models.md) one-based IDs, resource policy, diagnostics and limits, with at most 4,096 materials. The original `import` still warns about optional extensions it cannot represent and rejects them when required. The opt-in result holds the original scene and checked `factors(doc,id)`. The [standalone example](../examples/consumer/finishcheck/import.blood) uses a single PNG, two mip chains, two UV sets and eight reads.
 
-| glTF extension | Proposed mapping and check |
+```blood
+priv fn mapped(doc:rakt.gltf.Finished,id:u64,uv:[rakt.gltf.Uv],
+               scale:f64,hand:f64) -> Option<rakt.finish.Material> {
+    let map = rakt.surface.cook_finish(doc,id,.Air) ?? return .None
+    let _ = rakt.finish.plan(.Air,[rakt.surface.finish_reads(map)]) ?? return .None
+    let sample = rakt.surface.finish_sample(map,uv,0,scale,hand) ?? return .None
+    .Some(sample.material)
+}
+```
+
+Cook once at load time. Count each active reference separately even if it shares a texture. Plan the whole stack including masks before sampling. `finish_bytes` counts resident mip bytes. The sampler accepts lit materials, supported bilinear PNGs, mip levels clamped to the last level and UV sets 0 or 1. Mask cutoff and blend alpha control coverage independently of transmission. Pass metres per mesh unit along the slab normal and the mesh tangent's fourth component (+1 or −1). Rotate both the resulting normal and tangent to world space together.
+
+| Khronos extension | Mapping and limits |
 | --- | --- |
-| `KHR_materials_clearcoat` | Coat strength from red and roughness from green. A separate coat normal needs a separate validated tangent frame before enabling that option. |
-| `KHR_materials_sheen` | Convert the color texture from sRGB. Preserve the roughness channel separately until the model supports a fabric width. |
-| `KHR_materials_anisotropy` | Rotate the tangent and bitangent by the asset angle, decode direction from red and green and scale strength by blue. Check mirrored UV handedness. |
-| `KHR_materials_transmission` and `KHR_materials_ior` | Transmission uses the red channel and a material index of refraction. Preserve coverage separately. |
-| `KHR_materials_volume` | Scale thickness from green into metres. For positive attenuation distance convert each color channel to an absorption coefficient using −log(color) / distance. Check black channels, infinite distances and overflow explicitly. |
+| [Clear coat](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_clearcoat) | Strength × red and roughness × green, with roughness floored at 0.05. All lobes use the same shading normal. A separate coat normal returns `separate_coat_normal` with its path. |
+| [Sheen](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_sheen) | Decode the color as sRGB, multiply by its linear factor and split the peak channel from the tint. Return roughness × linear alpha in `sheen_roughness`. The bounded velvet approximation has fixed width. |
+| [Anisotropy](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_anisotropy) | Rotate the decoded red/green direction in the tangent plane by the asset angle, then apply handedness. Blue scales strength. A collapsed active direction is invalid. |
+| [Transmission](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_transmission) and [IOR](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_ior) | Transmission × red and an index of 1–3, default 1.5. |
+| [Volume](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_volume) | Thickness × green × mesh scale in metres. For positive attenuation distance use −ln(color) / distance per channel. Omission means no absorption. Reject zero distance, black channels at finite distance, excessive absorption or scaled thickness above 10 m. |
 
-For the [shared shader](shared-shaders.md), start from the already sampled inputs. Send only active features and keep plain draws on their existing path. Check the layer count and every buffer length before packing. Check every conversion to single precision before dispatch. Compare all covered pixels, including transmitted offsets and total light under white illumination, with the CPU reference in the same camera. Run the disabled-light control and record separate results for software and physical devices.
+## Send a finish to a device
+
+After sampling, collect the visible `part` values of each checked stack in pixel order. Group together parts that share an incident light list. For point and spot lights supply power after distance and cone attenuation. For an environment multiply by the sample's solid angle and set `indirect`. Only those contributions receive ambient occlusion. `rakt.panels.sources` fills caller storage with a 1 × 1 to 64 × 64 midpoint grid for rectangles, discs, balls and tubes at one receiver position. Reuse it across the layers at that point. Narrow highlights and lights very close to the receiver need denser sampling. For the existing uncoated analytic fast path use `rakt.finish.panel`.
+
+1. Use `rakt.finish.integrate(hit,sources)` for the CPU result. For a dispatch call `packet(hits,sources)`. Keep batches within 65,536 hits, 4,096 sources and 67,108,864 pairs. The packer validates the lists and float conversions. It allocates at batch creation. Reuse the returned storage and cache compiled pipelines by `key`.
+2. Pass `kernel(packet)` to [the shared shader writer](shared-shaders.md). A single body computes the two endpoint energy shares, stretched GGX highlights, glass offsets, attenuation, direct and indirect response. The CPU samples textures, normalizes frames and supplies mask coverage. Sort by active features when practical. A mixed batch pays for their union.
+3. Bind `surface_bytes`, `light_bytes` and a writable buffer of `output_bytes`, followed by the eight-byte `constants` block. Use `groups` groups of 64. Read `response(packet,bytes,index)` for each part, rejecting any size error, bad completion tag or non-finite output. Sum reflection, emission, the weighted background at the exit offset and the uncovered straight-through fraction. Never multiply by mask coverage again.
+
+The physical base uses 64 input and 16 output bytes per part. Coat, sheen, anisotropy, transmission, a volume and glow each add 16 input bytes. Flakes add 32. Transmission, volume and glow each add 16 output bytes. Each light costs 32 bytes. `proof_packet` additionally accumulates unit white throughout the light loop, adding 16 bytes to the result. The ordinary variant omits the accumulator and returns `None` for `white`. The original plain draw continues to bypass the entire calculation.
+
+### Compare with the CPU and traced paths
+
+In the exported consumer, choose the runner for the host. `finishcheck.main --release -- sources` writes all three shader languages to `finish-results` without requiring a device.
+
+```sh
+blood run finishcheck.main --release -- sources
+blood run finishvk.main --release
+blood run finishmetal.main --release
+blood run finishdx.main --release
+```
+
+The [shared suite](benchmarks.md) selects validated Vulkan on Linux, Metal with `--metal` and Direct3D 12 with `--windows`. It checks all 812 pixels per swatch and the exact hit counts, buffer sizes and variants. Require maximum component error ≤0.001 for RGB, white and transit values, ≤0.00001 m for exit offsets, and white response ≤1.0001. The 0.02 traced-image threshold and dark control above still apply to each swatch. The decoded device picture can differ by at most one display code. Its reference half must match exactly. Eight additional hits exercise grazing glass, ambient occlusion, the four panel shapes, emission, coverage and two mirrored glTF samples. Run these with and without the white accumulator.
+
+On Linux x86-64 with Blood 0.0.19, llvmpipe (LLVM 19.1.7) produced the [same 52,675-byte PNG](evidence/finish-swatches.png) as the CPU. The device is on the left and traced paths on the right. Vulkan validation was silent. The 22 batches repeated every output word across four submissions each.
+
+| Metric | Software Vulkan |
+| --- | ---: |
+| Largest component difference from CPU | 0.000002406 |
+| Largest difference under white light | 0.000001989 |
+| Largest exit error including grazing controls | 3.293 µm |
+| Peak white response | 0.987584 |
+| Worst mean absolute error against paths | 0.001605 |
+| Smallest error with the studio off | 0.137283 |
+
+Each row records `device_ns`. Vulkan takes the median of three warm dispatches after one warm-up, Metal times the command including readback blit, and D3D12 times the command list including copies. These checks are offline. Their different timing intervals and a software implementation cannot establish a physical device budget.
 
 ## Limits
 
 - The reference follows one scattering event to a luminous studio or through a parallel pane. It does not simulate multiple bounces in a room, curved solid glass exits, interference, polarization or caustics. Sheen and glitter are bounded artistic approximations. The numerical target applies only to the fixed swatches.
 - Existing rendering entry points and texture loaders are unchanged. Texture limits count declared reads and cannot audit a game's own sampler. Alter the visual recipe separately from `rakt.surface.Local`.
-- The current route accepts an existing sample. The extensions and shared shader described above are future work. There is no graphics backend result, MacBook Air measurement or live frame-rate claim here.
+- The fixed comparisons cover software Vulkan. Metal, physical Vulkan, Direct3D 12 and MacBook Air timings still require their respective devices. The tolerances apply to these scenes. Use the double-precision CPU path for extreme grazing offsets that exceed single-precision accuracy.
