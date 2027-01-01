@@ -180,6 +180,10 @@ priv fn pipeline_named(dev:u64,lib:u64,geometry:bool,direct:bool,v:u64,f:u64) ->
 
 /// Return a stable error to the caller so the game can fall back to the CPU.
 priv fn configure(mut g:Renderer, shader:str, direct:bool) -> str needs { Cocoa } {
+    configure_library(mut g,shader,direct,"")
+}
+
+priv fn configure_library(mut g:Renderer,shader:str,direct:bool,path:str) -> str needs { Cocoa } {
     if g.device != 0 { return "already_initialized" }
     if shader.is_empty() { return "missing_shader" }
     let start = std.perf.now_ns()
@@ -189,9 +193,17 @@ priv fn configure(mut g:Renderer, shader:str, direct:bool) -> str needs { Cocoa 
     g.queue = Cocoa.send(g.device,Cocoa.sel(c"newCommandQueue"))
     if g.queue == 0 { return "command_queue" }
     let queue = std.perf.now_ns()
-    let source = native_text(shader)
-    defer drop_object(source)
-    let lib = Cocoa.three(g.device,Cocoa.sel(c"newLibraryWithSource:options:error:"),source,0,0)
+    let lib = if path.is_empty() {
+        let source = native_text(shader)
+        defer drop_object(source)
+        Cocoa.three(g.device,Cocoa.sel(c"newLibraryWithSource:options:error:"),source,0,0)
+    } else {
+        let name = native_text(path)
+        defer drop_object(name)
+        let url = Cocoa.one(Cocoa.cls(c"NSURL"),Cocoa.sel(c"fileURLWithPath:"),name)
+        if url == 0 { return "library_url" }
+        Cocoa.two(g.device,Cocoa.sel(c"newLibraryWithURL:error:"),url,0)
+    }
     if lib == 0 { return "shader_compilation" }
     defer drop_object(lib)
     let library = std.perf.now_ns()
@@ -399,6 +411,16 @@ priv fn fill_atlas(t:AtlasTransfer,atlas:rakt.spatial.TextureAtlas,first:u64) ne
 /// One BGRA8 color pass, reverse depth and a caller-owned shader.
 pub fn open_indexed(mut g:Renderer, shader:str) -> str needs { Cocoa } {
     let issue = configure(mut g,shader,true)
+    if issue.is_empty() { g.fallback_id = rakt.variants.source_id(shader) }
+    issue
+}
+
+/// Open the fallback from a read-only game installation. A missing or
+/// incompatible file is an explicit error before frames begin. There is
+/// no implicit source compilation on this path.
+pub fn open_indexed_library(mut g:Renderer,shader:str,dir:str,compiler:u64) -> str needs { Cocoa,std.sys.Fs } {
+    let entry = rakt.variants.read_library(dir,.Metal,compiler,shader) ?? return "missing_library"
+    let issue = configure_library(mut g,shader,true,entry.path)
     if issue.is_empty() { g.fallback_id = rakt.variants.source_id(shader) }
     issue
 }
@@ -774,6 +796,24 @@ pub fn capture_indexed(mut g:Renderer,cam:rakt.spatial.Camera,seconds:f64,width:
     let rows = capture_indexed_rows(mut g,cam,seconds,width,height)
     if rows.len() == 0 { return rows }
     rakt.pixels.png_rgb(width.to_u32(),height.to_u32(),rows)
+}
+
+/// Do this during loading, before the first live use of each indexed
+/// pipeline. Some drivers defer work until the first actual draw. Use the
+/// gameplay mesh, bindings and target format without presentation, image
+/// readback, lookup receipts or a change of selected program.
+pub fn prime_indexed(mut g:Renderer,cam:rakt.spatial.Camera,slot:u64,width:u64,height:u64) -> str needs { Cocoa } {
+    if g.device == 0 || g.warming || pending_indexed(g) != 0 || !extent(width,height) ||
+       slot > g.programs.states.len() || slot >= rakt.variants.MAX_SLOTS ||
+       !rakt.spatial.projection_valid(rakt.spatial.projection(cam,width,height)) { return "program_prime" }
+    let target = texture(g.device,80,width,height,true)
+    defer drop_object(target)
+    if target == 0 { return "prime_target" }
+    let saved = g.programs.active
+    g.programs.active = slot
+    let result = draw_indexed(mut g,cam,0.0,target,0,0)
+    g.programs.active = saved
+    result
 }
 
 /// Uncompressed RGB scanlines with a zero filter byte at each row start,
@@ -1559,6 +1599,8 @@ pub struct ProgramArchive {
     pub limits:rakt.variants.Limits
     /// Optional read-only directory in the trusted installed game.
     pub packaged_directory:str = ""
+    /// Optional installed metallibs. Missing libraries compile on the worker.
+    pub library_directory:str = ""
 }
 
 @derive(Copy,std.Json)
@@ -1567,6 +1609,8 @@ pub struct Warmup {
     pub disk_bytes:u64 = 0
     pub packaged_archive:bool = false
     pub libraries:u64 = 0
+    pub precompiled:u64 = 0
+    pub library_bytes:u64 = 0
     pub archive_hits:u64 = 0
     pub compiled:u64 = 0
     pub rejected:bool = false
@@ -1609,11 +1653,29 @@ priv fn metal_archive(device:u64,path:str) -> u64 needs { ProgramMetal } {
     ProgramMetal.two(device,ProgramMetal.sel(c"newBinaryArchiveWithDescriptor:error:"),desc,0)
 }
 
-priv fn program_descriptor(device:u64,code:str) -> u64 needs { ProgramMetal } {
+priv fn worker_library(device:u64,code:str,config:ProgramArchive,mut info:Warmup)
+                -> u64 needs { ProgramMetal,std.sys.Fs } {
+    if !config.library_directory.is_empty() {
+        if rakt.variants.read_library(config.library_directory,.Metal,config.compiler,code) is .Some(entry) {
+            let url = file_url(entry.path)
+            let size = entry.data.len()+rakt.variants.STAMP_BYTES
+            if url != 0 && size <= config.limits.disk_bytes-info.library_bytes {
+                let loaded = ProgramMetal.two(device,ProgramMetal.sel(c"newLibraryWithURL:error:"),url,0)
+                if loaded != 0 {
+                    info.precompiled += 1
+                    info.library_bytes += size
+                    return loaded
+                }
+            }
+        }
+    }
     if code.is_empty() { return 0 }
     let text = worker_string(code)
     defer worker_drop(text)
-    let lib = ProgramMetal.three(device,ProgramMetal.sel(c"newLibraryWithSource:options:error:"),text,0,0)
+    ProgramMetal.three(device,ProgramMetal.sel(c"newLibraryWithSource:options:error:"),text,0,0)
+}
+
+priv fn program_descriptor(lib:u64) -> u64 needs { ProgramMetal } {
     defer worker_drop(lib)
     if lib == 0 { return 0 }
     let v = worker_string("drawWorld")
@@ -1733,7 +1795,8 @@ priv fn compile_route(device:u64,config:ProgramArchive,id:str,sources:Vec<str>,m
             built.states.push(state)
             continue
         }
-        let d = program_descriptor(device,sources[i])
+        let lib = worker_library(device,sources[i],config,mut built.info)
+        let d = program_descriptor(lib)
         if d == 0 { built.error = "variant_library"; return }
         defer worker_drop(d)
         built.info.libraries += 1

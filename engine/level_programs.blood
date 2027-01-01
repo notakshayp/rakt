@@ -1,0 +1,177 @@
+namespace rakt.variants
+
+/// A material pass reachable from a level, including optional paths.
+/// A key names one pipeline state in the selected renderer ABI.
+@derive(Copy)
+pub struct Use {
+    pub key:Key
+    pub chance:f64
+    pub first_tick:u64
+}
+
+priv struct Demand {
+    key:Key
+    first:u64
+    chance:f64
+    attempts:u64 = 0
+}
+
+/// Enumerate the whole level, before stripping the catalog. Actual misses
+/// outrank estimates. Break ties by likelihood, encounter tick and original
+/// order. A key shared by rooms retains its best chance and earliest tick.
+pub fn cook_level(build:u64,slots:u64,uses:[Use],history:[Miss]) -> Result<Manifest,str> {
+    if build == 0 { return .Err("variant_build") }
+    if slots == 0 || slots > MAX_SLOTS { return .Err("variant_capacity") }
+    if uses.len() > 65536 || history.len() > MAX_SLOTS { return .Err("variant_count") }
+    let table:Map<Key,u64> = Map.new()
+    let rows:Vec<Demand> = []
+    for u in uses {
+        if !(u.chance >= 0.0 && u.chance <= 1.0) { return .Err("variant_chance") }
+        if table.lookup(u.key) is .Some(i) {
+            rows[i].first = std.num.min(rows[i].first,u.first_tick)
+            rows[i].chance = std.f64.max(rows[i].chance,u.chance)
+        } else {
+            table.insert(u.key,rows.len())
+            rows.push(.{key:u.key,first:u.first_tick,chance:u.chance})
+        }
+    }
+    for miss in history {
+        if miss.build == 0 || miss.attempts == 0 { return .Err("variant_receipt") }
+        if miss.build != build { continue }
+        if table.lookup(miss.key) is .Some(i) {
+            if rows[i].attempts != 0 { return .Err("duplicate_receipt") }
+            rows[i].attempts = miss.attempts
+        } else {
+            if rows.len() == 65536 { return .Err("variant_count") }
+            table.insert(miss.key,rows.len())
+            rows.push(.{key:miss.key,first:std.u64.MAX,chance:0.0,attempts:miss.attempts})
+        }
+    }
+    let order = Vec.with_capacity<u64>(rows.len())
+    for i in 0..rows.len() { order.push(i) }
+    order.sort_by(|a,b|
+        if rows[a].attempts != rows[b].attempts { if rows[a].attempts > rows[b].attempts { .Less } else { .Greater } }
+        else if rows[a].chance != rows[b].chance { if rows[a].chance > rows[b].chance { .Less } else { .Greater } }
+        else if rows[a].first != rows[b].first { if rows[a].first < rows[b].first { .Less } else { .Greater } }
+        else if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    let used = Vec.with_capacity<Key>(order.len())
+    for i in order { used.push(rows[i].key) }
+    .Ok(.{build:build,slots:slots,used:move used})
+}
+
+pub const FIRST_NS:u64 = 2000000000
+pub const FRAME_NS:u64 = 33000000
+pub const SOURCE_CAP:u64 = 8388608
+
+/// Measure submission and selection together, separately from the interval
+/// between display receipts. Keep the raw samples for independent checking.
+@derive(std.Json)
+pub struct Startup {
+    pub first_ns:u64
+    /// From renderer setup through all first-use draws, before game time
+    /// starts. Keep these real costs in the launch budget on a cold device.
+    pub ready_ns:u64 = 0
+    pub prime:Vec<u64> = []
+    pub waiting:Vec<u64> = []
+    pub playing:Vec<u64> = []
+    pub foreground_builds:u64 = 0
+}
+
+@derive(Copy,std.Json)
+pub struct Pacing {
+    pub ok:bool
+    pub worst_ns:u64
+    pub slow:u64
+    pub pending_slow:u64
+}
+
+pub fn startup_cost(s:Startup) -> Option<Pacing> {
+    if s.first_ns == 0 || s.ready_ns < s.first_ns || s.prime.is_empty() || s.prime.len() > MAX_SLOTS ||
+       s.waiting.is_empty() || s.waiting.len() > 4096 ||
+       s.playing.is_empty() || s.playing.len() > 4096 || s.first_ns < s.waiting[0] { return .None }
+    // The first completed fallback includes its own prime and first
+    // submission. Every later draw must fit strictly after that point.
+    if s.prime[0] == 0 || s.prime[0] > s.first_ns-s.waiting[0] { return .None }
+    let remaining = s.ready_ns-s.first_ns
+    for i in 1..s.prime.len() {
+        let t = s.prime[i]
+        if t == 0 || t > remaining { return .None }
+        remaining -= t
+    }
+    for i in 1..s.waiting.len() {
+        if s.waiting[i] > remaining { return .None }
+        remaining -= s.waiting[i]
+    }
+    let peak = 0u64
+    let pending = 0u64
+    let slow = 0u64
+    for t in s.waiting {
+        if t == 0 { return .None }
+        if t > FRAME_NS { pending += 1 }
+        peak = std.num.max(peak,t)
+    }
+    for t in s.playing {
+        if t == 0 { return .None }
+        if t > FRAME_NS { slow += 1 }
+        peak = std.num.max(peak,t)
+    }
+    .Some(.{ok:s.ready_ns < FIRST_NS && s.foreground_builds == 0 && peak <= FRAME_NS,
+            worst_ns:peak,slow:slow,pending_slow:pending})
+}
+
+/// Run outside the timing pass. Compare every pending image to the
+/// known-good fallback. Returning to a good image cannot erase a mismatch.
+@derive(Copy,std.Json)
+pub struct LoadingReport {
+    pub checked:u64 = 0
+    pub different:u64 = 0
+    pub first_wrong:Option<u64> = .None
+}
+
+priv fn observe_image(mut r:LoadingReport,different:bool) {
+    if different {
+        if r.different == 0 { r.first_wrong = .Some(r.checked) }
+        r.different += 1
+    }
+    r.checked += 1
+}
+
+/// Compare raw pixel buffers. For PNG evidence use loading_pngs, since
+/// the same pixels may have several different file encodings.
+pub fn loading_images(reference:[u8],frames:[std.bytes.Bytes]) -> Option<LoadingReport> {
+    if reference.is_empty() || frames.is_empty() || frames.len() > 4096 { return .None }
+    let r = LoadingReport {}
+    for i in 0..frames.len() {
+        if frames[i].is_empty() { return .None }
+        observe_image(mut r,frames[i].view_of() != reference)
+    }
+    .Some(r)
+}
+
+priv fn loading_rgba(png:[u8],width:u64,height:u64) -> Option<Vec<u8>> {
+    let image = rakt.assets.png_pixels(png,std.num.max(width,height)) ?? return .None
+    if image.width != width || image.height != height { return .None }
+    .Some(move image.rgba)
+}
+
+/// Check two distinct loading views and the program published after them.
+/// Each pending frame must match one view exactly. Count departures from
+/// the baseline so the caller can check its chosen control frame. Decode
+/// one pending frame at a time, keeping only the two references.
+pub fn loading_pngs(reference:[u8],alternate:[u8],pending:[std.bytes.Bytes],published:[u8],
+                    width:u64,height:u64) -> Option<LoadingReport> {
+    if pending.is_empty() || pending.len() > 4096 || width == 0 || height == 0 { return .None }
+    let base = loading_rgba(reference,width,height) ?? return .None
+    let control = loading_rgba(alternate,width,height) ?? return .None
+    if control == base { return .None }
+    let r = LoadingReport {}
+    for file in pending {
+        let pixels = loading_rgba(file.view_of(),width,height) ?? return .None
+        let changed = pixels != base
+        if changed && pixels != control { return .None }
+        observe_image(mut r,changed)
+    }
+    let ready = loading_rgba(published,width,height) ?? return .None
+    if ready == base || ready == control { return .None }
+    .Some(r)
+}

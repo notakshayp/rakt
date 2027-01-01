@@ -25,7 +25,7 @@ priv struct ProgramWalk {
     audit:rakt.mac.ProgramAudit
 }
 
-priv fn walk_programs(mut g:rakt.mac.Renderer,win:u64,m:rakt.variants.Manifest)
+priv fn walk_programs(mut g:rakt.mac.Renderer,win:u64,m:rakt.variants.Manifest,mut startup:rakt.variants.Startup)
        -> Result<ProgramWalk,str> needs { rakt.mac.Cocoa,std.sys.Clock } {
     let rows = Vec.with_capacity<OrbitFrame>(120)
     let first:Vec<Encounter> = []
@@ -56,7 +56,9 @@ priv fn walk_programs(mut g:rakt.mac.Renderer,win:u64,m:rakt.variants.Manifest)
         let before = rakt.mac.host_us()
         let .Ok(cost) = rakt.mac.observe_indexed(mut g,pose,1.0+phase*4.0,i+1,false) else { return .Err("present") }
         let elapsed = rakt.mac.host_us()-before
-        if spent+elapsed*1000 > 33333333 { stalls += 1 }
+        let frame_ns = std.sys.Clock.now()-start
+        startup.playing.push(frame_ns)
+        if frame_ns > rakt.variants.FRAME_NS { stalls += 1 }
         if i%15 == 0 {
             let event = Encounter {frame:i+1,slot:slot,lookup_ns:spent,present_us:elapsed,gpu_us:cost.gpu_us}
             if i < 60 { first.push(event) } else { repeated.push(event) }
@@ -96,31 +98,41 @@ priv fn verify_programs(mut g:rakt.mac.Renderer,m:rakt.variants.Manifest,base:st
     true
 }
 
-priv fn program_route(base:str,material:str,relief:str,dir:str,mode:str,packaged_dir:str) -> str
+priv fn program_route(base:str,material:str,relief:str,dir:str,mode:str,resources:str) -> str
        needs { rakt.mac.Cocoa,rakt.mac.ProgramMetal,std.sys.Clock,std.sys.Fs,std.tasks.Tasks } {
     let pool = rakt.mac.Cocoa.pool()
     defer rakt.mac.Cocoa.drain(pool)
-    let m = inspection_route()
+    let m = inspection_plan() ?? return "level_programs"
+    let route = inspection_route()
     let programs:Vec<rakt.mac.Program> = [
         .{key:.{material:9,pass_id:1},source:""},
-        .{key:m.used[3],source:""},
-        .{key:m.used[0],source:material.clone()},
-        .{key:m.used[1],source:relief.clone()}
+        .{key:route.used[3],source:""},
+        .{key:route.used[0],source:material.clone()},
+        .{key:route.used[1],source:relief.clone()}
     ]
     let config = rakt.mac.ProgramArchive {directory:"$dir/program-cache",compiler:1,limits:.{source_bytes:16384,disk_bytes:1048576}}
-    if mode == "packaged" {
-        config.packaged_directory = packaged_dir.clone()
+    let shipped = mode == "packaged" || mode == "installed"
+    let cooked = mode == "cooked" || mode == "installed"
+    if cooked {
+        config.compiler = 2
+        config.library_directory = "$resources/program-libraries"
+        config.directory = "$dir/program-cooked-cache"
+    }
+    if shipped {
+        config.packaged_directory = "$resources/program-archive"
         config.directory = "$dir/program-package-cache"
     }
-    if mode == "cold" || mode == "packaged" {
+    if mode == "cold" || mode == "cooked" || shipped {
         for name in ["pipelines.bin","pipelines.id","pipelines.next"] {
             let path = "${config.directory}/$name"
             if std.sys.Fs.exists(path) ?? false { std.sys.Fs.remove(path) ?? return "clean_cache" }
         }
     }
     let g = rakt.mac.Renderer {}
+    let startup = rakt.variants.Startup {first_ns:0,waiting:Vec.with_capacity(4096),playing:Vec.with_capacity(120)}
     let start = std.sys.Clock.now()
-    let issue = rakt.mac.open_indexed(mut g,base)
+    let issue = if cooked { rakt.mac.open_indexed_library(mut g,base,config.library_directory,config.compiler) }
+                else { rakt.mac.open_indexed(mut g,base) }
     let base_ns = std.sys.Clock.now()-start
     if !issue.is_empty() { rakt.mac.shutdown(mut g); return issue }
     let win = rakt.mac.make_window("Prism    /    Pipeline cache    /    $mode")
@@ -129,8 +141,9 @@ priv fn program_route(base:str,material:str,relief:str,dir:str,mode:str,packaged
     defer rakt.mac.shutdown(mut g)
     if !rakt.mac.install(mut g,rakt.mac.window_view(win)) || !rakt.mac.resize(mut g,960,540) ||
        !rakt.mac.upload_mesh(mut g,shape(false)).is_empty() { return "setup" }
-    let fallback = rakt.mac.capture_indexed(mut g,camera(false),0.0,320,180)
-    if fallback.len() == 0 { return "fallback" }
+    let initial = std.sys.Clock.now()
+    if !rakt.mac.prime_indexed(mut g,camera(false),0,960,540).is_empty() { return "fallback_prime" }
+    startup.prime.push(std.sys.Clock.now()-initial)
     let bad = false
     let begin = std.sys.Clock.now()
     let planned = rakt.mac.begin_programs(mut g,m,programs.view_of(),config)
@@ -139,14 +152,16 @@ priv fn program_route(base:str,material:str,relief:str,dir:str,mode:str,packaged
     let ready = std.sync.WaitFlag.new()
     let prepared = scope {
         let worker = fork { rakt.mac.prepare_programs(request,ready) }
-        let draws:u64 = 0
-        while draws == 0 || !ready.is_set() {
+        while startup.waiting.is_empty() || !ready.is_set() {
             let frame = rakt.mac.Cocoa.pool()
             defer rakt.mac.Cocoa.drain(frame)
-            if rakt.mac.select_program(mut g,m.build,m.used[0]) != 0 ||
-               rakt.mac.capture_indexed(mut g,camera(false),0.0,320,180).view_of() != fallback.view_of() ||
-               !rakt.mac.poll_window(win) || !rakt.mac.present_indexed(mut g,camera(false),0.0).is_empty() { bad = true; break }
-            draws += 1
+            if startup.waiting.len() == 4096 || !rakt.mac.poll_window(win) { bad = true; break }
+            let tick = std.sys.Clock.now()
+            if rakt.mac.select_program(mut g,m.build,route.used[0]) != 0 ||
+               !rakt.mac.present_indexed(mut g,camera(false),0.0).is_empty() { bad = true; break }
+            let now = std.sys.Clock.now()
+            if startup.waiting.is_empty() { startup.first_ns = now-start }
+            startup.waiting.push(now-tick)
         }
         std.tasks.Task.join_ok(move worker)
     }
@@ -156,15 +171,34 @@ priv fn program_route(base:str,material:str,relief:str,dir:str,mode:str,packaged
     if built is .Err(reason) { return reason.clone() }
     let .Ok(info) = built else { return "worker" }
     if bad { return "loading_fallback" }
-    let result = walk_programs(mut g,win,m)
+    for slot in 1u64..3 {
+        let at = std.sys.Clock.now()
+        if !rakt.mac.prime_indexed(mut g,camera(false),slot,960,540).is_empty() { return "program_prime" }
+        startup.prime.push(std.sys.Clock.now()-at)
+    }
+    startup.ready_ns = std.sys.Clock.now()-start
+    let result = walk_programs(mut g,win,route,mut startup)
     if result is .Err(reason) { return reason.clone() }
     let .Ok(walk) = result else { return "route" }
-    let matched = verify_programs(mut g,m,fallback,dir,mode)
-    let expected = if mode == "cold" { 0u64 } else { 2u64 }
+    startup.foreground_builds = walk.audit.unexpected
+    let pacing = rakt.variants.startup_cost(startup) ?? return "program_samples"
+    let receipts = rakt.mac.program_misses(g)
+    let uses = inspection_uses()
+    let .Ok(next) = rakt.variants.cook_level(m.build,5,uses.view_of(),receipts) else { return "program_feedback" }
+    let feedback = receipts.len() == 2 && receipts[0].attempts == 30 && receipts[1].attempts == 30 &&
+        next.used == [route.used[2],route.used[3],route.used[0],route.used[1]]
+    // The last play frame requests an absent key. Keep PNG generation
+    // after all timing. The guard verifies the actual pending drawables.
+    if walk.stats.active != 0 { return "last_slot" }
+    let fallback = rakt.mac.capture_indexed(mut g,camera(false),0.0,320,180)
+    if fallback.is_empty() { return "fallback_capture" }
+    let matched = verify_programs(mut g,route,fallback,dir,mode)
+    let expected = if mode == "cold" || mode == "cooked" { 0u64 } else { 2u64 }
     let ok = matched && info.background && info.archive_hits == expected && info.compiled == 2-expected &&
-        info.packaged_archive == (mode == "packaged") &&
+        info.packaged_archive == shipped && feedback && pacing.ok &&
+        info.precompiled == (if cooked { 2 } else { 0 }) && (info.library_bytes != 0) == cooked &&
         info.libraries == 2 && info.source_bytes > 0 && info.disk_bytes > 128 && info.disk_bytes <= config.limits.disk_bytes && !info.rejected
-    "{\"ok\":$ok,\"mode\":\"$mode\",\"base_ns\":$base_ns,\"load_ns\":$load_ns,\"matched\":$matched,\"warmup\":${std.json.encode(info)},\"walk\":${std.json.encode(walk)}}"
+    "{\"ok\":$ok,\"mode\":\"$mode\",\"base_ns\":$base_ns,\"load_ns\":$load_ns,\"matched\":$matched,\"feedback\":$feedback,\"fallback_library\":$cooked,\"startup\":${std.json.encode(startup)},\"pacing\":${std.json.encode(pacing)},\"warmup\":${std.json.encode(info)},\"walk\":${std.json.encode(walk)}}"
 }
 
 priv fn rebuild(mut g:rakt.mac.Renderer,m:rakt.variants.Manifest,programs:[rakt.mac.Program],
@@ -232,6 +266,7 @@ priv fn guard_programs(base:str,material:str,dir:str) -> str
        needs { rakt.mac.Cocoa,rakt.mac.ProgramMetal,std.sys.Clock,std.sys.Fs,std.tasks.Tasks } {
     let pool = rakt.mac.Cocoa.pool()
     defer rakt.mac.Cocoa.drain(pool)
+    let loading = guard_loading(base,material,dir) ?? return "loading_images"
     let g = rakt.mac.Renderer {}
     defer rakt.mac.shutdown(mut g)
     if !rakt.mac.open_indexed(mut g,base).is_empty() || !rakt.mac.upload_mesh(mut g,shape(false)).is_empty() {
@@ -273,7 +308,7 @@ priv fn guard_programs(base:str,material:str,dir:str) -> str
     let events = rakt.mac.unexpected_programs(g)
     if events.len() != 1 || events[0].key != k || events[0].build != m.build { return "missing_event" }
     let aliases = "{\"cold\":${std.json.encode(alias_cold)},\"warm\":${std.json.encode(alias_warm)},\"matched\":true}"
-    "{\"ok\":true,\"source_refused\":true,\"stale_rejected\":${changed.rejected},\"corrupt_rejected\":${repair.rejected},\"cancelled\":true,\"rollback\":true,\"disk_bytes\":${small.disk_bytes},\"aliases\":$aliases,\"control\":${std.json.encode(events[0])}}"
+    "{\"ok\":true,\"loading\":${std.json.encode(loading)},\"source_refused\":true,\"stale_rejected\":${changed.rejected},\"corrupt_rejected\":${repair.rejected},\"cancelled\":true,\"rollback\":true,\"disk_bytes\":${small.disk_bytes},\"aliases\":$aliases,\"control\":${std.json.encode(events[0])}}"
 }
 
 priv fn disk_plan() -> str {

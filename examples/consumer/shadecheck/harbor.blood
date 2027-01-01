@@ -1,0 +1,181 @@
+namespace shadecheck
+
+// Keep recording separate so the completion control submits the exact
+// same commands and copies as a real loading frame.
+priv fn port_record(mut d:vulkan.Device,mut p:vulkan.Pen,mut colors:Vec<vulkan.Image>,mut z:vulkan.Image,
+                  background:vulkan.Buffer,out:vulkan.Buffer,pipeline:u64,tick:u64) -> bool
+        needs { vulkan.Vk,vulkan.Heap } {
+    if pipeline == 0 || tick >= 120 || vulkan.begin(d,mut p) is .Err(_) { return false }
+    vulkan.into(d,mut p,mut colors,mut z,[[0.0,0.0,0.0,1.0]])
+    let w = vulkan.words()
+    vulkan.add_address(mut w,background.address)
+    vulkan.add_word(mut w,tick.to_u32())
+    let drawn = vulkan.draw(d,mut p,pipeline,w,3,1)
+    vulkan.done_drawing(d)
+    if !drawn || !vulkan.copy_out(d,mut p,mut colors[0],out) { return false }
+    true
+}
+
+/// Submit a 320 by 180 game frame. Only the submitter knows whether a
+/// fence is in use. finish waits through transient errors after submission
+/// and returns immediately for errors before the queue accepted work.
+priv fn port_draw(mut d:vulkan.Device,mut p:vulkan.Pen,mut colors:Vec<vulkan.Image>,mut z:vulkan.Image,
+                  background:vulkan.Buffer,out:vulkan.Buffer,pipeline:u64,tick:u64) -> bool
+        needs { vulkan.Vk,vulkan.Heap } {
+    if !port_record(mut d,mut p,mut colors,mut z,background,out,pipeline,tick) { return false }
+    vulkan.finish(mut d,mut p) is .Ok(_)
+}
+
+priv fn port_pixels(out:vulkan.Buffer,map:[u32],slot:u64,tick:u64,capture:bool) -> Option<std.bytes.Bytes>
+        needs { vulkan.Heap } {
+    let palette = prism.harbor_colors(slot)
+    let scan = std.bytes.Bytes.new()
+    for y in 0u64..180 {
+        if capture { scan.push_byte(0) }
+        for x in 0u64..320 {
+            let c = vulkan.get32(out,y*320+x)
+            let rgb = ((c&255)<<16) | (c&65280) | ((c>>16)&255)
+            if c>>24 != 255 || rgb != prism.harbor_pixel(map,palette.view_of(),x,y,tick) { return .None }
+            if capture { scan.push_u24_be(rgb) }
+        }
+    }
+    if capture { return .Some(rakt.pixels.png_rgb(320,180,scan.view_of())) }
+    .Some(move scan)
+}
+
+priv fn port_audit(out:vulkan.Buffer,map:[u32],slot:u64,tick:u64,file:str) -> bool
+        needs { vulkan.Heap,std.sys.Fs } {
+    let pixels = port_pixels(out,map,slot,tick,!file.is_empty()) ?? return false
+    if !file.is_empty() { std.sys.Fs.write_atomic(file,pixels.view_of()) ?? return false }
+    true
+}
+
+priv fn drop_port(d:vulkan.Device,move result:PortPrograms) needs { vulkan.Vk } {
+    for state in result.states { vulkan.drop_pipeline(d,state) }
+}
+
+priv fn port_trial(mode:str,pictures:bool) -> str
+        needs { vulkan.Vk,vulkan.PipelineVk,vulkan.Heap,std.sys.Fs,std.sys.Process,std.sys.Clock,std.tasks.Tasks } {
+    let dir = PORT
+    let local = "$dir/local"
+    let installed = if mode == "installed" || mode == "guard" { "$dir/full" } else { "$dir/minimal" }
+    let _ = std.sys.Fs.make_dir_all(local) ?? return "directory"
+    let route = prism.inspection_plan() ?? return "plan"
+    let .Ok(plan) = rakt.variants.plan(route,[.{material:3,pass_id:2},.{material:3,pass_id:1},.{material:3,pass_id:3}])
+        else { return "keys" }
+    if plan.keys.len() != 2 || plan.keys[0].pass_id != 1 || plan.keys[1].pass_id != 2 { return "order" }
+    let map = prism.harbor_map()
+    let miss_log = rakt.variants.MissLog {}
+    let s = rakt.variants.Startup {first_ns:0,waiting:Vec.with_capacity(4096),playing:Vec.with_capacity(120)}
+    let start = std.sys.Clock.now()
+    let p = vulkan.pen(65536) ?? return "scratch"
+    defer vulkan.drop_pen(move p)
+    let .Ok(d) = vulkan.open(mut p,"",true,[]) else { return "device" }
+    defer vulkan.shut(move d)
+    let recipe = "$PORT_VERTEX${port_source(0)}${port_source(1)}${port_source(2)}"
+    let key = vulkan.pipeline_id(d,mut p,recipe) ?? return "identity"
+    let b = vulkan.builder(d,mut p,key,if mode == "warm" { local } else { "" },
+                           if mode == "installed" { installed } else { "" }) ?? return "cache"
+    defer vulkan.drop_builder(move b)
+    let v = rakt.variants.read_library(installed,.Vertex,1,PORT_VERTEX) ?? return "vertex"
+    let f = rakt.variants.read_library(installed,.Fragment,1,port_source(0)) ?? return "fallback"
+    let base = vulkan.compile_pair(b,v.data.view_of(),f.data.view_of()) ?? return "pipeline"
+    defer vulkan.drop_pipeline(d,base.state)
+    let .Ok(color) = vulkan.image(mut d,mut p,320,180,37) else { return "color" }
+    let colors:Vec<vulkan.Image> = [move color]
+    defer vulkan.drop_image(d,colors[0])
+    let .Ok(z) = vulkan.image(mut d,mut p,320,180,126) else { return "depth" }
+    defer vulkan.drop_image(d,z)
+    let .Ok(background) = vulkan.buffer(mut d,mut p,320*180*4) else { return "map" }
+    defer vulkan.drop_buffer(d,move background)
+    let .Ok(out) = vulkan.buffer(mut d,mut p,320*180*4) else { return "out" }
+    defer vulkan.drop_buffer(d,move out)
+    for i in 0..map.len() { if !vulkan.put32(background,i,map[i]) { return "upload" } }
+    if mode == "guard" {
+        return port_guard(mut d,mut p,mut colors,mut z,background,out,base.state,b,v.data.view_of(),map.view_of())
+    }
+    // A pipeline handle can still defer code generation to the first
+    // submission. Exercise the actual surface and bindings before showing
+    // the first frame. The launch clock and the prime samples include it.
+    let initial = std.sys.Clock.now()
+    if !port_draw(mut d,mut p,mut colors,mut z,background,out,base.state,0) { return "fallback_draw" }
+    s.prime.push(std.sys.Clock.now()-initial)
+    let owner = std.perf.thread_id()
+    let ready = std.sync.WaitFlag.new()
+    let bad = false
+    let built = scope {
+        let worker = fork { build_port(b,owner,installed,local,v.data.view_of(),mode,ready) }
+        while s.waiting.is_empty() || !ready.is_set() {
+            if s.waiting.len() == 4096 { bad = true; break }
+            let begin = std.sys.Clock.now()
+            if !port_draw(mut d,mut p,mut colors,mut z,background,out,base.state,0) { bad = true; break }
+            let end = std.sys.Clock.now()
+            if s.waiting.is_empty() { s.first_ns = end-start }
+            s.waiting.push(end-begin)
+            // A headless surface has no display link. A busy loop can
+            // submit hundreds of identical frames per second
+            // while the shader job is still running. Limit redraws to
+            // 60 Hz, checking for completion between them. This time
+            // stays in the full launch budget.
+            while !ready.is_set() {
+                let spent = std.sys.Clock.now()-begin
+                if spent >= 16666667 { break }
+                std.sys.Clock.sleep(.{ns:std.num.min(16666667-spent,1000000u64).to_i64()})
+            }
+        }
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.WaitFlag.close(move ready)
+    defer drop_port(d,move built)
+    if bad || built.states.len() != 2 || !built.background { return "preparation" }
+    if !port_audit(out,map.view_of(),0,0,if pictures { "$dir/standin.png" } else { "" }) { return "reference" }
+    for state in built.states {
+        let begin = std.sys.Clock.now()
+        if !port_draw(mut d,mut p,mut colors,mut z,background,out,state,0) { return "program_draw" }
+        s.prime.push(std.sys.Clock.now()-begin)
+    }
+    s.ready_ns = std.sys.Clock.now()-start
+    let fallback = 0u64
+    for i in 0u64..120 {
+        let at = std.sys.Clock.now()
+        let k = route.used[(i%60)/15]
+        let slot = rakt.variants.slot(route.build,plan.build,plan.keys.view_of(),k)
+        let state = if slot == 0 { base.state } else { built.states[slot-1] }
+        if slot == 0 { rakt.variants.note_miss(mut miss_log,route.build,k); fallback += 1 }
+        if !port_draw(mut d,mut p,mut colors,mut z,background,out,state,i) { return "render" }
+        s.playing.push(std.sys.Clock.now()-at)
+        let want = [1u64,2,0,0][(i%60)/15]
+        if slot != want || !port_audit(out,map.view_of(),want,i,if pictures { "$dir/$mode-$i.png" } else { "" }) {
+            return "pixels-$i"
+        }
+    }
+    let uses = prism.inspection_uses()
+    let .Ok(next) = rakt.variants.cook_level(21,5,uses.view_of(),rakt.variants.misses(miss_log)) else { return "recook" }
+    let feedback = next.used.len() == 4 && next.used[0] == route.used[2] && next.used[1] == route.used[3]
+    let saved = if mode == "cold" { vulkan.save_cache(b,mut p,key,local) } else { 0u64 }
+    if mode == "cold" {
+        // Seal a separate distribution for another process. The installed
+        // trial cannot see the writable cache from the producer.
+        for name in ["pipelines.bin","pipelines.id"] {
+            let data = std.sys.Fs.read_regular_bounded_nofollow("$local/$name",rakt.variants.PROGRAM_BYTES) ?? return "pack"
+            std.sys.Fs.write_atomic("$dir/full/$name",data) ?? return "pack"
+        }
+    }
+    let pacing = rakt.variants.startup_cost(s) ?? return "samples"
+    let hits = built.hits+(if base.hit { 1u64 } else { 0 })
+    let ok = pacing.ok && feedback && fallback == 60 && built.worker_ns > 0 &&
+        b.installed == (mode == "installed") && built.source == (if mode == "cold" { 1 } else { 0 }) &&
+        (if mode == "cold" { b.restored == 0 && saved >= 32 } else { b.restored >= 32 })
+    "{\"ok\":$ok,\"mode\":\"$mode\",\"device\":${std.json.encode(d.name)},\"software\":${d.kind == 4},\"source\":${built.source},\"worker_ns\":${built.worker_ns},\"background\":${built.background},\"saved\":$saved,\"restored\":${b.restored},\"installed\":${b.installed},\"hits\":$hits,\"fallback\":$fallback,\"feedback\":$feedback,\"checked_pixels\":6969600,\"startup\":${std.json.encode(s)},\"pacing\":${std.json.encode(pacing)}}"
+}
+
+priv fn harbor_startup() -> u8 needs { vulkan.Vk,vulkan.PipelineVk,vulkan.Heap,std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.tasks.Tasks } {
+    let args = std.os.args()
+    if args.len() < 2 || args.len() > 3 || args[0] != "startup" || args.len() == 3 && args[2] != "--pictures" { return 2 }
+    let mode = args[1].clone()
+    if mode == "cook" { return if bake_port() { 0 } else { 1 } }
+    if mode != "cold" && mode != "warm" && mode != "installed" && mode != "guard" { return 2 }
+    let line = port_trial(mode,args.len() == 3)
+    std.sys.Stdio.write_out("$line\n") ?? return 3
+    if line.starts_with("{\"ok\":true,") { 0 } else { 1 }
+}

@@ -1,0 +1,84 @@
+namespace rakt.checks
+
+/// Derive the result from every timed submission. Slow first encounters,
+/// fallback frames and a build on the owner must remain visible even if a
+/// program reports a plausible p95 or a self-certified pass.
+priv fn valid_startup(d:std.json.Value) -> bool {
+    let data = obj(d,"startup")
+    let waiting = obj(data,"waiting")
+    let playing = obj(data,"playing")
+    let seen = obj(d,"pacing")
+    let prime = obj(data,"prime")
+    if waiting.len() == 0 || waiting.len() > 4096 || playing.len() != 120 || prime.len() != 3 { return false }
+    let s = rakt.variants.Startup {first_ns:num(data,"first_ns"),ready_ns:num(data,"ready_ns"),
+        foreground_builds:rakt.host.number(data,"foreground_builds")}
+    for i in 0..prime.len() { s.prime.push((prime.at(i) ?? .Null).as_u64() ?? return false) }
+    for i in 0..waiting.len() { s.waiting.push((waiting.at(i) ?? .Null).as_u64() ?? return false) }
+    for i in 0..playing.len() { s.playing.push((playing.at(i) ?? .Null).as_u64() ?? return false) }
+    let cost = rakt.variants.startup_cost(s) ?? return false
+    cost.ok && yes(seen,"ok") && num(seen,"worst_ns") == cost.worst_ns &&
+        rakt.host.number(seen,"slow") == cost.slow && rakt.host.number(seen,"pending_slow") == cost.pending_slow
+}
+
+priv fn valid_recipe(d:std.json.Value) -> bool {
+    let keys = obj(d,"keys")
+    let later = obj(d,"next")
+    let log = obj(d,"receipts")
+    if !yes(d,"ok") || obj(d,"indices").encode() != "[1,2]" || obj(d,"slots").encode() != "[1,2,0,0,1,2,0,0]" ||
+       keys.len() != 4 || later.len() != 4 || log.len() != 2 || rakt.host.number(d,"remaining") != 0 { return false }
+    for i in 0u64..4 {
+        let key = keys.at(i) ?? return false
+        if num(key,"material") != [3u64,3,8,3][i] || num(key,"pass_id") != [1u64,2,1,3][i] ||
+           (later.at((i+2)%4) ?? .Null).encode() != key.encode() { return false }
+        if i >= 2 {
+            let receipt = log.at(i-2) ?? return false
+            if num(receipt,"build") != 21 || num(receipt,"attempts") != 30 ||
+               obj(receipt,"key").encode() != key.encode() { return false }
+        }
+    }
+    true
+}
+
+priv fn installed_programs(mut r:Run,consumer:str) needs { std.sys.Clock,std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let name = "Precompiled libraries on Metal"
+    if !r.metal || r.platform != "Darwin arm64" {
+        report(mut r,name,"skip","Requires --metal on Apple silicon with the Metal compiler","null")
+        return
+    }
+    let files = parse(output(consumer,"blood",["run","prism.cook_libraries","--release"]) ?? "")
+    let path = "Cache.app/Contents/Resources/program-archive"
+    let cache = "prism-results/program-cooked-cache"
+    if !yes(files,"ok") || num(files,"libraries") != 3 || num(files,"bytes") <= 384 ||
+       num(files,"bytes") > 3*(rakt.variants.SOURCE_CAP+rakt.variants.STAMP_BYTES) {
+        report(mut r,name,"fail","Could not cook three Metal libraries with xcrun",files.encode())
+        return
+    }
+    let cooked = launch(r.desktop,consumer,"Cache","program-profile","cooked","prism-results/program-cooked.json")
+    if !valid_archive_route(cooked,"cooked") || output(consumer,"mkdir",["-p",path.clone()]) is .None ||
+       output(consumer,"cp",["$cache/pipelines.id","$cache/pipelines.bin","$path/"]) is .None {
+        report(mut r,name,"fail","Missing cooked route or device archive",cooked.encode())
+        return
+    }
+    let installed = launch(r.desktop,consumer,"Cache","program-profile","installed","prism-results/program-installed.json")
+    let ok = valid_archive_route(installed,"installed") &&
+        num(obj(cooked,"warmup"),"disk_bytes") == num(obj(installed,"warmup"),"disk_bytes") &&
+        num(obj(cooked,"warmup"),"library_bytes") == num(obj(installed,"warmup"),"library_bytes")
+    let first = num(obj(installed,"startup"),"first_ns")
+    let worst = num(obj(installed,"pacing"),"worst_ns")
+    let data = "{\"files\":${files.encode()},\"cooked\":${cooked.encode()},\"installed\":${installed.encode()}}"
+    report(mut r,name,if ok { "pass" } else { "fail" },
+        "Three installed libraries · two strict pipeline hits · first $first ns · worst submission $worst ns",data)
+}
+
+test "shader startup reader checks every recorded call and both hard time limits" {
+    let frames = Vec.filled<u64>(120,3000)
+    let s = "{\"startup\":{\"first_ns\":99000000,\"ready_ns\":1999999999,\"prime\":[50000000,40000000,35000000],\"waiting\":[9000,33000000],\"playing\":${std.json.encode(frames)},\"foreground_builds\":0},\"pacing\":{\"ok\":true,\"worst_ns\":33000000,\"slow\":0,\"pending_slow\":0}}"
+    assert valid_startup(parse(s))
+    assert !valid_startup(parse(s.replace("1999999999","2000000000")))
+    assert !valid_startup(parse(s.replace("33000000","33000001")))
+    assert !valid_startup(parse(s.replace("9000","0")))
+    assert !valid_startup(parse(s.replace("40000000","1999999999")))
+    assert !valid_startup(parse(s.replace("prime","unmeasured")))
+    assert !valid_startup(parse(s.replace("foreground_builds","unknown")))
+    assert !valid_startup(parse(s.replace("playing","dropped")))
+}

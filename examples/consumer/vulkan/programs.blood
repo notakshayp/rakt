@@ -1,0 +1,118 @@
+namespace vulkan
+
+/// A worker can create pipelines but does not own the queue, command pool,
+/// staging images or frame fence. Join it before releasing this cache or
+/// its device. Cache serialization happens after the join.
+pub struct Builder {
+    device:u64
+    layout:u64
+    cache:u64
+    pub restored:u64
+    pub installed:bool
+}
+
+@derive(Copy)
+pub struct Compiled { pub state:u64, pub hit:bool }
+
+/// A complete target header in the byte order of VkPipelineCacheHeaderVersionOne.
+/// Bytes 8..16 of VkPhysicalDeviceProperties hold vendor and device IDs.
+/// Its 16-byte pipelineCacheUUID follows the 256-byte device name.
+priv fn signature(d:Device,mut p:Pen) -> std.bytes.Bytes needs { Heap,Vk } {
+    clear(mut p)
+    let a = zero(mut p,824)
+    let b = std.bytes.Bytes.new()
+    if p.spilled { return move b }
+    Vk.properties(d.physical,a)
+    b.push_u32_le(32)
+    b.push_u32_le(1)
+    for i in 8u64..16 { b.push_byte(peek8(a+i)) }
+    for i in 276u64..292 { b.push_byte(peek8(a+i)) }
+    move b
+}
+
+pub fn pipeline_id(d:Device,mut p:Pen,recipe:str) -> Option<str> needs { Heap,Vk } {
+    let id = signature(d,mut p)
+    if id.len() != 32 || recipe.is_empty() { return .None }
+    id.push_str("rakt/vulkan/v1/rgba8/reverse-depth32/")
+    id.push_str(recipe)
+    .Some(std.enc.hex_32(std.hash.blake3(id.view_of())))
+}
+
+priv fn new_cache(device:u64,mut p:Pen,data:[u8]) -> Option<u64> needs { Heap,Vk } {
+    clear(mut p)
+    let initial = if data.is_empty() { 0u64 } else { Heap.take(data.len()) }
+    if !data.is_empty() && initial == 0 { return .None }
+    defer Heap.give(initial)
+    if initial != 0 { Heap.write(initial,data) }
+    let create = head(mut p,17,0)
+    w32(mut p,0)
+    w64(mut p,data.len())
+    w64(mut p,initial)
+    let out = zero(mut p,8)
+    if p.spilled || Vk.create_cache(device,create,0,out) != 0 { return .None }
+    .Some(r64(out))
+}
+
+pub fn builder(d:Device,mut p:Pen,key:str,local:str,installed:str) -> Option<Builder> needs { Heap,Vk,std.sys.Fs } {
+    let limit = rakt.variants.Limits {source_bytes:0,disk_bytes:rakt.variants.PROGRAM_BYTES}
+    let header = signature(d,mut p)
+    if header.len() != 32 || key.len() != 64 { return .None }
+    if rakt.variants.load_archive(local,installed,key,limit) is .Some((entry,data)) {
+        let bytes = data.view_of()
+        if bytes.len() >= 32 && bytes[0..32] == header.view_of() {
+            if new_cache(d.handle,mut p,bytes) is .Some(h) {
+                return .Some(.{device:d.handle,layout:d.layout,cache:h,restored:bytes.len(),installed:entry.packaged})
+            }
+        }
+    }
+    let h = new_cache(d.handle,mut p,[]) ?? return .None
+    .Some(.{device:d.handle,layout:d.layout,cache:h,restored:0,installed:false})
+}
+
+pub fn drop_builder(move b:Builder) needs { Vk } { Vk.destroy_cache(b.device,b.cache,0) }
+
+pub fn save_cache(b:Builder,mut p:Pen,key:str,dir:str) -> u64 needs { Heap,Vk,std.sys.Fs } {
+    if dir.is_empty() || key.len() != 64 { return 0 }
+    clear(mut p)
+    let size = zero(mut p,8)
+    if p.spilled || Vk.cache_data(b.device,b.cache,size,0) != 0 { return 0 }
+    let n = r64(size)
+    if n < 32 || n > rakt.variants.PROGRAM_BYTES-rakt.variants.STAMP_BYTES { return 0 }
+    let bytes = Heap.take(n)
+    if bytes == 0 { return 0 }
+    defer Heap.give(bytes)
+    if Vk.cache_data(b.device,b.cache,size,bytes) != 0 || r64(size) != n { return 0 }
+    let data = std.bytes.Bytes.with_capacity(n)
+    let block = [0u8;4096]
+    for j in 0..n/4096 {
+        Heap.read(bytes+j*4096,mut block)
+        data.push_bytes(block)
+    }
+    for j in n/4096*4096..n { data.push_byte(peek8(bytes+j)) }
+    std.sys.Fs.make_dir_all(dir) ?? return 0
+    std.sys.Fs.write_atomic("$dir/pipelines.bin",data) ?? return 0
+    std.sys.Fs.write_atomic("$dir/pipelines.id",rakt.variants.archive_stamp(key,data.view_of())) ?? return 0
+    n
+}
+
+priv fn shader_on(b:Builder,mut p:Pen,code:[u8]) -> Option<u64> needs { Heap,PipelineVk } {
+    let (at,info,out) = shader_info(mut p,code) ?? return .None
+    defer Heap.give(at)
+    if PipelineVk.create_shader(b.device,info,0,out) != 0 { return .None }
+    .Some(r64(out))
+}
+
+/// The vertex and fragment files came from the trusted, checked cook.
+pub fn compile_pair(b:Builder,vertex:[u8],fragment:[u8]) -> Option<Compiled> needs { Heap,PipelineVk } {
+    if vertex.len() > rakt.variants.SOURCE_CAP || fragment.len() > rakt.variants.SOURCE_CAP { return .None }
+    let p = pen(16384) ?? return .None
+    defer drop_pen(move p)
+    let v = shader_on(b,mut p,vertex) ?? return .None
+    defer PipelineVk.destroy_shader(b.device,v,0)
+    let f = shader_on(b,mut p,fragment) ?? return .None
+    defer PipelineVk.destroy_shader(b.device,f,0)
+    let (info,out,feedback) = graphics_info(b.layout,mut p,v,f,[37],true) ?? return .None
+    if PipelineVk.create_graphics(b.device,b.cache,1,info,0,out) != 0 { return .None }
+    // Only VALID plus APPLICATION_PIPELINE_CACHE_HIT counts as a hit.
+    .Some(.{state:r64(out),hit:(r32(feedback)&3) == 3})
+}

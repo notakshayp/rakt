@@ -1,0 +1,105 @@
+namespace shadecheck
+
+priv const PORT:str = "prism-results/harbor"
+priv const PORT_VERTEX:str = r#"#version 460
+void main() {
+    vec2 q = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+    gl_Position = vec4(q*2.0-1.0,0.5,1.0);
+}
+"#
+
+priv fn port_source(slot:u64) -> str {
+    let palette = prism.harbor_colors(slot)
+    let colors:Vec<str> = []
+    for c in palette { colors.push("${c}u") }
+    let source = r#"#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+layout(buffer_reference,scalar) readonly buffer Picture { uint ink[]; };
+layout(push_constant,scalar) uniform View { Picture image; uint tick; } u;
+layout(location=0) out vec4 color;
+const uint palette[16] = uint[16](SWATCHES);
+void main() {
+    uint x = uint(gl_FragCoord.x), y = uint(gl_FragCoord.y);
+    uint drift = y >= 109u ? (u.tick/3u+y*3u)%5u : 0u;
+    uint ink = u.image.ink[320u*y+(x+drift)%320u];
+    int dx = int(x)-27-2*int(u.tick);
+    if (y >= 131u && y <= 137u && dx >= int(y)-156 && dx <= 155-int(y)) ink = y >= 136u ? 15u : 9u;
+    if (y >= 123u && y <= 130u && dx >= -16 && dx <= 14)
+        ink = y >= 125u && y <= 127u && (dx+16)%5 < 3 ? 14u : y == 123u ? 9u : 5u;
+    if (y >= 119u && y < 123u && dx >= -7 && dx < -3) ink = 9u;
+    if (y >= 116u && y < 123u && dx == 6) ink = 9u;
+    if (y == 115u && dx == 6) ink = 15u;
+    if (y == 138u && dx < -21 && dx > -49 && (x+u.tick)%8u < 5u) ink = 5u;
+    uint c = palette[ink];
+    color = vec4(float(c>>16),float((c>>8)&255u),float(c&255u),255.0)/255.0;
+}
+"#
+    source.replace("SWATCHES",std.text.join(colors,","))
+}
+
+priv fn bake_port() -> bool needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    let dir = PORT
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    let bytes = 0u64
+    for i in 0u64..4 {
+        let code = if i == 0 { PORT_VERTEX.clone() } else { port_source(i-1) }
+        let kind = if i == 0 { rakt.variants.Stage.Vertex } else { rakt.variants.Stage.Fragment }
+        let spv = vulkan.compile(code,if i == 0 { "vert" } else { "frag" },"$dir/cook-$i") ?? return false
+        // The minimal distribution deliberately omits the second pass.
+        if i < 3 && !rakt.variants.package_library("$dir/minimal",kind,1,code,spv.view_of()) { return false }
+        if !rakt.variants.package_library("$dir/full",kind,1,code,spv.view_of()) { return false }
+        let checked = rakt.variants.read_library("$dir/full",kind,1,code) ?? return false
+        if checked.data.view_of() != spv.view_of() ||
+           rakt.variants.read_library("$dir/full",kind,2,code) is .Some(_) { return false }
+        bytes += checked.data.len()+rakt.variants.STAMP_BYTES
+    }
+    // Check a damaged installed file in a separate disposable directory.
+    let a = rakt.variants.read_library("$dir/full",.Vertex,1,PORT_VERTEX) ?? return false
+    if !rakt.variants.package_library("$dir/control",.Vertex,1,PORT_VERTEX,a.data.view_of()) { return false }
+    let control = rakt.variants.read_library("$dir/control",.Vertex,1,PORT_VERTEX) ?? return false
+    std.sys.Fs.write_atomic(control.path,control.data.view_of()[0..20]) ?? return false
+    if rakt.variants.read_library("$dir/control",.Vertex,1,PORT_VERTEX) is .Some(_) { return false }
+    std.sys.Stdio.write_out("{\"ok\":true,\"shaders\":4,\"bytes\":$bytes,\"damaged_refused\":true}\n") ?? return false
+    true
+}
+
+priv struct PortPrograms {
+    states:Vec<u64> = []
+    worker_ns:u64 = 0
+    source:u64 = 0
+    hits:u64 = 0
+    background:bool = false
+}
+
+/// The device, queue, frame targets and mutable renderer stay on their
+/// owning thread. This job owns all module creation and disk access for
+/// the two optional passes. Publish only after both have succeeded.
+priv fn build_port(b:vulkan.Builder,owner:u64,installed:str,local:str,vertex:[u8],
+                   mode:str,ready:std.sync.WaitFlag) -> PortPrograms
+        needs { vulkan.PipelineVk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Clock } {
+    defer ready.notify_all()
+    let t = std.sys.Clock.now()
+    let result = PortPrograms {background:std.perf.thread_id() != owner}
+    if !result.background { return move result }
+    let m = prism.inspection_plan() ?? return move result
+    let .Ok(plan) = rakt.variants.plan(m,[.{material:3,pass_id:2},.{material:3,pass_id:1},.{material:3,pass_id:3}])
+        else { return move result }
+    for key in plan.keys {
+        let code = port_source(key.pass_id)
+        let packed = rakt.variants.read_library(installed,.Fragment,1,code)
+        if packed is .None && mode == "warm" { packed = rakt.variants.read_library(local,.Fragment,1,code) }
+        if packed is .None {
+            let spv = vulkan.compile(code,"frag","$local/late") ?? return move result
+            result.source += 1
+            if !rakt.variants.package_library(local,.Fragment,1,code,spv.view_of()) { return move result }
+            packed = rakt.variants.read_library(local,.Fragment,1,code)
+        }
+        let file = packed ?? return move result
+        let item = vulkan.compile_pair(b,vertex,file.data.view_of()) ?? return move result
+        result.states.push(item.state)
+        if item.hit { result.hits += 1 }
+    }
+    result.worker_ns = std.sys.Clock.now()-t
+    move result
+}

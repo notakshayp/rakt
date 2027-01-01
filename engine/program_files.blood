@@ -1,0 +1,87 @@
+namespace rakt.variants
+
+/// Files in a trusted game install. The compiler ID names the target SDK,
+/// optimization options and tool version. Bump it whenever any of these
+/// changes. A pipeline archive has its own device-specific identity.
+@derive(Copy,Eq)
+pub enum Stage { Metal, Vertex, Fragment }
+
+pub struct Library {
+    pub path:str
+    pub data:std.bytes.Bytes
+}
+
+priv fn library_id(stage:Stage,compiler:u64,source:str) -> Option<str> {
+    if compiler == 0 || source.is_empty() || source.len() > SOURCE_CAP { return .None }
+    let role = match stage { .Metal => "macos-metal", .Vertex => "vulkan13-vert", .Fragment => "vulkan13-frag" }
+    .Some(source_id("rakt/program/v1/$role/$compiler/${source_id(source)}"))
+}
+
+/// Fail closed on wrong byte lengths, stage or target. This framing check
+/// complements the cooker's compiler and the receipt for the complete file.
+/// It does not replace validation of arbitrary input by a shader compiler.
+priv fn complete_library(stage:Stage,b:[u8]) -> bool {
+    if b.len() > SOURCE_CAP || b.len() < 24 { return false }
+    if stage == .Metal { return b.len() >= 64 && b[0..4] == std.bytes.of_str("MTLB") }
+    if b.len()%4 != 0 || std.bytes.load_u32_le(b,0) != 0x07230203 ||
+       std.bytes.load_u32_le(b,12) == 0 || std.bytes.load_u32_le(b,16) != 0 { return false }
+    let version = std.bytes.load_u32_le(b,4)
+    if version < 0x00010000 || version > 0x00010600 || (version&255) != 0 { return false }
+    let at = 20u64
+    let entry = false
+    while at < b.len() {
+        let op = std.bytes.load_u32_le(b,at)
+        let n = (op>>16).to_u64()*4
+        if n == 0 || n > b.len()-at { return false }
+        if (op&65535) == 15 {
+            if n < 16 || entry { return false }
+            let kind = std.bytes.load_u32_le(b,at+4)
+            if kind != (if stage == .Vertex { 0u32 } else { 4u32 }) { return false }
+            entry = true
+        }
+        at += n
+    }
+    entry
+}
+
+/// Store output of the offline compiler. The receipt is committed last.
+/// Interrupted replacement is a miss, never a partial shader.
+pub fn package_library(dir:str,stage:Stage,compiler:u64,source:str,binary:[u8]) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || !complete_library(stage,binary) { return false }
+    let id = library_id(stage,compiler,source) ?? return false
+    let ext = if stage == .Metal { "metallib" } else { "spv" }
+    std.sys.Fs.make_dir_all(dir) ?? return false
+    std.sys.Fs.write_atomic("$dir/$id.$ext",binary) ?? return false
+    std.sys.Fs.write_atomic("$dir/$id.id",archive_stamp(id,binary)) ?? return false
+    true
+}
+
+/// Load exactly the requested program from a read-only directory. Use the
+/// returned bytes for Vulkan and the verified installed URL for Metal.
+pub fn read_library(dir:str,stage:Stage,compiler:u64,source:str) -> Option<Library> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    let id = library_id(stage,compiler,source) ?? return .None
+    let ext = if stage == .Metal { "metallib" } else { "spv" }
+    let path = "$dir/$id.$ext"
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$dir/$id.id",STAMP_BYTES) ?? return .None
+    if raw.len() != STAMP_BYTES { return .None }
+    let expected = std.text.from_utf8_slice(raw.view_of()) ?? return .None
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,SOURCE_CAP) ?? return .None
+    if !complete_library(stage,data.view_of()) || expected != archive_stamp(id,data.view_of()) { return .None }
+    .Some(.{path:move path,data:move data})
+}
+
+test "cooked libraries reject a different stage, invalid lengths and broken instructions" {
+    assert library_id(.Metal,0,"f") is .None && library_id(.Vertex,1,"") is .None
+    assert library_id(.Metal,1,"f") != library_id(.Fragment,1,"f")
+    assert library_id(.Metal,1,"f") != library_id(.Metal,2,"f")
+    assert library_id(.Metal,1,"f") != library_id(.Metal,1,"f ")
+    let b = std.bytes.Bytes.new()
+    for word in [0x07230203u32,0x00010600,0,12,0,0x0005000f,4,1,0x6e69616d,0] { b.push_u32_le(word) }
+    assert complete_library(.Fragment,b.view_of())
+    assert !complete_library(.Vertex,b.view_of()) && !complete_library(.Metal,b.view_of())
+    for n in 0..b.len() { assert !complete_library(.Fragment,b.view_of()[0..n]) }
+    b.push_u32_le(0)
+    assert !complete_library(.Fragment,b.view_of())
+    assert !complete_library(.Metal,std.bytes.of_str("MTLB"))
+}
