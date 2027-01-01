@@ -17,18 +17,28 @@ priv struct ReferenceFace {
     material:Option<u64> = .None
 }
 
+// Keep f64 depth and u32 face together for worker ownership without
+// the padding of one mixed-width record per pixel. Only the final
+// pack can be incomplete. Row batches start on pack boundaries.
+@derive(Copy)
+priv struct ReferencePack { depth:[f64;8] = [0.0;8], face:[u32;8] = [0;8] }
+
 priv struct ReferenceTarget {
     lens:Projection
-    depth:Vec<f64>
-    face:Vec<u32>
+    hits:Vec<ReferencePack>
     crossings:u64 = 0
     discarded:u64 = 0
 }
 
 priv fn reference_target(p:Projection) -> ReferenceTarget {
     let pixels = p.width*p.height
-    .{lens:p,depth:Vec.filled<f64>(pixels,0.0),face:Vec.filled<u32>(pixels,0)}
+    .{lens:p,hits:Vec.filled<ReferencePack>((pixels+7)/8,.{})}
 }
+
+@inline(always)
+priv fn hit_depth(t:ReferenceTarget,i:u64) -> f64 { t.hits[i/8].depth[i%8] }
+@inline(always)
+priv fn hit_face(t:ReferenceTarget,i:u64) -> u32 { t.hits[i/8].face[i%8] }
 
 priv fn ref_add(a:Point,b:Point) -> Point { v(a.x+b.x,a.y+b.y,a.z+b.z) }
 priv fn ref_mul(a:Point,k:f64) -> Point { v(a.x*k,a.y*k,a.z*k) }
@@ -161,44 +171,59 @@ priv fn coverage_pass(sheet:TextureAtlas,f:ReferenceFace,lens:Projection,
     sheet.data.view_of()[m.offset+4*(y*m.side+x)+3] >= sheet.islands[slot].cutoff
 }
 
-priv fn reference_span(mut out:ReferenceTarget,f:ReferenceFace,id:u32,color:TextureAtlas,
-                       a:Point,b:Point,c:Point) {
-    let p = out.lens
+// Each row starts with its original horizontal sample. A worker never
+// restarts the incremental edge equations in the middle of a row.
+@derive(Copy)
+priv struct ScreenSpan {
+    id:u32, x0:u64, x1:u64, y0:u64, y1:u64
+    dx:f64, top:f64, z:f64, uz:f64, vz:f64, ux:f64, uy:f64, vx:f64, vy:f64
+}
+
+priv fn screen_span(p:Projection,id:u32,a:Point,b:Point,c:Point) -> Option<ScreenSpan> {
     let x0 = lower(a.x,b.x,c.x,p.width.to_f64())
     let x1 = upper(a.x,b.x,c.x,p.width.to_f64())
     let y0 = lower(a.y,b.y,c.y,p.height.to_f64())
     let y1 = upper(a.y,b.y,c.y,p.height.to_f64())
-    if x0 >= x1 || y0 >= y1 { return }
+    if x0 >= x1 || y0 >= y1 { return .None }
     let ab = minus(b,a)
     let ac = minus(c,a)
     let area = ab.x*ac.y-ab.y*ac.x
-    if std.f64.abs(area) < 0.000001 { return }
+    if std.f64.abs(area) < 0.000001 { return .None }
     let ux = ac.y/area
     let uy = -ac.x/area
     let vx = -ab.y/area
     let vy = ab.x/area
     let dx = x0.to_f64()+0.5-a.x
-    for y in y0..y1 {
-        let dy = y.to_f64()+0.5-a.y
-        let u = ux*dx+uy*dy
-        let w = vx*dx+vy*dy
-        for x in x0..x1 {
+    .Some(.{id:id,x0:x0,x1:x1,y0:y0,y1:y1,dx:dx,top:a.y,z:a.z,uz:ab.z,vz:ac.z,
+             ux:ux,uy:uy,vx:vx,vy:vy})
+}
+
+priv fn scan_rows(mut hits:[ReferencePack],p:Projection,first:u64,end:u64,s:ScreenSpan,
+                  f:ReferenceFace,color:TextureAtlas) -> u64 {
+    let discarded = 0u64
+    for y in std.num.max(s.y0,first)..std.num.min(s.y1,end) {
+        let dy = y.to_f64()+0.5-s.top
+        let u = s.ux*s.dx+s.uy*dy
+        let w = s.vx*s.dx+s.vy*dy
+        let base = (y-first)*p.width
+        for x in s.x0..s.x1 {
             if u >= -0.0000001 && w >= -0.0000001 && u+w <= 1.0000001 {
-                let iz = a.z+u*ab.z+w*ac.z
-                let i = y*p.width+x
-                if iz > out.depth[i] {
+                let iz = s.z+u*s.uz+w*s.vz
+                let i = base+x
+                if iz > hits[i/8].depth[i%8] {
                     if f.masked && !coverage_pass(color,f,p,reference_ray(p,x,y),1.0/iz) {
-                        out.discarded += 1
+                        discarded += 1
                     } else {
-                        out.depth[i] = iz
-                        out.face[i] = id
+                        hits[i/8].depth[i%8] = iz
+                        hits[i/8].face[i%8] = s.id
                     }
                 }
             }
-            u += ux
-            w += vx
+            u += s.ux
+            w += s.vx
         }
     }
+    discarded
 }
 
 priv fn ref_clip(mut polygon:Vec<Point>,mut temp:Vec<Point>,axis:Point,limit:f64) {
@@ -217,10 +242,10 @@ priv fn ref_clip(mut polygon:Vec<Point>,mut temp:Vec<Point>,axis:Point,limit:f64
     for p in temp { polygon.push(p) }
 }
 
-priv fn reference_pass(pass:ChunkPass,water:f64,main:bool,faces:[ReferenceFace],
-                       first:[u64],color:TextureAtlas) -> ReferenceTarget {
+priv fn project_reference(pass:ChunkPass,water:f64,main:bool,faces:[ReferenceFace],
+                          first:[u64],color:TextureAtlas,mut result:ReferenceTarget,
+                          mut work:Vec<ScreenSpan>,defer_rows:bool) {
     let p = pass.lens
-    let result = reference_target(p)
     let polygon = Vec.with_capacity<Point>(8)
     let temp = Vec.with_capacity<Point>(8)
     let near = near_plane(p.camera)
@@ -250,10 +275,52 @@ priv fn reference_pass(pass:ChunkPass,water:f64,main:bool,faces:[ReferenceFace],
             let b = ref_project(p,projected_space(p,polygon[1]))
             for j in 2..polygon.len() {
                 let c = ref_project(p,projected_space(p,polygon[j]))
-                reference_span(mut result,f,(i+1).to_u32(),color,a,b,c)
+                if screen_span(p,(i+1).to_u32(),a,b,c) is .Some(span) {
+                    if defer_rows { work.push(span) }
+                    else { result.discarded += scan_rows(mut result.hits,p,0,p.height,span,f,color) }
+                }
                 b = c
             }
         }
     }
+}
+
+priv fn reference_pass(pass:ChunkPass,water:f64,main:bool,faces:[ReferenceFace],
+                       first:[u64],color:TextureAtlas) -> ReferenceTarget {
+    let result = reference_target(pass.lens)
+    let unused:Vec<ScreenSpan> = []
+    project_reference(pass,water,main,faces,first,color,mut result,mut unused,false)
+    result
+}
+
+priv fn reference_pass_shared(pass:ChunkPass,water:f64,main:bool,faces:[ReferenceFace],
+                              first:[u64],color:TextureAtlas) -> ReferenceTarget needs { std.tasks.Tasks } {
+    let p = pass.lens
+    // Keep the projected queue bounded. Large inputs can stream spans
+    // directly as on the serial path. Small targets need no dispatch.
+    if faces.len() > 65536 || p.width*p.height < 32768 || std.tasks.Tasks.width() < 2 {
+        return reference_pass(pass,water,main,faces,first,color)
+    }
+    let result = reference_target(p)
+    let work = Vec.with_capacity<ScreenSpan>(faces.len())
+    project_reference(pass,water,main,faces,first,color,mut result,mut work,true)
+    if work.is_empty() { return move result }
+    // At most 32 disjoint tasks. Even when the width is odd, only
+    // the last task may end with a partially used eight-pixel pack.
+    let packs_per_column = (p.height+7)/8
+    let rows = ((packs_per_column+31)/32)*8
+    let dropped = std.sync.Atomic<u64>.new(0)
+    std.tasks.par_for_chunks_mut(mut result.hits,p.width*rows/8) { i, hits =>
+        let start = i*rows
+        let end = std.num.min(p.height,start+rows)
+        let total = 0u64
+        // Original submission order also decides equal-depth ownership.
+        for q in work {
+            if q.y0 >= end || q.y1 <= start { continue }
+            total += scan_rows(mut hits,p,start,end,q,faces[q.id.to_u64()-1],color)
+        }
+        let _ = dropped.fetch_add(total,.Relaxed)
+    }
+    result.discarded = dropped.load(.Acquire)
     result
 }

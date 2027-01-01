@@ -1,0 +1,86 @@
+namespace rakt.spatial
+
+/// Host times in nanoseconds for one complete call. Image encoding,
+/// simulation and file writes are outside the renderer.
+@derive(Copy,std.Json)
+pub struct ReferenceTimes {
+    pub setup:u64 = 0, pub shadow:u64 = 0, pub mirror:u64 = 0
+    pub camera:u64 = 0, pub resolve:u64 = 0
+}
+
+priv const SHADE_ROWS:u64 = 8
+
+priv fn shade_rows(mut stats:ReferenceStats,mut output:[u32],y0:u64,views:SceneViews,seconds:f64,
+                   camera:ReferenceTarget,mirror:ReferenceTarget,shadow:ReferenceTarget,
+                   faces:[ReferenceFace],materials:[SceneMaterial],color:TextureAtlas,
+                   rough:TextureAtlas,tables:ReferencePalettes) -> bool {
+    let w = camera.lens.width
+    for row in 0..output.len()/w {
+        for x in 0..w {
+            let code = reference_pixel(mut stats,x,y0+row,views,seconds,camera,mirror,shadow,faces,
+                                       materials,color,rough,tables) ?? return false
+            output[row*w+x] = code
+        }
+    }
+    true
+}
+
+/// Shade disjoint rows. All depth reads, including contact shadow and foam
+/// taps in another worker's rows, use the complete, immutable depth planes.
+/// Only integral counters cross tasks and only once per batch of rows.
+pub fn reference_scene_shared(views:SceneViews,layers:[Indexed],materials:[SceneMaterial],
+                              color:TextureAtlas,rough:TextureAtlas,seconds:f64,mut times:ReferenceTimes)
+    -> Result<SceneReference,str> needs { std.tasks.Tasks,std.sys.Clock } {
+    times = .{}
+    let t0 = std.sys.Clock.now()
+    let scene = match reference_geometry(views,layers,materials,color,rough,seconds) {
+        .Ok(g) => move g,
+        .Err(reason) => return .Err(move reason),
+    }
+    let tables = ReferencePalettes {color:atlas_palette(color.plan.space),rough:atlas_palette(rough.plan.space)}
+    let faces = scene.faces.view_of()
+    let first = scene.first.view_of()
+    let t1 = std.sys.Clock.now()
+    let shadow = reference_pass_shared(scene.plan.shadow,views.water_y,false,faces,first,color)
+    let t2 = std.sys.Clock.now()
+    let mirror = reference_pass_shared(scene.plan.mirror,views.water_y,false,faces,first,color)
+    let t3 = std.sys.Clock.now()
+    let camera = reference_pass_shared(scene.plan.camera,views.water_y,true,faces,first,color)
+    let t4 = std.sys.Clock.now()
+    let w = views.camera.width
+    let h = views.camera.height
+    let stats = reference_stats(scene.plan,camera)
+    let result = Vec.filled<u32>(w*h,0)
+    let errors = std.sync.Atomic<u64>.new(0)
+    let visible = std.sync.Atomic<u64>.new(0)
+    let wet = std.sync.Atomic<u64>.new(0)
+    let reflected = std.sync.Atomic<u64>.new(0)
+    let glass = std.sync.Atomic<u64>.new(0)
+    let shaded = std.sync.Atomic<u64>.new(0)
+    let local = std.sync.Atomic<u64>.new(0)
+    let contact = std.sync.Atomic<u64>.new(0)
+    std.tasks.par_for_chunks_mut(mut result,w*SHADE_ROWS) { i, dst =>
+        let r = ReferenceStats {draws:[],crossings:0,discarded:0}
+        if !shade_rows(mut r,mut dst,i*SHADE_ROWS,views,seconds,camera,mirror,shadow,
+                       faces,materials,color,rough,tables) {
+            let _ = errors.fetch_add(1,.Relaxed)
+        }
+        let _ = visible.fetch_add(r.visible,.Relaxed)
+        let _ = wet.fetch_add(r.wet,.Relaxed)
+        let _ = reflected.fetch_add(r.reflected,.Relaxed)
+        let _ = glass.fetch_add(r.glass,.Relaxed)
+        let _ = shaded.fetch_add(r.shaded,.Relaxed)
+        let _ = local.fetch_add(r.local,.Relaxed)
+        let _ = contact.fetch_add(r.contact,.Relaxed)
+    }
+    if errors.load(.Acquire) != 0 { return .Err("reference_fragment") }
+    stats.visible = visible.load(.Acquire)
+    stats.wet = wet.load(.Acquire)
+    stats.reflected = reflected.load(.Acquire)
+    stats.glass = glass.load(.Acquire)
+    stats.shaded = shaded.load(.Acquire)
+    stats.local = local.load(.Acquire)
+    stats.contact = contact.load(.Acquire)
+    times = .{setup:t1-t0,shadow:t2-t1,mirror:t3-t2,camera:t4-t3,resolve:std.sys.Clock.now()-t4}
+    .Ok(.{width:w,height:h,stats:move stats,rgb:move result})
+}

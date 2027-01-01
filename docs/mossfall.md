@@ -127,7 +127,27 @@ ffprobe -v error -count_frames -show_entries stream=codec_name,nb_read_frames,du
 
 On Linux x86-64 with Blood 0.0.19 the six camera images matched unculled controls for all 5,529,600 pixels. Every checkpoint crossed the near plane. At tick 564 glass contributed to 530,915 pixels. At tick 825 the light reached 254,202 pixels including 72,606 with screen-space contact. At tick 1079 the stream showed reflected geometry on 230,742 pixels. The input digest is `67fb5a7a9edb8079d9bdb254ba77fe04b973f502e5cbc6778a908fdd2bb4a325`. The recording starts the 70,000-sample public clip at sample 660,000 of 864,000 (tick 825 at 24 kHz). The clip contains 8,401 quiet samples before its first nonzero sample. The portable benchmark compares the complete waveform, including both silent margins, byte for byte.
 
-The full Linux capture rendered 1,080 distinct images. In that shared build environment the offline renderer reported p50 490.222 ms, p95 1,384.226 ms, p99 1,955.014 ms and peak process RSS 45,228,032 bytes. It misses a 33.3 ms budget at every reported percentile. Those timings describe CPU rendering without PNG encoding. The M5 presentation result remains open.
+The [shared CPU renderer](../engine/reference_workers.blood) keeps triangle order within each band of rows. Each pass first completes its depth plane. The colour pass can then look up contacts and shorelines across band boundaries without reading incomplete work. A lookup table uses the same transfer function for every possible channel value. The serial control still converts each sample directly. Use `BLOOD_THREADS=4` before the two commands above to request four workers. Check `workers` for the actual width.
+
+At each checkpoint the shared renderer agreed with the serial renderer on every pixel and counter. Repeating the reference run at widths 1, 2, 4 and 5 preserved all six images, the game state and the track. The full four-worker export matched all 1,080 distinct PNGs and the entire WAV from the earlier serial export byte for byte.
+
+| 720p CPU capture on Linux | p50 | p95 | p99 | Peak process RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier serial run | 490.222 ms | 1,384.226 ms | 1,955.014 ms | 45,228,032 bytes |
+| Four workers | 134.751 ms | 307.946 ms | 464.158 ms | 47,906,816 bytes |
+
+These timings exclude simulation and PNG encoding. Other work on the machine varied between runs. Both runs missed the 33.3 ms frame budget at every reported percentile. M5 presentation still needs a device measurement.
+
+The film receipt includes `frame_ns` and five `stages_ns` fields for each checkpoint. The following measurements are in milliseconds. Each row represents one frame. At the falls, pixel shading took 192 of the 213 ms. The separate `serial_us` control and the unculled image comparison take place outside the frame timer.
+
+| Tick | Setup | Shadow | Reflection | Camera | Shade | Frame |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 3.89 | 22.93 | 60.79 | 52.58 | 83.50 | 223.69 |
+| 420 | 0.85 | 4.49 | 12.33 | 36.53 | 85.25 | 139.44 |
+| 564 | 0.53 | 4.28 | 7.64 | 9.51 | 100.88 | 122.98 |
+| 775 | 0.58 | 4.37 | 9.90 | 15.60 | 89.53 | 119.97 |
+| 825 | 0.58 | 4.75 | 10.88 | 14.84 | 104.60 | 135.66 |
+| 1079 | 0.54 | 3.97 | 6.79 | 9.09 | 192.16 | 212.54 |
 
 The [CPU reference](../engine/reference_scene.blood) clips to the water half-space and the lens, interpolates vertex colours and UVs on the source plane, tests opacity before writing depth and filters colour and roughness at the projected mip level. It resolves the independent light and reflection lists, the atmospheric exposure, a vertical pane, distance haze, rain, rippled water and a shoreline term. The CPU uses source face normals and a nearest mip level. Metal uses derivatives, quantized targets and trilinear filtering. Their agreement test compares the 36 individual draw decisions per pose, gameplay and the cue. Within each renderer culling must preserve its own image exactly. Screen-space contacts can only account for visible blockers. The glass reflects the sky and a rim highlight. It does not render another camera.
 
@@ -147,6 +167,8 @@ The standalone route compares full index generation with the last successfully s
 | Warm mesh allocations | 0 | 0 |
 
 The CPU totals exclude Metal allocations. All 49 prior geometry PNGs matched. The five later pose receipts changed only in cumulative uploaded bytes. The first matched exactly. CPU timing varied with load, so these results establish the byte and work counts only. The fixed-step renderer reports its own render cost excluding PNG encoding. Compare the M5 budget only with `walk` presentation receipts.
+
+The renderer packs the light, mirror and camera uniforms in one reusable 256-byte host buffer. A test alternates weather and lamp state over 180 writes, checks the inactive fields and counts zero heap allocations during the loop. Each device copy finishes before the next record overwrites the host bytes.
 
 The renderer writes to shared Metal buffers only after checking `storageMode`, `length` and `contents`. The new native bindings are `contents` and `memcpy`. A queued reader forces a fresh vertex buffer. Two sets of camera, light and reflection uniforms rotate with the target sets. Shutdown drains submissions before freeing either set. For the synchronous 1,080-frame walk, check `updates` for 21 full pairs, 3,229 in-place vertex writes, zero replacement vertex allocations, three uniform allocations and 3,237 in-place uniform writes. These are device test requirements. Use the recorded counters to check the result on a Mac.
 
