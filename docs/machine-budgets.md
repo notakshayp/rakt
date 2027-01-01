@@ -177,3 +177,40 @@ Each machine keeps its own first stable plan. Reprice those same choices, even w
 Gate on status 0 only. A regression returns 1. Missing evidence, an incompatible setup, changed game state or a noisy comparison returns 2. I/O or collection failure returns 3. Supply 2–256 distinct regular files up to 128 KiB each and up to 32 stations. Keep the compiler, system, processor and workload fixed within a series. A noisy run can still reveal a hard budget breach.
 
 The [shared row](benchmarks.md) saves `machine-receipt.json` and times an independent planted sort. Its verdict covers the control on that host. The separate fleet row stays skipped until the operator supplies all four histories. These isolated CPU prices do not establish GPU frame time, foreground presentation or sustained thermals.
+
+### Confirm a slowdown on a busy host
+
+A single comparison can flag unrelated steps if the processor clock
+changes between builds. Run five pairs before attributing a slowdown to a
+particular setting. Use the public inventory ID of the station you are on.
+Both revisions must implement the same calibration route.
+
+```sh
+blood run rakt.calibrate -- pair linux-desktop HEAD
+blood run rakt.calibrate -- pair linux-desktop plant
+blood run rakt.calibrate -- pair linux-desktop HEAD^1
+blood run rakt.calibrate -- replay path/to/pairs.json
+```
+
+The first command uses one binary for both sides. The second changes only
+the work at 64 lamps and should return 1 with a repeated change at that
+setting. The third compares the first parent with the current commit.
+The collector builds each distinct revision once before taking the timing
+lock. It runs the complete route ten times in AB, BA, AB, BA, AB order,
+where A is the baseline and B is the candidate. All ten receipts go to
+one fresh `pairs.json`. The collector prints its path on standard error.
+Replay reads the file and recomputes the report without building or timing.
+
+The report keeps a separate count for each setting and metric. A hit
+requires the same thresholds as an ordinary comparison within that pair.
+Four or five hits confirm a change in both orders. Two or three are
+intermittent. One is isolated. The report includes these observations even
+when the change does not repeat. A noisy timing removes that pair from
+the affected clock comparison. The byte comparison still uses it.
+
+The same first baseline plan is repriced ten times. A repeated change or
+four candidate misses with a stable baseline and at most one baseline
+miss returns 1. Intermittent changes, other budget misses, fewer than four
+usable pairs, a noisy first baseline or an undetected plant prevent a
+pass. A control can never approve a release. This test helps identify the
+step to investigate. The stricter history and fleet gates still apply.
