@@ -205,7 +205,7 @@ static float3 throughPane(constant Lens &c,float3 ray,float depth,float3 sky,flo
     const float d = dot(normal,ray);
     if (abs(d) < 1.e-5f) return base;
     const float dist = dot(normal,c.pane.xyz-c.eye.xyz)/d;
-    if (dist < c.forward.w || dist >= depth) return base;
+    if (dist < c.forward.w || dist >= depth || (c.lens.w > 0.f && dist > c.lens.w)) return base;
     const float3 hit = c.eye.xyz+ray*dist-c.pane.xyz;
     const float rim = max(abs(dot(hit,edge)/dot(edge,edge)),abs(hit.y/c.pane.w));
     if (rim > 1.f) return base;

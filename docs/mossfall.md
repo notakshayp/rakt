@@ -129,7 +129,7 @@ On Linux x86-64 with Blood 0.0.19 the six camera images matched unculled control
 
 The [shared CPU renderer](../engine/reference_workers.blood) keeps triangle order within each band of rows. Each pass first completes its depth plane. The colour pass can then look up contacts and shorelines across band boundaries without reading incomplete work. A lookup table uses the same transfer function for every possible channel value. The serial control still converts each sample directly. Use `BLOOD_THREADS=4` before the two commands above to request four workers. Check `workers` for the actual width.
 
-At each checkpoint the shared renderer agreed with the serial renderer on every pixel and counter. Repeating the reference run at widths 1, 2, 4 and 5 preserved all six images, the game state and the track. The full four-worker export matched all 1,080 distinct PNGs and the entire WAV from the earlier serial export byte for byte.
+At each checkpoint the shared renderer agreed with the serial renderer on every pixel and counter. Repeating the reference run at widths 1, 2, 4 and 5 preserved all six images, the game state and the track. Before the cutout correction, the [four-worker export](https://github.com/notakshayp/rakt/commit/fcf492cf1fc771069fc126c54960bc56f926d8ce) matched all 1,080 distinct PNGs and the entire WAV from the earlier serial export byte for byte. The table and stage breakdown below record that comparison.
 
 | 720p CPU capture on Linux | p50 | p95 | p99 | Peak process RSS |
 | --- | ---: | ---: | ---: | ---: |
@@ -148,6 +148,12 @@ The film receipt includes `frame_ns` and five `stages_ns` fields for each checkp
 | 775 | 0.58 | 4.37 | 9.90 | 15.60 | 89.53 | 119.97 |
 | 825 | 0.58 | 4.75 | 10.88 | 14.84 | 104.60 | 135.66 |
 | 1079 | 0.54 | 3.97 | 6.79 | 9.09 | 192.16 | 212.54 |
+
+Two focused controls cover depth and coverage. At 160 × 90 a pane at 2 m tinted 7,396 sky pixels even when the camera stopped at 1 m. The corrected camera now produces the same image as removing the pane. At 2 m and 3 m the pane remains visible. Run `blood test -k 'scene reference respects' --engine native` from the root. The Metal proof also captures `pane-clear.png`, `pane-clipped.png` and `pane-visible.png` outside the timed walk. The benchmark checks the full clipped image against the clear sky, then requires a tinted centre and an unchanged corner in the visible control.
+
+For foliage, a 4 × 4 chart places one opaque red column next to three transparent columns. Changing the hidden RGB from black to blue used to tint the visible edge. Both direct cutouts and materials with a cutoff now get colour and alpha from the same nearest texel and mip. The ordinary opaque and roughness filters remain bilinear. Relative to the earlier reference, the corrected ridge changes 612 lit pixels and 679 clear pixels. The other five checkpoint pairs, the lamp control and all visibility counts agree exactly.
+
+In the linked film the changed cutouts appear in frames 0 through 411. Frames 412 through 1,079 and the whole WAV matched the earlier export byte for byte. The four-worker recapture ran alongside several builds. Its CPU p50 / p95 / p99 were 401.603 / 850.179 / 1,249.604 ms and process RSS peaked at 47,841,280 bytes. For a timing comparison, rerun both revisions with the same worker limit and no competing workloads.
 
 The [CPU reference](../engine/reference_scene.blood) clips to the water half-space and the lens, interpolates vertex colours and UVs on the source plane, tests opacity before writing depth and filters colour and roughness at the projected mip level. It resolves the independent light and reflection lists, the atmospheric exposure, a vertical pane, distance haze, rain, rippled water and a shoreline term. The CPU uses source face normals and a nearest mip level. Metal uses derivatives, quantized targets and trilinear filtering. Their agreement test compares the 36 individual draw decisions per pose, gameplay and the cue. Within each renderer culling must preserve its own image exactly. Screen-space contacts can only account for visible blockers. The glass reflects the sky and a rim highlight. It does not render another camera.
 
