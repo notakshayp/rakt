@@ -89,9 +89,13 @@ rendering, coherent buffers and transfer-to-compute and compute-to-compute
 barriers. [Metal](../examples/consumer/listmetal/encode.blood) uses indexed
 draws, a texture-to-buffer blit and tracked compute encoders. The
 [D3D12 adapter](../examples/consumer/listdx/play.blood) binds structured
-buffer spans and makes each split group a separate submission. Each
-adapter exposes `play` with its open native resources followed by the
-same plan, edits and visitor as the portable host.
+buffer spans and makes each split group a separate submission. Default
+buffers return to `COMMON` between submissions. Each draw group requests
+read access to the mesh. Each compute pass requests read access to the
+curve, including retained edits that skip the draw. The transition
+tracker skips a barrier if the binding already has read access. Each
+adapter exposes `play` with its open native resources followed by the same
+plan, edits and visitor as the portable host.
 
 ## Reproduce
 
@@ -117,6 +121,27 @@ both Metal libraries where Xcode's Metal compiler is available. Missing
 compiler tools and devices have explicit skip rows. The Linux nightly
 suite already installs the Vulkan tools and runs this group. Add
 `-- --metal` or `-- --windows` to `blood run rakt.bench` for native runs.
+
+Two checks cover the boundaries between submissions. Run both from the
+exported game. The second needs the Linux Vulkan tools.
+
+```sh
+blood test --engine native --release -k listdx.
+VK_LAYER_VALIDATE_SYNC=1 blood run listvk.main --release -- --pending
+```
+
+The first uses the simulated D3D12 device with the real adapter, pipeline
+bindings and resource tracker. Two redraws and one retained edit take eight
+submissions with split draws and four with fused draws, including upload.
+Both issue six draws and nine dispatches. The simulator supplies opaque
+black readback and checks that shutdown releases everything.
+
+The Vulkan check submits real draw and compute commands and simulates
+a fence timeout followed by a failed idle wait. The shared completion
+path waits on the real fence before the adapter releases resources.
+Expect code 2 and zero delivered frames from the first attempt. A retry on
+the same device, command buffer, fence and pipelines must reproduce all
+57,600 CPU pixels without a validation message.
 
 Five cases compare every pixel. Each checks an initial submission and nine
 pairs of full and retained edits, alternating the order within pairs.
