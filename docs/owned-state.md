@@ -65,6 +65,11 @@ together. Obtain upload tickets from `rakt.residency.transfers_into`.
 A game can read those results, including their buffers, while the engine
 controls their layout and lifetime.
 
+Create a paged shadow atlas with `rakt.sunpages.create`. Read the allocation
+size with `page_bytes` and take read-only views with `depth`, `jobs` and
+`indices`. Only `rakt.sunpages` can change the limits, slots, page table
+and backing storage. This keeps their lifetimes aligned across updates.
+
 ## Reproduction
 
 Use Blood 0.0.19. Run `blood test` at the root for the seeded construction
@@ -86,8 +91,9 @@ blood run ownercheck.main --release
 
 The CPU reference uses seed 213 and starts 256 independent sessions. The
 game edits a scene, advances a simulation separately, transfers a gamepad
-action, retires and reuses a mesh slot, logs shader misses, draws a pixel
-and checks direct sound travel time. Expect the exact report below.
+action, retires and reuses a mesh slot, logs shader misses, draws a pixel,
+checks direct sound travel time and reuses shadow pages over two frames.
+The redraw count includes the page checks. Expect the exact report below.
 
 ```json
 {"ok":true,"seed":213,"placed":256,"connected":256,"drawn":256,"heard":256,"colors":2070696188}
@@ -95,11 +101,11 @@ and checks direct sound travel time. Expect the exact report below.
 
 The shared [benchmark suite](benchmarks.md) also compiles a small external
 package twice. Its first source reads state and edits an input setting.
-The second attempts to write back the same values in 41 representative
+The second attempts to write back the same values in 46 representative
 fields. The compiler must identify every field and caller. An unrelated
 build error fails the check. Neither source is executed.
 
-To compare CPU costs, run `blood run rakt.compare -- aa0b8ec12ec16966a749ff25ad281d13f9d21f63` on this change
+To compare CPU costs, run `blood run rakt.compare -- e0991b01789671449a69fee10ecc407d560bfcb9` on this change
 with an idle host. It alternates the two release builds across 11 paths
 and checks work, allocation counts and timing. For a separate check on
 code generation, use `blood build prism.hotpaths --release --emit ir -o hot.ll`
