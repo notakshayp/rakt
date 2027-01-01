@@ -18,7 +18,7 @@ Planned means untried. Blocked means an observed obstacle. Compiles means a succ
 
 ## Headless target
 
-On the M0 host `blood build rakt.headless --target x86_64-unknown-linux-gnu --emit ir -o out/linux-headless` produced LLVM IR without Objective-C calls. The alternate entry restricts discovery to commands that work without a window. A [native x86-64 runner](https://github.com/notakshayp/rakt/actions/runs/51355302836/job/158661156219) tested simulation, PNG, MCP and CLI parity at 1b7caf8. Linux windowing is unimplemented. The CI matrix pins the Linux x86-64 archive to SHA-256 `1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8`.
+On the M0 host `blood build rakt.run.headless.main --target x86_64-unknown-linux-gnu --emit ir -o out/linux-headless` produced LLVM IR without Objective-C calls. The alternate entry restricts discovery to commands that work without a window. A [native x86-64 runner](https://github.com/notakshayp/rakt/actions/runs/51355302836/job/158661156219) tested simulation, PNG, MCP and CLI parity at 1b7caf8. Linux windowing is unimplemented. The CI matrix pins the Linux x86-64 archive to SHA-256 `1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8`.
 
 ## Windows x64 · 2026-12-30
 
@@ -77,7 +77,7 @@ To reproduce the native check after creating `out/rakt.icns` with the [packaging
 mkdir -p out/MetalCheck.app/Contents/MacOS out/MetalCheck.app/Contents/Resources
 cp platform/MetalCheck.plist out/MetalCheck.app/Contents/Info.plist
 cp platform/probe.metal out/rakt.icns out/MetalCheck.app/Contents/Resources/
-blood build rakt.mac.probe -o out/MetalCheck.app/Contents/MacOS/metalcheck
+blood build rakt.run.probe.main -o out/MetalCheck.app/Contents/MacOS/metalcheck
 codesign --force --sign - out/MetalCheck.app
 codesign --verify --strict out/MetalCheck.app
 open out/MetalCheck.app
@@ -95,7 +95,7 @@ The native test switched from Metal to CPU and back, selected 1080p, entered and
 
 ```sh
 mkdir -p out
-blood build rakt.measure_indices -o out/index-test
+blood build rakt.run.measure_indices.main -o out/index-test
 ./out/index-test
 ```
 
@@ -107,7 +107,7 @@ The bridge, waterfall surface, cliffs, two roofs, bell frame and garlands now st
 
 ```sh
 ./rakt scenario run panorama --json --record
-blood build rakt.measure_stream -o out/stream
+blood build rakt.run.measure_stream.main -o out/stream
 ./out/stream
 ```
 
@@ -133,7 +133,7 @@ Build the CLI and icon as in [the package steps](status.md#package-a-local-game-
 mkdir -p out/RidgeCheck.app/Contents/MacOS out/RidgeCheck.app/Contents/Resources
 cp platform/RidgeCheck.plist out/RidgeCheck.app/Contents/Info.plist
 cp games/ridge.metal out/panorama.rkt out/rakt.icns out/RidgeCheck.app/Contents/Resources/
-blood build rakt.mac.inspect_walk -o out/RidgeCheck.app/Contents/MacOS/ridgecheck
+blood build rakt.run.inspect_walk.main -o out/RidgeCheck.app/Contents/MacOS/ridgecheck
 echo yes > out/RidgeCheck.app/Contents/Resources/film.txt
 codesign --force --sign - out/RidgeCheck.app
 codesign --verify --strict out/RidgeCheck.app
