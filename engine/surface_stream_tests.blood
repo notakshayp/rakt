@@ -1,0 +1,162 @@
+namespace rakt.surface
+
+priv fn sample_image(name:str,w:u64,h:u64) -> rakt.gltf.Resource {
+    let rows = std.bytes.Bytes.new()
+    for i in 0..h {
+        rows.push_byte(0)
+        for j in 0..w {
+            rows.push_byte(if j < w/2 { 204 } else { 48 })
+            rows.push_byte(if i%2 == 0 { 177 } else { 88 })
+            rows.push_byte(236)
+        }
+    }
+    let png = rakt.pixels.png_rgb(w.to_u32(),h.to_u32(),rows)
+    .{uri:name.clone(),data:png.view_of().to_vec()}
+}
+
+priv fn test_paints(complete:bool) -> Option<rakt.gltf.Scene> {
+    let source = r#"{
+        "asset":{"version":"2.0"},
+        "images":[{"uri":"common.png"},{"uri":"color.png"}],
+        "samplers":[{"wrapS":33648,"wrapT":33071}],
+        "textures":[{"source":0,"sampler":0},{"source":1}],
+        "materials":[
+          {"name":"brass","emissiveFactor":[0.2,0.3,0.4],
+           "pbrMetallicRoughness":{"baseColorTexture":{"index":1},"metallicRoughnessTexture":{"index":0}},
+           "normalTexture":{"index":0},"occlusionTexture":{"index":0},"emissiveTexture":{"index":1}},
+          {"name":"bare"},
+          {"name":"other axis","normalTexture":{"index":0,"texCoord":1}}
+        ]
+    }"#
+    let files:Vec<rakt.gltf.Resource> = [sample_image("color.png",8,4)]
+    if complete { files.push(sample_image("common.png",8,8)) }
+    let .Ok(scene) = rakt.gltf.import(std.bytes.of_str(source),files.view_of(),.{}) else { return .None }
+    .Some(move scene)
+}
+
+test "streamed surface prefixes keep independent mip chains and share ORM and color sheets" {
+    let s = test_paints(true) ?? { assert false; return }
+    let m = cook_surfaces(s,[1,2,1],USE_ALL_MAPS) ?? { assert false; return }
+    let full = map_budget(m,0,999999) ?? { assert false; return }
+    let small = map_budget(m,3,999999) ?? { assert false; return }
+    let old = from_gltf(s,1) ?? { assert false; return }
+    assert full.texture_bytes == mapped_bytes(old) && full.slots == 3 && full.images == 3
+    assert full.table_bytes == 1024+3*172*4 && small.texture_bytes < full.texture_bytes
+    assert map_budget(m,4,999999) is .None && map_budget(m,0,full.texture_bytes+full.table_bytes-1) is .None
+    assert map_budget(m,0,full.texture_bytes+full.table_bytes) is .Some(_)
+    let a = map_pixels(m,0)
+    let b = map_pixels(m,3)
+    assert b.len() == small.texture_bytes && a[0..b.len()] == b && map_pixels(m,4).is_empty()
+    let uv = rakt.gltf.Uv {u:0.25,v:0.5}
+    let p = Coordinates {uv:[uv,uv]}
+    for level in 0u64..4 {
+        let before = mapped_sample(old,[uv],level) ?? { assert false; return }
+        let row = surface_maps(m,2,p,level) ?? { assert false; return }
+        assert row.levels[1] == level && row.levels[0] == std.num.min<u64>(2,level)
+        assert before.occlusion == row.material.occlusion && before.metalness == row.material.metalness
+        assert before.normal.x == row.material.normal.x && before.emission.y == row.material.emission.y
+    }
+    let flat = surface_maps(m,1,p,0) ?? { assert false; return }
+    assert flat.material.normal.z == 1.0 && flat.material.occlusion == 1.0 && flat.material.emission.x == 0.0
+    let x = surface_maps(m,0,p,0) ?? { assert false; return }
+    p.uv[0].u = 1.75
+    let y = surface_maps(m,0,p,0) ?? { assert false; return }
+    assert x.material.normal.x > 0.0 && x.material.normal.x == -y.material.normal.x
+    p.dx[0].u = 0.75
+    let far = surface_maps(m,0,p,0) ?? { assert false; return }
+    assert far.levels[1] == 3 && far.levels[4] == 2
+    assert surface_maps(m,3,p,0) is .None
+    let missing = test_paints(false) ?? { assert false; return }
+    assert cook_surfaces(missing,[1],15) is .None
+    assert cook_surfaces(s,[2],16) is .None
+}
+
+priv fn test_triangle() -> rakt.gltf.Part {
+    .{material:1,positions:[rakt.spatial.v(0.0,0.0,0.0),rakt.spatial.v(1.0,0.0,0.0),rakt.spatial.v(0.0,1.0,0.0)],
+        normals:Vec.filled<rakt.spatial.Point>(3,rakt.spatial.v(0.0,0.0,1.0)),
+        uv:[.{u:0.0,v:0.0},.{u:1.0,v:0.0},.{u:0.0,v:1.0}],indices:[0,1,2]}
+}
+
+test "streamed surface requires a matching tangent source on upload and rebind" {
+    let scene = test_paints(true) ?? { assert false; return }
+    let flat = cook_surfaces(scene,[1],0) ?? { assert false; return }
+    let bump = cook_surfaces(scene,[1],USE_NORMAL) ?? { assert false; return }
+    let alternate = cook_surfaces(scene,[3],USE_NORMAL) ?? { assert false; return }
+    let plain = map_layout(flat,0) ?? { assert false; return }
+    let primary = map_layout(bump,0) ?? { assert false; return }
+    let other = map_layout(alternate,0) ?? { assert false; return }
+    assert map_layout(bump,1) is .None
+    let p = test_triangle()
+    let model = rakt.gltf.identity()
+    let original = mapped_part(flat,0,p,model) ?? { assert false; return }
+    let fresh = mapped_part(bump,0,p,model) ?? { assert false; return }
+    let (_,before) = mapped_slot(original)
+    let (_,after) = mapped_slot(fresh)
+    assert before.coordinates == after.coordinates && before.tangent == 0
+    assert std.f32.from_bits(std.bytes.load_u32_le(mapped_frames(original),20)) == 1.0
+    assert std.f32.from_bits(std.bytes.load_u32_le(mapped_frames(original),28)) == 1.0
+    assert std.f32.from_bits(std.bytes.load_u32_le(mapped_frames(fresh),16)) == 1.0
+    assert std.f32.from_bits(std.bytes.load_u32_le(mapped_frames(fresh),28)) == -1.0
+    assert maps_fit(plain,before) && !maps_fit(primary,before)
+    assert maps_fit(plain,after) && maps_fit(primary,after) && !maps_fit(other,after)
+
+    // Both UVs exist, but the second one swaps U and V. A frame built
+    // from one cannot shade the other, even with an authored TANGENT.
+    p.uv2 = [.{u:0.0,v:0.0},.{u:0.0,v:1.0},.{u:1.0,v:0.0}]
+    for authored in [false,true] {
+        if authored { p.tangents = Vec.filled<[f64;4]>(3,[1.0,0.0,0.0,1.0]) }
+        p.material = 1
+        let unlit = mapped_part(flat,0,p,model) ?? { assert false; return }
+        let first = mapped_part(bump,0,p,model) ?? { assert false; return }
+        p.material = 3
+        let second = mapped_part(alternate,0,p,model) ?? { assert false; return }
+        let (_,unknown) = mapped_slot(unlit)
+        let (_,a) = mapped_slot(first)
+        let (_,b) = mapped_slot(second)
+        assert !maps_fit(primary,unknown) && !maps_fit(other,unknown)
+        assert a.coordinates == 3 && b.coordinates == 3 && a.tangent == 1 && b.tangent == 2
+        assert maps_fit(primary,a) && !maps_fit(other,a) && maps_fit(other,b) && !maps_fit(primary,b)
+        assert maps_fit(plain,a) && maps_fit(plain,b)
+        if !authored {
+            assert std.f32.from_bits(std.bytes.load_u32_le(mapped_frames(second),20)) == 1.0
+            assert std.f32.from_bits(std.bytes.load_u32_le(mapped_frames(second),28)) == 1.0
+        }
+    }
+}
+
+test "streamed surface tangent frames include authored and geometry mirror signs" {
+    let s = test_paints(true) ?? { assert false; return }
+    let set = cook_surfaces(s,[1],15) ?? { assert false; return }
+    let p = test_triangle()
+    let transform = rakt.gltf.identity()
+    let derived = mapped_part(set,0,p,transform) ?? { assert false; return }
+    assert mapped_frames(derived).len() == 3*48
+    assert std.f32.from_bits(std.bytes.load_u32_le(mapped_frames(derived),28)) == -1.0
+    p.tangents = Vec.filled<[f64;4]>(3,[1.0,0.0,0.0,-1.0])
+    let authored = mapped_part(set,0,p,transform) ?? { assert false; return }
+    assert std.f32.from_bits(std.bytes.load_u32_le(mapped_frames(authored),28)) == 1.0
+    transform.x.x = -2.0
+    let flip = mapped_part(set,0,p,transform) ?? { assert false; return }
+    assert std.f32.from_bits(std.bytes.load_u32_le(mapped_frames(flip),28)) == -1.0
+    p.tangents[2][3] = 1.0
+    assert mapped_part(set,0,p,transform) is .None
+    p.tangents.clear()
+    p.uv.clear()
+    assert mapped_part(set,0,p,transform) is .None
+    p.indices[2] = 88
+    assert mapped_part(set,0,p,transform) is .None
+}
+
+test "streamed surface lighting counts ambient and emission once with zero or multiple lights" {
+    let zero = rakt.spatial.v(0.0,0.0,0.0)
+    let up = rakt.spatial.v(0.0,0.0,1.0)
+    let f = Basis {normal:up,tangent:rakt.spatial.v(1.0,0.0,0.0),sign:1.0}
+    let s = Sample {albedo:up,normal:up,roughness:0.3,metalness:0.0,occlusion:0.5,alpha:1.0,emission:up}
+    let l = MapLights {ambient:up,beams:[]}
+    let expected = rakt.lighting.tonemap(rakt.spatial.v(0.0,0.0,1.5),1.0)
+    assert shade_maps(s,f,up,l) == expected && expected is .Some(_)
+    for _ in 0u64..8 { l.beams.push(.{toward:up,radiance:zero}) }
+    assert shade_maps(s,f,up,l) == expected && map_uniforms(l,0) is .Some(_)
+    l.beams.push(.{toward:up,radiance:up})
+    assert shade_maps(s,f,up,l) is .None && map_uniforms(l,0) is .None
+}
