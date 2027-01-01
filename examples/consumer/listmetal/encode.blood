@@ -1,0 +1,107 @@
+namespace listmetal
+
+/// Metal passes MTLOrigin and MTLSize indirectly on Darwin arm64. A
+/// Blood slice supplies both the address and the number of bytes.
+pub extern service Commands {
+    fn dispatch(e:u64,sel:u64,mut groups:rakt.mac.MetalTriple,mut size:rakt.mac.MetalTriple) = "objc_msgSend"
+    fn copy(e:u64,sel:u64,tex:u64,slice:u64,level:u64,mut origin:rakt.mac.MetalTriple,
+        mut size:rakt.mac.MetalTriple,dst:u64,offset:u64,pitch:u64,bytes:u64) = "objc_msgSend"
+    fn numbers(e:u64,sel:u64,data:[u8],slot:u64) = "objc_msgSend"
+    fn write(dst:u64,data:[u8]) = "memcpy"
+    fn read(src:u64,mut data:[u8]) = "bcopy"
+}
+
+priv struct Resources {
+    color:u64, depth:u64, camera:u64, mesh:u64, curve:u64, pixels:Vec<u64> = []
+}
+
+priv fn encoder(g:rakt.mac.Renderer,cmd:u64,r:Resources,x:rakt.render.Draw) -> u64 needs { rakt.mac.Cocoa } {
+    let pass = rakt.mac.Cocoa.send(rakt.mac.Cocoa.cls(c"MTLRenderPassDescriptor"),rakt.mac.Cocoa.sel(c"renderPassDescriptor"))
+    let color = rakt.mac.attachment(pass)
+    let z = rakt.mac.Cocoa.send(pass,rakt.mac.Cocoa.sel(c"depthAttachment"))
+    if color==0 || z==0 { return 0 }
+    let texture = rakt.mac.Cocoa.sel(c"setTexture:")
+    let load = rakt.mac.Cocoa.sel(c"setLoadAction:")
+    let store = rakt.mac.Cocoa.sel(c"setStoreAction:")
+    let _ = rakt.mac.Cocoa.one(color,texture,r.color)
+    let _ = rakt.mac.Cocoa.one(z,texture,r.depth)
+    let _ = rakt.mac.Cocoa.one(color,load,if x.load { 1 } else { 2 })
+    let _ = rakt.mac.Cocoa.one(z,load,if x.load { 1 } else { 2 })
+    let _ = rakt.mac.Cocoa.one(color,store,1)
+    let _ = rakt.mac.Cocoa.one(z,store,if x.discard_depth { 0 } else { 1 })
+    rakt.mac.Cocoa.depth_value(z,rakt.mac.Cocoa.sel(c"setClearDepth:"),0.0)
+    let e = rakt.mac.Cocoa.one(cmd,rakt.mac.Cocoa.sel(c"renderCommandEncoderWithDescriptor:"),pass)
+    if e==0 { return 0 }
+    let _ = rakt.mac.Cocoa.one(e,rakt.mac.Cocoa.sel(c"setRenderPipelineState:"),g.mesh)
+    let _ = rakt.mac.Cocoa.one(e,rakt.mac.Cocoa.sel(c"setDepthStencilState:"),g.compare)
+    let _ = rakt.mac.Cocoa.three(e,rakt.mac.Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),r.camera,0,1)
+    e
+}
+
+priv fn blit(cmd:u64,r:Resources,l:rakt.render.Layout) -> bool needs { rakt.mac.Cocoa,Commands } {
+    let e = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"blitCommandEncoder"))
+    if e==0 { return false }
+    let origin = rakt.mac.MetalTriple {x:0,y:0,z:0}
+    let size = rakt.mac.MetalTriple {x:l.width,y:l.height,z:1}
+    let selector = rakt.mac.Cocoa.sel(c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:")
+    Commands.copy(e,selector,r.color,0,0,mut origin,mut size,r.pixels[0],0,l.width*4,l.image_bytes)
+    let _ = rakt.mac.Cocoa.send(e,rakt.mac.Cocoa.sel(c"endEncoding"))
+    true
+}
+
+priv fn compute(cmd:u64,k:u64,r:Resources,p:rakt.render.Plan,d:rakt.render.Dispatch) -> bool needs { rakt.mac.Cocoa,Commands } {
+    let e = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"computeCommandEncoder"))
+    if e==0 { return false }
+    let _ = rakt.mac.Cocoa.one(e,rakt.mac.Cocoa.sel(c"setComputePipelineState:"),k)
+    let bind = rakt.mac.Cocoa.sel(c"setBuffer:offset:atIndex:")
+    let _ = rakt.mac.Cocoa.three(e,bind,r.pixels[d.src],0,0)
+    let _ = rakt.mac.Cocoa.three(e,bind,r.curve,0,1)
+    let _ = rakt.mac.Cocoa.three(e,bind,r.pixels[d.dst],0,2)
+    Commands.numbers(e,rakt.mac.Cocoa.sel(c"setBytes:length:atIndex:"),rakt.render.constants(p,d.pass),3)
+    let l = rakt.render.layout(p)
+    let groups = rakt.mac.MetalTriple {x:l.across,y:l.down,z:1}
+    let size = rakt.mac.MetalTriple {x:16,y:16,z:1}
+    Commands.dispatch(e,rakt.mac.Cocoa.sel(c"dispatchThreadgroups:threadsPerThreadgroup:"),mut groups,mut size)
+    let _ = rakt.mac.Cocoa.send(e,rakt.mac.Cocoa.sel(c"endEncoding"))
+    true
+}
+
+priv fn submit(g:rakt.mac.Renderer,k:u64,r:Resources,mut t:rakt.render.Playback)
+        -> Result<u64,str> needs { rakt.mac.Cocoa,Commands } {
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let cmd = rakt.mac.Cocoa.send(g.queue,rakt.mac.Cocoa.sel(c"commandBuffer"))
+    if cmd==0 { return .Err("command buffer") }
+    let e = 0u64
+    let l = rakt.render.layout(t.plan)
+    for op in rakt.render.commands(t.plan) {
+        match op {
+            .Draw {draw} => {
+                if draw.begin { e = encoder(g,cmd,r,draw) }
+                if e==0 { return .Err("render encoder") }
+                let _ = rakt.mac.Cocoa.three(e,rakt.mac.Cocoa.sel(c"setVertexBuffer:offset:atIndex:"),r.mesh,draw.span.vertices,0)
+                let issue = rakt.mac.Cocoa.sel(c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:")
+                rakt.mac.Cocoa.indexed_draw(e,issue,3,draw.span.count,1,r.mesh,draw.span.indices)
+                if draw.end { let _ = rakt.mac.Cocoa.send(e,rakt.mac.Cocoa.sel(c"endEncoding")); e = 0 }
+                t.counts.draws += 1
+            }
+            .Copy => {
+                if !blit(cmd,r,l) { return .Err("blit") }
+                t.counts.copies += 1
+            }
+            .Compute {dispatch} => {
+                if !compute(cmd,k,r,t.plan,dispatch) { return .Err("compute") }
+                t.counts.dispatches += 1
+            }
+        }
+    }
+    let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"commit"))
+    let _ = rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"waitUntilCompleted"))
+    if rakt.mac.Cocoa.send(cmd,rakt.mac.Cocoa.sel(c"status"))!=4 { return .Err("command status") }
+    let start = rakt.mac.Cocoa.seconds(cmd,rakt.mac.Cocoa.sel(c"GPUStartTime"))
+    let end = rakt.mac.Cocoa.seconds(cmd,rakt.mac.Cocoa.sel(c"GPUEndTime"))
+    let ptr = rakt.mac.Cocoa.send(r.pixels[l.readback],rakt.mac.Cocoa.sel(c"contents"))
+    if ptr==0 || t.raw.len()!=l.image_bytes || !(end>start && start>0.0 && end-start<60.0) { return .Err("readback or clock") }
+    Commands.read(ptr,mut t.raw)
+    .Ok(((end-start)*1000000000.0).to_u64())
+}
