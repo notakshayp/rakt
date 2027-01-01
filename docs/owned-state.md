@@ -48,6 +48,12 @@ poses still support updates. Some older APIs also support edits to a
 requested shape. They keep private storage and compare the request to a
 private copy of its original dimensions. Keep those runtime checks.
 
+For entity poses, reserve working space with `rakt.entities.pose_buffer(table)`.
+For animation rule traces, use `rakt.motion.trace_for(chart)` in place of
+`news_for(chart)`. Only the engine changes the decision buffer and its
+recording mode. The markers used by game replays remain editable. Picture
+worker allocation counters are readable after each pass.
+
 ## Reproduction
 
 Use Blood 0.0.19. Run `blood test` at the root for the seeded construction
@@ -78,11 +84,11 @@ and checks direct sound travel time. Expect the exact report below.
 
 The shared [benchmark suite](benchmarks.md) also compiles a small external
 package twice. Its first source reads state and edits an input setting.
-The second attempts to write back the same values in 28 representative
+The second attempts to write back the same values in 34 representative
 fields. The compiler must identify every field and caller. An unrelated
 build error fails the check. Neither source is executed.
 
-To compare CPU costs, run `blood run rakt.compare -- c722ce3906fa8c0d787c4c7eb42a7c001f9f49c3` on this change
+To compare CPU costs, run `blood run rakt.compare -- 00a828dfd91dd606ceaf4736251d49a7a47f61bc` on this change
 with an idle host. It alternates the two release builds across 11 paths
 and checks work, allocation counts and timing. For a separate check on
 code generation, use `blood build prism.hotpaths --release --emit ir -o hot.ll`
