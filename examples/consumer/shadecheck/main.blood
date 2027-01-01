@@ -1,7 +1,7 @@
 namespace shadecheck
 
 @derive(std.Json)
-priv struct Row { name:str, frame:u64, pixels:u64, mean:f64, worst:f64, far:u64, plain:f64, device_ns:u64, cpu_ns:u64 }
+priv struct Row { calls:u64, groups:u64, bytes:u64, bad:u64, name:str, frame:u64, pixels:u64, mean:f64, worst:f64, far:u64, plain:f64, device_ns:u64, cpu_ns:u64 }
 /// Differences as a part of the mean of what is compared. `lit` counts boxes
 /// with light. `wrong_seen` is the difference in light when one number of the
 /// call is wrong on purpose. `thick` is the thickness of even air, or -1 for the
@@ -35,22 +35,20 @@ priv fn once(mut d:vulkan.Device,mut p:vulkan.Pen,k:rakt.shade.Kernel,lists:[u64
     vulkan.add_address(mut w,n.address)
     let (across,down) = rakt.shade.spread(k,count) ?? return .Err(.{call:"spread",code:-1})
     if !vulkan.run_rows(d,mut p,q,w,across,down) { return .Err(.{call:"dispatch",code:-1}) }
-    match vulkan.finish(mut d,mut p) {
-        .Ok(ns) => .Ok(ns),
-        .Err(e) => {
-            // A failed fence wait can leave this submission using its buffers.
-            let _ = vulkan.Vk.wait_idle(d.handle)
-            .Err(move e)
-        }
-    }
+    vulkan.finish(mut d,mut p)
 }
-priv fn compare(name:str,frame:u64,want:[f64],b:vulkan.Buffer,ns:u64,cpu:u64) -> Row needs { vulkan.Heap } {
-    let r = Row {name:name.clone(),frame:frame,pixels:want.len(),mean:0.0,worst:0.0,far:0,plain:0.0,device_ns:ns,cpu_ns:cpu}
-    for i in 0..want.len() { let e = std.f64.abs(vulkan.getf(b,i)-want[i]); r.mean += e/want.len().to_f64(); r.worst = std.f64.max(r.worst,e); if e > 0.01 { r.far += 1 }; r.plain += std.f64.abs(1.0-want[i])/want.len().to_f64() }
+priv fn compare(name:str,frame:u64,want:[f64],b:vulkan.Buffer,ns:u64,cpu:u64,bytes:u64) -> Row needs { vulkan.Heap } {
+    let r = Row {calls:1,groups:(want.len()+63)/64,bytes:bytes,bad:0,name:name.clone(),frame:frame,pixels:want.len(),mean:0.0,worst:0.0,far:0,plain:0.0,device_ns:ns,cpu_ns:cpu}
+    for i in 0..want.len() {
+        let e = std.f64.abs(vulkan.getf(b,i)-want[i])
+        if !std.f64.is_finite(e) { r.bad += 1; continue }
+        r.mean += e/want.len().to_f64(); r.worst = std.f64.max(r.worst,e); if e > 0.01 { r.far += 1 }; r.plain += std.f64.abs(1.0-want[i])/want.len().to_f64()
+    }
     r
 }
 priv fn play(mut p:vulkan.Pen,mut r:Report) -> Result<bool,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.shut(move d)
     r.device = d.name.clone()
     r.software = d.kind == 4
     for t in 0u64..3 {
@@ -60,24 +58,25 @@ priv fn play(mut p:vulkan.Pen,mut r:Report) -> Result<bool,vulkan.Fault> needs {
         for v in q.s.out { outs.push(v.x); outs.push(v.y); outs.push(v.z) }
         let none = Vec.filled<f64>(n,-7.0)
         let lists:Vec<vulkan.Buffer> = []
+        defer { for b in move lists { vulkan.drop_buffer(d,move b) } }
         for v in [q.s.depth.view_of(),outs.view_of(),none.view_of(),none.view_of()] { match room(mut d,mut p,v) { .Ok(x) => { lists.push(x) }, .Err(e) => { return .Err(move e) } } }
+        let bytes = 0u64
+        for list in lists { bytes += list.size }
         let a = rakt.kernels.lens(q.s)
         for v in [q.s.eye.wide,q.radius,2.0,6.0,t.to_f64()] { a.push(v) }
         let ns = match once(mut d,mut p,rakt.kernels.openness(),[lists[0].address,lists[1].address,lists[2].address],a.view_of(),n) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
-        r.rows.push(compare("contact shadows",t,q.open.view_of(),lists[2],ns,q.cpu_ns))
+        r.rows.push(compare("contact shadows",t,q.open.view_of(),lists[2],ns,q.cpu_ns,bytes+a.len()*4))
         let b = rakt.kernels.lens(q.s)
         for v in [2.0f64,0.8] { b.push(v) }
         let ns = match once(mut d,mut p,rakt.kernels.smooth(),[lists[0].address,lists[1].address,lists[2].address,lists[3].address],b.view_of(),n) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
-        r.rows.push(compare("smoothed",t,q.calm.view_of(),lists[3],ns,q.cpu_ns))
+        r.rows.push(compare("smoothed",t,q.calm.view_of(),lists[3],ns,q.cpu_ns,bytes+b.len()*4))
         if t == 0 {
             let got:Vec<f64> = Vec.with_capacity(n)
             for i in 0..n { got.push(vulkan.getf(lists[3],i)) }
             let _ = std.sys.Fs.write_atomic("prism-results/shade/device.png",prism.shade_picture(got.view_of(),320,180)) ?? return .Err(.{call:"picture",code:-1})
             let _ = std.sys.Fs.write_atomic("prism-results/shade/cpu.png",prism.shade_picture(q.calm.view_of(),320,180)) ?? return .Err(.{call:"picture",code:-1})
         }
-        for x in move lists { vulkan.drop_buffer(d,move x) }
     }
-    vulkan.shut(move d)
     .Ok(true)
 }
 /// Mean differences in light and in thickness.
@@ -160,6 +159,13 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Pr
         let _ = std.sys.Fs.make_dir_all("prism-results/shade") ?? return 2
         let r = Report {ok:false,device:"",software:false,rows:[],fog:[],glow:[],mirror:[],crowd:[],build:[],market:[],marks:[],edge:[]}
         let p = vulkan.pen(262144) ?? return 2
+        if std.os.args().contains("shadow-tiles") {
+            defer vulkan.drop_pen(move p)
+            if market(mut p,mut r) is .Err(e) { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 }
+            r.ok = market_ok(r.market.view_of())
+            std.sys.Stdio.write_out("${std.json.encode(r)}\n") ?? return 3
+            return if r.ok { 0 } else { 1 }
+        }
         if std.os.args().contains("smooth-bounds") {
             let code = smooth_bounds_demo(mut p,std.os.args().contains("--pictures"))
             vulkan.drop_pen(move p)
@@ -201,7 +207,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Pr
             return code
         }
         if std.os.args().contains("glow-cleanup") {
-            let code = glow_cleanup_demo(mut p,std.os.args().contains("allocation"))
+            let code = glow_cleanup_demo(mut p,std.os.args().contains("allocation"),std.os.args().contains("pending"))
             vulkan.drop_pen(move p)
             return code
         }
@@ -228,8 +234,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Pr
             vulkan.drop_pen(move p)
             return code
         }
-        if std.os.args().contains("mirror-history") {
-            let code = mirror_history_demo(mut p)
+        let missing_normal = std.os.args().contains("mirror-missing-normal")
+        if std.os.args().contains("mirror-history") || missing_normal {
+            let code = mirror_history_demo(mut p,missing_normal)
             vulkan.drop_pen(move p)
             return code
         }
@@ -250,7 +257,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Pr
         if glow_all(mut p,mut r) is .Err(e) { std.sys.Stdio.write_out("{\"ok\":false,\"reason\":\"${e.call} ${e.code}\"}\n") ?? return 3; return 1 }
         match edge_history(mut p) { .Ok(x) => { r.edge.push(move x) }, .Err(e) => { std.sys.Stdio.write_out("{\"ok\":false,\"reason\":\"${e.call} ${e.code}\"}\n") ?? return 3; return 1 } }
         vulkan.drop_pen(move p)
-        r.ok = edge_ok(r.edge[0])
+        r.ok = edge_ok(r.edge[0]) && market_ok(r.market.view_of())
         for q in r.build {
             if q.motion != 0 || q.wrong >= 0.0 && q.wrong_motion == 0 { r.ok = false }
         }

@@ -21,7 +21,7 @@ blood build prism.courier -o courier --release
 ./courier prism/courier.json
 ```
 
-The first command after the build checks replay without timing anything. The next writes three pictures and a 900-line recording in `prism-results/stride/`. Running it without arguments times four crowd configurations. The last two commands build and time the separate courier. Run one timed scene at a time. The [shared suite](benchmarks.md) runs the release example and exports the recording as `stride-trace.jsonl`.
+The first command after the build checks replay without timing anything. The next writes three pictures and two 900-line recordings in `prism-results/stride/`. Running it without arguments times four crowd configurations and two aligned controls. The last two commands build and time the separate courier. Run one timed scene at a time. The [shared suite](benchmarks.md) runs the release example and exports `stride-trace.jsonl` and `stride-rules.jsonl`.
 
 The [older Prism courier](motion.md) uses its own [chart](../examples/consumer/prism/courier-plan.json). Its independent control replays the original player for comparison. The delayed sprint control changes one transition in the data and the first difference appears at tick 13.
 
@@ -71,6 +71,37 @@ For a viewer, call `view(c,a)` outside the timed loop. Its `states` include the 
 
 Each line of `trace.jsonl` records one tick starting from zero, input, pose, jump height, view, changes and heard markers. The solo example repeats the route and compares every byte. The suite checks the digest, tick sequence and weights. It decodes each rule decision and matches it to the incoming state at that place. It checks all 48 marker ticks, codes and locations, including takeoff at 382 and touchdown at 423.
 
+### Inspect rejected rules without allocating
+
+Create one `trace_for` buffer and one `view_for` buffer before stepping.
+
+```blood
+let news = rakt.motion.trace_for(c)
+let v = rakt.motion.view_for(c)
+// Repeat after setting the dials.
+if !rakt.motion.step(c,mut a,.{},mut news) { return }
+if !rakt.motion.view_into(c,a,mut v) { return }
+```
+
+`news.decisions` follows the evaluation order. A live machine stops at the first selected rule. `Source` means the current state excluded the rule. `Early` and `Fading` explain waits. `Dial` gives the index of the first failed condition and the value it read. `Playing` means the clip had not ended. `Selected` corresponds to a change. A fading source does not evaluate rules. Each visit has its own place, even if two places use one machine.
+
+`view_into` fills the target clip loads, masks and state weights. It refuses a short buffer before writing. The buffers belong to the viewer and can be reused each tick. Serializing a permanent record still takes memory. Use `news_for` to leave decision logging off for ordinary actors.
+
+`rules.jsonl` and `trace.jsonl` join by tick. In the separate consumer inspect the transition after the jump.
+
+```sh
+./stride-demo --trace
+jq 'select(.tick == 394) | .decisions' prism-results/stride/rules.jsonl
+```
+
+The legs skip rule 0 because the character is rising. Rule 1 reads ground as zero. Rule 2 wins because the rise clip ended. At tick 428 the landing and the nested walk each take one rule. The benchmark checks all 7,091 attempts including 1,737 failed dial tests and seven winners. The demo compares both streams byte for byte on replay and checks for allocations during each step and viewer update.
+
+### Spread distant poses over time
+
+Use `Detail {cadence:4,phase:actor_index%4,layers:false}` for a stable index independent of the worker assigned this tick. The actor samples a pose when its completed tick count modulo cadence equals phase. Phase defaults to zero and must be smaller than cadence. First frames, state changes, markers and clip endings still force an update. Changing phase or cadence immediately refreshes the pose. Disabling a layer baked into a held pose removes it on that tick, and restoring it also refreshes the pose. A live outer layer over a bare held walk can be changed without resampling the walk.
+
+`scheduled_peak` is the most scheduled samples in any tick. `peak_updates` includes forced evaluations and excludes the initial pose on spawning. The 200-character replay schedules 50 per tick instead of 200 every fourth tick. The peak including forced work is 138 at tick 3, when many actors reach the same foot mark. Over 900 ticks the staggered actors evaluate 54,401 poses against 53,136 in the aligned control and 180,000 nearby. Some staggered evaluations no longer coincide with a marker, so spreading the work can increase the total.
+
 ## Measured
 
 Linux x86-64, 900 ticks at 60 Hz, 15 joints, 10 clips, 11 nodes. The release replay compares 200 characters over all 900 ticks.
@@ -81,7 +112,8 @@ Linux x86-64, 900 ticks at 60 Hz, 15 joints, 10 clips, 11 nodes. The release rep
 | Steps, consecutive strikes of the same foot | 46, 0 |
 | Largest turn of a leg joint in one tick, with and without fades | 0.50, 1.53 rad |
 | Minimum peak foot separation, with and without step marks | 0.813, 0.562 m |
-| Reserved per character, including events and game fields | 5,328 bytes |
+| Reserved per character, including events and game fields | 5,376 bytes |
+| With optional rule logging, excluding the viewer buffer | 6,096 bytes |
 | Matched character ticks | 180,000 |
 | Exact comparisons across lane counts and detail settings | 540,000 |
 
@@ -113,9 +145,22 @@ boundaries and reject 262,208.
 
 The targets for 200 characters are p95 at or below 1.0 ms on one lane and 0.4 ms on four. The report gives the nearest-rank p50 and p95 in nanoseconds, budget status, allocation count and maximum number of distinct worker threads observed in a tick. A requested lane count does not guarantee that many physical cores. Timing is an observation. The suite requires truthful budget status and zero allocations in each measured loop.
 
+### Staggered CPU timings
+
+The Air-class targets are 1,000,000 ns on one lane and 400,000 ns on four for 200 actors. The table gives medians of nine release runs each, alternating the order of `c722ce3` and the changed game on Linux x86-64, AMD EPYC 7763, four CPUs available to the process. All nine runs met each p95 target with zero measured allocations on the caller and in the lane bodies. These are CPU update measurements. A physical MacBook Air run is still needed.
+
+| Detail | Workers | Earlier p95 ns | New p95 ns | New p50 ns |
+| --- | ---: | ---: | ---: | ---: |
+| Near | 1 | 423,851 | 355,694 | 271,156 |
+| Near | 4 | 215,212 | 216,063 | 146,343 |
+| Far | 1 | 248,684 | 188,161 | 132,548 |
+| Far | 4 | 152,585 | 138,909 | 88,125 |
+
+With phase zero on the same new build the far p95 values were 256,238 and 151,793 ns. Median far ticks cost less when aligned, at 109,914 and 81,131 ns. Staggering spreads the peak while keeping marker work on the required tick. The original pose trace and all three images matched byte for byte.
+
 ### Isolated CPU timings
 
-The target machine is a MacBook Air. These observations used a Linux x86-64 AMD EPYC 9V45 VM with 16 GiB of memory and a quota of four CPUs, on revision `d9f1cc1`. Run `./stride-demo` and `./courier prism/courier.json` separately in the exported game.
+The target machine is a MacBook Air. These earlier aligned observations used a Linux x86-64 AMD EPYC 9V45 VM with 16 GiB of memory and a quota of four CPUs, on revision `d9f1cc1`. Run `./stride-demo` and `./courier prism/courier.json` separately in the exported game.
 
 | Detail, 200 characters | Actual workers | p50 | p95 | p95 budget | Allocations |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -137,7 +182,7 @@ The largest measured grip, slide, foot or penetration error across these runs wa
 ## Limits
 
 - MacBook Air timings remain open. Crowd timings cover the chart and game update. Skinning, rendering, viewer traces and replay comparisons run separately.
-- The distant case updates the base every fourth tick and disables layers. Characters share the same cadence here. A game can stagger their starting ticks.
+- The distant case updates the base every fourth tick and disables layers. The aligned controls share phase zero. All cases still advance clocks, root motion and events.
 - A blend emits the markers of the clip with the most weight. Other markers outside the synchronized set can be missed when the lead changes.
 - Height belongs to the game. The example uses a marker for takeoff and advances the jump itself.
 - Saving and restoring a running actor is outside this interface. Clips turn local joints without scaling or translating them.

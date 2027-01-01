@@ -1,5 +1,7 @@
 # Visual level editor
 
+For a native window, group editing, saved layouts and 10,000 objects, open [Larch Valley](desktop-editor.md). This guide covers the small terrain and lighting workshop.
+
 [Editor](../engine/studio.blood) · [Panels and drawing](../engine/studio_panels.blood) · [Example](../examples/consumer/prism/builder.blood) · [Check](../bench/builder.blood)
 
 `rakt.studio` lets you build a level with a mouse and a keyboard. Objects go through the same operations as the [typed workshop](workshop.md), so both make the same level.
@@ -75,7 +77,7 @@ blood run buildcheck.main --release
 
 Times are from one core of a shared Linux x86-64 virtual machine.
 
-## Limits
+## Limits of the small workshop
 
 - It is not connected to a Mac window yet, and Metal does not draw its view. Input here is simulated.
 - One object can be selected at a time.
