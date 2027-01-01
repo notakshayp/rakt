@@ -1,33 +1,163 @@
 namespace shadecheck
 
+/// One submission per dirty slot, with a shared depth image and bounded
+/// scratch. The CPU reference is only read once the atlas has been drawn.
+@derive(Copy,std.Json)
+priv struct ShadowRow {
+    calls:u64 = 0, bytes:u64 = 0, groups:u64 = 0, tests:u64 = 0, texels:u64 = 0
+    compared:u64 = 0, covered:u64 = 0, far:u64 = 0, bad:u64 = 0, device_ns:u64 = 0
+}
+
+priv fn draw_shadow(mut d:vulkan.Device,mut p:vulkan.Pen,pipeline:u64,depth:vulkan.Buffer,
+                    t:rakt.lamps.ShadowTile,mut row:ShadowRow) -> Result<bool,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap } {
+    let stride = t.stride
+    let corners = match room(mut d,mut p,t.corners.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_buffer(d,move corners)
+    let first = match whole(mut d,mut p,t.first.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_buffer(d,move first)
+    let indices = match whole(mut d,mut p,t.list.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_buffer(d,move indices)
+    let numbers = match whole(mut d,mut p,[t.side.to_u32(),t.ox.to_u32(),t.oy.to_u32(),stride.to_u32(),if t.inverse { 1u32 } else { 0 }]) {
+        .Ok(x) => x, .Err(e) => { return .Err(move e) }
+    }
+    defer vulkan.drop_buffer(d,move numbers)
+    // Poison even empty texels. A missed write is always a failure.
+    for y in 0..t.side { for x in 0..t.side { let _ = vulkan.putf(depth,(t.oy+y)*stride+t.ox+x,-1.0e30) } }
+    if vulkan.begin(d,mut p) is .Err(e) { return .Err(move e) }
+    let w = vulkan.words()
+    for a in [corners.address,first.address,indices.address,depth.address,numbers.address] { vulkan.add_address(mut w,a) }
+    let groups = t.side*t.side/64
+    if !vulkan.run(d,mut p,pipeline,w,groups) { return .Err(.{call:"shadow dispatch",code:-1}) }
+    match vulkan.finish(mut d,mut p) { .Ok(ns) => { row.device_ns += ns }, .Err(e) => { return .Err(move e) } }
+    row.calls += 1
+    row.bytes = std.num.max<u64>(row.bytes,depth.size+corners.size+first.size+indices.size+numbers.size)
+    row.groups += groups
+    row.tests += t.list.len()*64
+    row.texels += t.side*t.side
+    .Ok(true)
+}
+
+priv fn draw_atlas(mut d:vulkan.Device,mut p:vulkan.Pen,pipeline:u64,depth:vulkan.Buffer,
+                   s:prism.ShadeMarket,mut row:ShadowRow) -> Result<bool,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap } {
+    // All slots are aligned to 128 texels. A different clear value in unused
+    // slots catches writes outside a tile, even if they write the clear depth.
+    let stride = rakt.lamps.lamp_side()
+    let used = Vec.filled<bool>(stride*stride/(128*128),false)
+    for i in 0..s.far.len() { let _ = vulkan.putf(depth,i,1.0e29) }
+    for i in 0..s.tiles.len() {
+        if s.tiles[i] < 0.0 { continue }
+        let t = rakt.lamps.shadow_tile(s.sources[i/6],i%6,s.tiles[i].to_u64(),s.triangles.view_of()) ?? return .Err(.{call:"shadow tile",code:-1})
+        for y in 0..t.side/128 { for x in 0..t.side/128 {
+            let cell = (t.oy/128+y)*(stride/128)+t.ox/128+x
+            if used[cell] { return .Err(.{call:"overlapping tiles",code:-1}) }
+            used[cell] = true
+        } }
+        if draw_shadow(mut d,mut p,pipeline,depth,t,mut row) is .Err(e) { return .Err(move e) }
+    }
+    for i in 0..s.far.len() {
+        let want = s.far[i].to_f64()
+        let got = vulkan.getf(depth,i)
+        if !used[(i/stride/128)*(stride/128)+(i%stride)/128] {
+            if got != (1.0e29f32).to_f64() || want != (1.0e30f32).to_f64() { row.bad += 1 }
+            continue
+        }
+        if !(got > 0.0) || !std.f64.is_finite(got) { row.bad += 1 }
+        if want < 1.0e29 { row.covered += 1 }
+        if std.f64.abs(got-want) > 0.0005*std.f64.max(1.0,want) { row.far += 1 }
+    }
+    row.compared = s.far.len()
+    .Ok(true)
+}
+
+priv fn draw_sun(mut d:vulkan.Device,mut p:vulkan.Pen,pipeline:u64,depth:vulkan.Buffer,
+                 s:prism.ShadeMarket,mut row:ShadowRow) -> Result<bool,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap } {
+    for i in 0..s.cascades.len() {
+        let t = rakt.lamps.sun_tile(s.cascades[i],s.sun_side,i,s.triangles.view_of()) ?? return .Err(.{call:"sun tile",code:-1})
+        if draw_shadow(mut d,mut p,pipeline,depth,t,mut row) is .Err(e) { return .Err(move e) }
+    }
+    for i in 0..s.sun_far.len() {
+        let want = s.sun_far[i].to_f64()
+        let got = vulkan.getf(depth,i)
+        if !(got > -1.0e29) || !std.f64.is_finite(got) { row.bad += 1 }
+        if want < 1.0e29 { row.covered += 1 }
+        if std.f64.abs(got-want) > 0.0005*std.f64.max(1.0,std.f64.abs(want)) { row.far += 1 }
+    }
+    row.compared = s.sun_far.len()
+    .Ok(true)
+}
+
+// Direct runs fail on a missing dispatch or a bad picture. The shared suite
+// also checks the work and storage bounds from outside this package.
+priv fn market_ok(rows:[MarketRow]) -> bool {
+    if rows.len() != 4 { return false }
+    for q in rows {
+        if q.bad != 0 || !(q.off < 0.0005) || !(q.wrong > 0.005) || q.far > 100 ||
+           q.shadow.calls != (if q.lamps == 1 { 6 } else { 48 }) || q.sun.calls != 4 { return false }
+        for t in [q.shadow,q.sun] {
+            if t.compared != 4194304 || t.bad != 0 || t.covered == 0 || t.far > t.covered/10000 { return false }
+        }
+    }
+    true
+}
+
 /// A night market with lamps, a low sun and shadows. Differences are parts of
 /// the mean light. `far` counts pixels that differ by more than a tenth of it,
 /// at the edge of a shadow. `wrong` is the difference when every tile of the
 /// lamps' shadows is taken from its neighbour. `bytes` is all that the example
 /// holds at once.
 @derive(std.Json)
-priv struct MarketRow { lamps:u64, frame:u64, pixels:u64, lit:u64, mean:f64, off:f64, far:u64, bad:u64, wrong:f64, calls:u64, bytes:u64, device_ns:u64, cpu_ns:u64 }
+priv struct MarketRow { shadow:ShadowRow, sun:ShadowRow, lamps:u64, frame:u64, pixels:u64, lit:u64, mean:f64, off:f64, far:u64, bad:u64, wrong:f64, calls:u64, bytes:u64, device_ns:u64, cpu_ns:u64 }
 priv fn market(mut p:vulkan.Pen,mut r:Report) -> Result<bool,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let d = match vulkan.open(mut p,"",true,[]) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.shut(move d)
+    let shader = match ready(mut d,mut p,rakt.lamps.shadow_kernel()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_shader(d,shader.module)
+    defer vulkan.drop_pipeline(d,shader.pipeline)
+    r.device = d.name.clone()
+    r.software = d.kind == 4
     for look in [(1u64,60u64),(32,60),(256,60),(256,120)] {
         let s = prism.shade_market(look.0,look.1) ?? return .Err(.{call:"market",code:-1})
         let n = s.want.len()
-        let lists:Vec<vulkan.Buffer> = []
+        let shadow = ShadowRow {}
+        let depth = match vulkan.buffer(mut d,mut p,s.far.len()*4) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+        defer vulkan.drop_buffer(d,move depth)
+        if draw_atlas(mut d,mut p,shader.pipeline,depth,s,mut shadow) is .Err(e) { return .Err(move e) }
+        let sun = ShadowRow {}
+        let sun_depth = match vulkan.buffer(mut d,mut p,s.sun_far.len()*4) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+        defer vulkan.drop_buffer(d,move sun_depth)
+        if draw_sun(mut d,mut p,shader.pipeline,sun_depth,s,mut sun) is .Err(e) { return .Err(move e) }
+        // Lamp depth remains resident while cascades are drawn.
+        sun.bytes += depth.size
         let other:Vec<f64> = []
         for v in s.tiles { other.push(if v >= 0.0 { v+1.0 } else { v }) }
-        for i in 0u64..11 { match (match i { 0 => room(mut d,mut p,s.spots.view_of()), 1 => room(mut d,mut p,s.outs.view_of()), 2 => room(mut d,mut p,s.lamps.view_of()), 3 => room(mut d,mut p,s.tiles.view_of()), 4 => floats(mut d,mut p,s.far.view_of()), 5 => whole(mut d,mut p,s.first.view_of()), 6 => whole(mut d,mut p,s.list.view_of()), 7 => room(mut d,mut p,s.rings.view_of()), 8 => floats(mut d,mut p,s.sun_far.view_of()), 9 => vulkan.buffer(mut d,mut p,n*16), _ => room(mut d,mut p,other.view_of()) }) { .Ok(x) => { lists.push(move x) }, .Err(e) => { return .Err(move e) } } }
+        let lists:Vec<vulkan.Buffer> = []
+        defer { for b in move lists { vulkan.drop_buffer(d,move b) } }
         let at:Vec<u64> = []
-        for i in 0u64..10 { at.push(lists[i].address) }
-        let q = MarketRow {lamps:look.0,frame:look.1,pixels:n,lit:0,mean:0.0,off:0.0,far:0,bad:0,wrong:0.0,calls:1,bytes:s.numbers.len()*8,device_ns:0,cpu_ns:s.cpu_ns}
+        for i in 0u64..10 {
+            if i == 4 { at.push(depth.address); continue }
+            if i == 8 { at.push(sun_depth.address); continue }
+            let made = match i {
+                0 => room(mut d,mut p,s.spots.view_of()), 1 => room(mut d,mut p,s.outs.view_of()),
+                2 => room(mut d,mut p,s.lamps.view_of()), 3 => room(mut d,mut p,s.tiles.view_of()),
+                5 => whole(mut d,mut p,s.first.view_of()), 6 => whole(mut d,mut p,s.list.view_of()),
+                7 => room(mut d,mut p,s.rings.view_of()),
+                _ => vulkan.buffer(mut d,mut p,n*16)
+            }
+            match made { .Ok(b) => { at.push(b.address); lists.push(move b) }, .Err(e) => { return .Err(move e) } }
+        }
+        let output = lists.len()-1
+        let wrong = match room(mut d,mut p,other.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+        defer vulkan.drop_buffer(d,move wrong)
+        let q = MarketRow {shadow:move shadow,sun:move sun,lamps:look.0,frame:look.1,pixels:n,lit:0,mean:0.0,off:0.0,far:0,bad:0,wrong:0.0,calls:1,bytes:depth.size+sun_depth.size+wrong.size+s.numbers.len()*4,device_ns:0,cpu_ns:s.cpu_ns}
         for b in lists { q.bytes += b.size }
         for w in s.want { if w.x+w.y+w.z > 0.0 { q.lit += 1 }; q.mean += (w.x+w.y+w.z)/n.to_f64() }
         for turn in 0u64..2 {
-            if turn == 1 { at[3] = lists[10].address }
+            if turn == 1 { at[3] = wrong.address }
             let ns = match once(mut d,mut p,rakt.kernels.shine(),at.view_of(),s.numbers.view_of(),n) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
             let off = 0.0
             for i in 0..n {
                 let w = s.want[i]
-                let v = [vulkan.getf(lists[9],i*4),vulkan.getf(lists[9],i*4+1),vulkan.getf(lists[9],i*4+2)]
+                let v = [vulkan.getf(lists[output],i*4),vulkan.getf(lists[output],i*4+1),vulkan.getf(lists[output],i*4+2)]
                 let e = std.f64.abs(v[0]-w.x)+std.f64.abs(v[1]-w.y)+std.f64.abs(v[2]-w.z)
                 off += e/n.to_f64()
                 if turn == 0 { if !std.f64.is_finite(e) { q.bad += 1 }; if e > q.mean*0.1 { q.far += 1 } }
@@ -35,8 +165,6 @@ priv fn market(mut p:vulkan.Pen,mut r:Report) -> Result<bool,vulkan.Fault> needs
             if turn == 0 { q.off = off/q.mean; q.device_ns = ns } else { q.wrong = off/q.mean }
         }
         r.market.push(move q)
-        for b in move lists { vulkan.drop_buffer(d,move b) }
     }
-    vulkan.shut(move d)
     .Ok(true)
 }
