@@ -1,0 +1,124 @@
+namespace listdx
+
+priv fn refused<T>(what:str) -> Result<T,d3d12.Fault> { .Err(.{call:what.clone(),code:0x80004005}) }
+
+priv struct Resources {
+    mesh:Vec<d3d12.Buffer> = [], pixels:Vec<d3d12.Buffer> = [], back:Vec<d3d12.Buffer> = []
+    color:Vec<d3d12.Image> = [], depth:Vec<d3d12.Image> = []
+}
+
+priv fn allocate(mut d:d3d12.Device,mut r:Resources,mut t:rakt.render.Playback)
+        -> Result<bool,d3d12.Fault> needs { d3d12.Direct } {
+    let l = rakt.render.layout(t.plan)
+    r.mesh.push(d3d12.buffer(mut d,l.mesh_bytes,.Default,false)?)
+    r.mesh.push(d3d12.buffer(mut d,1024,.Default,false)?)
+    for i in 0..l.pixel_lists { r.pixels.push(d3d12.buffer(mut d,l.image_bytes,.Default,i!=0)?) }
+    r.back.push(d3d12.buffer(mut d,l.image_bytes,.Readback,false)?)
+    r.color.push(d3d12.image(mut d,.{wide:l.width,tall:l.height,format:d3d12.BGRA8,uses:d3d12.TARGET,clear:[0.0,0.0,0.0,1.0]})?)
+    r.depth.push(d3d12.image(mut d,.{wide:l.width,tall:l.height,format:d3d12.DEPTH32,uses:d3d12.DEPTH})?)
+    if d3d12.room_for(r.color[0])!=l.image_bytes { return refused("pitch") }
+    d3d12.begin(mut d)?
+    let layers = rakt.render.layers(t.plan)
+    for cmd in rakt.render.setup(t.plan) {
+        if cmd is .Draw {draw} {
+            let m = layers[draw.layer].data
+            d3d12.fill_buffer(mut d,mut r.mesh[0],draw.span.vertices,m.vertices.view_of())?
+            d3d12.fill_buffer(mut d,mut r.mesh[0],draw.span.indices,m.indices.view_of())?
+        }
+    }
+    d3d12.fill_buffer(mut d,mut r.mesh[1],0,rakt.render.curve(t.plan))?
+    d3d12.finish(mut d)?
+    t.counts.uploads += 1
+    t.counts.upload_bytes += l.mesh_bytes
+    .Ok(true)
+}
+
+priv fn cbv(mut d:d3d12.Device,data:[u8]) -> Result<d3d12.Span,d3d12.Fault> needs { d3d12.Direct } {
+    let b = d3d12.lend(mut d,256,256)?
+    if !d3d12.write_span(d,b,0,data) { return refused("constants") }
+    .Ok(b)
+}
+
+priv fn submit(mut d:d3d12.Device,p:d3d12.Pipeline,k:d3d12.Pipeline,mut r:Resources,mut t:rakt.render.Playback)
+        -> Result<u64,d3d12.Fault> needs { d3d12.Direct,d3d12.Pipes } {
+    let l = rakt.render.layout(t.plan)
+    let ns = 0u64
+    d3d12.begin(mut d)?
+    for cmd in rakt.render.commands(t.plan) {
+        match cmd {
+            .Draw {draw} => {
+                if draw.begin {
+                    if draw.load {
+                        ns += d3d12.finish(mut d)?
+                        d3d12.begin(mut d)?
+                    } else if !d3d12.clear_color(mut d,mut r.color[0],[0.0,0.0,0.0,1.0]) ||
+                              !d3d12.clear_depth(mut d,mut r.depth[0],0.0) { return refused("clear") }
+                    // Default buffers decay to COMMON after each submission,
+                    // including the one that uploaded the vertices and indices.
+                    if !d3d12.change_buffer(mut d,mut r.mesh[0],d3d12.READ) { return refused("mesh state") }
+                    d3d12.aim_deep(mut d,p,mut r.color[0],mut r.depth[0])?
+                }
+                let s = draw.span
+                let eye = cbv(mut d,rakt.render.camera(t.plan)[..80])?
+                d3d12.draw(mut d,p,.Some(d3d12.lent(eye)),[d3d12.part_of(r.mesh[0],s.vertices,s.indices-s.vertices),
+                    d3d12.part_of(r.mesh[0],s.indices,s.count*4)],s.count,1)?
+                t.counts.draws += 1
+            }
+            .Copy => {
+                if !d3d12.copy_out(mut d,mut r.color[0],mut r.pixels[0],0) { return refused("copy") }
+                t.counts.copies += 1
+            }
+            .Compute {dispatch} => {
+                let c = cbv(mut d,rakt.render.constants(t.plan,dispatch.pass))?
+                // A retained edit can submit compute without a draw.
+                if !d3d12.change_buffer(mut d,mut r.mesh[1],d3d12.READ) ||
+                    !d3d12.change_buffer(mut d,mut r.pixels[dispatch.src],d3d12.READ) ||
+                    !d3d12.change_buffer(mut d,mut r.pixels[dispatch.dst],d3d12.WRITE) { return refused("compute state") }
+                d3d12.dispatch(mut d,k,.Some(d3d12.lent(c)),[d3d12.all_of(r.pixels[dispatch.src]),d3d12.all_of(r.mesh[1])],
+                    .Some(d3d12.all_of(r.pixels[dispatch.dst])),l.across,l.down,1)?
+                t.counts.dispatches += 1
+            }
+        }
+    }
+    if !d3d12.copy_buffer(mut d,mut r.back[0],0,mut r.pixels[l.readback],0,l.image_bytes) { return refused("readback copy") }
+    ns += d3d12.finish(mut d)?
+    if !d3d12.read(d,r.back[0],0,mut t.raw) { return refused("readback") }
+    .Ok(ns)
+}
+
+priv fn frames(mut d:d3d12.Device,p:d3d12.Pipeline,k:d3d12.Pipeline,mut r:Resources,mut t:rakt.render.Playback,
+        edits:[rakt.render.Edit],show:|rakt.render.Plan,[u32],rakt.render.Receipt| -> bool from {show})
+        -> Result<bool,d3d12.Fault> needs { d3d12.Direct,d3d12.Pipes,std.sys.Clock } {
+    allocate(mut d,mut r,mut t)?
+    for edit in edits {
+        if !rakt.render.start_frame(mut t,edit) { return refused("edit") }
+        let ns = if rakt.render.commands(t.plan).is_empty() { 0u64 } else { submit(mut d,p,k,mut r,mut t)? }
+        let receipt = rakt.render.end_frame(mut t,ns) ?? return refused("incomplete output")
+        if !show(t.plan,t.pixels.view_of(),receipt) { return refused("visitor") }
+    }
+    .Ok(true)
+}
+
+/// Play any checked scene. The host receives a borrowed picture after
+/// each completed edit and can terminate playback by returning false.
+pub fn play(mut d:d3d12.Device,p:d3d12.Pipeline,k:d3d12.Pipeline,move plan:rakt.render.Plan,
+        edits:[rakt.render.Edit],show:|rakt.render.Plan,[u32],rakt.render.Receipt| -> bool from {show})
+        -> Result<bool,d3d12.Fault> needs { d3d12.Direct,d3d12.Pipes,std.sys.Clock } {
+    let profile = rakt.render.profile(plan)
+    if !rakt.render.valid_edits(plan,edits) ||
+        profile.raster.backend!=.D3D12 || !profile.top_down || rakt.render.layout(plan).local_depth { return refused("profile") }
+    let t = rakt.render.playback(move plan)
+    let r = Resources {}
+    let result = frames(mut d,p,k,mut r,mut t,edits,{ list,rgb,time => show(list,rgb,time) })
+    let _ = d3d12.abandon(mut d)
+    let clean = true
+    let Resources {mesh,pixels,back,color,depth} = move r
+    for b in move mesh { if d3d12.drop_buffer(mut d,move b) is .Err(_) { clean = false } }
+    for b in move pixels { if d3d12.drop_buffer(mut d,move b) is .Err(_) { clean = false } }
+    for b in move back { if d3d12.drop_buffer(mut d,move b) is .Err(_) { clean = false } }
+    for m in move color { if d3d12.drop_image(mut d,move m) is .Err(_) { clean = false } }
+    for m in move depth { if d3d12.drop_image(mut d,move m) is .Err(_) { clean = false } }
+    let _ = result?
+    if !clean { return refused("release") }
+    .Ok(true)
+}

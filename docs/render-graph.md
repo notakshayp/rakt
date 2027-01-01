@@ -39,7 +39,7 @@ Fill `Capabilities` from a target probe. All features default to false. `backend
 | Indirect arguments | Indirect indexed draw | vkCmdDrawIndexedIndirect | ExecuteIndirect | Expand validated arguments into direct draws |
 | Sampled array | texture2d_array | Array image view | Texture2DArray SRV | One ordinary texture and binding per slice |
 
-`Prefer` selects a named alternate route when a feature is missing. `Require` fails before play. A snapshot needs single-sample loaded color. It adds its own live allocation and a full read plus write to the traffic estimate. Use only with shaders whose input is the prior pass's color. The compiler describes these routes, while a backend must supply compatible shader variants and bindings. The current [executable raster subset](../engine/graph_raster.blood) rejects feature-bearing draws and sampled textures. D3D12 remains a compilation profile. [Software Vulkan](graph-capture.md) executes the indexed draw stack.
+`Prefer` selects a named alternate route when a feature is missing. `Require` fails before play. A snapshot needs single-sample loaded color. It adds its own live allocation and a full read plus write to the traffic estimate. Use only with shaders whose input is the prior pass's color. The compiler describes these routes, while a backend must supply compatible shader variants and bindings. The current [executable raster subset](../engine/graph_raster.blood) rejects feature-bearing draws and sampled textures. The [shared draw and compute path](render-list.md) implements the indexed stack followed by ordered filters on CPU, Vulkan, Metal and D3D12. Software Vulkan executes the matched capture offline.
 
 See Apple's [tile-rendering guidance](https://developer.apple.com/videos/play/wwdc2020/10632/), the Khronos [subpass comparison](https://docs.vulkan.org/samples/latest/samples/performance/subpasses/README.html) and Microsoft's [render pass](https://learn.microsoft.com/en-us/windows/desktop/direct3d12/direct3d-12-render-passes) and [indirect drawing](https://learn.microsoft.com/en-us/windows/win32/direct3d12/indirect-drawing) references.
 
@@ -101,4 +101,4 @@ The [combined standalone run](https://github.com/notakshayp/rakt/commit/f440e952
 | 460,800 B live, zero tile-local | 230,400 B live, 230,400 B tile-local |
 | 63.875 µs GPU | 18.375 µs GPU |
 
-The optimized encoder verified memoryless storage on the depth texture. These timings cover one command per schedule, split first. They do not establish a sustained speedup. Vulkan and D3D12 remain capability plans.
+The optimized encoder verified memoryless storage on the depth texture. These timings cover one command per schedule, split first. They do not establish a sustained speedup. See the [current cross-platform checks](render-list.md) for Vulkan and D3D12 coverage.
