@@ -1,0 +1,188 @@
+namespace rakt.temporal
+
+/// Limits are specified by the game before accepting any frame. A flash
+/// is a positive linear-light excess over the *current* matched control.
+@derive(Copy,std.Json)
+pub struct Tolerances {
+    pub drift_px:f64
+    pub depth_fraction:f64
+    pub light_error:f64
+    pub flash:f64
+}
+
+@derive(Copy,Eq,std.Json)
+pub enum Evidence { First, Cut, Skipped, AfterGap, Compared, Unaligned, Insufficient }
+
+@derive(Copy,std.Json)
+pub struct Flash {
+    pub pixel:u64, pub id:u32
+    pub expected:Light, pub actual:Light
+}
+@derive(Copy,std.Json)
+pub struct Moment {
+    pub evidence:Evidence
+    pub display:rakt.timing.DisplaySample
+    pub probe:Inspection
+    pub stable:u64 = 0
+    pub comparable:u64 = 0
+    pub failed:bool = false
+}
+@derive(Copy,std.Json)
+pub struct Incident {
+    pub from_frame:u64
+    pub frame:u64
+    pub window:Option<ReplayWindow>
+    pub flash:Option<Flash>
+}
+@derive(std.Json)
+pub struct SeriesReport {
+    pub summary:rakt.trials.ResultSet
+    pub pacing:rakt.trials.Pacing
+    pub tolerances:Tolerances
+    pub visual:rakt.trials.Verdict = .Missing
+    pub verdict:rakt.trials.Verdict = .Missing
+    pub compared:u64 = 0
+    pub stable:u64 = 0
+    pub failed:u64 = 0
+    pub missing:u64 = 0
+    pub series:Vec<Moment>
+    pub incidents:Vec<Incident> = []
+}
+
+/// Hold just the previous clean image. Keep one inspection per attempt
+/// and at most 32 failing windows, even during a persistent defect.
+pub struct Series {
+    priv report:SeriesReport
+    priv clock:Vec<rakt.timing.DisplaySample>
+    priv prior:Vec<RouteView>
+}
+
+pub fn start_series(rows:[rakt.trials.Observation],begin_us:u64,rss:Option<u64>,
+                    ceiling:rakt.trials.Ceiling,t:Tolerances) -> Option<Series> {
+    if rows.len() > 65536 || !usable(t.drift_px) || !usable(t.depth_fraction) || !usable(t.light_error) ||
+       !usable(t.flash) || t.flash <= t.light_error { return .None }
+    let review = rakt.trials.review(rows,begin_us,rss,ceiling) ?? return .None
+    let summary = review.trial.summary
+    let report = SeriesReport {summary:summary,pacing:review.pacing,tolerances:t,series:Vec.with_capacity(rows.len())}
+    .Some(.{report:move report,clock:move review.trial.timeline,prior:Vec.with_capacity(1)})
+}
+
+priv fn matches_stamp(d:rakt.timing.DisplaySample,v:RouteView) -> bool {
+    v.frame == d.frame && v.tick == d.tick && v.image.cut == d.cut &&
+        (v.interval_us is .None || v.interval_us == d.interval_us)
+}
+
+/// A reveal has no stable history. Still compare a fully visible surface
+/// against the same surface at the same position in the clean current frame.
+/// Never threshold the change from the prior image or the absolute radiance.
+priv fn first_flash(b:Frame,c:Frame,limit:f64) -> Option<Flash> {
+    for i in 0..b.samples.len() {
+        let a = b.samples[i]
+        let v = c.samples[i]
+        if a.opacity != 1.0 || v.opacity != 1.0 || a.surface != v.surface { continue }
+        if v.color.r-a.color.r > limit || v.color.g-a.color.g > limit || v.color.b-a.color.b > limit {
+            return .Some(.{pixel:i,id:v.surface,expected:a.color,actual:v.color})
+        }
+    }
+    .None
+}
+
+priv fn compare_moment(mut r:SeriesReport,mut m:Moment,a:RouteView,b:RouteView,c:RouteView,
+                       index:u64,matched:bool) -> Option<ReplayWindow> {
+    let t = r.tolerances
+    let window:Option<ReplayWindow> = .None
+    m.evidence = .Insufficient
+    if a.image.width == b.image.width && a.image.height == b.image.height &&
+       compare_route_validated(a,b,c,t.drift_px) is .Some(route) {
+        window = assemble_window(a,b,c,index,route,t.depth_fraction,t.light_error)
+        m.stable = route.stable
+        m.comparable = route.comparable
+        if window is .Some(w) {
+            m.evidence = if matched { Evidence.Compared } else { Evidence.Unaligned }
+            m.failed = w.failed
+        }
+    }
+    if m.evidence == .Compared { r.compared += 1; r.stable += m.stable }
+    else { r.missing += 1 }
+    window
+}
+
+/// One clean and one observed image per attempt, in clock order. The
+/// caller may omit intervals. Supplied intervals must match the receipts.
+/// On rejection the series has not advanced and can accept a corrected row.
+pub fn record(mut s:Series,move control:RouteView,move actual:RouteView,probe:u64) -> bool {
+    let i = s.report.series.len()
+    if i >= s.clock.len() { return false }
+    let d = s.clock[i]
+    if !matches_stamp(d,control) || !matches_stamp(d,actual) || control.skipped || actual.skipped != d.skipped ||
+       control.image.width != actual.image.width || control.image.height != actual.image.height ||
+       probe >= control.probes.len() || !valid_view(control,true) || !valid_render(actual,false) { return false }
+    actual.interval_us = d.interval_us
+    let receipt = inspect_pixel(actual,control.probes[probe].pixel) ?? return false
+    let m = Moment {evidence:.First,display:d,probe:receipt}
+    if d.skipped { m.evidence = .Skipped; s.report.missing += 1 }
+    else {
+        // Brightness compares two renders of this presentation. Only
+        // motion, disocclusion and reprojection need a prior display.
+        let matched = matching_samples(control,actual)
+        let bright:Option<Flash> = if matched { first_flash(control.image,actual.image,s.report.tolerances.flash) } else { .None }
+        let from = d.frame
+        let window:Option<ReplayWindow> = .None
+        if !d.cut && !s.prior.is_empty() {
+            from = s.prior[0].frame
+            window = compare_moment(mut s.report,mut m,s.prior[0],control,actual,probe,matched)
+        } else if !matched { m.evidence = .Unaligned; s.report.missing += 1 }
+        else if d.cut { m.evidence = .Cut }
+        else if i > 0 { m.evidence = .AfterGap; s.report.missing += 1 }
+        if bright is .Some(_) { m.failed = true }
+        if m.failed {
+            s.report.failed += 1
+            if s.report.incidents.len() < 32 {
+                s.report.incidents.push(.{from_frame:from,frame:d.frame,window:window,flash:bright})
+            }
+        }
+    }
+    s.report.series.push(m)
+    s.prior.truncate(0)
+    if !d.skipped {
+        control.interval_us = d.interval_us
+        s.prior.push(move control)
+    }
+    true
+}
+
+pub fn finish_series(move s:Series) -> Option<SeriesReport> {
+    if s.report.series.len() != s.clock.len() { return .None }
+    if s.report.failed > 0 { s.report.visual = .Fail }
+    else if s.report.compared > 0 && s.report.missing == 0 { s.report.visual = .Pass }
+    if s.report.visual == .Fail || s.report.pacing.verdict == .Fail { s.report.verdict = .Fail }
+    else if s.report.visual == .Pass && s.report.pacing.verdict == .Pass { s.report.verdict = .Pass }
+    .Some(move s.report)
+}
+
+/// Replay a one-frame flash at a sequence boundary. The control and
+/// observed image are sufficient. No prior image or fabricated motion.
+pub fn reproduce_flash(saved:Incident,control:RouteView,actual:RouteView,t:Tolerances) -> bool {
+    if saved.from_frame != saved.frame || saved.frame != actual.frame || saved.window is .Some(_) ||
+       saved.flash is .None || !usable(t.flash) || !usable(t.light_error) || t.flash <= t.light_error ||
+       control.frame != actual.frame || control.tick != actual.tick || control.image.cut != actual.image.cut ||
+       control.image.width != actual.image.width || control.image.height != actual.image.height ||
+       !valid_view(control,true) || !valid_view(actual,false) || !matching_samples(control,actual) { return false }
+    let bright = first_flash(control.image,actual.image,t.flash)
+    std.json.encode(bright) == std.json.encode(saved.flash)
+}
+
+/// Confirm a saved incident from its two ticks and the game's clean render.
+/// The comparison includes the identity, values and first offending pixel.
+pub fn reproduce(saved:Incident,prior:RouteView,control:RouteView,actual:RouteView,probe:u64,t:Tolerances) -> bool {
+    if !usable(t.flash) || t.flash <= t.light_error || !usable(t.depth_fraction) || !usable(t.light_error) ||
+       !usable(t.drift_px) || saved.from_frame != prior.frame || saved.frame != actual.frame ||
+       actual.frame == 0 || actual.frame-1 != prior.frame || control.frame != actual.frame || control.tick != actual.tick ||
+       prior.tick > actual.tick || actual.image.cut || control.image.cut || probe >= control.probes.len() ||
+       !valid_view(prior,true) || !valid_view(control,true) || !valid_view(actual,false) ||
+       actual.image.width != control.image.width || actual.image.height != control.image.height { return false }
+    let w = replay_window(prior,control,actual,probe,t.drift_px,t.depth_fraction,t.light_error)
+    let bright:Option<Flash> = if matching_samples(control,actual) { first_flash(control.image,actual.image,t.flash) } else { .None }
+    let failed = bright is .Some(_) || (w is .Some(r) && r.failed)
+    failed && std.json.encode(w) == std.json.encode(saved.window) && std.json.encode(bright) == std.json.encode(saved.flash)
+}
