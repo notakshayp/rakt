@@ -114,8 +114,9 @@ The first command writes the two pictures and eight source files. The
 Every language must be generated. A missing stage or failed compilation
 fails its check. The suite builds six GLSL and HLSL stages on Linux and
 both Metal libraries where Xcode's Metal compiler is available. Missing
-compiler tools and devices have explicit skip rows. The Linux nightly
-suite already installs the Vulkan tools and runs this group. Add
+compiler tools and devices have explicit local skip rows. The nightly
+join requires the compiler results on each platform and both validated
+software Vulkan comparisons on Linux. A skipped required check fails the join. Add
 `-- --metal` or `-- --windows` to `blood run rakt.bench` for native runs.
 
 Five cases compare every pixel. Each checks an initial submission and nine
@@ -156,3 +157,41 @@ validates the command stream. Physical Vulkan, Metal and D3D12 timings
 and parity remain unmeasured. This path covers the shared indexed scene
 and color calculations. The live water, shadow and sampled-material
 bindings of the platform scene renderer remain separate.
+
+## Consecutive color curves
+
+[Fixed-step strength sweep](evidence/aerostat-curve.mp4) · [Five paired measurements](evidence/aerostat-curves.json)
+
+A curve reads only the corresponding channel of its input pixel. The CPU
+can evaluate a whole run of adjacent curves on 256 RGB codes and map the
+image once. Each operation rounds its integer result before the next
+lookup. Bloom and sharpening read neighbors and always end a run. A
+zero-strength edit still strips the unused high byte. The device kernel
+also bypasses all neighbor and curve reads when its strength is zero,
+while writing opaque alpha to the planned destination.
+
+Use the same standalone export as above. Run `blood run listcheck.main --release`
+and inspect `curves`. The 21 timed edits start from tick 144 at 1280 × 720,
+apply eight curves at mix 173 and check every pixel against a separate
+eight-pass reference. Table preparation is timed. Copying the original
+and comparing the result are outside the timed region. For the film, run
+`blood run listcheck.curve_film --release`. It verifies 65 consecutive
+mixes from 0 through 64 before saving each 640 × 360 frame. The clip
+plays those frames at 16 fps.
+
+On Linux x86-64, Blood 0.0.19 release, one pinned logical CPU of a shared
+EPYC 7763, five alternating pairs gave these medians of per-run statistics.
+
+| CPU work | [Before](https://github.com/notakshayp/rakt/commit/1aad6272db8935faca4495a236bf8ca22d8c6d8f) | After |
+| --- | ---: | ---: |
+| Eight curves, median | 298.767 ms | 1.206 ms |
+| Eight curves, p95 | 435.100 ms | 6.327 ms |
+| One original curve, bloom and sharpening, one edit per run | 204.019 ms | 49.179 ms |
+
+Both builds used the same consumer measurement source. All 105 edits per
+build agreed on 921,600 pixels each and allocated nothing during the edit.
+All original and evening PNGs matched the checked-in images. Concurrent
+compilation introduced substantial scheduling noise. The absolute times
+describe this shared host only. The software Vulkan rerun also matched
+all 38,304,000 pixels with five deliberate one-code differences detected
+and no validation messages. Native Metal and Direct3D 12 remain unmeasured.
