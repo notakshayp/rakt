@@ -228,6 +228,7 @@ GitHub cancels a macOS job when no runner is free, with the message "The job was
 | [Placed worlds with competing reads](cell-worlds.md#reading-placement-files-during-play) | Run 4,016 updates with a real page worker, two failed reads and an independent stream active in all four quarters. Replay the recorded replies and players in reverse order within each frame. Check all placements, memory, pending bytes, save and restart. Report owner p50, p95, p99 and worst update time. |
 | [Placed world with a delayed home page](cell-worlds.md#edits-before-the-first-delivery) | Hold the first successful delivery through frame 22. Require both edits to stay hidden until delivery, appear at first visibility and persist on return, replay and restart. |
 | [Placed world storage activity](cell-worlds.md#measured-file-runs) | On Linux, ask for both test files to leave the cache and measure process storage bytes before the replay. Skip the storage claim if accounting or advice is missing or fewer than 32,000,000 bytes were recorded. |
+| [Device-written draw commands on Vulkan](device-draw.md) | Compare direct and indirect draws on the street and hill, then require 100,000 objects to contribute 16 pixels each for camera, light and reflection. Check the single-command fallback, 36 raw recording, device and blocking times and both 32 × 32 draws after a large camera move. For nine small moves near the far plane, compare every fresh and reused pixel and require 676 covered pixels inside and zero beyond the plane. |
 | [Instance sweep](instances.md) | Sweep 1, 1,000 and 100,000 indexed instances across camera, reflection and light. Verify stable IDs, incremental ranges, overflow, packed uploads and 36 CPU raster frames per size. With `--metal`, audit GPU-selected IDs and compare direct vs indirect images, frame p95 and device times. |
 | Engine and SDK | Blood check and tests in the root and stand-alone consumer workspace, platform build and source policy. Mac also builds Prism and Alpine. |
 | [Spatial mixer](spatial-audio.md) | Compare streamed and offline stereo, measure wall and room arrivals and check event timing, voice priority, underruns and buffer cost. |
@@ -388,6 +389,9 @@ After the [instance sweep](instances.md#view-across-a-streamed-cell), inspect
 Outside the 36 timed frames the CPU must select all 100,000 IDs with the
 far plane at 8 km and none at 100 m. The image uses simplified trees.
 The count measures frustum selection before pixel coverage or occlusion.
+With `--metal`, compare the additional direct and indirect ridge PNGs and
+all 100,000 IDs and tiers. The 35th sorted host time through commit in 36
+indirect views must be below 1 ms. Report the GPU and wait times separately.
 
 ## Alpine Pass
 

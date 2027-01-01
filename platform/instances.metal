@@ -41,19 +41,36 @@ kernel void selectInstances(device const InstanceRow *rows [[buffer(0)]],
     const int diameter = 2 * radius * int(view.limits.w);
     const uint tier = (z <= radius + int(view.thresholds.z) || diameter >= z * int(view.thresholds.y))
         ? 2u : (diameter >= z * int(view.thresholds.x) ? 1u : 0u);
-    device atomic_uint *args = output + 8u * tier;
-    uint at = atomic_load_explicit(args + 1, memory_order_relaxed);
-    while (at < capacity) {
-        if (atomic_compare_exchange_weak_explicit(args + 1, &at, at + 1u, memory_order_relaxed, memory_order_relaxed)) {
-            device atomic_uint *dst = output + 24u + 4u * (tier * capacity + at);
+    // Reserve once per occupied tier in the active SIMD group. The
+    // prefix is local to that tier, even for a partially visible group.
+    // Keep every visible lane participating until all tiers are done.
+    for (uint k = 0u; k < 3u; ++k) {
+        const uint member = tier == k ? 1u : 0u;
+        const uint count = simd_sum(member);
+        if (count == 0u) continue;
+        const uint local = simd_prefix_exclusive_sum(member);
+        device atomic_uint *args = output + 8u * k;
+        uint base = capacity;
+        if (simd_is_first()) {
+            uint at = atomic_load_explicit(args + 1, memory_order_relaxed);
+            while (at <= capacity && count <= capacity - at) {
+                if (atomic_compare_exchange_weak_explicit(args + 1, &at, at + count,
+                                                          memory_order_relaxed, memory_order_relaxed)) {
+                    base = at;
+                    break;
+                }
+            }
+            if (base == capacity) atomic_fetch_add_explicit(args + 5, count, memory_order_relaxed);
+        }
+        base = simd_broadcast_first(base);
+        if (member != 0u && base < capacity) {
+            device atomic_uint *dst = output + 24u + 4u * (k * capacity + base + local);
             atomic_store_explicit(dst, i, memory_order_relaxed);
             atomic_store_explicit(dst + 1, row.identity.x, memory_order_relaxed);
             atomic_store_explicit(dst + 2, row.identity.y, memory_order_relaxed);
             atomic_store_explicit(dst + 3, tier, memory_order_relaxed);
-            return;
         }
     }
-    atomic_fetch_add_explicit(args + 5, 1u, memory_order_relaxed);
 }
 
 #endif

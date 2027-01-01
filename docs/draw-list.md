@@ -8,6 +8,8 @@
 
 In the plans, green things were drawn, orange ones are hidden, and dark ones lie outside the view. The white dot is the eye.
 
+See [draw commands from the device](device-draw.md) for an alternative that writes indirect commands, uses a single resource table and checks the resulting pictures against this CPU list.
+
 ## Use it
 
 1. Turn each mesh into a `level`, from fine to coarse, and give the error of the coarse ones in metres. A `model` holds the levels.

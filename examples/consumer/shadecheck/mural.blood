@@ -1,0 +1,135 @@
+namespace shadecheck
+
+@derive(std.Json)
+priv struct MuralView {
+    name:str
+    selected:u64
+    visible:u64 = 0
+    pixels:u64
+    color_errors:u64 = 0
+    id_errors:u64 = 0
+    depth_errors:u64 = 0
+    wrong_items:u64 = 0
+    draws:u64
+    triangles:u64
+    view_bytes:u64
+    low:u64 = 0
+    high:u64 = 0
+}
+
+@derive(std.Json)
+priv struct MuralResult {
+    origin:Rebase = .{}
+    views:Vec<MuralView> = []
+    record_ns:Vec<u64> = []
+    device_ns:Vec<u64> = []
+    frame_ns:Vec<u64> = []
+    commands:u64
+    indirect_calls:u64
+    fallback:bool = false
+    buffers:u64
+    attachments:u64
+    calls:u64
+    groups:u64
+    record_p95_ns:u64 = 0
+    frame_p95_ns:u64 = 0
+    device_p95_ns:u64 = 0
+}
+
+priv fn mural_audit(m:prism.Mural,stage:vulkan.Stage,s:Scene,lens:rakt.spatial.Projection,
+                    which:u64,pictures:bool) -> Option<MuralView> needs { vulkan.Heap,std.sys.Fs } {
+    let names = ["camera","shadow","reflection"]
+    let (expected,work) = rakt.drawlist.begin(m.world,lens,.{hidden:false},rakt.drawlist.past(m.world))
+    let list = read_scene(s,m.world,m.table,m.packet.capacity) ?? return .None
+    if work.tally.outside != 0 || expected.items.len() != 100000 || list.items.len() != expected.items.len() {
+        return .None
+    }
+    let result = MuralView {name:names[which].clone(),selected:list.items.len(),pixels:stage.wide*stage.tall,
+        draws:list.groups.len(),triangles:list.triangles,view_bytes:m.packet.frustum.planes.len()+4+4*m.packet.numbers.len()}
+    for i in 0..list.items.len() {
+        let a = expected.items[i]
+        let b = list.items[i]
+        if a.thing != b.thing || a.level != b.level || a.piece != b.piece || a.show != b.show { result.wrong_items += 1 }
+        if b.level == 0 { result.high += 1 } else { result.low += 1 }
+    }
+    let cpu = std.bytes.Bytes.new()
+    let gpu = std.bytes.Bytes.new()
+    let coverage = Vec.filled<u32>(100000,0)
+    for line in 0..stage.tall {
+        let y = stage.tall-1-line
+        if pictures { cpu.push_byte(0); gpu.push_byte(0) }
+        for x in 0..stage.wide {
+            let i = y*stage.wide+x
+            let (rgb,id,z) = prism.mural_sample(m,which,x,y)
+            let got = vulkan.color_at(stage,i)
+            let color = ((got&255)<<16)|(got&65280)|((got>>16)&255)
+            let slot = vulkan.thing_at(stage,i).to_u64()
+            if color != rgb || got>>24 != 255 { result.color_errors += 1 }
+            if slot == 0 || slot > 100000 || m.world.things[slot-1].id != id { result.id_errors += 1 }
+            else { coverage[slot-1] += 1 }
+            if !(std.f64.abs(vulkan.depth_at(stage,i)-z) <= 0.000000001) { result.depth_errors += 1 }
+            if pictures { cpu.push_u24_be(rgb); gpu.push_u24_be(color) }
+        }
+    }
+    for n in coverage { if n == 16 { result.visible += 1 } }
+    if pictures {
+        let at = "prism-results/shade/mural-${result.name}"
+        let _ = std.sys.Fs.write_atomic("$at-cpu.png",rakt.pixels.png_rgb(1600,1000,cpu.view_of())) ?? return .None
+        let _ = std.sys.Fs.write_atomic("$at-device.png",rakt.pixels.png_rgb(1600,1000,gpu.view_of())) ?? return .None
+    }
+    .Some(move result)
+}
+
+priv fn mural_check(mut d:vulkan.Device,mut p:vulkan.Pen,mut stage:vulkan.Stage,
+                    kernels:[rakt.shade.Kernel],programs:[Ready],pictures:bool) -> Result<MuralResult,vulkan.Fault>
+        needs { vulkan.Vk,vulkan.Heap,std.sys.Fs,std.sys.Clock } {
+    let m = prism.mural() ?? return .Err(.{call:"mural",code:-1})
+    let scene = Scene {}
+    defer drop_scene(d,move scene)
+    if prepare_scene(mut d,mut p,mut scene,kernels,programs,m.packet,m.table,[]) is .Err(e) { return .Err(move e) }
+    let before = d.allocated
+    if vulkan.resize(mut d,mut p,mut stage,1600,1000) is .Err(e) { return .Err(move e) }
+    let r = MuralResult {indirect_calls:vulkan.indirect_calls(d,scene.pieces),commands:scene.pieces,buffers:scene.bytes,attachments:d.allocated-before,
+                         calls:scene.calls.len(),groups:scene.groups}
+    let ready_at = d.allocated
+    // Three views and a forced single-draw control, then switch without
+    // readback. Reuse all pipelines, addresses and resident storage.
+    for i in 0u64..40 {
+        let which = i%3
+        let start = std.sys.Clock.now()
+        let lens = prism.mural_view(which)
+        if !rakt.drawlist.draw_view(mut m.packet,lens,.{hidden:false}) || !write_view(scene,m.packet,kernels[2]) {
+            return .Err(.{call:"mural view",code:-1})
+        }
+        let stamp = match record(mut d,mut p,mut stage,scene,i<4,i==3,[],start) {
+            .Ok(a) => a, .Err(e) => { return .Err(move e) }
+        }
+        if i < 4 {
+            let v = mural_audit(m,stage,scene,lens,which,pictures && i<3) ?? return .Err(.{call:"mural reference",code:-1})
+            if i < 3 { r.views.push(move v) }
+            else {
+                r.fallback = v.wrong_items == 0 && v.visible == 100000 && v.id_errors == 0 &&
+                             v.depth_errors == 0 && v.color_errors == 0
+            }
+        } else {
+            r.record_ns.push(stamp.record_ns)
+            r.device_ns.push(stamp.device_ns)
+            r.frame_ns.push(stamp.frame_ns)
+        }
+    }
+    if d.allocated != ready_at { return .Err(.{call:"mural allocation",code:-1}) }
+    let recorded = r.record_ns.clone()
+    let device = r.device_ns.clone()
+    let frames = r.frame_ns.clone()
+    recorded.sort()
+    device.sort()
+    frames.sort()
+    r.record_p95_ns = recorded[34]
+    r.frame_p95_ns = frames[34]
+    r.device_p95_ns = device[34]
+    match rebase_check(mut d,mut p,mut stage,kernels,programs) {
+        .Ok(check) => { r.origin = move check },
+        .Err(e) => { return .Err(move e) }
+    }
+    .Ok(move r)
+}
