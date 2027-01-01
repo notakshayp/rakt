@@ -1,5 +1,7 @@
 # Warm indexed Metal programs before play
 
+For level-driven ordering, precompiled libraries, first-use draws and the current 33 ms limit, see [Cook level shaders before play](program-startup.md). The earlier device measurements below predate these checks.
+
 Use an indexed renderer per device and compatible set of shaders. Open it with a fallback shader that uses the same vertex layout and bindings as the variants. All must implement `drawWorld` and `recordSurface` for BGRA8 with reverse Depth32Float. A pass ID names a use of this interface. It cannot change attachment formats or bind extra resources.
 
 ## Reproduce the plan
