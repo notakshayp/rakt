@@ -1,0 +1,137 @@
+namespace ferrycheck
+
+// Separate proof and player slots. A corrupt, stale or foreign save cannot
+// become the starting point for a new writer.
+priv fn generation(folder:str) -> Option<u64> needs { std.sys.Fs } {
+    match rakt.saves.load(folder,1) {
+        .Ok(file) => if from_slot(file) is .Some(_) { .Some(file.generation) } else { .None },
+        .Err(reason) => if reason == "empty" { .Some(0) } else { .None }
+    }
+}
+
+priv fn store_room(w:Walk,folder:str,seq:u64) -> Option<u64> needs { std.sys.Fs } {
+    if w.g.second != 300 || w.relay != 3 { return .None }
+    let state = checkpoint(w.g) ?? return .None
+    if !verify(state).is_empty() { return .None }
+    let .Ok(pending) = rakt.saves.stage(folder,1,seq,state) else { return .None }
+    let .Ok(done) = rakt.saves.publish(mut pending) else { return .None }
+    .Some(done.generation)
+}
+
+priv fn at_door(file:rakt.saves.Candidate) -> Option<Walk> {
+    .Some(.{g:from_slot(file) ?? return .None,cm:2400,tick:9000,relay:3,heading:-1,
+        said:9000,voice:4,noise:2,clack:9000})
+}
+
+pub struct Landing {
+    walk:Walk, options:Options = .{}, menu:bool = true, guided:bool = false
+    folder:str, seq:Option<u64>, warning:str = "", frames:u64 = 0, after:u64 = 0
+}
+
+priv fn landing(folder:str) -> Option<Landing> needs { std.sys.Fs } {
+    .Some(.{walk:fresh_walk() ?? return .None,folder:folder.clone(),seq:generation(folder)})
+}
+
+pub fn player() -> Option<Landing> needs { std.sys.Fs } { landing("crossing-save") }
+
+/// Test runs never select the human player's slot.
+pub fn trial() -> Option<Landing> needs { std.sys.Fs } { landing("crossing-results") }
+pub fn verified(g:Landing,t:u64) -> bool { tick_ok(g.walk,t) && g.warning.is_empty() }
+
+priv fn reopen(mut game:Landing) -> bool needs { std.sys.Fs } {
+    let .Ok(file) = rakt.saves.load(game.folder,1) else { return false }
+    let walk = at_door(file) ?? return false
+    game.walk = move walk
+    game.seq = .Some(file.generation)
+    game.menu = false
+    game.after = 0
+    game.guided = false
+    game.warning = if file.recovery is .Some(_) { "RECOVERED LAST GOOD SAVE" } else { "" }
+    true
+}
+
+priv fn new_trip(mut game:Landing,guided:bool) -> bool {
+    game.walk = fresh_walk() ?? return false
+    game.menu = false
+    game.after = 0
+    game.guided = guided
+    game.warning = ""
+    true
+}
+
+/// Buttons for movement are held outdoors. Menus, toggles and service-room
+/// controls consume one press per action. A guide can be interrupted at will.
+pub fn playing(game:Landing) -> bool { !game.menu && !game.walk.g.signalled }
+pub fn walking(game:Landing) -> bool { playing(game) && game.walk.g.second != 300 }
+pub fn finished(game:Landing) -> bool { game.walk.g.signalled }
+pub fn audible(game:Landing) -> bool { game.options.sound && !game.menu }
+
+pub fn update(mut game:Landing,b:Buttons) -> bool needs { std.sys.Fs } {
+    if game.frames >= 2592000 { return false }
+    game.frames += 1
+    if b.captions { game.options.captions = !game.options.captions }
+    if b.sound { game.options.sound = !game.options.sound }
+    if b.detail { game.options.detail = !game.options.detail }
+    if b.menu { game.menu = !game.menu; return true }
+    if b.resume {
+        if !reopen(mut game) { game.warning = "NO READABLE ROOM SAVE" }
+        return true
+    }
+    if b.guide { return new_trip(mut game,true) }
+    if game.menu {
+        if b.use {
+            if game.walk.g.signalled { return new_trip(mut game,false) }
+            game.menu = false
+        }
+        return true
+    }
+    if game.walk.g.signalled {
+        game.after += 1
+        if b.use { return new_trip(mut game,false) }
+        return true
+    }
+    if b.left || b.right || b.up || b.down || b.use { game.guided = false }
+    let keys = if game.guided { guide(game.walk) } else { b }
+    let speed = if game.guided { pace(game.walk) } else { 5i64 }
+    let before = game.walk.g.second
+    if !advance(mut game.walk,keys,speed) { return false }
+    if game.walk.g.second == 300 && before != 300 {
+        if game.seq is .Some(n) && store_room(game.walk,game.folder,n) is .Some(next) {
+            game.seq = .Some(next)
+            game.warning = ""
+        } else { game.warning = "CHECKPOINT NOT SAVED" }
+    }
+    true
+}
+
+test "ferry menu pauses the walk and a malformed slot leaves the current street alone" {
+    provide { std.sys.MemFs } {
+        let g = player() ?? { assert false; return }
+        assert update(mut g,.{right:true,detail:true,captions:true,sound:true})
+        assert g.menu && g.walk.tick == 0 && !g.options.sound && !g.options.detail && !g.options.captions
+        assert update(mut g,.{guide:true})
+        for _ in 0..30 { assert update(mut g,.{}) }
+        assert g.walk.cm == -5940 && g.guided
+        assert update(mut g,.{left:true}) && !g.guided && g.walk.cm == -5945
+        assert update(mut g,.{menu:true}) && update(mut g,.{right:true}) && g.walk.cm == -5945
+        assert update(mut g,.{resume:true}) && g.walk.tick == 31 && !g.warning.is_empty()
+        assert advance(mut g.walk,.{},7) == false && g.walk.tick == 31
+    }
+}
+
+test "ferry circuit must be continuous and only breaker three reconnects the lamp" {
+    provide { std.sys.MemFs } {
+        let g = player() ?? { assert false; return }
+        assert update(mut g,.{guide:true})
+        for _ in 0..9000 { assert update(mut g,.{}) }
+        assert g.walk.g.second == 300 && g.seq == .Some(1)
+        assert update(mut g,.{use:true}) && g.walk.wires != WIRING
+        assert update(mut g,.{resume:true}) && g.walk.wires == damaged()
+        g.walk.wires = WIRING
+        assert update(mut g,.{use:true}) && g.walk.g.second == 300
+        assert update(mut g,.{right:true}) && update(mut g,.{right:true})
+        assert update(mut g,.{use:true}) && g.walk.g.second == 480
+        assert update(mut g,.{use:true}) && !finished(g)
+        assert update(mut g,.{resume:true}) && g.walk.g.second == 300
+    }
+}

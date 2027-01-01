@@ -1,0 +1,150 @@
+namespace ferryport
+
+// Linux host. No game rules or platform calls enter the input recording.
+priv fn symbol(c:u32) -> ferrycheck.Key {
+    match c {
+        97 => .Left, 100 => .Right, 119 => .Up, 115 => .Down,
+        0xff51 => .Left, 0xff53 => .Right, 0xff52 => .Up, 0xff54 => .Down,
+        32 => .Use, 0xff0d => .Use, 112 => .Menu, 103 => .Guide, 114 => .Resume,
+        99 => .Captions, 109 => .Sound, 102 => .Detail, _ => .Other
+    }
+}
+
+@derive(std.Json)
+priv struct Run {
+    mode:str, device:str, software:bool, null_audio:bool, submitted:u64 = 0, refused:u64 = 0
+    samples:u64 = 0, breaks:u64 = 0, checked:u64 = 0, wrong:u64 = 0, over_period:u64 = 0
+    start_us:u64 = 0, elapsed_us:u64 = 0, peak_rss_bytes:Option<u64> = .None
+    cpu:Option<rakt.timing.TimingRange> = .None, completion:Option<rakt.timing.TimingRange> = .None
+}
+
+priv fn check_frame(pic:rakt.ui.Picture,w:vulkan.Window,mut run:Run) -> bool needs { vulkan.X11,vulkan.Heap,std.sys.Clock } {
+    // Desktop sampling is for the separate short test only.
+    std.sys.Clock.sleep(.{ns:45000000})
+    let shown = vulkan.grab(w)
+    if shown.len() != pic.rgb.len() { return false }
+    for i in 0..shown.len() { if (pic.rgb[i]&0xffffff) != shown[i] { run.wrong += 1 } }
+    run.checked += shown.len()
+    true
+}
+
+priv fn run(mut p:vulkan.Pen,mut d:vulkan.Device,mut w:vulkan.Window,mut surface:vulkan.Picture,
+            mut line:alsa.Device,mut row:Run,began:u64) -> str
+    needs { vulkan.Vk,vulkan.Heap,vulkan.X11,alsa.Sound,std.sys.Fs,std.sys.Clock } {
+    let interactive = row.mode == "play" || row.mode == "silent"
+    let short = row.mode == "check"
+    let g = if interactive { ferrycheck.player() ?? return "level" } else { ferrycheck.trial() ?? return "level" }
+    let s = ferrycheck.scenery()
+    let bank = ferrycheck.recordings() ?? return "recordings"
+    let k = ferrycheck.Keyboard {}
+    let pic = ferrycheck.screen()
+    let data = std.bytes.Bytes.with_capacity(1280*720*4)
+    let mono = Vec.filled<i32>(800,0)
+    let stereo = Vec.filled<f32>(1600,0.0)
+    let cost:Vec<u64> = []
+    let times:Vec<u64> = []
+    let start = std.sys.Clock.now()
+    let last = start
+    let limit = if interactive { 2592000u64 } else if short { 60 } else { 36000 }
+    for i in 0..limit {
+        let due = start+i*1000000000/30
+        let now = std.sys.Clock.now()
+        if due > now { std.sys.Clock.sleep(.{ns:(due-now).to_i64()}) }
+        let begin = std.sys.Clock.now()
+        for event in vulkan.events(mut p,mut w) {
+            match event {
+                .Key {code,down,again} => {
+                    if code == 0xff1b && down { return if interactive { "" } else { "cancelled" } }
+                    ferrycheck.key(mut k,symbol(code),down,again)
+                },
+                .Focus {on} => { if !on { k = .{} } },
+                .Close => { return if interactive { "" } else { "closed" } },
+                _ => {}
+            }
+        }
+        if !interactive && i%18000 == 0 && !ferrycheck.update(mut g,.{guide:true}) { return "restart" }
+        let b = if interactive { ferrycheck.controls(mut k,g) } else { ferrycheck.Buttons {} }
+        if !ferrycheck.update(mut g,b) || (!interactive && !ferrycheck.verified(g,i%18000+1)) { return "step" }
+        if !ferrycheck.show(mut s,g,mut pic) || !rakt.pixels.bgra_picture(mut data,pic) { return "picture" }
+        if !ferrycheck.listen(bank,g,mut mono) { return "mix" }
+        for j in 0u64..800 {
+            let sample = mono[j].to_f32()/32768.0
+            stereo[2*j] = sample
+            stereo[2*j+1] = sample
+        }
+        let cpu = (std.sys.Clock.now()-begin+999)/1000
+        let sent = alsa.send(mut line,stereo.view_of())
+        if sent != 800 { return "audio" }
+        row.samples += sent
+        if short && i == 0 {
+            if !(vulkan.present_picture(mut d,mut p,mut w,mut surface,640,720,data.view_of()) is .Err(_)) ||
+               !(vulkan.present_picture(mut d,mut p,mut w,mut surface,1280,720,data.view_of()[..1024]) is .Err(_)) { return "shape" }
+        }
+        match vulkan.present_picture(mut d,mut p,mut w,mut surface,pic.width,pic.height,data.view_of()) {
+            .Ok(ok) => { if ok { row.submitted += 1 } else { row.refused += 1 } },
+            .Err(e) => { return e.call.clone() }
+        }
+        let end = std.sys.Clock.now()
+        if i == 0 { row.start_us = (end-began)/1000 }
+        if !interactive {
+            cost.push(cpu)
+            if i > 0 {
+                if end-last > 33333333 { row.over_period += 1 }
+                times.push((end-last+999)/1000)
+            }
+            if short && i%6 == 5 && !check_frame(pic,w,mut row) { return "desktop" }
+        }
+        last = end
+    }
+    row.breaks = line.breaks
+    row.peak_rss_bytes = std.perf.peak_rss_bytes()
+    row.elapsed_us = (last-start)/1000
+    if !interactive {
+        row.cpu = .Some(rakt.timing.timing_range(mut cost))
+        row.completion = .Some(rakt.timing.timing_range(mut times))
+        if row.submitted != limit || row.wrong > 0 || row.breaks != 0 || (short && row.checked != 9216000) { return "incomplete" }
+    }
+    ""
+}
+
+priv fn start(mut p:vulkan.Pen,mut d:vulkan.Device,mut row:Run,began:u64) -> str
+    needs { vulkan.Vk,vulkan.Heap,vulkan.X11,alsa.Sound,std.sys.Fs,std.sys.Clock } {
+    let w = match vulkan.window(mut d,mut p,"The Last Crossing",1280,720) {
+        .Ok(x) => x, .Err(e) => { return e.call.clone() }
+    }
+    let view = match vulkan.picture(mut d,mut p,1280,720) {
+        .Ok(x) => x, .Err(e) => { vulkan.drop_window(d,move w); return e.call.clone() }
+    }
+    let error = match alsa.open(if row.null_audio { "null" } else { "default" },24000,84) {
+        .Ok(line) => {
+            let reason = run(mut p,mut d,mut w,mut view,mut line,mut row,began)
+            alsa.shut(move line)
+            reason
+        },
+        .Err(code) => "ALSA $code"
+    }
+    vulkan.drop_picture(d,move view)
+    vulkan.drop_window(d,move w)
+    error
+}
+
+pub fn main() -> u8 needs { std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.sys.Env } {
+    provide { std.sys.Clock.Live,std.sys.SystemFs,std.sys.SystemStdio,std.sys.SystemEnv,
+              vulkan.Vk,vulkan.X11,vulkan.Heap,alsa.Alsa,alsa.System } {
+        let began = std.sys.Clock.now()
+        let args = std.os.args()
+        let mode = if args.is_empty() { "play" } else { args[0].clone() }
+        if args.len() > 1 || (mode != "play" && mode != "silent" && mode != "check" && mode != "sustain") { return 2 }
+        let p = vulkan.pen(1048576) ?? return 3
+        let d = match vulkan.open(mut p,"",mode == "check",vulkan.window_needs().view_of()) {
+            .Ok(x) => x, .Err(e) => { vulkan.drop_pen(move p); std.sys.Stdio.eprintln(e.call); return 4 }
+        }
+        let row = Run {mode:mode.clone(),device:d.name.clone(),software:d.kind == 4,null_audio:mode != "play"}
+        let error = start(mut p,mut d,mut row,began)
+        let ok = error.is_empty() && !p.spilled
+        vulkan.shut(move d)
+        vulkan.drop_pen(move p)
+        std.sys.Stdio.write_out("{\"ok\":$ok,\"error\":${std.json.encode(error)},\"run\":${std.json.encode(row)}}\n") ?? return 5
+        if ok { 0 } else { 1 }
+    }
+}
