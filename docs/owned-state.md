@@ -70,6 +70,11 @@ size with `page_bytes` and take read-only views with `depth`, `jobs` and
 `indices`. Only `rakt.sunpages` can change the limits, slots, page table
 and backing storage. This keeps their lifetimes aligned across updates.
 
+Use `rakt.render.playback` to bind a render plan to its decoded pixels.
+The adapter can fill `raw` and update the device counters. The engine
+checks the readback length against the plan before decoding. Only the
+engine can replace the plan or resize the decoded image.
+
 ## Reproduction
 
 Use Blood 0.0.19. Run `blood test` at the root for the seeded construction
@@ -100,18 +105,30 @@ The redraw count includes the page checks. Expect the exact report below.
 ```
 
 The shared [benchmark suite](benchmarks.md) also compiles a small external
-package twice. Its first source reads state and edits an input setting.
-The second attempts to write back the same values in 46 representative
-fields. The compiler must identify every field and caller. An unrelated
-build error fails the check. Neither source is executed.
+package twice. Its first source reads state, constructs a lamp atlas through
+the public API, edits an input setting and fills adapter data. The second
+attempts to build the atlas by hand and to write 888 fields on 149 types.
+The [field list](../bench/owned_fields.blood) includes all 885 fields newly
+protected here and three earlier contracts for page delivery, picture
+history and surface graphs. A name with `[]` checks an in-place vector
+operation. The compiler must identify every field and caller. A missing,
+duplicate or unrelated diagnostic fails the check. Neither source runs.
 
-To compare CPU costs, run `blood run rakt.compare -- e0991b01789671449a69fee10ecc407d560bfcb9` on this change
+To compare CPU costs, run `blood run rakt.compare -- 48117d597c974677a446f547f9ac11f2f3bafd99` on this change
 with an idle host. It alternates the two release builds across 11 paths
 and checks work, allocation counts and timing. For a separate check on
 code generation, use `blood build prism.hotpaths --release --emit ir -o hot.ll`
 in each exported workspace. Compare function bodies by name, grouping
 specializations and resolving branch-weight references. Omit compiler
 symbol hashes and linkage, retain types, offsets, operands and instructions.
+
+To isolate the cost of visibility alone, make two fresh exports of this
+revision. In one, replace just the new field modifiers from the diff against
+that base with spaces of the same length. Leave the constructors and call
+sites identical. Build `blood build prism.hotpaths --release -o hot` in both
+exports and use `cmp` on the executables. This measures whether the field
+checks add any instructions, independent of timing noise. A full branch
+comparison also includes factory changes outside the frame loop.
 
 These are deterministic checks on specific public contracts. They do not
 exercise every argument to every public call. No graphics device is needed.
