@@ -105,9 +105,10 @@ game edits a scene, advances a simulation separately, transfers a gamepad
 action, retires and reuses a mesh slot, logs shader misses, draws a pixel,
 checks direct sound travel time and reuses shadow pages over two frames.
 The redraw count includes the page checks. A separate 256-tick animation
-changes the sampling interval, draws a smaller rig just before tick 97
-and returns to the original player. The clip must emit its one marker at
-tick 97 and move the root one metre per tick. Expect the report below.
+varies the sampling interval and evaluates a smaller rig just before tick
+97. The player must resume without losing a tick or sending a duplicate
+event. Its only marker must arrive at tick 97, and its root must move
+one metre per tick. Expect the report below.
 
 ```json
 {"ok":true,"seed":213,"placed":256,"connected":256,"drawn":256,"heard":256,"advanced":256,"colors":2070696188}
@@ -123,23 +124,30 @@ history and surface graphs. A name with `[]` checks an in-place vector
 operation. The compiler must identify every field and caller. A missing,
 duplicate or unrelated diagnostic fails the check. Neither source runs.
 
-To compare CPU costs, run `blood run rakt.compare -- 48117d597c974677a446f547f9ac11f2f3bafd99` on this change
-with an idle host. It alternates the two release builds across 11 paths
-and checks work, allocation counts and timing. For a separate check on
+## Comparing CPU costs
+
+On an idle host, run the following command from the repository root.
+
+```sh
+blood run rakt.compare -- 48117d597c974677a446f547f9ac11f2f3bafd99
+```
+
+The suite uses full link-time optimization. It alternates
+two release builds for 12 pairs across each of 11 paths, checking work,
+allocations and timing. This measures the new pose length check and any
+effects of the constructor changes together. For a separate check on
 code generation, use `blood build prism.hotpaths --release --emit ir -o hot.ll`
 in each exported workspace. Compare function bodies by name, grouping
 specializations and resolving branch-weight references. Omit compiler
-symbol hashes and linkage, retain types, offsets, operands and instructions.
+symbol hashes and linkage. Retain types, offsets, operands and instructions.
 
 To isolate the cost of visibility alone, make two fresh exports of this
 revision. In one, replace just the new field modifiers from the diff against
 that base with spaces of the same length. Leave the constructors and call
 sites identical. Build `blood build prism.hotpaths --release -o hot` in both
 exports and use `cmp` on the executables. This measures whether the field
-checks add any instructions, independent of timing noise. For the full branch,
-run `blood run rakt.compare -- 48117d597c974677a446f547f9ac11f2f3bafd99`.
-It uses full link-time optimization and measures the pose size check,
-root motion and any effects of the new constructors together.
+checks add any instructions, independent of timing noise. Repeat with
+`--lto full` in both builds to check the profile used by the suite.
 
 These are deterministic checks on specific public contracts. They do not
 exercise every argument to every public call. No graphics device is needed.
