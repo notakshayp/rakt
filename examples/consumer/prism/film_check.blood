@@ -1,0 +1,143 @@
+namespace prism
+
+/// A deterministic color grade for the same moving fence, glass and wall
+/// as the reprojection controls. Match display bytes, independently of ID,
+/// depth and motion. A stale color buffer can have fresh metadata.
+priv fn fence_pixels(image:rakt.temporal.Frame) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(FENCE_W*FENCE_H*4)
+    for sample in image.samples {
+        let c = sample.color
+        let r = std.f64.clamp((c.r-0.18)*420.0+28.0,22.0,255.0).to_u8()
+        let g = std.f64.clamp(c.g*235.0+19.0,0.0,255.0).to_u8()
+        let b = std.f64.clamp(c.b*165.0+52.0,0.0,255.0).to_u8()
+        bytes.push_byte(b)
+        bytes.push_byte(g)
+        bytes.push_byte(r)
+        bytes.push_byte(255)
+    }
+    move bytes
+}
+
+priv fn fence_still(path:str,data:[u8]) -> bool needs { std.sys.Fs } {
+    if data.len() != FENCE_W*FENCE_H*4 { return false }
+    let rgb = std.bytes.Bytes.new()
+    for y in 0..FENCE_H {
+        rgb.push_byte(0)
+        for x in 0..FENCE_W { rgb.push_u24_be(std.bytes.load_u32_le(data,4*(y*FENCE_W+x))&0xffffff) }
+    }
+    let png = rakt.pixels.png_rgb(FENCE_W.to_u32(),FENCE_H.to_u32(),rgb)
+    if png.len() == 0 { return false }
+    std.sys.Fs.write_atomic(path,png.view_of()) ?? return false
+    true
+}
+
+priv fn film_clock(n:u64,pass:u64) -> Option<rakt.trials.Trial> {
+    let attempts:Vec<rakt.trials.Observation> = []
+    let clock = 1000u64+[70000u64,8000,6000][pass]
+    for i in 0..n {
+        if i != 0 { clock += if pass == 2 && i == 92 { 64000 } else { 16667 } }
+        attempts.push(.{stamp:.{frame:i+1,tick:i,cut:i == 0,input_us:.Some(clock-900),presented_us:.Some(clock)},
+            focused:true,submit_us:250,acquire_us:90,wait_us:0,gpu_us:.Some(700)})
+    }
+    rakt.trials.analyze(attempts.view_of(),1000,.Some(1048576))
+}
+
+/// The same measured CPU pictures are joined to supplied display counters.
+/// Keep read time separate from the illustrative presentation clock.
+priv fn inspect_film(atlas:rakt.spatial.TextureAtlas,control:[str],pass:u64,dir:str,png:bool)
+        -> Option<str> needs { std.sys.Clock,std.sys.Fs } {
+    let n = if pass == 2 { 3*FENCE_FRAMES+1 } else { FENCE_FRAMES }
+    let trial = film_clock(n,pass) ?? return .None
+    let pictures:Vec<rakt.trials.Picture> = []
+    let probes:Vec<rakt.temporal.Inspection> = []
+    let stable = 0u64
+    let changed = false
+    let file = "$dir/pass-$pass"
+    for i in 0..n {
+        let phase = i%FENCE_FRAMES
+        let actual = route_view(phase,atlas) ?? return .None
+        actual.frame = i+1
+        actual.tick = i
+        actual.image.cut = i == 0
+        actual.interval_us = trial.timeline[i].interval_us
+        let view = fence_pixels(actual.image)
+        let start = std.sys.Clock.now()
+        let code = std.enc.hex_32(std.hash.blake3(view.view_of()))
+        let cost = std.sys.Clock.now()-start
+        if code != control[phase] || cost == 0 { return .None }
+        pictures.push(.{frame:i+1,tick:i,pixels:move code,read_ns:cost})
+        probes.push(rakt.temporal.inspect_probe(actual,0) ?? return .None)
+        // Do not reproject through a reset of the fence animation.
+        if phase == 0 { continue }
+        let a = route_view(phase-1,atlas) ?? return .None
+        let b = route_view(phase,atlas) ?? return .None
+        a.frame = i
+        a.tick = i-1
+        a.image.cut = i == 1
+        a.interval_us = trial.timeline[i-1].interval_us
+        b.frame = i+1
+        b.tick = i
+        b.interval_us = trial.timeline[i].interval_us
+        let clean = rakt.temporal.replay_window(a,b,actual,0,0.1,0.01,0.1) ?? return .None
+        if clean.failed { return .None }
+        stable += (clean.surfaces ?? return .None).checked
+        if pass == 2 && phase == 25 && i == 81 {
+            for j in 0..actual.image.samples.len() { actual.image.samples[j].color = a.image.samples[j].color }
+            let fault = rakt.temporal.replay_window(a,b,actual,0,0.1,0.01,0.1) ?? return .None
+            if !fault.failed || !fault.route.repeated || fault.route.replay_from != .Some(81) { return .None }
+            let held = fence_pixels(actual.image)
+            if std.enc.hex_32(std.hash.blake3(held.view_of())) != control[24] { return .None }
+            std.sys.Fs.write_atomic("$dir/surface.json",std.json.encode(fault)) ?? return .None
+            changed = true
+        }
+    }
+    let clean = rakt.trials.picture_report(control,pictures.view_of(),trial.timeline.view_of()) ?? return .None
+    if !clean.result.matched || !trial.summary.complete || clean.hitch.len() != 2 { return .None }
+    let data = "{\"observations\":${std.json.encode(probes)},\"display\":${std.json.encode(trial.timeline)},\"pictures\":${std.json.encode(pictures)}}"
+    std.sys.Fs.write_atomic("$file.json",data) ?? return .None
+    std.sys.Fs.write_atomic("$dir/images-$pass.json",std.json.encode(clean)) ?? return .None
+    if pass == 2 {
+        if !changed { return .None }
+        // Hold only the colors in the second lap. Copy the previous
+        // digest, leaving timing, tick and all geometry unchanged.
+        pictures[81].pixels = control[24].clone()
+        let bad = rakt.trials.picture_report(control,pictures.view_of(),trial.timeline.view_of()) ?? return .None
+        let hit = bad.result.first_change ?? return .None
+        let hitch = bad.result.hitch ?? return .None
+        if bad.result.matched || bad.result.changed != 1 || bad.result.held != 1 || hit.last != 82 || hit.first != 81 ||
+           hit.tick != 81 || hit.phase != 25 || hitch.last != 93 || hitch.interval_us != .Some(64000) { return .None }
+        std.sys.Fs.write_atomic("$dir/held.json",std.json.encode(bad)) ?? return .None
+        if png {
+            for j in 0..FENCE_FRAMES {
+                let expected = route_view(j,atlas) ?? return .None
+                let seen = route_view(if j == 25 { 24 } else { j },atlas) ?? return .None
+                if !fence_still("$dir/control-$j.png",fence_pixels(expected.image).view_of()) ||
+                   !fence_still("$dir/observed-$j.png",fence_pixels(seen.image).view_of()) { return .None }
+            }
+        }
+    }
+    .Some("{\"stable\":$stable,\"result\":${std.json.encode(trial.summary)},\"images\":${std.json.encode(clean.result)}}")
+}
+
+pub fn film_check() -> u8 needs { std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.sys.Env } {
+    provide { std.sys.SystemStdio,std.sys.Clock.Live,std.sys.SystemFs,std.sys.SystemEnv } {
+        let args = std.os.args()
+        if args.len() > 1 || args.len() == 1 && args[0] != "--pictures" { return 2 }
+        let .Ok(atlas) = panel_sheet() else { return 1 }
+        let dir = "prism-results/film"
+        std.sys.Fs.make_dir_all(dir) ?? return 3
+        let control:Vec<str> = []
+        for i in 0..FENCE_FRAMES {
+            let f = route_view(i,atlas) ?? return 1
+            control.push(std.enc.hex_32(std.hash.blake3(fence_pixels(f.image).view_of())))
+        }
+        std.sys.Fs.write_atomic("$dir/control.json",std.json.encode(control)) ?? return 3
+        let rows:Vec<str> = []
+        for pass in 0u64..3 { rows.push(inspect_film(atlas,control.view_of(),pass,dir,args.len() == 1) ?? return 1) }
+        let text = std.text.join(rows,",")
+        let held = std.sys.Fs.read_text("$dir/held.json") ?? return 3
+        let data = "{\"ok\":true,\"synthetic_clock\":true,\"passes\":[$text],\"injected\":$held}"
+        std.sys.Stdio.write_out("$data\n") ?? return 3
+        0
+    }
+}
