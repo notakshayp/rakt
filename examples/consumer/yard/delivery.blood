@@ -1,0 +1,231 @@
+namespace yard
+
+/// The CPU run and device run share the same two files, queue, retry and
+/// planner. Only the destination of the two held pages changes.
+pub struct Delivery {
+    pub store:rakt.residency.Store
+    pub transfers:Vec<rakt.residency.Transfer>
+    pub pixels:Vec<u32>
+    pub playback:str
+    pub ticks:u64
+}
+
+priv fn source_page(b:rakt.assets.Bank,k:rakt.assets.Kind) -> Option<std.bytes.Bytes> {
+    rakt.assets.read(b,rakt.assets.handle(b,k) ?? return .None,k)
+}
+
+priv fn prepare_delivery(b:rakt.assets.Bank) -> Option<rakt.travel.Directory> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("yard-results") ?? return .None
+    let kinds:Vec<rakt.assets.Kind> = [.Mesh,.Color,.Clip,.Sound]
+    let d = rakt.travel.Directory {version:1,sizes:[],blocks:[]}
+    for f in 0u64..2 {
+        let bytes:Vec<u8> = []
+        for i in 2*f..2*f+2 {
+            let raw = source_page(b,kinds[i]) ?? return .None
+            let p = rakt.travel.cook(raw.view_of(),i,i+1,0,f,bytes.len()) ?? return .None
+            d.blocks.push(p.block)
+            bytes.append_copy(p.data)
+        }
+        d.sizes.push(bytes.len())
+        std.sys.Fs.write_atomic("yard-results/run-$f.bin",bytes) ?? return .None
+        if f == 1 {
+            let last = bytes.len()-1
+            bytes[last] = bytes[last]^1
+            std.sys.Fs.write_atomic("yard-results/damaged.bin",bytes) ?? return .None
+        }
+    }
+    let index = rakt.travel.manifest(d) ?? return .None
+    let .Ok(directory) = rakt.travel.directory(index.view_of()) else { return .None }
+    .Some(move directory)
+}
+
+priv fn deliver(io:rakt.travel.Desk) needs { std.sys.Fs,std.tasks.Tasks } {
+    while rakt.travel.take(io) is .Some(w) {
+        let e = rakt.travel.request(w)
+        if e.asset == 4 && e.ticket <= 4 {
+            std.tasks.sleep(std.time.millis(6)) ?? return
+            rakt.travel.send(io,rakt.travel.read(io,w,["yard-results/run-0.bin","yard-results/damaged.bin"]))
+        } else {
+            rakt.travel.send(io,rakt.travel.read(io,w,["yard-results/run-0.bin","yard-results/run-1.bin"]))
+        }
+    }
+}
+
+priv fn receive_delivery(mut g:Delivery,mut q:rakt.travel.Queue,io:rakt.travel.Desk) -> bool needs { std.tasks.Tasks } {
+    let asks:Vec<rakt.residency.Errand> = Vec.with_capacity(4)
+    let delayed:Option<rakt.residency.Transfer> = .None
+    let damaged = 0u64
+    for tick in 1u64..1025 {
+        g.ticks = tick
+        let eye = rakt.spatial.v(0.5,1.0,-4.0)
+        if !rakt.residency.update_into(mut g.store,tick,[.{eye:eye}],mut asks) { return false }
+        rakt.travel.withdraw(mut q,g.store)
+        for e in asks {
+            if e.asset == 4 && e.ticket > 4 && (damaged == 0 || tick-damaged < 3) { return false }
+            if !rakt.travel.enqueue(mut q,e,if e.asset <= 2 { 2 } else { 1 },tick+512) { return false }
+        }
+        asks.truncate(0)
+        if !rakt.travel.pump(mut q,io,tick) { return false }
+        while rakt.travel.poll(mut q,io) is .Some(reply) {
+            if reply.status == .Damaged {
+                if damaged != 0 || reply.parcel.errand.asset != 4 || !reply.parcel.data.is_empty() { return false }
+                damaged = tick
+            } else if reply.status != .Ready { return false }
+            if !rakt.residency.accept(mut g.store,move reply.parcel) { return false }
+            if reply.status == .Damaged && rakt.residency.payload(g.store,4) is .Some(_) { return false }
+        }
+        if !rakt.residency.exact(g.store) || rakt.residency.best(g.store,1) is .Some(_) ||
+           rakt.residency.best(g.store,2) is .Some(_) { return false }
+        g.transfers.truncate(0)
+        if !rakt.residency.transfers_into(g.store,mut g.transfers) { return false }
+        if g.transfers.len() == 2 {
+            // Simulate a full upload ring. Defer without a copy, then try
+            // the old ticket after advancing the planner.
+            if delayed is .Some(old) {
+                if rakt.residency.uploaded(mut g.store,old) { return false }
+                if rakt.travel.stats(q).accepted == 4 { return damaged != 0 }
+            } else { delayed = .Some(g.transfers[0]) }
+        }
+        std.tasks.sleep(std.time.millis(1)) ?? return false
+    }
+    false
+}
+
+/// Consume sixty poses and a second of audio in 400-frame windows. Hash the
+/// actual transforms and stereo output, including silence at the beginning.
+priv fn play_pages(clip:[u8],sound:[u8]) -> Option<str> {
+    let text = clip.to_str() ?? return .None
+    let lib = std.json.decode<rakt.motion.Library>(text) ?? return .None
+    let .Ok(graph) = rakt.motion.compile(text,lib.source.view_of(),1.0) else { return .None }
+    let player = rakt.motion.player(graph)
+    if !rakt.motion.transition(graph,mut player,.{clip:1},0) { return .None }
+    let poses:Vec<rakt.motion.Transform> = Vec.with_capacity(graph.rig.len())
+    let markers:Vec<u64> = []
+    let wave = rakt.assets.wav(sound) ?? return .None
+    if wave.frames < 24000 || wave.rate != 24000 { return .None }
+    let mixer = rakt.acoustics.open(1,800,1) ?? return .None
+    if !rakt.acoustics.queue(mut mixer,.{id:1,at:0,frames:24000,source:.{position:.{z:1.0}}}) { return .None }
+    let output:Vec<rakt.acoustics.Stereo> = Vec.with_capacity(400)
+    let room = rakt.acoustics.empty_geometry()
+    let bytes = std.bytes.Bytes.new()
+    let audible = false
+    let moved = false
+    for tick in 0u64..60 {
+        if !(rakt.motion.advance_into(graph,mut player,1,mut markers) ?? return .None) ||
+           !rakt.motion.world_into(graph.rig.view_of(),player.pose,mut poses) { return .None }
+        for p in poses {
+            if std.f64.abs(p.q.z) > 0.01 { moved = true }
+            for n in [p.p.x,p.p.y,p.p.z,p.q.x,p.q.y,p.q.z,p.q.w] {
+                if !std.f64.is_finite(n) { return .None }
+                bytes.push_u64_le(std.f64.to_bits(n))
+            }
+        }
+        let at = wave.offset+tick*800
+        if !rakt.acoustics.feed(mut mixer,1,tick*400,sound[at..at+800]) ||
+           !rakt.acoustics.render_into(mut mixer,room,.{motion:.{position:.{}}},400,mut output) ||
+           output.len() != 400 { return .None }
+        for s in output {
+            if !std.f64.is_finite(s.left) || !std.f64.is_finite(s.right) { return .None }
+            if s.left != 0.0 || s.right != 0.0 { audible = true }
+            bytes.push_u64_le(std.f64.to_bits(s.left))
+            bytes.push_u64_le(std.f64.to_bits(s.right))
+        }
+    }
+    let metrics = rakt.acoustics.metrics(mixer)
+    if !audible || !moved || metrics.starts != 1 || metrics.underruns != 0 || metrics.samples != 24000 { return .None }
+    .Some(std.enc.hex_32(std.hash.blake3(bytes.view_of())))
+}
+
+pub fn delivery_camera() -> rakt.spatial.Camera { .{eye:rakt.spatial.v(0.5,1.0,-4.0),focal_px:120.0} }
+
+priv fn delivery_pixels(mesh:[u8],atlas:[u8],green:bool) -> Option<Vec<u32>> {
+    let sheet = rakt.assets.decode_color(atlas) ?? return .None
+    let c = rakt.spatial.atlas_sample(sheet,0,0,0.5,0.5) ?? return .None
+    let ink:u32 = if green { 0x00ff00 } else { 0xff0000 }
+    if (green && (c.r > 0.01 || c.g < 0.99)) || (!green && (c.r < 0.99 || c.g > 0.01)) { return .None }
+    let model = rakt.assets.position_mesh(mesh,ink) ?? return .None
+    let v = model.vertices.view_of()
+    let f = rakt.spatial.begin(delivery_camera())
+    for i in 0..model.indices.len()/12 {
+        let pts:Vec<rakt.spatial.Point> = []
+        for j in 0u64..3 {
+            let at = std.bytes.load_u32_le(model.indices.view_of(),12*i+4*j).to_u64()*16
+            pts.push(rakt.spatial.v(value(v,at),value(v,at+4),value(v,at+8)))
+        }
+        rakt.spatial.triangle(mut f,pts[0],pts[1],pts[2],ink,17)
+    }
+    let pixels = Vec.filled<u32>(f.objects.len(),0)
+    let covered = 0u64
+    for i in 0..f.objects.len() {
+        if f.objects[i] != 17 { continue }
+        pixels[i] = f.canvas.rgb[i]
+        covered += 1
+    }
+    if covered != 1800 { return .None }
+    .Some(move pixels)
+}
+
+pub fn delivered_banner(green:bool) -> Option<Delivery> needs { std.sys.Fs,std.tasks.Tasks } {
+    let doc = std.sys.Fs.read_text("yard/banner.gltf.json") ?? return .None
+    let wave = std.sys.Fs.read_regular_bounded("ember.wav",33554432) ?? return .None
+    let recording = std.bytes.Bytes.new()
+    recording.push_bytes(wave.view_of())
+    let image = if green { solid_png(0,255,0) } else { solid_png(255,0,0) }
+    let sources = rakt.assets.Sources {document:doc,buffer_uri:"banner.bin",binary:banner_buffer(),
+        image_uri:"banner.png",image:move image,recording:move recording}
+    let b = rakt.assets.bank(73,.Compact) ?? return .None
+    if rakt.assets.reload(mut b,sources) is .Err(_) { return .None }
+    let index = prepare_delivery(b) ?? return .None
+    let kinds:Vec<rakt.residency.Kind> = [.Mesh,.Texture,.Clip,.Sound]
+    let assets:Vec<rakt.residency.Asset> = []
+    for i in 0u64..4 {
+        assets.push(.{id:i+1,kind:kinds[i],center:rakt.spatial.v(0.0,0.0,0.0),radius:1.0,
+            levels:[rakt.travel.level(index.blocks[i],0.0) ?? return .None]})
+    }
+    let .Ok(store) = rakt.residency.open(.{cpu_bytes:524288,gpu_bytes:32768,staging_bytes:32768,
+        reads:4,retry_ticks:3,upload_bytes:32768},move assets) else { return .None }
+    let .Ok(q) = rakt.travel.open(move index,.{active:4,budget:524288}) else { return .None }
+    let g = Delivery {store:move store,transfers:Vec.with_capacity(2),pixels:[],playback:"",ticks:0}
+    let io = rakt.travel.desk()
+    let ok = scope {
+        let x:std.tasks.Task<(),std.tasks.NoError> = fork { deliver(io) }
+        let y:std.tasks.Task<(),std.tasks.NoError> = fork { deliver(io) }
+        let good = receive_delivery(mut g,mut q,io)
+        rakt.travel.close(io)
+        let _ = std.tasks.Task.join(move x)
+        let _ = std.tasks.Task.join(move y)
+        good
+    }
+    rakt.travel.release(move io)
+    let io_stats = rakt.travel.stats(q)
+    let stats = rakt.residency.stats(g.store)
+    if !ok || io_stats.accepted != 4 || io_stats.failed != 1 || io_stats.bytes != 0 || stats.reads != 5 ||
+       stats.retried != 1 || stats.failed != 1 || stats.in_flight != 0 || stats.staging_now != 5884 ||
+       g.transfers[0].asset != 1 || g.transfers[1].asset != 2 { return .None }
+    g.playback = play_pages(rakt.residency.payload(g.store,3) ?? return .None,
+        rakt.residency.payload(g.store,4) ?? return .None) ?? return .None
+    let clip = source_page(b,.Clip) ?? return .None
+    let sound = source_page(b,.Sound) ?? return .None
+    if (play_pages(clip.view_of(),sound.view_of()) ?? return .None) != g.playback { return .None }
+    g.pixels = delivery_pixels(rakt.residency.staging(g.store,g.transfers[0]) ?? return .None,
+        rakt.residency.staging(g.store,g.transfers[1]) ?? return .None,green) ?? return .None
+    .Some(move g)
+}
+
+pub fn published(g:Delivery) -> bool {
+    let s = rakt.residency.stats(g.store)
+    rakt.residency.exact(g.store) && s.uploads == 2 && s.upload_bytes == 5884 &&
+        s.staging_now == 0 && s.gpu_now == 5884 && rakt.residency.best(g.store,1) == .Some(0) &&
+        rakt.residency.best(g.store,2) == .Some(0)
+}
+
+pub fn delivery() -> u8 needs { std.sys.Fs,std.sys.Stdio,std.tasks.Tasks } {
+    provide { std.sys.SystemFs,std.sys.SystemStdio,std.tasks.PoolTasks } {
+        let g = delivered_banner(false) ?? return 1
+        for t in g.transfers { if !rakt.residency.uploaded(mut g.store,t) { return 1 } }
+        if !published(g) { return 1 }
+        let report = std.json.encode(rakt.residency.stats(g.store))
+        std.sys.Stdio.write_out("{\"ok\":true,\"ticks\":${g.ticks},\"stats\":$report,\"playback\":\"${g.playback}\",\"pixels\":${g.pixels.len()}}\n") ?? return 3
+        0
+    }
+}

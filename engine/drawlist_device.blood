@@ -73,3 +73,79 @@ void run(uint3 id) {
 }
 "#}
 }
+
+/// A block owns a consecutive run of slots. The count and scatter passes
+/// use one invocation per block. Only the short list of block totals is
+/// scanned serially, so no atomic increments can reorder the result.
+pub const DRAW_BLOCK:u64 = 128
+
+/// Allocate one extra word for the length at the end of the offsets.
+pub fn draw_blocks(slots:u64) -> Option<u64> {
+    if slots == 0 || slots > 1048576 { return .None }
+    .Some((slots+DRAW_BLOCK-1)/DRAW_BLOCK)
+}
+
+pub fn count_kernel() -> rakt.shade.Kernel {
+    .{name:"draw_count",long:true,group:[64,1,1],
+      lists:[.{name:"candidates",of:.Uint},.{name:"totals",of:.Uint,written:true}],
+      numbers:[.{name:"slot_count",of:.Uint}],
+      body:r#"
+void run(uint3 id) {
+    uint lo = id.x*128u;
+    if (lo >= slot_count) return;
+    uint n = 0u;
+    for (uint i = lo; i < min(lo+128u,slot_count); ++i) {
+        if (candidates[i] != 0u) ++n;
+    }
+    totals[id.x] = n;
+}
+"#}
+}
+
+pub fn offsets_kernel() -> rakt.shade.Kernel {
+    .{name:"draw_offsets",long:true,group:[1,1,1],
+      lists:[.{name:"totals",of:.Uint},.{name:"starts",of:.Uint,written:true}],
+      numbers:[.{name:"block_count",of:.Uint}],
+      body:r#"
+void run(uint3 id) {
+    if (id.x != 0u) return;
+    uint sum = 0u;
+    for (uint i = 0u; i < block_count; ++i) {
+        starts[i] = sum;
+        sum += totals[i];
+    }
+    starts[block_count] = sum;
+}
+"#}
+}
+
+/// Read the compacted slots up to starts[block_count]. The unused suffix
+/// is never read or written, so a shorter list can reuse the same buffer.
+pub fn scatter_kernel() -> rakt.shade.Kernel {
+    .{name:"draw_scatter",long:true,group:[64,1,1],
+      lists:[.{name:"candidates",of:.Uint},.{name:"starts",of:.Uint},.{name:"slots",of:.Uint,written:true}],
+      numbers:[.{name:"slot_count",of:.Uint}],
+      body:r#"
+void run(uint3 id) {
+    uint lo = id.x*128u;
+    if (lo >= slot_count) return;
+    uint k = starts[id.x];
+    for (uint i = lo; i < min(lo+128u,slot_count); ++i) {
+        if (candidates[i] != 0u) {
+            slots[k] = i;
+            ++k;
+        }
+    }
+}
+"#}
+}
+
+test "draw list compaction counts partial blocks and bounds the device scan" {
+    assert draw_blocks(0) is .None && draw_blocks(1048577) is .None
+    assert draw_blocks(1) == .Some(1) && draw_blocks(128) == .Some(1) && draw_blocks(129) == .Some(2)
+    assert draw_blocks(100000) == .Some(782) && draw_blocks(1048576) == .Some(8192)
+    for k in [count_kernel(),offsets_kernel(),scatter_kernel()] {
+        assert rakt.shade.problem(k) is .None
+        for lang in [rakt.shade.Tongue.Metal,.Glsl,.Hlsl] { assert rakt.shade.write(k,lang) is .Ok(_) }
+    }
+}
