@@ -203,8 +203,30 @@ Replacing the candidate with a clean image must stop the reproduction.
    Look at both `visual` and `pacing.verdict` before the combined verdict.
    Clock-only review works independently through `rakt.trials.review`.
 4. The limit is 65,536 attempts for images and 1,000,000 for clock-only
-   review. All failures count. The first 32 image windows retain both
-   probes, the current control and the comparison. Use `reproduce` with
+   review. All failures count. The first 32 incidents are retained.
+   Two-frame windows include both probes, the current control and the
+   comparison. Use `reproduce` with
    the game's own renders, the original frame numbers and the actual
    incoming intervals. The old pair and surface functions retain their
    existing evidence contract.
+
+### Flashes without prior images
+
+An aligned current control can expose an excess of light even on the first
+display, a camera cut or the first display after a gap. The flash check
+requires the same fully opaque surface, camera and sample position in
+both images. A skipped presentation contributes no flash evidence.
+The prior control is still required for motion and reprojection.
+
+The same `prism.sequence_receipts` command writes a separate eight-attempt
+`boundaries.json` and three `flash-FRAME.json` files. Frames 1, 3 and 5 each
+contain a 32-unit blue excess at pixel zero. Frame 4 contains the same
+defect but was skipped. Frame 6 is a bright cut with matching controls.
+Only frames 1, 3 and 5 should fail.
+
+For a single-frame incident, `from_frame` equals `frame`, `window` is null
+and `flash` identifies the pixel, surface and both linear colours. Pass
+the saved incident, clean and observed views and original tolerances to
+`rakt.temporal.reproduce_flash`. The game replays each file twice and also
+checks that the clean view alone cannot reproduce it. The shared suite
+reopens all four files. These controls use supplied display times.
