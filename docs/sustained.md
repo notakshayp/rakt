@@ -2,6 +2,8 @@
 
 This trial measures a foreground 720p Metal window running [Prism](../examples/consumer/prism/air_trial.blood) on a 16 GB M5 MacBook Air. Its small procedural island is a test of submission, presentation and telemetry. Use scene-specific trials for more expensive artwork. No device result follows from compiling the code.
 
+For an additional diagnostic that checks all 21,001 drawable copies against an independent control lap, use the [image sequence profile](display-sequence.md#check-every-presented-image-on-metal) in a separate run. Its readback costs are included in its own report.
+
 ## Run
 
 Use Blood 0.0.19, a graphical session and one dedicated machine. Close other workloads and keep power, display settings and focus steady. Run only one timed scene on the machine. From a committed checkout, use `blood run rakt.bench -- --sustain` for automatic launch or `blood run rakt.bench -- --sustain-desktop` to open the signed Journey bundle when prompted. Allow at least six minutes. The launch deadline is 20 minutes. Escape cancels the game.
