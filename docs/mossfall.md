@@ -113,6 +113,8 @@ The original, low-polygon geometry is intentional here. Use these pairs to isola
 
 [Disable just the finite point source at tick 825](evidence/mossfall-dark-825.png) to isolate its effect. The lamp mesh retains its lit tint. An independent range test puts the whole receiving triangle beyond a 0.5 m light and then within reach of a 1 m light. The existing geometry diagnostic checks that switching the lamp leaves the ridge, ground and waterfall unchanged.
 
+The serial reference, shared reference and Metal scene calls accept times from −100,000,000 to 100,000,000 seconds, inclusive. Use `rakt.spatial.scene_time_valid(seconds)` to check an input. A nonfinite time or one outside this interval returns `invalid_time` before the camera uniforms change. The check happens in double precision because 100,000,001 seconds rounds back to the limit as a float32.
+
 Continue inside the independent export above. The first command renders six checkpoints. The second writes every frame and the sound track. Only encode a successful export.
 
 ```sh
@@ -318,6 +320,8 @@ The app checks for the native arm64 executable produced by this build before ope
 To switch modes change the marker, sign again and reopen. Check `prism-results/mossfall-<mode>.json` for a fresh success report. The app uses the same resident scene renderer in each mode.
 
 * `proof` captures six pairs with culling enabled and disabled, checks the planned draw counts and records the replay digest. The comparison is between two Metal submissions at each pose. Each pose also produces a clear control, `before-<tick>.png`, with sky and weather disabled. At tick 825 a separate upward view saves the legacy sky, noon and midnight in `sky-*-825.png`. The noon and midnight center pixels must match the CPU sky within one code value per channel. The three captures happen outside the timed walk.
+
+  The shared benchmark decodes the lamp-off image at tick 825 and requires a change in at least one RGB channel from the lit image at the same tick. The inspection pair is 320 × 180. The CPU reference and Metal pairs are 1280 × 720. A change in PNG encoding or alpha alone fails this check. The sky archive also decodes the three 320 × 180 images, compares noon and midnight to the legacy sky and checks the two center colors against the CPU at 27.5 seconds. The archive reader caps each small file at 256 KiB and each large file at 4 MiB.
 * `walk` plays the automatic route in a window and fires the sound. It records work time including synchronization, completion intervals, GPU timing and peak RSS. The separate `display` summary uses Metal presentation timestamps, with at most two retained drawables and a 100 ms deadline per receipt. Waiting can slow the next frame. Manual play uses the original input path without sampling.
 
   The first 30 frames are warmup. The clock order check spans the entire capture, including any received warmup timestamps. The reported intervals exclude warmup. Display samples 1 through 1,050 correspond to ticks 30 through 1,079. A complete measurement needs 1,049 consecutive intervals and all 1,050 focus, input and GPU samples. Read `display.interval` for p50, p95, p99 and the maximum in microseconds, `display.input` for input sampling to presentation, and `display.missed_30` for intervals over 33,333 µs. A complete measurement can miss the target. Check `display.target_30` separately. The 30 Hz walk cannot establish 60 Hz throughput.

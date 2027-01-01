@@ -8,16 +8,39 @@ priv fn mossfall_capture(raw:[u8]) -> Option<rakt.squash.Image> {
     .Some(move image)
 }
 
+// Compare the displayed channels. A new PNG encoding or an alpha-only
+// change cannot establish that a light affected the picture.
+priv fn mossfall_rgb_changed(a:[u8],b:[u8]) -> bool {
+    if a.len() != b.len() || a.len()%4 != 0 { return false }
+    for i in 0..a.len()/4 {
+        let j = i*4
+        if a[j] != b[j] || a[j+1] != b[j+1] || a[j+2] != b[j+2] { return true }
+    }
+    false
+}
+
+priv fn archive_mossfall_light(source:str,destination:str,lit:[u8]) -> bool needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(source,4194304) ?? return false
+    let dark = hollow_reference_image(bytes.view_of()) ?? return false
+    if !mossfall_rgb_changed(lit,dark.rgba.view_of()) { return false }
+    std.sys.Fs.write_atomic(destination,bytes.view_of()) ?? return false
+    true
+}
+
 priv fn archive_mossfall_pose(source:str,destination:str,unlit:bool,mut colors:Vec<str>) -> bool needs { std.sys.Fs } {
     let views:Vec<str> = ["color","all","depth","owners","normals","material","shadow","detail"]
     if unlit { views.push("unlit") }
     let color = ""
+    let lit:Vec<u8> = []
     for view in views {
         let png = std.sys.Fs.read_regular_bounded_nofollow("$source-$view.png",MOSSFALL_CAPTURE_LIMIT) ?? return false
         let image = mossfall_capture(png.view_of()) ?? return false
         if view == "color" {
             color = std.enc.hex_32(std.hash.blake3(image.rgba.view_of()))
             if colors.contains(color) { return false }
+            if unlit { lit = move image.rgba }
+        } else if view == "unlit" {
+            if !mossfall_rgb_changed(lit.view_of(),image.rgba.view_of()) { return false }
         } else if view == "all" && std.enc.hex_32(std.hash.blake3(image.rgba.view_of())) != color { return false }
         std.sys.Fs.write_atomic("$destination-$view.png",png.view_of()) ?? return false
     }
@@ -39,6 +62,8 @@ test "Mossfall route rejects incomplete captures and repeated color poses" {
             std.sys.Fs.write_atomic("$source-$view.png",first.view_of()) ?? { assert false; return }
         }
         let colors:Vec<str> = []
+        assert !archive_mossfall_pose(source,destination,true,mut colors)
+        std.sys.Fs.write_atomic("$source-unlit.png",next.view_of()) ?? { assert false; return }
         assert archive_mossfall_pose(source,destination,true,mut colors)
         assert !archive_mossfall_pose(source,destination,true,mut colors)
         std.sys.Fs.write_atomic("$source-color.png",next.view_of()) ?? { assert false; return }
@@ -52,5 +77,99 @@ test "Mossfall route rejects incomplete captures and repeated color poses" {
         assert archive_mossfall_pose(source,destination,true,mut colors)
         let archived = std.sys.Fs.read("$destination-color.png") ?? { assert false; return }
         assert archived.view_of() == next.view_of() && colors.len() == 2
+    }
+}
+
+test "Mossfall light archive needs a distinct decoded 720p image before it writes" {
+    provide { std.sys.SystemFs,std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.new() ?? { assert false; return }
+        let dir = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let source = "$dir/unlit-825.png"
+        let saved = "$dir/archive.png"
+        let png = std.sys.Fs.read("docs/evidence/mossfall-lit-825.png") ?? { assert false; return }
+        let lit = hollow_reference_image(png.view_of()) ?? { assert false; return }
+        let color = lit.rgba.view_of()
+        std.sys.Fs.write_atomic(saved,[1,2,3]) ?? { assert false; return }
+        assert !archive_mossfall_light(source,saved,color)
+        std.sys.Fs.write_atomic(source,[]) ?? { assert false; return }
+        assert !archive_mossfall_light(source,saved,color)
+        std.sys.Fs.write_atomic(source,png.view_of()[..png.len()-1]) ?? { assert false; return }
+        assert !archive_mossfall_light(source,saved,color)
+        assert !archive_mossfall_light("docs/evidence/mossfall-825-unlit.png",saved,color)
+        assert !archive_mossfall_light("docs/evidence/mossfall-lit-825.png",saved,color)
+        let prior = std.sys.Fs.read(saved) ?? { assert false; return }
+        assert prior.view_of() == [1u8,2,3]
+        let dark = std.sys.Fs.read("docs/evidence/mossfall-dark-825.png") ?? { assert false; return }
+        std.sys.Fs.write_atomic(source,dark.view_of()) ?? { assert false; return }
+        assert archive_mossfall_light(source,saved,color)
+        let actual = std.sys.Fs.read(saved) ?? { assert false; return }
+        assert actual.view_of() == dark.view_of()
+        assert !mossfall_rgb_changed([1,2,3,0],[1,2,3,255])
+        assert mossfall_rgb_changed([1,2,3,255],[1,2,4,255])
+    }
+}
+
+test "Mossfall light proof ignores the PNG encoding" {
+    let black = Vec.filled<u8>(180*961,0)
+    let rgb = rakt.pixels.png_rgb(320,180,black.view_of())
+    let gray = rakt.pixels.png_gray(320,180,8,black.view_of()[..180*321])
+    assert rgb.view_of() != gray.view_of()
+    let a = mossfall_capture(rgb.view_of()) ?? { assert false; return }
+    let b = mossfall_capture(gray.view_of()) ?? { assert false; return }
+    assert !mossfall_rgb_changed(a.rgba.view_of(),b.rgba.view_of())
+}
+
+// The proof looks straight up at tick 825. Check the actual saved
+// pictures as well as the game's verdict before accepting the run.
+priv fn mossfall_sky_color(hour:f64) -> Option<u32> {
+    let air = rakt.atmosphere.freeze(.{seed:7,start_hour:hour,initial:.{}},825.0/30.0) ?? return .None
+    rakt.lighting.tonemap(rakt.atmosphere.sky(air,rakt.spatial.v(0.0,1.0,0.0)),air.exposure)
+}
+
+priv fn archive_mossfall_sky(folder:str,destination:str) -> bool needs { std.sys.Fs } {
+    let legacy:Vec<u8> = []
+    for sky in ["legacy","12","0"] {
+        let leaf = "sky-$sky-825.png"
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("$folder/$leaf",MOSSFALL_CAPTURE_LIMIT) ?? return false
+        let image = mossfall_capture(bytes.view_of()) ?? return false
+        if sky == "legacy" { legacy = move image.rgba }
+        else {
+            if !mossfall_rgb_changed(legacy.view_of(),image.rgba.view_of()) { return false }
+            let code = mossfall_sky_color(if sky == "12" { 12.0 } else { 0.0 }) ?? return false
+            for k in 0u64..3 {
+                let want = ((code>>((2-k)*8).to_u32())&255).to_i64()
+                let got = image.rgba[(90*320+160)*4+k].to_i64()
+                if got < want-1 || got > want+1 { return false }
+            }
+        }
+        std.sys.Fs.write_atomic("$destination/mossfall-$leaf",bytes.view_of()) ?? return false
+    }
+    true
+}
+
+test "Mossfall sky archive checks the actual noon and midnight center samples" {
+    provide { std.sys.SystemFs,std.sys.SystemEnv } {
+        let tmp = std.test.TempDir.new() ?? { assert false; return }
+        let dir = tmp.path()
+        defer std.test.TempDir.close_quiet(move tmp)
+        let rows = Vec.filled<u8>(180*961,0)
+        let legacy = rakt.pixels.png_rgb(320,180,rows.view_of())
+        std.sys.Fs.write_atomic("$dir/sky-legacy-825.png",legacy.view_of()) ?? { assert false; return }
+        let sample = 90u64*961+1+160*3
+        for hour in [12u64,0] {
+            let code = mossfall_sky_color(hour.to_f64()) ?? { assert false; return }
+            for k in 0u64..3 { rows[sample+k] = ((code>>((2-k)*8).to_u32())&255).to_u8() }
+            let frame = rakt.pixels.png_rgb(320,180,rows.view_of())
+            std.sys.Fs.write_atomic("$dir/sky-$hour-825.png",frame.view_of()) ?? { assert false; return }
+        }
+        assert archive_mossfall_sky(dir,dir)
+        let night = std.sys.Fs.read("$dir/sky-0-825.png") ?? { assert false; return }
+        std.sys.Fs.write_atomic("$dir/sky-12-825.png",night.view_of()) ?? { assert false; return }
+        assert !archive_mossfall_sky(dir,dir)
+        std.sys.Fs.write_atomic("$dir/sky-12-825.png",legacy.view_of()) ?? { assert false; return }
+        assert !archive_mossfall_sky(dir,dir)
+        std.sys.Fs.write_atomic("$dir/sky-legacy-825.png",[]) ?? { assert false; return }
+        assert !archive_mossfall_sky(dir,dir)
     }
 }
