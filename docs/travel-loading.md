@@ -57,7 +57,7 @@ ffmpeg -framerate 24 -i passage-results/frame-%d.png -frames:v 288 \
 ## Use the queue in a game
 
 1. Cook one independently readable page per `(asset,level)` with [`rakt.travel.cook`](../engine/travel.blood). Split larger surfaces into multiple assets. Write pages contiguously in order of travel. Use `manifest` to write the directory and `directory` to validate it before any workers start. File names come from the game.
-2. Turn each block into a [residency](residency.md) level with `rakt.travel.level`. Open a store, a [queue](../engine/travel_queue.blood) and a dedicated [desk](../engine/travel_io.blood). Launch `worker` tasks with the trusted file paths, one path per file slot. Keep the paths and desk alive until every worker joins.
+2. Turn each block into a [residency](residency.md) level with `rakt.travel.level`. Open a store, a [queue](../engine/travel_queue.blood) and a dedicated [desk](../engine/travel_io.blood). Open the packs once in file-slot order and pass the borrowed descriptors to `worker_files`. Alternatively, `worker` opens each path on demand. Keep the inputs and desk alive until every worker joins.
 3. On each tick call `residency.update`, then `travel.withdraw` to mark revoked jobs. Use `enqueue` for each new errand. Higher priorities win, then earlier deadlines, then earlier visits. The deadline tick itself is allowed. A pending job can change priority or deadline with `reprioritize`.
 4. Call `pump` before `poll` so expired and cancelled work loses even if a worker has already sent a valid answer. Pass each returned parcel to `residency.accept`, including empty answers. They release the lane and let the planner cancel or retry. Transfer `uploads` to the game, then pump again to fill freed slots. Keep the last verified level while waiting.
 5. Use `cancel` for an individual request. A running worker checks between 64 KiB reads and around decompression. A blocking system read already underway may finish first. A stopped request retains its lane and memory reservation until collected. On shutdown call `close`, join the workers, then `release`.
@@ -68,7 +68,7 @@ The reader permits 1–64 files, 1–4,096 blocks, levels 0–15, priorities 0�
 
 ## What gets measured
 
-Run `blood run rakt.bench` from the repository root on the committed revision, or `./train` in the exported package for this one timed check. Run them separately. **Railway loading** uses four worker tasks, sixteen planner lanes and up to eight dispatched blocks. The route covers 4,096 by 2,048 metres. Each successive column of tiles runs in the opposite direction so adjacent visits stay neighbours. The queue may dispatch urgent blocks earlier.
+Run `blood run rakt.bench` from the repository root on the committed revision, or `./train` in the exported package for this one timed check. Run them separately. **Railway loading** uses three worker tasks, sixteen planner lanes and up to eight dispatched blocks. The route covers 4,096 by 2,048 metres. Each successive column of tiles runs in the opposite direction so adjacent visits stay neighbours. The queue may dispatch urgent blocks earlier.
 
 The timed game advances a train at 19 m/s and probes all 128 tiles every tick, using the validated 512 KiB preview until each detailed tile is ready. The game writes `passage-results/trace.jsonl` after timing. Each line records tick, distance in mm, coarse and fine counts, sampled value sum, in-flight payload bytes, update cost and elapsed time at completion in ns. Worker order and tick count may vary. The loaded atlas must match a separate digest computed from the uncompressed source pages in travel order. The suite checks the trace digest, rechecks progress, deadline misses and percentiles, and decodes both PNGs to recount changed pixels.
 
@@ -322,8 +322,99 @@ updates and missed five 60 Hz deadlines. All 178 instrumented updates
 met both limits. The repeat also ran clean with the original binary.
 The cause of the earlier delays is still unresolved.
 
+## Reading the same packs from storage
+
+From the exported Linux package, run `./train --proof` once, then run each
+measurement on its own.
+
+```sh
+blood build packread.main --release -o storage
+BLOOD_THREADS=4 ./storage
+```
+
+`packread` flushes the four test files and requests
+[POSIX_FADV_DONTNEED](https://man7.org/linux/man-pages/man2/posix_fadvise.2.html)
+on just those descriptors. The hint can be ignored. The game also records
+the increase in [Linux process read_bytes](https://man7.org/linux/man-pages/man5/proc_pid_io.5.html)
+around loading the existing route. This counter covers the process and can
+include metadata, readahead or unrelated file faults. It cannot identify
+the host's physical disk or prove every byte came from that medium.
+
+The **Railway storage reads** row checks the same source state, setup,
+deadlines, bytes, probes and trace as the freshly written route. It keeps
+`passage-storage.jsonl` separately. Missing accounting or unsupported
+advice is a skip. Fewer observed storage bytes than packed bytes also
+leaves the storage claim unverified. A wrong state or trace fails the row.
+The original `clock.within` flag still records a time miss independently
+of correctness.
+
+### Choosing the number of workers
+
+A Linux x86-64 AMD EPYC 7763 guest used four logical CPUs, an overlay
+volume of 32 GiB and Blood 0.0.19 release builds. Ten interleaved runs per
+task count each requested a fresh discard of the four packs. Every run
+reported 125,964,288 storage bytes, read 125,958,962 packed bytes, verified
+134,217,728 output bytes and matched the same atlas. All update allocation
+and buffer copy counters were zero.
+
+| Worker tasks | Median MiB/s | Longest setup plus load | Updates over 0.5 ms | Missed 60 Hz deadlines | Runs meeting all targets |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 320.44 | 587 ms | 16 of 264 | 0 | 8 of 10 |
+| 3 | 403.99 | 472 ms | 7 of 211 | 0 | 9 of 10 |
+| 4 | 451.50 | 419 ms | 20 of 195 | 2 | 7 of 10 |
+
+The game uses three workers to leave room for the game thread on four
+cores. All seven updates over budget in that configuration occurred in
+one run, peaking at 10.275 ms. Peak in-flight payload was 16,386,371 bytes.
+The shared host still shows long individual updates. These samples give
+no guarantee of the 0.5 ms limit on other runs.
+
+## Following a level into the game
+
+Copy the repository's `docs/evidence/ember.wav` to `ember.wav` in the
+exported package. From that directory run the CPU version first. Linux
+with the Vulkan loader, development libraries, validation layer and
+glslang can also run the last command without a window.
+
+```sh
+blood build yard.delivery --release -o delivered
+./delivered
+VK_LAYER_VALIDATE_SYNC=1 blood run deliverycheck.main --release
+```
+
+[Yard](../examples/consumer/yard/delivery.blood) cooks its glTF banner,
+texture, clip and recording into two files. Two workers use the travel
+queue while the planner advances. The first sound read is delayed by 6 ms
+and points to a damaged copy. It must fail without publishing audio. A
+retry after three ticks reads the intact copy. The game rejects an old
+upload ticket after a simulated full ring. It then checks the rendered
+mesh, plays 60 animation poses and feeds the mixer 24,000 frames in
+400-frame windows. The complete transforms and stereo samples must match
+a second playback from the unstreamed asset bank.
+
+The [Vulkan check](../examples/consumer/deliverycheck/main.blood) refuses
+a short destination, then writes the two verified spans directly to mapped
+coherent buffers. The [page kernel](../engine/asset_delivery.blood) reads
+the interleaved mesh and samples the first mip at each vertex. One compute
+dispatch prepares an ordinary indexed draw on the device. A red banner
+and a green replacement must match the CPU in all 115,200 pixels with
+exactly 1,800 changes. The llvmpipe software device passed both draws
+with 11,768 bytes uploaded and zero validation messages.
+
 ## Limits
 
-The Linux x86-64 test writes to an overlay filesystem on a virtual disk immediately before reading. Treat this as a warm-cache workload. Physical storage throughput, native asynchronous storage APIs, MacBook Air results, Windows, live renderer deadlines and device uploads remain open. Worker tasks use the Blood pool and may share a core. The test records how many distinct worker threads returned data.
+The first railway row reads freshly written files. The second measures
+Linux guest storage separately. Worker tasks use positioned reads in the
+Blood pool and may share a core. The route retains the four descriptors
+through worker shutdown. Replacing a pathname leaves the open file in
+use. Use the path worker when a repair should take effect on the next read.
 
-The 16 MiB limit covers packed and decoded page buffers through collection. It excludes allocator overhead, decoder scratch space, task stacks, metadata, the filesystem cache and resident data. The game moves the 128 MiB of accepted terrain textures into a CPU atlas at the planner's upload boundary. The preview stays resident separately. The replay also exercises clip and sound bytes. Passing real meshes and textures to the GPU, and feeding a running mixer and animation player, remain follow-up work for [#275](https://github.com/notakshayp/rakt/issues/275).
+The 16 MiB limit covers packed and decoded page buffers through collection.
+It excludes allocator overhead, decoder scratch space, task stacks,
+metadata, the filesystem cache and resident data. The 128 MiB railway
+atlas and its preview stay on the CPU. Yard demonstrates the separate
+renderer, player and mixer handoff with one level per asset, an opaque
+unlit draw, a 1 MiB limit per page and a 512 KiB payload queue. Its
+synchronous readback checks correctness outside railway timing. Physical
+disk and GPU measurements, the MacBook Air, Metal, Windows and sustained
+live rendering while loading remain unverified.

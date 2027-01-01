@@ -1,0 +1,187 @@
+namespace rakt.surface
+
+/// A smooth geometric normal, the increasing-U tangent and the sign of
+/// the corresponding bitangent. Keep the sign flat across a triangle.
+@derive(Copy)
+pub struct Basis {
+    pub normal:rakt.spatial.Point, pub tangent:rakt.spatial.Point, pub sign:f64
+}
+
+/// UV presence is independent of the frame used for normal mapping.
+/// A zero tangent mask denotes a frame with no certified source UV.
+/// Otherwise exactly one bit identifies TEXCOORD_0 or TEXCOORD_1.
+@derive(Copy)
+pub struct MapLayout {
+    pub coordinates:u64 = 0
+    pub tangent:u64 = 0
+}
+
+pub struct MappedMesh {
+    priv base:rakt.spatial.Indexed
+    priv frames:std.bytes.Bytes
+    priv slot:u64
+    priv layout:MapLayout
+}
+
+priv fn axes(b:Basis) -> Option<Basis> {
+    if b.sign != 1.0 && b.sign != -1.0 { return .None }
+    let n = normalized(b.normal) ?? return .None
+    let along = rakt.motion.scale(n,rakt.spatial.dot(n,b.tangent))
+    let t = normalized(rakt.spatial.minus(b.tangent,along)) ?? return .None
+    .Some(.{normal:n,tangent:t,sign:b.sign})
+}
+
+priv fn axis_bytes(mut bytes:std.bytes.Bytes,p:rakt.spatial.Point,w:f64) {
+    for x in [p.x,p.y,p.z,w] { map_float(mut bytes,x) }
+}
+
+priv fn mesh_corner(mut m:MappedMesh,p:rakt.spatial.Point,frame:Basis,uv:rakt.gltf.Uv,other:rakt.gltf.Uv) -> bool {
+    for x in [p.x,p.y,p.z] { if !(std.f64.abs(x) <= 1000000.0) { return false } }
+    for x in [uv.u,uv.v,other.u,other.v] { if !(std.f64.abs(x) <= 8192.0) { return false } }
+    let b = axes(frame) ?? return false
+    rakt.spatial.append_world(mut m.base.vertices,p,0x01ffffff)
+    axis_bytes(mut m.frames,b.normal,m.slot.to_f64())
+    axis_bytes(mut m.frames,b.tangent,b.sign)
+    for x in [uv.u,uv.v,other.u,other.v] { map_float(mut m.frames,x) }
+    true
+}
+
+priv fn unused_tangent(n:rakt.spatial.Point) -> rakt.spatial.Point {
+    let axis = if std.f64.abs(n.x) < 0.7 { rakt.spatial.v(1.0,0.0,0.0) } else { rakt.spatial.v(0.0,1.0,0.0) }
+    rakt.spatial.cross(axis,n)
+}
+
+pub fn map_layout(set:SceneSurfaces,slot:u64) -> Option<MapLayout> {
+    if slot >= set.paints.len() { return .None }
+    let m = set.paints[slot]
+    let need = MapLayout {}
+    for q in paint_maps(m) {
+        if q.texture != 0 { need.coordinates |= 1u64<<q.set }
+    }
+    if m.normal.texture != 0 { need.tangent = 1u64<<m.normal.set }
+    .Some(need)
+}
+
+/// Apply the same predicate to a new mesh and a new material table.
+/// Disabling the normal map keeps the resident frame for later reuse.
+pub fn maps_fit(need:MapLayout,have:MapLayout) -> bool {
+    (need.coordinates&have.coordinates) == need.coordinates &&
+        (need.tangent == 0 || need.tangent == have.tangent)
+}
+
+/// Static glTF part to Rakt world space. Authored tangents follow the
+/// linear transform, normals its inverse transpose. Flipping Z to face the
+/// camera reverses handedness once more. A missing tangent can be derived
+/// per triangle from the normal map's UV set without averaging seams.
+pub fn mapped_part(set:SceneSurfaces,slot:u64,p:rakt.gltf.Part,transform:rakt.gltf.Affine) -> Option<MappedMesh> {
+    let n = p.positions.len()
+    if n == 0 || n > 4194304 || slot >= set.ids.len() || p.material != set.ids[slot] ||
+       p.normals.len() != n || p.indices.is_empty() || p.indices.len()%3 != 0 || p.indices.len() > 16777216 ||
+       !p.colors.is_empty() || !p.joints.is_empty() || !p.weights.is_empty() || !p.targets.is_empty() { return .None }
+    for k in [p.uv.len(),p.uv2.len(),p.tangents.len()] { if k != 0 && k != n { return .None } }
+    let sets:u64 = (if p.uv.is_empty() { 0 } else { 1 })+(if p.uv2.is_empty() { 0 } else { 2 })
+    let need = map_layout(set,slot) ?? return .None
+    // The active normal map selects the UV set for both authored and
+    // derived tangents. Without one, do not guess the source on rebind.
+    let layout = MapLayout {coordinates:sets,tangent:need.tangent}
+    if !maps_fit(need,layout) { return .None }
+    let det = rakt.spatial.dot(transform.x,rakt.spatial.cross(transform.y,transform.z))
+    if !(std.f64.abs(det) >= 1.0e-12 && std.f64.abs(det) <= 1.0e18) { return .None }
+    for i in p.indices { if i.to_u64() >= n { return .None } }
+    let normal_map = set.paints[slot].normal
+    let derive = p.tangents.is_empty() && normal_map.texture != 0
+    let count = if derive { p.indices.len() } else { n }
+    if count > 4194304 { return .None }
+    let m = MappedMesh {slot:slot,layout:layout,frames:std.bytes.Bytes.with_capacity(count*48),
+        base:.{vertices:std.bytes.Bytes.with_capacity(count*16),indices:std.bytes.Bytes.with_capacity(p.indices.len()*4)}}
+    let zero = rakt.gltf.Uv {u:0.0,v:0.0}
+    let linear = transform
+    linear.t = rakt.spatial.v(0.0,0.0,0.0)
+    let tangent = linear.x
+    let side = linear.y
+    let face:f64 = 1.0
+    for k in 0..count {
+        let i = if derive { p.indices[k].to_u64() } else { k }
+        if normalized(p.normals[i]) is .None { return .None }
+        let position = rakt.gltf.facing(rakt.gltf.place(transform,p.positions[i]))
+        let normal = rakt.gltf.facing(rakt.gltf.place_normal(transform,p.normals[i]))
+        let tex = if p.uv.is_empty() { zero } else { p.uv[i] }
+        let aux = if p.uv2.is_empty() { zero } else { p.uv2[i] }
+        if derive {
+            if k%3 == 0 {
+                let j = p.indices[k+1].to_u64()
+                let z = p.indices[k+2].to_u64()
+                let uv = if normal_map.set == 0 { p.uv.view_of() } else { p.uv2.view_of() }
+                let x = uv[j].u-uv[i].u
+                let y = uv[j].v-uv[i].v
+                let h = uv[z].u-uv[i].u
+                let w = uv[z].v-uv[i].v
+                let area = x*w-y*h
+                if !(std.f64.abs(area) > 1.0e-12) { return .None }
+                let a = rakt.gltf.facing(rakt.gltf.place(linear,rakt.spatial.minus(p.positions[j],p.positions[i])))
+                let b = rakt.gltf.facing(rakt.gltf.place(linear,rakt.spatial.minus(p.positions[z],p.positions[i])))
+                tangent = rakt.motion.scale(rakt.spatial.minus(rakt.motion.scale(a,w),rakt.motion.scale(b,y)),1.0/area)
+                side = rakt.motion.scale(rakt.spatial.minus(rakt.motion.scale(b,x),rakt.motion.scale(a,h)),1.0/area)
+                face = if rakt.spatial.dot(rakt.spatial.cross(normal,tangent),side) < 0.0 { -1.0 } else { 1.0 }
+            }
+        } else if !p.tangents.is_empty() {
+            let t = p.tangents[i]
+            tangent = rakt.gltf.facing(rakt.gltf.place(linear,rakt.spatial.v(t[0],t[1],t[2])))
+            face = if det < 0.0 { t[3] } else { -t[3] }
+        } else { tangent = unused_tangent(normal) }
+        if !mesh_corner(mut m,position,.{normal:normal,tangent:tangent,sign:face},tex,aux) { return .None }
+    }
+    for i in 0..p.indices.len() {
+        if !derive && !p.tangents.is_empty() &&
+           p.tangents[p.indices[i].to_u64()][3] != p.tangents[p.indices[i-i%3].to_u64()][3] { return .None }
+        m.base.indices.push_u32_le(if derive { i.to_u32() } else { p.indices[i] })
+    }
+    .Some(move m)
+}
+
+pub fn mapped_frames(mesh:MappedMesh) -> [u8] from {mesh} { mesh.frames.view_of() }
+pub fn mapped_slot(mesh:MappedMesh) -> (u64,MapLayout) { (mesh.slot,mesh.layout) }
+pub fn mapped_geometry(mesh:MappedMesh) -> rakt.spatial.Indexed { mesh.base.clone() }
+
+@derive(Copy)
+pub struct Beam { pub toward:rakt.spatial.Point, pub radiance:rakt.spatial.Point }
+pub struct MapLights {
+    pub ambient:rakt.spatial.Point
+    pub beams:Vec<Beam>
+    pub exposure:f64 = 1.0
+}
+
+pub fn map_uniforms(lights:MapLights,first:u64) -> Option<std.bytes.Bytes> {
+    if first >= 13 || !valid_light(lights.ambient) || !(lights.exposure >= 0.000001 && lights.exposure <= 65536.0) ||
+       lights.beams.len() > 8 { return .None }
+    let b = std.bytes.Bytes.with_capacity(288)
+    axis_bytes(mut b,lights.ambient,lights.exposure)
+    for n in [first,lights.beams.len(),0,0] { map_float(mut b,n.to_f64()) }
+    for light in lights.beams {
+        if !valid_light(light.radiance) { return .None }
+        axis_bytes(mut b,normalized(light.toward) ?? return .None,0.0)
+        axis_bytes(mut b,light.radiance,0.0)
+    }
+    .Some(move b)
+}
+
+/// Evaluate the independent CPU BRDF. Ambient and emission are included
+/// once per surface even for a dark scene with no direct lights.
+pub fn shade_maps(s:Sample,b:Basis,eye:rakt.spatial.Point,lights:MapLights) -> Option<u32> {
+    if lights.beams.len() > 8 { return .None }
+    let frame = axes(b) ?? return .None
+    let side = rakt.motion.scale(rakt.spatial.cross(frame.normal,frame.tangent),frame.sign)
+    let q = s
+    q.normal = rakt.motion.plus(rakt.motion.plus(rakt.motion.scale(frame.tangent,s.normal.x),
+        rakt.motion.scale(side,s.normal.y)),rakt.motion.scale(frame.normal,s.normal.z))
+    let dark = rakt.spatial.v(0.0,0.0,0.0)
+    let sum = dark
+    for i in 0..std.num.max<u64>(1,lights.beams.len()) {
+        let beam = if lights.beams.is_empty() { Beam {toward:frame.normal,radiance:dark} } else { lights.beams[i] }
+        let color = shade(q,.{eye:eye,source:beam.toward,radiance:beam.radiance,
+            ambient:if i == 0 { lights.ambient } else { dark },behind:dark}) ?? return .None
+        sum = rakt.motion.plus(sum,color)
+        q.emission = dark
+    }
+    rakt.lighting.tonemap(sum,lights.exposure)
+}

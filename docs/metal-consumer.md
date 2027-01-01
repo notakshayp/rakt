@@ -105,6 +105,8 @@ Set the flag to `yes` before signing for offscreen checks only. The app writes b
 
 Set `views.sky = rakt.atmosphere.scene_sky(air)` to use a frozen atmosphere in the scene resolve. Obtain `air` from `rakt.atmosphere.freeze` and use the same snapshot for other views. This drives the world-space sky, the water reflection fallback and display exposure. It adds four float4 values per lens and needs no new textures. Geometry still uses the scene's existing directional shading and supplied shadow lens. A missing sky uses the existing gradient and display curve.
 
+Use [clustered scene lighting](scene-lighting.md) for the shared sun and ambient light on geometry, additional directional lights, local point and spot lights, stable sun cascades and a budgeted local shadow atlas. Prepare the camera and frozen atmosphere together before binding the frame.
+
 The default shader reads the standard packed world vertices. In the high byte set bit `0x80` for mapped color, `0x40` for alpha testing and `0x20` for the reflector. All vertices of a triangle should agree on flags. Mapped vertices encode normalized atlas U and V in bits 8–15 and 0–7. The RGBA atlas stores RGB color and linear roughness in alpha. The separate R8 chain uses the same UVs with its uploaded cutoff in all three geometry passes. Unmapped vertices use RGB from the low 24 bits. The reflector should lie at `water_y` and is omitted from the mirror and shadow passes.
 
 Use [per-material cutouts](cutout.md#per-material-scene-masks) when cards need independent textures, cutoffs or sampler addressing. The reserved high byte `0xd0` selects local UVs and the island's alpha channel. The legacy R8 slot stays bound for other materials. The `opacity_side` preflight field describes that shared R8 resource only.
@@ -128,6 +130,8 @@ The scene has one perspective light and one horizontal reflector. Shadows affect
 [Quay](../examples/consumer/quay/main.blood) is a standalone game package. It uses the stock engine shader and has no native calls. [Its assets](../examples/consumer/quay/scene.blood) include water, a wall and two hanging panels with different alpha cutoffs, colors and sampler modes. Each frame has one command buffer. The engine plans the three views, performs alpha testing before writing depth, resolves shading, and either presents or returns a PNG. All paths share the same encoder.
 
 ### Bind independent maps
+
+For imported glTF surfaces with tangent normals, metallic-roughness, ambient occlusion and emission, use the [streamed mapped draw path](mapped-scene.md). The color and roughness table below remains available for Quay and other existing chunks.
 
 1. Build a `TextureAtlas` with role `.Color` in sRGB space and a separate `.Mask` atlas in linear space. Each color island has an optional alpha cutoff. Each roughness island has zero cutoff and stores roughness in red. The atlases may have different dimensions, layouts and mip counts.
 2. Declare up to 64 [SceneMaterial](../engine/scene_material.blood) records. Set `albedo` and `roughness` to the corresponding island indices. The roughness coordinates are local UV times `scale` plus `offset` before wrapping. The transform components must be finite and at most 4096 in absolute value. Set `reflector` for surfaces on the water plane.

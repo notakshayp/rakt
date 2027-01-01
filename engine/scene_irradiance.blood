@@ -1,0 +1,94 @@
+namespace rakt.kernels
+
+/// The fragment and standalone compute paths read the same packed records.
+/// Keep the shared filtering, falloff, cone, cube-face and cascade code in
+/// SHADOWS. Only the addressing of its input lists changes.
+priv fn scene_shadows() -> str {
+    SHADOWS.replace("lamps[","values_scene[40u+")
+        .replace("tiles[","values_scene[uint(values_scene[24])+")
+        .replace("rings[","values_scene[uint(values_scene[26])+")
+        .replace("sun_far[","values_scene[uint(values_scene[23])+")
+        .replace("ring_count","uint(values_scene[20])")
+        .replace("sun_side","uint(values_scene[21])")
+        .replace("box_close","values_scene[3]")
+        .replace("box_grow","values_scene[17]")
+}
+
+priv const SCENE_LIGHT:str = "
+float3 scene3(uint i) {
+    return float3(values_scene[i],values_scene[i+1u],values_scene[i+2u]);
+}
+float3 sceneLight(float3 p,float3 n,float3 ink) {
+    float z = dot(p,scene3(12u));
+    float x = dot(p,scene3(4u));
+    float y = dot(p,scene3(8u));
+    float g = max(0.0,dot(n,scene3(32u)));
+    float visibility_sun = z >= values_scene[3] && g > 0.0 ? sunlit(p,n,z) : 1.0;
+    float3 sum = scene3(36u)*(g*visibility_sun);
+    for (uint j=0u; j<uint(values_scene[19]); j++) {
+        uint k = uint(values_scene[25])+8u*j;
+        sum += scene3(k+4u)*max(0.0,dot(n,scene3(k)));
+    }
+    uint start_at = 0u;
+    uint finish_at = uint(values_scene[18]);
+    bool complete = z < values_scene[3] || z > values_scene[15] ||
+        abs(x) > z*values_scene[7] || abs(y) > z*values_scene[11];
+    if (!complete) {
+        uint slot = box_at(0.5+0.5*x/(z*values_scene[7]),0.5+0.5*y/(z*values_scene[11]),z);
+        uint first_entry = uint(values_scene[27])+slot;
+        uint lo = uint(values_scene[first_entry]);
+        uint hi = uint(values_scene[first_entry+1u]);
+        complete = values_scene[22] > 0.0 && hi-lo == 64u;
+        if (!complete) { start_at = lo; finish_at = hi; }
+    }
+    for (uint q=start_at; q<finish_at; q++) {
+        uint one = q;
+        if (!complete) one = uint(values_scene[uint(values_scene[28])+q]);
+        float3 d = row3(one*16u)-p;
+        float3 toward = d/max(sqrt(dot(d,d)),0.0001);
+        float c = dot(toward,n);
+        if (c <= 0.0) continue;
+        float k = strength(one*16u,d,toward)*c;
+        if (k > 0.0) sum += row3(one*16u+8u)*(k*lamp_free(one,-d,n));
+    }
+    float3 energy = ink*(values_scene[16]+sum*0.3183098861837907)*values_scene[35];
+    return sqrt(energy/(1.0+energy));
+}
+"
+
+/// Render already-visible surfaces for a portable device comparison.
+/// Use rakt.lamps.scene_receiver for each receiver before float32 packing.
+pub fn scene_irradiance() -> rakt.shade.Kernel {
+    .{name:"scene_irradiance",lists:[.{name:"values_scene",of:.Float},.{name:"lamp_far",of:.Float},
+        .{name:"receivers",of:.Float4},.{name:"normals",of:.Float4},.{name:"inks",of:.Float4},
+        .{name:"colors",of:.Float4,written:true}],numbers:[.{name:"receiver_count",of:.Uint}],
+        group:[64,1,1],long:true,body:"${scene_shadows()}$SCENE_LIGHT
+void run(uint3 id) {
+    if (id.x >= receiver_count) return;
+    colors[id.x] = float4(sceneLight(receivers[id.x].xyz,normals[id.x].xyz,inks[id.x].xyz),1.0);
+}"}
+}
+
+/// Specialize at scene creation. The shared R32Float texture reads exactly
+/// the same indices as the linear atlas in the portable compute check.
+pub fn lit_scene_shader(source:str) -> Option<str> {
+    let marker = "// RAKT_SCENE_LIGHT_MODEL"
+    if !source.contains(marker) || !source.contains("struct SceneLightModel") { return .None }
+    let model = scene_shadows().replace("lamp_far[i]","lamp_far.read(uint2(i%2048u,i/2048u)).r")
+    let bound = source.replace(marker,"$model$SCENE_LIGHT")
+    .Some("#define RAKT_CLUSTERED_LIGHTS 1\n$bound")
+}
+
+test "live scene lighting shares one surface calculation with portable graphics stages" {
+    let k = scene_irradiance()
+    assert rakt.shade.problem(k) is .None
+    for t in [rakt.shade.Tongue.Metal,.Glsl,.Hlsl] {
+        let .Ok(src) = rakt.shade.write(k,t) else { assert false; return }
+        assert src.contains("sceneLight(") && src.contains("lamp_free(") && src.contains("ring_light(")
+        assert !src.contains("world-scene3(0u)")
+        assert !src.contains("rings[") && !src.contains("lamps[") && !src.contains("tiles[") && !src.contains("sun_far[")
+    }
+    assert lit_scene_shader("legacy") is .None
+    let s = lit_scene_shader("struct SceneLightModel {\n// RAKT_SCENE_LIGHT_MODEL\n};") ?? { assert false; return }
+    assert s.contains("lamp_far.read(") && !s.contains("lamp_far[") && s.contains(SCENE_LIGHT)
+}

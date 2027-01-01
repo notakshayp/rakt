@@ -1,0 +1,96 @@
+namespace rakt.surface_graph
+
+/// An immutable atlas and program with resident UVs. A frame shares a
+/// time and one instance. Only the small number block changes on an edit.
+pub struct Batch {
+    priv identity:[u8;32], priv mask:u64, priv capacity:u64, priv side:u64
+    priv shader:rakt.shade.Kernel
+    priv coordinates:std.bytes.Bytes, priv pixels:std.bytes.Bytes, priv numbers:std.bytes.Bytes
+}
+
+priv fn checked(uv:[[f64;2]],cap:u64) -> bool {
+    if uv.is_empty() || uv.len()>cap { return false }
+    for p in uv {
+        if !(std.f64.abs(p[0])<=4096.0 && std.f64.abs(p[1])<=4096.0) { return false }
+    }
+    true
+}
+
+priv fn write_coordinates(mut out:std.bytes.Bytes,uv:[[f64;2]]) {
+    out.resize(0,0)
+    for p in uv {
+        out.push_u32_le(std.f32.to_bits(p[0].to_f32()))
+        out.push_u32_le(std.f32.to_bits(p[1].to_f32()))
+    }
+}
+
+pub fn batch(m:Material,a:Atlas,uv:[[f64;2]],capacity:u64) -> Option<Batch> {
+    if capacity>1048576 || !checked(uv,capacity) || a.maps!=m.graph.maps { return .None }
+    let p = m.programs[m.at]
+    let .Ok(k) = emit(p.steps.view_of(),p.outputs,m.graph.params.len(),true) else { return .None }
+    let coords = std.bytes.Bytes.with_capacity(capacity*8)
+    write_coordinates(mut coords,uv)
+    let pixels = std.bytes.Bytes.with_capacity(std.num.max(1u64,a.rgb.len())*4)
+    if a.rgb.is_empty() { pixels.push_u32_le(0) }
+    for word in a.rgb { pixels.push_u32_le(word) }
+    let b = Batch {identity:m.identity,mask:p.mask,capacity:capacity,side:a.side,shader:move k,
+        coordinates:move coords,pixels:move pixels,numbers:std.bytes.Bytes.with_capacity(12+m.graph.params.len()*4)}
+    if !update(mut b,m,instance(m),0.0) { return .None }
+    .Some(move b)
+}
+
+pub fn batch_kernel(b:Batch) -> rakt.shade.Kernel { b.shader.clone() }
+pub fn atlas_bytes(b:Batch) -> [u8] { b.pixels.view_of() }
+pub fn uv_bytes(b:Batch) -> [u8] { b.coordinates.view_of() }
+pub fn constants(b:Batch) -> [u8] { b.numbers.view_of() }
+pub fn capacity(b:Batch) -> u64 { b.capacity }
+pub fn count(b:Batch) -> u64 { b.coordinates.len()/8 }
+pub fn groups(b:Batch) -> u64 { (count(b)+63)/64 }
+pub fn output_bytes(b:Batch) -> u64 { count(b)*48 }
+
+/// Reject a stale instance, a different program or an invalid clock before
+/// overwriting any bytes. No shader creation, allocation or UV upload.
+pub fn update(mut b:Batch,m:Material,q:Instance,seconds:f64) -> bool {
+    if !same(b.identity,m.identity) || !same(b.identity,q.identity) ||
+        b.mask!=m.programs[m.at].mask || !(std.f64.abs(seconds)<=4096.0) { return false }
+    let size = count(b)
+    b.numbers.resize(0,0)
+    b.numbers.push_u32_le(size.to_u32())
+    b.numbers.push_u32_le(b.side.to_u32())
+    b.numbers.push_u32_le(std.f32.to_bits(seconds.to_f32()))
+    for i in 0..m.graph.params.len() { b.numbers.push_u32_le(std.f32.to_bits(q.values[i].to_f32())) }
+    true
+}
+
+/// Replace geometry within the reserved capacity. Refresh the coordinate
+/// binding and the number block together. A refusal retains the old draw.
+pub fn replace_uv(mut b:Batch,uv:[[f64;2]]) -> bool {
+    if !checked(uv,b.capacity) { return false }
+    write_coordinates(mut b.coordinates,uv)
+    for j in 0u64..4 { b.numbers.set(j,((uv.len()>>(8*j).to_u8())&255).to_u8()) }
+    true
+}
+
+priv fn component(data:[u8],at:u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(data,at)).to_f64()
+}
+
+/// Three interleaved float4s per sample, in the order of the three output
+/// lists of dispatch. The last lane is zero. Reject a missing or malformed
+/// answer before using its normal, material or vertex displacement.
+pub fn result(b:Batch,data:[u8],i:u64) -> Option<Finish> {
+    if i>=count(b) || data.len()!=output_bytes(b) { return .None }
+    let at = i*48
+    if std.bytes.load_u32_le(data,at+44)!=0 { return .None }
+    let c = rakt.spatial.v(component(data,at),component(data,at+4),component(data,at+8))
+    let n = rakt.spatial.v(component(data,at+16),component(data,at+20),component(data,at+24))
+    let r = component(data,at+12)
+    let metal = component(data,at+28)
+    let offset = component(data,at+32)
+    let alpha = component(data,at+36)
+    let coat = component(data,at+40)
+    for x in [c.x,c.y,c.z,metal,alpha,coat] { if !(x>=0.0 && x<=1.0) { return .None } }
+    if !(r>=0.05 && r<=1.0 && std.f64.abs(offset)<=0.25 && std.f64.abs(rakt.spatial.dot(n,n)-1.0)<=0.001) { return .None }
+    .Some(.{sample:.{albedo:c,normal:n,roughness:r,metalness:metal,occlusion:1.0,alpha:alpha},
+        offset_m:offset,coat:coat})
+}

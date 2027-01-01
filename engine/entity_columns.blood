@@ -1,8 +1,8 @@
 namespace rakt.entities
 
 /// Dense tables are a simulation path for the same handles as World. A cell
-/// is a rakt.cells key assigned by the game. Membership is fixed until the
-/// next load, including when the game chooses to stream a cell in or out.
+/// is a rakt.cells key assigned by the game. Use pose_rows to edit a pose
+/// or reassign a cell without replacing the entity or its typed fields.
 pub const MAX_ROWS:u64 = 262144
 priv const BLOCK:u64 = 2048
 priv const ZERO:rakt.spatial.Point = .{x:0.0,y:0.0,z:0.0}
@@ -33,7 +33,7 @@ pub struct Row {
     pub local:Pose3 = .{}
     /// Local metres per second.
     pub velocity:rakt.spatial.Point = ZERO
-    /// Last tick that changed local position, world position or local velocity.
+    /// Last tick that changed a local pose, world frame, cell or velocity.
     pub changed:u64 = 0
 }
 
@@ -150,12 +150,16 @@ pub fn row_event(t:Table,h:Handle) -> Option<Event> {
     .Some(.{level:t.level,tick:t.tick,kind:"place",id:h.id})
 }
 
+@inline(always)
 priv fn offset_axis(b:Basis,p:rakt.spatial.Point) -> rakt.spatial.Point {
     rakt.spatial.v(b.x.x*p.x+b.y.x*p.y+b.z.x*p.z,
                    b.x.y*p.x+b.y.y*p.y+b.z.y*p.z,
                    b.x.z*p.x+b.y.z*p.y+b.z.z*p.z)
 }
 
+priv fn differs(a:rakt.spatial.Point,b:rakt.spatial.Point) -> bool { a.x != b.x || a.y != b.y || a.z != b.z }
+
+@inline(always)
 priv fn bounded(p:rakt.spatial.Point) -> bool {
     std.f64.abs(p.x) <= 1.0e9 && std.f64.abs(p.y) <= 1.0e9 && std.f64.abs(p.z) <= 1.0e9
 }
@@ -206,6 +210,8 @@ priv fn topology(mut t:Table) -> str {
         if p == 0 { queue.push(i) }
         else if member_index(t.keys.view_of(),p) is .None { return "parent" }
     }
+    // Exactly one incoming edge for every non-root. Reserve it once.
+    t.edges = Vec.with_capacity(n-queue.len())
     let next = 0u64
     while next < queue.len() {
         let i = queue[next]
@@ -303,6 +309,10 @@ priv fn valid_filter(f:Filter,tick:u64) -> bool {
     (f.required & f.excluded) == 0
 }
 
+priv fn unfiltered(f:Filter) -> bool {
+    f.required == 0 && f.excluded == 0 && f.since is .None && f.parent is .None && f.cell is .None
+}
+
 priv fn selected(k:Member,changed:u64,f:Filter) -> bool {
     if f.since is .Some(s) && changed <= s { return false }
     if f.cell is .Some(c) && k.cell != c { return false }
@@ -340,13 +350,13 @@ pub struct Work {
     pub worker_copies:u64
 }
 
-/// Resources 0 and 1 are the read-only layout and current motion/rates.
+/// Resources 0 and 1 are the layout and current motion/rates.
 /// Use these declarations with rakt.crew.plan before a run.
 pub fn motion_job() -> rakt.crew.Job { .{reads:[0],writes:[1]} }
 
 priv fn stage_motion(keys:[Member],old:[Site],rates:[rakt.spatial.Point],mut draft:[Site],
                      f:Filter,tick:u64,dt:f64) -> Option<Work> needs { std.tasks.Tasks } {
-    let all = f.required == 0 && f.excluded == 0 && f.since is .None && f.parent is .None && f.cell is .None
+    let all = unfiltered(f)
     let valid = std.sync.Atomic.new(true)
     let total = std.sync.Atomic.new(0u64)
     let heaps = std.sync.Atomic.new(0u64)
@@ -361,7 +371,7 @@ priv fn stage_motion(keys:[Member],old:[Site],rates:[rakt.spatial.Point],mut dra
             if !all && !selected(keys[i],q.changed,f) { part[j] = q; continue }
             let p = rakt.motion.plus(q.local,rakt.motion.scale(rates[i],dt))
             if !bounded(p) { valid.store(false,.Relaxed); break }
-            let moved = p.x != q.local.x || p.y != q.local.y || p.z != q.local.z
+            let moved = differs(p,q.local)
             part[j] = .{local:p,world:p,changed:if moved { tick } else { q.changed }}
             count += 1
         }
@@ -383,8 +393,9 @@ pub fn advance_rows(mut t:Table,f:Filter,seconds:f64) -> Option<Work> needs { st
         let i = edge.1
         let p = rakt.motion.plus(t.draft[edge.0].world,offset_axis(t.axes[edge.0],t.draft[i].local))
         if !bounded(p) { return .None }
-        let before = t.live[i].world
-        if p.x != before.x || p.y != before.y || p.z != before.z { t.draft[i].changed = next }
+        // A local move already stamped this row. Only stationary rows
+        // need to fetch the old world position to detect inherited motion.
+        if t.draft[i].changed != next && differs(t.live[i].world,p) { t.draft[i].changed = next }
         t.draft[i].world = p
     }
     std.mem.swap(mut t.live,mut t.draft)

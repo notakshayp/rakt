@@ -1,0 +1,128 @@
+namespace rakt.render
+
+priv fn strength(a:Adjustment,mix:u64) -> u32 { ((a.strength*mix+128)/256).to_u32() }
+
+/// Work in the same integer domain as the linear BGRA8 graph. Use exact
+/// weights so the result is independent of compiler contraction or rounding.
+priv fn channel(x:u32,shift:u32) -> u32 { (x>>shift)&255 }
+
+priv fn filter_pixel(s:Scene,a:Adjustment,weight:u32,src:[u32],i:u64,w:u64,h:u64) -> u32 {
+    let p = src[i]
+    if weight==0 { return p&0xffffff }
+    let x = i%w
+    let y = i/w
+    let r = if a.effect==.Bloom { 3*(h/180) } else { 1 }
+    let left = src[i-std.num.min(x,r)]
+    let right = src[i+std.num.min(w-1-x,r)]
+    let above = src[i-std.num.min(y,r)*w]
+    let below = src[i+std.num.min(h-1-y,r)*w]
+    let out = 0u32
+    for shift in [0u32,8,16] {
+        let origin = channel(p,shift)
+        let next = if a.effect==.Curve { channel(s.curve[origin.to_u64()],shift) } else {
+            let sum = channel(left,shift)+channel(right,shift)+channel(above,shift)+channel(below,shift)
+            if a.effect==.Bloom {
+                let light = (sum+2)/4
+                std.num.min(255u32,origin+std.num.max(light,144u32)-144)
+            } else {
+                let soft = (sum+2)/4
+                std.num.min(255u32,2*origin-std.num.min(2*origin,soft))
+            }
+        }
+        out |= ((origin*(256-weight)+next*weight+128)>>8)<<shift
+    }
+    out
+}
+
+priv fn apply(s:Scene,a:Adjustment,mix:u64,src:[u32],mut dst:[u32]) {
+    let w = s.graph.resources[0].width
+    let h = s.graph.resources[0].height
+    let weight = strength(a,mix)
+    for i in 0..w*h { dst[i] = filter_pixel(s,a,weight,src,i,w,h) }
+}
+
+/// Independent CPU reference for exactly the layers given to the host.
+pub fn reference(p:Plan) -> Result<rakt.graph.Frame,str> needs { std.sys.Clock } {
+    rakt.graph.capture_cpu(p.scene.graph,p.scene.layers.view_of(),p.scene.camera,p.layout.groups==1)
+}
+
+pub fn adjust(p:Plan,mix:u64,mut pixels:[u32],mut scratch:[u32]) -> bool {
+    let count = p.layout.image_bytes/4
+    if mix>256 || pixels.len()!=count || scratch.len()!=count { return false }
+    let n = p.scene.passes.len()
+    for i in 0..n {
+        if i%2==0 { apply(p.scene,p.scene.passes[i],mix,pixels,mut scratch) }
+        else { apply(p.scene,p.scene.passes[i],mix,scratch,mut pixels) }
+    }
+    if n%2==1 { for i in 0..count { pixels[i] = scratch[i] } }
+    true
+}
+
+/// Call only after the device has finished. Convert the device rows to
+/// bottom first and run the same effects here when compute was unavailable.
+pub fn finish(mut p:Plan,raw:[u8],mut pixels:[u32],mut scratch:[u32]) -> bool {
+    let l = p.layout
+    if !p.recording || raw.len()!=l.image_bytes || pixels.len()!=l.width*l.height ||
+        l.dispatches==0 && scratch.len()!=pixels.len() { abandon(mut p); return false }
+    for y in 0..l.height {
+        let from = if p.profile.top_down { l.height-1-y } else { y }
+        for x in 0..l.width {
+            let rgb = std.bytes.load_u32_le(raw,4*(from*l.width+x))
+            if l.dispatches!=0 && rgb>>24!=255 { abandon(mut p); return false }
+            pixels[y*l.width+x] = rgb&0xffffff
+        }
+    }
+    if l.dispatches==0 && !adjust(p,p.mix,mut pixels,mut scratch) { abandon(mut p); return false }
+    p.valid = p.layout.retain
+    p.recording = false
+    true
+}
+
+pub fn kernel() -> rakt.shade.Kernel {
+    .{name:"graph_adjust",group:[16,16,1],lists:[
+        .{name:"prior_rgb",of:.Uint},.{name:"grade_rgb",of:.Uint},.{name:"after_rgb",of:.Uint,written:true}],
+        numbers:[.{name:"wide",of:.Uint},.{name:"tall",of:.Uint},.{name:"mode",of:.Uint},.{name:"amount",of:.Uint}],
+        body:"uint part(uint word, uint shift) { return (word>>shift)&255u; }
+void run(uint3 id) {
+    uint x = id.x;
+    uint y = id.y;
+    if (x>=wide || y>=tall) return;
+    uint i = y*wide+x;
+    uint pixel = prior_rgb[i];
+    uint a = 0u, b = 0u, c = 0u, d = 0u;
+    if (mode!=0u) {
+        uint r = mode==1u ? 3u*(tall/180u) : 1u;
+        a = prior_rgb[i-min(r,x)];
+        b = prior_rgb[i+min(r,wide-x-1u)];
+        c = prior_rgb[i-min(r,y)*wide];
+        d = prior_rgb[i+min(r,tall-y-1u)*wide];
+    }
+    uint rgb = 4278190080u;
+    for (uint shift=0u; shift<24u; shift+=8u) {
+        uint v = part(pixel,shift);
+        uint u;
+        if (mode==0u) {
+            u = part(grade_rgb[v],shift);
+        } else {
+            uint mean = (part(a,shift)+part(b,shift)+part(c,shift)+part(d,shift)+2u)/4u;
+            u = mode==1u ? min(255u,v+max(mean,144u)-144u) : min(255u,2u*v-min(2u*v,mean));
+        }
+        rgb |= ((v*(256u-amount)+u*amount+128u)/256u)<<shift;
+    }
+    after_rgb[i] = rgb;
+}
+"}
+}
+
+/// All stage sources are built as a unit. A failing language cannot leave
+/// an apparently successful single-platform export behind.
+pub fn sources() -> Result<Vec<(str,str)>,str> {
+    let files = rakt.graph.draw_sources()
+    for f in files { if f.1.is_empty() { return .Err("missing_draw_source") } }
+    let k = kernel()
+    for (t,name) in [(rakt.shade.Tongue.Glsl,"comp"),(.Hlsl,"comp.hlsl"),(.Metal,"comp.metal")] {
+        let text = rakt.shade.write(k,t)?
+        files.push((name.clone(),move text))
+    }
+    .Ok(move files)
+}

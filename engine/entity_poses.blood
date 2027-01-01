@@ -1,0 +1,84 @@
+namespace rakt.entities
+
+/// Replace the local pose, optionally moving the entity to another game
+/// cell. Cell assignments are explicit even when a parent moves.
+@derive(Copy,std.Json)
+pub struct PoseEdit { pub handle:Handle, pub local:Pose3, pub cell:Option<u64> = .None }
+
+/// Optional scratch for games that edit orientations or scales in play.
+/// One basis per row. Reuse between calls, including after a refused edit.
+pub struct PoseBuffer { axes:Vec<Basis> }
+pub fn pose_buffer(t:Table) -> PoseBuffer { .{axes:t.axes.clone()} }
+pub fn pose_bytes(b:PoseBuffer) -> u64 { b.axes.cap()*std.mem.size_of<Basis>() }
+pub fn pose_job() -> rakt.crew.Job { .{reads:[],writes:[0,1]} }
+
+priv fn new_shape(a:Shape,p:Pose3) -> bool {
+    let b = p.rotation
+    let q = a.rotation
+    q.x != b.x || q.y != b.y || q.z != b.z || q.w != b.w || differs(a.scale,p.scale)
+}
+
+/// Submit strictly increasing handles for one tick without integrating
+/// velocities. Reject the entire tick if any descendant would be invalid.
+/// Only axes and sites in scratch are written before every check passes.
+pub fn pose_rows(mut t:Table,changes:[PoseEdit],mut scratch:PoseBuffer) -> bool {
+    let n = row_count(t)
+    if scratch.axes.len() != n || changes.is_empty() || changes.len() > n || t.tick == std.u64.MAX { return false }
+    let next = t.tick+1
+    let k = 0u64
+    let regroup = false
+    for i in 0..n {
+        t.draft[i] = t.live[i]
+        scratch.axes[i] = t.axes[i]
+        if k == changes.len() || changes[k].handle.id > t.keys[i].handle.id { continue }
+        let e = changes[k]
+        if e.handle != t.keys[i].handle { return false }
+        k += 1
+        let cell = e.cell ?? t.keys[i].cell
+        if rakt.cells.decode(cell) is .None { return false }
+        let a = shape(e.local) ?? return false
+        if !axis_ok(a.x) || !axis_ok(a.y) || !axis_ok(a.z) { return false }
+        if cell == t.keys[i].cell && !new_shape(t.shapes[i],e.local) && !differs(t.live[i].local,e.local.at) { continue }
+        if cell != t.keys[i].cell { regroup = true }
+        // A changed child's local basis becomes a world basis in the walk below.
+        scratch.axes[i] = a
+        t.draft[i] = .{local:e.local.at,world:e.local.at,changed:next}
+    }
+    if k != changes.len() { return false }
+    for edge in t.edges {
+        let parent = edge.0
+        let i = edge.1
+        let own = t.draft[i].changed == next
+        if !own && t.draft[parent].changed != next { continue }
+        let a = scratch.axes[parent]
+        let b = if own { scratch.axes[i] } else {
+            shape(.{at:t.live[i].local,rotation:t.shapes[i].rotation,scale:t.shapes[i].scale}) ?? return false
+        }
+        let c = Basis {x:offset_axis(a,b.x),y:offset_axis(a,b.y),z:offset_axis(a,b.z)}
+        let p = rakt.motion.plus(t.draft[parent].world,offset_axis(a,t.draft[i].local))
+        if !axis_ok(c.x) || !axis_ok(c.y) || !axis_ok(c.z) || !bounded(p) { return false }
+        let old = t.axes[i]
+        if differs(t.live[i].world,p) || differs(old.x,c.x) || differs(old.y,c.y) || differs(old.z,c.z) {
+            t.draft[i].changed = next
+        }
+        t.draft[i].world = p
+        scratch.axes[i] = c
+    }
+    k = 0
+    for i in 0..n {
+        if k == changes.len() { break }
+        if changes[k].handle.id != t.keys[i].handle.id { continue }
+        let e = changes[k]
+        t.shapes[i] = .{rotation:e.local.rotation,scale:e.local.scale}
+        if e.cell is .Some(cell) { t.keys[i].cell = cell }
+        k += 1
+    }
+    if regroup {
+        for i in 0..n { t.by_cell[i] = (t.keys[i].cell,i) }
+        t.by_cell.sort()
+    }
+    std.mem.swap(mut t.axes,mut scratch.axes)
+    std.mem.swap(mut t.live,mut t.draft)
+    t.tick = next
+    true
+}

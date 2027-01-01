@@ -1,0 +1,84 @@
+namespace nodecheck
+
+@derive(std.Json)
+priv struct Upload {
+    id:u64, pairs:u64 = 64, points:u64 = 4096
+    before_bytes:u64 = 0, after_bytes:u64 = 0
+    before_allocations:u64 = 0, after_allocations:u64 = 0
+    before_p50_ns:u64 = 0, after_p50_ns:u64 = 0
+    before_p95_ns:u64 = 0, after_p95_ns:u64 = 0
+}
+
+/// Save both layouts so the source checks compile the same programs as
+/// the device checks, even on a host without the target API.
+priv fn batch_source(b:rakt.surface_graph.Batch,id:u64) -> bool needs { std.sys.Fs } {
+    let k = rakt.surface_graph.batch_kernel(b)
+    for q in [(rakt.shade.Tongue.Metal,"metal"),(.Glsl,"comp"),(.Hlsl,"hlsl")] {
+        let .Ok(s) = rakt.shade.write(k,q.0) else { return false }
+        std.sys.Fs.write_atomic("$ROOT/edit-$id.${q.1}",std.bytes.of_str(s)) ?? return false
+    }
+    true
+}
+
+/// Compare the existing arbitrary per-point clock with a mesh that shares
+/// one clock. Both receive identical inputs. Keep verification outside time.
+priv fn uploads(a:rakt.surface_graph.Atlas,id:u64) -> Option<Upload> needs { std.sys.Fs,std.sys.Clock } {
+    let text = recipe(id) ?? return .None
+    let .Ok(m) = rakt.surface_graph.open(text,0) else { return .None }
+    let uv = probes()
+    let b = rakt.surface_graph.batch(m,a,uv.view_of(),4096) ?? return .None
+    if !batch_source(b,id) { return .None }
+    let q = rakt.surface_graph.instance(m)
+    let points = Vec.filled<rakt.spatial.Point>(4096,vec(0.0,0.0,0.0))
+    let row = Upload {id:id}
+    let before = Vec.with_capacity<u64>(64)
+    let after = Vec.with_capacity<u64>(64)
+    for i in 0u64..64 {
+        let time = i.to_f64()/32.0
+        let edit = i.to_f64()/63.0
+        for j in 0u64..4096 { points[j] = vec(uv[j][0],uv[j][1],time) }
+        for phase in 0u64..2 {
+            let allocs = std.perf.heap_allocs()
+            let start = std.sys.Clock.now()
+            if !rakt.surface_graph.set_value(m,mut q,1,edit) { return .None }
+            if phase==i%2 {
+                let work = rakt.surface_graph.dispatch(m,q,a,points.view_of()) ?? return .None
+                let took = std.sys.Clock.now()-start
+                row.before_allocations += std.perf.heap_allocs()-allocs
+                before.push(took)
+                row.before_bytes += work.numbers.len()+work.coordinates.len()*4
+                if work.coordinates.len()!=16384 || work.numbers.len()!=12 ||
+                    std.bytes.load_u32_le(work.numbers.view_of(),8)!=std.f32.to_bits(edit.to_f32()) { return .None }
+                for j in 0u64..4096 {
+                    if work.coordinates[4*j]!=uv[j][0].to_f32() || work.coordinates[4*j+1]!=uv[j][1].to_f32() ||
+                        work.coordinates[4*j+2]!=time.to_f32() || work.coordinates[4*j+3]!=0.0 { return .None }
+                }
+            } else {
+                if !rakt.surface_graph.update(mut b,m,q,time) { return .None }
+                let took = std.sys.Clock.now()-start
+                row.after_allocations += std.perf.heap_allocs()-allocs
+                after.push(took)
+                let block = rakt.surface_graph.constants(b)
+                row.after_bytes += block.len()
+                if block.len()!=16 || std.bytes.load_u32_le(block,0)!=4096 || std.bytes.load_u32_le(block,4)!=SIDE.to_u32() ||
+                    std.bytes.load_u32_le(block,8)!=std.f32.to_bits(time.to_f32()) ||
+                    std.bytes.load_u32_le(block,12)!=std.f32.to_bits(edit.to_f32()) { return .None }
+            }
+        }
+    }
+    if row.after_allocations!=0 || rakt.surface_graph.stats(m).builds!=1 { return .None }
+    before.sort()
+    after.sort()
+    row.before_p50_ns = before[31]
+    row.before_p95_ns = before[60]
+    row.after_p50_ns = after[31]
+    row.after_p95_ns = after[60]
+    .Some(move row)
+}
+
+priv fn upload_check(a:rakt.surface_graph.Atlas) -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    let rows:Vec<Upload> = []
+    for id in 0u64..4 { rows.push(uploads(a,id) ?? return 1) }
+    std.sys.Stdio.write_out("{\"ok\":true,\"rows\":${std.json.encode(rows)}}\n") ?? return 2
+    0
+}

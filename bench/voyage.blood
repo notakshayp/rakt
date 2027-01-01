@@ -18,29 +18,64 @@ test "a live read at tick 200 needs a preceding retry and no corrupt uploads" {
     assert !voyage_damage(true,"\"Retrying\"",201,false)
 }
 
-/// Budgets must hold in every tick, all bytes must be right, and the made-up
-/// disk must repeat exactly. Times are reported only.
-priv fn voyage_valid(d:std.json.Value) -> bool {
+/// Preserve the exact rejected worker row and its checkpoint in the report,
+/// including when the example itself exits with status 1.
+priv fn voyage_problem(d:std.json.Value) -> str {
     let runs = obj(d,"runs")
     let names:Vec<str> = ["model","workers","blocking"]
-    if !yes(d,"ok") || !yes(d,"repeat") || num(d,"content_bytes") < 20000000 || runs.len() != 3 { return false }
+    if runs.len() != 3 { return "expected three runs, stage ${rakt.host.string(d,"reason")}" }
+    if !yes(d,"repeat") { return "model replay" }
+    if num(d,"content_bytes") < 20000000 { return "content size" }
     for i in 0u64..3 {
-        let r = runs.at(i) ?? return false
+        let name = names[i]
+        let r = runs.at(i) ?? return "missing $name"
         let s = obj(r,"stats")
-        if rakt.host.string(r,"name") != names[i] || !yes(r,"ok") || rakt.host.number(r,"wrong") != 0 ||
-           !voyage_damage(i == 1,rakt.host.string(r,"bad_reason"),num(r,"bad_retry_tick"),obj(r,"bad_delivered").as_bool() ?? return false) ||
-           num(s,"cpu_peak") > 1500000 || num(s,"gpu_peak") > 1000000 || num(s,"gpu_peak") < 500000 || num(s,"evicted") == 0 || num(s,"failed") == 0 ||
-           num(s,"retried") == 0 || num(s,"reads_peak") > 4 || num(s,"upload_peak") > 262144 || num(s,"read_bytes") == 0 { return false }
+        if rakt.host.string(r,"name") != name { return "expected $name" }
+        if rakt.host.number(r,"wrong") != 0 { return "$name payload" }
+        let why = rakt.host.string(r,"bad_reason")
+        let tick = num(r,"bad_retry_tick")
+        let delivered = obj(r,"bad_delivered").as_bool() ?? return "$name missing damage flag"
+        if !voyage_damage(i == 1,why,tick,delivered) {
+            return "$name damage checkpoint $why, retry tick $tick, delivered $delivered"
+        }
+        if !yes(r,"ok") { return "$name internal check" }
+        if num(s,"cpu_peak") > 1500000 { return "$name CPU peak" }
+        if num(s,"gpu_peak") > 1000000 || num(s,"gpu_peak") < 500000 { return "$name GPU peak" }
+        for key in ["evicted","failed","retried","read_bytes"] {
+            if num(s,key) == 0 { return "$name missing $key" }
+        }
+        if rakt.host.number(s,"reads_peak") > 4 || rakt.host.number(s,"upload_peak") > 262144 { return "$name transfer limit" }
     }
-    let model = runs.at(0) ?? return false
-    num(obj(model,"stats"),"read_bytes") < 25000000 && num(obj(model,"stats"),"cancelled") > 0 && num(model,"longest_blank") < 90 && num(runs.at(1) ?? return false,"p50_ns") > 0
+    let model = runs.at(0) ?? return "missing model"
+    if num(obj(model,"stats"),"read_bytes") >= 25000000 || num(obj(model,"stats"),"cancelled") == 0 ||
+       rakt.host.number(model,"longest_blank") >= 90 { return "model budget" }
+    if num(runs.at(1) ?? return "missing workers","p50_ns") == 0 { return "worker clock" }
+    if !yes(d,"ok") { return "example refused result" }
+    ""
 }
 
+priv fn voyage_valid(d:std.json.Value) -> bool { voyage_problem(d).is_empty() }
+
 priv fn voyage_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio } {
-    let data = parse(output(consumer,"blood",["run","voyagecheck.main","--release"]) ?? "")
+    let cmd = benchmark_command(consumer,"blood",["run","voyagecheck.main","--release"])
+    let .Ok((raw,errors,status)) = run_accepted(cmd,0,.Some(1)) else {
+        report(mut r,"Disk streaming","fail","Voyage command failed","null")
+        return
+    }
+    let data = parse(raw.trim())
+    let problem = voyage_problem(data)
+    if status != .Code(0) || !problem.is_empty() {
+        std.sys.Stdio.eprintln("$errors\n$raw")
+        report(mut r,"Disk streaming","fail",if problem.is_empty() { "Voyage exited with status 1" } else { problem },data.encode())
+        return
+    }
     let a = obj(data,"runs").at(1) ?? .Null
     let b = obj(data,"runs").at(2) ?? .Null
-    metric(mut r,"Disk streaming",voyage_valid(data),"${num(data,"content_bytes")} B of content · peaks ${num(obj(a,"stats"),"cpu_peak")} B CPU and ${num(obj(a,"stats"),"gpu_peak")} B GPU · worst game tick ${num(a,"worst_ns")} ns with workers, ${num(b,"worst_ns")} ns without",data)
+    metric(mut r,"Disk streaming",true,"${num(data,"content_bytes")} B of content · peaks ${num(obj(a,"stats"),"cpu_peak")} B CPU and ${num(obj(a,"stats"),"gpu_peak")} B GPU · worst game tick ${num(a,"worst_ns")} ns with workers, ${num(b,"worst_ns")} ns without",data)
+}
+
+test "a failed streaming run reports its stage" {
+    assert voyage_problem(parse(r#"{"ok":false,"reason":"workers"}"#)).contains("workers")
 }
 
 test "streaming claims reject missing runs" {

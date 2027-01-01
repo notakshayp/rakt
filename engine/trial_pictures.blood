@@ -1,0 +1,172 @@
+namespace rakt.trials
+
+/// An image belongs to a submitted frame. It is evidence of presentation
+/// only together with a display stamp. The pixel digest is over tightly
+/// packed BGRA8 scanlines from top to bottom, including alpha.
+@derive(std.Json)
+pub struct Picture {
+    pub frame:u64
+    pub tick:u64
+    pub pixels:str
+    pub read_ns:u64
+}
+
+@derive(Copy,std.Json)
+pub struct SamplePair {
+    pub first:u64
+    pub last:u64
+    pub tick:u64
+    pub phase:u64
+    pub held:bool
+    pub interval_us:Option<u64>
+}
+
+@derive(Copy,std.Json)
+pub struct ImageCheck {
+    pub attempts:u64
+    pub compared:u64 = 0
+    pub changed:u64 = 0
+    pub held:u64 = 0
+    pub skipped:u64 = 0
+    pub cuts:u64 = 0
+    pub first_change:Option<SamplePair> = .None
+    pub hitch:Option<SamplePair> = .None
+    pub read_total_ns:u64 = 0
+    pub read_max_ns:u64 = 0
+    pub complete:bool = false
+    pub matched:bool = false
+}
+
+priv fn pixel_code(s:str) -> bool {
+    if s.len() != 64 { return false }
+    for c in s.chars() {
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+/// Compare a repeating, deterministic route to one independently rendered
+/// lap. Use tick for control lookup and frame for a replay window. Never
+/// bridge a skipped drawable or a cut when looking for a held picture.
+/// Missing display evidence remains incomplete even when all bytes agree.
+pub fn compare_pictures(control:[str],pictures:[Picture],display:[rakt.timing.DisplaySample]) -> Option<ImageCheck> {
+    let n = pictures.len()
+    if control.is_empty() || control.len() > 65536 || n < 2 || n > 65536 || n != display.len() { return .None }
+    for code in control { if !pixel_code(code) { return .None } }
+    let r = ImageCheck {attempts:n}
+    let worst = 0u64
+    for i in 0..n {
+        let d = display[i]
+        let p = pictures[i]
+        if d.frame != i+1 || p.frame != d.frame || p.tick != d.tick || !pixel_code(p.pixels) ||
+           p.read_ns == 0 || p.read_ns > std.u64.MAX-r.read_total_ns { return .None }
+        r.read_total_ns += p.read_ns
+        r.read_max_ns = std.num.max(r.read_max_ns,p.read_ns)
+        if d.cut { r.cuts += 1 }
+        if i > 0 && d.tick < display[i-1].tick && !d.cut { return .None }
+        let connected = i != 0 && !d.cut && !d.skipped && !display[i-1].skipped
+        if connected != (d.interval_us is .Some(_)) || d.interval_us == .Some(0) { return .None }
+        if d.skipped {
+            if d.input_delay_us is .Some(_) { return .None }
+            r.skipped += 1
+            continue
+        }
+        let phase = d.tick%control.len()
+        let changed = p.pixels != control[phase]
+        let held = connected && changed && p.pixels == pictures[i-1].pixels &&
+            control[phase] != control[pictures[i-1].tick%control.len()]
+        let pair = SamplePair {first:if connected { i } else { i+1 },last:i+1,tick:d.tick,phase:phase,
+            held:held,interval_us:d.interval_us}
+        if d.interval_us is .Some(dt) && dt > worst {
+            r.hitch = .Some(pair)
+            worst = dt
+        }
+        r.compared += 1
+        if changed {
+            if r.first_change is .None { r.first_change = .Some(pair) }
+            r.changed += 1
+            if held { r.held += 1 }
+        }
+    }
+    r.complete = r.compared == n
+    r.matched = r.complete && r.changed == 0
+    .Some(r)
+}
+
+test "picture sequence keeps changed frames and missed deadlines separate" {
+    let a = std.enc.hex_32(std.hash.blake3("a"))
+    let b = std.enc.hex_32(std.hash.blake3("b"))
+    let control = [a.clone(),b.clone(),b.clone()]
+    let rows:Vec<Picture> = []
+    let times:Vec<rakt.timing.DisplaySample> = []
+    for i in 0u64..7 {
+        rows.push(.{frame:i+1,tick:i,pixels:control[i%3].clone(),read_ns:8})
+        times.push(.{frame:i+1,tick:i,cut:i==0,skipped:false,input_delay_us:.Some(1000),
+            interval_us:if i == 0 { .None } else if i == 5 { .Some(64000) } else { .Some(16000) }})
+    }
+    let clean = compare_pictures(control,rows.view_of(),times.view_of()) ?? { assert false; return }
+    assert clean.matched && clean.held == 0 && clean.changed == 0 && clean.compared == 7 && clean.cuts == 1
+    assert clean.hitch is .Some(h) && h.last == 6 && h.first == 5 && h.tick == 5 && h.phase == 2
+    assert clean.read_total_ns == 56 && clean.read_max_ns == 8
+    rows[3].pixels = b.clone()
+    let held = compare_pictures(control,rows.view_of(),times.view_of()) ?? { assert false; return }
+    assert held.complete && !held.matched && held.held == 1 && held.changed == 1
+    assert held.first_change is .Some(f) && f.first == 3 && f.last == 4 && f.held && f.phase == 0
+    times[3].cut = true
+    assert compare_pictures(control,rows.view_of(),times.view_of()) is .None
+    times[3].interval_us = .None
+    let cut = compare_pictures(control,rows.view_of(),times.view_of()) ?? { assert false; return }
+    assert cut.held == 0 && cut.changed == 1 && cut.first_change is .Some(g) && g.first == 4
+    times[3].skipped = true
+    times[3].input_delay_us = .None
+    times[4].interval_us = .None
+    let gap = compare_pictures(control,rows.view_of(),times.view_of()) ?? { assert false; return }
+    assert !gap.complete && !gap.matched && gap.held == 0 && gap.changed == 0 && gap.skipped == 1
+    times[5].tick = 3
+    assert compare_pictures(control,rows.view_of(),times.view_of()) is .None
+    times[5].tick = 5
+    rows[0].read_ns = std.u64.MAX
+    assert compare_pictures(control,rows.view_of(),times.view_of()) is .None
+    rows[0].read_ns = 0
+    assert compare_pictures(control,rows.view_of(),times.view_of()) is .None
+    rows[0].read_ns = 5
+    rows[1].pixels = "not a digest"
+    assert compare_pictures(control,rows.view_of(),times.view_of()) is .None
+    assert compare_pictures([],rows.view_of(),times.view_of()) is .None
+    assert compare_pictures(control,rows.view_of(),times.view_of()[1..]) is .None
+}
+
+/// Each replay retains the control, what was submitted and the display
+/// receipt for one or two adjacent attempts. No frame index is implicit.
+@derive(std.Json)
+pub struct PictureSample {
+    pub expected:str
+    pub actual:Picture
+    pub display:rakt.timing.DisplaySample
+}
+
+@derive(std.Json)
+pub struct PictureReport {
+    pub result:ImageCheck
+    pub change:Vec<PictureSample>
+    pub hitch:Vec<PictureSample>
+}
+
+priv fn samples_for(pair:Option<SamplePair>,control:[str],pictures:[Picture],display:[rakt.timing.DisplaySample])
+        -> Vec<PictureSample> {
+    let out:Vec<PictureSample> = []
+    if pair is .Some(w) {
+        for i in w.first-1..w.last {
+            let p = pictures[i]
+            out.push(.{expected:control[p.tick%control.len()].clone(),display:display[i],
+                actual:.{frame:p.frame,tick:p.tick,pixels:p.pixels.clone(),read_ns:p.read_ns}})
+        }
+    }
+    move out
+}
+
+pub fn picture_report(control:[str],pictures:[Picture],display:[rakt.timing.DisplaySample]) -> Option<PictureReport> {
+    let r = compare_pictures(control,pictures,display) ?? return .None
+    .Some(.{result:r,change:samples_for(r.first_change,control,pictures,display),
+        hitch:samples_for(r.hitch,control,pictures,display)})
+}

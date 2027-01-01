@@ -70,7 +70,7 @@ p95 in ms for the frames of the example, on a shared four-core Linux x86-64 virt
 
 Before is the same example at `9f18898`, on one core. Reflections gained nothing on one core. Where the rest of the one-core gain comes from:
 
-- Bounced light looks up the direction of a surface once instead of once for each probe, skips one box test in three and adds four rays at a time.
+- Bounced light looks up the direction of a surface once per sample, checks both children of each ray tree node in parallel and adds four rays at a time.
 - Contact shadows work out the rays of the view once and use fewer sines and cosines.
 - Upscaling converts each color once instead of nine times and reuses the weights of rows and columns.
 
@@ -86,11 +86,42 @@ BLOOD_THREADS=1 ./crew-check
 BLOOD_THREADS=4 ./crew-check
 ```
 
-The **Picture systems on every core** row compares both forms after every frame at 1, 2, 4 and 8 requested workers and requires zero allocations on one core:
+The **Picture systems on every core** row compares both forms after every frame at 1, 2, 4 and 8 requested workers. Run the same program from an exported SDK.
 
 ```sh
-blood build briskcheck.main --release -o brisk-check
-BLOOD_THREADS=4 ./brisk-check
+blood build briskcheck.main --release --lto full -o brisk-check
+for n in 1 2 4 8
+do
+    BLOOD_THREADS=$n ./brisk-check
+done
 ```
+
+The report gives the actual width. Compare `state` per system across the four runs. Each pair checks 40 probe frames and 28 frames each of fog, contact shadows, reflections and upscaling, including warmup. The 516,824,064 bytes cover stored probe values and surface samples, all fog boxes and ray sums, contact and reflection colours with depth and age, and displayed and retained upscaler values. A non-finite value or a single changed bit fails the comparison.
+
+Each row times 24 frames after warmup. `saved_p50_ns` and `saved_p95_ns` subtract shared time from serial time at the corresponding rank. A negative answer records a slowdown. The timed regions exclude preparing input scenes, comparing results and hashing. The contact and reflection passes reuse their lists on both schedules. The serial schedule uses deterministic tasks. The other three systems use their ordinary serial calls.
+
+`alone_allocations` and `shared_allocations` count heap allocations on the caller. `worker_allocations` counts changes to the thread-local counter around each piece of shared picture work. All three must be zero after warmup. They can overlap if a worker runs on the caller, so do not add them. They cover the Blood heap inside the passes, excluding native thread startup. The [hot paths comparison](hot-paths.md#catch-a-regression) also checks all four requested systems over 240 warmed frames at smaller sizes.
+
+### Reuse the contact buffers
+
+`rakt.nearby.openness_measured` takes the same shot, radius, cuts, steps and frame as `openness_shared`, followed by two mutable lists of doubles. The first stores one plane height per pixel, so every ray crossing the pixel can reuse the projection. The second holds the result. Keep both lists across frames. The extra list uses 112.5 KiB for 160 × 90 pixels. `smooth_measured`, `settle_measured` and `reflect_measured` accept the same arguments as their shared forms. Each returns the worker allocation count or `None` on refusal. [Prism](../examples/consumer/prism/brisk.blood) uses all four.
+
+The fog pass borrows the first part of the ray sum buffer to hold light just in front of each wall. It only reuses unfiltered light. Every box still reads its own history. Four SIMD lanes carry red, green, blue and density in the original corner order. Contact filters use the fourth lane for the weight or sample count. A pixel with no current surface direction discards its history when it has no neighbours to use.
+
+### Repeat the comparison with the original serial renderer
+
+Use Blood 0.0.19 and a clone with commit `9f18898` available. The [serial driver](../examples/consumer/prism/picture_reference.blood) uses only the original public calls. Export the original fixture and engine together, then copy in that one driver from the revision being reviewed.
+
+```sh
+stage=$(mktemp -d)
+git archive 9f18898 examples/consumer | tar -xf - -C "$stage"
+sdk="$stage/examples/consumer"
+git archive 9f18898 LICENSE engine platform/cocoa.blood platform/window.blood platform/device.blood platform/scene.blood platform/scene.metal | tar -xf - -C "$sdk/kit"
+cp examples/consumer/prism/picture_reference.blood "$sdk/prism/"
+(cd "$sdk" && blood build prism.picture_reference --release --lto full -o serial)
+BLOOD_THREADS=1 "$sdk/serial"
+```
+
+Run that executable and `BLOOD_THREADS=4 ./brisk-check` from the new SDK on one otherwise idle host. Alternate which goes first. Divide the median original p95 by the median four-worker p95 for each system. The target is at least 4× per system. These timing comparisons span the changes since `9f18898`. The bit comparisons use the current serial and shared algorithms. Reflections are an extra control.
 
 Contact solving inside one physics world still runs on one worker. Metal command encoding is not split yet, and nothing here has been timed on Apple hardware.

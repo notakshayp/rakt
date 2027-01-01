@@ -10,6 +10,128 @@ pub fn open_scene(mut g:Renderer,source:str) -> str needs { Cocoa } {
     error
 }
 
+priv struct LiveLights {
+    enabled:bool = false
+    table:u64 = 0
+    texture:u64 = 0
+    hashes:Vec<str> = []
+    view:Option<rakt.spatial.Projection> = .None
+    sky:Option<rakt.atmosphere.SceneSky> = .None
+    report:LightingUpload = .{}
+}
+
+@derive(Copy,std.Json)
+pub struct LightingUpload {
+    pub table_bytes:u64 = 0
+    pub texture_bytes:u64 = 0
+    pub copied_bytes:u64 = 0
+    pub written_tiles:u64 = 0
+    pub replaced_texture:bool = false
+}
+
+/// Compile once, before gameplay. The normal scene entry keeps using its
+/// original shader and may be used when this specialization is unavailable.
+pub fn open_lit_scene(mut g:Renderer,source:str) -> str needs { Cocoa } {
+    let shader = rakt.kernels.lit_scene_shader(source) ?? return "scene_light_shader"
+    let error = open_scene(mut g,shader)
+    if error.is_empty() { g.lighting.enabled = true }
+    error
+}
+
+priv fn same_axis(a:rakt.spatial.Point,b:rakt.spatial.Point) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+priv fn lights_match(a:rakt.spatial.Projection,b:rakt.spatial.Projection) -> bool {
+    a.width == b.width && a.height == b.height && a.shift_x == b.shift_x && a.shift_y == b.shift_y &&
+        a.far_m == b.far_m && a.camera.focal_px == b.camera.focal_px && a.camera.near_m == b.camera.near_m &&
+        same_axis(a.camera.eye,b.camera.eye) && same_axis(a.forward,b.forward) && same_axis(a.side,b.side) && same_axis(a.up,b.up)
+}
+
+/// Upload only changed, ready local tiles. If a command still references
+/// the texture, a change gets a fresh texture and all ready tiles. Never
+/// modify the depth seen by an outstanding submission.
+pub fn use_scene_lights(mut g:Renderer,lights:rakt.lamps.SceneLights) -> Result<LightingUpload,str> needs { Cocoa } {
+    use_scene_lights_from(mut g,lights,rakt.spatial.v(0.0,0.0,0.0))
+}
+
+/// Use meshes stored relative to a common origin. Supply the same local
+/// lens, light projection and water height to the subsequent scene pass.
+pub fn use_scene_lights_from(mut g:Renderer,lights:rakt.lamps.SceneLights,origin:rakt.spatial.Point)
+        -> Result<LightingUpload,str> needs { Cocoa } {
+    if !g.scene_mode || !g.lighting.enabled || g.device == 0 { return .Err("light_pipeline") }
+    let (_,sky,stats) = rakt.lamps.scene_info(lights) ?? return .Err("light_frame")
+    let view = rakt.lamps.scene_lens_from(lights,origin) ?? return .Err("light_origin")
+    let data = rakt.lamps.scene_bytes(lights)
+    if data.len() != stats.packet_bytes || data.len() < 160 { return .Err("light_table") }
+    let count = rakt.lamps.shadow_tiles()
+    let side = rakt.lamps.lamp_side()
+    let changes = false
+    let current = g.lighting.hashes.len() == count && g.lighting.texture != 0
+    for i in 0..count {
+        if rakt.lamps.scene_tile(lights,i) is .Some((x,y,w,code)) {
+            if code.is_empty() || x+w > side || y+w > side || rakt.lamps.tile_bytes(lights,i).len() != w*w*4 {
+                return .Err("light_tile")
+            }
+            if !current || g.lighting.hashes[i] != code { changes = true }
+        }
+    }
+    let table = Cocoa.upload(g.device,Cocoa.sel(c"newBufferWithBytes:length:options:"),data,0)
+    if table == 0 { return .Err("light_buffer") }
+    let updated = LightingUpload {table_bytes:data.len(),copied_bytes:data.len()}
+    if changes && (!current || pending_indexed(g) != 0) {
+        let fresh = texture(g.device,55,side,side,true)
+        if fresh == 0 { drop_object(table); return .Err("local_shadow_texture") }
+        drop_object(g.lighting.texture)
+        g.lighting.texture = fresh
+        g.lighting.hashes.clear()
+        for _ in 0..count { g.lighting.hashes.push("") }
+        updated.replaced_texture = true
+    }
+    if changes {
+        let put_row = Cocoa.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+        for i in 0..count {
+            let (x,y,w,code) = rakt.lamps.scene_tile(lights,i) ?? continue
+            if g.lighting.hashes[i] == code { continue }
+            let bytes = rakt.lamps.tile_bytes(lights,i)
+            for j in 0..w {
+                let area = MetalRegion {x:x,y:y+j,z:0,w:w,h:1,d:1}
+                Cocoa.write_row(g.lighting.texture,put_row,mut area,0,bytes[j*w*4..(j+1)*w*4])
+            }
+            updated.copied_bytes += bytes.len()
+            updated.written_tiles += 1
+            g.lighting.hashes[i] = move code
+        }
+    }
+    if g.lighting.texture != 0 { updated.texture_bytes = side*side*4 }
+    drop_object(g.lighting.table)
+    g.lighting.table = table
+    g.lighting.view = .Some(view)
+    g.lighting.sky = .Some(sky)
+    g.lighting.report = updated
+    .Ok(updated)
+}
+
+pub fn clear_scene_lights(mut g:Renderer) needs { Cocoa } {
+    drop_object(g.lighting.table)
+    drop_object(g.lighting.texture)
+    g.lighting = .{enabled:g.lighting.enabled}
+}
+
+test "live scene lighting binds the exact lens that produced the clusters" {
+    let a = rakt.spatial.projection(.{eye:rakt.spatial.v(0.0,2.0,1.0)},320,180)
+    let b = a
+    assert lights_match(a,b)
+    b.shift_x = 0.01
+    assert !lights_match(a,b)
+    b = a
+    b.camera.eye.y += 0.1
+    assert !lights_match(a,b)
+    b = a
+    b.width += 1
+    assert !lights_match(a,b)
+}
+
 /// Optional live target. The renderer owns its window until shutdown.
 pub fn scene_window(mut g:Renderer,title:str) -> str needs { Cocoa } {
     if !g.scene_mode { return "scene_required" }
@@ -39,6 +161,7 @@ pub struct SceneReport {
     pub retired_bytes:u64
     pub geometry:rakt.spatial.ChunkStats
     pub materials:SceneMaterialStats
+    pub lighting:LightingUpload = .{}
 }
 
 pub struct SceneFrame {
@@ -103,6 +226,41 @@ priv fn scene_surfaces(mut g:Renderer,v:rakt.spatial.SceneViews) -> Result<u64,s
     .Ok(scene_bytes(a)+scene_bytes(b)+scene_bytes(c))
 }
 
+// Keep the part of each pass eye that does not fit in the float32 lens.
+// This also protects callers with existing world-space indexed vertices.
+priv fn eye_remainder(p:rakt.spatial.Point) -> rakt.spatial.Point {
+    rakt.spatial.v(p.x-p.x.to_f32().to_f64(),p.y-p.y.to_f32().to_f64(),p.z-p.z.to_f32().to_f64())
+}
+
+// Clustered lighting excludes the legacy point lamp. Reuse those two
+// float4 rows for the small lens residual and the main eye height. The
+// reflection can have a very different height from the lighting eye.
+priv fn light_offsets(mut bytes:std.bytes.Bytes,eye:rakt.spatial.Point,main_y:f64) {
+    vector(mut bytes,eye_remainder(eye),0.0)
+    let high = main_y.to_f32().to_f64()
+    vector(mut bytes,rakt.spatial.v(high,main_y-high,0.0),0.0)
+}
+
+test "both lit passes reconstruct the main receiver from the same two lens rows" {
+    let main = rakt.spatial.v(524288.015625,-524288.0078125,6.0)
+    let p = rakt.spatial.projection(.{eye:main},320,180)
+    let mirror = rakt.spatial.reflection_frustum(p,0.0)
+    assert mirror.valid
+    for eye in [main,mirror.lens.camera.eye] {
+        let data = std.bytes.Bytes.new()
+        light_offsets(mut data,eye,main.y)
+        assert data.len() == 32
+        let dx = std.f32.from_bits(std.bytes.load_u32_le(data.view_of(),0))
+        let dy = std.f32.from_bits(std.bytes.load_u32_le(data.view_of(),4))
+        let y = std.f32.from_bits(std.bytes.load_u32_le(data.view_of(),16))
+        let low = std.f32.from_bits(std.bytes.load_u32_le(data.view_of(),20))
+        assert (524288.0f32-eye.x.to_f32())-dx == -0.015625f32
+        assert (-524288.0f32-y)-low == 0.0078125f32
+        assert eye.y.to_f32().to_f64()+dy.to_f64() == eye.y
+        assert std.bytes.load_u32_le(data.view_of(),12) == 0
+    }
+}
+
 priv fn weather_record(mut bytes:std.bytes.Bytes,w:rakt.spatial.SceneWeather) {
     vector(mut bytes,rakt.spatial.v(w.haze_per_m,w.waves,w.rain),if w.contact { 1.0 } else { 0.0 })
     let zero = rakt.spatial.v(0.0,0.0,0.0)
@@ -128,7 +286,10 @@ test "scene weather appends three vectors without shifting old camera records" {
 }
 
 @derive(Copy)
-priv struct SceneParams { cutoff:u8, seconds:f64, views:rakt.spatial.SceneViews }
+priv struct SceneParams {
+    cutoff:u8, seconds:f64, views:rakt.spatial.SceneViews
+    clustered:Option<rakt.atmosphere.SceneSky> = .None
+}
 
 // The three records share one host scratch buffer. Metal has already
 // copied each record when scene_constants returns, even on a queued frame.
@@ -136,16 +297,19 @@ priv fn stage_scene(mut bytes:std.bytes.Bytes,params:SceneParams,pass:rakt.spati
     let views = params.views
     bytes.clear()
     append_chunk_record(mut bytes,pass,params.seconds,views.water_y)
-    vector(mut bytes,rakt.spatial.v(params.cutoff.to_f64()/255.0,role,0.0),0.0)
+    let lit = params.clustered is .Some(_)
+    vector(mut bytes,rakt.spatial.v(params.cutoff.to_f64()/255.0,role,if lit { 1.0 } else { 0.0 }),0.0)
     let zero = rakt.spatial.v(0.0,0.0,0.0)
-    if views.point is .Some(lamp) {
+    if lit {
+        light_offsets(mut bytes,pass.lens.camera.eye,views.camera.camera.eye.y)
+    } else if views.point is .Some(lamp) {
         vector(mut bytes,lamp.origin ?? return false,lamp.range_m)
         vector(mut bytes,lamp.radiance,0.0)
     } else {
         vector(mut bytes,zero,0.0)
         vector(mut bytes,zero,0.0)
     }
-    rakt.atmosphere.append_sky_record(mut bytes,views.sky)
+    rakt.atmosphere.append_sky_record(mut bytes,if lit { params.clustered } else { views.sky })
     weather_record(mut bytes,views.weather)
     bytes.len() == 256
 }
@@ -174,6 +338,28 @@ test "scene parameters reuse the complete host record and clear old lights and w
     assert std.perf.heap_allocs() == before
     assert std.f32.from_bits(std.bytes.load_u32_le(bytes.view_of(),100)) == 2.0
     for x in bytes.view_of()[112..] { assert x == 0 }
+}
+
+test "clustered passes stage the lighting sky and lens offsets alongside weather" {
+    let plan = rakt.spatial.ScenePlan {}
+    let p = plan.camera.lens
+    let views = rakt.spatial.SceneViews {camera:p,light:p,water_y:0.0}
+    views.camera.camera.eye.y = 524288.015625
+    views.weather.rain = 0.5
+    let day = rakt.atmosphere.freeze(.{seed:18,start_hour:12.0,initial:.{}},0.0) ?? { assert false; return }
+    let sky = rakt.atmosphere.scene_sky(day) ?? { assert false; return }
+    let params = SceneParams {views:views,seconds:1.0,cutoff:127,clustered:.Some(sky)}
+    let bytes = std.bytes.Bytes.with_capacity(256)
+    let mirror = plan.mirror
+    mirror.lens.camera.eye.x = 524288.015625
+    assert stage_scene(mut bytes,params,mirror,1.0)
+    let data = bytes.view_of()
+    assert data.len() == 256
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,104)) == 1.0
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,112)) == 0.015625
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,132)) == 0.015625
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,156)) == rakt.atmosphere.sky_exposure(sky).to_f32()
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,216)) == 0.5
 }
 
 // Each bank follows its target pair through track(). After admission the
@@ -231,6 +417,12 @@ priv fn draw_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,live:bool,fram
     if live && (g.layer == 0 || g.view == 0) { return .Err("no_layer") }
     if !std.f64.is_finite(t) { return .Err("invalid_time") }
     if g.opacity == 0 || g.atlas == 0 { return .Err("scene_materials") }
+    let lit = g.lighting.table != 0
+    if lit {
+        let lens = g.lighting.view ?? return .Err("light_frame")
+        if !lights_match(lens,v.camera) { return .Err("light_view") }
+        if v.sky is .Some(_) || v.point is .Some(_) { return .Err("light_override") }
+    }
     let issue = rakt.spatial.scene_plan_into(g.chunks,v,mut g.scene_plan)
     if !issue.is_empty() { return .Err(move issue) }
     let target_bytes = g.scene_plan.target_bytes
@@ -246,7 +438,7 @@ priv fn draw_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,live:bool,fram
     let old = scene_bytes(g.main)+scene_bytes(g.mirror)+scene_bytes(g.light)+scene_spare(g)
     let .Ok(added) = scene_surfaces(mut g,v) else { return .Err("scene_targets") }
     if spare == 0 && scene_spare(g) != 0 { drop_scene_spare(mut g) }
-    let params = SceneParams {views:v,seconds:t,cutoff:g.mask_cutoff}
+    let params = SceneParams {views:v,seconds:t,cutoff:g.mask_cutoff,clustered:g.lighting.sky}
     let light = scene_constants(g.device,g.scene_uniforms.light,mut g.scene_staging,params,g.scene_plan.shadow,0.0)
     if !install_uniform(mut g.updates,mut g.scene_uniforms.light,light) { return .Err("camera_buffer") }
     let mirror = scene_constants(g.device,g.scene_uniforms.mirror,mut g.scene_staging,params,g.scene_plan.mirror,1.0)
@@ -256,7 +448,7 @@ priv fn draw_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,live:bool,fram
     let cmd = Cocoa.send(g.queue,Cocoa.sel(c"commandBuffer"))
     if cmd == 0 { return .Err("command_buffer") }
     let a = std.sys.Clock.now()
-    if !encode_chunks(g,cmd,g.light,light,g.scene_plan.shadow) { return .Err("shadow_encoder") }
+    if !lit && !encode_chunks(g,cmd,g.light,light,g.scene_plan.shadow) { return .Err("shadow_encoder") }
     let b = std.sys.Clock.now()
     if !encode_chunks(g,cmd,g.mirror,mirror,g.scene_plan.mirror) { return .Err("mirror_encoder") }
     let c = std.sys.Clock.now()
@@ -304,12 +496,12 @@ priv fn draw_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,live:bool,fram
     if !live && png.len() == 0 { return .Err("scene_readback") }
     let report = SceneReport {
         backend:"metal",presented:live,queued:queued,frame:frame,pending:pending_indexed(g),
-        draws:[g.scene_plan.shadow.draws.len(),g.scene_plan.mirror.draws.len(),g.scene_plan.camera.draws.len(),1],
+        draws:[if lit { 0 } else { g.scene_plan.shadow.draws.len() },g.scene_plan.mirror.draws.len(),g.scene_plan.camera.draws.len(),1],
         encode_ns:[b-a,c-b,d-c,f-e],setup_ns:a-start,acquire_ns:if live { e-d } else { 0 },submit_ns:after-before,
         gpu_us:if !queued && g.profile && g.last_gpu_us > 0 { .Some(g.last_gpu_us) } else { .None },
         frame_bytes:target_bytes,target_bytes:target_bytes+spare,
         allocated_bytes:added,retired_bytes:old+added-target_bytes-spare,
-        geometry:resident_stats(g),materials:scene_material_stats(g)
+        geometry:resident_stats(g),materials:scene_material_stats(g),lighting:g.lighting.report
     }
     .Ok(.{report:move report,png:move png})
 }
@@ -800,4 +992,138 @@ pub fn close_clip(mut clip:SoundClip) needs { Cocoa } {
         drop_object(clip.handle)
         clip.handle = 0
     }
+}
+
+/// Extra immutable resources for mapped draws. Commands retain the old
+/// buffers across replacement, like ordinary chunk uploads.
+priv struct MapBindings {
+    requested:bool = false, program:u64 = 0
+    table:u64 = 0, pixels:u64 = 0, light:u64 = 0
+    stamp:str = "", illumination:str = ""
+    required:[rakt.surface.MapLayout;64] = [rakt.surface.MapLayout {};64]
+    budget:Option<rakt.surface.MapBudget> = .None
+    uniform_bytes:u64 = 0
+}
+
+priv fn drop_maps(b:MapBindings) needs { Cocoa } {
+    drop_object(b.table)
+    drop_object(b.pixels)
+    drop_object(b.light)
+}
+
+pub fn open_mapped_scene(mut g:Renderer,source:str) -> str needs { Cocoa } {
+    if g.device != 0 { return "already_initialized" }
+    let full = rakt.kernels.mapped_scene_shader(source) ?? return "mapped_source"
+    g.mapped.requested = true
+    let reason = open_scene(mut g,full)
+    g.mapped.requested = false
+    reason
+}
+
+@derive(Copy,std.Json)
+pub struct MapUpload {
+    pub resident:rakt.surface.MapBudget
+    pub uniform_bytes:u64
+    pub copied_bytes:u64
+    pub replaced_bytes:u64
+}
+
+/// Choose a complete resident prefix. Limit covers the new texture pool,
+/// descriptor table and lights. A failed change leaves all draws intact.
+/// Related materials share images. Changing only lights reuses both maps
+/// and descriptors. An identical request issues no uploads.
+pub fn stream_surfaces(mut g:Renderer,set:rakt.surface.SceneSurfaces,first:u64,
+        lights:rakt.surface.MapLights,limit:u64) -> Result<MapUpload,str> needs { Cocoa } {
+    if !g.scene_mode || g.mapped.program == 0 { return .Err("mapped_pipeline") }
+    let uniforms = rakt.surface.map_uniforms(lights,first) ?? return .Err("mapped_lights")
+    if uniforms.len() > limit { return .Err("mapped_budget") }
+    let info = rakt.surface.map_budget(set,first,limit-uniforms.len()) ?? return .Err("mapped_budget")
+    let stamp = rakt.surface.map_stamp(set)
+    let key = std.enc.hex_32(std.hash.blake3(uniforms.view_of()))
+    let same = g.mapped.stamp == stamp && g.mapped.table != 0
+    let dirty = !same || (if g.mapped.budget is .Some(b) { first != b.first } else { true })
+    let relight = g.mapped.illumination != key || g.mapped.light == 0
+    let r = MapUpload {resident:info,uniform_bytes:uniforms.len(),copied_bytes:0,replaced_bytes:0}
+    if !dirty && !relight { return .Ok(r) }
+    let required = g.mapped.required
+    if !same {
+        for slot in 0..info.slots {
+            required[slot] = rakt.surface.map_layout(set,slot) ?? return .Err("mapped_slot")
+        }
+        for pair in g.buffers {
+            if pair.axes != 0 && (pair.paint >= info.slots || !rakt.surface.maps_fit(required[pair.paint],pair.layout)) {
+                return .Err("mapped_in_use")
+            }
+        }
+    }
+    let op = Cocoa.sel(c"newBufferWithBytes:length:options:")
+    let table = if same { g.mapped.table } else { Cocoa.upload(g.device,op,rakt.surface.map_table(set),0) }
+    if table == 0 { return .Err("mapped_table") }
+    let pixels = if !dirty { g.mapped.pixels } else if info.texture_bytes == 0 { 0u64 }
+        else { Cocoa.upload(g.device,op,rakt.surface.map_pixels(set,first),0) }
+    if pixels == 0 && info.texture_bytes != 0 {
+        if !same { drop_object(table) }
+        return .Err("mapped_pixels")
+    }
+    let light = if relight { buffer(g.device,uniforms) } else { g.mapped.light }
+    if light == 0 {
+        if !same { drop_object(table) }
+        if dirty { drop_object(pixels) }
+        return .Err("mapped_light_buffer")
+    }
+    if !same {
+        g.mapped.required = required
+        drop_object(g.mapped.table)
+        r.copied_bytes += info.table_bytes
+        if g.mapped.budget is .Some(b) { r.replaced_bytes += b.table_bytes }
+    }
+    if dirty {
+        drop_object(g.mapped.pixels)
+        r.copied_bytes += info.texture_bytes
+        if g.mapped.budget is .Some(b) { r.replaced_bytes += b.texture_bytes }
+    }
+    if relight {
+        drop_object(g.mapped.light)
+        r.copied_bytes += uniforms.len()
+        r.replaced_bytes += g.mapped.uniform_bytes
+    }
+    g.mapped.table = table
+    g.mapped.pixels = pixels
+    g.mapped.light = light
+    g.mapped.uniform_bytes = uniforms.len()
+    g.mapped.budget = .Some(info)
+    g.mapped.stamp = move stamp
+    g.mapped.illumination = move key
+    .Ok(r)
+}
+
+pub fn upload_mapped_chunk(mut g:Renderer,mesh:rakt.surface.MappedMesh,replace:Option<rakt.spatial.ChunkHandle>)
+        -> Result<rakt.spatial.ChunkHandle,str> needs { Cocoa } {
+    let info = g.mapped.budget ?? return .Err("mapped_required")
+    let (slot,layout) = rakt.surface.mapped_slot(mesh)
+    if slot >= info.slots || !rakt.surface.maps_fit(g.mapped.required[slot],layout) { return .Err("mapped_slot") }
+    let data = rakt.surface.mapped_frames(mesh)
+    let axes = Cocoa.upload(g.device,Cocoa.sel(c"newBufferWithBytes:length:options:"),data,0)
+    if axes == 0 { return .Err("mapped_basis") }
+    let result = upload_chunk(mut g,rakt.surface.mapped_geometry(mesh),replace)
+    if result is .Ok(h) {
+        g.buffers[h.slot].axes = axes
+        g.buffers[h.slot].axis_bytes = data.len()
+        g.buffers[h.slot].paint = slot
+        g.buffers[h.slot].layout = layout
+    } else { drop_object(axes) }
+    result
+}
+
+pub fn mapped_vertex_bytes(g:Renderer) -> u64 {
+    let n = 0u64
+    for b in g.buffers { n += b.axis_bytes }
+    n
+}
+
+pub fn remove_surfaces(mut g:Renderer) -> bool needs { Cocoa } {
+    for b in g.buffers { if b.axes != 0 { return false } }
+    drop_maps(g.mapped)
+    g.mapped = .{program:g.mapped.program}
+    true
 }

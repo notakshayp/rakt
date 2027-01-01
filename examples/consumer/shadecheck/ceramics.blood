@@ -1,0 +1,148 @@
+namespace shadecheck
+
+@derive(std.Json)
+priv struct GlazeDevice {
+    features:u64, phase:u64, first:u64, pixels:u64, texture_bytes:u64, bound_bytes:u64
+    simulated_wait:str = "", wait_code:i32 = 0, reused:bool = false
+    changed:u64 = 0, over_one:u64 = 0, worst:u64 = 0, different_mip:u64 = 0
+    first_ns:u64 = 0, warm_ns:Vec<u64> = [], median_ns:u64 = 0, p95_ns:u64 = 0, image:str = ""
+}
+
+priv fn glaze_upload(mut d:vulkan.Device,mut p:vulkan.Pen,b:[u8])
+        -> Result<vulkan.Buffer,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap } {
+    let gpu = match vulkan.buffer(mut d,mut p,b.len()) { .Ok(v) => v, .Err(e) => { return .Err(move e) } }
+    for j in 0..b.len()/4 {
+        if !vulkan.put32(gpu,j,std.bytes.load_u32_le(b,4*j)) {
+            vulkan.drop_buffer(d,move gpu)
+            return .Err(.{call:"glaze_upload",code:-1})
+        }
+    }
+    .Ok(move gpu)
+}
+
+priv fn glaze_dispatch(mut d:vulkan.Device,mut p:vulkan.Pen,pipe:u64,points:vulkan.Buffer,
+        numbers:vulkan.Buffer,shot:prism.CeramicShot,mask:u64,phase:u64,first:u64)
+        -> Result<GlazeDevice,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Fs } {
+    let size = shot.rgb.len()
+    if size == 0 || size != shot.lod.len() { return .Err(.{call:"glaze_size",code:-1}) }
+    let table = match glaze_upload(mut d,mut p,rakt.surface.map_table(shot.set)) {
+        .Ok(b) => b, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_buffer(d,move table)
+    let pool = match glaze_upload(mut d,mut p,rakt.surface.map_pixels(shot.set,first)) {
+        .Ok(b) => b, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_buffer(d,move pool)
+    let light = match glaze_upload(mut d,mut p,shot.lights.view_of()) {
+        .Ok(b) => b, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_buffer(d,move light)
+    let result = match vulkan.buffer(mut d,mut p,size*16) {
+        .Ok(b) => b, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_buffer(d,move result)
+    let all = table.size+pool.size+light.size+points.size+result.size+numbers.size
+    let row = GlazeDevice {features:mask,phase:phase,first:first,pixels:size,texture_bytes:pool.size,bound_bytes:all}
+    let (across,down) = rakt.shade.spread(rakt.kernels.mapped_surface(),size) ?? return .Err(.{call:"glaze_grid",code:-1})
+    // Keep the two control submissions out of the eight timing samples.
+    // Both must overwrite an invalid red channel in the last receiver.
+    let control = mask == 15 && phase == 0 && first == 0
+    let count = if control { 10u64 } else { 8u64 }
+    let last = (size-1)*4
+    let red = 0u32
+    for j in 0..count {
+        if j == 8 {
+            red = vulkan.get32(result,last)
+            if red == 0x7fc00000 { return .Err(.{call:"glaze_nan",code:-1}) }
+        }
+        if j >= 8 && !vulkan.put32(result,last,0x7fc00000) { return .Err(.{call:"glaze_poison",code:-1}) }
+        if vulkan.begin(d,mut p) is .Err(e) { return .Err(move e) }
+        let w = vulkan.words()
+        for a in [table.address,pool.address,light.address,points.address,result.address,numbers.address] {
+            vulkan.add_address(mut w,a)
+        }
+        if !vulkan.run_rows(d,mut p,pipe,w,across,down) { return .Err(.{call:"glaze_dispatch",code:-1}) }
+        if j == 8 {
+            // Only timeout and idle failure are simulated. The shared
+            // guard must observe a real fence before we touch the buffer.
+            let .Err(e) = vulkan.finish_wait_control(mut d,mut p) else { return .Err(.{call:"glaze_control",code:-1}) }
+            if d.lost || e.code != 2 || e.call != "vkWaitForFences took too long (vkDeviceWaitIdle -1, fence completed)" {
+                return .Err(move e)
+            }
+            row.simulated_wait = e.call.clone()
+            row.wait_code = e.code
+        } else {
+            let ns = match vulkan.finish(mut d,mut p) { .Ok(t) => t, .Err(e) => { return .Err(move e) } }
+            if j == 0 { row.first_ns = ns } else if j < 8 { row.warm_ns.push(ns) }
+        }
+        if j >= 8 && vulkan.get32(result,last) != red { return .Err(.{call:"glaze_incomplete",code:-1}) }
+        if j == 9 { row.reused = true }
+    }
+    let times = row.warm_ns.clone()
+    times.sort()
+    row.median_ns = times[3]
+    row.p95_ns = times[6]
+    let canvas = rakt.spatial.scaled(.{eye:rakt.spatial.v(0.0,0.0,0.0)},2)
+    if size != canvas.objects.len() { return .Err(.{call:"glaze_count",code:-1}) }
+    for i in 0..size {
+        let worst = 0u64
+        let rgb = 0u32
+        for j in 0u64..3 {
+            let c = vulkan.getf(result,4*i+j)
+            if !(c >= 0.0 && c <= 1.0) { return .Err(.{call:"glaze_nan",code:-1}) }
+            let byte = std.f64.round(c*255.0)
+            let goal = ((shot.rgb[i]>>((2-j)*8).to_u32())&255).to_f64()
+            worst = std.num.max(worst,std.f64.abs(byte-goal).to_u64())
+            rgb = (rgb<<8)|byte.to_u32()
+        }
+        canvas.canvas.rgb[i] = rgb
+        if vulkan.getf(result,4*i+3) != shot.lod[i].to_f64() { row.different_mip += 1 }
+        if worst > 0 { row.changed += 1 }
+        if worst > 1 { row.over_one += 1 }
+        row.worst = std.num.max(worst,row.worst)
+    }
+    let png = rakt.spatial.png(canvas)
+    if png.is_empty() { return .Err(.{call:"glaze_image",code:-1}) }
+    std.sys.Fs.write_atomic("prism-results/shade/glaze-$mask-$first-$phase.png",png.view_of())
+        ?? return .Err(.{call:"glaze_save",code:-1})
+    row.image = std.enc.hex_32(std.hash.blake3(png.view_of()))
+    .Ok(move row)
+}
+
+priv fn ceramic_device(mut d:vulkan.Device,mut p:vulkan.Pen)
+        -> Result<Vec<GlazeDevice>,vulkan.Fault> needs { vulkan.Vk,vulkan.Heap,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Process } {
+    let stage = prism.ceramic_stage(2) ?? return .Err(.{call:"glaze_import",code:-1})
+    let data = prism.ceramic_receivers(stage)
+    let points = match glaze_upload(mut d,mut p,data.view_of()) { .Ok(v) => v, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_buffer(d,move points)
+    let k = rakt.kernels.mapped_surface()
+    let .Ok(src) = rakt.shade.write(k,.Glsl) else { return .Err(.{call:"glaze_shader",code:-1}) }
+    let words = vulkan.compile(src,"comp","prism-results/shade/glaze") ?? return .Err(.{call:"glslang",code:-1})
+    let m = match vulkan.shader(d,mut p,words.view_of()) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_shader(d,m)
+    let pipe = match vulkan.compute(d,mut p,m) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_pipeline(d,pipe)
+    let raw = rakt.shade.pack(k,[(data.len()/96).to_f64()]) ?? return .Err(.{call:"glaze_count",code:-1})
+    let numbers = match glaze_upload(mut d,mut p,raw.view_of()) { .Ok(v) => v, .Err(e) => { return .Err(move e) } }
+    defer vulkan.drop_buffer(d,move numbers)
+    let rows:Vec<GlazeDevice> = []
+    for (mask,phase,first) in [(0u64,0u64,0u64),(1,0,0),(2,0,0),(4,0,0),(8,0,0),
+                              (15,0,0),(15,20,0),(15,40,0),(15,0,4),(15,0,7)] {
+        let shot = prism.ceramic_test(mut stage,mask,phase,first) ?? return .Err(.{call:"glaze_reference",code:-1})
+        match glaze_dispatch(mut d,mut p,pipe,points,numbers,shot,mask,phase,first) {
+            .Ok(row) => { rows.push(move row) }
+            .Err(e) => { return .Err(move e) }
+        }
+    }
+    .Ok(move rows)
+}
+
+priv fn ceramic_check(mut p:vulkan.Pen) -> u8 needs { vulkan.Vk,vulkan.Heap,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Process } {
+    let d = match vulkan.open(mut p,"",true,[]) { .Ok(q) => q, .Err(e) => { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 } }
+    defer vulkan.shut(move d)
+    let result = ceramic_device(mut d,mut p)
+    if result is .Err(e) { std.sys.Stdio.eprintln("${e.call} ${e.code}"); return 1 }
+    let .Ok(rows) = result else { return 1 }
+    let ok = true
+    for r in rows {
+        if r.different_mip != 0 || r.over_one != 0 || r.first_ns == 0 || r.median_ns == 0 { ok = false }
+    }
+    std.sys.Stdio.write_out("{\"ok\":$ok,\"device\":${std.json.encode(d.name)},\"software\":${d.kind == 4},\"rows\":${std.json.encode(rows)}}\n") ?? return 3
+    if ok { 0 } else { 1 }
+}

@@ -1,0 +1,140 @@
+namespace rakt.lamps
+
+priv fn scene_sun() -> Option<rakt.atmosphere.State> {
+    rakt.atmosphere.freeze(.{seed:18,start_hour:12.0,initial:.{}},0.0)
+}
+
+priv fn packed_number(data:[u8],i:u64) -> u64 {
+    std.f32.from_bits(std.bytes.load_u32_le(data,i*4)).to_f64().to_u64()
+}
+
+test "live scene lighting never truncates crowded clusters or omits reflected receivers" {
+    let day = scene_sun() ?? { assert false; return }
+    let view = rakt.spatial.projection(.{eye:front().eye},320,180)
+    view.shift_x = 0.2
+    let lights = scene_lights()
+    let up = rakt.spatial.v(0.0,1.0,0.0)
+    let at = rakt.spatial.v(0.0,1.0,6.0)
+    let local:Vec<Lamp> = []
+    for i in 1u64..257 {
+        local.push(.{id:i,place:rakt.spatial.v(0.0,2.0,6.0),reach:2.0,power:rakt.spatial.v(0.01,0.0,0.002)})
+    }
+    let extra = rakt.lighting.Light {direction:rakt.spatial.v(0.0,-2.0,0.0),radiance:rakt.spatial.v(0.0,1.0,0.0)}
+    let .Ok(stats) = prepare_scene(mut lights,view,day,local.view_of(),[extra],[],[],.{side:64}) else { assert false; return }
+    assert stats.spilled > 0 && stats.busiest == 64 && stats.local == 256 && stats.directional == 1
+    let a = scene_sample(lights,at,up,up,false) ?? { assert false; return }
+    let b = scene_sample(lights,at,up,up,true) ?? { assert false; return }
+    assert a.rgb == b.rgb && a.fallback && a.tested == 256 && a.light.x > 4.0 && a.light.y > 3.0
+    let off = scene_sample(lights,rakt.spatial.v(100.0,0.0,6.0),up,up,false) ?? { assert false; return }
+    assert off.fallback && off.tested == 256 && off.light.x < a.light.x
+    let data = scene_bytes(lights)
+    assert data.len() == stats.packet_bytes && packed_number(data,18) == 256 && packed_number(data,19) == 1
+    assert packed_number(data,20) == 4 && packed_number(data,21) == 64 && packed_number(data,22) == stats.spilled
+    assert 4*packed_number(data,23)+stats.sun_bytes == data.len()
+    assert packed_number(data,24) == 40+256*16 && packed_number(data,25) == 40+256*22
+    assert packed_number(data,26) == packed_number(data,25)+8
+    assert packed_number(data,27) == packed_number(data,26)+60
+    assert packed_number(data,28) == packed_number(data,27)+3457
+    assert packed_number(data,23) == packed_number(data,28)+stats.references
+}
+
+test "live scene lighting retains clean depth and spends only the local shadow budget" {
+    let lights = scene_lights()
+    let day = scene_sun() ?? { assert false; return }
+    let p = rakt.spatial.projection(.{eye:front().eye},320,180)
+    let lamps:Vec<Lamp> = []
+    for i in 0u64..3 {
+        lamps.push(.{id:i+1,place:rakt.spatial.v(i.to_f64()-1.0,3.0,6.0),reach:4.0,full:0.95,last:0.8,
+            power:rakt.spatial.v(1.0,0.5,0.2),shadow:true})
+    }
+    let caster = floor(1.5,1.0,0.0,6.0)
+    for t in 0u64..4 {
+        let .Ok(s) = prepare_scene(mut lights,p,day,lamps.view_of(),[],caster.view_of(),[],.{tiles:1,side:64})
+            else { assert false; return }
+        assert s.work.drawn == (if t < 3 { 1 } else { 0 }) && s.work.kept == std.num.min<u64>(t,3)
+        assert (s.changed_bytes > 0) == (t < 3)
+    }
+    let ready = 0u64
+    for i in 0..shadow_tiles() {
+        if scene_tile(lights,i) is .Some((x,y,side,key)) {
+            assert x+side <= lamp_side() && y+side <= lamp_side() && tile_bytes(lights,i).len() == side*side*4
+            assert std.enc.hex_32(std.hash.blake3(tile_bytes(lights,i))) == key
+            ready += 1
+        }
+    }
+    assert ready == 3 && scene_tile(lights,shadow_tiles()) is .None && tile_bytes(lights,std.u64.MAX).is_empty()
+    lamps[0].place.x += 0.5
+    let .Ok(moved) = prepare_scene(mut lights,p,day,lamps.view_of(),[],caster.view_of(),[],.{tiles:0,side:64})
+        else { assert false; return }
+    assert moved.work.drawn == 0 && moved.work.waiting == 1 && moved.work.kept == 2 && moved.changed_bytes == 0
+    let .Ok(done) = prepare_scene(mut lights,p,day,lamps.view_of(),[],caster.view_of(),[],.{tiles:1,side:64})
+        else { assert false; return }
+    assert done.work.drawn == 1 && done.changed_bytes > 0 && done.work.waiting == 0
+}
+
+test "live scene lighting rejects malformed data without replacing a valid frame" {
+    let lights = scene_lights()
+    let day = scene_sun() ?? { assert false; return }
+    let p = rakt.spatial.projection(.{eye:front().eye},320,180)
+    let bad = rakt.spatial.v(std.f64.NAN,0.0,0.0)
+    let l = Lamp {id:1,place:front().eye,reach:1.0,power:front().up}
+    assert scene_bytes(lights).is_empty() && scene_info(lights) is .None
+    assert prepare_scene(mut lights,p,day,[l],[],[],[],.{side:64}) is .Ok(_)
+    let id = std.hash.blake3(scene_bytes(lights))
+    assert prepare_scene(mut lights,p,day,[l,l],[],[],[],.{}) is .Err(_)
+    assert prepare_scene(mut lights,p,day,[l],[],[bad],[],.{}) is .Err(_)
+    assert prepare_scene(mut lights,p,day,[l],[],[bad,bad,bad],[],.{}) is .Err(_)
+    assert prepare_scene(mut lights,p,day,[],[],[],[.{place:bad,radius:0.5}],.{}) is .Err(_)
+    assert prepare_scene(mut lights,p,day,[],[],[],[],.{range:std.f64.INFINITY}) is .Err(_)
+    assert prepare_scene(mut lights,p,day,[],[],[],[],.{side:2048}) is .Err(_)
+    assert prepare_scene(mut lights,p,day,[],[],[],[],.{cascades:0}) is .Err(_)
+    assert prepare_scene(mut lights,p,day,[],[],[],[],.{tiles:149}) is .Err(_)
+    l.full = std.f64.NAN
+    assert prepare_scene(mut lights,p,day,[l],[],[],[],.{}) is .Err(_)
+    day.ambient = std.f64.NAN
+    assert prepare_scene(mut lights,p,day,[],[],[],[],.{}) is .Err(_)
+    assert scene_sample(lights,p.camera.eye,bad,front().up,false) is .None
+    assert std.hash.blake3(scene_bytes(lights)) == id
+}
+
+test "scene receivers, lamps and the local mesh lens agree before narrowing at either world origin" {
+    let day = scene_sun() ?? { assert false; return }
+    let white = rakt.spatial.v(1.0,1.0,1.0)
+    let bad = rakt.spatial.v(std.f64.NAN,0.0,0.0)
+    let zero = rakt.spatial.v(0.0,0.0,0.0)
+    let sun = scene_lights()
+    assert scene_receiver(sun,zero) is .None && scene_lens_from(sun,zero) is .None
+    for x in [0.0f64,524288.0,-524288.0] {
+        let origin = rakt.spatial.v(x,x,-x)
+        let view = rakt.spatial.projection(.{eye:rakt.spatial.v(x+0.015625,x-0.0078125,-x)},320,180)
+        let lamp = Lamp {id:1,place:rakt.spatial.v(x+0.03125,x,6.0-x),reach:0.0234375,power:white}
+        let .Ok(_) = prepare_scene(mut sun,view,day,[lamp],[],[],[],.{side:64}) else { assert false; return }
+        let local = scene_lens_from(sun,origin) ?? { assert false; return }
+        assert local.camera.eye.x == 0.015625 && local.camera.eye.y == -0.0078125 && local.camera.eye.z == 0.0
+        let r = scene_receiver(sun,rakt.spatial.v(x,x,6.0-x)) ?? { assert false; return }
+        assert r.x == -0.015625 && r.y == 0.0078125 && r.z == 6.0
+        let data = scene_bytes(sun)
+        for i in 0u64..3 { assert std.bytes.load_u32_le(data,4*i) == 0 }
+        let lx = std.f32.from_bits(std.bytes.load_u32_le(data,40*4))
+        assert lx-r.x.to_f32() == 0.03125f32 && lx-r.x.to_f32() > lamp.reach.to_f32()
+        assert scene_receiver(sun,bad) is .None && scene_lens_from(sun,bad) is .None
+        assert scene_receiver(sun,rakt.spatial.v(1000001.0,0.0,0.0)) is .None
+    }
+}
+
+test "scene lighting reports all three tile words and forgets them after a clean refresh" {
+    let a = atlas()
+    let list:Vec<Lamp> = []
+    for i in 0u64..128 {
+        list.push(.{id:i+1,place:rakt.spatial.v(0.0,2.0,12.0),power:rakt.spatial.v(0.01,0.01,0.01),
+                    reach:1.0,full:0.95,last:0.8,shadow:true})
+    }
+    let (first,dirty) = refresh_tiles(mut a,front(),list.view_of(),[],[],TILES)
+    assert first.drawn == 128 && first.refused == 0
+    for i in 0u64..192 {
+        assert ((dirty[i/64]>>(i%64).to_u8())&1 != 0) == (i >= STARTS[2] && i < TILES)
+    }
+    let (next,clean) = refresh_tiles(mut a,front(),list.view_of(),[],[],TILES)
+    assert next.kept == 128 && next.drawn == 0
+    for word in clean { assert word == 0 }
+}
