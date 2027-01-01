@@ -31,6 +31,11 @@ let text = rakt.shade.write(k,.Metal)
 
 ## Check it
 
+For older comparisons below that copy individual `shadecheck` files into
+an earlier SDK, take those files from the [consumer at c722ce3](https://github.com/notakshayp/rakt/tree/c722ce3906fa8c0d787c4c7eb42a7c001f9f49c3/examples/consumer/shadecheck)
+unless a different revision is specified. The current runner also uses the
+new shadow and history APIs.
+
 ```sh
 blood run shadewrite.main
 blood run shadecheck.main --release
@@ -196,7 +201,7 @@ In the exported consumer, run this probe-only check with Blood 0.0.19.
 blood run shadecheck.main --release -- probe-origin
 ```
 
-For the baseline, copy the current `shadecheck/main.blood` and
+For the baseline, copy `shadecheck/main.blood` and
 `shadecheck/probe_origin.blood` into a standalone consumer exported from
 [c6b264c](https://github.com/notakshayp/rakt/commit/c6b264c42c7f898f48c92f3fdd7ca419f4461ee8).
 
@@ -251,8 +256,8 @@ Run the focused check in the exported consumer with Blood 0.0.19.
 blood run shadecheck.main --release -- mirror-history
 ```
 
-For the baseline, copy the current `shadecheck/main.blood` and
-`shadecheck/mirror_history.blood` files into a consumer exported from
+For the baseline, copy `shadecheck/main.blood` and
+`shadecheck/mirror_history.blood` into a consumer exported from
 [8a8539c](https://github.com/notakshayp/rakt/commit/8a8539cc824f953c60ddccb7ae80f0430ea100ec).
 
 The camera moves half a metre across a flat surface eight metres away.
@@ -276,6 +281,27 @@ Vulkan buffers per origin. Both had empty validation stderr.
 precision before filling the existing single-precision fields. The kernel
 still computes in the same coordinate system and uses the same parameter
 layout. The result measures software Vulkan parity for [#209](https://github.com/notakshayp/rakt/issues/209).
+
+### Missing reflection normal
+
+Run `blood run shadecheck.main --release -- mirror-missing-normal` beside
+the moving plane control. Only the centre pixel's normal changes in the
+second frame. Its depth still reprojects, yet no sample in the 5 × 5
+neighbourhood has a compatible normal. Both implementations must discard
+that history before dividing the colour sums by the sample count.
+
+At 0 and 16,777,216 m, require 247 retained pixels instead of 248. Pixel
+144 must be exactly (0.3828125, 0.19140625, 0.095703125) with age 1.
+Check every colour channel and age on both frames for finite values and
+require a maximum error of 0.00001. The shared suite checks both origins, the
+original plane and the allocation and dispatch cleanup cases separately.
+
+To reproduce [the mismatch](https://github.com/notakshayp/rakt/issues/564),
+keep this runner and its CPU reference but take `engine/kernels.blood`
+from [d6aae1b](https://github.com/notakshayp/rakt/blob/d6aae1bc39138c9d97d68557cc993974876cf5c3/engine/kernels.blood).
+At each origin, the old shader kept 248 pixels and returned red 0.38671875
+and age 2 at pixel 144. The corrected shader matched all pixels exactly
+on llvmpipe with a clean validation layer.
 
 ### Check reflection history cleanup
 
