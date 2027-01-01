@@ -1,0 +1,166 @@
+namespace rakt.editor
+
+/// Bulk authoring keeps the same prefab IDs, local poses, units and
+/// composition rules as Project. The small replay log stays compatible.
+pub const MAX_OBJECTS:u64 = 16384
+pub const MAX_STEPS:u64 = 32
+
+@derive(Copy,std.Json)
+pub struct Object {
+    pub id:u64, pub prefab:u64, pub parent:u64 = 0
+    pub local:rakt.entities.Pose, pub value:i64 = 0, pub selected:bool = false
+}
+
+pub struct Document {
+    level:u64, kinds:Vec<rakt.entities.Prefab>
+    items:Vec<Object>, poses:Vec<rakt.entities.Pose>, next:u64
+    undo:Vec<Vec<Object>> = [], redo:Vec<Vec<Object>> = []
+}
+
+pub fn level(p:Project) -> rakt.entities.Level { p.scene.clone() }
+pub fn size(d:Document) -> u64 { d.items.len() }
+pub fn rows(d:Document) -> [Object] { d.items.view_of() }
+pub fn poses(d:Document) -> [rakt.entities.Pose] { d.poses.view_of() }
+pub fn depths(d:Document) -> (u64,u64) { (d.undo.len(),d.redo.len()) }
+pub fn next_id(d:Document) -> u64 { d.next }
+pub fn level_id(d:Document) -> u64 { d.level }
+pub fn prefabs(d:Document) -> [rakt.entities.Prefab] { d.kinds.view_of() }
+
+pub fn bounded(p:rakt.entities.Pose) -> bool {
+    std.f64.abs(p.x)<=1000000.0 && std.f64.abs(p.y)<=1000000.0 && std.f64.abs(p.z)<=1000000.0 &&
+        std.f64.abs(p.yaw)<=100000.0 && p.scale>=0.001 && p.scale<=1000.0
+}
+
+priv fn kind(kinds:[rakt.entities.Prefab],id:u64) -> Option<rakt.entities.Prefab> {
+    for p in kinds { if p.id==id { return .Some(p) } }
+    .None
+}
+
+priv fn locate(items:[Object],id:u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = items.len()
+    while lo<hi {
+        let mid = lo+(hi-lo)/2
+        if items[mid].id<id { lo = mid+1 } else { hi = mid }
+    }
+    if lo<items.len() && items[lo].id==id { .Some(lo) } else { .None }
+}
+
+pub fn index(d:Document,id:u64) -> Option<u64> { locate(d.items.view_of(),id) }
+
+/// Resolve each object once, including parents with larger IDs. Walk an
+/// explicit stack so a deep hierarchy cannot overflow the process stack.
+priv fn resolve(items:[Object]) -> Option<Vec<rakt.entities.Pose>> {
+    let n = items.len()
+    let result = Vec.with_capacity<rakt.entities.Pose>(n)
+    let state = Vec.filled<u8>(n,0)
+    for i in 0..n {
+        let x = items[i]
+        if x.id==0 || i>0 && x.id<=items[i-1].id || !bounded(x.local) { return .None }
+        result.push(x.local)
+        if x.parent==0 { state[i] = 2 }
+    }
+    let path:Vec<u64> = []
+    for i in 0..n {
+        if state[i]==2 { continue }
+        let k = i
+        while state[k]==0 {
+            path.push(k)
+            state[k] = 1
+            k = locate(items,items[k].parent) ?? return .None
+        }
+        if state[k]==1 { return .None }
+        while !path.is_empty() {
+            let j = path.pop() ?? return .None
+            let pose = rakt.entities.compose(result[k],items[j].local)
+            if !bounded(pose) { return .None }
+            result[j] = pose
+            state[j] = 2
+            k = j
+        }
+    }
+    .Some(move result)
+}
+
+/// Restore a checkpoint. The next ID is a high water mark across undo,
+/// redo and deletion. Zero means every possible ID has been consumed.
+pub fn document(id:u64,kinds:[rakt.entities.Prefab],move items:Vec<Object>,next:u64) -> Option<Document> {
+    if id==0 || kinds.len()>64 || items.len()>MAX_OBJECTS { return .None }
+    for i in 0..kinds.len() {
+        if kinds[i].id==0 || !bounded(kinds[i].pose) || kind(kinds[..i],kinds[i].id) is .Some(_) { return .None }
+    }
+    for x in items {
+        if kind(kinds,x.prefab) is .None || next!=0 && x.id>=next { return .None }
+    }
+    let world = resolve(items.view_of()) ?? return .None
+    .Some(.{level:id,kinds:kinds.to_vec(),items:move items,poses:move world,next:next})
+}
+
+pub fn author(l:rakt.entities.Level) -> Option<Document> {
+    if l.instances.len()>MAX_OBJECTS || l.prefabs.len()>64 { return .None }
+    let order = Vec.with_capacity<(u64,u64)>(l.instances.len())
+    for i in 0..l.instances.len() { order.push((l.instances[i].id,i)) }
+    order.sort()
+    let items = Vec.with_capacity<Object>(order.len())
+    let next = 1u64
+    for (id,i) in order {
+        let x = l.instances[i]
+        let p = kind(l.prefabs.view_of(),x.prefab) ?? return .None
+        if x.link!=0 || x.rig is .Some(_) || (x.components ?? p.components)!=p.components { return .None }
+        items.push(.{id:id,prefab:x.prefab,parent:x.parent,local:x.pose ?? p.pose,value:x.value ?? p.value})
+        next = if id==u64.MAX { 0 } else { id+1 }
+    }
+    document(l.id,l.prefabs.view_of(),move items,next)
+}
+
+pub fn export_level(d:Document) -> rakt.entities.Level {
+    let list = Vec.with_capacity<rakt.entities.Instance>(size(d))
+    for x in d.items {
+        list.push(.{id:x.id,prefab:x.prefab,parent:x.parent,pose:.Some(x.local),value:.Some(x.value)})
+    }
+    .{id:d.level,prefabs:d.kinds.clone(),instances:move list}
+}
+
+/// Hand off to the dense simulation path without rebuilding one small
+/// runtime world per editor operation.
+pub fn runtime(d:Document,epoch:u64) -> Result<rakt.entities.Table,str> {
+    let list = Vec.with_capacity<rakt.entities.Row>(size(d))
+    for x in d.items {
+        let p = x.local
+        let k = kind(d.kinds.view_of(),x.prefab) ?? return .Err("prefab")
+        list.push(.{key:.{handle:.{epoch:epoch,id:x.id,serial:x.id},prefab:x.prefab,
+                components:k.components,value:x.value,parent:x.parent},
+            local:.{at:rakt.spatial.v(p.x,p.y,p.z),rotation:rakt.motion.yaw(p.yaw),
+                scale:rakt.spatial.v(p.scale,p.scale,p.scale)}})
+    }
+    rakt.entities.table(.{level:d.level,epoch:epoch,rows:move list})
+}
+
+priv fn commit_objects(mut d:Document,move items:Vec<Object>,next:u64) -> bool {
+    if items.len()>MAX_OBJECTS { return false }
+    let world = resolve(items.view_of()) ?? return false
+    if d.undo.len()==MAX_STEPS { let _ = d.undo.remove(0) ?? return false }
+    d.undo.push(move d.items)
+    d.redo = []
+    d.items = move items
+    d.poses = move world
+    d.next = next
+    true
+}
+
+pub fn history(mut d:Document,undo:bool) -> bool {
+    if undo {
+        let items = d.undo.pop() ?? return false
+        let world = resolve(items.view_of()) ?? { d.undo.push(move items); return false }
+        d.redo.push(move d.items)
+        d.items = move items
+        d.poses = move world
+    } else {
+        let items = d.redo.pop() ?? return false
+        let world = resolve(items.view_of()) ?? { d.redo.push(move items); return false }
+        d.undo.push(move d.items)
+        d.items = move items
+        d.poses = move world
+    }
+    true
+}

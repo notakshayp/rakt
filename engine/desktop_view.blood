@@ -1,0 +1,204 @@
+namespace rakt.studio
+
+/// Hosts provide lit preview triangles in asset-local metres. The scenery
+/// uses world metres. This is the same depth-tested renderer as the game.
+@derive(Copy)
+pub struct Facet { pub a:rakt.spatial.Point, pub b:rakt.spatial.Point, pub c:rakt.spatial.Point, pub ink:u32 }
+pub struct Model { pub prefab:u64, pub triangles:Vec<Facet> }
+pub struct Art { pub sky:u32, pub scenery:Vec<Facet>, pub models:Vec<Model> }
+
+@derive(Copy)
+pub struct Cost {
+    pub drawn:u64 = 0, pub culled:u64 = 0, pub triangles:u64 = 0
+    pub outliner:u64 = 0, pub inspector:u64 = 0, pub library:u64 = 0
+    pub clipped:bool = false
+}
+
+@derive(Copy)
+priv struct Count { faces:u64 = 0, drawn:u64 = 0, culled:u64 = 0, clipped:bool = false }
+
+priv struct Scene {
+    last:Area = .{}, boxes:Vec<Extent>
+    fixed:Vec<rakt.editor.Object> = [], dynamic:Vec<(u64,u64)> = [], kept:Count = .{}
+    art:Art, radii:Vec<f64>, ground:rakt.spatial.View, frame:rakt.spatial.View
+    keys:Vec<u64>, marked:Vec<bool>, changed:bool = true, moved:bool = true
+    drawn:u64 = 0, culled:u64 = 0, clipped:bool = false
+}
+
+priv fn radius(tris:[Facet],bound:f64) -> Option<f64> {
+    let r:f64 = 0.0
+    for f in tris {
+        if f.ink>0xffffff { return .None }
+        for p in [f.a,f.b,f.c] {
+            let length = rakt.spatial.dot(p,p)
+            if !(length<=bound*bound) { return .None }
+            r = std.f64.max(length,r)
+        }
+    }
+    .Some(std.f64.sqrt(r))
+}
+
+priv fn prepare(s:Desktop,move art:Art) -> Option<Scene> {
+    if art.sky>0xffffff || art.models.len()!=s.assets.len() || art.scenery.len()>65536 ||
+        radius(art.scenery.view_of(),2000000.0) is .None { return .None }
+    let boxes:Vec<Extent> = []
+    let radii:Vec<f64> = []
+    for i in 0..s.assets.len() {
+        let m = art.models[i]
+        if m.prefab!=s.assets[i].id || m.triangles.is_empty() || m.triangles.len()>512 { return .None }
+        boxes.push(extent(m))
+        radii.push(radius(m.triangles.view_of(),256.0) ?? return .None)
+    }
+    let cam = lens(s)
+    .Some(.{art:move art,boxes:move boxes,radii:move radii,ground:rakt.spatial.scaled(cam,3),
+        frame:rakt.spatial.scaled(cam,3),keys:[],marked:[]})
+}
+
+priv fn put_at(o:rakt.spatial.Point,c:f64,t:f64,z:f64,q:rakt.spatial.Point) -> rakt.spatial.Point {
+    rakt.spatial.v(o.x+q.x*c+q.z*t,o.y+z*q.y,o.z+q.z*c-q.x*t)
+}
+
+priv fn same_static(sc:Scene,rows:[rakt.editor.Object]) -> bool {
+    if sc.moved || sc.fixed.len()!=rows.len() { return false }
+    for i in 0..rows.len() {
+        let old = sc.fixed[i]
+        let x = rows[i]
+        if old.id!=x.id || old.prefab!=x.prefab { return false }
+        if old.selected && !x.selected && x.parent==0 { return false }
+        if old.selected || old.parent!=0 { continue }
+        let a = old.local
+        let b = x.local
+        if x.parent!=0 || a.x!=b.x || a.y!=b.y || a.z!=b.z || a.scale!=b.scale || a.yaw!=b.yaw { return false }
+    }
+    true
+}
+
+priv fn submit_model(mut view:rakt.spatial.View,art:Art,radii:[f64],k:u64,i:u64,q:rakt.entities.Pose,mut count:Count) {
+    let point = rakt.spatial.v(q.x,q.y,q.z)
+    if !rakt.spatial.visible(view,point,radii[k]*q.scale) { count.culled += 1; return }
+    let m = art.models[k]
+    if count.faces+m.triangles.len()>131072 { count.clipped = true; return }
+    count.faces += m.triangles.len()
+    count.drawn += 1
+    let c = std.f64.cos(q.yaw)*q.scale
+    let t = std.f64.sin(q.yaw)*q.scale
+    for f in m.triangles {
+        rakt.spatial.triangle(mut view,put_at(point,c,t,q.scale,f.a),put_at(point,c,t,q.scale,f.b),
+            put_at(point,c,t,q.scale,f.c),f.ink,(i+1).to_u32())
+    }
+}
+
+/// Keep the static depth layer while the same subset moves. The membership
+/// check compares every retained root with the document, including after undo.
+/// Children always draw in the dynamic layer. Equal depths use original row
+/// order, with zero reserved for the scenery, even across the two layers.
+priv fn redraw(mut sc:Scene,s:Desktop) {
+    let rows = objects_in(s)
+    if sc.moved || sc.changed {
+        let poses = world_in(s)
+        let assets = s.assets.view_of()
+        if !same_static(sc,rows) {
+            let base = rakt.spatial.scaled(lens(s),3)
+            for i in 0..base.canvas.rgb.len() { base.canvas.rgb[i] = sc.art.sky }
+            for f in sc.art.scenery { rakt.spatial.triangle(mut base,f.a,f.b,f.c,f.ink,0) }
+            sc.fixed = rows.to_vec()
+            sc.keys.clear()
+            sc.dynamic.clear()
+            sc.kept = .{}
+            for i in 0..rows.len() {
+                let k = slot_for(assets,rows[i].prefab) ?? continue
+                sc.keys.push(rows[i].id)
+                if rows[i].selected || rows[i].parent!=0 { sc.dynamic.push((i,k)); continue }
+                submit_model(mut base,sc.art,sc.radii.view_of(),k,i,poses[i],mut sc.kept)
+            }
+            sc.ground = move base
+            sc.frame = rakt.spatial.scaled(lens(s),3)
+            sc.last = full()
+        }
+        let count = sc.kept
+        sc.frame.triangles = sc.ground.triangles
+        let drawn = Area {}
+        for (i,k) in sc.dynamic {
+            let n = count.drawn
+            submit_model(mut sc.frame,sc.art,sc.radii.view_of(),k,i,poses[i],mut count)
+            if count.drawn>n { drawn = both(drawn,cover(sc.frame,sc.boxes[k],poses[i])) }
+        }
+        // Restore the union of old and new bounds, including objects
+        // which left the picture. Other static pixels have not changed.
+        let dirty = both(sc.last,drawn)
+        sc.last = drawn
+        if dirty.top>dirty.bottom && dirty.right>dirty.left {
+            for y in dirty.bottom..dirty.top { for i in y*960+dirty.left..y*960+dirty.right {
+                let front = sc.frame.depth[i]
+                let back = sc.ground.depth[i]
+                if front==0.0 || front<back || front==back && sc.frame.objects[i]>sc.ground.objects[i] {
+                    sc.frame.canvas.rgb[i] = sc.ground.canvas.rgb[i]
+                    sc.frame.objects[i] = sc.ground.objects[i]
+                }
+                sc.frame.depth[i] = 0.0
+            } }
+        }
+        sc.drawn = count.drawn
+        sc.culled = count.culled
+        sc.clipped = count.clipped
+        sc.changed = false
+        sc.moved = false
+    }
+    sc.marked.clear()
+    sc.marked.push(false)
+    for x in rows { sc.marked.push(x.selected) }
+}
+
+/// Expand or crop the viewport with the original pixel aspect ratio. The
+/// same inverse transform handles picking and drag selection.
+priv fn image_bounds(v:rakt.ui.Box) -> rakt.ui.Box {
+    let scale = std.f64.max(v.w/960.0,v.h/540.0)
+    b(v.x+(v.w-960.0*scale)*0.5,v.y+(v.h-540.0*scale)*0.5,960.0*scale,540.0*scale)
+}
+
+priv fn image_point(v:rakt.ui.Box,x:f64,y:f64) -> (f64,f64) {
+    let r = image_bounds(v)
+    (std.num.clamp<f64>((x-r.x)/r.w*960.0,0.0,960.0),std.num.clamp<f64>((y-r.y)/r.h*540.0,0.0,540.0))
+}
+
+priv fn inside_box(r:rakt.ui.Box,x:f64,y:f64) -> bool { x>=r.x && x<r.x+r.w && y>=r.y && y<r.y+r.h }
+
+priv fn pick_key(sc:Scene,v:rakt.ui.Box,x:f64,y:f64) -> u64 {
+    if sc.changed || sc.moved || !inside_box(v,x,y) { return 0 }
+    let (u,t) = image_point(v,x,y)
+    let id = sc.frame.objects[(539-std.num.min<u64>(539,t.to_u64()))*960+std.num.min<u64>(959,u.to_u64())].to_u64()
+    if id==0 || id>sc.keys.len() { 0 } else { sc.keys[id-1] }
+}
+
+priv fn color(sc:Scene,i:u64) -> u32 {
+    let k = sc.frame.objects[i]
+    let rgb = sc.frame.canvas.rgb[i]
+    if k==0 || !sc.marked[k.to_u64()] { return rgb }
+    let ids = sc.frame.objects.view_of()
+    if i<1920 || i>=516480 || i%960<2 || i%960>=958 ||
+        ids[i+2]!=k || ids[i-2]!=k || ids[i+1920]!=k || ids[i-1920]!=k { return 0xffed81 }
+    rakt.pixels.mix(rgb,0xffdf65,29)
+}
+
+priv fn stamp_view(sc:Scene,v:rakt.ui.Box,mut out:Vec<u32>) {
+    let r = image_bounds(v)
+    let left = v.x.to_u64()
+    let top = v.y.to_u64()
+    if v.w==960.0 && v.h==540.0 {
+        for y in 0u64..540 {
+            let off = (y+top)*DESK_W+left
+            let at = (539-y)*960
+            for x in 0u64..960 { out[off+x] = color(sc,at+x) }
+        }
+        return
+    }
+    let ix = Vec.with_capacity<u64>(v.w.to_u64())
+    for x in 0..v.w.to_u64() {
+        ix.push(std.num.min<u64>(959,((v.x+x.to_f64()+0.5-r.x)*960.0/r.w).to_u64()))
+    }
+    for y in 0..v.h.to_u64() {
+        let row = 539-std.num.min<u64>(539,((v.y+y.to_f64()+0.5-r.y)*540.0/r.h).to_u64())
+        let off = (y+top)*DESK_W+left
+        for x in 0..ix.len() { out[off+x] = color(sc,row*960+ix[x]) }
+    }
+}
