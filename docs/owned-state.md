@@ -54,6 +54,17 @@ For animation rule traces, use `rakt.motion.trace_for(chart)` in place of
 recording mode. The markers used by game replays remain editable. Picture
 worker allocation counters are readable after each pass.
 
+The desktop editor owns the document, the working image and its save
+journal. Use `rakt.editor.author`, `rakt.studio.desktop`, `rakt.studio.application`
+and `rakt.studio.journal`. Editing commands keep undo history, cached poses,
+dirty state and the saved generation in sync.
+
+Use `rakt.gltf.import_finishes` for the scene and its material extensions.
+Keep the shadow bins from `rakt.lamps.shadow_tile` and `rakt.lamps.sun_tile`
+together. Obtain upload tickets from `rakt.residency.transfers_into`.
+A game can read those results, including their buffers, while the engine
+controls their layout and lifetime.
+
 ## Reproduction
 
 Use Blood 0.0.19. Run `blood test` at the root for the seeded construction
@@ -84,11 +95,11 @@ and checks direct sound travel time. Expect the exact report below.
 
 The shared [benchmark suite](benchmarks.md) also compiles a small external
 package twice. Its first source reads state and edits an input setting.
-The second attempts to write back the same values in 34 representative
+The second attempts to write back the same values in 41 representative
 fields. The compiler must identify every field and caller. An unrelated
 build error fails the check. Neither source is executed.
 
-To compare CPU costs, run `blood run rakt.compare -- 00a828dfd91dd606ceaf4736251d49a7a47f61bc` on this change
+To compare CPU costs, run `blood run rakt.compare -- aa0b8ec12ec16966a749ff25ad281d13f9d21f63` on this change
 with an idle host. It alternates the two release builds across 11 paths
 and checks work, allocation counts and timing. For a separate check on
 code generation, use `blood build prism.hotpaths --release --emit ir -o hot.ll`
