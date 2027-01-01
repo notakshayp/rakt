@@ -75,8 +75,19 @@ priv fn hollow_views(s:HollowTick) -> rakt.spatial.SceneViews {
     let sun = rakt.spatial.Camera {eye:rakt.spatial.v(-9.0,18.0,-9.0),yaw:0.67,pitch:-0.87,focal_px:76.0}
     let glow = rakt.lighting.Light {origin:.Some(rakt.spatial.v(-0.29,1.56,5.08)),range_m:2.3,
         direction:rakt.spatial.v(0.0,-1.0,0.0),radiance:rakt.spatial.v(0.58,0.32,0.09)}
+    let air = rakt.atmosphere.freeze(.{seed:7,start_hour:14.0,initial:.{haze_per_m:0.0065,rain:0.22},
+        transition_s:24.0,destination:.Some(.{haze_per_m:0.0028})},s.tick.to_f64()/30.0)
+    let weather = rakt.spatial.SceneWeather {waves:0.62,contact:true,daylight:true,
+        pane:.Some(.{center:rakt.spatial.v(1.46,1.5275,-0.2),half_width:rakt.spatial.v(0.0,0.0,2.5),
+                     half_height:0.9525})}
+    let sky:Option<rakt.atmosphere.SceneSky> = .None
+    if air is .Some(a) {
+        sky = rakt.atmosphere.scene_sky(a)
+        weather.haze_per_m = a.weather.haze_per_m
+        weather.rain = if s.in_shelter { 0.0 } else { a.weather.rain }
+    }
     .{camera:rakt.spatial.projection(s.camera,1280,720),light:rakt.spatial.projection(sun,768,432),water_y:0.0,
-        point:if s.active { .Some(glow) } else { .None }}
+        point:if s.active { .Some(glow) } else { .None },weather:weather,sky:sky}
 }
 
 // Compare against the preceding submission, since proof can skip simulation ticks.
@@ -88,9 +99,23 @@ priv fn should_upload(i:u64,active:bool,submitted_lamp:Option<bool>) -> bool {
     }
 }
 
-// The meadow and falls animate positions or colour without changing indices.
-// The courier can change topology with LOD and eyelid visibility.
-priv fn hollow_reuses_indices(i:u64) -> bool { i == 4 || i == 8 }
+// The lamp changes tint. The courier adds face geometry only at the close
+// tier, where each blink also removes the two highlights. Compare with the
+// last upload, since proof and manual play need not visit adjacent ticks.
+@derive(Copy)
+priv struct HollowResident {
+    lamp:Option<bool> = .None
+    courier:u64 = 0
+}
+
+priv fn hollow_resident(s:HollowTick) -> HollowResident {
+    .{lamp:.Some(s.active),courier:if !s.near { 1 } else if s.tick%104 < 4 { 2 } else { 3 }}
+}
+
+priv fn hollow_reuses_indices(i:u64,s:HollowTick,previous:HollowResident) -> bool {
+    previous.lamp is .Some(_) && (i == 4 || i == 8 || i == HOLLOW_LAMP_SLOT ||
+        (i == 9 && previous.courier == hollow_resident(s).courier))
+}
 
 priv fn hollow_entries(keys:Vec<rakt.spatial.ChunkHandle>,s:HollowTick,channels:[u64]) -> Vec<rakt.spatial.SceneEntry> {
     let inventory:Vec<rakt.spatial.SceneEntry> = []
@@ -169,9 +194,10 @@ priv fn hollow_replay(save:bool,baseline:bool) -> Option<HollowReplay> needs { s
     let world = rakt.physics.World {}
     if !hollow_world(mut world) { return .None }
     let motion = HollowState {}
-    let submitted_lamp:Option<bool> = .None
+    let previous = HollowResident {}
     let staging = hollow_mesh()
-    let topology = [std.bytes.Bytes.new(),std.bytes.Bytes.new()]
+    let topology:Vec<std.bytes.Bytes> = []
+    for i in 0u64..12 { topology.push(std.bytes.Bytes.new()) }
     let plan = rakt.spatial.ScenePlan {}
     let hasher = std.hash.Blake3.new()
     let meshes = std.hash.Blake3.new()
@@ -184,10 +210,9 @@ priv fn hollow_replay(save:bool,baseline:bool) -> Option<HollowReplay> needs { s
         if s.near { r.near_ticks += 1 }
         hasher.update(std.json.encode(s))
         for i in 0u64..12 {
-            if !should_upload(i,s.active,submitted_lamp) { continue }
+            if !should_upload(i,s.active,previous.lamp) { continue }
             let old:Option<rakt.spatial.ChunkHandle> = if t == 0 { .None } else { .Some(keys[i]) }
-            let reuse_indices = !baseline && hollow_reuses_indices(i)
-            let vertices_only = reuse_indices && old is .Some(_)
+            let vertices_only = !baseline && hollow_reuses_indices(i,s,previous)
             let allocations = std.perf.heap_allocs()
             let bytes = std.perf.heap_bytes()
             prepare_hollow(mut staging,i,t,s.near,s.active,!vertices_only)
@@ -198,21 +223,22 @@ priv fn hollow_replay(save:bool,baseline:bool) -> Option<HollowReplay> needs { s
             }
             r.generated_index_bytes += staging.indices.len()
             meshes.update(staging.vertices.view_of())
-            if reuse_indices {
-                let at = if i == 4 { 0u64 } else { 1u64 }
-                if old is .Some(key) {
-                    if staging.indices.len() != 0 { return .None }
-                    // The full replay still generates the indices independently.
-                    meshes.update(topology[at].view_of())
-                    let .Ok(layout) = rakt.spatial.scene_vertex_layout(store,key,staging.vertices) else { return .None }
-                    let .Ok(handle) = rakt.spatial.commit_scene_vertices(mut store,layout,key) else { return .None }
-                    if handle != key { return .None }
-                    r.vertex_only_uploads += 1
-                    r.retained_index_bytes += topology[at].len()
-                    r.vertex_tag_reads += staging.vertices.len()/16
-                    continue
-                }
-                topology[at].push_bytes(staging.indices.view_of())
+            if vertices_only && old is .Some(key) {
+                if staging.indices.len() != 0 || topology[i].len() == 0 { return .None }
+                // The full replay still generates the indices independently.
+                meshes.update(topology[i].view_of())
+                let .Ok(layout) = rakt.spatial.scene_vertex_layout(store,key,staging.vertices) else { return .None }
+                let .Ok(handle) = rakt.spatial.commit_scene_vertices(mut store,layout,key) else { return .None }
+                if handle != key { return .None }
+                r.vertex_only_uploads += 1
+                r.retained_index_bytes += topology[i].len()
+                r.vertex_tag_reads += staging.vertices.len()/16
+                if i == HOLLOW_LAMP_SLOT { r.lamp_uploads += 1 }
+                continue
+            }
+            if !baseline && (i == 4 || i == 8 || i == 9 || i == HOLLOW_LAMP_SLOT) {
+                topology[i].clear()
+                topology[i].push_bytes(staging.indices.view_of())
             }
             meshes.update(staging.indices.view_of())
             channels[i] = rakt.spatial.material_channels(staging)
@@ -239,7 +265,7 @@ priv fn hollow_replay(save:bool,baseline:bool) -> Option<HollowReplay> needs { s
             if t == 0 { keys.push(handle) } else if handle != keys[i] { return .None }
             if i == HOLLOW_LAMP_SLOT { r.lamp_uploads += 1 }
         }
-        submitted_lamp = .Some(s.active)
+        previous = hollow_resident(s)
         let inventory = hollow_entries(keys,s,channels.view_of())
         let v = hollow_views(s)
         let allocations = std.perf.heap_allocs()
@@ -326,7 +352,7 @@ pub fn mossfall() -> u8 needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock } {
         std.sys.Stdio.write_out("${std.json.encode(a)}\n") ?? return 3
         let all_corners = a.upload_index_reads+a.retained_index_bytes/4
         if a.ok && b.ok && a.crc == b.crc && a.uploaded_bytes+a.retained_index_bytes == b.uploaded_bytes &&
-           a.vertex_only_uploads == 2158 && a.retained_index_bytes > 0 && b.vertex_only_uploads == 0 &&
+           a.vertex_only_uploads == 3229 && a.retained_index_bytes > 0 && b.vertex_only_uploads == 0 &&
            a.generated_index_bytes == a.upload_index_reads*4 &&
            a.generated_index_bytes+a.retained_index_bytes == b.generated_index_bytes &&
            a.resident_bytes == b.resident_bytes &&
@@ -405,4 +431,33 @@ pub fn mossfall_reach() -> u8 needs { std.sys.Stdio } {
         std.sys.Stdio.write_out("$json\n") ?? return 3
         if ok { 0 } else { 1 }
     }
+}
+
+test "Mossfall compares the last submitted eyelids and tier through jumps and reversals" {
+    let state = HollowTick {tick:0,camera:.{eye:rakt.spatial.v(0.0,0.0,0.0)},in_shelter:false,in_reach:false,
+        active:false,chime:false,near:false}
+    let previous = HollowResident {}
+    let indices = std.bytes.Bytes.new()
+    for tick in [0u64,4,775,832,835,944,833,832,420,564,825,1079,20] {
+        state.tick = tick
+        state.near = tick > 650
+        state.active = tick >= 825
+        let full = hollow_asset(9,tick,state.near,state.active)
+        let reuse = hollow_reuses_indices(9,state,previous)
+        assert reuse == (full.indices.view_of() == indices.view_of())
+        let staging = hollow_mesh()
+        prepare_hollow(mut staging,9,tick,state.near,state.active,!reuse)
+        assert full.vertices.view_of() == staging.vertices.view_of()
+        if reuse { assert staging.indices.len() == 0 }
+        else { assert staging.indices.view_of() == full.indices.view_of() }
+        indices.clear()
+        indices.push_bytes(full.indices.view_of())
+        previous = hollow_resident(state)
+    }
+    let dark = hollow_asset(HOLLOW_LAMP_SLOT,824,true,false)
+    let lit = hollow_asset(HOLLOW_LAMP_SLOT,825,true,true)
+    assert dark.indices.view_of() == lit.indices.view_of()
+    assert dark.vertices.view_of() != lit.vertices.view_of()
+    prepare_hollow(mut dark,HOLLOW_LAMP_SLOT,825,true,true,false)
+    assert dark.indices.len() == 0 && dark.vertices.view_of() == lit.vertices.view_of()
 }

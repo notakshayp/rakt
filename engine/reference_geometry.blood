@@ -1,0 +1,259 @@
+namespace rakt.spatial
+
+// Triangle IDs in these targets are one-based. A cut never changes the
+// source plane, UV gradients, or decision that owns a fragment.
+@derive(Copy)
+priv struct ReferenceFace {
+    a:Point, b:Point, c:Point, n:Point
+    color:Point
+    gradient:bool = false
+    other:Point, last:Point
+    du:Point, dv:Point
+    u:f64 = 0.0, t:f64 = 0.0
+    mapped:bool = false
+    wet:bool = false
+    masked:bool = false
+    albedo:u64 = 0
+    material:Option<u64> = .None
+}
+
+priv struct ReferenceTarget {
+    lens:Projection
+    depth:Vec<f64>
+    face:Vec<u32>
+    crossings:u64 = 0
+    discarded:u64 = 0
+}
+
+priv fn reference_target(p:Projection) -> ReferenceTarget {
+    let pixels = p.width*p.height
+    .{lens:p,depth:Vec.filled<f64>(pixels,0.0),face:Vec.filled<u32>(pixels,0)}
+}
+
+priv fn ref_add(a:Point,b:Point) -> Point { v(a.x+b.x,a.y+b.y,a.z+b.z) }
+priv fn ref_mul(a:Point,k:f64) -> Point { v(a.x*k,a.y*k,a.z*k) }
+priv fn ref_mix(a:Point,b:Point,k:f64) -> Point { ref_add(a,ref_mul(minus(b,a),k)) }
+priv fn ref_unit(a:Point) -> Point { ref_mul(a,1.0/std.f64.sqrt(std.f64.max(1.0e-24,dot(a,a)))) }
+
+priv fn ref_gradient(words:[u32;3],shift:u32,x:Point,y:Point,scale:f64) -> Point {
+    let a = ((words[0]>>shift)&255).to_f64()
+    let b = ((words[1]>>shift)&255).to_f64()
+    let c = ((words[2]>>shift)&255).to_f64()
+    ref_add(ref_mul(x,(b-a)*scale),ref_mul(y,(c-a)*scale))
+}
+
+// The dual basis of the two world edges yields affine UVs on the
+// *surface*. Evaluate after unprojecting reciprocal depth, never in screen XY.
+priv fn reference_tint(w:u32) -> Point {
+    v(((w>>16)&255).to_f64()/255.0,((w>>8)&255).to_f64()/255.0,(w&255).to_f64()/255.0)
+}
+
+priv fn reference_faces(mut faces:Vec<ReferenceFace>,mesh:Indexed,items:[SceneMaterial],
+                        color:TextureAtlas) -> bool {
+    let ids = mesh.indices.view_of()
+    let data = mesh.vertices.view_of()
+    let zero = v(0.0,0.0,0.0)
+    for i in 0..ids.len()/12 {
+        let ia = std.bytes.load_u32_le(ids,i*12).to_u64()*16
+        let ib = std.bytes.load_u32_le(ids,i*12+4).to_u64()*16
+        let ic = std.bytes.load_u32_le(ids,i*12+8).to_u64()*16
+        let a = inspection_vertex(data,ia)
+        let b = inspection_vertex(data,ib)
+        let c = inspection_vertex(data,ic)
+        let ab = minus(b,a)
+        let ac = minus(c,a)
+        let n = cross(ab,ac)
+        let area = dot(n,n)
+        if area <= 1.0e-24 { continue }
+        let w = std.bytes.load_u32_le(data,ia+12)
+        let tag = w>>24
+        let ink = reference_tint(w)
+        let f = ReferenceFace {a:a,b:b,c:c,n:ref_unit(n),color:ink,other:zero,last:zero,du:zero,dv:zero}
+        let wb = std.bytes.load_u32_le(data,ib+12)
+        let wc = std.bytes.load_u32_le(data,ic+12)
+        if tag == 0xd0 || tag == 0x98 {
+            let slot = ((w>>18)&63).to_u64()
+            if tag == 0xd0 {
+                if slot >= color.islands.len() || color.islands[slot].cutoff == 0 { return false }
+                f.albedo = slot
+            } else {
+                if slot >= items.len() { return false }
+                f.material = .Some(slot)
+                f.wet = items[slot].reflector
+                f.albedo = items[slot].albedo
+            }
+            f.masked = color.islands[f.albedo].cutoff != 0
+            f.mapped = true
+            let x = ref_mul(cross(ac,n),1.0/area)
+            let y = ref_mul(cross(n,ab),1.0/area)
+            let scale = (1+((w>>16)&3)).to_f64()/255.0
+            let words = [w,wb,wc]
+            f.du = ref_gradient(words,8,x,y,scale)
+            f.dv = ref_gradient(words,0,x,y,scale)
+            f.u = ((w>>8)&255).to_f64()*scale
+            f.t = (w&255).to_f64()*scale
+        } else {
+            // Legacy masks need a separate opacity resource.
+            if (tag & 0xc0) != 0 || tag != wb>>24 || tag != wc>>24 { return false }
+            if w != wb || w != wc {
+                f.gradient = true
+                f.du = ref_mul(cross(ac,n),1.0/area)
+                f.dv = ref_mul(cross(n,ab),1.0/area)
+                f.other = minus(reference_tint(wb),ink)
+                f.last = minus(reference_tint(wc),ink)
+            }
+            f.wet = (tag & 32) != 0
+        }
+        faces.push(f)
+    }
+    true
+}
+
+priv fn reference_ray(p:Projection,x:u64,y:u64) -> Point {
+    let lens = p.camera.focal_px*pixel_scale(p)
+    let dx = (x.to_f64()+0.5-0.5*p.width.to_f64())/lens-p.shift_x
+    let dy = (y.to_f64()+0.5-0.5*p.height.to_f64())/lens-p.shift_y
+    ref_add(p.forward,ref_add(ref_mul(p.side,dx),ref_mul(p.up,dy)))
+}
+
+priv fn ref_project(p:Projection,q:Point) -> Point {
+    let lens = p.camera.focal_px*pixel_scale(p)
+    v(0.5*p.width.to_f64()+lens*q.x/q.z,0.5*p.height.to_f64()+lens*q.y/q.z,1.0/q.z)
+}
+
+priv fn reference_uv(f:ReferenceFace,p:Point) -> AtlasUv {
+    let d = minus(p,f.a)
+    .{u:f.u+dot(f.du,d),v:f.t+dot(f.dv,d)}
+}
+
+// Differentiate the ray/plane intersection before wrapping the chart.
+// This preserves both gradients through the near-plane clip.
+priv fn ref_level(sheet:TextureAtlas,slot:u64,f:ReferenceFace,lens:Projection,
+                  ray:Point,depth:f64,scale:AtlasUv) -> u64 {
+    let island = sheet.islands[slot]
+    let k = dot(f.n,ray)
+    if std.f64.abs(k) < 1.0e-9 { return sheet.plan.levels-1 }
+    let delta = depth/(lens.camera.focal_px*pixel_scale(lens))
+    let dx = minus(lens.side,ref_mul(ray,dot(f.n,lens.side)/k))
+    let dy = minus(lens.up,ref_mul(ray,dot(f.n,lens.up)/k))
+    let w = delta*island.width.to_f64()*scale.u
+    let h = delta*island.height.to_f64()*scale.v
+    let ux = dot(dx,f.du)*w
+    let vx = dot(dx,f.dv)*h
+    let uy = dot(dy,f.du)*w
+    let vy = dot(dy,f.dv)*h
+    let footprint = std.f64.max(ux*ux+vx*vx,uy*uy+vy*vy)
+    let level = 0u64
+    while footprint >= 2.0 && level+1 < sheet.plan.levels { level += 1; footprint *= 0.25 }
+    level
+}
+
+priv fn coverage_pass(sheet:TextureAtlas,f:ReferenceFace,lens:Projection,
+                      ray:Point,depth:f64) -> bool {
+    let pos = ref_add(lens.camera.eye,ref_mul(ray,depth))
+    let uv = reference_uv(f,pos)
+    let slot = f.albedo
+    let level = ref_level(sheet,slot,f,lens,ray,depth,.{u:1.0,v:1.0})
+    let addr = atlas_uv(sheet,slot,uv.u,uv.v) ?? return false
+    let m = sheet.levels[level]
+    let x = std.num.min(m.side-1,(addr.u*m.side.to_f64()).to_u64())
+    let y = std.num.min(m.side-1,(addr.v*m.side.to_f64()).to_u64())
+    sheet.data.view_of()[m.offset+4*(y*m.side+x)+3] >= sheet.islands[slot].cutoff
+}
+
+priv fn reference_span(mut out:ReferenceTarget,f:ReferenceFace,id:u32,color:TextureAtlas,
+                       a:Point,b:Point,c:Point) {
+    let p = out.lens
+    let x0 = lower(a.x,b.x,c.x,p.width.to_f64())
+    let x1 = upper(a.x,b.x,c.x,p.width.to_f64())
+    let y0 = lower(a.y,b.y,c.y,p.height.to_f64())
+    let y1 = upper(a.y,b.y,c.y,p.height.to_f64())
+    if x0 >= x1 || y0 >= y1 { return }
+    let ab = minus(b,a)
+    let ac = minus(c,a)
+    let area = ab.x*ac.y-ab.y*ac.x
+    if std.f64.abs(area) < 0.000001 { return }
+    let ux = ac.y/area
+    let uy = -ac.x/area
+    let vx = -ab.y/area
+    let vy = ab.x/area
+    let dx = x0.to_f64()+0.5-a.x
+    for y in y0..y1 {
+        let dy = y.to_f64()+0.5-a.y
+        let u = ux*dx+uy*dy
+        let w = vx*dx+vy*dy
+        for x in x0..x1 {
+            if u >= -0.0000001 && w >= -0.0000001 && u+w <= 1.0000001 {
+                let iz = a.z+u*ab.z+w*ac.z
+                let i = y*p.width+x
+                if iz > out.depth[i] {
+                    if f.masked && !coverage_pass(color,f,p,reference_ray(p,x,y),1.0/iz) {
+                        out.discarded += 1
+                    } else {
+                        out.depth[i] = iz
+                        out.face[i] = id
+                    }
+                }
+            }
+            u += ux
+            w += vx
+        }
+    }
+}
+
+priv fn ref_clip(mut polygon:Vec<Point>,mut temp:Vec<Point>,axis:Point,limit:f64) {
+    if polygon.is_empty() { return }
+    let prev = polygon[polygon.len()-1]
+    let a = dot(prev,axis)-limit
+    temp.clear()
+    for p in polygon {
+        let b = dot(p,axis)-limit
+        if (a < 0.0) != (b < 0.0) { temp.push(ref_mix(prev,p,a/(a-b))) }
+        if b >= 0.0 { temp.push(p) }
+        a = b
+        prev = p
+    }
+    polygon.clear()
+    for p in temp { polygon.push(p) }
+}
+
+priv fn reference_pass(pass:ChunkPass,water:f64,main:bool,faces:[ReferenceFace],
+                       first:[u64],color:TextureAtlas) -> ReferenceTarget {
+    let p = pass.lens
+    let result = reference_target(p)
+    let polygon = Vec.with_capacity<Point>(8)
+    let temp = Vec.with_capacity<Point>(8)
+    let near = near_plane(p.camera)
+    let offset = dot(p.camera.eye,p.forward)
+    for d in pass.draws {
+        let slot = d.handle.slot
+        for i in first[slot]..first[slot+1] {
+            let f = faces[i]
+            if f.wet && !main { continue }
+            polygon.clear()
+            polygon.push(f.a)
+            polygon.push(f.b)
+            polygon.push(f.c)
+            if pass.clip_sign != 0.0 {
+                ref_clip(mut polygon,mut temp,v(0.0,pass.clip_sign,0.0),water*pass.clip_sign)
+            }
+            let behind:u64 = 0
+            for a in polygon { if dot(a,p.forward) < offset+near { behind += 1 } }
+            if behind == polygon.len() { continue }
+            if behind != 0 {
+                result.crossings += 1
+                ref_clip(mut polygon,mut temp,p.forward,offset+near)
+            }
+            if p.far_m is .Some(far) { ref_clip(mut polygon,mut temp,ref_mul(p.forward,-1.0),-offset-far) }
+            if polygon.len() < 3 { continue }
+            let a = ref_project(p,projected_space(p,polygon[0]))
+            let b = ref_project(p,projected_space(p,polygon[1]))
+            for j in 2..polygon.len() {
+                let c = ref_project(p,projected_space(p,polygon[j]))
+                reference_span(mut result,f,(i+1).to_u32(),color,a,b,c)
+                b = c
+            }
+        }
+    }
+    result
+}

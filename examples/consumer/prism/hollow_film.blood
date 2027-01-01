@@ -1,0 +1,117 @@
+namespace prism
+
+priv fn hollow_checkpoint(tick:u64) -> bool {
+    tick == 0 || tick == 420 || tick == 564 || tick == 775 || tick == 825 || tick == 1079
+}
+
+// The playable route triggers the complete clip, including its lead-in.
+// One 30 Hz tick spans two 60 Hz audio ticks.
+priv fn hollow_track(bytes:[u8],events:[u64]) -> Option<std.bytes.Bytes> {
+    let wav = rakt.assets.wav(bytes) ?? return .None
+    if wav.rate != 24000 || wav.frames != 70000 || events.len() != 1 || events[0] >= 1080 { return .None }
+    let mix = rakt.audio.silence(2160)
+    let start = events[0]*800
+    if wav.frames > mix.samples.len()-start { return .None }
+    for i in 0..wav.frames {
+        let sample = std.bytes.load_u16_le(bytes,wav.offset+2*i).to_i32()
+        mix.samples[start+i] = if sample < 32768 { sample } else { sample-65536 }
+    }
+    .Some(rakt.audio.wav(mix))
+}
+
+@derive(std.Json)
+priv struct HollowReferencePose {
+    tick:u64
+    stats:rakt.spatial.ReferenceStats
+    pixels_changed:u64
+    checkpoint:str
+}
+
+priv fn hollow_reference_frames(film:bool) -> str needs { std.sys.Fs,std.sys.Clock } {
+    let bytes = std.sys.Fs.read_regular_bounded("ember.wav",140044) ?? return "recording"
+    let dir = if film { "prism-results/mossfall-film" } else { "prism-results/mossfall-reference" }
+    std.sys.Fs.make_dir_all(dir) ?? return "directory"
+    let .Ok(maps) = hollow_materials() else { return "materials" }
+    let world = rakt.physics.World {}
+    if !hollow_world(mut world) { return "world" }
+    let state = HollowState {}
+    let signature = std.hash.Blake3.new()
+    let frames = std.hash.Blake3.new()
+    let events:Vec<u64> = []
+    let poses:Vec<HollowReferencePose> = []
+    let durations:Vec<u64> = []
+    let layers:Vec<rakt.spatial.Indexed> = []
+    let last:Option<bool> = .None
+    for tick in 0u64..1080 {
+        let s = hollow_tick(mut state,world,tick,true)
+        signature.update(std.json.encode(s))
+        if s.chime { events.push(tick) }
+        let inspect = hollow_checkpoint(tick)
+        if !film && !inspect { continue }
+        for slot in 0u64..12 {
+            if !should_upload(slot,s.active,last) { continue }
+            if last is .None { layers.push(hollow_asset(slot,tick,s.near,s.active)) }
+            else { prepare_hollow(mut layers[slot],slot,tick,s.near,s.active,true) }
+        }
+        last = .Some(s.active)
+        let views = hollow_views(s)
+        if views.sky is .None { return "sky" }
+        let t = tick.to_f64()/30.0
+        let start = std.sys.Clock.now()
+        let frame = match rakt.spatial.reference_scene(views,layers.view_of(),maps.items.view_of(),maps.color,maps.roughness,t) {
+            .Ok(result) => move result,
+            .Err(issue) => return "frame_$tick/$issue",
+        }
+        durations.push((std.sys.Clock.now()-start)/1000)
+        if frame.stats.visible == 0 { return "blank_$tick" }
+        let image = rakt.spatial.reference_png(frame) ?? return "png_$tick"
+        frames.update(image.view_of())
+        std.sys.Fs.write_atomic("$dir/frame-$tick.png",image.view_of()) ?? return "frame_$tick"
+        if !inspect { continue }
+        let full = views
+        full.unculled = true
+        let .Ok(all) = rakt.spatial.reference_scene(full,layers.view_of(),maps.items.view_of(),maps.color,maps.roughness,t)
+            else { return "control_$tick" }
+        if frame.rgb.view_of() != all.rgb.view_of() { return "visibility_$tick" }
+        let before = views
+        before.sky = .None
+        before.weather = .{}
+        let .Ok(clear) = rakt.spatial.reference_scene(before,layers.view_of(),maps.items.view_of(),maps.color,maps.roughness,t)
+            else { return "before_$tick" }
+        let prior = rakt.spatial.reference_png(clear) ?? return "legacy_png"
+        std.sys.Fs.write_atomic("$dir/before-$tick.png",prior.view_of()) ?? return "before_write"
+        let changed = 0u64
+        for i in 0..frame.rgb.len() { if frame.rgb[i] != clear.rgb[i] { changed += 1 } }
+        if changed == 0 { return "identical_$tick" }
+        if tick == 825 {
+            let control = views
+            control.point = .None
+            let .Ok(unlit) = rakt.spatial.reference_scene(control,layers.view_of(),maps.items.view_of(),maps.color,maps.roughness,t)
+                else { return "unlit" }
+            if unlit.rgb.view_of() == frame.rgb.view_of() || frame.stats.local == 0 { return "no_light" }
+            let dark = rakt.spatial.reference_png(unlit) ?? return "unlit_png"
+            std.sys.Fs.write_atomic("$dir/unlit-$tick.png",dark.view_of()) ?? return "unlit_write"
+        }
+        poses.push(.{tick:tick,stats:move frame.stats,pixels_changed:changed,
+            checkpoint:std.enc.hex_32(std.hash.blake3(image.view_of()))})
+    }
+    if events.len() != 1 || events[0] != 825 || poses.len() != 6 { return "route" }
+    let pcm = hollow_track(bytes.view_of(),events.view_of()) ?? return "audio"
+    std.sys.Fs.write_atomic("$dir/route.wav",pcm.view_of()) ?? return "audio_write"
+    let audio = std.enc.hex_32(std.hash.blake3(pcm.view_of()))
+    let hash = std.enc.hex_32(signature.finish())
+    let pixels = std.enc.hex_32(frames.finish())
+    let costs = rakt.timing.timing_range(mut durations)
+    "{\"ok\":true,\"backend\":\"cpu\",\"fixed_step\":true,\"film\":$film,\"fps\":30,\"width\":1280,\"height\":720,\"ticks\":1080,\"events\":${std.json.encode(events)},\"gameplay\":\"$hash\",\"frames\":\"$pixels\",\"audio\":\"$audio\",\"poses\":${std.json.encode(poses)},\"render\":${std.json.encode(costs)},\"rss\":${std.json.encode(std.perf.peak_rss_bytes())}}"
+}
+
+pub fn mossfall_reference() -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock } {
+    provide { std.sys.SystemEnv,std.sys.SystemFs,std.sys.SystemStdio,std.sys.Clock.Live } {
+        let args = std.os.args()
+        if args.len() > 1 || (args.len() == 1 && args[0] != "film") { return 2 }
+        let report = hollow_reference_frames(!args.is_empty())
+        if !report.starts_with("{") { std.sys.Stdio.eprintln(report); return 1 }
+        std.sys.Stdio.write_out("$report\n") ?? return 3
+        0
+    }
+}

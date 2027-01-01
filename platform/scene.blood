@@ -100,6 +100,32 @@ priv fn scene_surfaces(mut g:Renderer,v:rakt.spatial.SceneViews) -> Result<u64,s
     .Ok(scene_bytes(a)+scene_bytes(b)+scene_bytes(c))
 }
 
+priv fn weather_record(mut bytes:std.bytes.Bytes,w:rakt.spatial.SceneWeather) {
+    vector(mut bytes,rakt.spatial.v(w.haze_per_m,w.waves,w.rain),if w.contact { 1.0 } else { 0.0 })
+    let zero = rakt.spatial.v(0.0,0.0,0.0)
+    let pane = w.pane ?? rakt.spatial.ScenePane {center:zero,half_width:zero,half_height:0.0}
+    vector(mut bytes,pane.center,pane.half_height)
+    vector(mut bytes,pane.half_width,if w.daylight { 1.0 } else { 0.0 })
+}
+
+test "scene weather appends three vectors without shifting old camera records" {
+    let bytes = std.bytes.Bytes.new()
+    weather_record(mut bytes,.{})
+    assert bytes.len() == 48
+    for n in bytes.view_of() { assert n == 0 }
+    bytes.clear()
+    weather_record(mut bytes,.{rain:0.5,daylight:true,contact:true,pane:.Some(.{
+        center:rakt.spatial.v(1.0,2.0,3.0),half_width:rakt.spatial.v(0.0,0.0,2.5),half_height:1.5})})
+    let data = bytes.view_of()
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,8)) == 0.5
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,12)) == 1.0
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,28)) == 1.5
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,40)) == 2.5
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,44)) == 1.0
+}
+
+// Each bank follows its target pair through track(). After admission the
+// selected bank is idle even when the other one still has a queued reader.
 priv fn scene_constants(g:Renderer,pass:rakt.spatial.ChunkPass,t:f64,y:f64,role:f64,views:rakt.spatial.SceneViews) -> u64 needs { Cocoa } {
     let bytes = chunk_record(pass,t,y)
     vector(mut bytes,rakt.spatial.v(g.mask_cutoff.to_f64()/255.0,role,0.0),0.0)
@@ -112,7 +138,26 @@ priv fn scene_constants(g:Renderer,pass:rakt.spatial.ChunkPass,t:f64,y:f64,role:
         vector(mut bytes,zero,0.0)
     }
     rakt.atmosphere.append_sky_record(mut bytes,views.sky)
+    weather_record(mut bytes,views.weather)
+    let bank = g.scene_uniforms
+    let old = if role == 0.0 { bank.light } else if role == 1.0 { bank.mirror } else { bank.camera }
+    let dst = shared_contents(old,bytes.len())
+    if dst != 0 {
+        let _ = Cocoa.store_bytes(dst,bytes.view_of())
+        return old
+    }
     buffer(g.device,bytes)
+}
+
+priv fn install_uniform(mut updates:SceneUpdates,mut slot:u64,next:u64) -> bool needs { Cocoa } {
+    if next == 0 { return false }
+    if next == slot { updates.uniform_writes += 1 }
+    else {
+        drop_object(slot)
+        slot = next
+        updates.uniform_allocations += 1
+    }
+    true
 }
 
 priv fn resolve_scene(g:Renderer,cmd:u64,target:u64,camera:u64,light:u64) -> bool needs { Cocoa } {
@@ -162,12 +207,11 @@ priv fn draw_scene(mut g:Renderer,v:rakt.spatial.SceneViews,t:f64,live:bool,fram
     let .Ok(added) = scene_surfaces(mut g,v) else { return .Err("scene_targets") }
     if spare == 0 && scene_spare(g) != 0 { drop_scene_spare(mut g) }
     let light = scene_constants(g,g.scene_plan.shadow,t,v.water_y,0.0,v)
+    if !install_uniform(mut g.updates,mut g.scene_uniforms.light,light) { return .Err("camera_buffer") }
     let mirror = scene_constants(g,g.scene_plan.mirror,t,v.water_y,1.0,v)
+    if !install_uniform(mut g.updates,mut g.scene_uniforms.mirror,mirror) { return .Err("camera_buffer") }
     let camera = scene_constants(g,g.scene_plan.camera,t,v.water_y,2.0,v)
-    defer drop_object(light)
-    defer drop_object(mirror)
-    defer drop_object(camera)
-    if light == 0 || mirror == 0 || camera == 0 { return .Err("camera_buffer") }
+    if !install_uniform(mut g.updates,mut g.scene_uniforms.camera,camera) { return .Err("camera_buffer") }
     let cmd = Cocoa.send(g.queue,Cocoa.sel(c"commandBuffer"))
     if cmd == 0 { return .Err("command_buffer") }
     let a = std.sys.Clock.now()

@@ -200,6 +200,8 @@ Call `detail_inspect` with `{"sample":{"pose":0,"instance":5400}}`. It replays t
 
 The object is still in the field at pose 299. Its sphere is outside the current frustum. A visible tier with a missing mesh instead points to the consumer's asset selection or submission. The tool reports the fixed benchmark only. For another game, expose its own per-camera `DetailCounts` and history from `select_detail`.
 
+For [Mossfall](mossfall.md#continuous-replay-and-paired-controls), run `blood run prism.mossfall_inspect --release -- 825 lit` in the standalone export. Read `state` for collision and lamp state, `inventory` for the selected courier tier and `decisions` for triangle counts in the light, reflection and camera passes. The `png_base64` image is the 1280 × 720 CPU reference. At the same tick, use `color`, `depth`, `normals`, `material`, `owners`, `shadow` or `lod` to inspect an individual 320 × 180 geometry map.
+
 For a tree behind a masked occluder, use [Prism's standalone query](visibility.md#masked-ridge-views). Run `blood run prism.ridge_inspect -- 0 0 8` in the exported consumer. Tree 8 is occluded in the camera but remains exposed when the second argument selects the light (2).
 
 ## Investigate the 3D gate

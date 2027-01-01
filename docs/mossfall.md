@@ -2,7 +2,7 @@
 
 A moving geometry and interaction test in an external Blood game. A courier waits by a lamp on the lakeshore. At 30 ticks per second, the automatic path takes 36 seconds. The camera walks through a shelter, looks through an opening and approaches the courier. The interaction changes the lamp and face colours. The last turn looks across the water.
 
-The [waterfall comparison](mossfall-waterfall.md) shows the connected panels at the final route pose.
+[Watch the fixed-step walk with sound](evidence/mossfall-route.mp4) or [reproduce the 720p checkpoints](#continuous-replay-and-paired-controls). The [waterfall comparison](mossfall-waterfall.md) shows the connected panels at the final route pose.
 
 ## Inspect the geometry
 
@@ -97,6 +97,59 @@ For the before run, export [4f4126b](https://github.com/notakshayp/rakt/commit/4
 | Strip below the sightline | All false | All true |
 
 The probe exited 1 before the change and 0 after it. Both complete 1,080-tick CPU routes produced the same gameplay and mesh digests, 218 reachable ticks, the cue at tick 825, and identical bytes for all 49 PNGs and six pose records. This exercises the shared gameplay and collision logic. Foreground Metal and frame pacing are measured separately.
+
+## Continuous replay and paired controls
+
+[Watch the 36-second walk with sound](evidence/mossfall-route.mp4). This is a fixed-step CPU recording from the public game. The camera and light render at 1280 × 720 and 768 × 432 respectively. The reflection uses the camera extent. There are 1,080 consecutive frames at 30 Hz. The route starts above the tree line, passes wet gravel and a pane of glass, stops at the courier, switches on the lamp and turns to the falls.
+
+The original, low-polygon geometry is intentional here. Use these pairs to isolate shading changes. Both sides have identical geometry, inputs, camera, seed 7 and tick. The left side disables the sky and outdoor effects in the new CPU reference. The right side uses the game's frozen sky and weather. Neither side is a device capture.
+
+| Tick | Clear control | Outdoor lighting |
+| --- | --- | --- |
+| 0 · Ridge | ![Clear ridge](evidence/mossfall-clear-0.png) | ![Ridge in light rain](evidence/mossfall-lit-0.png) |
+| 564 · Window | ![Open frame](evidence/mossfall-clear-564.png) | ![Sky reflected from the pane](evidence/mossfall-lit-564.png) |
+| 825 · Lamp | ![Clear lighting at the courier](evidence/mossfall-clear-825.png) | ![Contact shadow at the courier](evidence/mossfall-lit-825.png) |
+| 1079 · Falls | ![Still water](evidence/mossfall-clear-1079.png) | ![Reflection on moving water](evidence/mossfall-lit-1079.png) |
+
+[Disable just the finite point source at tick 825](evidence/mossfall-dark-825.png) to isolate its effect. The lamp mesh retains its lit tint. An independent range test puts the whole receiving triangle beyond a 0.5 m light and then within reach of a 1 m light. The existing geometry diagnostic checks that switching the lamp leaves the ridge, ground and waterfall unchanged.
+
+Continue inside the independent export above. The first command renders six checkpoints. The second writes every frame and the sound track. Only encode a successful export.
+
+```sh
+blood run prism.mossfall_reference --release
+blood run prism.mossfall_reference --release -- film
+cd prism-results/mossfall-film
+ffmpeg -framerate 30 -start_number 0 -i frame-%d.png -i route.wav -map_metadata -1 \
+  -c:v libx264 -preset medium -crf 21 -maxrate 1950k -bufsize 2600k -vf 'scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format=yuv420p' \
+  -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a aac -b:a 96k -movflags +faststart Mossfall.mp4
+ffprobe -v error -count_frames -show_entries stream=codec_name,nb_read_frames,duration,avg_frame_rate,sample_rate,width,height -of compact Mossfall.mp4
+```
+
+On Linux x86-64 with Blood 0.0.19 the six camera images matched unculled controls for all 5,529,600 pixels. Every checkpoint crossed the near plane. At tick 564 glass contributed to 530,915 pixels. At tick 825 the light reached 254,202 pixels including 72,606 with screen-space contact. At tick 1079 the stream showed reflected geometry on 230,742 pixels. The input digest is `67fb5a7a9edb8079d9bdb254ba77fe04b973f502e5cbc6778a908fdd2bb4a325`. The recording starts the 70,000-sample public clip at sample 660,000 of 864,000 (tick 825 at 24 kHz). The clip contains 8,401 quiet samples before its first nonzero sample. The portable benchmark compares the complete waveform, including both silent margins, byte for byte.
+
+The full Linux capture rendered 1,080 distinct images. In that shared build environment the offline renderer reported p50 490.222 ms, p95 1,384.226 ms, p99 1,955.014 ms and peak process RSS 45,228,032 bytes. It misses a 33.3 ms budget at every reported percentile. Those timings describe CPU rendering without PNG encoding. The M5 presentation result remains open.
+
+The [CPU reference](../engine/reference_scene.blood) clips to the water half-space and the lens, interpolates vertex colours and UVs on the source plane, tests opacity before writing depth and filters colour and roughness at the projected mip level. It resolves the independent light and reflection lists, the atmospheric exposure, a vertical pane, distance haze, rain, rippled water and a shoreline term. The CPU uses source face normals and a nearest mip level. Metal uses derivatives, quantized targets and trilinear filtering. Their agreement test compares the 36 individual draw decisions per pose, gameplay and the cue. Within each renderer culling must preserve its own image exactly. Screen-space contacts can only account for visible blockers. The glass reflects the sky and a rim highlight. It does not render another camera.
+
+Use `blood run prism.mossfall_inspect --release -- 825 normals` for an agent-readable image plus the exact state, selected tiers and all decisions. The first argument accepts ticks 0 through 1079. Choose `color`, `depth`, `normals`, `material`, `shadow`, `lod` or `owners` for a 320 × 180 diagnostic, or `lit` for a 1280 × 720 resolve. Decode `png_base64` as a PNG. The query replays from tick zero and needs no previous capture or display.
+
+## Reuse across animation frames
+
+The standalone route compares full index generation with the last successfully submitted topology. The meadow, falls and lamp keep fixed indices. Only the courier's switches between the far tier, open eyes and closed eyes require a new pair. A short proof can jump over several blinks. A manual player can reverse at the detail boundary. Neither path guesses the previous topology from the current tick.
+
+| CPU replay measure | [Previous revision](https://github.com/notakshayp/rakt/commit/c722ce3906fa8c0d787c4c7eb42a7c001f9f49c3) | This route |
+| --- | ---: | ---: |
+| Vertex-only updates | 2,158 | 3,229 |
+| Generated index bytes | 6,162,768 | 226,536 |
+| Total packed bytes submitted | 60,406,928 | 54,470,696 |
+| Indices inspected on upload | 1,540,692 | 56,634 |
+| Camera triangles | 10,773,658 | 10,773,658 |
+| Warm mesh allocations | 0 | 0 |
+
+The CPU totals exclude Metal allocations. All 49 prior geometry PNGs matched. The five later pose receipts changed only in cumulative uploaded bytes. The first matched exactly. CPU timing varied with load, so these results establish the byte and work counts only. The fixed-step renderer reports its own render cost excluding PNG encoding. Compare the M5 budget only with `walk` presentation receipts.
+
+The renderer writes to shared Metal buffers only after checking `storageMode`, `length` and `contents`. The new native bindings are `contents` and `memcpy`. A queued reader forces a fresh vertex buffer. Two sets of camera, light and reflection uniforms rotate with the target sets. Shutdown drains submissions before freeing either set. For the synchronous 1,080-frame walk, check `updates` for 21 full pairs, 3,229 in-place vertex writes, zero replacement vertex allocations, three uniform allocations and 3,237 in-place uniform writes. These are device test requirements. Use the recorded counters to check the result on a Mac.
+
 
 ## Historical geometry comparisons
 
@@ -236,15 +289,15 @@ The app checks for the native arm64 executable produced by this build before ope
 
 To switch modes change the marker, sign again and reopen. Check `prism-results/mossfall-<mode>.json` for a fresh success report. The app uses the same resident scene renderer in each mode.
 
-* `proof` captures six pairs with culling enabled and disabled, checks the planned draw counts and records the replay digest. The comparison is between two Metal submissions at each pose. At tick 825 a separate upward view saves the legacy sky, noon and midnight in `sky-*-825.png`. The noon and midnight center pixels must match the CPU sky within one code value per channel. The three captures happen outside the timed walk.
+* `proof` captures six pairs with culling enabled and disabled, checks the planned draw counts and records the replay digest. The comparison is between two Metal submissions at each pose. Each pose also produces a clear control, `before-<tick>.png`, with sky and weather disabled. At tick 825 a separate upward view saves the legacy sky, noon and midnight in `sky-*-825.png`. The noon and midnight center pixels must match the CPU sky within one code value per channel. The three captures happen outside the timed walk.
 * `walk` plays the automatic route in a window and fires the sound. It records work time including synchronization, completion intervals, GPU timing and peak RSS. The separate `display` summary uses Metal presentation timestamps, with at most two retained drawables and a 100 ms deadline per receipt. Waiting can slow the next frame. Manual play uses the original input path without sampling.
 
   The first 30 frames are warmup. The clock order check spans the entire capture, including any received warmup timestamps. The reported intervals exclude warmup. Display samples 1 through 1,050 correspond to ticks 30 through 1,079. A complete measurement needs 1,049 consecutive intervals and all 1,050 focus, input and GPU samples. Read `display.interval` for p50, p95, p99 and the maximum in microseconds, `display.input` for input sampling to presentation, and `display.missed_30` for intervals over 33,333 µs. A complete measurement can miss the target. Check `display.target_30` separately. The 30 Hz walk cannot establish 60 Hz throughput.
-* `film` writes 1,080 fixed-step frames in `prism-results/mossfall/`. To mux the existing cue at tick 825 after a successful capture, run the command below. This is an offline export.
+* `film` writes 1,080 fixed-step frames and a 36-second `route.wav` in `prism-results/mossfall/`. To mux the sample-aligned cue after a successful capture, run the command below. This is an offline export.
 * `play` accepts input. The gameplay digest can diverge from the automatic route.
 
 ```sh
-ffmpeg -framerate 30 -start_number 0 -i prism-results/mossfall/frame-%d.png -itsoffset 27.5 -i ember.wav -map_metadata -1 -c:v libx264 -pix_fmt yuv420p -c:a aac -t 36 Mossfall.mp4
+ffmpeg -framerate 30 -start_number 0 -i prism-results/mossfall/frame-%d.png -i prism-results/mossfall/route.wav -map_metadata -1 -c:v libx264 -pix_fmt yuv420p -c:a aac -t 36 Mossfall.mp4
 ```
 
-The automated hardware pass requires a fresh gameplay digest match, six paired images, the cue at tick 825 and 1,080 GPU timings. Device execution with the new materials, the film, actual display pacing and the M5 budget remain unverified here. This fixture uses procedural moving geometry and a finite point light at the lamp. Skinned facial animation, glass and the final surface and weather treatment still need integration for [#3](https://github.com/notakshayp/rakt/issues/3).
+The automated hardware pass requires a fresh gameplay digest match, six paired images, the cue at tick 825 and 1,080 GPU timings. The Metal capture, display pacing and M5 budget remain unverified here. Read the five entries of `warm_work_and_encodes` in order as work, shadow encoding, reflection encoding, camera encoding and resolve encoding. Rank the final four by p95 to find the most expensive CPU encoder. The GPU timing covers a whole frame. The fixture uses procedural moving geometry and a finite point light. Skinned facial animation, layered surface detail and temporal antialiasing still need integrated hardware evidence for [#3](https://github.com/notakshayp/rakt/issues/3).
