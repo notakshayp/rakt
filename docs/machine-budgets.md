@@ -178,6 +178,18 @@ Gate on status 0 only. A regression returns 1. Missing evidence, an incompatible
 
 The [shared row](benchmarks.md) saves `machine-receipt.json` and times an independent planted sort. Its verdict covers the control on that host. The separate fleet row stays skipped until the operator supplies all four histories. These isolated CPU prices do not establish GPU frame time, foreground presentation or sustained thermals.
 
+### Count independent observations
+
+Each history, fleet and paired comparison accepts a capture only once.
+The engine fingerprints the validated capture, including its station,
+revision, game, raw samples and retries. Renaming a file, copying it,
+adding JSON whitespace or reordering fields cannot supply another reading.
+Reusing one AB pair five times or a single baseline ten times returns 2.
+A separate run at the same revision can still count, even if its median
+prices happen to match. Two readings identical down to every sample count
+as one. This check detects accidental reuse. It cannot establish where a
+recording came from.
+
 ### Confirm a slowdown on a busy host
 
 A single comparison can flag unrelated steps if the processor clock
@@ -214,3 +226,38 @@ miss returns 1. Intermittent changes, other budget misses, fewer than four
 usable pairs, a noisy first baseline or an undetected plant prevent a
 pass. A control can never approve a release. This test helps identify the
 step to investigate. The stricter history and fleet gates still apply.
+
+### Replay the Linux measurements
+
+These [three recordings](evidence/calibration) contain the samples,
+retries, measured prices and selected quality for 30 full routes on one
+Linux x86-64 host. The workload ran on one logical processor of an
+AMD EPYC 7763 with Blood 0.0.19, full LTO. Use the saved data to test
+attribution independently of the speed of the computer doing the replay.
+
+Run each command separately. The first returns 1 for a confirmed slowdown.
+Both controls return 2 with a report because their results are inconclusive.
+The replay recomputes the result from each recording.
+
+```sh
+blood run rakt.calibrate -- replay docs/evidence/calibration/lamps.json
+blood run rakt.calibrate -- replay docs/evidence/calibration/same.json
+blood run rakt.calibrate -- replay docs/evidence/calibration/parent.json
+```
+
+| Five pairs each | Repeated changes | Usable budget pairs | Baseline misses | Candidate misses |
+| --- | --- | ---: | ---: | ---: |
+| Eight sorts at 64 lamps | CPU and bytes at that setting | 4 | 0 | 1 |
+| Same binary on both sides | None | 5 | 2 | 4 |
+| First parent against candidate | None | 3 | 0 | 0 |
+
+The plant and same-binary control used [8381d76](https://github.com/notakshayp/rakt/commit/8381d76c2d8857f9d5f84681c37afb0bc6667bb9).
+The third recording compared [d3f24c2](https://github.com/notakshayp/rakt/commit/d3f24c23ef925c964b1fe5a1a9ef4ec78ca9262c)
+to that revision. At 64 lamps the planted CPU median rose from 247,102 to
+2,046,159 ns, and allocation traffic rose from 1,043,604 to 8,348,832 bytes.
+Each signal appeared five times. Six other increases appeared once each.
+
+The same-binary control missed the budget on both sides. The first parent
+had fewer than four reliable pairs for one timing. Neither control supports
+a regression claim or a release decision. These recordings test the
+detector. The fleet gate still needs current results from the four stations.
