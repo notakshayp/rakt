@@ -41,7 +41,7 @@ Expect `ok` and `mural.fallback` to be true, three views with 100,000 visible ID
 
 Blood 0.0.19 release game, Linux x86-64, Mesa llvmpipe (LLVM 19.1.7, 256 bits) with validation. The camera, light and reflection each matched 1,600,000 pixels in RGB, ID and depth, with a depth tolerance of 1e-9. Forcing forty separate indirect calls matched another 1,600,000. Normal execution used one multi-draw call for forty commands, twenty nonempty. The camera selected 51,602 coarse and 48,398 fine tiles for 296,796 triangles.
 
-The mural uses five compute dispatches, 3,141 workgroups, 15,274,980 bytes of scene buffers and 38,400,000 bytes for targets and readback. Camera and reflection writes take 264 bytes each. The light takes 296. The 36 timed views alternate after the four audits with no readback or growth in device storage. Recording starts before preparing the lens and ends after recording rendering. It excludes queue submission and waiting. Frame time includes both. Device timestamps cover work on the driver.
+The mural uses five compute dispatches, 3,141 workgroups, 15,274,992 bytes of scene buffers and 38,400,000 bytes for targets and readback. Camera and reflection writes take 276 bytes each. The light takes 308. The 36 timed views alternate after the four audits with no readback or growth in device storage. Recording starts before preparing the lens and ends after recording rendering. It excludes queue submission and waiting. Frame time includes both. Device timestamps cover work on the driver.
 
 | Release run | Recording p95 (ms) | Device p95 (ms) | Blocking frame p95 (ms) |
 | --- | ---: | ---: | ---: |
@@ -49,7 +49,8 @@ The mural uses five compute dispatches, 3,141 workgroups, 15,274,980 bytes of sc
 | Repeat 1 | 0.861 | 398.096 | 399.702 |
 | Repeat 2 | 0.404 | 263.407 | 263.973 |
 | Repeat 3 | 0.517 | 349.522 | 362.905 |
-| Final replay with boundary audit | 0.417 | 464.052 | 464.668 |
+| Boundary audit | 0.417 | 464.052 | 464.668 |
+| Fractional origin check, loaded host | 2.758 | 418.304 | 450.398 |
 
 Each p95 is the 35th sorted value. These software timings are sensitive to contention. An earlier development run recorded 2.584 ms p95. The MacBook Air target needs the separate host-through-commit trial on that hardware.
 
@@ -68,13 +69,17 @@ Each p95 is the 35th sorted value. These software timings are sensitive to conte
 | Hill | 29,243 | 0 | 245,788 | 2,349 | 44 | 761,702 |
 | Hill with depth | 29,243 | 6,769 | 224,359 | 1,715 | 44 | 710,198 |
 
-All eight comparisons matched, 460,800 pixels per comparison method. The hill kept 16 more objects and 48 more members than the CPU when using depth. In these eight views only CPU-occluded objects produced extra members. The depth pyramid adds nine dispatches and 19,244 cells at 320 × 180. At 100,000 slots this brings the total to fourteen dispatches, 3,447 groups, 96 commands and 22,122,224 bytes of scene buffers. These totals exclude pipeline storage, compiler work and driver overhead.
+All eight comparisons matched, 460,800 pixels per comparison method. The hill kept 16 more objects and 48 more members than the CPU when using depth. In these eight views only CPU-occluded objects produced extra members. The depth pyramid adds nine dispatches and 19,244 cells at 320 × 180. At 100,000 slots this brings the total to fourteen dispatches, 3,447 groups, 96 commands and 22,122,236 bytes of scene buffers. These totals exclude pipeline storage, compiler work and driver overhead.
 
 ## Moving the origin
 
-The eye and each pose are uploaded relative to the eye used by `draw_rows`. The device rounds each offset to float32 before subtraction. To limit the extra rounding error, `draw_view` measures the sum of the absolute X, Y and Z displacements from that original eye. It accepts up to 4,194,304 times the smaller of 0.0001 m and the effective near distance divided by 2,048. With a 0.25 m near plane the limit is 419.4304 m, so the 250 m light move reuses the whole scene. Consecutive small moves do not reset that distance. The guard limits error from moving the origin. Ordinary float32 projection and boundary tolerances still apply.
+The eye and each pose are relative to the eye used by `draw_rows`. Each coordinate has a float32 value and a second float32 value for the part lost on conversion. The three axis W components hold the pose remainders, keeping the stride at 80 bytes. The 112-byte view ends with the eye remainders. For facing and vertex placement, subtract the two high parts and the two low parts separately, then add the differences before transforming a vertex. Adding the two parts of each position first would lose the correction.
 
-The [origin check](../examples/consumer/shadecheck/rebase.blood) runs after timing. A tile at Z = 16,777,217 m and an eye at 16,777,216 m round to the same float32 value from the old origin. Reusing those rows would put the tile at zero depth. The check expects the update to fail. It draws once after rebuilding at the new eye and again after moving 2.5 m from a nearby origin. With hiding off, both draws must match the CPU slot, solid color and reverse depth 0.25 at all 32 × 32 pixels. Look for `"origin":{"refused":true,"rebuilt":1024,"reused":1024}` inside `mural`.
+Bounds still use single precision. To limit their rounding error, `draw_view` measures the sum of the absolute X, Y and Z displacements from that original eye. It accepts up to 4,194,304 times the smaller of 0.0001 m and the effective near distance divided by 2,048. With a 0.25 m near plane the limit is 419.4304 m, so the 250 m light move reuses the whole scene. Consecutive small moves do not reset that distance. The guard limits error from moving the origin. Ordinary float32 projection and boundary tolerances still apply.
+
+The [origin check](../examples/consumer/shadecheck/rebase.blood) runs after timing. A tile at Z = 16,777,217 m and an eye at 16,777,216 m round to the same float32 value from the old origin. The bounds exceed the reuse limit, so the check expects the update to fail. It draws once after rebuilding at the new eye and again after moving 2.5 m from a nearby origin. With hiding off, both draws must match the CPU slot, solid color and reverse depth 0.25 at all 32 × 32 pixels. In `mural.origin` expect `refused` to be true and both `rebuilt` and `reused` to equal 1,024.
+
+The nine `clips` pairs compare fresh rows against a successful update from Z = 0. The new eye is at 256 m, 256.000010 m or 255.999993 m. A tile 1.199998 m ahead should cover the middle 26 × 26 pixels at far distances of 1.20 m and 1.21 m, then disappear at 1.199990 m. Every pair checks all 1,024 colors, IDs and depths against each other. It also checks coverage, tile color and reverse depth against the projected square. Both `wrong` and `changed` must be zero, including when the tile is just beyond the far plane.
 
 ## Moving cameras
 
