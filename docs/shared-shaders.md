@@ -34,9 +34,10 @@ let text = rakt.shade.write(k,.Metal)
 ```sh
 blood run shadewrite.main
 blood run shadecheck.main --release
+blood run shadecheck.main --release -- frustum
 ```
 
-The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, reflections, fog, bounced light, talking heads, upscaling, lamps and decals on a Vulkan device and compares them with the CPU. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
+The first writes every text to `prism-results/shade`. The second runs contact shadows, their smoothing, reflections, fog, bounced light, talking heads, upscaling, lamp and sun depth, lighting and decals on a Vulkan device and compares them with the CPU. The third checks [stable draw-list compaction](draw-list.md#device-frustum-candidates) on the same device. It needs what [Linux](linux-vulkan.md#what-you-need) needs.
 
 | Measured in three views of 320 × 180 | Contact shadows | Smoothed |
 | --- | ---: | ---: |
@@ -44,7 +45,7 @@ The first writes every text to `prism-results/shade`. The second runs contact sh
 | Pixels that differ by more than 0.01, of 172,800 | 2 | 0 |
 | Largest difference | 0.11 | 0.007 |
 
-Two pixels lie on a border where single precision picks the neighbour.
+Two pixels lie on a border where single precision picks the neighbour. Each stage uses 900 groups in one dispatch. Depth, normals, both outputs and parameters took 1,382,464 and 1,382,452 bytes with a 2 MiB limit per stage.
 
 `rakt.kernels.fog` and `fog_sum` do the work of [`rakt.haze.fill`](fog-and-clouds.md). `rakt.haze.fog_numbers`, `rakt.haze.puff_rows`, `rakt.lamps.lamp_rows`, `lamp_tiles` and `sun_rows` prepare what they read. The device keeps the boxes of the frame before.
 
@@ -137,6 +138,7 @@ Blood 0.0.19 and [Vulkan validation](linux-vulkan.md#what-you-need).
 export VK_LAYER_DUPLICATE_MESSAGE_LIMIT=100
 blood run shadecheck.main --release -- glow-cleanup allocation
 blood run shadecheck.main --release -- glow-cleanup dispatch
+blood run shadecheck.main --release -- glow-cleanup pending
 blood run shadecheck.main --release -- glow-origin moving
 ```
 
@@ -146,6 +148,12 @@ The command recorder refuses the oversized count before it calls Vulkan.
 Both fixtures preserve the original error and report zero output rows.
 The shared suite requires both output streams to be free of validation
 messages. The normal route checks 12 reports across the three house origins.
+
+The `pending` fixture submits an actual frame and simulates a fence timeout (2) followed by a device idle allocation error (-1). Neither result proves that the buffers can be freed. The submitter retains all buffers and pipelines until [the same Vulkan fence completes](https://docs.vulkan.org/refpages/latest/refpages/source/vkWaitForFences.html) or the device reports loss. Persistent driver errors can therefore block cleanup. A real second submission reuses the command buffer and the reset fence. On llvmpipe with validation 1.4.309 the fixture returned the original timeout, published no frame and produced no validation messages.
+
+```json
+{"ok":true,"software":true,"fault":"vkWaitForFences took too long (vkDeviceWaitIdle -1, fence completed)","code":2,"rows":0,"simulated_waits":true,"reused":true}
+```
 
 For the success-only control, use the revised test commands and move the
 retained-buffer, frame-buffer and pipeline releases in `glow_on` back to the
@@ -427,18 +435,25 @@ These nearest-rank percentiles include first frames. In each large pair, the sec
 
 ### Lamps
 
-`rakt.kernels.shine` does the work of [`rakt.lamps.arriving`](lamps.md) for every pixel: the short list of lamps for its box, their shadows, and the sun with its rings. Fog uses the same source for lamps and shadows. The CPU still draws the shadow pictures.
+In the exported SDK, run `blood run shadecheck.main --release -- shadow-tiles` with [Vulkan validation](linux-vulkan.md#what-you-need). Expect `ok` to be true, four market rows and no validation messages. Each row contains separate records for the lamp atlas (`shadow`), the four cascades (`sun`) and lighting.
 
-| 640 × 360 pixels in the night market, with a low sun | 1 lamp | 32 | 256 |
-| --- | ---: | ---: | ---: |
-| Difference in light, of the mean | 0.00004% | 0.00003% | 0.00004% |
-| Pixels that differ by more than a tenth | 0 | 0 | 0 |
-| Difference when every shadow tile is taken from its neighbour | 2.6% | 3.7% | 1.2% to 1.4% |
-| Calls and memory, at most 1 and 48 MiB in the check | 1, 42.6 MiB | 1, 42.6 MiB | 1, 42.7 MiB |
-| Time in six quiet runs on a software device with four cores | 7 ms | 10 to 13 ms | 16 to 21 ms |
-| Time of the CPU version on one core | 21 to 24 ms | 39 to 52 ms | 58 to 71 ms |
+1. The CPU selects at most twelve dirty slots per frame. The example warms four frames and rebuilds their final contents on the device. Use `rakt.lamps.shadow_tile` for each selected face and `sun_tile` for each ring. The same public calls work for an incremental update of a resident atlas.
+2. Blood clips and projects triangles in double precision, relative to the light. It sorts the resulting triangles into 8 × 8 bins. Upload the corners as float4, then the bin offsets and triangle indices as unsigned words. The fourth list is the destination depth buffer. The five unsigned parameters are side, x offset, y offset, stride and whether the depth is perspective corrected.
+3. Dispatch `rakt.lamps.shadow_kernel()` with one invocation per texel. Each invocation finds the nearest triangle or restores the clear depth. Sun depths are signed and linear. Local shadows interpolate inverse depth. The same shader serves all three tile sizes and the four 1,024 × 1,024 cascades. A tile accepts up to 8,192 input triangles and 262,144 bin entries. Route a refused packet to the CPU.
+4. Bind both resulting depth buffers directly to `rakt.kernels.shine`. It computes [the lighting at each surface](lamps.md) from the short lamp list, local shadows and sun. CPU depth never initializes these buffers. The comparison reads them separately.
 
-The shadow pictures take 32 MiB of the memory, 16 for the lamps and 16 for the four rings of the sun.
+Measured with Blood 0.0.19 on Linux x86-64, Mesa llvmpipe with LLVM 19.1.7 and Khronos validation 1.4.309. The 256-lamp views include the moving cart at ticks 60 and 120.
+
+| Market view | Local slots | Local triangle tests | Local depth outliers | Sun triangle tests | Sun depth outliers | Relative mean light error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 lamp | 6 | 1,211,968 | 14 | 14,830,656 | 0 | 0.000158% |
+| 32 | 48 | 5,237,056 | 66 | 14,830,656 | 0 | 0.000078% |
+| 256 at 60 | 48 | 5,297,280 | 56 | 14,830,656 | 0 | 0.000041% |
+| 256 at 120 | 48 | 5,283,264 | 56 | 15,387,776 | 0 | 0.000115% |
+
+Each view compares all 4,194,304 texels of each depth buffer. Unused slots have a distinct guard value and selected slots start with a negative sentinel. Every guard must survive and every sentinel must be overwritten. A depth outlier differs by more than 0.0005 times the greater of one metre and the absolute reference depth. Single precision can change coverage at an edge. The limit is one outlier per 10,000 covered texels. No invalid depths or guard errors are allowed.
+
+The suite allows 8,388,608 candidate tests and 18 MiB for the local atlas including scratch. The cascades allow 16,777,216 tests and 34 MiB including the retained atlas. Each slot or cascade takes one dispatch. Finally one lighting dispatch covers 230,400 pixels and uses at most 48 MiB. Its relative mean error must stay below 0.05%, with at most 100 pixels differing by more than a tenth of the mean. Taking each tile from its neighbour instead changed the light by 1.2% to 3.7%. The software run verifies the calculations. Hardware timing and the Metal comparison remain open in [#163](https://github.com/notakshayp/rakt/issues/163).
 
 #### Local lamps at a large origin
 
@@ -713,7 +728,7 @@ The failure controls exercise resource ownership on software Vulkan.
 
 ## Limits
 
-- Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling, lamps with their shadows and decals are written this way so far. The original `fog` pass refuses simulation grids. Use `fog_cells` to supply one. [#209](https://github.com/notakshayp/rakt/issues/209) lists the rest.
+- Only contact shadows, their smoothing, reflections, fog, bounced light, bending characters, upscaling, lamps with their shadows, draw-list frustum selection and compaction, and decals are written this way so far. The original `fog` pass refuses simulation grids. Use `fog_cells` to supply one.
 - The Vulkan device was a software one. No time on graphics hardware is known.
 - The HLSL text compiles with `glslangValidator`. Microsoft's compiler has not seen it, and it has not run.
 - Lists only. Pictures, samplers, counters and shared memory within a group are missing.

@@ -6,7 +6,7 @@ namespace shadecheck
 @derive(std.Json)
 priv struct GlowRow { calls:u64, bytes:u64, scene:u64, frame:u64, rows:u64, groups:u64, places:u64, mean:f64, light:f64, worst:f64, stored:f64, wrong_seen:f64, device_ns:u64, cpu_ns:u64, door_blocks_home:bool, door_blocks_parked:bool }
 priv struct Ready { module:u64, pipeline:u64 }
-priv enum GlowFailure { Clean, Allocation, Dispatch }
+priv enum GlowFailure { Clean, Allocation, Dispatch, Pending }
 priv fn ready(mut d:vulkan.Device,mut p:vulkan.Pen,k:rakt.shade.Kernel) -> Result<Ready,vulkan.Fault> needs { vulkan.Vk, vulkan.Heap, std.sys.Process, std.sys.Fs } {
     let .Ok(s) = rakt.shade.write(k,.Glsl) else { return .Err(.{call:"write",code:-1}) }
     let words = vulkan.compile(s,"comp","prism-results/shade/run-${k.name}") ?? return .Err(.{call:"glslang",code:-1})
@@ -79,14 +79,8 @@ priv fn glow_on(mut d:vulkan.Device,mut p:vulkan.Pen,mut out:Vec<GlowRow>,scene:
             if !vulkan.run(d,mut p,made[k].pipeline,w,groups) { return .Err(.{call:"dispatch",code:-1}) }
             vulkan.settle(d,mut p)
         } }
-        let ns = match vulkan.finish(mut d,mut p) {
-            .Ok(x) => x,
-            .Err(e) => {
-                // A failed fence wait can leave this submission using its buffers.
-                let _ = vulkan.Vk.wait_idle(d.handle)
-                return .Err(move e)
-            }
-        }
+        let submitted = if failure is .Pending { vulkan.finish_wait_control(mut d,mut p) } else { vulkan.finish(mut d,mut p) }
+        let ns = match submitted { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
         let back:Vec<f32> = Vec.with_capacity(n*rakt.bounce.returned())
         for i in 0..n*rakt.bounce.returned() { back.push(vulkan.getf(lists[10],i).to_f32()) }
         let groups = s.counts.len()
@@ -110,9 +104,9 @@ priv fn glow(mut p:vulkan.Pen,mut out:Vec<GlowRow>,scene:u64,frames:u64,bent:boo
 }
 
 @derive(std.Json)
-priv struct GlowCleanup { ok:bool, software:bool, fault:str, code:i32, rows:u64 }
+priv struct GlowCleanup { ok:bool, software:bool, fault:str, code:i32, rows:u64, simulated_waits:bool, reused:bool }
 
-priv fn glow_cleanup_demo(mut p:vulkan.Pen,allocation:bool) -> u8 needs {
+priv fn glow_cleanup_demo(mut p:vulkan.Pen,allocation:bool,pending:bool) -> u8 needs {
     vulkan.Vk,vulkan.Heap,std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio
 } {
     let d = match vulkan.open(mut p,"",true,[]) {
@@ -120,13 +114,16 @@ priv fn glow_cleanup_demo(mut p:vulkan.Pen,allocation:bool) -> u8 needs {
     }
     defer vulkan.shut(move d)
     let rows:Vec<GlowRow> = []
-    let failure:GlowFailure = if allocation { .Allocation } else { .Dispatch }
-    let expected = if allocation { "forced glow list allocation" } else { "dispatch" }
+    let failure:GlowFailure = if pending { .Pending } else if allocation { .Allocation } else { .Dispatch }
+    let expected = if pending { "vkWaitForFences took too long (vkDeviceWaitIdle -1, fence completed)" } else if allocation { "forced glow list allocation" } else { "dispatch" }
     let (call,code) = match glow_on(mut d,mut p,mut rows,0,40,false,.Some((0.0,16)),false,failure) {
         .Ok(_) => ("",0i32), .Err(e) => (e.call.clone(),e.code)
     }
-    let ok = call == expected && code == -1 && rows.is_empty()
-    let report = GlowCleanup {ok:ok,software:d.kind == 4,fault:call,code:code,rows:rows.len()}
+    // Reuse the same command buffer and fence for a real, uninjected submit.
+    let reused = pending && call == expected && code == 2 && !d.lost &&
+        vulkan.begin(d,mut p) is .Ok(_) && vulkan.finish(mut d,mut p) is .Ok(_)
+    let ok = call == expected && (if pending { reused } else { code == -1 }) && rows.is_empty()
+    let report = GlowCleanup {ok:ok,software:d.kind == 4,fault:call,code:code,rows:rows.len(),simulated_waits:pending,reused:reused}
     std.sys.Stdio.write_out("${std.json.encode(report)}\n") ?? return 3
     if ok { 0 } else { 1 }
 }
