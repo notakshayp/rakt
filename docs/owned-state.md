@@ -48,6 +48,12 @@ poses still support updates. Some older APIs also support edits to a
 requested shape. They keep private storage and compare the request to a
 private copy of its original dimensions. Keep those runtime checks.
 
+For an animation player, the editable pose must still match the number
+of joints in the compiled rig. Use a separate pose when drawing a model
+with fewer joints. If you replace the active pose with one of a different
+size, `advance_into` empties its marker output and returns `.None` without
+moving the player. Restore the matching pose to resume the same tick.
+
 For entity poses, reserve working space with `rakt.entities.pose_buffer(table)`.
 For animation rule traces, use `rakt.motion.trace_for(chart)` in place of
 `news_for(chart)`. Only the engine changes the decision buffer and its
@@ -98,10 +104,13 @@ The CPU reference uses seed 213 and starts 256 independent sessions. The
 game edits a scene, advances a simulation separately, transfers a gamepad
 action, retires and reuses a mesh slot, logs shader misses, draws a pixel,
 checks direct sound travel time and reuses shadow pages over two frames.
-The redraw count includes the page checks. Expect the exact report below.
+The redraw count includes the page checks. A separate 256-tick animation
+changes the sampling interval, draws a smaller rig just before tick 97
+and returns to the original player. The clip must emit its one marker at
+tick 97 and move the root one metre per tick. Expect the report below.
 
 ```json
-{"ok":true,"seed":213,"placed":256,"connected":256,"drawn":256,"heard":256,"colors":2070696188}
+{"ok":true,"seed":213,"placed":256,"connected":256,"drawn":256,"heard":256,"advanced":256,"colors":2070696188}
 ```
 
 The shared [benchmark suite](benchmarks.md) also compiles a small external
@@ -127,8 +136,10 @@ revision. In one, replace just the new field modifiers from the diff against
 that base with spaces of the same length. Leave the constructors and call
 sites identical. Build `blood build prism.hotpaths --release -o hot` in both
 exports and use `cmp` on the executables. This measures whether the field
-checks add any instructions, independent of timing noise. A full branch
-comparison also includes factory changes outside the frame loop.
+checks add any instructions, independent of timing noise. For the full branch,
+run `blood run rakt.compare -- 48117d597c974677a446f547f9ac11f2f3bafd99`.
+It uses full link-time optimization and measures the pose size check,
+root motion and any effects of the new constructors together.
 
 These are deterministic checks on specific public contracts. They do not
 exercise every argument to every public call. No graphics device is needed.
