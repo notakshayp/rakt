@@ -1,0 +1,94 @@
+# Game data and engine state
+
+Games choose settings and supply assets. The engine owns storage whose layout
+depends on those choices. A chunk store, for example, has a list of layouts,
+reusable slots, a serial number and totals. Only the store's namespace can
+change these fields. A game publishes a checked layout, keeps the returned
+handle and retires it through the public API.
+
+```blood
+let store = rakt.spatial.chunk_store()
+let layout = rakt.spatial.chunk_layout(mesh) ?? return false
+let .Ok(h) = rakt.spatial.commit_chunk(mut store,layout,.None) else { return false }
+if rakt.spatial.chunk_stats(store).live != 1 { return false }
+return rakt.spatial.retire_chunk(mut store,h)
+```
+
+## Moving an existing game
+
+The old empty literals and direct writes to engine state are source-breaking
+changes. Use the following calls for fresh state, including in field defaults.
+For example, a field can be declared as
+`world:rakt.physics.World = rakt.physics.world()`.
+
+| Type, relative to `rakt` | Constructor |
+| --- | --- |
+| `acoustics.Geometry` | `rakt.acoustics.empty_geometry()` |
+| `editor.Project` | `rakt.editor.project()` |
+| `entities.World` | `rakt.entities.world()` |
+| `input.Map` | `rakt.input.input_map()` |
+| `lighting.Scene` | `rakt.lighting.scene()` |
+| `live.Access` | `rakt.live.access()` |
+| `look.History` | `rakt.look.no_history()` |
+| `physics.World` | `rakt.physics.world()` |
+| `spatial.ChunkStore` | `rakt.spatial.chunk_store()` |
+| `variants.MissLog` | `rakt.variants.miss_log()` |
+
+Build images with `rakt.spatial.atlas_mips`. For an already cooked image,
+`rakt.spatial.packed_atlas` consumes the islands, levels and bytes together.
+It returns `None` unless the offsets, storage, dimensions and layout agree.
+This validation happens on import. Texture sampling keeps its existing
+checks. The asset bank's color decoder uses the same constructor.
+
+Blood 0.0.19 enforces `priv` at compile time. A game can read fields such
+as the size of a navigation grid. It cannot assemble that grid by hand or
+change one of those fields. Use public queries and commands where available.
+Game-authored inputs such as scenes, pixel data, settings and animation
+poses still support updates. Some older APIs also support edits to a
+requested shape. They keep private storage and compare the request to a
+private copy of its original dimensions. Keep those runtime checks.
+
+## Reproduction
+
+Use Blood 0.0.19. Run `blood test` at the root for the seeded construction
+test. It exercises fog, upscaling, bounced light, hair and decals for 256
+rounds. The test checks derived storage sizes, moves a grid one cell and
+releases the source lists after construction. The color test decodes a
+cooked red texel and checks the returned sample.
+
+In a fresh checkout, export the SDK and run the [consumer](../examples/consumer/ownercheck/main.blood).
+
+```sh
+cp -R LICENSE engine examples/consumer/kit/
+mkdir -p examples/consumer/kit/platform
+cp platform/cocoa.blood platform/device.blood platform/window.blood platform/scene.blood platform/scene.metal examples/consumer/kit/platform/
+cd examples/consumer
+blood check
+blood run ownercheck.main --release
+```
+
+The CPU reference uses seed 213 and starts 256 independent sessions. The
+game edits a scene, advances a simulation separately, transfers a gamepad
+action, retires and reuses a mesh slot, logs shader misses, draws a pixel
+and checks direct sound travel time. Expect the exact report below.
+
+```json
+{"seed":213,"placed":256,"connected":256,"drawn":256,"heard":256,"colors":2070696188}
+```
+
+The shared [benchmark suite](benchmarks.md) also compiles a small external
+package twice. Its first source reads state and edits an input setting.
+The second attempts to write back the same values in 28 representative
+fields. The compiler must identify every field and caller. An unrelated
+build error fails the check. Neither source is executed.
+
+To compare CPU costs, run `blood run rakt.compare -- HEAD^1` on this change
+with an idle host. It alternates the two release builds across 11 paths
+and checks work, allocation counts and timing. For a separate check on
+code generation, use `blood build prism.hotpaths --release --emit ir -o hot.ll`
+in each exported workspace. Compare function bodies by name, grouping
+specializations and resolving branch-weight references. Omit compiler
+symbol hashes and linkage, retain types, offsets, operands and instructions.
+
+These are deterministic checks on specific public contracts. They do not
+exercise every argument to every public call. No graphics device is needed.
