@@ -1,0 +1,172 @@
+namespace ferrycheck
+
+priv fn mac_key(code:u16) -> Key {
+    match code {
+        0 => .Left, 2 => .Right, 13 => .Up, 1 => .Down,
+        123 => .Left, 124 => .Right, 126 => .Up, 125 => .Down,
+        49 => .Use, 36 => .Use, 35 => .Menu, 5 => .Guide, 15 => .Resume,
+        8 => .Captions, 46 => .Sound, 3 => .Detail, _ => .Other
+    }
+}
+
+priv struct Radio { clips:Vec<rakt.mac.SoundClip> = [], on:bool = false, last:u64 = 0, active:u64 = 0 }
+priv fn close_radio(mut r:Radio) needs { rakt.mac.Cocoa } {
+    for i in 0..r.clips.len() { rakt.mac.close_clip(mut r.clips[i]) }
+}
+
+priv fn start_radio(mut r:Radio) -> bool needs { rakt.mac.Cocoa,std.sys.Fs } {
+    let b = recordings() ?? return false
+    for m in b.clips {
+        let wav = rakt.audio.wav(m)
+        r.clips.push(rakt.mac.load_clip(wav.view_of()) ?? return false)
+    }
+    r.clips.len() == 12
+}
+
+priv fn hear(mut r:Radio,g:Landing) -> bool needs { rakt.mac.Cocoa } {
+    let w = g.walk
+    if r.on && (!audible(g) || r.last > w.tick || w.tick == 1) {
+        for c in r.clips { rakt.mac.stop_clip(c) }
+        r.active = 0
+        r.on = false
+    }
+    if !audible(g) { return true }
+    if !rakt.mac.clip_options(r.clips[0],true,if in_room(w) { 0.25 } else { 1.0 }) { return false }
+    if !r.on && !rakt.mac.trigger_clip(r.clips[0]) { return false }
+    r.on = true
+    r.last = w.tick
+    if g.after != 0 { return true }
+    if w.voice != 0 && w.tick == w.said {
+        if r.active != 0 { rakt.mac.stop_clip(r.clips[r.active]) }
+        if !rakt.mac.trigger_clip(r.clips[w.voice]) { return false }
+        r.active = w.voice
+    }
+    if w.noise != 0 && w.tick == w.clack && !rakt.mac.trigger_clip(r.clips[FOLEY+w.noise]) { return false }
+    true
+}
+
+@derive(std.Json)
+priv struct Air {
+    ok:bool = false, complete:bool = false, target:bool = false, frames:u64 = 0
+    launch_us:u64 = 0, peak_rss_bytes:Option<u64> = .None, heat:Vec<u64> = []
+    lost_focus:u64 = 0, missing:u64 = 0, misses:u64 = 0, worst_frame:u64 = 0
+    cpu:Option<rakt.timing.TimingRange> = .None, gpu:Option<rakt.timing.TimingRange> = .None
+    display:Option<rakt.timing.TimingRange> = .None
+}
+
+priv fn air_target(r:Air) -> bool {
+    let period = rakt.timing.display_period_us(FRAME_HZ) ?? return false
+    let cpu = r.cpu ?? return false
+    let gpu = r.gpu ?? return false
+    let display = r.display ?? return false
+    let peak = r.peak_rss_bytes ?? return false
+    r.complete && r.launch_us > 0 && r.launch_us <= 5000000 && peak > 0 && peak <= 600000000 &&
+        cpu.p95_us <= 9000 && gpu.p95_us <= 26000 && display.p95_us <= period
+}
+
+test "ferry Air target accepts rounded 30 Hz timestamps and rejects late p95" {
+    let times = rakt.timing.TimingRange {count:31,p50_us:8000,p95_us:9000,p99_us:9500,peak_us:9500}
+    for missed in [0u64,1,2] {
+        let stamps:Vec<rakt.timing.Presentation> = []
+        for i in 0u64..31 {
+            // Round each absolute timestamp, as the drawable clock does.
+            // Add a real extra refresh period at each missed deadline.
+            let elapsed = i+std.num.min(i,missed)
+            stamps.push(.{frame:i+1,tick:i+1,presented_us:.Some((elapsed*1000000+15)/30)})
+        }
+        let route = rakt.timing.presented_route(stamps.view_of(),FRAME_HZ) ?? { assert false; return }
+        assert route.misses == missed && route.skipped == 0 && route.intervals.count == 30
+        let r = Air {complete:true,launch_us:5000000,peak_rss_bytes:.Some(600000000),
+            cpu:.Some(times),gpu:.Some(times),display:.Some(route.intervals)}
+        if missed == 0 { assert route.intervals.p50_us == 33333 && route.intervals.p95_us == 33334 }
+        if missed == 2 { assert route.intervals.p95_us > 66000 }
+        // A single long frame still counts as a miss, outside p95 here.
+        assert air_target(r) == (missed < 2)
+        r.complete = false
+        assert !air_target(r)
+    }
+}
+
+priv fn air_play(mut report:Air,timed:bool,start:u64) -> str needs { rakt.mac.Cocoa,std.sys.Fs,std.sys.Clock } {
+    let p = rakt.mac.picture_window()
+    defer rakt.mac.close_picture(mut p)
+    if !rakt.mac.open_picture(mut p,"The Last Crossing",1280,720) { return "window" }
+    let g = if timed { trial() ?? return "level" } else { player() ?? return "level" }
+    let s = scenery()
+    let bytes = std.bytes.Bytes.with_capacity(1280*720*4)
+    let radio = Radio {}
+    defer close_radio(mut radio)
+    if !start_radio(mut radio) { return "recordings" }
+    let keyboard = Keyboard {}
+    let cpu:Vec<u64> = []
+    let gpu:Vec<u64> = []
+    let stamps:Vec<rakt.timing.Presentation> = []
+    let begin = std.sys.Clock.now()
+    let limit = if timed { 36000u64 } else { 2592000 }
+    for i in 0..limit {
+        let pool = rakt.mac.Cocoa.pool()
+        defer rakt.mac.Cocoa.drain(pool)
+        let now = std.sys.Clock.now()
+        let due = begin+i*1000000000/FRAME_HZ
+        if now < due { std.sys.Clock.sleep(.{ns:(due-now).to_i64()}) }
+        let work = std.sys.Clock.now()
+        let keys = rakt.mac.picture_keys(p) ?? return if timed { "cancelled" } else { "" }
+        for e in keys { key(mut keyboard,mac_key(e.code),e.down,e.again) }
+        if !rakt.mac.picture_focused(p) {
+            keyboard = .{}
+            if timed { report.lost_focus += 1 }
+        }
+        if timed && i%18000 == 0 && !update(mut g,.{guide:true}) { return "restart" }
+        let b = if timed { Buttons {} } else { controls(mut keyboard,g) }
+        if !update(mut g,b) || (timed && !verified(g,i%18000+1)) { return "step" }
+        if !transfer(mut s,g,mut bytes) || !hear(mut radio,g) { return "picture or sound" }
+        let host = (std.sys.Clock.now()-work+999)/1000
+        let frame = rakt.mac.show_picture(mut p,1280,720,bytes.view_of(),i+1) ?? return "present"
+        report.frames += 1
+        if frame.shown_us is .Some(_) && report.launch_us == 0 { report.launch_us = (std.sys.Clock.now()-start)/1000 }
+        if !timed { continue }
+        if i%900 == 0 || i == limit-1 { report.heat.push(rakt.mac.heat_state() ?? return "heat") }
+        cpu.push(host+frame.upload_us)
+        if frame.gpu_us > 0 { gpu.push(frame.gpu_us) }
+        stamps.push(.{frame:i+1,tick:i+1,presented_us:frame.shown_us})
+    }
+    if !timed { return "" }
+    let route = rakt.timing.presented_route(stamps.view_of(),FRAME_HZ) ?? return "timestamps"
+    report.peak_rss_bytes = std.perf.peak_rss_bytes()
+    report.missing = route.skipped
+    report.misses = route.misses
+    report.worst_frame = route.worst_frame
+    report.display = .Some(route.intervals)
+    let cost = rakt.timing.timing_range(mut cpu)
+    report.cpu = .Some(cost)
+    if !gpu.is_empty() { report.gpu = .Some(rakt.timing.timing_range(mut gpu)) }
+    report.complete = route.intervals.count == limit-1 && route.skipped == 0 && report.lost_focus == 0 &&
+        report.launch_us > 0 && report.peak_rss_bytes is .Some(_) && report.heat.len() == 41 &&
+        report.gpu is .Some(v) && v.count == limit
+    report.target = air_target(report)
+    if report.complete { "" } else { "incomplete" }
+}
+
+// The Cocoa aggregate bindings require a native Apple silicon executable.
+priv fn native_air() -> bool needs { std.sys.Fs,std.sys.Env } {
+    let path = (std.os.argv0_bytes() ?? return false).to_str() ?? return false
+    let executable = std.sys.Fs.read_regular_bounded(path,67108864) ?? return false
+    let data = executable.view_of()
+    data.len() >= 32 && std.bytes.load_u32_le(data,0) == 0xfeedfacf &&
+        std.bytes.load_u32_le(data,4) == 0x0100000c && std.bytes.load_u32_le(data,12) == 2
+}
+
+pub fn air() -> u8 needs { std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Stdio,rakt.mac.Cocoa } {
+    let start = std.sys.Clock.now()
+    let args = std.os.args()
+    let timed = args.len() == 1 && args[0] == "sustain"
+    if !args.is_empty() && !timed { return 2 }
+    if !native_air() { std.sys.Stdio.eprintln("Requires a native Apple silicon build"); return 3 }
+    let pool = rakt.mac.Cocoa.pool()
+    defer rakt.mac.Cocoa.drain(pool)
+    let r = Air {}
+    let reason = air_play(mut r,timed,start)
+    r.ok = reason.is_empty()
+    std.sys.Stdio.write_out("{\"ok\":${r.ok},\"error\":${std.json.encode(reason)},\"run\":${std.json.encode(r)}}\n") ?? return 4
+    if r.ok { 0 } else { 1 }
+}

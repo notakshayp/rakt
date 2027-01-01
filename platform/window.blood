@@ -59,3 +59,101 @@ pub fn show_benchmark_window(win:u64) needs { Cocoa } {
 pub fn window_exposed(win:u64) -> bool needs { Cocoa } {
     win != 0 && (Cocoa.send(win,Cocoa.sel(c"occlusionState")) & 2) != 0
 }
+
+/// A synchronous, top-down BGRA8 picture presenter. Keep the window, layer
+/// and shared upload texture together. The caller owns the game and its clock.
+pub struct PictureWindow {
+    priv renderer:Renderer = .{}
+}
+pub fn picture_window() -> PictureWindow { .{} }
+pub struct PictureKey { pub code:u16, pub down:bool, pub again:bool }
+pub struct PictureTime {
+    pub shown_us:Option<u64>
+    pub gpu_us:u64
+    pub upload_us:u64
+}
+
+pub fn close_picture(mut p:PictureWindow) needs { Cocoa } { shutdown(mut p.renderer) }
+
+pub fn open_picture(mut p:PictureWindow,title:str,width:u64,height:u64) -> bool needs { Cocoa } {
+    if !extent(width,height) || width > 4096 || height > 4096 || p.renderer.device != 0 { return false }
+    p.renderer.device = default_device()
+    if p.renderer.device == 0 { return false }
+    p.renderer.queue = Cocoa.send(p.renderer.device,Cocoa.sel(c"newCommandQueue"))
+    if p.renderer.queue == 0 { return false }
+    p.renderer.scene_window = make_window(title)
+    let win = p.renderer.scene_window
+    if win == 0 || !install(mut p.renderer,window_view(win)) { return false }
+    window_size(win,width,height)
+    let _ = Cocoa.one(p.renderer.layer,Cocoa.sel(c"setFramebufferOnly:"),0)
+    if Cocoa.flag(p.renderer.layer,Cocoa.sel(c"framebufferOnly")) != 0 ||
+       !resize(mut p.renderer,width,height) || !reveal_display(p.renderer) { return false }
+    p.renderer.profile = true
+    p.renderer.main = .{color:texture(p.renderer.device,80,width,height,true),width:width,height:height}
+    if p.renderer.main.color == 0 { return false }
+    show_benchmark_window(win)
+    true
+}
+
+pub fn picture_focused(p:PictureWindow) -> bool needs { Cocoa } {
+    scene_focused(p.renderer) && window_exposed(p.renderer.scene_window)
+}
+
+/// Return both edges. Games must drop held buttons when the window loses focus.
+pub fn picture_keys(p:PictureWindow) -> Option<Vec<PictureKey>> needs { Cocoa } {
+    let win = p.renderer.scene_window
+    if win == 0 { return .None }
+    let app = Cocoa.send(Cocoa.cls(c"NSApplication"),Cocoa.sel(c"sharedApplication"))
+    let mode = string(c"kCFRunLoopDefaultMode")
+    let keys:Vec<PictureKey> = []
+    for _ in 0u64..64 {
+        let ev = Cocoa.event(app,Cocoa.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),std.u64.MAX,0,mode,1)
+        if ev == 0 { break }
+        let kind = Cocoa.send(ev,Cocoa.sel(c"type"))
+        if kind == 10 || kind == 11 {
+            let code = Cocoa.key(ev,Cocoa.sel(c"keyCode"))
+            if code == 53 && kind == 10 { return .None }
+            keys.push(.{code:code,down:kind == 10,again:kind == 10 && Cocoa.flag(ev,Cocoa.sel(c"isARepeat")) != 0})
+        } else { let _ = Cocoa.one(app,Cocoa.sel(c"sendEvent:"),ev) }
+    }
+    let _ = Cocoa.send(app,Cocoa.sel(c"updateWindows"))
+    if Cocoa.flag(win,Cocoa.sel(c"isVisible")) == 0 { return .None }
+    .Some(move keys)
+}
+
+/// Write the shared texture only after the previous copy completed. The
+/// receipt measures the matching drawable, independently of the GPU clock.
+pub fn show_picture(mut p:PictureWindow,width:u64,height:u64,bytes:[u8],id:u64) -> Option<PictureTime>
+    needs { Cocoa,std.sys.Clock } {
+    let s = p.renderer.main
+    if id == 0 || s.color == 0 || width != s.width || height != s.height || bytes.len() != 4*width*height { return .None }
+    let begin = std.sys.Clock.now()
+    let stride = s.width*4
+    let put = Cocoa.sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+    for y in 0..s.height {
+        let area = MetalRegion {x:0,y:y,z:0,w:s.width,h:1,d:1}
+        Cocoa.write_row(s.color,put,mut area,0,bytes[y*stride..(y+1)*stride])
+    }
+    let upload = (std.sys.Clock.now()-begin+999)/1000
+    let drawable = Cocoa.send(p.renderer.layer,Cocoa.sel(c"nextDrawable"))
+    if drawable == 0 { return .None }
+    let target = Cocoa.send(drawable,Cocoa.sel(c"texture"))
+    if target == 0 || Cocoa.send(target,Cocoa.sel(c"width")) != s.width ||
+       Cocoa.send(target,Cocoa.sel(c"height")) != s.height { return .None }
+    let cmd = Cocoa.send(p.renderer.queue,Cocoa.sel(c"commandBuffer"))
+    let blit = Cocoa.send(cmd,Cocoa.sel(c"blitCommandEncoder"))
+    if blit == 0 { return .None }
+    let _ = Cocoa.two(blit,Cocoa.sel(c"copyFromTexture:toTexture:"),s.color,target)
+    let _ = Cocoa.send(blit,Cocoa.sel(c"endEncoding"))
+    if !submit(mut p.renderer,cmd,drawable).is_empty() { return .None }
+    p.renderer.display.front = .{frame:id,drawable:Cocoa.send(drawable,Cocoa.sel(c"retain"))}
+    let .Ok(receipt) = await_display(mut p.renderer,100000) else { return .None }
+    if receipt.frame != id { return .None }
+    .Some(.{shown_us:receipt.presented_us,gpu_us:p.renderer.last_gpu_us,upload_us:upload})
+}
+
+pub fn heat_state() -> Option<u64> needs { Cocoa } {
+    let info = Cocoa.send(Cocoa.cls(c"NSProcessInfo"),Cocoa.sel(c"processInfo"))
+    if info == 0 || Cocoa.one(info,Cocoa.sel(c"respondsToSelector:"),Cocoa.sel(c"thermalState")) == 0 { return .None }
+    .Some(Cocoa.send(info,Cocoa.sel(c"thermalState")))
+}

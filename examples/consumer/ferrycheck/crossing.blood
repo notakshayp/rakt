@@ -1,0 +1,97 @@
+namespace ferrycheck
+
+@derive(std.Json)
+priv struct Trip {
+    detail:bool, restored:bool, ticks:u64 = 0, saves:u64 = 0, moved:u64 = 0
+    changes:Vec<u64> = [], speech:Vec<u64> = [], digests:Vec<str> = []
+}
+
+priv fn tick_ok(w:Walk,t:u64) -> bool {
+    let s = if t < 3600 { 0u64 } else if t < 9000 { 120 } else if t < 14400 { 300 }
+        else if t < 18000 { 480 } else { 600 }
+    if w.tick != t || w.g.second != s || w.g.key != (s >= 120) || w.g.signalled != (s == 600) { return false }
+    let .Some(door) = object(w.g.world,DOOR) else { return false }
+    let .Some(lamp) = object(w.g.world,LAMP) else { return false }
+    door.value == (if s >= 300 { 1i64 } else { 0 }) && lamp.value == (if s >= 480 { 1i64 } else { 0 })
+}
+
+// One digest per lap. Every step includes location and input consequences,
+// including rotations which do not change the story clock.
+priv fn trace_step(mut h:std.hash.Blake3,w:Walk) {
+    let row = [w.tick,w.g.second,(w.cm+6250).to_u64(),w.relay,(w.heading+1).to_u64(),w.stride,
+        w.selected,w.cursor,w.voice,w.said,w.noise,w.clack]
+    let b = std.bytes.Bytes.with_capacity(156)
+    for v in row { b.push_u64_le(v) }
+    for v in w.wires { b.push_u32_le(v) }
+    h.update(b.view_of())
+}
+
+priv fn trip(folder:str,detail:bool,reload:bool) -> Option<Trip> needs { std.sys.Fs } {
+    let r = Trip {detail:detail,restored:reload}
+    let g = landing(folder) ?? return .None
+    for _ in 0u64..2 {
+        if !update(mut g,.{guide:true,detail:g.options.detail != detail}) || !tick_ok(g.walk,0) { return .None }
+        let h = std.hash.Blake3.new()
+        for t in 1u64..18001 {
+            let x = g.walk.cm
+            let previous = g.walk.g.second
+            if !update(mut g,.{}) || !tick_ok(g.walk,t) || !g.warning.is_empty() || g.options.detail != detail { return .None }
+            if x != g.walk.cm { r.moved += 1 }
+            if previous != g.walk.g.second { r.changes.push(t) }
+            if g.walk.said == t { r.speech.push(g.walk.voice) }
+            if t == 9000 {
+                r.saves += 1
+                if reload {
+                    if !reopen(mut g) || !tick_ok(g.walk,t) { return .None }
+                    g.guided = true
+                }
+            }
+            trace_step(mut h,g.walk)
+            r.ticks += 1
+        }
+        r.digests.push(std.enc.hex_32(h.finish()))
+    }
+    if r.speech != [1u64,2,3,4,5,6,7,8,1,2,3,4,5,6,7,8] || r.digests[0] != r.digests[1] { return .None }
+    .Some(move r)
+}
+
+priv fn continuous(folder:str) -> Option<Vec<Trip>> needs { std.sys.Fs } {
+    let trips:Vec<Trip> = []
+    for detail in [true,false] {
+        for reload in [false,true] {
+            let t = trip(folder,detail,reload) ?? return .None
+            if !trips.is_empty() && t.digests != trips[0].digests { return .None }
+            trips.push(move t)
+        }
+    }
+    .Some(move trips)
+}
+
+pub fn crossing() -> u8 needs { std.sys.Stdio,std.sys.Fs } {
+    provide { std.sys.SystemFs,std.sys.SystemStdio } {
+        let trips = continuous("crossing-results") ?? { std.sys.Stdio.eprintln("Ferry step or save mismatch"); return 1 }
+        std.sys.Stdio.write_out("{\"ok\":true,\"hz\":30,\"trips\":${std.json.encode(trips)}}\n") ?? return 2
+        0
+    }
+}
+
+test "ferry resumes the original room after a pending write or damaged next generation" {
+    provide { std.sys.MemFs } {
+        let g = player() ?? { assert false; return }
+        assert update(mut g,.{guide:true})
+        for _ in 0..9000 { assert update(mut g,.{}) }
+        let s = checkpoint(g.walk.g) ?? { assert false; return }
+        let .Ok(write) = rakt.saves.stage(g.folder,1,1,s) else { assert false; return }
+        assert reopen(mut g) && g.seq == .Some(1) && !g.warning.is_empty()
+        assert rakt.saves.publish(mut write) is .Ok(_)
+        assert store_room(g.walk,g.folder,1) is .None
+        std.sys.Fs.write_atomic("crossing-save/slot-1-0.json","{") ?? { assert false; return }
+        assert reopen(mut g) && g.seq == .Some(1) && !g.warning.is_empty() && tick_ok(g.walk,9000)
+        assert store_room(g.walk,g.folder,1) == .Some(2)
+        let bad = s.clone()
+        bad.changes[1].value = 1
+        let .Ok(wrong) = rakt.saves.stage(g.folder,1,2,bad) else { assert false; return }
+        assert rakt.saves.publish(mut wrong) is .Ok(_)
+        assert !reopen(mut g) && tick_ok(g.walk,9000) && generation(g.folder) is .None
+    }
+}
