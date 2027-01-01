@@ -16,6 +16,7 @@ struct SurfaceVertex {
     float3 settings [[flat]];
     uint4 island [[flat]];
     float3 toEye;
+    float receiverY;
 };
 
 // Surface word high byte: 0x80 mapped, 0x40 alpha-tested, 0x20 reflector.
@@ -24,7 +25,16 @@ vertex SurfaceVertex drawWorld(uint index [[vertex_id]], device const uint4 *mes
                                constant Lens &c [[buffer(1)]], device const uint4 *islands [[buffer(2)]]) {
     const uint4 v = mesh[index];
     const float3 world = as_type<float3>(v.xyz);
-    const float3 q = world-c.eye.xyz;
+    float3 q = world-c.eye.xyz;
+    float receiverY = q.y;
+#ifdef RAKT_CLUSTERED_LIGHTS
+    if (c.settings.z > 0.f) {
+        // In a lit pass the two legacy point-lamp rows hold the low
+        // lens offset and the main eye height, split before narrowing.
+        q -= c.point.xyz;
+        receiverY = (world.y-c.energy.x)-c.energy.y;
+    }
+#endif
     const float z = dot(q,c.forward.xyz);
     const float2 xy = float2(dot(q,c.side.xyz),dot(q,c.up.xyz)) + c.lens.xy*z;
     const float4 clip = float4(xy*c.side.w/float2(c.lens.z,90.f),c.forward.w,z);
@@ -35,7 +45,7 @@ vertex SurfaceVertex drawWorld(uint index [[vertex_id]], device const uint4 *mes
     const uint slot = (v.w>>18)&63u;
     const uint4 island = flags == 0xd0u ? islands[slot] : uint4(slot,0,0,0);
     const float repeatCount = (flags == 0xd0u || flags == 0x98u) ? float(1u+((v.w>>16)&3u)) : 1.f;
-    return {clip,world,color.yz*repeatCount,cuts,color,flags,c.settings.xyz,island,-q};
+    return {clip,world,color.yz*repeatCount,cuts,color,flags,c.settings.xyz,island,-q,receiverY};
 }
 
 #ifndef RAKT_MATERIAL
@@ -82,7 +92,11 @@ fragment float4 recordSurface(SurfaceVertex v [[stage_in]], texture2d<float> mas
     bool wet = (v.flags & 32u) != 0;
     float4 texel = atlas.sample(linearMap,v.uv);
     const float alpha = mask.sample(coverage,v.uv).r;
-    const float3 n = cross(dfdx(v.world),dfdy(v.world));
+    // Reflection changes only the view height. Interpolate small offsets
+    // from the lighting eye for both camera and reflected receivers.
+    const float3 receiver = float3(-v.toEye.x,v.receiverY,-v.toEye.z);
+    const float3 surface = v.settings.z > 0.f ? receiver : v.world;
+    const float3 n = cross(dfdx(surface),dfdy(surface));
     const float3 normal = n * rsqrt(max(dot(n,n),1.e-20f));
     const float2 dx = dfdx(v.uv), dy = dfdy(v.uv);
     if (v.flags == 0x98u) {
@@ -121,7 +135,7 @@ fragment float4 recordSurface(SurfaceVertex v [[stage_in]], texture2d<float> mas
         // face the visible side, including in the reflected view.
         const float3 outwards = dot(normal,v.toEye) >= 0.f ? normal : -normal;
         SceneLightModel model = {lights,localDepth};
-        const float3 display = model.sceneLight(v.world,outwards,m.rgb);
+        const float3 display = model.sceneLight(receiver,outwards,m.rgb);
         return float4(display,wet ? 0.5f+0.5f*m.a : 0.25f);
     }
 #endif
