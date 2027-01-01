@@ -1,0 +1,167 @@
+namespace rakt.spatial
+
+@derive(Copy)
+priv struct ReferencePaint { rgb:Point, roughness:f64 = 0.25 }
+
+priv fn ref_smooth(x:f64) -> f64 {
+    let k = std.f64.clamp(x,0.0,1.0)
+    k*k*(3.0-2.0*k)
+}
+
+priv fn reference_sky(sky:Option<rakt.atmosphere.SceneSky>,ray:Point,row:f64) -> Point {
+    if sky is .Some(s) { return rakt.atmosphere.scene_radiance(s,ref_unit(ray)) }
+    ref_mix(v(0.12,0.32,0.55),v(0.92,0.79,0.55),ref_smooth(row/0.75))
+}
+
+priv struct ReferencePalettes { color:Vec<f64> = [], rough:Vec<f64> = [] }
+
+priv fn reference_code(space:AtlasSpace,palette:[f64],code:u8) -> f64 {
+    if palette.len() == 256 { palette[code.to_u64()] } else { atlas_tone(space,code.to_f64()/255.0) }
+}
+
+priv fn reference_paint(f:ReferenceFace,pos:Point,ray:Point,depth:f64,p:Projection,
+                        materials:[SceneMaterial],color:TextureAtlas,rough:TextureAtlas,tables:ReferencePalettes) -> Option<ReferencePaint> {
+    let rgb = f.color
+    let r = 0.25
+    if f.mapped {
+        let uv = reference_uv(f,pos)
+        let level = ref_level(color,f.albedo,f,p,ray,depth,.{u:1.0,v:1.0})
+        let palette = tables.color.view_of()
+        if f.masked {
+            let at = reference_texel(color,f.albedo,level,uv) ?? return .None
+            let bytes = color.data.view_of()
+            let space = color.plan.space
+            rgb = v(reference_code(space,palette,bytes[at]),reference_code(space,palette,bytes[at+1]),
+                    reference_code(space,palette,bytes[at+2]))
+        } else {
+            let sample = atlas_filter(color,f.albedo,level,uv.u,uv.v,palette,false) ?? return .None
+            rgb = v(sample.r,sample.g,sample.b)
+        }
+        if f.material is .Some(slot) {
+            let m = materials[slot]
+            let mip = ref_level(rough,m.roughness,f,p,ray,depth,m.scale)
+            let data = atlas_filter(rough,m.roughness,mip,uv.u*m.scale.u+m.offset.u,
+                                    uv.v*m.scale.v+m.offset.v,tables.rough.view_of(),true) ?? return .None
+            r = data.r
+        }
+    } else if f.gradient {
+        let uv = reference_uv(f,pos)
+        rgb = ref_add(rgb,ref_add(ref_mul(f.other,uv.u),ref_mul(f.last,uv.v)))
+    }
+    let sun = ref_unit(v(-0.35,0.86,0.45))
+    rgb = ref_mul(rgb,0.5+0.5*std.f64.abs(dot(sun,f.n)))
+    if f.material is .Some(_) && !f.wet {
+        let h = ref_unit(minus(sun,ref_unit(ray)))
+        let nh = std.f64.min(1.0,std.f64.abs(dot(f.n,h)))
+        let glint = 0.25*(1.0-r)*std.f64.pow(nh,64.0-60.0*r)
+        rgb = ref_add(rgb,v(glint,glint,glint))
+    }
+    .Some(.{rgb:v(std.f64.clamp(rgb.x,0.0,1.0),std.f64.clamp(rgb.y,0.0,1.0),
+                   std.f64.clamp(rgb.z,0.0,1.0)),roughness:r})
+}
+
+// Compare reciprocal depth on the receiver plane at all four shadow
+// samples, including the clamped taps on the edge of the light frustum.
+priv fn reference_shadow(light:ReferenceTarget,pos:Point,n:Point) -> f64 {
+    let l = light.lens
+    let q = projected_space(l,pos)
+    if q.z <= near_plane(l.camera) || (l.far_m is .Some(far) && q.z > far) { return 1.0 }
+    let px = ref_project(l,q)
+    let w = l.width.to_f64()
+    let h = l.height.to_f64()
+    if !(px.x >= 0.0 && px.x < w && px.y >= 0.0 && px.y < h) { return 1.0 }
+    let bx = std.f64.floor(px.x-0.5)
+    let by = std.f64.floor(px.y-0.5)
+    let u = px.x-0.5-bx
+    let t = px.y-0.5-by
+    let plane = dot(n,minus(pos,l.camera.eye))
+    let slope = if std.f64.abs(plane) > 1.0e-6 { 1.0/(plane*l.camera.focal_px*pixel_scale(l)) } else { 0.0 }
+    let sx = slope*dot(n,l.side)
+    let sy = slope*dot(n,l.up)
+    let total = 0.0
+    for j in 0u64..2 { for i in 0u64..2 {
+        let x = std.f64.clamp(bx+i.to_f64(),0.0,w-1.0)
+        let y = std.f64.clamp(by+j.to_f64(),0.0,h-1.0)
+        let dz = (x+0.5-px.x)*sx+(y+0.5-px.y)*sy
+        let wanted = px.z+std.f64.clamp(dz,-0.05*px.z,0.05*px.z)
+        let weight = (if i == 0 { 1.0-u } else { u })*(if j == 0 { 1.0-t } else { t })
+        if hit_depth(light,y.to_u64()*l.width+x.to_u64()) > wanted*1.0015 { total += weight }
+    } }
+    1.0-0.58*total
+}
+
+// A short screen-space segment near the receiver. Samples outside the
+// camera cannot establish contact. Do not invent a blocker there.
+priv fn reference_contact(t:ReferenceTarget,pos:Point,delta:Point) -> f64 {
+    let distance = std.f64.sqrt(dot(delta,delta))
+    let amount = 0.0
+    let lens = t.lens
+    for k in 1u64..9 {
+        let q = projected_space(lens,ref_add(pos,ref_mul(delta,k.to_f64()/9.0)))
+        if q.z <= near_plane(lens.camera) { break }
+        let p = ref_project(lens,q)
+        if p.x < 0.0 || p.y < 0.0 || p.x >= lens.width.to_f64() || p.y >= lens.height.to_f64() { break }
+        let z = hit_depth(t,p.y.to_u64()*lens.width+p.x.to_u64())
+        if z > 0.0 {
+            let gap = q.z-1.0/z
+            let travel = distance*(1.0-k.to_f64()/9.0)
+            let strength = ref_smooth((gap-0.012)/0.024)*(1.0-ref_smooth((gap-0.06)/0.05))
+            amount = std.f64.max(amount,strength*ref_smooth((travel-0.08)/0.14))
+        }
+    }
+    amount
+}
+
+priv fn ref_ripple(p:Point,t:f64,waves:f64) -> Point {
+    let warp = 1.45*std.f64.sin(1.7*p.z+1.4*p.x+t*0.7)
+    let a = 4.2*p.x+3.5*p.z+t*2.1+warp
+    let b = 10.0*p.z-2.8*p.x-t*3.4+warp
+    let c = 14.0*p.x+8.0*p.z+t*4.3+2.0*warp
+    v(waves*(0.65*std.f64.cos(a)+0.35*std.f64.sin(c)),0.0,
+      waves*(0.45*std.f64.sin(a)+0.55*std.f64.cos(b)))
+}
+
+priv fn reference_mirror(faces:[ReferenceFace],target:ReferenceTarget,x:u64,y:u64,
+                         materials:[SceneMaterial],color:TextureAtlas,rough:TextureAtlas,sky:Point,tables:ReferencePalettes)
+                         -> Option<Point> {
+    let i = y*target.lens.width+x
+    if hit_face(target,i) == 0 { return .Some(sky) }
+    let ray = reference_ray(target.lens,x,y)
+    let distance = 1.0/hit_depth(target,i)
+    let pos = ref_add(target.lens.camera.eye,ref_mul(ray,distance))
+    let f = faces[hit_face(target,i).to_u64()-1]
+    let base = reference_paint(f,pos,ray,distance,target.lens,materials,color,rough,tables) ?? return .None
+    .Some(base.rgb)
+}
+
+priv fn reference_pane(pane:ScenePane,p:Projection,ray:Point,depth:f64,
+                       sky:Option<rakt.atmosphere.SceneSky>,row:f64,base:Point) -> Option<Point> {
+    let eye = p.camera.eye
+    let edge = pane.half_width
+    let normal = ref_unit(v(-edge.z,0.0,edge.x))
+    let d = dot(normal,ray)
+    if std.f64.abs(d) < 0.00001 { return .None }
+    let dist = dot(normal,minus(pane.center,eye))/d
+    if dist < near_plane(p.camera) || dist >= depth { return .None }
+    if p.far_m is .Some(far) && dist > far { return .None }
+    let hit = minus(ref_add(eye,ref_mul(ray,dist)),pane.center)
+    let u = dot(hit,edge)/dot(edge,edge)
+    let t = hit.y/pane.half_height
+    if std.f64.abs(u) > 1.0 || std.f64.abs(t) > 1.0 { return .None }
+    let reflected = minus(ray,ref_mul(normal,2.0*d))
+    let gloss = reference_sky(sky,reflected,row)
+    let grazing = 1.0-std.f64.abs(dot(normal,ref_unit(ray)))
+    let rim = ref_smooth((std.f64.max(std.f64.abs(u),std.f64.abs(t))-0.982)/0.018)
+    let weight = 0.095+0.50*grazing*grazing+0.12*rim
+    .Some(ref_mix(v(0.82*base.x,0.95*base.y,base.z),gloss,weight))
+}
+
+priv fn ref_drizzle(x:f64,y:f64,t:f64) -> f64 {
+    let column = std.f64.floor((x+0.16*y)/5.0)
+    let seed = column*0.61803398875
+    let phase = seed-std.f64.floor(seed)
+    let drops = y/29.0+t*(3.7+phase)+phase*11.0
+    let dx = x+0.16*y-5.0*column-4.0*phase
+    let dy = drops-std.f64.floor(drops)
+    std.f64.max(0.0,1.0-std.f64.abs(dx)*2.0)*std.f64.max(0.0,1.0-std.f64.abs(dy-0.5)*6.0)
+}

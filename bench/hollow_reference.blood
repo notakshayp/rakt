@@ -1,0 +1,154 @@
+namespace rakt.checks
+
+priv fn hollow_track_matches(clip:[u8],track:[u8]) -> bool {
+    let source = rakt.assets.wav(clip) ?? return false
+    let route = rakt.assets.wav(track) ?? return false
+    if source.frames != 70000 || source.rate != 24000 || route.frames != 864000 || route.rate != source.rate {
+        return false
+    }
+    let pcm = clip[source.offset..source.offset+source.frames*2]
+    let start = route.offset+2*825*800
+    let end = start+pcm.len()
+    if track[start..end] != pcm { return false }
+    for i in route.offset..start { if track[i] != 0 { return false } }
+    for i in end..route.offset+route.frames*2 { if track[i] != 0 { return false } }
+    true
+}
+
+priv fn hollow_reference_image(bytes:[u8]) -> Option<rakt.squash.Image> {
+    let image = rakt.assets.png_pixels(bytes,1280) ?? return .None
+    if image.width != 1280 || image.height != 720 { return .None }
+    .Some(move image)
+}
+
+priv fn hollow_pass_counts(audit:std.json.Value,stats:std.json.Value) -> bool {
+    let decisions = obj(audit,"decisions")
+    let draws = obj(stats,"draws")
+    if decisions.len() != 36 || draws.len() != 3 || !yes(audit,"ready") { return false }
+    for j in 0u64..3 {
+        let count = 0u64
+        for i in 0u64..12 {
+            let row = decisions.at(j*12+i) ?? return false
+            if num(row,"id") != i+1 { return false }
+            if yes(row,"submitted") { count += 1 }
+        }
+        if (draws.at(j) ?? .Null).as_u64() != .Some(count) { return false }
+    }
+    true
+}
+
+// Each stage is timed in order inside one frame. Subtract from the
+// remaining time so inconsistent or overflowing counters are rejected.
+priv fn hollow_stage_times(row:std.json.Value) -> bool {
+    let inside = num(row,"frame_ns")
+    let stages = obj(row,"stages_ns")
+    if inside < 1000 || num(row,"serial_us") == 0 { return false }
+    for key in ["setup","shadow","mirror","camera","resolve"] {
+        let phase = num(stages,key)
+        if phase == 0 || phase > inside { return false }
+        inside -= phase
+    }
+    true
+}
+
+priv fn hollow_archive_reference(r:Run,consumer:str,receipt:std.json.Value,signature:str)
+        -> bool needs { std.sys.Fs } {
+    let folder = "$consumer/prism-results/mossfall-reference"
+    let poses = obj(receipt,"poses")
+    let cost = obj(receipt,"render")
+    if !yes(receipt,"ok") || num(receipt,"workers") == 0 || rakt.host.string(receipt,"backend") != "cpu" || !yes(receipt,"fixed_step") ||
+        obj(receipt,"film").encode() != "false" || num(receipt,"fps") != 30 || num(receipt,"width") != 1280 ||
+        num(receipt,"height") != 720 || num(receipt,"ticks") != 1080 || num(cost,"count") != 6 ||
+        num(cost,"p50_us") == 0 || num(cost,"p50_us") > num(cost,"p95_us") || num(cost,"p95_us") > num(cost,"p99_us") ||
+        poses.len() != 6 || obj(receipt,"events").encode() != "[825]" ||
+        signature.len() != 64 || rakt.host.string(receipt,"gameplay") != signature { return false }
+    let clip = std.sys.Fs.read_regular_bounded_nofollow("$consumer/ember.wav",140044) ?? return false
+    let track = std.sys.Fs.read_regular_bounded_nofollow("$folder/route.wav",1728044) ?? return false
+    if !hollow_track_matches(clip.view_of(),track.view_of()) ||
+        rakt.host.string(receipt,"audio") != std.enc.hex_32(std.hash.blake3(track.view_of())) { return false }
+    let digest = std.hash.Blake3.new()
+    let previous:Vec<str> = []
+    let measured:Vec<u64> = []
+    let ticks = [0u64,420,564,775,825,1079]
+    for i in 0u64..6 {
+        let tick = ticks[i]
+        let row = poses.at(i) ?? return false
+        if !hollow_stage_times(row) { return false }
+        measured.push(num(row,"frame_ns")/1000)
+        let stats = obj(row,"stats")
+        let raw = std.sys.Fs.read_text("${r.dir}/mossfall-$tick.json") ?? return false
+        if rakt.host.number(row,"tick") != tick || !hollow_pass_counts(obj(parse(raw),"audit"),stats) ||
+            num(stats,"crossings") == 0 || num(stats,"visible") == 0 || num(stats,"shaded") == 0 ||
+            num(stats,"reflected") == 0 || num(stats,"reflected") > num(stats,"wet") ||
+            (tick == 0 && num(stats,"discarded") == 0) || (tick == 564 && num(stats,"glass") == 0) ||
+            (tick == 825 && (num(stats,"local") == 0 || num(stats,"contact") == 0)) ||
+            (tick != 825 && rakt.host.number(stats,"local") != 0) { return false }
+        let before = std.sys.Fs.read_regular_bounded_nofollow("$folder/before-$tick.png",4194304) ?? return false
+        let after = std.sys.Fs.read_regular_bounded_nofollow("$folder/frame-$tick.png",4194304) ?? return false
+        let a = hollow_reference_image(before.view_of()) ?? return false
+        let b = hollow_reference_image(after.view_of()) ?? return false
+        let changed = 0u64
+        for j in 0u64..921600 {
+            let k = j*4
+            if a.rgba[k] != b.rgba[k] || a.rgba[k+1] != b.rgba[k+1] || a.rgba[k+2] != b.rgba[k+2] { changed += 1 }
+        }
+        let code = std.enc.hex_32(std.hash.blake3(b.rgba.view_of()))
+        if changed == 0 || changed != num(row,"pixels_changed") || previous.contains(code) ||
+            rakt.host.string(row,"checkpoint") != std.enc.hex_32(std.hash.blake3(after.view_of())) { return false }
+        previous.push(code)
+        digest.update(after.view_of())
+        std.sys.Fs.write_atomic("${r.dir}/mossfall-clear-$tick.png",before.view_of()) ?? return false
+        std.sys.Fs.write_atomic("${r.dir}/mossfall-lit-$tick.png",after.view_of()) ?? return false
+        if tick == 825 && !archive_mossfall_light("$folder/unlit-825.png","${r.dir}/mossfall-dark-825.png",
+                                                  b.rgba.view_of()) { return false }
+    }
+    let actual = rakt.timing.timing_range(mut measured)
+    if actual.p50_us != num(cost,"p50_us") || actual.p95_us != num(cost,"p95_us") ||
+       actual.p99_us != num(cost,"p99_us") || actual.peak_us != num(cost,"peak_us") { return false }
+    if rakt.host.string(receipt,"frames") != std.enc.hex_32(digest.finish()) { return false }
+    std.sys.Fs.write_atomic("${r.dir}/mossfall-route.wav",track.view_of()) ?? return false
+    true
+}
+
+priv fn hollow_reference_checks(mut r:Run,consumer:str,signature:str)
+        needs { std.sys.Clock,std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    let name = "Mossfall lit replay"
+    if output(r.src,"cp",["docs/evidence/ember.wav","examples/consumer/ember.wav"]) is .None {
+        report(mut r,name,"fail","Could not stage the public interaction clip","null")
+        return
+    }
+    let receipt = parse(output(consumer,"blood",["run","prism.mossfall_reference","--release"]) ?? "")
+    let ok = hollow_archive_reference(r,consumer,receipt,signature)
+    let cost = obj(receipt,"render")
+    let median = num(cost,"p50_us")
+    let high = num(cost,"p95_us")
+    let workers = num(receipt,"workers")
+    metric(mut r,name,ok,"CPU fixed step · $workers workers matched serial and full lists at 6 poses in 720p · 3 passes · 1,080 ticks · 864,000 samples · cue 825 · offline p50/p95 $median / $high µs",receipt)
+}
+
+test "Mossfall verifies cue payload, trigger sample, trailing silence and duration" {
+    let sample = rakt.audio.silence(175)
+    sample.samples[0] = -103
+    sample.samples[69999] = 254
+    let source = rakt.audio.wav(sample)
+    let route = rakt.audio.silence(2160)
+    route.samples[660000] = -103
+    route.samples[729999] = 254
+    let track = rakt.audio.wav(route)
+    assert hollow_track_matches(source.view_of(),track.view_of())
+    for index in [659999u64,660000,729999,730000,863999] {
+        let i = 44+2*index
+        let old = track.view_of()[i]
+        track.set(i,old^1)
+        assert !hollow_track_matches(source.view_of(),track.view_of())
+        track.set(i,old)
+    }
+    assert !hollow_track_matches(source.view_of(),track.view_of()[..1728042])
+}
+
+test "Mossfall requires five measured stages inside the same frame" {
+    assert hollow_stage_times(parse(r#"{"serial_us":7,"frame_ns":2700,"stages_ns":{"setup":100,"shadow":200,"mirror":300,"camera":700,"resolve":1200}}"#))
+    assert !hollow_stage_times(parse(r#"{"serial_us":7,"frame_ns":2700,"stages_ns":{"setup":100,"shadow":200,"camera":700,"resolve":1200}}"#))
+    assert !hollow_stage_times(parse(r#"{"serial_us":7,"frame_ns":2400,"stages_ns":{"setup":100,"shadow":200,"mirror":300,"camera":700,"resolve":1200}}"#))
+    assert !hollow_stage_times(parse(r#"{"serial_us":0,"frame_ns":2700,"stages_ns":{"setup":100,"shadow":200,"mirror":300,"camera":700,"resolve":1200}}"#))
+}

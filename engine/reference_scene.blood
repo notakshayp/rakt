@@ -1,0 +1,194 @@
+namespace rakt.spatial
+
+/// Diagnostic counts describe the current frame. Draws are ordered
+/// shadow, reflection, camera. No clocks or presentation claims.
+@derive(std.Json)
+pub struct ReferenceStats {
+    pub draws:Vec<u64>
+    pub crossings:u64
+    pub discarded:u64
+    pub visible:u64 = 0
+    pub wet:u64 = 0
+    pub reflected:u64 = 0
+    pub glass:u64 = 0
+    pub shaded:u64 = 0
+    pub local:u64 = 0
+    pub contact:u64 = 0
+}
+
+pub struct SceneReference {
+    pub width:u64
+    pub height:u64
+    pub stats:ReferenceStats
+    /// Rows start at the bottom, like View.
+    pub rgb:Vec<u32>
+}
+
+pub fn reference_png(frame:SceneReference) -> Option<std.bytes.Bytes> {
+    let w = frame.width
+    let h = frame.height
+    if !indexed_extent(w,h) || w*h != frame.rgb.len() { return .None }
+    let rows = std.bytes.Bytes.with_capacity(h*(1+w*3))
+    for y in 0..h {
+        rows.push_byte(0)
+        for x in 0..w { rows.push_u24_be(frame.rgb[(h-1-y)*w+x]) }
+    }
+    .Some(rakt.pixels.png_rgb(w.to_u32(),h.to_u32(),rows.view_of()))
+}
+
+priv fn ref_channel(c:f64) -> u32 { std.f64.round(255.0*std.f64.sqrt(std.f64.clamp(c,0.0,1.0))).to_u32() }
+
+priv fn ref_develop(c:Point,sky:Option<rakt.atmosphere.SceneSky>) -> Option<u32> {
+    if sky is .Some(s) { return rakt.lighting.tonemap(c,rakt.atmosphere.sky_exposure(s)) }
+    .Some((ref_channel(c.x)<<16)|(ref_channel(c.y)<<8)|ref_channel(c.z))
+}
+
+priv fn ref_foam(lens:ReferenceTarget,x:u64,y:u64,depth:f64) -> f64 {
+    let p = lens.lens
+    let step = std.num.max(1u64,p.height/180)
+    let source = hit_depth(lens,std.num.min(p.height-1,y+step)*p.width+x)
+    if source <= 0.0 { return 0.0 }
+    let delta = depth-1.0/source
+    if delta <= 0.0 || delta >= 0.32 { return 0.0 }
+    (1.0-delta/0.32)*0.3
+}
+
+priv fn reference_pixel(mut stats:ReferenceStats,x:u64,y:u64,views:SceneViews,seconds:f64,
+                        camera:ReferenceTarget,reflection:ReferenceTarget,shadow:ReferenceTarget,
+                        faces:[ReferenceFace],items:[SceneMaterial],color:TextureAtlas,rough:TextureAtlas,
+                        tables:ReferencePalettes) -> Option<u32> {
+    let p = camera.lens
+    let pixel = y*p.width+x
+    let row = 1.0-(y.to_f64()+0.5)/p.height.to_f64()
+    let ray = reference_ray(p,x,y)
+    let sky = reference_sky(views.sky,ray,row)
+    let rgb = sky
+    let depth = std.f64.INFINITY
+    let weather = views.weather
+    if hit_face(camera,pixel) != 0 {
+        stats.visible += 1
+        let f = faces[hit_face(camera,pixel).to_u64()-1]
+        depth = 1.0/hit_depth(camera,pixel)
+        let pos = ref_add(p.camera.eye,ref_mul(ray,depth))
+        let base = reference_paint(f,pos,ray,depth,p,items,color,rough,tables) ?? return .None
+        let visible = reference_shadow(shadow,pos,f.n)
+        if visible < 0.9999 { stats.shaded += 1 }
+        let surface = base.rgb
+        if weather.daylight && !f.wet {
+            let key = std.f64.abs(dot(f.n,shadow.lens.forward))
+            surface = v(surface.x*surface.x*(1.48+2.04*key),surface.y*surface.y*(1.62+1.73*key),
+                        surface.z*surface.z*(1.91+1.33*key))
+        }
+        rgb = ref_mul(surface,visible)
+        if views.point is .Some(lamp) && rakt.lighting.incident(lamp,pos) is .Some(light) {
+            let delta = ref_mul(light.toward,light.distance)
+            let contact = if weather.contact { reference_contact(camera,pos,delta) } else { 0.0 }
+            if contact > 0.0 { stats.contact += 1 }
+            let gain = std.f64.abs(dot(f.n,light.toward))*(1.0-0.65*contact)
+            let flux = v(base.rgb.x*light.color.x,base.rgb.y*light.color.y,base.rgb.z*light.color.z)
+            rgb = ref_add(rgb,ref_mul(flux,gain))
+            stats.local += 1
+        }
+        if f.wet {
+            stats.wet += 1
+            let ripple = ref_ripple(pos,seconds,weather.waves)
+            let amplitude = p.height.to_f64()*0.030/(1.0+0.18*depth)
+            let a = std.f64.clamp(x.to_f64()+0.5+amplitude*ripple.x,0.0,p.width.to_f64()-1.0).to_u64()
+            let b = std.f64.clamp(y.to_f64()+0.5+amplitude*ripple.z,0.0,p.height.to_f64()-1.0).to_u64()
+            if hit_face(reflection,b*p.width+a) != 0 { stats.reflected += 1 }
+            let normal = ref_unit(v(ripple.x*0.18,1.0,ripple.z*0.18))
+            let grazing = 1.0-std.f64.abs(dot(normal,ref_unit(ray)))
+            let weight = (0.38+0.6*grazing*grazing)*(1.0-base.roughness)
+            let reflected_ray = minus(ray,ref_mul(normal,2.0*dot(normal,ray)))
+            let beyond = reference_sky(views.sky,reflected_ray,row)
+            let reflected = reference_mirror(faces,reflection,a,b,items,color,rough,beyond,tables) ?? return .None
+            rgb = ref_mix(rgb,reflected,weight)
+            rgb = ref_mix(rgb,sky,0.52*ref_smooth((grazing-0.83)/0.17))
+            if weather.waves > 0.0 {
+                rgb = ref_mix(rgb,v(0.82,0.95,1.0),weather.waves*ref_foam(camera,x,y,depth))
+            }
+        }
+        if weather.haze_per_m > 0.0 {
+            let distance = depth*std.f64.sqrt(dot(ray,ray))
+            let transmit = rakt.atmosphere.transmission(weather.haze_per_m*distance)
+            rgb = ref_mix(sky,rgb,transmit)
+        }
+    }
+    if weather.pane is .Some(pane) {
+        if reference_pane(pane,p,ray,depth,views.sky,row,rgb) is .Some(glass) {
+            stats.glass += 1
+            rgb = glass
+        }
+    }
+    if weather.rain > 0.0 {
+        let dx = (x.to_f64()+0.5)/pixel_scale(p)
+        let dy = (y.to_f64()+0.5)/pixel_scale(p)
+        let rain = ref_drizzle(dx,dy,seconds)*weather.rain*ref_smooth(depth*0.5)
+        rgb = ref_mix(rgb,v(0.61,0.83,1.0),rain*0.4)
+    }
+    ref_develop(rgb,views.sky)
+}
+
+priv struct ReferenceGeometry {
+    plan:ScenePlan, first:Vec<u64>, faces:Vec<ReferenceFace>
+}
+
+priv fn reference_geometry(views:SceneViews,layers:[Indexed],materials:[SceneMaterial],
+                           color:TextureAtlas,rough:TextureAtlas,seconds:f64) -> Result<ReferenceGeometry,str> {
+    if !scene_time_valid(seconds) { return .Err("invalid_time") }
+    if !scene_material_gaps(materials,color,rough).is_empty() { return .Err("scene_materials") }
+    if layers.len() > 65536 { return .Err("reference_capacity") }
+    let store = ChunkStore {}
+    let total = 0u64
+    for m in layers {
+        if m.indices.len()/12 > 1000000-total { return .Err("reference_capacity") }
+        total += m.indices.len()/12
+        let (layout,selectors) = scene_chunk_layout(m) ?? return .Err("invalid_indexed_mesh")
+        if selectors.cutouts is .None || selectors.materials is .None { return .Err("mixed_selectors") }
+        if commit_chunk(mut store,layout,.None) is .Err(_) { return .Err("reference_slot") }
+    }
+    let plan = match scene_plan(store,views) {
+        .Ok(q) => move q,
+        .Err(reason) => return .Err(move reason),
+    }
+    // Keep the portable diagnostic bounded even with an oversized device budget.
+    if plan.target_bytes > 134217728 { return .Err("reference_capacity") }
+    let first = Vec.with_capacity<u64>(layers.len()+1)
+    let faces = Vec.with_capacity<ReferenceFace>(total)
+    first.push(0)
+    for layer in layers {
+        if !reference_faces(mut faces,layer,materials,color) { return .Err("reference_material") }
+        first.push(faces.len())
+    }
+    .Ok(.{plan:move plan,first:move first,faces:move faces})
+}
+
+priv fn reference_stats(plan:ScenePlan,camera:ReferenceTarget) -> ReferenceStats {
+    ReferenceStats {draws:[plan.shadow.draws.len(),plan.mirror.draws.len(),plan.camera.draws.len()],
+        crossings:camera.crossings,discarded:camera.discarded}
+}
+
+/// Fixed-step CPU reference for packed RGB, typed materials and cutout
+/// islands. Resolve the three real scene lists with independent depth buffers.
+/// Hardware presentation and legacy single-sheet textures are separate paths.
+pub fn reference_scene(views:SceneViews,layers:[Indexed],materials:[SceneMaterial],
+                       color:TextureAtlas,rough:TextureAtlas,seconds:f64) -> Result<SceneReference,str> {
+    let scene = match reference_geometry(views,layers,materials,color,rough,seconds) {
+        .Ok(g) => move g,
+        .Err(reason) => return .Err(move reason),
+    }
+    let shadow = reference_pass(scene.plan.shadow,views.water_y,false,scene.faces.view_of(),scene.first.view_of(),color)
+    let mirror = reference_pass(scene.plan.mirror,views.water_y,false,scene.faces.view_of(),scene.first.view_of(),color)
+    let camera = reference_pass(scene.plan.camera,views.water_y,true,scene.faces.view_of(),scene.first.view_of(),color)
+    let w = views.camera.width
+    let h = views.camera.height
+    let stats = reference_stats(scene.plan,camera)
+    let tables = ReferencePalettes {}
+    let result = Vec.with_capacity<u32>(w*h)
+    for y in 0..h { for x in 0..w {
+        let code = reference_pixel(mut stats,x,y,views,seconds,camera,mirror,shadow,scene.faces.view_of(),materials,
+                                   color,rough,tables) ?? return .Err("reference_fragment")
+        result.push(code)
+    } }
+    .Ok(.{width:w,height:h,stats:move stats,rgb:move result})
+}

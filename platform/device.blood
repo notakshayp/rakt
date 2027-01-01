@@ -61,6 +61,10 @@ pub struct Renderer {
     // Lists are read during encoding on the owner thread. Submitted commands retain their buffers.
     scene_plan:rakt.spatial.ScenePlan = .{}
     scene_window:u64 = 0
+    scene_uniforms:SceneUniforms = .{}
+    scene_staging:std.bytes.Bytes = std.bytes.Bytes.new()
+    spare_uniforms:SceneUniforms = .{}
+    updates:SceneUpdates = .{}
     mask_cutoff:u8 = 0
     mask_bytes:u64 = 0
     materials:SceneBindings = .{}
@@ -126,6 +130,8 @@ pub fn shutdown_indexed(mut g:Renderer) -> ShutdownReport needs { Cocoa } {
     release_surface(g.spare)
     release_surface(g.spare_mirror)
     release_surface(g.spare_light)
+    release_uniforms(g.scene_uniforms)
+    release_uniforms(g.spare_uniforms)
     release_bindings(g.materials)
     clear_scene_lights(mut g)
     release_transfer(g.pending_atlas)
@@ -567,6 +573,9 @@ priv fn track(mut g:Renderer,f:Flight) {
         g.light = g.spare_light
         g.spare_mirror = mirror
         g.spare_light = light
+        let uniforms = g.scene_uniforms
+        g.scene_uniforms = g.spare_uniforms
+        g.spare_uniforms = uniforms
     }
 }
 
@@ -1117,6 +1126,62 @@ priv struct ChunkBuffers {
     axes:u64 = 0, axis_bytes:u64 = 0, paint:u64 = 0, layout:rakt.surface.MapLayout = .{}
 }
 
+/// Cumulative device work for scene draws. A pair allocates both the vertex
+/// and index buffer. Writes are successful copies into an existing allocation.
+@derive(Copy,std.Json)
+pub struct SceneUpdates {
+    pub pairs:u64 = 0
+    pub vertex_allocations:u64 = 0
+    pub vertex_writes:u64 = 0
+    pub uniform_allocations:u64 = 0
+    pub uniform_writes:u64 = 0
+}
+
+pub fn scene_updates(g:Renderer) -> SceneUpdates { g.updates }
+
+priv fn writable_bytes(shared:bool,capacity:u64,bytes:u64) -> bool {
+    shared && bytes != 0 && bytes <= capacity
+}
+
+// The returned address never outlives the owning buffer. Only the owner
+// thread uses it and only after checking that no GPU reader remains.
+priv fn shared_contents(slot:u64,bytes:u64) -> u64 needs { Cocoa } {
+    if slot == 0 || !writable_bytes(Cocoa.send(slot,Cocoa.sel(c"storageMode")) == 0,
+                                    Cocoa.send(slot,Cocoa.sel(c"length")),bytes) { return 0 }
+    Cocoa.send(slot,Cocoa.sel(c"contents"))
+}
+
+@derive(Copy)
+priv struct SceneUniforms {
+    light:u64 = 0
+    mirror:u64 = 0
+    camera:u64 = 0
+}
+
+priv fn release_uniforms(bank:SceneUniforms) needs { Cocoa } {
+    drop_object(bank.light)
+    drop_object(bank.mirror)
+    drop_object(bank.camera)
+}
+
+test "scene buffers reject unavailable storage and rotate only submitted uniform banks" {
+    assert writable_bytes(true,208,208)
+    assert !writable_bytes(false,208,208) && !writable_bytes(true,207,208) && !writable_bytes(true,208,0)
+    let g = Renderer {scene_mode:true,scene_uniforms:.{light:1,mirror:2,camera:3},
+                      spare_uniforms:.{light:4,mirror:5,camera:6}}
+    assert pending_indexed(g) == 0 && g.scene_uniforms.camera == 3
+    track(mut g,.{command:1,id:9})
+    assert pending_indexed(g) == 1 && g.scene_uniforms.camera == 6
+    assert admission(g,10).is_empty() && admission(g,0) == "frames_pending"
+    track(mut g,.{command:2,id:10})
+    assert pending_indexed(g) == 2 && admission(g,11) == "queue_full"
+    assert retire(mut g,3,0.0,0.0).id == 0 && admission(g,11) == "queue_full"
+    assert retire(mut g,4,0.0,0.0).id == 9 && admission(g,11).is_empty()
+    assert g.scene_uniforms.light == 1 && g.scene_uniforms.mirror == 2 && g.scene_uniforms.camera == 3
+    assert g.spare_uniforms.light == 4 && g.spare_uniforms.mirror == 5 && g.spare_uniforms.camera == 6
+    assert retire(mut g,5,0.0,0.0).error == "command_failed" && pending_indexed(g) == 0
+}
+
 priv fn free_pair(b:ChunkBuffers) needs { Cocoa } {
     drop_object(b.axes)
     drop_object(b.vertices)
@@ -1163,6 +1228,7 @@ pub fn upload_chunk(mut g:Renderer,data:rakt.spatial.Indexed,replace:Option<rakt
         free_pair(g.buffers[key.slot])
         g.buffers[key.slot] = pair
     }
+    if g.scene_mode { g.updates.pairs += 1 }
     .Ok(key)
 }
 
@@ -1178,12 +1244,23 @@ pub fn replace_scene_vertices(mut g:Renderer,key:rakt.spatial.ChunkHandle,vertic
         .Ok(layout) => layout,
         .Err(reason) => return .Err(move reason),
     }
+    // Only a synchronous completion or a fully drained queue makes *all*
+    // previous users of the geometry idle. Display receipts own just images.
+    let dst = if pending_indexed(g) == 0 { shared_contents(old.vertices,vertices.len()) } else { 0 }
+    if dst != 0 {
+        let result = rakt.spatial.commit_scene_vertices(mut g.chunks,layout,key)
+        if result is .Err(_) { return result }
+        let _ = Cocoa.store_bytes(dst,vertices.view_of())
+        g.updates.vertex_writes += 1
+        return result
+    }
     let next = buffer(g.device,vertices)
     if next == 0 { return .Err("mesh_buffer") }
     let result = rakt.spatial.commit_scene_vertices(mut g.chunks,layout,key)
     if result is .Err(_) { drop_object(next); return result }
     // In-flight command buffers retain their own references. This only drops
     // the renderer's reference to the previous vertex buffer.
+    g.updates.vertex_allocations += 1
     g.buffers[key.slot].vertices = next
     drop_object(old.vertices)
     result
@@ -1199,15 +1276,19 @@ pub fn remove_chunk(mut g:Renderer,key:rakt.spatial.ChunkHandle) -> bool needs {
 /// First four vectors preserve the indexed camera layout. The final two
 /// supply lens shift, horizontal extent, far plane and the water clip.
 priv fn chunk_record(pass:rakt.spatial.ChunkPass,seconds:f64,water:f64) -> std.bytes.Bytes {
-    let p = pass.lens
     let bytes = std.bytes.Bytes.with_capacity(96)
+    append_chunk_record(mut bytes,pass,seconds,water)
+    bytes
+}
+
+priv fn append_chunk_record(mut bytes:std.bytes.Bytes,pass:rakt.spatial.ChunkPass,seconds:f64,water:f64) {
+    let p = pass.lens
     vector(mut bytes,p.camera.eye,seconds)
     vector(mut bytes,p.side,p.camera.focal_px)
     vector(mut bytes,p.up,if pass.reverse_winding { -1.0 } else { 1.0 })
     vector(mut bytes,p.forward,std.num.max<f64>(p.camera.near_m,0.001))
     vector(mut bytes,rakt.spatial.v(p.shift_x,p.shift_y,90.0*p.width.to_f64()/p.height.to_f64()),p.far_m ?? 0.0)
     vector(mut bytes,rakt.spatial.v(water,pass.clip_sign,0.0),0.0)
-    bytes
 }
 
 pub struct ChunkFrame {
