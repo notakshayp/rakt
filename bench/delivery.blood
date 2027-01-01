@@ -1,0 +1,86 @@
+namespace rakt.checks
+
+priv fn delivery_valid(d:std.json.Value) -> bool {
+    let s = obj(d,"stats")
+    yes(d,"ok") && num(d,"ticks") >= 4 && num(d,"ticks") <= 1024 && num(d,"pixels") == 57600 &&
+        rakt.host.string(d,"playback").len() == 64 && num(s,"reads") == 5 && num(s,"retried") == 1 &&
+        num(s,"failed") == 1 && num(s,"uploads") == 2 && num(s,"upload_bytes") == 5884 &&
+        num(s,"gpu_now") == 5884 && num(s,"cpu_now") == 140471 && num(s,"cpu_peak") == 146355 &&
+        rakt.host.number(s,"staging_now") == 0 && rakt.host.number(s,"in_flight") == 0
+}
+
+priv fn delivery_device(v:std.json.Value,playback:str) -> bool {
+    yes(v,"ok") && !rakt.host.string(v,"device").is_empty() && obj(v,"software").as_bool() is .Some(_) &&
+        num(v,"frames") == 2 && num(v,"uploaded") == 11768 && num(v,"refused") == 2 &&
+        num(v,"pixels") == 115200 && num(v,"changed") == 1800 && rakt.host.number(v,"wrong") == 0 &&
+        playback.len() == 64 && rakt.host.string(v,"playback") == playback
+}
+
+test "streamed asset comparisons require both copies, real pixels and matching playback" {
+    let digest = std.enc.hex_32(std.hash.blake3("recording"))
+    let data = r#"{"ok":true,"device":"test","software":true,"frames":2,"uploaded":11768,"refused":2,"pixels":115200,"changed":1800,"wrong":0,"playback":"hash"}"#.replace("hash",digest)
+    assert delivery_device(parse(data),digest)
+    assert !delivery_device(parse(data),"")
+    for field in ["refused","wrong","changed","uploaded","software","playback"] {
+        assert !delivery_device(parse(data.replace(field,"missing")),digest)
+    }
+    assert !delivery_device(parse(data.replace("1800","0")),digest)
+    assert !delivery_device(parse(data.replace("115200","57600")),digest)
+}
+
+priv fn delivery_checks(mut r:Run,consumer:str) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let cpu = "Streamed mesh, texture, clip and sound"
+    let gpu = "Streamed draw on Vulkan"
+    if !stage_file(r.src,"docs/evidence/ember.wav","examples/consumer/ember.wav") ||
+       !build(consumer,"yard.delivery","delivered") {
+        report(mut r,cpu,"fail","Could not stage or build the game","null")
+        return
+    }
+    let d = parse(output(consumer,"./delivered",[]) ?? "")
+    let valid = delivery_valid(d)
+    metric(mut r,cpu,valid,"4 levels · 1 damaged read recovered · 60 poses · 24,000 mixer frames · 5,884 upload bytes",d)
+    if !(std.os.target() is .Linux) { vulkan_skip(mut r,gpu,"Linux"); return }
+    let missing = vulkan_require(false)
+    if !missing.is_empty() { vulkan_skip(mut r,gpu,missing); return }
+    let run = hear(consumer,"env",["VK_LAYER_VALIDATE_SYNC=1","blood","run","deliverycheck.main","--release"])
+    let v = parse(run.line)
+    let ok = valid && run.there && run.clean && delivery_device(v,rakt.host.string(d,"playback"))
+    vulkan_rows(mut r,gpu,ok,"${rakt.host.string(v,"device")} · ${num(v,"uploaded")} bytes · ${num(v,"pixels")} pixels · ${num(v,"changed")} changed · ${num(v,"wrong")} wrong",v)
+}
+
+priv fn storage_checks(mut r:Run,consumer:str,warm:std.json.Value) needs { std.sys.Process,std.sys.Stdio,std.sys.Fs } {
+    let name = "Railway storage reads"
+    if !(std.os.target() is .Linux) {
+        report(mut r,name,"skip","Requires Linux pack advice and process read accounting","null")
+        return
+    }
+    let cmd = benchmark_command(consumer,"blood",["run","packread.main","--release"])
+    let .Ok((raw,errors,status)) = run_accepted(cmd,0,.Some(1)) else {
+        report(mut r,name,"fail","Storage test command failed","null")
+        return
+    }
+    let d = parse(raw.trim())
+    let reason = rakt.host.string(d,"reason")
+    if status == .Code(1) && (reason == "no accounting" || reason == "pack advice") {
+        report(mut r,name,"skip","Host unavailable for $reason",d.encode())
+        return
+    }
+    let a = obj(d,"load")
+    let c = obj(a,"clock")
+    let bytes = obj(d,"storage_bytes").as_u64()
+    if status != .Code(0) || !yes(d,"ok") || num(d,"advised") != 4 || bytes is .None ||
+       !loaded_valid(a) || num(a,"packed") != num(warm,"packed") ||
+       rakt.host.string(a,"state") != rakt.host.string(warm,"state") ||
+       !passage_samples(consumer,r.dir,a,"storage") {
+        std.sys.Stdio.eprintln("$errors\n$raw")
+        report(mut r,name,"fail","Storage trace or state mismatch",d.encode())
+        return
+    }
+    let n = bytes ?? 0
+    if n < num(a,"packed") {
+        report(mut r,name,"skip","Only $n storage bytes observed after cache advice",d.encode())
+        return
+    }
+    let target = if yes(c,"within") { "met" } else { "missed" }
+    metric(mut r,name,true,"$n storage bytes · ${amount(c,"mib_s")} MiB/s · setup ${num(c,"setup_ns")} ns · load ${num(c,"elapsed_ns")} ns · worst ${num(c,"worst_ns")} ns · ${num(c,"over_wait")} over 0.5 ms · ${num(c,"missed")} missed ticks · targets $target",d)
+}

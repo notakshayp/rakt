@@ -31,9 +31,26 @@ If the game owns persistent lists, `update_into` takes an extra `mut Vec<Errand>
 - **Failure.** A failed or damaged read keeps the level already shown and tries again after a doubling wait. After `tries` it gives up until you call `retry`.
 - **Answers.** `reason` says why an asset looks as it does, such as `Reading`, `NoRoom` or `Broken`. `events` lists evictions, failures and full budgets.
 
+## When a copy can fail
+
+Use `transfers_into` with an empty reusable list of `Transfer` values.
+For each ticket, borrow the verified bytes with `staging`, write the
+whole level to its destination, and call `uploaded` only on success.
+Keep the destination alive for the lifetime of the level. A refused
+copy leaves the staging bytes charged and the previous level visible.
+Clear the list and request new tickets after the next `update_into`.
+A stale or repeated acknowledgement fails. A teleport or downgrade
+releases held levels the game no longer wants.
+
+Both upload interfaces share the same per-tick budget, even across
+repeated calls. One larger level may go alone. The immediate `uploads`
+interface is appropriate when taking ownership already completes the
+transfer. See [the mapped Vulkan copy](../examples/consumer/vulkan/pages.blood)
+and [the streamed game](travel-loading.md#following-a-level-into-the-game).
+
 ## Check it
 
-The **Disk streaming** row in the [shared suite](benchmarks.md) flies past 26.8 MB of assets at 180 m/s, jumps far ahead and flies back. Every 13th read takes 40 ms longer, every 17th fails and one asset is damaged. The run records the first retry wait for asset 37's damaged level and fails if that level is ever uploaded or displayed. At tick 200 the model and blocking reader must be waiting to retry. The worker may be reading again if an earlier retry wait was observed. The report keeps the actual state at tick 200.
+The **Disk streaming** row in the [shared suite](benchmarks.md) flies past 26.8 MB of assets at 180 m/s, jumps far ahead and flies back. Every 13th read takes 40 ms longer, every 17th fails and one asset is damaged. The run records the first retry wait for asset 37's damaged level and fails if that level is ever uploaded or displayed. At tick 200 the model and blocking reader must be waiting to retry. The worker may be reading again if an earlier retry wait was observed. The report keeps the actual state at tick 200. If the game returns a failure row, the suite preserves it in the JSON report and names the rejected checkpoint.
 
 In an exported SDK:
 
@@ -59,4 +76,4 @@ Both budgets hold in every tick, and every byte handed over is checked. Results 
 
 ## Limits
 
-GPU bytes are counted, not allocated: the example copies nothing to a real GPU, and the live Metal renderer does not use this yet. Budgets do not include the asset list itself. [Mesh pages](mesh-pages.md) and [texture mips](mips.md) keep their own budgets until they move over.
+The flight models GPU bytes. Yard separately checks actual device uploads on Vulkan. The live Metal renderer does not use this yet. Budgets do not include the asset list itself. [Mesh pages](mesh-pages.md) and [texture mips](mips.md) keep their own budgets until they move over.
