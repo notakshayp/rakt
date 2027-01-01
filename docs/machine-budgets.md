@@ -154,7 +154,7 @@ The [collector](../bench/calibration.blood) exports the committed SDK and [Prism
 
 ### What the CPU route measures
 
-The `prism-cpu-1` route takes names, amounts and visual worth from the game. All CPU and byte costs come from fresh samples. The 30 Hz picture allowance is 28,000 µs and 600,000,000 bytes, leaving 5.33 ms per frame for other work. The CPU path issues no GPU work. The planner requires a positive GPU ceiling, so its unused allowance is 1 µs with zero charges. The public [calibration API](../engine/calibration.blood) also accepts paired GPU timings when a different protocol supplies them.
+The `prism-cpu-2` route takes names, amounts and visual worth from the game. All CPU and byte costs come from fresh samples. The 30 Hz picture allowance is 28,000 µs and 600,000,000 bytes, leaving 5.33 ms per frame for other work. The CPU path issues no GPU work. The planner requires a positive GPU ceiling, so its unused allowance is 1 µs with zero charges. The public [calibration API](../engine/calibration.blood) also accepts paired GPU timings when a different protocol supplies them.
 
 | Feature | Timed work |
 | --- | --- |
@@ -168,7 +168,7 @@ The `prism-cpu-1` route takes names, amounts and visual worth from the game. All
 | Decals | Build the drawing order of 1,000, 4,000 or 10,000 marks |
 | Moving faces | Pose and deform 4, 16 or 64 heads |
 
-The collector rests 10 ms between settings, warms each active setting for four iterations and records nanoseconds. It checks the median absolute deviation at 9, 17, 25, 49 and 97 samples. Stop when that deviation is at most 10% of the median. Keep all samples and rest another 100 ms before each of the last two batches. The off step must be empty. Charge the upper quartile rounded up to µs and the maximum of retained feature storage plus frame allocation traffic. This byte charge is a conservative working allowance. Shared input assets, driver storage and process RSS are outside it. Carry forward a lower step's larger charge within its ladder. The planned settings and the minimum settings must give identical physics digests over 90 ticks.
+The collector rests 10 ms between settings, warms each active setting for four iterations and records nanoseconds. It checks the median absolute deviation at 9, 17, 25, 49 and 97 samples. Stop when that deviation is at most 10% of the median. Keep all samples and rest another 100 ms before each of the last two batches. After the whole route, rest 500 ms and repeat only settings still noisy after 97 samples. Allow two such rounds. Keep each superseded series in `capture.retries` and reject retries of stable or mismatched work. The off step must be empty. Charge the upper quartile rounded up to µs and the maximum of retained feature storage plus frame allocation traffic. This byte charge is a conservative working allowance. Shared input assets, driver storage and process RSS are outside it. Carry forward a lower step's larger charge within its ladder. The planned settings and the minimum settings must give identical physics digests over 90 ticks.
 
 ### Read the gate
 
