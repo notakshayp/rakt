@@ -11,7 +11,8 @@ priv struct FrustumResult {
     extra:u64 = 0
     without_culling:u64 = 0
     wrong_values:u64 = 0
-    calls:u64 = 1
+    empty_checked:bool = false
+    calls:u64 = 0
     bytes:u64 = 0
     groups:u64 = 0
     device_ns:u64 = 0
@@ -33,31 +34,71 @@ priv fn frustum_case(mut d:vulkan.Device,mut p:vulkan.Pen,case:prism.BoroughFrus
     defer vulkan.drop_buffer(d,move planes)
     let .Ok(mask) = vulkan.buffer(mut d,mut p,q.slots*4) else { return .Err(.{call:"frustum result",code:-1}) }
     defer vulkan.drop_buffer(d,move mask)
-    for i in 0..q.slots { let _ = vulkan.put32(mask,i,2) }
-    let k = rakt.drawlist.frustum_kernel()
-    let (across,down) = rakt.shade.spread(k,q.slots) ?? return .Err(.{call:"frustum group count",code:-1})
-    let result = FrustumResult {slots:q.slots,live:case.live,view:name.clone(),bytes:boxes.size+planes.size+mask.size+8,groups:across*down}
-    let at = [boxes.address,planes.address,mask.address]
-    match once(mut d,mut p,k,at,[q.slots.to_f64(),q.plane_count.to_f64()],q.slots) {
-        .Ok(ns) => { result.device_ns = ns },
-        .Err(e) => { return .Err(move e) }
+    let blocks = rakt.drawlist.draw_blocks(q.slots) ?? return .Err(.{call:"slot blocks",code:-1})
+    let .Ok(totals) = vulkan.buffer(mut d,mut p,blocks*4) else { return .Err(.{call:"block totals",code:-1}) }
+    defer vulkan.drop_buffer(d,move totals)
+    let .Ok(starts) = vulkan.buffer(mut d,mut p,(blocks+1)*4) else { return .Err(.{call:"block starts",code:-1}) }
+    defer vulkan.drop_buffer(d,move starts)
+    let .Ok(slots) = vulkan.buffer(mut d,mut p,q.slots*4) else { return .Err(.{call:"packed slots",code:-1}) }
+    defer vulkan.drop_buffer(d,move slots)
+    let kernels = [rakt.drawlist.frustum_kernel(),rakt.drawlist.count_kernel(),rakt.drawlist.offsets_kernel(),rakt.drawlist.scatter_kernel()]
+    let made:Vec<Ready> = []
+    defer { for m in move made { vulkan.drop_pipeline(d,m.pipeline); vulkan.drop_shader(d,m.module) } }
+    for k in kernels {
+        match ready(mut d,mut p,k) { .Ok(x) => { made.push(move x) }, .Err(e) => { return .Err(move e) } }
     }
-    for i in 0..q.slots {
-        let v = vulkan.get32(mask,i)
-        if v > 1 { result.wrong_values += 1 }
-        if case.reference[i] { result.cpu_visible += 1 }
-        if v == 1 { result.candidates += 1 }
-        if case.reference[i] && v != 1 { result.missed += 1 }
-        if !case.reference[i] && v == 1 { result.extra += 1 }
-    }
-    // The same dispatch with no planes is the unculled control. Reuse the
-    // output buffer and require every live slot, while holes stay empty.
-    if once(mut d,mut p,k,at,[q.slots.to_f64(),0.0],q.slots) is .Err(e) { return .Err(move e) }
-    for i in 0..q.slots {
-        let v = vulkan.get32(mask,i)
-        let live = std.bytes.load_u32_le(q.bounds.view_of(),i*32+12) != 0
-        if v == 1 { result.without_culling += 1 }
-        if v != (if live { 1u32 } else { 0u32 }) { result.wrong_values += 1 }
+    // Count and scatter both read the same slot count word.
+    let .Ok(info) = whole(mut d,mut p,[q.slots.to_u32(),q.plane_count.to_u32()]) else { return .Err(.{call:"slot count",code:-1}) }
+    defer vulkan.drop_buffer(d,move info)
+    let .Ok(size) = whole(mut d,mut p,[blocks.to_u32()]) else { return .Err(.{call:"block count",code:-1}) }
+    defer vulkan.drop_buffer(d,move size)
+    let addresses = [[boxes.address,planes.address,mask.address,info.address].to_vec(),
+        [mask.address,totals.address,info.address].to_vec(),[totals.address,starts.address,size.address].to_vec(),
+        [mask.address,starts.address,slots.address,info.address].to_vec()]
+    let work = [q.slots,blocks,1,blocks]
+    let bytes = boxes.size+planes.size+mask.size+totals.size+starts.size+slots.size+info.size+size.size
+    let result = FrustumResult {slots:q.slots,live:case.live,view:name.clone(),bytes:bytes}
+    // The controls reuse the same allocations. No plane keeps every live
+    // slot. Removing every live flag must produce a zero-length list.
+    for pass in 0u64..3 {
+        if pass == 1 { let _ = vulkan.put32(info,1,0) }
+        if pass == 2 { for i in 0..q.slots { let _ = vulkan.put32(boxes,i*8+3,0) } }
+        for i in 0..q.slots { let _ = vulkan.put32(mask,i,2); let _ = vulkan.put32(slots,i,0xffffffff) }
+        for i in 0..blocks+1 { let _ = vulkan.put32(starts,i,0xffffffff) }
+        if vulkan.begin(d,mut p) is .Err(e) { return .Err(move e) }
+        for i in 0..kernels.len() {
+            let w = vulkan.words()
+            for a in addresses[i] { vulkan.add_address(mut w,a) }
+            let (across,down) = rakt.shade.spread(kernels[i],work[i]) ?? return .Err(.{call:"slot groups",code:-1})
+            if !vulkan.run_rows(d,mut p,made[i].pipeline,w,across,down) { return .Err(.{call:"slot dispatch",code:-1}) }
+            vulkan.settle(d,mut p)
+            if pass == 0 { result.calls += 1; result.groups += across*down }
+        }
+        let ns = match vulkan.finish(mut d,mut p) { .Ok(x) => x, .Err(e) => { return .Err(move e) } }
+        if pass == 0 { result.device_ns = ns }
+        let count = 0u64
+        for i in 0..q.slots {
+            if i%rakt.drawlist.DRAW_BLOCK == 0 && vulkan.get32(starts,i/rakt.drawlist.DRAW_BLOCK).to_u64() != count {
+                result.wrong_values += 1
+            }
+            let v = vulkan.get32(mask,i)
+            let live = std.bytes.load_u32_le(q.bounds.view_of(),i*32+12) != 0
+            if v > 1 || v == 1 && !live { result.wrong_values += 1 }
+            if pass == 0 {
+                if case.reference[i] { result.cpu_visible += 1 }
+                if case.reference[i] && v != 1 { result.missed += 1 }
+                if !case.reference[i] && v == 1 { result.extra += 1 }
+            } else if v != (if pass == 1 && live { 1u32 } else { 0u32 }) { result.wrong_values += 1 }
+            if v == 1 {
+                if vulkan.get32(slots,count).to_u64() != i { result.wrong_values += 1 }
+                count += 1
+            }
+        }
+        if vulkan.get32(starts,blocks).to_u64() != count { result.wrong_values += 1 }
+        for i in count..q.slots { if vulkan.get32(slots,i) != 0xffffffff { result.wrong_values += 1 } }
+        if pass == 0 { result.candidates = count }
+        else if pass == 1 { result.without_culling = count }
+        else { result.empty_checked = true }
     }
     .Ok(move result)
 }
@@ -86,7 +127,7 @@ priv fn frustum_check() -> u8 needs { vulkan.Heap,vulkan.Vk,std.sys.Fs,std.sys.S
     }
     let ok = true
     for row in rows {
-        if row.missed != 0 || row.wrong_values != 0 || row.without_culling != row.live ||
+        if !row.empty_checked || row.missed != 0 || row.wrong_values != 0 || row.without_culling != row.live ||
            row.cpu_visible == 0 || row.candidates >= row.live ||
            (if row.view == "plane edge" { row.cpu_visible != 2 || row.extra != 1 } else { row.extra != 0 }) {
             ok = false

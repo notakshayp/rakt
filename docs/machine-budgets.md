@@ -128,3 +128,136 @@ ffmpeg -framerate 24 -i prism-results/thrift/grove-%d.png -frames:v 288 -an \
 - Costs of features are added up. Features that share work cost less than that.
 - The contact replay isolates a CPU budget. A tick over this budget can still meet the full frame deadline. Neither the replay nor the film measures live frame rate, thermals or GPU performance.
 - The film runs the actual [horizon search](../engine/nearby.blood) at 320 × 180 with three directions, approximate surface normals and a 0.69 m radius. At zero steps it skips the search and its temporary buffers. The other effects are fixed for the comparison.
+
+## Measure a machine
+
+Start with a fanless M5 MacBook Air, then run the same committed tree on a larger Apple silicon Mac, a Windows x86-64 desktop and a Linux x86-64 desktop. Use the public inventory labels `air-m5`, `mac-large`, `windows-desktop` and `linux-desktop` respectively. Check the physical machine, power mode and foreground state before accepting a baseline. The collector records the platform, processor model, compiler, Git revision, first parent where available and route version. Leave personal names, serials and hostnames out of the label.
+
+On the first station, with Blood 0.0.19 and a quiet foreground, run
+
+```sh
+blood run rakt.calibrate -- record air-m5
+blood run rakt.calibrate -- plant air-m5
+```
+
+Each command prints a fresh receipt path under `out/calibration`. Keep the first stable ordinary receipt as the approved baseline. Collect another ordinary receipt at each subsequent revision. The second command adds seven actual sorts to the 64-lamp step. It is a control and can never approve a baseline. Feed the paths to the following commands in chronological order. Here `base.json`, `next.json` and `plant.json` stand for those saved files.
+
+```sh
+blood run rakt.calibrate -- history base.json plant.json
+blood run rakt.calibrate -- history base.json next.json
+blood run rakt.calibrate -- fleet air-base.json air-next.json mac-base.json mac-next.json win-base.json win-next.json linux-base.json linux-next.json
+```
+
+A control should return 1 and identify `lamps`, `64` and `cpu_ns`. Use the last command as the release gate. It requires all four roles, a changed revision, the same final commit across the fleet and no controls. It can read files copied from the four systems. It cannot verify who produced a file. Keep approved receipts with the corresponding commit artifacts.
+
+The [collector](../bench/calibration.blood) exports the committed SDK and [Prism game](../examples/consumer/prism/calibration.blood), builds a release binary with full LTO, and claims a directory before timing. On macOS the claim is shared with the sustained presentation test. The claim is in the OS user temp directory on Mac and Windows and in `/tmp` on Linux. Use one account and one temp directory on each machine. Schedule other profilers, benchmarks and thermal tests separately. An interrupted claim needs operator inspection before reuse.
+
+### What the CPU route measures
+
+The `prism-cpu-2` route takes names, amounts and visual worth from the game. All CPU and byte costs come from fresh samples. The 30 Hz picture allowance is 28,000 µs and 600,000,000 bytes, leaving 5.33 ms per frame for other work. The CPU path issues no GPU work. The planner requires a positive GPU ceiling, so its unused allowance is 1 µs with zero charges. The public [calibration API](../engine/calibration.blood) also accepts paired GPU timings when a different protocol supplies them.
+
+| Feature | Timed work |
+| --- | --- |
+| Render scale | Draw the lookout at five fractions of 160 × 90 |
+| Light probes | Update 16, 48, 96 or 256 probes from an identical room and queue |
+| Fog boxes across | Fill 24 slices at 32, 64 or 96 boxes across |
+| Shadow tiles a frame | Redraw 2, 6 or 12 tiles in a fresh market atlas |
+| Lamps | Sort 16, 64 or 256 market lights into boxes |
+| Contact shadow steps | Off, or 4 or 8 search steps on an 80 × 45 view |
+| Hair strands | Swing 100, 250 or 500 eight-point guides |
+| Decals | Build the drawing order of 1,000, 4,000 or 10,000 marks |
+| Moving faces | Pose and deform 4, 16 or 64 heads |
+
+The collector rests 10 ms between settings, warms each active setting for four iterations and records nanoseconds. It checks the median absolute deviation at 9, 17, 25, 49 and 97 samples. Stop when that deviation is at most 10% of the median. Keep all samples and rest another 100 ms before each of the last two batches. After the whole route, rest 500 ms and repeat only settings still noisy after 97 samples. Allow two such rounds. Keep each superseded series in `capture.retries` and reject retries of stable or mismatched work. The off step must be empty. Charge the upper quartile rounded up to µs and the maximum of retained feature storage plus frame allocation traffic. This byte charge is a conservative working allowance. Shared input assets, driver storage and process RSS are outside it. Carry forward a lower step's larger charge within its ladder. The planned settings and the minimum settings must give identical physics digests over 90 ticks.
+
+### Read the gate
+
+Each machine keeps its own first stable plan. Reprice those same choices, even when an adaptive plan could hide a slowdown by dropping quality. Report a regression on any exceeded allowance, a CPU or GPU median increase of at least 15% and 2 µs with separated middle quartiles, or byte growth above both 15% and 4,096 bytes. The report keeps the first observed revision. Only a continuous first-parent series of conclusive runs supports an exact attribution. A later recovery can pass while the earlier incident remains in the report.
+
+Gate on status 0 only. A regression returns 1. Missing evidence, an incompatible setup, changed game state or a noisy comparison returns 2. I/O or collection failure returns 3. Supply 2–256 distinct regular files up to 128 KiB each and up to 32 stations. Keep the compiler, system, processor and workload fixed within a series. A noisy run can still reveal a hard budget breach.
+
+The [shared row](benchmarks.md) saves `machine-receipt.json` and times an independent planted sort. Its verdict covers the control on that host. The separate fleet row stays skipped until the operator supplies all four histories. These isolated CPU prices do not establish GPU frame time, foreground presentation or sustained thermals.
+
+### Count independent observations
+
+Each history, fleet and paired comparison accepts a capture only once.
+The engine fingerprints the validated capture, including its station,
+revision, game, raw samples and retries. Renaming a file, copying it,
+adding JSON whitespace or reordering fields cannot supply another reading.
+Reusing one AB pair five times or a single baseline ten times returns 2.
+A separate run at the same revision can still count, even if its median
+prices happen to match. Two readings identical down to every sample count
+as one. This check detects accidental reuse. It cannot establish where a
+recording came from.
+
+### Confirm a slowdown on a busy host
+
+A single comparison can flag unrelated steps if the processor clock
+changes between builds. Run five pairs before attributing a slowdown to a
+particular setting. Use the public inventory ID of the station you are on.
+Both revisions must implement the same calibration route.
+
+```sh
+blood run rakt.calibrate -- pair linux-desktop HEAD
+blood run rakt.calibrate -- pair linux-desktop plant
+blood run rakt.calibrate -- pair linux-desktop HEAD^1
+blood run rakt.calibrate -- replay path/to/pairs.json
+```
+
+The first command uses one binary for both sides. The second changes only
+the work at 64 lamps and should return 1 with a repeated change at that
+setting. The third compares the first parent with the current commit.
+The collector builds each distinct revision once before taking the timing
+lock. It runs the complete route ten times in AB, BA, AB, BA, AB order,
+where A is the baseline and B is the candidate. All ten receipts go to
+one fresh `pairs.json`. The collector prints its path on standard error.
+Replay reads the file and recomputes the report without building or timing.
+
+The report keeps a separate count for each setting and metric. A hit
+requires the same thresholds as an ordinary comparison within that pair.
+Four or five hits confirm a change in both orders. Two or three are
+intermittent. One is isolated. The report includes these observations even
+when the change does not repeat. A noisy timing removes that pair from
+the affected clock comparison. The byte comparison still uses it.
+
+The same first baseline plan is repriced ten times. A repeated change or
+four candidate misses with a stable baseline and at most one baseline
+miss returns 1. Intermittent changes, other budget misses, fewer than four
+usable pairs, a noisy first baseline or an undetected plant prevent a
+pass. A control can never approve a release. This test helps identify the
+step to investigate. The stricter history and fleet gates still apply.
+
+### Replay the Linux measurements
+
+These [three recordings](evidence/calibration) contain the samples,
+retries, measured prices and selected quality for 30 full routes on one
+Linux x86-64 host. The workload ran on one logical processor of an
+AMD EPYC 7763 with Blood 0.0.19, full LTO. Use the saved data to test
+attribution independently of the speed of the computer doing the replay.
+
+Run each command separately. The first returns 1 for a confirmed slowdown.
+Both controls return 2 with a report because their results are inconclusive.
+The replay recomputes the result from each recording.
+
+```sh
+blood run rakt.calibrate -- replay docs/evidence/calibration/lamps.json
+blood run rakt.calibrate -- replay docs/evidence/calibration/same.json
+blood run rakt.calibrate -- replay docs/evidence/calibration/parent.json
+```
+
+| Five pairs each | Repeated changes | Usable budget pairs | Baseline misses | Candidate misses |
+| --- | --- | ---: | ---: | ---: |
+| Eight sorts at 64 lamps | CPU and bytes at that setting | 4 | 0 | 1 |
+| Same binary on both sides | None | 5 | 2 | 4 |
+| First parent against candidate | None | 3 | 0 | 0 |
+
+The plant and same-binary control used [8381d76](https://github.com/notakshayp/rakt/commit/8381d76c2d8857f9d5f84681c37afb0bc6667bb9).
+The third recording compared [d3f24c2](https://github.com/notakshayp/rakt/commit/d3f24c23ef925c964b1fe5a1a9ef4ec78ca9262c)
+to that revision. At 64 lamps the planted CPU median rose from 247,102 to
+2,046,159 ns, and allocation traffic rose from 1,043,604 to 8,348,832 bytes.
+Each signal appeared five times. Six other increases appeared once each.
+
+The same-binary control missed the budget on both sides. The first parent
+had fewer than four reliable pairs for one timing. Neither control supports
+a regression claim or a release decision. These recordings test the
+detector. The fleet gate still needs current results from the four stations.

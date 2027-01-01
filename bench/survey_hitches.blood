@@ -1,0 +1,76 @@
+namespace rakt.checks
+
+/// Keep the existing 30 and 60 Hz percentile scores. Separately reject a
+/// queued frame over two 30 Hz periods or sample-to-display above 100 ms.
+priv fn air_ceiling() -> rakt.trials.Ceiling { .{interval_us:66668,input_us:100000} }
+
+priv struct AirWindow { queued:bool, verdict:rakt.trials.Verdict, data:str }
+
+/// Pack at most six distinct landmarks alongside their clock endpoints.
+/// The full timing, camera and collision arrays have already been verified.
+priv fn air_window(raw:std.json.Value,row:std.json.Value,p:rakt.trials.Pacing) -> Option<AirWindow> {
+    let order = obj(row,"order").as_u64() ?? return .None
+    if order >= 6 { return .None }
+    let queued = obj(row,"queued").as_bool() ?? return .None
+    let points = obj(raw,"landmarks")
+    let frames:Vec<u64> = []
+    for value in [p.first,p.worst,p.longest_input] {
+        let .Some(h) = value else { continue }
+        if h.prior is .Some(prev) && !frames.contains(prev.display.frame) { frames.push(prev.display.frame) }
+        if !frames.contains(h.current.display.frame) { frames.push(h.current.display.frame) }
+    }
+    frames.sort()
+    let entries:Vec<str> = []
+    for frame in frames {
+        if frame == 0 || frame > points.len() { return .None }
+        let point = points.at(frame-1) ?? return .None
+        entries.push("{\"frame\":$frame,\"tick\":${frame-1},\"point\":${point.encode()}}")
+    }
+    let data = "{\"order\":$order,\"cache\":${obj(row,"cache").encode()},\"queued\":$queued,\"pass_digest\":${obj(row,"pass_digest").encode()},\"summary\":${obj(row,"result").encode()},\"pacing\":${std.json.encode(p)},\"landmarks\":[${std.text.join(entries,",")}]}"
+    .Some(.{queued:queued,verdict:p.verdict,data:move data})
+}
+
+priv fn air_windows(mut r:Run,windows:Vec<AirWindow>) needs { std.sys.Fs,std.sys.Stdio } {
+    let lines:Vec<str> = []
+    let saved = windows.len() == 6
+    let pass = true
+    for i in 0..windows.len() {
+        let w = windows[i]
+        if w.queued && w.verdict != .Pass { pass = false }
+        std.sys.Fs.write_atomic("${r.dir}/survey/window-$i.json",w.data) ?? { saved = false }
+        lines.push(w.data.clone())
+    }
+    let status = if pass && saved { "pass" } else { "fail" }
+    let message = if saved { "Queued warm and sustained · every interval at most 66,668 µs and every input delay at most 100,000 µs · six clock and landmark windows" }
+                  else { "Could not preserve all six presentation windows" }
+    let title = if r.sequence { "M5 image sequence hitches" } else { "M5 presentation hitches" }
+    report(mut r,title,status,message,"{\"saved\":$saved,\"runs\":[${std.text.join(lines,",")}]}")
+}
+
+test "sustained profile exports the isolated hitch that passes the percentile gates" {
+    let .Some((points,hits,game)) = saved_gameplay_fixture() else { assert false; return }
+    let rows:Vec<rakt.trials.Observation> = []
+    for i in 0u64..601 {
+        let now = 1000+i*16667+(if i >= 300 { 83333u64 } else { 0u64 })
+        let input = if i == 300 { now-83833 } else { now-500 }
+        rows.push(.{stamp:.{frame:i+1,tick:i,input_us:.Some(input),presented_us:.Some(now),cut:i == 0},
+            focused:true,submit_us:300,acquire_us:100,wait_us:0,gpu_us:.Some(180)})
+    }
+    let t = rakt.trials.analyze(rows.view_of(),100,.Some(1024)) ?? { assert false; return }
+    assert t.summary.target_30 && t.summary.stretch_60 && t.summary.interval.p99_us == 16667
+    let raw = parse("{\"order\":2,\"queued\":true,\"cache\":\"warm\",\"observations\":${std.json.encode(rows)},\"display\":${std.json.encode(t.timeline)},\"landmarks\":[${std.text.join(points,",")}],\"begin_us\":100,\"peak_rss_bytes\":1024}")
+    let row = parse("{\"order\":2,\"queued\":true,\"cache\":\"warm\",\"hits\":$hits,\"gameplay\":\"$game\",\"result\":${std.json.encode(t.summary)}}")
+    let p = device_saved_pacing(raw,row) ?? { assert false; return }
+    let w = air_window(raw,row,p) ?? { assert false; return }
+    assert w.queued && w.verdict == .Fail
+    let receipt = parse(w.data)
+    let list = obj(receipt,"landmarks")
+    assert list.len() == 2
+    for i in 0u64..2 {
+        let pose = list.at(i) ?? .Null
+        assert num(pose,"frame") == i+300 && num(pose,"tick") == i+299
+        assert obj(pose,"point").encode() == (obj(raw,"landmarks").at(299+i) ?? .Null).encode()
+    }
+    let d = obj(obj(obj(obj(receipt,"pacing"),"first"),"current"),"display")
+    assert num(d,"interval_us") == 100000 && num(d,"input_delay_us") == 83833
+}
