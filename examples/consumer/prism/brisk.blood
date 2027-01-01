@@ -1,29 +1,79 @@
 namespace prism
 
-/// Four picture systems on one core and on all of them. Both ways must give
-/// exactly the same light, and neither may take new memory once it is warm.
+/// Compare the serial and shared pictures, including the history the next
+/// frame can read. Setup, hashing and comparison stay outside the timers.
+priv const BRISK_WARM:u64 = 4
+priv const BRISK_FRAMES:u64 = 24
+
 @derive(std.Json)
-priv struct BriskRow { name:str, work:u64, alone_p50_ns:u64, alone_p95_ns:u64, shared_p50_ns:u64, shared_p95_ns:u64, alone_allocations:u64, state:str }
+priv struct BriskRow {
+    name:str, work:u64, frames:u64
+    alone_p50_ns:u64, alone_p95_ns:u64, shared_p50_ns:u64, shared_p95_ns:u64
+    saved_p50_ns:i64, saved_p95_ns:i64
+    alone_allocations:u64, shared_allocations:u64, worker_allocations:u64
+    compared_bytes:u64, state:str
+}
 @derive(std.Json)
 priv struct BriskReport { ok:bool, width:u64, same:bool, rows:Vec<BriskRow> }
 
-priv struct BriskTimes { alone:Vec<u64>, shared:Vec<u64>, heap:u64 = 0, same:bool = true, word:std.bytes.Bytes, state:std.hash.Blake3 }
-priv fn brisk_times() -> BriskTimes { .{alone:Vec.with_capacity(64),shared:Vec.with_capacity(64),word:std.bytes.Bytes.with_capacity(4096),state:std.hash.Blake3.new()} }
+priv struct BriskTimes {
+    alone:Vec<u64>, shared:Vec<u64>
+    serial_heap:u64 = 0, caller_heap:u64 = 0, worker_heap:u64 = 0
+    same:bool = true, compared:u64 = 0, word:std.bytes.Bytes, state:std.hash.Blake3
+}
+priv fn brisk_times() -> BriskTimes {
+    .{alone:Vec.with_capacity(BRISK_FRAMES),shared:Vec.with_capacity(BRISK_FRAMES),
+      word:std.bytes.Bytes.with_capacity(4096),state:std.hash.Blake3.new()}
+}
+@derive(Copy)
+priv struct BriskMark { ns:u64, heap:u64 }
+priv fn brisk_mark() -> BriskMark needs { std.sys.Clock } {
+    .{ns:std.sys.Clock.now(),heap:std.perf.heap_allocs()}
+}
+priv fn brisk_record(mut t:BriskTimes,start:BriskMark,middle:BriskMark,end:BriskMark,workers:u64) {
+    t.alone.push(middle.ns-start.ns)
+    t.shared.push(end.ns-middle.ns)
+    t.serial_heap += middle.heap-start.heap
+    t.caller_heap += end.heap-middle.heap
+    t.worker_heap += workers
+}
+priv fn brisk_flush(mut t:BriskTimes) {
+    t.compared += t.word.len()
+    t.state.update(t.word.view_of())
+    t.word.clear()
+}
+priv fn brisk_values(mut t:BriskTimes,a:[f64],b:[f64]) {
+    if a.len() != b.len() { t.same = false; return }
+    for i in 0..a.len() {
+        let bits = std.f64.to_bits(a[i])
+        if !std.f64.is_finite(a[i]) || bits != std.f64.to_bits(b[i]) { t.same = false }
+        t.word.push_u64_le(bits)
+        if t.word.len() == 4096 { brisk_flush(mut t) }
+    }
+}
+priv fn brisk_probes(mut t:BriskTimes,a:[f32],b:[f32]) {
+    if a.len() != b.len() { t.same = false; return }
+    for i in 0..a.len() {
+        let bits = std.f32.to_bits(a[i])
+        if !std.f32.is_finite(a[i]) || bits != std.f32.to_bits(b[i]) { t.same = false }
+        t.word.push_u32_le(bits)
+        if t.word.len() == 4096 { brisk_flush(mut t) }
+    }
+}
 priv fn brisk_row(mut r:BriskReport,name:str,work:u64,mut t:BriskTimes) {
     t.alone.sort()
     t.shared.sort()
     let n = t.alone.len()
     if !t.same { r.same = false }
-    r.rows.push(.{name:name.clone(),work:work,alone_p50_ns:t.alone[n/2],alone_p95_ns:t.alone[n*95/100],shared_p50_ns:t.shared[n/2],shared_p95_ns:t.shared[n*95/100],alone_allocations:t.heap,state:std.enc.hex_32(t.state.finish())})
+    brisk_flush(mut t)
+    let mid = n/2
+    let high = n*95/100
+    r.rows.push(.{name:name.clone(),work:work,frames:n,alone_p50_ns:t.alone[mid],alone_p95_ns:t.alone[high],
+        shared_p50_ns:t.shared[mid],shared_p95_ns:t.shared[high],
+        saved_p50_ns:t.alone[mid].to_i64()-t.shared[mid].to_i64(),saved_p95_ns:t.alone[high].to_i64()-t.shared[high].to_i64(),
+        alone_allocations:t.serial_heap,shared_allocations:t.caller_heap,worker_allocations:t.worker_heap,
+        compared_bytes:t.compared,state:std.enc.hex_32(t.state.finish())})
 }
-priv fn brisk_mark(mut t:BriskTimes,a:[f64],b:[f64]) {
-    if a.len() != b.len() { t.same = false; return }
-    for i in 0..a.len() { if std.f64.to_bits(a[i]) != std.f64.to_bits(b[i]) { t.same = false }; t.word.push_u64_le(std.f64.to_bits(a[i])) }
-    t.state.update(t.word.view_of())
-    t.word.clear()
-}
-priv const BRISK_WARM:u64 = 4
-priv const BRISK_FRAMES:u64 = 24
 
 priv fn brisk_glow(mut r:BriskReport) -> Option<bool> needs { std.sys.Clock,std.tasks.Tasks } {
     let w = rakt.bounce.World {parts:[],stuff:glow_stuff()}
@@ -34,23 +84,25 @@ priv fn brisk_glow(mut r:BriskReport) -> Option<bool> needs { std.sys.Clock,std.
     let spots = glow_spots(w,0.0,20)
     let t = brisk_times()
     for i in 0..BRISK_WARM*4+BRISK_FRAMES {
-        let heap = std.perf.heap_allocs()
-        let t0 = std.sys.Clock.now()
+        let start = brisk_mark()
         let k = rakt.bounce.update(mut a,w,glow_sky(1.0),[],256)
-        let t1 = std.sys.Clock.now()
-        let used = std.perf.heap_allocs()-heap
+        let middle = brisk_mark()
         let q = rakt.bounce.update_shared(mut b,w,glow_sky(1.0),[],256)
-        let t2 = std.sys.Clock.now()
-        if i >= BRISK_WARM*4 { t.alone.push(t1-t0); t.shared.push(t2-t1); t.heap += used }
-        if k.rays != q.rays || k.updated != q.updated || k.awake != q.awake { t.same = false }
-        let x:Vec<f64> = []
-        let y:Vec<f64> = []
-        for s in spots { let c = rakt.bounce.light(a,s.p,s.n).0; let d = rakt.bounce.light(b,s.p,s.n).0; for v in [c.x,c.y,c.z] { x.push(v) }; for v in [d.x,d.y,d.z] { y.push(v) } }
-        brisk_mark(mut t,x.view_of(),y.view_of())
+        let end = brisk_mark()
+        if i >= BRISK_WARM*4 { brisk_record(mut t,start,middle,end,b.worker_allocations) }
+        if k.rays != q.rays || k.updated != q.updated || k.awake != q.awake ||
+           k.off != q.off || k.asleep != q.asleep || k.stirred != q.stirred { t.same = false }
+        brisk_probes(mut t,rakt.bounce.stored(a),rakt.bounce.stored(b))
+        for s in spots {
+            let (c,h) = rakt.bounce.light(a,s.p,s.n)
+            let (d,g) = rakt.bounce.light(b,s.p,s.n)
+            brisk_values(mut t,[c.x,c.y,c.z,h],[d.x,d.y,d.z,g])
+        }
     }
     brisk_row(mut r,"Bounced light",256,mut t)
     .Some(true)
 }
+
 priv fn brisk_fog(mut r:BriskReport) -> Option<bool> needs { std.sys.Clock,std.tasks.Tasks } {
     let (f,e) = mist_eye(rakt.spatial.v(3.3,1.7,0.9),-0.86,-0.06)
     let a = rakt.haze.boxes(64,36,48) ?? return .None
@@ -62,61 +114,91 @@ priv fn brisk_fog(mut r:BriskReport) -> Option<bool> needs { std.sys.Clock,std.t
         let n = mist_now(i,e,mut atlas) ?? return .None
         let depth = mist_depth(n.all.view_of(),f.camera)
         let walls = rakt.haze.solid(a,depth.view_of(),320,180,e.far)
-        let heap = std.perf.heap_allocs()
-        let t0 = std.sys.Clock.now()
+        let start = brisk_mark()
         rakt.haze.fill(mut a,e,air,mist_sky(),n.sun,n.lamps.view_of(),n.near,atlas,walls.view_of(),true)
-        let t1 = std.sys.Clock.now()
-        let used = std.perf.heap_allocs()-heap
+        let middle = brisk_mark()
         if !rakt.haze.fill_shared(mut b,e,air,mist_sky(),n.sun,n.lamps.view_of(),n.near,atlas,walls.view_of(),true) { return .None }
-        let t2 = std.sys.Clock.now()
-        if i >= BRISK_WARM { t.alone.push(t1-t0); t.shared.push(t2-t1); t.heap += used }
+        let end = brisk_mark()
+        if i >= BRISK_WARM { brisk_record(mut t,start,middle,end,b.worker_allocations) }
         if a.reused != b.reused { t.same = false }
-        let x:Vec<f64> = []
-        let y:Vec<f64> = []
-        for k in 0u64..4096 { let u = ((k%64).to_f64()+0.5)/64.0; let v = ((k/64).to_f64()+0.5)/64.0; let z = 0.5+(k%13).to_f64(); let (c,h) = rakt.haze.through(a,u,v,z); let (d,g) = rakt.haze.through(b,u,v,z); for q in [c.x,c.y,c.z,h] { x.push(q) }; for q in [d.x,d.y,d.z,g] { y.push(q) } }
-        brisk_mark(mut t,x.view_of(),y.view_of())
+        brisk_values(mut t,rakt.haze.glow_of(a),rakt.haze.glow_of(b))
+        brisk_values(mut t,rakt.haze.sums_of(a),rakt.haze.sums_of(b))
+        for k in 0u64..4096 {
+            let u = ((k%64).to_f64()+0.5)/64.0
+            let v = ((k/64).to_f64()+0.5)/64.0
+            let z = 0.5+(k%13).to_f64()
+            let (c,h) = rakt.haze.through(a,u,v,z)
+            let (d,g) = rakt.haze.through(b,u,v,z)
+            brisk_values(mut t,[c.x,c.y,c.z,h],[d.x,d.y,d.z,g])
+        }
     }
     brisk_row(mut r,"Fog",64*36*48,mut t)
+    .Some(true)
+}
+
+/// The two passes can reuse the same temporary pictures, but their
+/// histories and the two schedules must stay independent.
+priv struct BriskScreen {
+    open:Vec<f64> = [], planes:Vec<f64> = [], raw:Vec<rakt.spatial.Point>, soft:Vec<rakt.spatial.Point> = []
+    past:rakt.nearby.Past, reflected:rakt.nearby.Past
+}
+priv fn brisk_screen() -> BriskScreen {
+    .{raw:Vec.filled<rakt.spatial.Point>(160*90,rakt.spatial.v(0.0,0.0,0.0)),past:rakt.nearby.past(),reflected:rakt.nearby.past()}
+}
+priv fn brisk_shadow_pass(mut b:BriskScreen,o:GallerySee,i:u64) -> Option<u64> needs { std.tasks.Tasks } {
+    let a = rakt.nearby.openness_measured(o.s,GALLERY_RADIUS,2,6,i,mut b.planes,mut b.open) ?? return .None
+    for j in 0..b.open.len() { b.raw[j] = rakt.spatial.v(b.open[j],b.open[j],b.open[j]) }
+    let c = rakt.nearby.smooth_measured(o.s,b.raw,2,0.8,mut b.soft) ?? return .None
+    let d = rakt.nearby.settle_measured(mut b.past,o.s,b.soft,12.0) ?? return .None
+    .Some(a+c+d)
+}
+priv fn brisk_mirror_pass(mut b:BriskScreen,o:GallerySee,g:Gallery,i:u64,mut tally:rakt.nearby.Tally) -> Option<u64> needs { std.tasks.Tasks } {
+    let a = rakt.nearby.reflect_measured(o.s,o.rough.view_of(),g.q,9.0,40,i,mut tally,mut b.raw) ?? return .None
+    let c = rakt.nearby.smooth_measured(o.s,b.raw,1,0.995,mut b.soft) ?? return .None
+    let d = rakt.nearby.settle_measured(mut b.reflected,o.s,b.soft,12.0) ?? return .None
+    .Some(a+c+d)
+}
+priv fn brisk_history(mut t:BriskTimes,a:rakt.nearby.Past,b:rakt.nearby.Past) -> Option<bool> {
+    if a.kept != b.kept { t.same = false }
+    for i in 0u64..160*90 {
+        let x = rakt.nearby.history_at(a,i) ?? return .None
+        let y = rakt.nearby.history_at(b,i) ?? return .None
+        brisk_values(mut t,x,y)
+    }
     .Some(true)
 }
 priv fn brisk_contact(mut r:BriskReport) -> Option<bool> needs { std.sys.Clock,std.tasks.Tasks } {
     let g = gallery_open() ?? return .None
     let one = brisk_times()
     let two = brisk_times()
-    let alone = [rakt.nearby.past(),rakt.nearby.past()]
-    let shared = [rakt.nearby.past(),rakt.nearby.past()]
-    let open:Vec<f64> = []
-    let mirror:Vec<rakt.spatial.Point> = []
-    let soft:Vec<rakt.spatial.Point> = []
+    let alone = brisk_screen()
+    let shared = brisk_screen()
     for i in 0..BRISK_WARM+BRISK_FRAMES {
         let o = gallery_see(g,gallery_eye(i.to_f64()*0.01),160,90)
-        let t0 = std.sys.Clock.now()
-        let k = gallery_gray(rakt.nearby.openness(o.s,GALLERY_RADIUS,2,6,i))
-        rakt.nearby.settle(mut alone[0],o.s,rakt.nearby.smooth(o.s,k,2,0.8),12.0)
-        let t1 = std.sys.Clock.now()
-        if !rakt.nearby.openness_shared(o.s,GALLERY_RADIUS,2,6,i,mut open) || !rakt.nearby.smooth_shared(o.s,gallery_gray(open),2,0.8,mut soft) || !rakt.nearby.settle_shared(mut shared[0],o.s,soft,12.0) { return .None }
-        let t2 = std.sys.Clock.now()
         let tally = rakt.nearby.Tally {}
-        let m = rakt.nearby.reflect(o.s,o.rough.view_of(),g.q,9.0,40,i,mut tally)
-        rakt.nearby.settle(mut alone[1],o.s,rakt.nearby.smooth(o.s,m,1,0.995),12.0)
-        let t3 = std.sys.Clock.now()
         let other = rakt.nearby.Tally {}
-        if !rakt.nearby.reflect_shared(o.s,o.rough.view_of(),g.q,9.0,40,i,mut other,mut mirror) || !rakt.nearby.smooth_shared(o.s,mirror,1,0.995,mut soft) || !rakt.nearby.settle_shared(mut shared[1],o.s,soft,12.0) { return .None }
-        let t4 = std.sys.Clock.now()
-        if i >= BRISK_WARM { one.alone.push(t1-t0); one.shared.push(t2-t1); two.alone.push(t3-t2); two.shared.push(t4-t3) }
-        if tally.rays != other.rays || tally.screen != other.screen || tally.probe != other.probe { two.same = false }
-        for h in 0u64..2 {
-            let x:Vec<f64> = []
-            let y:Vec<f64> = []
-            for q in rakt.nearby.value(alone[h]) { for v in [q.x,q.y,q.z] { x.push(v) } }
-            for q in rakt.nearby.value(shared[h]) { for v in [q.x,q.y,q.z] { y.push(v) } }
-            if h == 0 { brisk_mark(mut one,x.view_of(),y.view_of()) } else { brisk_mark(mut two,x.view_of(),y.view_of()) }
+        let start = brisk_mark()
+        let _ = provide { std.tasks.Tasks.Deterministic } { brisk_shadow_pass(mut alone,o,i) } ?? return .None
+        let middle = brisk_mark()
+        let shadows = brisk_shadow_pass(mut shared,o,i) ?? return .None
+        let split = brisk_mark()
+        let _ = provide { std.tasks.Tasks.Deterministic } { brisk_mirror_pass(mut alone,o,g,i,mut tally) } ?? return .None
+        let second = brisk_mark()
+        let mirrors = brisk_mirror_pass(mut shared,o,g,i,mut other) ?? return .None
+        let end = brisk_mark()
+        if i >= BRISK_WARM {
+            brisk_record(mut one,start,middle,split,shadows)
+            brisk_record(mut two,split,second,end,mirrors)
         }
+        if tally.rays != other.rays || tally.screen != other.screen || tally.probe != other.probe { two.same = false }
+        let _ = brisk_history(mut one,alone.past,shared.past) ?? return .None
+        let _ = brisk_history(mut two,alone.reflected,shared.reflected) ?? return .None
     }
     brisk_row(mut r,"Contact shadows",160*90,mut one)
     brisk_row(mut r,"Reflections",160*90,mut two)
     .Some(true)
 }
+
 priv fn brisk_sharp(mut r:BriskReport) -> Option<bool> needs { std.sys.Clock,std.tasks.Tasks } {
     let w = rakt.upscale.size(LOOKOUT_W,0.5)
     let h = rakt.upscale.size(LOOKOUT_H,0.5)
@@ -125,26 +207,50 @@ priv fn brisk_sharp(mut r:BriskReport) -> Option<bool> needs { std.sys.Clock,std
     let t = brisk_times()
     for i in 0..BRISK_WARM+BRISK_FRAMES {
         let f = lookout_frame(i.to_f64(),true,w,h,rakt.upscale.shift(i,w,LOOKOUT_W))
-        let heap = std.perf.heap_allocs()
-        let t0 = std.sys.Clock.now()
+        let start = brisk_mark()
         if !rakt.upscale.add(mut a,f,24.0) { return .None }
-        let t1 = std.sys.Clock.now()
-        let used = std.perf.heap_allocs()-heap
+        let middle = brisk_mark()
         if !rakt.upscale.add_shared(mut b,f,24.0) { return .None }
-        let t2 = std.sys.Clock.now()
-        if i >= BRISK_WARM { t.alone.push(t1-t0); t.shared.push(t2-t1); t.heap += used }
+        let end = brisk_mark()
+        if i >= BRISK_WARM { brisk_record(mut t,start,middle,end,b.worker_allocations) }
         if a.kept != b.kept { t.same = false }
-        let x:Vec<f64> = []
-        let y:Vec<f64> = []
-        for k in 0..LOOKOUT_W*LOOKOUT_H { for v in rakt.upscale.shown(a,k) { x.push(v) }; for v in rakt.upscale.shown(b,k) { y.push(v) } }
-        brisk_mark(mut t,x.view_of(),y.view_of())
+        for k in 0..LOOKOUT_W*LOOKOUT_H {
+            let x = rakt.upscale.kept_at(a,k) ?? return .None
+            let y = rakt.upscale.kept_at(b,k) ?? return .None
+            brisk_values(mut t,x,y)
+            brisk_values(mut t,rakt.upscale.shown(a,k),rakt.upscale.shown(b,k))
+        }
     }
     brisk_row(mut r,"Upscaling",LOOKOUT_W*LOOKOUT_H,mut t)
     .Some(true)
 }
+
 pub fn brisk_route() -> str needs { std.sys.Clock,std.tasks.Tasks } {
     let r = BriskReport {ok:false,width:std.tasks.Tasks.width(),same:true,rows:[]}
     let done = (brisk_glow(mut r) ?? false) && (brisk_fog(mut r) ?? false) && (brisk_contact(mut r) ?? false) && (brisk_sharp(mut r) ?? false)
     r.ok = done && r.same
+    for row in r.rows {
+        if row.alone_allocations != 0 || row.shared_allocations != 0 || row.worker_allocations != 0 { r.ok = false }
+    }
     std.json.encode(r)
+}
+
+test "picture comparison catches a changed bit in either precision" {
+    let t = brisk_times()
+    let a = [1.0f64,2.0,3.0,4.0]
+    for _ in 0u64..129 { brisk_values(mut t,a,a) }
+    assert t.same && t.compared == 4096 && t.word.len() == 32
+    let b = a
+    b[3] = std.f64.from_bits(std.f64.to_bits(a[3])+1)
+    brisk_values(mut t,a,b)
+    assert !t.same
+    let u = brisk_times()
+    let c = [0.1f32,0.2]
+    let d = c
+    d[1] = std.f32.from_bits(std.f32.to_bits(c[1])+1)
+    brisk_probes(mut u,c,d)
+    assert !u.same
+    let v = brisk_times()
+    brisk_values(mut v,[std.f64.INFINITY],[std.f64.INFINITY])
+    assert !v.same
 }

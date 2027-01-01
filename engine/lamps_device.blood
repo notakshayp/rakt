@@ -1,0 +1,169 @@
+namespace rakt.lamps
+
+/// Clip once in lamp space before narrowing to device precision. A triangle
+/// cut by one plane has at most four corners, in the original winding.
+@derive(Copy)
+priv struct TileLens {
+    origin:rakt.spatial.Point, x:rakt.spatial.Point, y:rakt.spatial.Point, z:rakt.spatial.Point
+    reach:f64, centre:f64, k:f64
+}
+@derive(Copy)
+priv struct Polygon { at:[[f64;3];4] = [[0.0;3];4], count:u64 = 0 }
+
+priv fn tile_lens(l:Lamp,face:u64,side:u64) -> TileLens {
+    let (x,y,z,open) = basis(l,face)
+    .{origin:l.place,x:x,y:y,z:z,reach:l.reach,centre:side.to_f64()*0.5,k:side.to_f64()*0.5/open}
+}
+
+priv fn project_tile(l:TileLens,tri:[rakt.spatial.Point]) -> Polygon {
+    let p = [rakt.spatial.minus(tri[0],l.origin),rakt.spatial.minus(tri[1],l.origin),rakt.spatial.minus(tri[2],l.origin)]
+    let deep = [0.0f64;3]
+    let low = 1.0e30
+    for c in 0u64..3 { deep[c] = rakt.spatial.dot(p[c],l.z); low = std.f64.min(low,deep[c]) }
+    if std.f64.max(deep[0],std.f64.max(deep[1],deep[2])) < LAMP_NEAR || low > l.reach { return .{} }
+    let poly = [p[0];4]
+    let n = 0u64
+    for c in 0u64..3 {
+        let b = (c+1)%3
+        if deep[c] >= LAMP_NEAR { poly[n] = p[c]; n += 1 }
+        if (deep[c] >= LAMP_NEAR) != (deep[b] >= LAMP_NEAR) {
+            let s = (LAMP_NEAR-deep[c])/(deep[b]-deep[c])
+            poly[n] = rakt.motion.plus(p[c],rakt.motion.scale(rakt.spatial.minus(p[b],p[c]),s))
+            n += 1
+        }
+    }
+    let q = Polygon {count:n}
+    for i in 0..n {
+        let v = poly[i]
+        let d = rakt.spatial.dot(v,l.z)
+        q.at[i] = [rakt.spatial.dot(v,l.x)/d*l.k+l.centre,rakt.spatial.dot(v,l.y)/d*l.k+l.centre,1.0/d]
+    }
+    q
+}
+
+/// Each bin covers 8 by 8 texels. first and list delimit the candidate
+/// triangles in each bin. Corners hold tile x, tile y, depth and pad.
+pub struct ShadowTile {
+    pub side:u64, pub ox:u64, pub oy:u64, pub stride:u64, pub inverse:bool
+    pub corners:Vec<f64>, pub first:Vec<u32>, pub list:Vec<u32>
+}
+@derive(Copy)
+priv struct Span2 { x:u64, y:u64, end_x:u64, end_y:u64 }
+priv fn bin_range(a:f64,b:f64,c:f64,side:u64) -> (u64,u64) {
+    let low = std.f64.min(a,std.f64.min(b,c))
+    let high = std.f64.max(a,std.f64.max(b,c))
+    let first = std.num.clamp<f64>(std.f64.floor(low-0.5),0.0,side.to_f64()).to_u64()
+    let end = std.num.clamp<f64>(std.f64.ceil(high+0.5),0.0,side.to_f64()).to_u64()
+    (first/8,(end+7)/8)
+}
+
+/// Prepare one changed slot for shadow_kernel. A caller can keep the atlas
+/// resident and dispatch only the selected slots. Use the CPU on refusal.
+pub fn shadow_tile(l:Lamp,face:u64,slot:u64,triangles:[rakt.spatial.Point]) -> Option<ShadowTile> {
+    if !sound(l) || !l.shadow || l.last >= 1.0 || face >= faces(l) || slot >= TILES ||
+       triangles.len()%3 != 0 || triangles.len() > 8192*3 { return .None }
+    let (ox,oy,side) = corner(slot)
+    bin_triangles(.Local(tile_lens(l,face,side)),ox,oy,side,triangles)
+}
+
+/// Pack one orthographic cascade, stored in a vertical stack in ring order.
+/// The same shader accepts a signed linear depth here and inverse depth for
+/// a local lamp. Keep larger or more expensive cascades on the CPU.
+pub fn sun_tile(r:Ring,side:u64,index:u64,triangles:[rakt.spatial.Point]) -> Option<ShadowTile> {
+    if side < 64 || side > 1024 || side%8 != 0 || index >= 8 || !(r.radius > 0.0) || !std.f64.is_finite(r.radius) ||
+       !(r.texel > 0.0) || !std.f64.is_finite(r.texel) || !finite(r.centre) || !finite(r.x) || !finite(r.y) || !finite(r.z) ||
+       triangles.len()%3 != 0 || triangles.len() > 8192*3 { return .None }
+    bin_triangles(.Sun(r),0,index*side,side,triangles)
+}
+
+priv enum TileProjection { Local(TileLens), Sun(Ring) }
+
+priv fn bin_triangles(view:TileProjection,ox:u64,oy:u64,side:u64,triangles:[rakt.spatial.Point]) -> Option<ShadowTile> {
+    let origin = match view { .Local(l) => l.origin, .Sun(r) => r.centre }
+    let inverse = view is .Local(_)
+    let bins = side/8
+    let first = Vec.filled<u32>(bins*bins+1,0)
+    let spans:Vec<Span2> = []
+    let corners:Vec<f64> = []
+    let pairs = 0u64
+    for t in 0..triangles.len()/3 {
+        let tri = triangles[t*3..t*3+3]
+        for v in tri {
+            let d = rakt.spatial.minus(v,origin)
+            if !(rakt.spatial.dot(d,d) <= 1.0e12) { return .None }
+        }
+        let q = match view {
+            .Local(lens) => project_tile(lens,tri),
+            .Sun(r) => {
+                let p = Polygon {count:3}
+                for i in 0u64..3 { p.at[i] = ring_at(r,side,tri[i]) }
+                if std.f64.min(p.at[0][2],std.f64.min(p.at[1][2],p.at[2][2])) > r.radius { p.count = 0 }
+                p
+            }
+        }
+        if q.count < 3 { continue }
+        for i in 0..q.count {
+            for n in q.at[i] { if !(std.f64.abs(n) <= 1.0e10) { return .None } }
+        }
+        for i in 1..q.count-1 {
+            let a = q.at[0]
+            let b = q.at[i]
+            let c = q.at[i+1]
+            let (x0,x1) = bin_range(a[0],b[0],c[0],side)
+            let (y0,y1) = bin_range(a[1],b[1],c[1],side)
+            if x0 == x1 || y0 == y1 { continue }
+            pairs += (x1-x0)*(y1-y0)
+            if pairs > 262144 { return .None }
+            for y in y0..y1 { for x in x0..x1 { first[y*bins+x+1] += 1 } }
+            spans.push(.{x:x0,y:y0,end_x:x1,end_y:y1})
+            for v in [a,b,c] { corners.push(v[0]); corners.push(v[1]); corners.push(v[2]); corners.push(0.0) }
+        }
+    }
+    for i in 0..bins*bins { first[i+1] += first[i] }
+    let list = Vec.filled<u32>(pairs,0)
+    let cursor = first.clone()
+    for i in 0..spans.len() {
+        let s = spans[i]
+        for y in s.y..s.end_y { for x in s.x..s.end_x {
+            let bin = y*bins+x
+            list[cursor[bin].to_u64()] = i.to_u32()
+            cursor[bin] += 1
+        } }
+    }
+    .Some(.{side:side,ox:ox,oy:oy,stride:if inverse { SIDE } else { side },inverse:inverse,corners:move corners,first:move first,list:move list})
+}
+
+/// One invocation owns a depth texel. Even an empty bin overwrites its old
+/// depth, while adjacent slots are left untouched. No floating point atomics.
+pub fn shadow_kernel() -> rakt.shade.Kernel {
+    .{name:"shadow_tile",long:true,group:[64,1,1],
+      lists:[.{name:"corners",of:.Float4},.{name:"starts",of:.Uint},.{name:"indices",of:.Uint},.{name:"depths",of:.Float,written:true}],
+      numbers:[.{name:"side",of:.Uint},.{name:"ox",of:.Uint},.{name:"oy",of:.Uint},.{name:"stride",of:.Uint},.{name:"perspective_depth",of:.Uint}],
+      body:r#"
+void run(uint3 id) {
+    if (id.x >= side*side) return;
+    uint x = id.x%side;
+    uint y = id.x/side;
+    uint bin = (y/8u)*(side/8u)+x/8u;
+    float px = float(x)+0.5f;
+    float py = float(y)+0.5f;
+    float depth = 1.0e30f;
+    for (uint k = starts[bin]; k < starts[bin+1u]; ++k) {
+        uint i = indices[k]*3u;
+        float3 a = corners[i].xyz;
+        float3 b = corners[i+1u].xyz;
+        float3 c = corners[i+2u].xyz;
+        float area = (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
+        if (abs(area) < 0.0000001f) continue;
+        float u = ((b.x-px)*(c.y-py)-(b.y-py)*(c.x-px))/area;
+        float v = ((c.x-px)*(a.y-py)-(c.y-py)*(a.x-px))/area;
+        float w = 1.f-u-v;
+        if (u < 0.f || v < 0.f || w < 0.f) continue;
+        float z = u*a.z+v*b.z+w*c.z;
+        if (perspective_depth == 0u) depth = min(depth,z);
+        else if (z > 0.f) depth = min(depth,1.f/z);
+    }
+    depths[(oy+y)*stride+ox+x] = depth;
+}
+"#}
+}
