@@ -4,7 +4,7 @@ namespace rakt.nearby
 /// what is not. All pictures here are small and in linear light.
 pub struct Shot { pub wide:u64, pub tall:u64, pub eye:rakt.lamps.Eye, pub depth:Vec<f64>, pub out:Vec<rakt.spatial.Point>, pub light:Vec<rakt.spatial.Point> }
 /// `depth` is along the view and 0 for the sky. Rows start at the bottom.
-pub fn sound(s:Shot) -> bool { let n = s.wide*s.tall; n > 0 && s.depth.len() == n && s.out.len() == n && s.light.len() == n }
+pub fn sound(s:Shot) -> bool { let n = rakt.bounds.area(s.wide,s.tall); n > 0 && s.depth.len() == n && s.out.len() == n && s.light.len() == n }
 pub fn place(s:Shot,x:f64,y:f64,z:f64) -> rakt.spatial.Point {
     let e = s.eye
     rakt.motion.plus(e.eye,rakt.motion.scale(rakt.motion.plus(e.forward,rakt.motion.plus(rakt.motion.scale(e.side,(x/s.wide.to_f64()*2.0-1.0)*e.wide),rakt.motion.scale(e.up,(y/s.tall.to_f64()*2.0-1.0)*e.tall))),z))
@@ -21,12 +21,13 @@ priv fn unit(p:rakt.spatial.Point) -> rakt.spatial.Point { rakt.motion.scale(p,1
 pub fn shift(x:u64,y:u64,frame:u64) -> f64 { let f = (frame%64).to_f64()*5.588238; let v = 52.9829189*((0.06711056*(x.to_f64()+f)+0.00583715*(y.to_f64()+f))%1.0); v%1.0 }
 
 /// Rows that one core takes at a time.
-priv const ROWS:u64 = 4
+priv const ROWS:u64 = 1
 /// Rays of the view, worked out once for a picture. A place on the screen at
 /// depth `z` lies at `eye+ray*z`.
 @derive(Copy)
 priv struct Lens { f:rakt.spatial.Point, x:rakt.spatial.Point, y:rakt.spatial.Point, kx:f64, ky:f64 }
 priv fn lens(s:Shot) -> Lens { .{f:s.eye.forward,x:rakt.motion.scale(s.eye.side,s.eye.wide),y:rakt.motion.scale(s.eye.up,s.eye.tall),kx:2.0/s.wide.to_f64(),ky:2.0/s.tall.to_f64()} }
+@inline(always)
 priv fn ray(l:Lens,x:f64,y:f64) -> rakt.spatial.Point { let a = x*l.kx-1.0; let b = y*l.ky-1.0; rakt.spatial.v(l.f.x+l.x.x*a+l.y.x*b,l.f.y+l.x.y*a+l.y.y*b,l.f.z+l.x.z*a+l.y.z*b) }
 priv fn fit<T:std.Copy>(mut out:Vec<T>,n:u64,empty:T) { if out.len() > n { out.truncate(n) }; while out.len() < n { let e = empty; out.push(move e) } }
 
@@ -34,19 +35,41 @@ priv fn fit<T:std.Copy>(mut out:Vec<T>,n:u64,empty:T) { if out.len() > n { out.t
 /// metres. It looks along `cuts` lines through each pixel for the highest
 /// thing on both sides.
 pub fn openness(s:Shot,radius:f64,cuts:u64,steps:u64,frame:u64) -> Vec<f64> {
-    let out = Vec.filled<f64>(s.wide*s.tall,1.0)
-    if sound(s) && cuts > 0 && steps > 0 { open_band(s,radius,cuts,steps,frame,0,mut out) }
+    if !sound(s) { return [] }
+    let out = Vec.filled<f64>(s.depth.len(),1.0)
+    if cuts > 0 && steps > 0 { open_band(s,radius,cuts,steps,frame,[],0,mut out) }
     out
 }
 /// The same on every core, with exactly the same result. `out` keeps its room
 /// from frame to frame.
 pub fn openness_shared(s:Shot,radius:f64,cuts:u64,steps:u64,frame:u64,mut out:Vec<f64>) -> bool needs { std.tasks.Tasks } {
-    if !sound(s) || cuts == 0 || steps == 0 { return false }
-    fit(mut out,s.depth.len(),1.0)
-    std.tasks.par_for_chunks_mut(mut out,s.wide*ROWS) { i, part => open_band(s,radius,cuts,steps,frame,i*ROWS,mut part) }
-    true
+    openness_run(s,radius,cuts,steps,frame,[],mut out) is .Some(_)
 }
-priv fn open_band(s:Shot,radius:f64,cuts:u64,steps:u64,frame:u64,first:u64,mut out:[f64]) {
+/// Reuse one extra f64 per pixel. Every line crossing a pixel can use the
+/// same height for its tangent plane. Return worker allocations or None
+/// on refusal, leaving both lists untouched when the input is invalid.
+pub fn openness_measured(s:Shot,radius:f64,cuts:u64,steps:u64,frame:u64,mut planes:Vec<f64>,mut out:Vec<f64>) -> Option<u64> needs { std.tasks.Tasks } {
+    if !sound(s) || cuts == 0 || steps == 0 { return .None }
+    fit(mut planes,s.depth.len(),0.0)
+    let l = lens(s)
+    for y in 0..s.tall { for x in 0..s.wide {
+        let j = y*s.wide+x
+        planes[j] = rakt.spatial.dot(ray(l,x.to_f64()+0.5,y.to_f64()+0.5),s.out[j])*s.depth[j]
+    } }
+    openness_run(s,radius,cuts,steps,frame,planes.view_of(),mut out)
+}
+priv fn openness_run(s:Shot,radius:f64,cuts:u64,steps:u64,frame:u64,planes:[f64],mut out:Vec<f64>) -> Option<u64> needs { std.tasks.Tasks } {
+    if !sound(s) || cuts == 0 || steps == 0 { return .None }
+    fit(mut out,s.depth.len(),1.0)
+    let heap = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut out,s.wide*ROWS) { i, part =>
+        let mark = std.perf.heap_allocs()
+        open_band(s,radius,cuts,steps,frame,planes,i*ROWS,mut part)
+        rakt.crew.record_allocations(heap,mark)
+    }
+    .Some(heap.load(.Acquire))
+}
+priv fn open_band(s:Shot,radius:f64,cuts:u64,steps:u64,frame:u64,planes:[f64],first:u64,mut out:[f64]) {
     let l = lens(s)
     let right = s.wide.to_f64()
     let top = s.tall.to_f64()
@@ -62,6 +85,13 @@ priv fn open_band(s:Shot,radius:f64,cuts:u64,steps:u64,frame:u64,first:u64,mut o
         if reach < 1.0 { continue }
         let turn = shift(x,y,frame)
         let start = shift(y+17,x+5,frame)
+        // Both halves of every cut use the same distances. Keep the
+        // first eight on the stack and evaluate longer tails as needed.
+        let offsets = [0.0f64;8]
+        for k in 0..std.num.min<u64>(steps,8) {
+            let r = (k.to_f64()+start)/steps.to_f64()
+            offsets[k] = std.f64.max(r*r*reach,1.0+k.to_f64()*0.5)
+        }
         let sum = 0.0
         let whole = 0.0
         for c in 0..cuts {
@@ -84,13 +114,17 @@ priv fn open_band(s:Shot,radius:f64,cuts:u64,steps:u64,frame:u64,first:u64,mut o
                 let low = if cs < 0.0 && way*lean > 0.0 { -1.0 } else { -way*sn }
                 let best = low
                 for k in 0..steps {
-                    let r = (k.to_f64()+start)/steps.to_f64()
-                    let far = std.f64.max(r*r*reach,1.0+k.to_f64()*0.5)
+                    let far = if k < 8 { offsets[k] } else {
+                        let r = (k.to_f64()+start)/steps.to_f64()
+                        std.f64.max(r*r*reach,1.0+k.to_f64()*0.5)
+                    }
                     let qx = x.to_f64()+0.5+way*dx*far
                     let qy = y.to_f64()+0.5+way*dy*far
                     if qx < 0.0 || qy < 0.0 || qx >= right || qy >= top { break }
-                    let ux = qx.to_u64()
-                    let uy = qy.to_u64()
+                    // sound bounds both dimensions to u32. Convert only after
+                    // clipping, so the hot loop needs no full-width float cast.
+                    let ux = qx.to_u32().to_u64()
+                    let uy = qy.to_u32().to_u64()
                     let j = uy*s.wide+ux
                     let d = s.depth[j]
                     if d <= 0.0 { continue }
@@ -98,7 +132,11 @@ priv fn open_band(s:Shot,radius:f64,cuts:u64,steps:u64,frame:u64,first:u64,mut o
                     // surface there to the line.
                     let to = ray(l,qx,qy)
                     let tilt = rakt.spatial.dot(to,s.out[j])
-                    if std.f64.abs(tilt) > 0.02 { let e = rakt.spatial.dot(ray(l,ux.to_f64()+0.5,uy.to_f64()+0.5),s.out[j])*d/tilt; if std.f64.abs(e-d) < d*0.3 { d = e } }
+                    if std.f64.abs(tilt) > 0.02 {
+                        let height = if planes.is_empty() { rakt.spatial.dot(ray(l,ux.to_f64()+0.5,uy.to_f64()+0.5),s.out[j])*d } else { planes[j] }
+                        let e = height/tilt
+                        if std.f64.abs(e-d) < d*0.3 { d = e }
+                    }
                     to = rakt.spatial.minus(rakt.motion.scale(to,d),p)
                     let size2 = rakt.spatial.dot(to,to)
                     if size2 < 0.000000000001 || size2 > radius*radius { continue }
@@ -132,10 +170,19 @@ pub fn smooth(s:Shot,v:Vec<rakt.spatial.Point>,reach:u64,same:f64) -> Vec<rakt.s
 }
 /// The same on every core, with exactly the same result.
 pub fn smooth_shared(s:Shot,v:Vec<rakt.spatial.Point>,reach:u64,same:f64,mut out:Vec<rakt.spatial.Point>) -> bool needs { std.tasks.Tasks } {
-    if !smooths(s,v,reach,same) { return false }
+    smooth_measured(s,v,reach,same,mut out) is .Some(_)
+}
+/// As `smooth_shared`, returning allocations inside the worker jobs, or None on refusal.
+pub fn smooth_measured(s:Shot,v:Vec<rakt.spatial.Point>,reach:u64,same:f64,mut out:Vec<rakt.spatial.Point>) -> Option<u64> needs { std.tasks.Tasks } {
+    if !smooths(s,v,reach,same) { return .None }
     fit(mut out,v.len(),rakt.spatial.v(0.0,0.0,0.0))
-    std.tasks.par_for_chunks_mut(mut out,s.wide*ROWS) { i, part => smooth_band(s,v,reach,same,i*ROWS,mut part) }
-    true
+    let heap = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut out,s.wide*ROWS) { i, part =>
+        let mark = std.perf.heap_allocs()
+        smooth_band(s,v,reach,same,i*ROWS,mut part)
+        rakt.crew.record_allocations(heap,mark)
+    }
+    .Some(heap.load(.Acquire))
 }
 priv fn smooths(s:Shot,v:Vec<rakt.spatial.Point>,reach:u64,same:f64) -> bool { sound(s) && v.len() == s.depth.len() && reach > 0 && reach <= 8 && same < 1.0 }
 priv fn smooth_band(s:Shot,v:Vec<rakt.spatial.Point>,reach:u64,same:f64,first:u64,mut out:[rakt.spatial.Point]) {
@@ -151,8 +198,8 @@ priv fn smooth_band(s:Shot,v:Vec<rakt.spatial.Point>,reach:u64,same:f64,first:u6
         let gx = rakt.spatial.dot(l.x,n)
         let gy = rakt.spatial.dot(l.y,n)
         let own = (f+gx*((x.to_f64()+0.5)*l.kx-1.0)+gy*((y.to_f64()+0.5)*l.ky-1.0))*z
-        let sum = rakt.spatial.v(0.0,0.0,0.0)
-        let total = 0.0
+        // The fourth lane accumulates the total weight in neighbour order.
+        let sum = std.simd.f64x4.splat(0.0)
         for b in (if y > reach { y-reach } else { 0 })..std.num.min<u64>(y+reach+1,s.tall) {
             let line = f+gy*((b.to_f64()+0.5)*l.ky-1.0)
             for a in (if x > reach { x-reach } else { 0 })..std.num.min<u64>(x+reach+1,s.wide) {
@@ -163,11 +210,15 @@ priv fn smooth_band(s:Shot,v:Vec<rakt.spatial.Point>,reach:u64,same:f64,first:u6
                 if c < same { continue }
                 let off = std.f64.abs((line+gx*((a.to_f64()+0.5)*l.kx-1.0))*d-own)
                 let w = std.f64.max(1.0-off/(z*0.02),0.0)*((c-same)/(1.0-same)+0.01)
-                sum = rakt.motion.plus(sum,rakt.motion.scale(v[j],w))
-                total += w
+                let rgb = std.simd.f64x4.from_array([v[j].x,v[j].y,v[j].z,1.0])
+                sum = std.simd.f64x4.add(sum,std.simd.f64x4.mul(rgb,std.simd.f64x4.splat(w)))
             }
         }
-        if total > 0.0 { out[i-first*s.wide] = rakt.motion.scale(sum,1.0/total) }
+        let total = std.simd.f64x4.lane(sum,3)
+        if total > 0.0 {
+            let rgb = rakt.spatial.v(std.simd.f64x4.lane(sum,0),std.simd.f64x4.lane(sum,1),std.simd.f64x4.lane(sum,2))
+            out[i-first*s.wide] = rakt.motion.scale(rgb,1.0/total)
+        }
     } }
 }
 
@@ -187,12 +238,21 @@ pub fn settle(mut p:Past,s:Shot,v:Vec<rakt.spatial.Point>,most:f64) {
 }
 /// The same on every core, with exactly the same result.
 pub fn settle_shared(mut p:Past,s:Shot,v:Vec<rakt.spatial.Point>,most:f64) -> bool needs { std.tasks.Tasks } {
-    if !sound(s) || v.len() != s.depth.len() { return false }
+    settle_measured(mut p,s,v,most) is .Some(_)
+}
+/// As `settle_shared`, returning allocations inside the worker jobs, or None on refusal.
+pub fn settle_measured(mut p:Past,s:Shot,v:Vec<rakt.spatial.Point>,most:f64) -> Option<u64> needs { std.tasks.Tasks } {
+    if !sound(s) || v.len() != s.depth.len() { return .None }
     let out = turn(mut p,v.len())
     let kept = std.sync.Atomic<u64>.new(0)
-    std.tasks.par_for_chunks_mut(mut out,s.wide*ROWS) { i, part => let _ = kept.fetch_add(settle_band(p,s,v,most,i*ROWS,mut part),.Relaxed) }
+    let heap = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut out,s.wide*ROWS) { i, part =>
+        let mark = std.perf.heap_allocs()
+        let _ = kept.fetch_add(settle_band(p,s,v,most,i*ROWS,mut part),.Relaxed)
+        rakt.crew.record_allocations(heap,mark)
+    }
     close(mut p,s,move out,kept.load(.Acquire))
-    true
+    .Some(heap.load(.Acquire))
 }
 priv fn turn(mut p:Past,n:u64) -> Vec<Was> { std.mem.swap(mut p.now,mut p.old); let out = std.mem.replace(mut p.now,[]); fit(mut out,n,Was {value:.{x:0.0,y:0.0,z:0.0},depth:0.0,count:0.0}); out }
 priv fn close(mut p:Past,s:Shot,move out:Vec<Was>,kept:u64) { p.now = move out; p.kept = kept; p.wide = s.wide; p.tall = s.tall; p.eye = .Some(s.eye) }
@@ -213,7 +273,7 @@ priv fn settle_band(p:Past,s:Shot,v:Vec<rakt.spatial.Point>,most:f64,first:u64,m
                     let u = a+(c&1).to_f64()
                     let w = b+(c>>1).to_f64()
                     if u < 0.0 || w < 0.0 || u >= s.wide.to_f64() || w >= s.tall.to_f64() { continue }
-                    let j = w.to_u64()*s.wide+u.to_u64()
+                    let j = w.to_u32().to_u64()*s.wide+u.to_u32().to_u64()
                     let was = p.old[j]
                     if was.depth <= 0.0 || std.f64.abs(was.depth-k.2) > k.2*0.02 { continue }
                     let g = (if c&1 == 0 { 1.0-(k.0-0.5-a) } else { k.0-0.5-a })*(if c&2 == 0 { 1.0-(k.1-0.5-b) } else { k.1-0.5-b })
@@ -226,25 +286,30 @@ priv fn settle_band(p:Past,s:Shot,v:Vec<rakt.spatial.Point>,most:f64,first:u64,m
         if weight < 0.3 { out[i-first*s.wide] = .{value:v[i],depth:s.depth[i],count:1.0}; continue }
         old = rakt.motion.scale(old,1.0/weight)
         age /= weight
-        kept += 1
-        // Mean and spread of the neighbours now.
-        let m = [0.0f64,0.0,0.0]
-        let d = [0.0f64,0.0,0.0]
-        let t:f64 = 0.0
+        // Keep the sample count with the three independent colour sums.
+        let m = std.simd.f64x4.splat(0.0)
+        let d = std.simd.f64x4.splat(0.0)
         for b in (if y > 2 { y-2 } else { 0 })..std.num.min<u64>(y+3,s.tall) { for a in (if x > 2 { x-2 } else { 0 })..std.num.min<u64>(x+3,s.wide) {
             let j = b*s.wide+a
             if s.depth[j] <= 0.0 || rakt.spatial.dot(s.out[i],s.out[j]) < 0.95 { continue }
-            let q = [v[j].x,v[j].y,v[j].z]
-            for c in 0u64..3 { m[c] += q[c]; d[c] += q[c]*q[c] }
-            t += 1.0
+            let q = std.simd.f64x4.from_array([v[j].x,v[j].y,v[j].z,1.0])
+            m = std.simd.f64x4.add(m,q)
+            d = std.simd.f64x4.add(d,std.simd.f64x4.mul(q,q))
         } }
+        // A missing normal can reject even the centre. Do not normalize
+        // an empty neighbourhood or carry its history into the next frame.
+        let t = std.simd.f64x4.lane(m,3)
+        if t == 0.0 { out[i-first*s.wide] = .{value:v[i],depth:s.depth[i],count:1.0}; continue }
+        kept += 1
+        let mean = [std.simd.f64x4.lane(m,0),std.simd.f64x4.lane(m,1),std.simd.f64x4.lane(m,2)]
+        let square = [std.simd.f64x4.lane(d,0),std.simd.f64x4.lane(d,1),std.simd.f64x4.lane(d,2)]
         let o = [old.x,old.y,old.z]
         let now = [v[i].x,v[i].y,v[i].z]
         let fresh = 1.0/std.f64.min(age+1.0,most)
         for c in 0u64..3 {
-            m[c] /= t
-            let r = std.f64.sqrt(std.f64.max(d[c]/t-m[c]*m[c],0.0))*1.25+0.002
-            let k = std.num.clamp<f64>(o[c],m[c]-r,m[c]+r)
+            mean[c] /= t
+            let r = std.f64.sqrt(std.f64.max(square[c]/t-mean[c]*mean[c],0.0))*1.25+0.002
+            let k = std.num.clamp<f64>(o[c],mean[c]-r,mean[c]+r)
             o[c] = k+(now[c]-k)*fresh
         }
         out[i-first*s.wide] = .{value:rakt.spatial.v(o[0],o[1],o[2]),depth:s.depth[i],count:std.f64.min(age+1.0,most)}
@@ -254,6 +319,13 @@ priv fn settle_band(p:Past,s:Shot,v:Vec<rakt.spatial.Point>,most:f64,first:u64,m
 pub fn value(p:Past) -> Vec<rakt.spatial.Point> { let out:Vec<rakt.spatial.Point> = Vec.with_capacity(p.now.len()); for q in p.now { out.push(q.value) }; out }
 /// One pixel of `value`.
 pub fn value_at(p:Past,i:u64) -> rakt.spatial.Point { p.now[i].value }
+
+/// Linear light, depth and sample count available for the next frame.
+pub fn history_at(p:Past,i:u64) -> Option<[f64;5]> {
+    if i >= p.now.len() { return .None }
+    let q = p.now[i]
+    .Some([q.value.x,q.value.y,q.value.z,q.depth,q.count])
+}
 
 /// Follow a ray over the screen. Returns the light where it meets something
 /// and how sure that is: less near the edges of the screen. `None` when it
@@ -388,25 +460,33 @@ pub struct Tally { pub rays:u64 = 0, pub screen:u64 = 0, pub probe:u64 = 0 }
 /// `settle` takes the noise out over frames. A probe answers for rays that the
 /// screen cannot.
 pub fn reflect(s:Shot,rough:[f64],q:Probe,most:f64,steps:u64,frame:u64,mut t:Tally) -> Vec<rakt.spatial.Point> {
-    let out = Vec.filled<rakt.spatial.Point>(s.wide*s.tall,.{x:0.0,y:0.0,z:0.0})
-    if sound(s) && rough.len() == s.depth.len() { let k = mirror_band(s,rough,q,most,steps,frame,0,mut out); t.rays += k.rays; t.screen += k.screen; t.probe += k.probe }
+    if !sound(s) { return [] }
+    let out = Vec.filled<rakt.spatial.Point>(s.depth.len(),.{x:0.0,y:0.0,z:0.0})
+    if rough.len() == s.depth.len() { let k = mirror_band(s,rough,q,most,steps,frame,0,mut out); t.rays += k.rays; t.screen += k.screen; t.probe += k.probe }
     out
 }
 /// The same on every core, with exactly the same result.
 pub fn reflect_shared(s:Shot,rough:[f64],q:Probe,most:f64,steps:u64,frame:u64,mut t:Tally,mut out:Vec<rakt.spatial.Point>) -> bool needs { std.tasks.Tasks } {
-    if !sound(s) || rough.len() != s.depth.len() { return false }
+    reflect_measured(s,rough,q,most,steps,frame,mut t,mut out) is .Some(_)
+}
+/// As `reflect_shared`, returning allocations inside the worker jobs, or None on refusal.
+pub fn reflect_measured(s:Shot,rough:[f64],q:Probe,most:f64,steps:u64,frame:u64,mut t:Tally,mut out:Vec<rakt.spatial.Point>) -> Option<u64> needs { std.tasks.Tasks } {
+    if !sound(s) || rough.len() != s.depth.len() { return .None }
     fit(mut out,s.depth.len(),rakt.spatial.v(0.0,0.0,0.0))
     let rays = std.sync.Atomic<u64>.new(0)
     let screen = std.sync.Atomic<u64>.new(0)
+    let heap = std.sync.Atomic.new(0u64)
     std.tasks.par_for_chunks_mut(mut out,s.wide*ROWS) { i, part =>
+        let mark = std.perf.heap_allocs()
         let k = mirror_band(s,rough,q,most,steps,frame,i*ROWS,mut part)
         let _ = rays.fetch_add(k.rays,.Relaxed)
         let _ = screen.fetch_add(k.screen,.Relaxed)
+        rakt.crew.record_allocations(heap,mark)
     }
     t.rays += rays.load(.Acquire)
     t.screen += screen.load(.Acquire)
     t.probe += rays.load(.Acquire)-screen.load(.Acquire)
-    true
+    .Some(heap.load(.Acquire))
 }
 priv fn mirror_band(s:Shot,rough:[f64],q:Probe,most:f64,steps:u64,frame:u64,first:u64,mut out:[rakt.spatial.Point]) -> Tally {
     let t = Tally {}

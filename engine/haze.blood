@@ -70,10 +70,10 @@ priv fn gathered(m:Medium,s:Sky,sun:rakt.lamps.Sun,lamps:[rakt.lamps.Lamp],list:
     rakt.spatial.v(sum.x*m.air.tint.x,sum.y*m.air.tint.y,sum.z*m.air.tint.z)
 }
 
-pub struct Boxes { pub wide:u64, pub tall:u64, pub deep:u64, priv glow:Vec<f64>, priv old:Vec<f64>, priv sum:Vec<f64>, priv eye:Option<rakt.lamps.Eye> = .None, priv frame:u64 = 0, priv reused:u64 = 0, priv made:[u64;3] }
+pub struct Boxes { pub wide:u64, pub tall:u64, pub deep:u64, priv glow:Vec<f64>, priv old:Vec<f64>, priv sum:Vec<f64>, priv eye:Option<rakt.lamps.Eye> = .None, priv frame:u64 = 0, priv reused:u64 = 0, priv worker_allocations:u64 = 0, priv made:[u64;3] }
 /// Do the lists still fit the size?
 priv fn whole(b:Boxes) -> bool { b.wide == b.made[0] && b.tall == b.made[1] && b.deep == b.made[2] }
-pub fn boxes(wide:u64,tall:u64,deep:u64) -> Option<Boxes> { if wide < 8 || tall < 8 || deep < 8 || wide*tall*deep > 4000000 { return .None }; let n = wide*tall*deep*4; .Some(.{made:[wide,tall,deep],wide:wide,tall:tall,deep:deep,glow:Vec.filled<f64>(n,0.0),old:Vec.filled<f64>(n,0.0),sum:Vec.filled<f64>(wide*tall*(deep+1)*4,0.0)}) }
+pub fn boxes(wide:u64,tall:u64,deep:u64) -> Option<Boxes> { if wide < 8 || tall < 8 || deep < 8 || wide > 4000000/tall/deep { return .None }; let n = wide*tall*deep*4; .Some(.{made:[wide,tall,deep],wide:wide,tall:tall,deep:deep,glow:Vec.filled<f64>(n,0.0),old:Vec.filled<f64>(n,0.0),sum:Vec.filled<f64>(wide*tall*(deep+1)*4,0.0)}) }
 pub fn bytes(b:Boxes) -> u64 { (b.glow.len()+b.old.len()+b.sum.len())*8 }
 /// Forget the past, for example after a cut.
 pub fn forget(mut b:Boxes) { b.eye = .None }
@@ -101,6 +101,7 @@ pub fn solid(b:Boxes,depth:[f64],wide:u64,tall:u64,far:f64) -> Vec<f64> {
 priv struct Turn { shift:[f64;3], scale:f64, past:Option<rakt.lamps.Eye> }
 priv fn begin(mut b:Boxes,e:rakt.lamps.Eye,steady:bool) -> (Turn,Vec<f64>) {
     std.mem.swap(mut b.glow,mut b.old)
+    b.worker_allocations = 0
     b.frame += 1
     (.{shift:phase(b.frame,steady),scale:spread(b,e),past:if steady { b.eye } else { .None }},std.mem.replace(mut b.glow,[]))
 }
@@ -113,11 +114,14 @@ pub fn fill(mut b:Boxes,e:rakt.lamps.Eye,m:Medium,s:Sky,sun:rakt.lamps.Sun,lamps
     let (t,glow) = begin(mut b,e,steady)
     let layer = b.wide*b.tall*4
     let reused = 0u64
-    for k in 0..b.deep { reused += fog_layer(b,t,e,m,s,sun,lamps,near,a,walls,k,mut glow[k*layer..(k+1)*layer]) }
+    let sum = std.mem.replace(mut b.sum,[])
+    wall_samples(b,t,e,m,s,sun,lamps,near,a,walls,0,mut sum[0..layer])
+    for k in 0..b.deep {
+        reused += fog_layer(b,t,e,m,s,sun,lamps,near,a,walls,sum.view_of(),k,0,mut glow[k*layer..(k+1)*layer])
+    }
     b.glow = move glow
     b.reused = reused
     b.eye = .Some(e)
-    let sum = std.mem.replace(mut b.sum,[])
     let row = b.wide*(b.deep+1)*4
     for j in 0..b.tall { add_row(b,t,e,j,mut sum[j*row..(j+1)*row]) }
     b.sum = move sum
@@ -127,38 +131,76 @@ pub fn fill_shared(mut b:Boxes,e:rakt.lamps.Eye,m:Medium,s:Sky,sun:rakt.lamps.Su
     if !whole(b) || walls.len() != b.wide*b.tall { return false }
     let (t,glow) = begin(mut b,e,steady)
     let reused = std.sync.Atomic<u64>.new(0)
-    std.tasks.par_for_chunks_mut(mut glow,b.wide*b.tall*4) { k, part => let _ = reused.fetch_add(fog_layer(b,t,e,m,s,sun,lamps,near,a,walls,k,mut part),.Relaxed) }
+    let heap = std.sync.Atomic.new(0u64)
+    let sum = std.mem.replace(mut b.sum,[])
+    std.tasks.par_for_chunks_mut(mut sum[0..b.wide*b.tall*4],b.wide*4) { j, part =>
+        let mark = std.perf.heap_allocs()
+        wall_samples(b,t,e,m,s,sun,lamps,near,a,walls,j,mut part)
+        rakt.crew.record_allocations(heap,mark)
+    }
+    // Near layers shade more boxes than distant ones. Split them into
+    // whole rows so that no last core is left with a full busy layer.
+    let rows = if b.tall%4 == 0 { 4u64 } else { 1u64 }
+    std.tasks.par_for_chunks_mut(mut glow,b.wide*rows*4) { i, part =>
+        let mark = std.perf.heap_allocs()
+        let count = fog_layer(b,t,e,m,s,sun,lamps,near,a,walls,sum.view_of(),i*rows/b.tall,i*rows%b.tall,mut part)
+        let _ = reused.fetch_add(count,.Relaxed)
+        rakt.crew.record_allocations(heap,mark)
+    }
     b.glow = move glow
     b.reused = reused.load(.Acquire)
     b.eye = .Some(e)
-    let sum = std.mem.replace(mut b.sum,[])
-    std.tasks.par_for_chunks_mut(mut sum,b.wide*(b.deep+1)*4) { j, part => add_row(b,t,e,j,mut part) }
+    std.tasks.par_for_chunks_mut(mut sum,b.wide*(b.deep+1)*4) { j, part =>
+        let mark = std.perf.heap_allocs()
+        add_row(b,t,e,j,mut part)
+        rakt.crew.record_allocations(heap,mark)
+    }
+    b.worker_allocations = heap.load(.Acquire)
     b.sum = move sum
     true
 }
-/// All boxes at one distance. Returns how many found their past.
-priv fn fog_layer(b:Boxes,q0:Turn,e:rakt.lamps.Eye,m:Medium,s:Sky,sun:rakt.lamps.Sun,lamps:[rakt.lamps.Lamp],near:rakt.lamps.Boxes,a:rakt.lamps.Atlas,walls:[f64],k:u64,mut out:[f64]) -> u64 {
+
+priv fn sample_box(b:Boxes,shift:[f64;3],e:rakt.lamps.Eye,m:Medium,s:Sky,sun:rakt.lamps.Sun,lamps:[rakt.lamps.Lamp],near:rakt.lamps.Boxes,a:rakt.lamps.Atlas,i:u64,j:u64,z:f64) -> [f64;4] {
+    let u = (i.to_f64()+0.5+shift[0])/b.wide.to_f64()
+    let v = (j.to_f64()+0.5+shift[1])/b.tall.to_f64()
+    let way = rakt.motion.plus(e.forward,rakt.motion.plus(rakt.motion.scale(e.side,(u*2.0-1.0)*e.wide),rakt.motion.scale(e.up,(v*2.0-1.0)*e.tall)))
+    let p = rakt.motion.plus(e.eye,rakt.motion.scale(way,z))
+    let t = thickness(m,p)
+    if !(t > 0.0) { return [0.0,0.0,0.0,t] }
+    let (from,to) = rakt.lamps.near(near,u,v,z)
+    let g = rakt.motion.scale(gathered(m,s,sun,lamps,near.list.view_of()[from..to],a,p,rakt.motion.scale(way,1.0/std.f64.sqrt(rakt.spatial.dot(way,way))),z),t)
+    [g.x,g.y,g.z,t]
+}
+
+/// All samples behind a wall stop at the same place. Save the unfiltered
+/// light there in the ray buffer until integration takes it back. Each
+/// layer must still reproject and blend its own history.
+priv fn wall_samples(b:Boxes,t:Turn,e:rakt.lamps.Eye,m:Medium,s:Sky,sun:rakt.lamps.Sun,lamps:[rakt.lamps.Lamp],near:rakt.lamps.Boxes,a:rakt.lamps.Atlas,walls:[f64],first:u64,mut out:[f64]) {
+    let last = e.near*std.f64.exp(((b.deep-1).to_f64()+0.5+t.shift[2])/t.scale)
+    for j in first..first+out.len()/(4*b.wide) { for i in 0..b.wide {
+        let z = walls[j*b.wide+i]*0.985
+        if z > last { continue }
+        let v = sample_box(b,t.shift,e,m,s,sun,lamps,near,a,i,j,z)
+        let at = ((j-first)*b.wide+i)*4
+        for c in 0u64..4 { out[at+c] = v[c] }
+    } }
+}
+
+/// Whole rows at one distance. Returns how many found their past.
+priv fn fog_layer(b:Boxes,q0:Turn,e:rakt.lamps.Eye,m:Medium,s:Sky,sun:rakt.lamps.Sun,lamps:[rakt.lamps.Lamp],near:rakt.lamps.Boxes,a:rakt.lamps.Atlas,walls:[f64],cache:[f64],k:u64,first:u64,mut out:[f64]) -> u64 {
     let shift = q0.shift
     let scale = q0.scale
     let past = q0.past
     let reused = 0u64
     let z = e.near*std.f64.exp((k.to_f64()+0.5+shift[2])/scale)
     let mid = e.near*std.f64.exp((k.to_f64()+0.5)/scale)
-    for j in 0..b.tall { for i in 0..b.wide {
-        // Stay in front of what is solid.
-        let z = std.f64.min(z,walls[j*b.wide+i]*0.985)
-        let u = (i.to_f64()+0.5+shift[0])/b.wide.to_f64()
-        let v = (j.to_f64()+0.5+shift[1])/b.tall.to_f64()
-        let way = rakt.motion.plus(e.forward,rakt.motion.plus(rakt.motion.scale(e.side,(u*2.0-1.0)*e.wide),rakt.motion.scale(e.up,(v*2.0-1.0)*e.tall)))
-        let p = rakt.motion.plus(e.eye,rakt.motion.scale(way,z))
-        let t = thickness(m,p)
-        let at = (j*b.wide+i)*4
-        let g = rakt.spatial.v(0.0,0.0,0.0)
-        if t > 0.0 {
-            let (from,to) = rakt.lamps.near(near,u,v,z)
-            g = rakt.motion.scale(gathered(m,s,sun,lamps,near.list.view_of()[from..to],a,p,rakt.motion.scale(way,1.0/std.f64.sqrt(rakt.spatial.dot(way,way))),z),t)
-        }
-        let new = [g.x,g.y,g.z,t]
+    for j in first..first+out.len()/(4*b.wide) { for i in 0..b.wide {
+        let column = j*b.wide+i
+        let at = ((j-first)*b.wide+i)*4
+        let new = if z >= walls[column]*0.985 {
+            let q = column*4
+            [cache[q],cache[q+1],cache[q+2],cache[q+3]]
+        } else { sample_box(b,shift,e,m,s,sun,lamps,near,a,i,j,z) }
         if past is .Some(q) {
             // Where the middle of this box was a frame ago.
             let c = rakt.motion.plus(e.eye,rakt.motion.scale(rakt.motion.plus(e.forward,rakt.motion.plus(rakt.motion.scale(e.side,((i.to_f64()+0.5)/b.wide.to_f64()*2.0-1.0)*e.wide),rakt.motion.scale(e.up,((j.to_f64()+0.5)/b.tall.to_f64()*2.0-1.0)*e.tall))),mid))
@@ -310,14 +352,16 @@ priv fn blend(v:Vec<f64>,wide:u64,tall:u64,deep:u64,up:u64,away:u64,x:f64,y:f64,
     let wx = [1.0-(x-i),x-i]
     let wy = [1.0-(y-j),y-j]
     let wz = [1.0-(z-k),z-k]
-    let out:[f64;4] = [0.0,0.0,0.0,0.0]
+    // Lanes are channels. Each channel still sees the corners in order.
+    let sum = std.simd.f64x4.splat(0.0)
     for q in 0u64..8 {
         let w = wx[q&1]*wy[(q>>1)&1]*wz[q>>2]
         if w == 0.0 { continue }
         let at = (zs[q>>2]+ys[(q>>1)&1]+xs[q&1])*4
-        for n in 0u64..4 { out[n] += v[at+n]*w }
+        let sample = std.simd.f64x4.load_slice(v.view_of(),at)
+        sum = std.simd.f64x4.add(sum,std.simd.f64x4.mul(sample,std.simd.f64x4.splat(w)))
     }
-    out
+    [std.simd.f64x4.lane(sum,0),std.simd.f64x4.lane(sum,1),std.simd.f64x4.lane(sum,2),std.simd.f64x4.lane(sum,3)]
 }
 
 /// Fog between the eye and a place in the view: the light it adds, and the
